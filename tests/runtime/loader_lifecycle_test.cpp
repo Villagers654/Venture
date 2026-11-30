@@ -257,3 +257,13 @@ TEST_CASE("loader lifecycle interrupted final snapshot destruction cannot termin
   lock.unlock(); worker.join();
   CHECK(std::filesystem::remove(file));
 }
+TEST_CASE("dl_iterate_phdr lists system objects first and app objects in guest load order") {
+  HleLibrary early("libearly.so"), later("liblater.so"), unloaded("libunloaded.so");
+  later.guest_order = 2;
+  early.guest_order = 1;
+  CHECK(guest_load_order(early, "/system/lib64/libearly.so") == 0);
+  CHECK(guest_load_order(early, "/apex/com.android.runtime/lib64/bionic/libc.so") == 0);
+  CHECK(guest_load_order(early, "/data/app/app/lib/arm64/libearly.so") == 1);
+  CHECK(guest_load_order(later, "/data/app/app/lib/arm64/liblater.so") == 2);
+  CHECK(guest_load_order(unloaded, "/data/app/app/lib/arm64/libunloaded.so") == UINT64_MAX);
+}

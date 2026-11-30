@@ -629,6 +629,15 @@ TEST_CASE("Steam's live add replaces a shortcut whose program is gone and never 
   auto result = sync(g.root, exe, {}, games, [] { return true; }, &live);
   CHECK(result.pending);
   CHECK_FALSE(fs::exists(refusing.sentinel));
+  // A Steam that took it without saving its shortcuts (the Steam Frame's game
+  // mode): later launcher starts do not hand it again, each adding a copy.
+  REQUIRE(refusing.urls.size() == 1);
+  live.tried.clear();
+  CHECK(sync(g.root, exe, {}, games, [] { return true; }, &live).pending);
+  CHECK(refusing.urls.size() == 1);
+  // Steam closed: the sync writes the shortcut, and the game is no longer held back.
+  CHECK_FALSE(sync(g.root, exe, {}, games, [] { return false; }).pending);
+  CHECK_FALSE(fs::exists(g.root / "data" / "steam-shortcuts" / "com.example.one.handed"));
 }
 #ifndef _WIN32
 TEST_CASE("Desktop entries for Steam quote their Exec line and URL as the specifications ask") {

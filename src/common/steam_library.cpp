@@ -233,6 +233,11 @@ std::string unquoted(std::string value) {
 // The desktop entries Steam's live add makes shortcuts of (LiveAdd).
 fs::path entry_folder() { return paths::data_dir() / "steam-shortcuts"; }
 fs::path entry_file(std::string_view package) { return entry_folder() / paths::from_utf8(std::string(package) + ".desktop"); }
+// Left when a game went to Steam's live add: Steam may take it without saving
+// its shortcuts while it runs (the Steam Frame's game mode), and handing it
+// again at each launcher start added one more copy each time. It stays until
+// Steam lists the game or a sync writes Steam's shortcuts after Steam closed.
+fs::path handed_file(std::string_view package) { return entry_folder() / paths::from_utf8(std::string(package) + ".handed"); }
 // The package of a shortcut Steam made from one of those entries: Steam keeps
 // the entry's path (ShortcutPath; Heroic matches the same way).
 std::string entry_package(const Vdf &entry) {
@@ -768,6 +773,8 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
       if (!paths::safe_launch_target(g.package) || live.tried.contains(g.package)) continue;
       if (!live.steam_running || !live.steam_running()) return;
       if (auto found = before.find(g.package); found != before.end() && found->second.works) {
+        std::error_code ec;
+        fs::remove(handed_file(g.package), ec);
         // Grid images may change while Steam runs, as for the games added
         // below: a portrait an earlier sync made that a new one replaces
         // (replaced_art) is replaced now. A file that cannot be is left.
@@ -783,11 +790,16 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
         continue;
       }
       live.tried.insert(g.package);
+      if (std::error_code ec; fs::exists(handed_file(g.package), ec)) {
+        log::info("steam", "{} went to Steam earlier and Steam has not saved it yet; it is not added again.", g.name);
+        continue;
+      }
       fs::create_directories(entry_folder());
       const auto entry = entry_file(g.package);
       paths::atomic_write(entry, desktop_entry(executable, g));
       paths::atomic_write(live.sentinel, "");
       const bool handed = live.open(add_game_url(entry));
+      if (handed) paths::atomic_write(handed_file(g.package), "");
       Listed listed;
       const auto deadline = std::chrono::steady_clock::now() + live.wait;
       while (handed && std::chrono::steady_clock::now() < deadline) {
@@ -810,6 +822,7 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
         return;
       }
       log::info("steam", "Steam added {} while running.", g.name);
+      fs::remove(handed_file(g.package), ec);
       for (auto kind : {"portrait", "hero", "logo", "header", "icon"}) {
         const auto destination = config / "grid" / artwork_name(listed.id, kind);
         safe_target(config, destination);
@@ -1020,6 +1033,13 @@ Result sync(const fs::path &root, const fs::path &executable,
   for (const auto &package : adopted) {
     std::error_code ec;
     fs::remove(entry_file(package), ec);
+  }
+  // Steam was closed and saved what it took while it ran; the games it lacks
+  // may go to its live add again.
+  {
+    std::error_code ec;
+    for (const auto &f : fs::directory_iterator(entry_folder(), ec))
+      if (f.path().extension() == ".handed") fs::remove(f.path(), ec);
   }
   return {false, packages.size()};
 }

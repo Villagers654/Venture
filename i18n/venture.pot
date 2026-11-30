@@ -13,7 +13,7 @@ msgstr ""
 "Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
 
 #: src/launcher/app.cpp:222
-#: src/launcher/core.cpp:2508
+#: src/launcher/core.cpp:2509
 msgid "Meta's sign-in window could not open. Sign in manually below."
 msgstr ""
 
@@ -45,17 +45,17 @@ msgstr ""
 msgid "All files"
 msgstr ""
 
-#: src/launcher/app.cpp:798
+#: src/launcher/app.cpp:802
 msgid "The requested package is not installed."
 msgstr ""
 
 #. {0} is the download's size in megabytes.
-#: src/launcher/app.cpp:806
+#: src/launcher/app.cpp:810
 #, python-brace-format
 msgid "This game needs Venture's Android 2D support, a one-time {0} MB download. Play it once from Venture to download it."
 msgstr ""
 
-#: src/launcher/app.cpp:988
+#: src/launcher/app.cpp:992
 msgid "Venture could not start. Check graphics drivers and access to the application data folder."
 msgstr ""
 
@@ -151,8 +151,8 @@ msgid "Unknown option {0}."
 msgstr ""
 
 #: src/launcher/cli.cpp:1267
-#: src/launcher/core.cpp:2445
-#: src/launcher/core.cpp:2529
+#: src/launcher/core.cpp:2446
+#: src/launcher/core.cpp:2530
 msgid "Sign-in cancelled."
 msgstr ""
 
@@ -170,418 +170,425 @@ msgstr ""
 msgid "See: venture-cli --help"
 msgstr ""
 
-#: src/launcher/core.cpp:49
+#: src/launcher/core.cpp:50
 msgid "Unexpected response data. Refresh and try again."
 msgstr ""
 
-#: src/launcher/core.cpp:51
+#: src/launcher/core.cpp:52
 msgid "Could not access local files. Check the selected folder and permissions."
 msgstr ""
 
-#: src/launcher/core.cpp:56
+#: src/launcher/core.cpp:57
 msgid "An unexpected operation failed. Try again."
 msgstr ""
 
-#: src/launcher/core.cpp:128
+#: src/launcher/core.cpp:129
 msgid "Legacy account mode: connect to Meta to finish account migration. Your original credentials are retained."
 msgstr ""
 
-#: src/launcher/core.cpp:134
+#: src/launcher/core.cpp:135
 msgid "Save migration found conflicts; both copies were retained. Review the account migration status."
 msgstr ""
 
-#: src/launcher/core.cpp:138
+#: src/launcher/core.cpp:139
 msgid "Some saves are busy; migration will retry on the next start."
 msgstr ""
 
-#: src/launcher/core.cpp:140
+#: src/launcher/core.cpp:141
 msgid "Account and saves migrated. Older Venture builds will show signed out."
 msgstr ""
 
-#: src/launcher/core.cpp:252
+#: src/launcher/core.cpp:253
 msgid "Close this game before uninstalling it."
 msgstr ""
 
-#: src/launcher/core.cpp:333
+#: src/launcher/core.cpp:334
 msgid "Settings saved."
 msgstr ""
 
-#: src/launcher/core.cpp:723
+#: src/launcher/core.cpp:724
 msgid "Invalid store link."
 msgstr ""
 
-#: src/launcher/core.cpp:730
+#: src/launcher/core.cpp:731
 msgid "Wait for this game's download to finish."
 msgstr ""
 
-#: src/launcher/core.cpp:758
+#: src/launcher/core.cpp:759
 msgid "Only imported games can be linked to a store page."
 msgstr ""
 
-#: src/launcher/core.cpp:763
+#: src/launcher/core.cpp:764
 msgid "Paste the game's Meta store link, like meta.com/experiences/1234567890123456, or its ID."
 msgstr ""
 
-#: src/launcher/core.cpp:767
+#: src/launcher/core.cpp:768
 msgid "Store pages can't be checked in offline mode."
 msgstr ""
 
-#: src/launcher/core.cpp:843
+#: src/launcher/core.cpp:844
 msgid "Sign out an account before adding another (maximum four)."
 msgstr ""
 
-#: src/launcher/core.cpp:849
+#: src/launcher/core.cpp:850
 msgid "Reconnect this account before switching."
 msgstr ""
 
-#: src/launcher/core.cpp:871
-#: src/launcher/core.cpp:898
+#: src/launcher/core.cpp:872
+#: src/launcher/core.cpp:899
 msgid "Invalid account key."
 msgstr ""
 
-#: src/launcher/core.cpp:893
+#: src/launcher/core.cpp:894
 msgid "Account signed out. Its installed games and saves remain on this device."
 msgstr ""
 
-#: src/launcher/core.cpp:902
+#: src/launcher/core.cpp:903
 msgid "Close running games before removing an account."
 msgstr ""
 
-#: src/launcher/core.cpp:1089
+#: src/launcher/core.cpp:1090
 msgid "Paste the game's Meta store link, like meta.com/experiences/1234567890123456."
 msgstr ""
 
-#: src/launcher/core.cpp:1104
+#: src/launcher/core.cpp:1105
 msgid "Meta says this account does not own that game."
 msgstr ""
 
-#: src/launcher/core.cpp:1106
-#: src/launcher/core.cpp:1154
+#: src/launcher/core.cpp:1107
+#: src/launcher/core.cpp:1155
 msgid "Meta returned a different account. Sign out and reconnect."
 msgstr ""
 
 #. {0} is the game's name, just added to the library from its store link.
-#: src/launcher/core.cpp:1112
+#: src/launcher/core.cpp:1113
 #, python-brace-format
 msgid "{0} is in your library."
 msgstr ""
 
-#: src/launcher/core.cpp:1129
+#: src/launcher/core.cpp:1130
 msgid "Offline mode. Restart without --offline to connect to Meta."
 msgstr ""
 
-#: src/launcher/core.cpp:1247
+#: src/launcher/core.cpp:1248
 msgid "Sign-in needs a connection. Restart without --offline."
 msgstr ""
 
-#: src/launcher/core.cpp:1254
+#: src/launcher/core.cpp:1255
 msgid "Opening secure Meta sign-in..."
 msgstr ""
 
-#: src/launcher/core.cpp:1280
-#: src/launcher/core.cpp:2512
+#: src/launcher/core.cpp:1281
+#: src/launcher/core.cpp:2513
 msgid "Meta's sign-in opened in your browser. Sign in there; the steps are below."
 msgstr ""
 
-#: src/launcher/core.cpp:1283
+#: src/launcher/core.cpp:1284
 msgid "Open the sign-in link below in a browser."
 msgstr ""
 
-#: src/launcher/core.cpp:1289
+#: src/launcher/core.cpp:1290
 msgid "Complete sign-in in the Meta window."
 msgstr ""
 
-#: src/launcher/core.cpp:1289
+#: src/launcher/core.cpp:1290
 msgid "Waiting for the sign-in address."
 msgstr ""
 
-#: src/launcher/core.cpp:1325
+#: src/launcher/core.cpp:1326
 msgid "Signed out. Installed games remain on this device."
 msgstr ""
 
-#: src/launcher/core.cpp:1329
-#: src/launcher/core.cpp:1389
+#: src/launcher/core.cpp:1330
+#: src/launcher/core.cpp:1390
 msgid "Downloads are unavailable in offline mode."
 msgstr ""
 
-#: src/launcher/core.cpp:1331
+#: src/launcher/core.cpp:1332
 msgid "Sign in to install or update this game."
 msgstr ""
 
-#: src/launcher/core.cpp:1335
-#: src/launcher/core.cpp:1404
+#: src/launcher/core.cpp:1336
+#: src/launcher/core.cpp:1405
 msgid "Choose an absolute folder to install to."
 msgstr ""
 
-#: src/launcher/core.cpp:1391
+#: src/launcher/core.cpp:1392
 msgid "Only games from the Meta store have other versions."
 msgstr ""
 
-#: src/launcher/core.cpp:1397
-#: src/launcher/core.cpp:1467
+#: src/launcher/core.cpp:1398
+#: src/launcher/core.cpp:1468
 msgid "Reconnect the owning account before installing."
 msgstr ""
 
-#: src/launcher/core.cpp:1401
+#: src/launcher/core.cpp:1402
 msgid "Sign in to install this game."
 msgstr ""
 
-#: src/launcher/core.cpp:1490
+#: src/launcher/core.cpp:1491
 msgid "Could not verify installed add-on files. Rescan to retry."
 msgstr ""
 
-#: src/launcher/core.cpp:1569
+#: src/launcher/core.cpp:1570
 msgid "Sign in to install add-ons."
 msgstr ""
 
-#: src/launcher/core.cpp:1572
+#: src/launcher/core.cpp:1573
 msgid "Install the base game before its add-ons."
 msgstr ""
 
-#: src/launcher/core.cpp:1577
-#: src/launcher/core.cpp:1721
+#: src/launcher/core.cpp:1578
+#: src/launcher/core.cpp:1722
 msgid "Refresh add-ons to confirm ownership before installing."
 msgstr ""
 
-#: src/launcher/core.cpp:1585
+#: src/launcher/core.cpp:1586
 msgid "Installed game was not found."
 msgstr ""
 
-#: src/launcher/core.cpp:1588
+#: src/launcher/core.cpp:1589
 msgid "Close this game before removing an add-on."
 msgstr ""
 
-#: src/launcher/core.cpp:1600
+#: src/launcher/core.cpp:1601
 msgid "This game's saves are in use: another save import or export is still running, or the game is open in another Venture window."
 msgstr ""
 
-#: src/launcher/core.cpp:1606
+#: src/launcher/core.cpp:1607
 msgid "Install this game before importing its save data."
 msgstr ""
 
-#: src/launcher/core.cpp:1607
+#: src/launcher/core.cpp:1608
 msgid "Save data imports go to the game's own install."
 msgstr ""
 
-#: src/launcher/core.cpp:1611
+#: src/launcher/core.cpp:1612
 msgid "Close this game before importing its save data."
 msgstr ""
 
 #. {0} is the game's Android package name (com.studio.game); Android/data/{0} is a folder on the headset.
-#: src/launcher/core.cpp:1621
+#: src/launcher/core.cpp:1622
 #, python-brace-format
 msgid "No save data for {0} was found there. Pick a copy of the game's Android/data/{0} folder, or of its files folder."
 msgstr ""
 
-#: src/launcher/core.cpp:1626
-#: src/launcher/core.cpp:1656
+#: src/launcher/core.cpp:1627
+#: src/launcher/core.cpp:1657
 msgid "adb was not found. Install Android platform-tools, or set adb's location in Settings."
 msgstr ""
 
-#: src/launcher/core.cpp:1636
+#: src/launcher/core.cpp:1637
 #: src/launcher/import.cpp:59
 msgid "No headset found. Connect it with a USB cable (or turn on Wi-Fi debugging) and enable developer mode in the Meta Horizon app."
 msgstr ""
 
-#: src/launcher/core.cpp:1645
+#: src/launcher/core.cpp:1646
 msgid "Install this game before sending its save data."
 msgstr ""
 
-#: src/launcher/core.cpp:1646
+#: src/launcher/core.cpp:1647
 msgid "Save data exports come from the game's own install."
 msgstr ""
 
-#: src/launcher/core.cpp:1650
+#: src/launcher/core.cpp:1651
 msgid "Close this game before sending its save data."
 msgstr ""
 
-#: src/launcher/core.cpp:1663
+#: src/launcher/core.cpp:1664
 msgid "Sending save data to the headset..."
 msgstr ""
 
 #. Notice after a game's saves were sent to the headset; the sentences below may follow it.
-#: src/launcher/core.cpp:1670
+#: src/launcher/core.cpp:1671
 #, python-brace-format
 msgid "Sent {0} save file to the headset."
 msgid_plural "Sent {0} save files to the headset."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1672
+#: src/launcher/core.cpp:1673
 #, python-brace-format
 msgid "{0} file the headset would not back up was left unchanged (see the log)."
 msgid_plural "{0} files the headset would not back up were left unchanged (see the log)."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1676
+#: src/launcher/core.cpp:1677
 #, python-brace-format
 msgid "Removed {0} file from the headset that Venture's copy doesn't have."
 msgid_plural "Removed {0} files from the headset that Venture's copy doesn't have."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1679
+#: src/launcher/core.cpp:1680
 msgid "The headset's previous saves are kept in a backup."
 msgstr ""
 
-#: src/launcher/core.cpp:1681
+#: src/launcher/core.cpp:1682
 msgid "Settings and saves the game keeps in private storage stay as they are on the headset."
 msgstr ""
 
-#: src/launcher/core.cpp:1695
+#: src/launcher/core.cpp:1696
 msgid "Importing save data..."
 msgstr ""
 
 #. Notice after a game's saves were imported; the sentences below may follow it.
-#: src/launcher/core.cpp:1702
+#: src/launcher/core.cpp:1703
 #, python-brace-format
 msgid "Imported {0} save file."
 msgid_plural "Imported {0} save files."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1704
+#: src/launcher/core.cpp:1705
 #, python-brace-format
 msgid "{0} file the headset would not send was skipped (see the log)."
 msgid_plural "{0} files the headset would not send were skipped (see the log)."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1707
+#: src/launcher/core.cpp:1708
 msgid "The save data it replaced is kept in a backup."
 msgstr ""
 
-#: src/launcher/core.cpp:1813
+#: src/launcher/core.cpp:1814
 msgid "Reconnect that account before playing, or choose another."
 msgstr ""
 
 #. {0} is an expansion (OBB) file name, {1} the game's Android package name.
-#: src/launcher/core.cpp:1823
-#: src/launcher/core.cpp:2580
+#: src/launcher/core.cpp:1824
+#: src/launcher/core.cpp:2581
 #, python-brace-format
 msgid "Its install lacks the expansion file {0}. Import the game again together with that file (it is in Android/obb/{1} on the headset)."
 msgstr ""
 
 #. {0} is an expansion (OBB) file name.
-#: src/launcher/core.cpp:1828
+#: src/launcher/core.cpp:1829
 #, python-brace-format
 msgid "This game is not completely installed: its expansion file {0} is missing. Resume its download first."
 msgstr ""
 
-#: src/launcher/core.cpp:1833
+#: src/launcher/core.cpp:1834
 msgid "This game is not completely installed. Resume its download first."
 msgstr ""
 
-#: src/launcher/core.cpp:1839
+#: src/launcher/core.cpp:1840
 msgid "This game is already starting."
 msgstr ""
 
-#: src/launcher/core.cpp:1841
+#: src/launcher/core.cpp:1842
 msgid "Preparing the game for this headset…"
 msgstr ""
 
-#: src/launcher/core.cpp:1893
+#: src/launcher/core.cpp:1894
 msgid "This game is already running or starting."
 msgstr ""
 
-#: src/launcher/core.cpp:1897
+#: src/launcher/core.cpp:1898
 msgid "Another version of this game is starting."
 msgstr ""
 
-#: src/launcher/core.cpp:1900
+#: src/launcher/core.cpp:1901
 msgid "Another version of this game is running. Quit it first."
 msgstr ""
 
-#: src/launcher/core.cpp:1908
+#: src/launcher/core.cpp:1909
 msgid "This game is already running in another Venture launcher."
 msgstr ""
 
-#: src/launcher/core.cpp:1920
+#: src/launcher/core.cpp:1921
 msgid "Preparing application credentials..."
 msgstr ""
 
-#: src/launcher/core.cpp:1921
+#: src/launcher/core.cpp:1922
 msgid "Updating the installation manifest from Meta..."
 msgstr ""
 
-#: src/launcher/core.cpp:1972
+#: src/launcher/core.cpp:1973
 msgid "Game launch cancelled."
 msgstr ""
 
-#: src/launcher/core.cpp:1985
+#: src/launcher/core.cpp:1986
 msgid "Account changed while the game was starting. Try again."
 msgstr ""
 
-#: src/launcher/core.cpp:1991
+#: src/launcher/core.cpp:1992
 msgid "The library folders changed while the game was starting. Try again."
 msgstr ""
 
-#: src/launcher/core.cpp:1995
+#: src/launcher/core.cpp:1996
 msgid "Wait for this game's downloads to finish, then play again."
 msgstr ""
 
-#: src/launcher/core.cpp:2352
+#: src/launcher/core.cpp:2353
 msgid "Steam started Venture and would close it on quitting, before Venture could add the games. Quit Steam yourself (or switch to Desktop Mode) and start Venture from the desktop to add them."
 msgstr ""
 
-#: src/launcher/core.cpp:2371
+#: src/launcher/core.cpp:2372
 msgid "Verifying your Quest account..."
 msgstr ""
 
-#: src/launcher/core.cpp:2399
+#: src/launcher/core.cpp:2400
 msgid "Meta did not return a numeric account identity. Sign-in was not saved."
 msgstr ""
 
-#: src/launcher/core.cpp:2412
+#: src/launcher/core.cpp:2413
 msgid "Existing local saves were attached to your first account."
 msgstr ""
 
-#: src/launcher/core.cpp:2452
+#: src/launcher/core.cpp:2453
 msgid "That has no oculus:// address. Copy the whole console message or the address itself."
 msgstr ""
 
-#: src/launcher/core.cpp:2454
+#: src/launcher/core.cpp:2455
 msgid "That address is from an earlier sign-in. Copy the one Meta gave for this sign-in."
 msgstr ""
 
-#: src/launcher/core.cpp:2499
+#: src/launcher/core.cpp:2500
 msgid "Meta sign-in is ready."
 msgstr ""
 
 #. A game closed on its own; {0} is its name, {1} why (a sentence such as "It needs a Meta account...").
-#: src/launcher/core.cpp:2584
-#: src/launcher/core.cpp:2590
-#: src/launcher/core.cpp:2596
-#: src/launcher/core.cpp:2602
-#: src/launcher/core.cpp:2607
+#: src/launcher/core.cpp:2585
+#: src/launcher/core.cpp:2591
+#: src/launcher/core.cpp:2597
+#: src/launcher/core.cpp:2603
+#: src/launcher/core.cpp:2608
+#: src/launcher/core.cpp:2629
 #, python-brace-format
 msgid "{0} closed: {1}"
 msgstr ""
 
 #. Why a game closed, on its card in the library. "Sign in" is the sidebar's button.
-#: src/launcher/core.cpp:2588
+#: src/launcher/core.cpp:2589
 msgid "It needs a Meta account. Use Sign in at the bottom left with the account that owns it, then start it again."
 msgstr ""
 
 #. Why a game closed, on its card in the library.
-#: src/launcher/core.cpp:2594
+#: src/launcher/core.cpp:2595
 msgid "Meta says the signed-in account does not own it, and the game closed. Sign in with the account that bought it, then start it again."
 msgstr ""
 
 #. Why a game closed, on its card in the library.
-#: src/launcher/core.cpp:2600
+#: src/launcher/core.cpp:2601
 msgid "It requires Meta device attestation, which only a real Quest headset can provide, so it cannot run in Venture."
 msgstr ""
 
 #. Why a game closed, on its card in the library; {0} is the game's own message, as it wrote it.
-#: src/launcher/core.cpp:2606
+#: src/launcher/core.cpp:2607
 #, python-brace-format
 msgid "It showed the message \"{0}\" and then quit."
 msgstr ""
 
+#. Why a game closed, on its card in the library. {0} is an OpenXR layer's name (such as XR_APILAYER_FREDEMMOTT_d3d11_metrics), {1} the folder of its files, which names the program.
+#: src/launcher/core.cpp:2625
+#, python-brace-format
+msgid "It crashed inside the OpenXR layer {0}, which another program installed on this PC (its files are in {1}). Venture cannot fix a crash inside another program's layer: update or uninstall that program, then start the game again."
+msgstr ""
+
 #. {0} is the game's name. "Import save data" is the item in the game's menu.
-#: src/launcher/core.cpp:2631
+#: src/launcher/core.cpp:2649
 #, python-brace-format
 msgid "{0} is installed with the saves already on this PC. To use the headset's saves instead, choose Import save data in its menu."
 msgstr ""

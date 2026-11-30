@@ -32,6 +32,7 @@ struct SyntheticModule {
   std::string path;
   GuestAddr load_bias, phdr;
   std::uint16_t phnum;
+  std::uint64_t order = 0;  // guest_load_order
 };
 std::vector<SyntheticModule> synthetic_modules();
 // A guest-readable module name owned by the linker for the process lifetime.

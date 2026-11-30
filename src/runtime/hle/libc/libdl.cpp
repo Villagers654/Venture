@@ -135,13 +135,17 @@ int iterate_fn(CallContext& c, GuestAddr callback, GuestAddr data) {
     std::uint64_t modid;
     std::int64_t offset;
     std::string name;
+    std::uint64_t order;
   };
   std::vector<Image> images;
-    for (const auto& image : process_image::synthetic_modules())
-      images.push_back({image.load_bias, image.phdr, image.phnum, 0, 0, image.path});
+  for (const auto& image : process_image::synthetic_modules())
+    images.push_back({image.load_bias, image.phdr, image.phnum, 0, 0, image.path, image.order});
   Linker::get().for_each_image([&](const Library& l) {
-    images.push_back({l.load_bias, l.phdr, l.phnum, l.tls_module_id, l.tls_offset, l.path()});
+    images.push_back({l.load_bias, l.phdr, l.phnum, l.tls_module_id, l.tls_offset, l.path(), guest_load_order(l, l.path())});
   });
+  // Bionic's solist order: system objects, then app objects as the guest loaded
+  // them (apps check which libraries came before their own, #198).
+  std::stable_sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.order < b.order; });
   if (images.empty()) return 0;
   // Bionic keeps the record on the stack and the name in the linker.
   const auto memory = AddressSpace::get().allocate(sizeof(PhdrInfo), kProtRead | kProtWrite, "[dl_phdr_info]");

@@ -12,6 +12,36 @@ public final class ViewTreeObserver {
   public interface OnTouchModeChangeListener {
     void onTouchModeChanged(boolean isInTouchMode);
   }
+  // AOSP's other listener kinds. Lumenoir's Compose views register scroll and
+  // focus listeners at start (GitHub #196); Venture keeps them and never
+  // scrolls or moves focus on its own.
+  public interface OnScrollChangedListener {
+    void onScrollChanged();
+  }
+  public interface OnGlobalFocusChangeListener {
+    void onGlobalFocusChanged(View oldFocus, View newFocus);
+  }
+  public interface OnWindowFocusChangeListener {
+    void onWindowFocusChanged(boolean hasFocus);
+  }
+  public interface OnWindowAttachListener {
+    void onWindowAttached();
+    void onWindowDetached();
+  }
+  private final java.util.List<Object> otherListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+  public void addOnScrollChangedListener(OnScrollChangedListener l) { otherListeners.add(l); }
+  public void removeOnScrollChangedListener(OnScrollChangedListener l) { otherListeners.remove(l); }
+  public void addOnGlobalFocusChangeListener(OnGlobalFocusChangeListener l) { otherListeners.add(l); }
+  public void removeOnGlobalFocusChangeListener(OnGlobalFocusChangeListener l) { otherListeners.remove(l); }
+  public void addOnWindowFocusChangeListener(OnWindowFocusChangeListener l) { otherListeners.add(l); }
+  public void removeOnWindowFocusChangeListener(OnWindowFocusChangeListener l) { otherListeners.remove(l); }
+  public void addOnWindowAttachListener(OnWindowAttachListener l) { otherListeners.add(l); }
+  public void removeOnWindowAttachListener(OnWindowAttachListener l) { otherListeners.remove(l); }
+  public void addOnTouchModeChangeListener(OnTouchModeChangeListener l) { otherListeners.add(l); }
+  public void removeOnTouchModeChangeListener(OnTouchModeChangeListener l) { otherListeners.remove(l); }
+  public final void dispatchOnScrollChanged() {
+    for (var l : otherListeners) if (l instanceof OnScrollChangedListener s) s.onScrollChanged();
+  }
   private final java.util.List<OnGlobalLayoutListener> listeners =
       new java.util.concurrent.CopyOnWriteArrayList<>();
   public void addOnGlobalLayoutListener(OnGlobalLayoutListener l) {

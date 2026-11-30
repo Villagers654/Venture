@@ -96,4 +96,125 @@ inline std::string flat_integer_varyings(std::string_view source, bool vertex) {
   result.append(source.substr(copied));
   return result;
 }
+// GLSL ES 3.00 section 3.4 requires #version on the first line; Quest's
+// Adreno compiler also accepts it after blank lines and ANGLE does not
+// (Skybox VR's player shaders start with a newline, #198). The version line
+// moves to the top and the blank lines follow it, so every later line keeps
+// its number in compile errors. Other sources are returned unchanged.
+inline std::string version_first_line(std::string_view source) {
+  std::size_t start = 0;
+  while (start < source.size() && (flat_varyings_detail::blank(source[start]) || source[start] == '\r' ||
+                                   source[start] == '\n'))
+    ++start;
+  const auto leading = source.substr(0, start);
+  if (leading.find('\n') == std::string_view::npos || source.substr(start, 8) != "#version")
+    return std::string(source);
+  auto end = source.find('\n', start);
+  if (end == std::string_view::npos) end = source.size();
+  std::string result(source.substr(start, end - start));
+  result += '\n';
+  // Keep only the leading line breaks: they hold the later lines' numbers.
+  for (const char c : leading)
+    if (c == '\n') result += '\n';
+  result.pop_back();  // The version line's own break replaces one of them.
+  if (end < source.size()) result.append(source.substr(end));
+  return result;
+}
+// Two more Adreno leniencies (Skybox VR's video shaders, #198), for a source
+// whose first line is #version:
+// - ESSL 3.00 section 3.5 puts #extension before any non-preprocessor token.
+//   Unconditional #extension lines found after code move up below #version,
+//   and a #line directive keeps the later lines' numbers.
+// - Explicit uniform locations (layout(location = N) uniform) are ESSL 3.10.
+//   With supports_310 (a 3.1 or later context), "#version 300 es" becomes
+//   "#version 310 es" when the source declares one.
+inline std::string adreno_glsl_leniencies(std::string_view source, bool supports_310) {
+  using flat_varyings_detail::blank;
+  auto trim = [](std::string_view line) {
+    while (!line.empty() && (blank(line.front()))) line.remove_prefix(1);
+    while (!line.empty() && (blank(line.back()) || line.back() == '\r')) line.remove_suffix(1);
+    return line;
+  };
+  if (!source.starts_with("#version")) return std::string(source);
+  auto first_end = source.find('\n');
+  if (first_end == std::string_view::npos) return std::string(source);
+  std::string version(source.substr(0, first_end));
+  const bool crlf = !version.empty() && version.back() == '\r';
+  if (crlf) version.pop_back();
+  std::string body, moved;
+  bool code = false, raise = false;
+  int depth = 0;
+  for (std::size_t line = first_end + 1; line <= source.size();) {
+    auto end = source.find('\n', line);
+    const bool last = end == std::string_view::npos;
+    if (last) end = source.size();
+    const auto text = source.substr(line, end - line);
+    const auto t = trim(text);
+    bool keep = true;
+    if (t.starts_with("#")) {
+      auto directive = trim(t.substr(1));
+      if (directive.starts_with("if")) ++depth;
+      else if (directive.starts_with("endif") && depth > 0) --depth;
+      else if (directive.starts_with("extension") && code && depth == 0) {
+        moved.append(t);
+        moved += crlf ? "\r\n" : "\n";
+        keep = false;
+      }
+    } else if (!t.empty() && !t.starts_with("//")) {
+      code = true;
+      if (t.starts_with("layout") && t.find("location") != std::string_view::npos) {
+        const auto close = t.find(')');
+        if (close != std::string_view::npos && trim(t.substr(close + 1)).starts_with("uniform")) raise = true;
+      }
+    }
+    if (!keep && text.ends_with('\r')) body += '\r';
+    else if (keep) body.append(text);
+    if (!last) body += '\n';
+    line = end + 1;
+  }
+  raise = raise && supports_310 && trim(version) == "#version 300 es";
+  if (moved.empty() && !raise) return std::string(source);
+  std::string result = raise ? std::string("#version 310 es") : version;
+  result += crlf ? "\r\n" : "\n";
+  if (!moved.empty()) {
+    result += moved;
+    result += crlf ? "#line 2\r\n" : "#line 2\n";
+  }
+  result += body;
+  return result;
+}
+// ESSL 1.00 and 3.00 section 4.5.3: fragment shaders have no default float
+// precision, and Adreno compiles them anyway (Skybox VR's subtitle and image
+// shaders, #198). A fragment source with no float precision statement gets
+// "precision highp float;" at the start of its first unconditional code line,
+// so every line keeps its number. Desktop GPUs run float at full precision
+// whatever the qualifier says. Other sources are returned unchanged.
+inline std::string default_float_precision(std::string_view source) {
+  using flat_varyings_detail::blank;
+  std::optional<std::size_t> insert;
+  int depth = 0;
+  for (std::size_t line = 0; line < source.size();) {
+    auto end = source.find('\n', line);
+    if (end == std::string_view::npos) end = source.size();
+    auto t = source.substr(line, end - line);
+    std::size_t indent = 0;
+    while (indent < t.size() && blank(t[indent])) ++indent;
+    t.remove_prefix(indent);
+    if (t.starts_with("precision") && t.find("float") != std::string_view::npos) return std::string(source);
+    if (t.starts_with("#")) {
+      auto directive = t.substr(1);
+      while (!directive.empty() && blank(directive.front())) directive.remove_prefix(1);
+      if (directive.starts_with("if")) ++depth;
+      else if (directive.starts_with("endif") && depth > 0) --depth;
+    } else if (!insert && depth == 0 && !t.empty() && t != "\r" && !t.starts_with("//") && !t.starts_with("/*")) {
+      insert = line + indent;
+    }
+    line = end + 1;
+  }
+  if (!insert) return std::string(source);
+  std::string result(source.substr(0, *insert));
+  result += "precision highp float; ";
+  result.append(source.substr(*insert));
+  return result;
+}
 }  // namespace venture::gfx

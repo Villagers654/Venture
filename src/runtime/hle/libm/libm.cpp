@@ -544,6 +544,10 @@ void register_libm(HleLibrary& lib) {
   bind(lib, "nexttowardf", nexttoward_impl<float>);
   bind<&isnan_impl<float>>(lib, "__isnanf");
   bind<&isnan_impl<double>>(lib, "__isnan");
+  // bionic's fpclassify.cpp names (CRIWARE's lip sync calls __isinff:
+  // Attack on Titan VR, GitHub #199).
+  bind<&isinf_impl<float>>(lib, "__isinff");
+  bind<&isinf_impl<double>>(lib, "__isinf");
   bind<&finite_impl<float>>(lib, "__isfinitef");
   bind<&finite_impl<double>>(lib, "__isfinite");
 #undef Q

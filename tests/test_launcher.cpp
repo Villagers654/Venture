@@ -1861,6 +1861,35 @@ TEST_CASE("the newest published Meta VR OS SDK is read from Maven and cached, ne
   library::cache_metavr_os_sdk(d.root, 207);
   CHECK(library::cached_metavr_os_sdk(d.root) == 209);
 }
+TEST_CASE("a crash inside a registered OpenXR layer names that layer") {
+  // Venture's crash reporter on both platforms; the last one counts.
+  const std::string tail =
+      "  12.0 1 E [runtime] Host exception 0xc0000005 at venture-runtime.exe+0x3de439 (thread 7)\n"
+      "  13.0 1 E [runtime] Host exception 0xc0000005 at XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll+0x31c54 "
+      "(thread 4908)\n"
+      "  13.0 1 E [host-stack]   #0 XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll+0x31c54\n";
+  CHECK(openxr_layers::crashed_module(tail) == "XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll");
+  CHECK(openxr_layers::crashed_module("Host exception 0xb at libfoo.so+0x1f (thread 3)") == "libfoo.so");
+  CHECK(openxr_layers::crashed_module("Host abort: assertion (thread 3)").empty());
+  CHECK(openxr_layers::crashed_module("no crash here").empty());
+
+  openxr_layers::Manifest metrics, other, bare;
+  metrics.name = "XR_APILAYER_FREDEMMOTT_d3d11_metrics";
+  metrics.library = std::filesystem::path("tools") / "XRFrameTools" / "lib" / "XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll";
+  other.name = "XR_APILAYER_OTHER";
+  other.library = std::filesystem::path("tools") / "other.dll";
+  const std::vector layers{bare, other, metrics};
+  const auto found = openxr_layers::layer_with_library("XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll", layers);
+  REQUIRE(found);
+  CHECK(found->name == metrics.name);
+#ifdef _WIN32
+  // Windows file names ignore case.
+  CHECK(openxr_layers::layer_with_library("xr_apilayer_fredemmott_d3d11_metrics64.DLL", layers));
+#endif
+  // Venture's own module, or no module, is no layer's.
+  CHECK_FALSE(openxr_layers::layer_with_library("venture-runtime.exe", layers));
+  CHECK_FALSE(openxr_layers::layer_with_library("", layers));
+}
 TEST_CASE("the chosen VR runtime reaches the game as XR_RUNTIME_JSON while it is installed") {
   Directory d;
   auto settings = library::Settings::defaults(d.root);

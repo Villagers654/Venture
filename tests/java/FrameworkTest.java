@@ -1417,6 +1417,8 @@ public final class FrameworkTest {
       check(allStats && memoryInfo.getMemoryStat("summary.native-heap").equals("4096") && memoryInfo.getMemoryStat("summary.system").equals("1024")
           && memoryInfo.getMemoryStat("summary.total-pss").equals("5120") && memoryInfo.getMemoryStat("summary.unknown") == null,
           "memory info has every AOSP summary stat");
+      check(memoryInfo.getTotalPrivateDirty() == 4096 && memoryInfo.getTotalSharedDirty() == 0,
+          "unshared resident pages are the private dirty total");
       var audioManager = new android.media.AudioManager();
       check("48000".equals(audioManager.getProperty(android.media.AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE))
           && "240".equals(audioManager.getProperty(android.media.AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)),
@@ -1562,6 +1564,24 @@ public final class FrameworkTest {
     canvas.drawRect(0, 12, 2, 14, paint);
     canvas.setMatrix(null);
     check(target.getPixel(3, 26) == 0xffffffff, "Canvas.setMatrix scales drawing");
+    var fit = new android.graphics.Matrix();
+    var mapped = new android.graphics.RectF(0, 0, 100, 50);
+    check(fit.setRectToRect(new android.graphics.RectF(0, 0, 100, 50), new android.graphics.RectF(0, 0, 200, 200),
+              android.graphics.Matrix.ScaleToFit.CENTER) && fit.mapRect(mapped)
+              && mapped.left == 0 && mapped.top == 50 && mapped.right == 200 && mapped.bottom == 150,
+          "Matrix.setRectToRect CENTER keeps the aspect ratio and centres");
+    fit.setRectToRect(new android.graphics.RectF(0, 0, 100, 50), new android.graphics.RectF(10, 10, 210, 210),
+        android.graphics.Matrix.ScaleToFit.FILL);
+    mapped.set(0, 0, 100, 50);
+    fit.mapRect(mapped);
+    var undo = new android.graphics.Matrix();
+    var back = new android.graphics.RectF();
+    check(mapped.left == 10 && mapped.bottom == 210 && fit.invert(undo) && undo.mapRect(back, mapped)
+              && Math.abs(back.right - 100) < 1e-3 && Math.abs(back.bottom - 50) < 1e-3,
+          "Matrix FILL, mapRect and invert");
+    check(!fit.setRectToRect(new android.graphics.RectF(), new android.graphics.RectF(0, 0, 1, 1),
+              android.graphics.Matrix.ScaleToFit.START) && fit.isIdentity(),
+          "Matrix.setRectToRect from an empty rectangle resets and fails");
     canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
     check(target.getPixel(4, 4) == 0 && target.getPixel(28, 20) == 0, "PorterDuff CLEAR clears the bitmap");
     paint.setTextSize(24);
@@ -1751,6 +1771,12 @@ public final class FrameworkTest {
     shaded.setBounds(0, 0, 7, 9);
     check(factorySize[0] == 7 && factorySize[1] == 9 && shaded.getPaint().getShader() == shader,
         "a ShaderFactory supplies the paint shader on resize");
+    var tiles = new android.graphics.BitmapShader(android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888),
+        android.graphics.Shader.TileMode.REPEAT, android.graphics.Shader.TileMode.CLAMP);
+    tiles.setFilterMode(android.graphics.BitmapShader.FILTER_MODE_LINEAR);
+    check(new android.graphics.Paint().setShader(tiles) == tiles &&
+        tiles.getFilterMode() == android.graphics.BitmapShader.FILTER_MODE_LINEAR,
+        "a BitmapShader is a paint shader");
 
     var tinted = new android.graphics.drawable.ShapeDrawable(new android.graphics.drawable.shapes.OvalShape());
     tinted.setTint(0xff00ff00);
@@ -2686,6 +2712,14 @@ public final class FrameworkTest {
         && micPackages.checkPermission("android.permission.RECORD_AUDIO", "other.package") == -1
         && micPackages.checkPermission("android.permission.CAMERA", "test.mic") == -1,
         "the permission dialog grants the microphone, not the camera");
+    // WRITE_EXTERNAL_STORAGE implies READ_EXTERNAL_STORAGE (Android split permission, #198).
+    var storageManifest = manifestNode("manifest", "package", "test.storage");
+    storageManifest.children.add(manifestNode("uses-permission", "name", "android.permission.WRITE_EXTERNAL_STORAGE"));
+    storageManifest.children.add(manifestNode("application"));
+    var storagePackages = new android.content.pm.PackageManager(new PackageModel(storageManifest));
+    check(storagePackages.checkPermission("android.permission.READ_EXTERNAL_STORAGE", "test.storage") == 0
+        && micPackages.checkPermission("android.permission.READ_EXTERNAL_STORAGE", "test.mic") == -1,
+        "declaring storage write also grants storage read");
     var undeclaredMic = new PackageModel(manifest);
     undeclaredMic.info.applicationInfo.targetSdkVersion = 32;
     com.venture.runtime.RuntimePermissions.request(undeclaredMic, new String[] {"android.permission.RECORD_AUDIO"});

@@ -77,7 +77,7 @@ jobs:
         run: |
           {
             echo "IMAGE_KEY=linux-image-${{ hashFiles('tools/linux-baseline/Containerfile') }}"
-            echo "DEPS_KEY=linux-deps-${{ hashFiles('tools/linux-baseline/Containerfile', 'tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**', 'tools/angle/**') }}"
+            echo "DEPS_KEY=linux-deps-${{ hashFiles('tools/linux-baseline/Containerfile', 'tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**', 'tools/angle/**', 'third_party/angle-patches/**') }}"
             echo "FETCH_KEY=linux-fetch-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt', 'third_party/**/CMakeLists.txt') }}"
             echo "CACHE_ARGS=-DVENTURE_AGENT_CACHE=ON -DVENTURE_AGENT_CACHE_ROOT=$RUNNER_TEMP -DVENTURE_CCACHE_MAX_SIZE=3GiB -DVENTURE_PROBE_CACHE_ROOT=$RUNNER_TEMP/ccache/probes"
           } >> "$GITHUB_ENV"

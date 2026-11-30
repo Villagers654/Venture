@@ -65,6 +65,11 @@ public final class PackageModel {
         features.add(feature);
       }
     info.reqFeatures = features.isEmpty() ? null : features.toArray(android.content.pm.FeatureInfo[] ::new);
+    // Android's split permission (platform.xml <split-permission>, no target SDK limit): an app
+    // that declares WRITE_EXTERNAL_STORAGE also holds READ_EXTERNAL_STORAGE. Skybox VR declares
+    // only WRITE, requests READ, and quit on the denial (#198).
+    if (permissions.contains("android.permission.WRITE_EXTERNAL_STORAGE"))
+      permissions.add("android.permission.READ_EXTERNAL_STORAGE");
     BinaryResources.Node application = manifest.child("application");
     if (application == null)
       throw new IllegalArgumentException("Manifest has no application");

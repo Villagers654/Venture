@@ -16,7 +16,16 @@ public final class Debug {
   // The Climb reads them at start and stops on a missing one.
   public static class MemoryInfo {
     public int dalvikPss, nativePss, otherPss;
+    // Unshared resident pages are private dirty; shared ones are not split
+    // into dirty and clean (Skybox VR's memory monitor reads the totals).
+    public int dalvikPrivateDirty, nativePrivateDirty, otherPrivateDirty;
+    public int dalvikSharedDirty, nativeSharedDirty, otherSharedDirty;
     public int getTotalPss() { return dalvikPss + nativePss + otherPss; }
+    public int getTotalPrivateDirty() { return dalvikPrivateDirty + nativePrivateDirty + otherPrivateDirty; }
+    public int getTotalSharedDirty() { return dalvikSharedDirty + nativeSharedDirty + otherSharedDirty; }
+    public int getTotalPrivateClean() { return 0; }
+    public int getTotalSharedClean() { return 0; }
+    public int getTotalSwappablePss() { return 0; }
     public int getTotalSwappedOutPss() { return 0; }
     public int getSummaryJavaHeap() { return dalvikPss; }
     public int getSummaryNativeHeap() { return nativePss; }
@@ -69,6 +78,7 @@ public final class Debug {
     out.dalvikPss = 0;
     out.nativePss = Math.toIntExact(residency[0]);
     out.otherPss = Math.toIntExact(residency[1]);
+    out.nativePrivateDirty = out.nativePss;
   }
   // ViewDebug and the input connection's debug logging.
   public static long getInstanceCount(Class<?> type) {

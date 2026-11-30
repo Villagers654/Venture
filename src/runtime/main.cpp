@@ -754,7 +754,7 @@ int main(int argc, char** argv) {
     // ordinary JNI libraries still load RTLD_LOCAL. Never use host C++ objects.
     if (std::filesystem::is_regular_file(venture::process_config().native_lib_dir / "libc++_shared.so")) {
       venture::log::info("launch", "Loading guest C++ runtime into the process scope");
-      if (!venture::Linker::get().open("libc++_shared.so", venture::kRtldNow | venture::kRtldGlobal | venture::kRtldNoDelete, nullptr))
+      if (!venture::Linker::get().preload("libc++_shared.so", venture::kRtldNow | venture::kRtldGlobal | venture::kRtldNoDelete))
         throw std::runtime_error(venture::Linker::get().take_error());
     }
     if (!boot_native) {

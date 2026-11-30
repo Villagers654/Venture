@@ -17,6 +17,7 @@
 #include "common/http/client.h"
 #include "common/library/import.h"
 #include "common/log.h"
+#include "common/openxr_layers.h"
 #include "common/process.h"
 #include "common/saves_migration.h"
 #include "hle/ovrplatform/broker.h"
@@ -2607,11 +2608,28 @@ void Core::tick() {
           error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
         } else if (*r.exit != 0) {
           // A runtime that failed before opening its log still wrote stderr.
-          r.failure = library::runtime_failure(
-              r.tail.empty() ? tail_log(r.console) : r.tail, *r.exit);
+          const auto tail = r.tail.empty() ? tail_log(r.console) : r.tail;
+          r.failure = library::runtime_failure(tail, *r.exit);
           auto entry = game(id);
-          error(std::format("{} stopped: {}", entry ? entry->name : id,
-                            r.failure));
+          // A crash inside an implicit OpenXR layer another program registered
+          // (XRFrameTools' D3D11 layer in every Vulkan game): Venture cannot fix
+          // it, so the player learns which layer and where its files are.
+          if (const auto layer = openxr_layers::crashed_layer(tail)) {
+            const auto name = layer->name.empty() ? paths::utf8(layer->library.filename()) : layer->name;
+            const auto folder = layer->library.has_parent_path() ? paths::utf8(layer->library.parent_path())
+                                                                 : paths::utf8(layer->manifest.parent_path());
+            log::warn("launcher", "{} crashed inside the OpenXR layer {} ({}): {}", entry ? entry->name : id, name,
+                      paths::utf8(layer->manifest), r.failure);
+            // i18n: Why a game closed, on its card in the library. {0} is an OpenXR layer's name (such as
+            // XR_APILAYER_FREDEMMOTT_d3d11_metrics), {1} the folder of its files, which names the program.
+            r.failure = i18n::trf("It crashed inside the OpenXR layer {0}, which another program installed on this "
+                                  "PC (its files are in {1}). Venture cannot fix a crash inside another program's "
+                                  "layer: update or uninstall that program, then start the game again.",
+                                  name, folder);
+            error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
+          } else {
+            error(std::format("{} stopped: {}", entry ? entry->name : id, r.failure));
+          }
         }
       }
     }

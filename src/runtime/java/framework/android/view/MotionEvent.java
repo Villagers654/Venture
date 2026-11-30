@@ -11,6 +11,42 @@ public class MotionEvent extends InputEvent {
       TOOL_TYPE_STYLUS = 2, TOOL_TYPE_MOUSE = 3, AXIS_X = 0, AXIS_Y = 1, AXIS_PRESSURE = 2,
       AXIS_SIZE = 3, AXIS_TOUCH_MAJOR = 4, AXIS_TOUCH_MINOR = 5, AXIS_TOOL_MAJOR = 6,
       AXIS_TOOL_MINOR = 7, AXIS_ORIENTATION = 8, CLASSIFICATION_NONE = 0;
+  public static final int AXIS_VSCROLL = 9, AXIS_HSCROLL = 10, AXIS_Z = 11, AXIS_RX = 12, AXIS_RY = 13,
+      AXIS_RZ = 14, AXIS_HAT_X = 15, AXIS_HAT_Y = 16, AXIS_LTRIGGER = 17, AXIS_RTRIGGER = 18,
+      AXIS_THROTTLE = 19, AXIS_RUDDER = 20, AXIS_WHEEL = 21, AXIS_GAS = 22, AXIS_BRAKE = 23,
+      AXIS_DISTANCE = 24, AXIS_TILT = 25, AXIS_SCROLL = 26, AXIS_RELATIVE_X = 27, AXIS_RELATIVE_Y = 28,
+      AXIS_GENERIC_1 = 32;
+  // AOSP's axis names, by axis number (AXIS_GENERIC_1..16 are 32..47).
+  private static final String[] AXIS_NAMES = {"AXIS_X", "AXIS_Y", "AXIS_PRESSURE", "AXIS_SIZE",
+      "AXIS_TOUCH_MAJOR", "AXIS_TOUCH_MINOR", "AXIS_TOOL_MAJOR", "AXIS_TOOL_MINOR", "AXIS_ORIENTATION",
+      "AXIS_VSCROLL", "AXIS_HSCROLL", "AXIS_Z", "AXIS_RX", "AXIS_RY", "AXIS_RZ", "AXIS_HAT_X", "AXIS_HAT_Y",
+      "AXIS_LTRIGGER", "AXIS_RTRIGGER", "AXIS_THROTTLE", "AXIS_RUDDER", "AXIS_WHEEL", "AXIS_GAS",
+      "AXIS_BRAKE", "AXIS_DISTANCE", "AXIS_TILT", "AXIS_SCROLL", "AXIS_RELATIVE_X", "AXIS_RELATIVE_Y"};
+  // AOSP: the axis's symbolic name, else its number (IronSource's ad SDK reads
+  // these at start: Vampire Survivors VR).
+  public static String axisToString(int axis) {
+    if (axis >= 0 && axis < AXIS_NAMES.length) return AXIS_NAMES[axis];
+    if (axis >= AXIS_GENERIC_1 && axis < AXIS_GENERIC_1 + 16) return "AXIS_GENERIC_" + (axis - AXIS_GENERIC_1 + 1);
+    return Integer.toString(axis);
+  }
+  // AOSP: a symbolic name or a number; -1 when it is neither.
+  public static int axisFromString(String symbolicName) {
+    if (symbolicName == null) throw new NullPointerException("symbolicName");
+    String name = symbolicName.startsWith("AXIS_") ? symbolicName : "AXIS_" + symbolicName;
+    for (int i = 0; i < AXIS_NAMES.length; ++i) if (AXIS_NAMES[i].equals(name)) return i;
+    if (name.startsWith("AXIS_GENERIC_")) {
+      try {
+        int n = Integer.parseInt(name.substring("AXIS_GENERIC_".length()));
+        if (n >= 1 && n <= 16) return AXIS_GENERIC_1 + n - 1;
+      } catch (NumberFormatException ignored) {
+      }
+    }
+    try {
+      return Integer.parseInt(symbolicName);
+    } catch (NumberFormatException e) {
+      return -1;
+    }
+  }
   public static final class PointerProperties {
     public int id, toolType;
     public void clear() { id = -1; toolType = TOOL_TYPE_UNKNOWN; }

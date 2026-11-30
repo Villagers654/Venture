@@ -72,7 +72,7 @@ jobs:
         run: |
           {
             echo "TOOLCHAINS_KEY=win-toolchains-${{ hashFiles('tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**') }}"
-            echo "ANGLE_KEY=win-angle-${{ hashFiles('tools/angle/**') }}"
+            echo "ANGLE_KEY=win-angle-${{ hashFiles('tools/angle/**', 'third_party/angle-patches/**') }}"
             echo "FETCH_KEY=win-fetch-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt', 'third_party/**/CMakeLists.txt') }}"
           } >> "$GITHUB_ENV"
       - uses: actions/setup-python@v6

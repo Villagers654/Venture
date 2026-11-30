@@ -39,6 +39,9 @@ class Library {
   std::size_t lifecycle_references = 0;
   bool global = false, nodelete = false;
   Library* group_root = nullptr;  // Original load group, including inactive HLE slots.
+  // When a guest load first reached this library (1, 2, ...), 0 before
+  // (guest_load_order).
+  std::uint64_t guest_order = 0;
 
   // ELF images only.
   GuestAddr load_bias = 0;
@@ -83,6 +86,9 @@ class HleLibrary final : public Library {
   elf::Image* mapped_image() const override;
   std::shared_ptr<elf::Image> backing() const;
   void set_backing(std::shared_ptr<elf::Image> image);
+  // The guest path while no backing is mapped: the APK's own copy for a Quest
+  // runtime library the app bundles (linker.cpp bundled_runtime_library).
+  void set_unbacked_path(std::string path);
   // Registration snapshots for ABI coverage and inspection (no dispatch work).
   std::vector<std::pair<std::string, GuestAddr>> functions() const;
 
@@ -110,6 +116,13 @@ struct DlInfo {
   GuestAddr symbol_address = 0;
 };
 
+// The key dl_iterate_phdr lists objects by, as bionic's solist holds them:
+// system objects (path) first, in registration order (0), then app objects in
+// the order the guest first loaded them. An app library Venture loaded or
+// registered early (the APK's libc++_shared, a runtime slot backed by the
+// APK's copy) is listed where the guest loaded it. Unloaded ones go last.
+std::uint64_t guest_load_order(const Library& library, std::string_view path);
+
 class Linker {
  public:
   static Linker& get();
@@ -125,6 +138,9 @@ class Linker {
   // closure, relocates, assigns TLS, runs initializers on the calling guest
   // thread. Returns nullptr and sets the dlerror() message on failure.
   Library* open(std::string_view name, int flags, Library* caller, const elf::Placement* placement = nullptr);
+  // open() for Venture's own process setup (app_process's platform libc++):
+  // the guest has not loaded the library yet, so it takes no guest_order.
+  Library* preload(std::string_view name, int flags);
   // dlopen(nullptr): the process's system dependencies and RTLD_GLOBAL images.
   // Kept separate from open("") so an empty filename still fails normally.
   Library* open_main(int flags);

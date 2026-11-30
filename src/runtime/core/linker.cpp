@@ -102,6 +102,18 @@ void HleLibrary::set_backing(std::shared_ptr<elf::Image> image) {
   path_ = image ? image->path() : process_config().guest_system_lib_dir() + "/" + soname_;
   impl_->backing = std::move(image);
 }
+void HleLibrary::set_unbacked_path(std::string path) {
+  std::lock_guard lock(impl_->mutex);
+  if (!impl_->backing) path_ = std::move(path);
+}
+std::uint64_t guest_load_order(const Library& library, std::string_view path) {
+  for (std::string_view prefix : {"/system/", "/apex/", "/vendor/", "/product/", "/odm/", "["})
+    if (path.starts_with(prefix)) return 0;
+  std::uint64_t order = library.guest_order;
+  if (const auto* image = dynamic_cast<const elf::Image*>(&library); !order && image && image->owner)
+    order = image->owner->guest_order;
+  return order ? order : UINT64_MAX;
+}
 namespace {
 class MainLibrary final : public Library {
  public:
@@ -122,7 +134,10 @@ struct State {
   std::map<std::string, std::filesystem::path> registered_files;  // register_file
   std::map<std::pair<std::filesystem::path, std::string>, std::set<std::string>> exports;
   std::vector<elf::Image*> exidx_images; // sorted by map_start, under mutex
+  std::uint64_t guest_loads = 0;          // the last Library::guest_order handed out
 };
+// Linker::preload in progress on this thread.
+bool& runtime_preload() { static thread_local bool active = false; return active; }
 State& state() { static auto* s = new State; return *s; }
 void promote(State& s, Library* lib) {
   if (std::find(s.globals.begin(), s.globals.end(), lib) == s.globals.end()) s.globals.push_back(lib);
@@ -147,6 +162,12 @@ bool system_library(std::string_view name) {
   // ARM32 has no Vulkan translation: dlopen fails as on a GLES-only device.
   if (name == "libvulkan.so" && process_config().isa() == GuestIsa::a32) return false;
   return names.contains(name);
+}
+// Quest runtime loaders that apps bundle. They are not NDK public libraries,
+// so bionic loads the APK's own copy from the app's library directory, and
+// the guest sees that path (Skybox VR counts its loaded app libraries, #198).
+bool bundled_runtime_library(std::string_view name) {
+  return name == "libopenxr_loader.so" || name == "libvrapi.so";
 }
 std::filesystem::path library_file(State& s, std::string_view name, std::string_view base) {
   // Like bionic's dlopen, a name without a slash is only searched for, never
@@ -211,7 +232,13 @@ std::shared_ptr<Library> load(State& s, std::string_view name, int flags, bool b
   if (auto it = s.names.find(key); it != s.names.end()) lib = it->second;
   else if (auto it = s.names.find(base); it != s.names.end()) lib = it->second;
   if (auto* slot = dynamic_cast<HleLibrary*>(lib.get()); slot && !(flags & kRtldNoLoad) &&
-      (!s.backing_files.contains(slot) || key != base)) s.backing_files[slot] = library_file(s, name, base);
+      (!s.backing_files.contains(slot) || key != base)) {
+    const auto file = s.backing_files[slot] = library_file(s, name, base);
+    std::error_code error;
+    if (!file.empty() && bundled_runtime_library(base) &&
+        std::filesystem::equivalent(file.parent_path(), process_config().native_lib_dir, error))
+      slot->set_unbacked_path(guest_library_path(name, file, base));
+  }
   if (lib && (!backing || !lib->is_hle() || lib->mapped_image() || (flags & kRtldNoLoad))) return lib;
   if (!lib && (flags & kRtldNoLoad)) throw std::runtime_error("RTLD_NOLOAD: library is not loaded: " + key);
   const bool registered = bool(lib);
@@ -623,6 +650,13 @@ Library* Linker::open(std::string_view name, int flags, Library*, const elf::Pla
   if (process_image::published() && name == process_image::program_path()) return open_main(flags);
   return open_impl(name, flags, false, placement);
 }
+Library* Linker::preload(std::string_view name, int flags) {
+  struct Scope {
+    Scope() { runtime_preload() = true; }
+    ~Scope() { runtime_preload() = false; }
+  } scope;
+  return open_impl(name, flags, false, nullptr);
+}
 void Linker::publish_process_view() {
   auto& s = state(); auto lock = guest_loader_lock();
   process_image::sync(s.libraries);
@@ -705,6 +739,8 @@ Library* Linker::open_impl(std::string_view name, int flags, bool backing, const
     if (!backing) ++root->references;
     root->global |= (flags & kRtldGlobal) != 0; root->nodelete |= (flags & kRtldNoDelete) != 0;
     const bool initialize = !s.inspect;
+    if (!(flags & kRtldNoLoad) && !runtime_preload())
+      for (auto* library : queue) if (!library->guest_order) library->guest_order = ++s.guest_loads;
     // bionic publishes new objects to the debugger interface before running
     // their constructors (notify_gdb_of_load in find_libraries).
     process_image::sync(s.libraries);

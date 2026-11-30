@@ -416,6 +416,7 @@ struct ProgramTimer {
     }
   }
 };
+std::atomic<bool> raised_shader_versions{false};
 // The joined source with integer varyings made flat, or nothing when the
 // source is unchanged (or unreadable, which ANGLE then reports itself).
 std::optional<std::string> flat_varying_source(GLenum type, GLsizei count,
@@ -428,10 +429,57 @@ std::optional<std::string> flat_varying_source(GLenum type, GLsizei count,
     if (lengths && lengths[i] >= 0) original.append(strings[i], std::size_t(lengths[i]));
     else original.append(strings[i]);
   }
-  auto corrected = flat_integer_varyings(original, type == GL_VERTEX_SHADER);
+  auto versioned = version_first_line(original);
+  // GL_MAJOR_VERSION is an ES 3.0 query; only an ES 3 shader asks, so an
+  // ES 2 context never sees the INVALID_ENUM it would raise there.
+  GLint major = 0, minor = 0;
+  if (versioned.starts_with("#version 300 es")) {
+    angle_function<PFNGLGETINTEGERVPROC, "glGetIntegerv">()(GL_MAJOR_VERSION, &major);
+    angle_function<PFNGLGETINTEGERVPROC, "glGetIntegerv">()(GL_MINOR_VERSION, &minor);
+  }
+  const bool supports_310 = major > 3 || (major == 3 && minor >= 1);
+  auto corrected = flat_integer_varyings(adreno_glsl_leniencies(versioned, supports_310), type == GL_VERTEX_SHADER);
+  if (type == GL_FRAGMENT_SHADER) corrected = default_float_precision(corrected);
   if (corrected == original) return std::nullopt;
-  log::debug("gles", "made integer varyings flat type={:#x}", type);
+  if (corrected.starts_with("#version 310 es") && versioned.starts_with("#version 300 es"))
+    raised_shader_versions.store(true, std::memory_order_relaxed);
+  log::debug("gles", "repaired shader source (Adreno leniencies, integer varyings) type={:#x}", type);
   return corrected;
+}
+// ESSL 3.00 section 10.2: a program's shaders share one version. Once a shader
+// was raised to 3.10 for its uniform locations (adreno_glsl_leniencies), its
+// program's "#version 300 es" shaders are raised and recompiled before the
+// link, as Adreno links them. Games whose shaders were never raised skip this.
+void match_raised_versions(GLuint program) {
+  GLuint shaders[8]{};
+  GLsizei count = 0;
+  angle_function<PFNGLGETATTACHEDSHADERSPROC, "glGetAttachedShaders">()(program, 8, &count, shaders);
+  if (count < 2) return;
+  std::vector<std::string> sources(static_cast<std::size_t>(count));
+  bool raised = false, older = false;
+  for (GLsizei i = 0; i < count; ++i) {
+    GLint length = 0;
+    angle_function<PFNGLGETSHADERIVPROC, "glGetShaderiv">()(shaders[i], GL_SHADER_SOURCE_LENGTH, &length);
+    if (length <= 1) continue;
+    auto& text = sources[std::size_t(i)];
+    text.resize(std::size_t(length));
+    GLsizei written = 0;
+    angle_function<PFNGLGETSHADERSOURCEPROC, "glGetShaderSource">()(shaders[i], length, &written, text.data());
+    text.resize(std::size_t(std::max<GLsizei>(written, 0)));
+    raised |= text.starts_with("#version 310 es");
+    older |= text.starts_with("#version 300 es");
+  }
+  if (!raised || !older) return;
+  for (GLsizei i = 0; i < count; ++i) {
+    auto& text = sources[std::size_t(i)];
+    if (!text.starts_with("#version 300 es")) continue;
+    text.replace(0, 15, "#version 310 es");
+    const GLchar* data = text.data();
+    const GLint size = static_cast<GLint>(text.size());
+    angle_function<PFNGLSHADERSOURCEPROC, "glShaderSource">()(shaders[i], 1, &data, &size);
+    angle_function<PFNGLCOMPILESHADERPROC, "glCompileShader">()(shaders[i]);
+    log::debug("gles", "raised shader {} to ESSL 3.10 to match its program {}", shaders[i], program);
+  }
 }
 void compile_shader(GLuint shader) {
   static const auto fn = angle_function<PFNGLCOMPILESHADERPROC, "glCompileShader">();
@@ -440,7 +488,9 @@ void compile_shader(GLuint shader) {
 }
 void link_program(GLuint program) {
   static const auto fn = angle_function<PFNGLLINKPROGRAMPROC, "glLinkProgram">();
-  ProgramTimer timer{1};
+  std::optional<ProgramTimer> timer;
+  if (program_timing) timer.emplace(1);
+  if (raised_shader_versions.load(std::memory_order_relaxed)) match_raised_versions(program);
   fn(program);
 }
 void program_binary(GLuint program, GLenum format, const void* binary, GLsizei length) {
@@ -647,9 +697,11 @@ hle::Handler special_gl_handler(std::string_view name) {
   if (name == "glFinish") return wrap<&finish>();
   if (name == "glGetProgramiv") return wrap<&get_programiv>();
   if (name == "glGetShaderiv") return wrap<&get_shaderiv>();
+  // Linking also matches the ESSL versions of shaders raised for Adreno's
+  // leniencies (flat_varying_source), so it is always wrapped.
+  if (name == "glLinkProgram") return wrap<&link_program>();
   if (program_timing) {
     if (name == "glCompileShader") return wrap<&compile_shader>();
-    if (name == "glLinkProgram") return wrap<&link_program>();
     if (name == "glProgramBinary" || name == "glProgramBinaryOES") return wrap<&program_binary>();
     if (name == "glGetProgramBinary" || name == "glGetProgramBinaryOES") return wrap<&get_program_binary>();
   }

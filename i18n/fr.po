@@ -577,6 +577,12 @@ msgstr "Il exige l'attestation d'appareil de Meta, que seul un vrai casque Quest
 msgid "It showed the message \"{0}\" and then quit."
 msgstr "Il a affiché le message « {0} » puis s'est fermé."
 
+#. Why a game closed, on its card in the library. {0} is an OpenXR layer's name (such as XR_APILAYER_FREDEMMOTT_d3d11_metrics), {1} the folder of its files, which names the program.
+#: src/launcher/core.cpp:2625
+#, python-brace-format
+msgid "It crashed inside the OpenXR layer {0}, which another program installed on this PC (its files are in {1}). Venture cannot fix a crash inside another program's layer: update or uninstall that program, then start the game again."
+msgstr "Il a planté dans la couche OpenXR {0}, qu'un autre programme a installée sur ce PC (ses fichiers sont dans {1}). Venture ne peut pas corriger un plantage dans la couche d'un autre programme : mettez à jour ou désinstallez ce programme, puis relancez le jeu."
+
 #. {0} is the game's name. "Import save data" is the item in the game's menu.
 #: src/launcher/core.cpp:2631
 #, python-brace-format

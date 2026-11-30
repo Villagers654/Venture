@@ -620,18 +620,38 @@ void missing_classes_section(std::string &out, const fs::path &log) {
       report = paths::from_utf8(path);
     }
   if (report.empty()) return;
-  Json failures;
+  Json parsed, failures;
   try {
-    failures = Json::parse(read_file(report, 8 << 20)).at("failures");
+    parsed = Json::parse(read_file(report, 64 << 20));
+    failures = parsed.at("failures");
   } catch (...) {
+    std::error_code ec;
+    out += std::format("\n=== APK conversion report ===\nCould not read {} ({} bytes).\n", paths::utf8(report),
+                       fs::file_size(report, ec));
     return;
   }
   std::map<std::string, std::pair<int, std::string>> missing;  // class -> (users, first user)
+  // Failures with no detail (a converter that exited on a DEX file, an error
+  // archive): the conversion stopped, and its log in the raw translation's
+  // folder says why (4XVR, GitHub #197).
+  std::vector<std::string> stopped;
   for (const auto &f : failures) {
     auto name = f.value("detail", std::string());
-    if (name.empty()) continue;
+    if (name.empty()) {
+      if (stopped.size() < 20) stopped.push_back(f.dump());
+      continue;
+    }
     auto &[users, first] = missing[name];
     if (!users++) first = f.value("class", std::string());
+  }
+  if (!stopped.empty()) {
+    out += "\n=== APK conversion stopped ===\n";
+    for (const auto &line : stopped) out += line + "\n";
+    if (const auto raw = parsed.value("translation_report", std::string()); !raw.empty()) {
+      const auto log = paths::from_utf8(raw).parent_path() / "conversion.log";
+      if (const auto text = tail_log(log, 16 << 10); !text.empty())
+        out += std::format("--- {} (end) ---\n{}\n", paths::utf8(log), text);
+    }
   }
   if (missing.empty()) return;
   std::vector<std::pair<std::string, std::pair<int, std::string>>> sorted(missing.begin(), missing.end());
@@ -1287,6 +1307,18 @@ fs::path write_debug_report(const DebugReport &request) {
     out += "Meta answered the game's ownership check with \"not entitled\": the signed-in Meta account does not "
            "own this game, so the game closed itself. This is not a crash.\n";
     steps.push_back("Sign in with the Meta account that bought the game, then start it again.");
+  } else if (const auto layer = openxr_layers::crashed_layer(tail_log(runtime_log, 512 << 10))) {
+    // Another program's implicit OpenXR layer loads into every game, and a
+    // crash inside it is not Venture's to fix (XRFrameTools' D3D11 layer in a
+    // Vulkan game): name it and where its files are.
+    const auto name = layer->name.empty() ? paths::utf8(layer->library.filename()) : layer->name;
+    out += std::format("The game crashed inside the OpenXR layer {}, which another program installed on this PC "
+                       "({}). OpenXR layers load into every VR game, and Venture cannot fix a crash inside one.\n",
+                       name, paths::utf8(layer->manifest));
+    steps.push_back(std::format("Update or uninstall the program that installed the layer (its files are in {}), "
+                                "then start the game again.",
+                                paths::utf8(layer->library.has_parent_path() ? layer->library.parent_path()
+                                                                             : layer->manifest.parent_path())));
   } else if (auto d = [&] {
                // The run's own logs first: launcher.log also holds earlier runs, whose
                // failures (a runtime that was still closing) are not this run's.

@@ -2173,6 +2173,46 @@ TEST_CASE("gfx guest no-error contexts follow KHR_no_error over validated ANGLE"
 }
 
 
+TEST_CASE("gfx shader repair puts the version line first and keeps line numbers") {
+  using venture::gfx::version_first_line;
+  CHECK(version_first_line("\n#version 300 es\nin vec4 p;\n") == "#version 300 es\n\nin vec4 p;\n");
+  CHECK(version_first_line(" \r\n\n  #version 310 es\r\nout int x;") == "#version 310 es\r\n\n\nout int x;");
+  CHECK(version_first_line("\n#version 300 es") == "#version 300 es\n");
+  for (const char* kept : {"#version 300 es\nin vec4 p;\n", "  #version 300 es\n", "\nprecision mediump float;\n",
+                           "\n// #version 300 es\n", ""})
+    CHECK(version_first_line(kept) == kept);
+}
+
+TEST_CASE("gfx shader repair accepts Adreno's late extensions and uniform locations") {
+  using venture::gfx::adreno_glsl_leniencies;
+  const std::string late = "#version 300 es\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#endif\n"
+                           "#extension GL_OES_EGL_image_external_essl3 : require\nuniform samplerExternalOES t;\n";
+  CHECK(adreno_glsl_leniencies(late, false) ==
+        "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\n#line 2\n"
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#endif\n\nuniform samplerExternalOES t;\n");
+  const std::string located = "#version 300 es\r\nlayout(location = 1) uniform vec4 attrs;\r\nout vec4 c;\r\n";
+  CHECK(adreno_glsl_leniencies(located, true) == "#version 310 es\r\nlayout(location = 1) uniform vec4 attrs;\r\nout vec4 c;\r\n");
+  CHECK(adreno_glsl_leniencies(located, false) == located);
+  // Untouched: extensions before code, conditional ones, in/out locations, no version line.
+  for (const char* kept : {"#version 300 es\n#extension GL_OES_EGL_image_external : enable\nprecision mediump float;\n",
+                           "#version 300 es\nprecision mediump float;\n#ifdef X\n#extension GL_EXT_a : enable\n#endif\n",
+                           "#version 300 es\nlayout (location = 0) out vec4 o;\n",
+                           "precision mediump float;\n#extension GL_EXT_a : enable\n", "#version 310 es\nlayout(location=0) uniform int u;"})
+    CHECK(adreno_glsl_leniencies(kept, true) == kept);
+}
+
+TEST_CASE("gfx shader repair gives fragment shaders a default float precision") {
+  using venture::gfx::default_float_precision;
+  CHECK(default_float_precision("\n    uniform sampler2D t;\n    void main() {}\n") ==
+        "\n    precision highp float; uniform sampler2D t;\n    void main() {}\n");
+  CHECK(default_float_precision("#version 300 es\n#extension GL_EXT_a : enable\n// c\r\n#ifdef X\nint x;\n#endif\nout vec4 o;\n") ==
+        "#version 300 es\n#extension GL_EXT_a : enable\n// c\r\n#ifdef X\nint x;\n#endif\nprecision highp float; out vec4 o;\n");
+  // Untouched: a precision statement anywhere, even conditional; no code.
+  for (const char* kept : {"#version 300 es\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#endif\nout vec4 o;\n",
+                           "out vec4 o;\n  precision mediump float;\n", "#version 300 es\n", ""})
+    CHECK(default_float_precision(kept) == kept);
+}
+
 TEST_CASE("gfx integer varying repair preserves stage interfaces") {
   using venture::gfx::flat_integer_varyings;
   const std::string source = "#version 310 es\nout highp uint eye;\nin highp uint attribute;\nout vec4 color;\n"

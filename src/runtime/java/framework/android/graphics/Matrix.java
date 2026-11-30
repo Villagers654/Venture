@@ -97,6 +97,69 @@ public class Matrix {
   public void mapPoints(float[] points) {
     transform.transform(points, 0, points, 0, points.length / 2);
   }
+  // How setRectToRect fits a source rectangle into a destination (Thumper
+  // loads the enum with its views).
+  public enum ScaleToFit { FILL, START, CENTER, END }
+  // Skia's SkMatrix::setRectToRect: an empty source resets and fails; an empty
+  // destination scales to nothing. FILL scales each axis on its own; the others
+  // keep the aspect ratio and put the leftover space after, around or before.
+  public boolean setRectToRect(RectF src, RectF dst, ScaleToFit stf) {
+    if (src == null || dst == null || stf == null) throw new NullPointerException();
+    if (src.isEmpty()) {
+      reset();
+      return false;
+    }
+    if (dst.isEmpty()) {
+      transform.setTransform(0, 0, 0, 0, 0, 0);
+      return true;
+    }
+    float sx = dst.width() / src.width(), sy = dst.height() / src.height();
+    if (stf != ScaleToFit.FILL) sx = sy = Math.min(sx, sy);
+    float tx = dst.left - src.left * sx, ty = dst.top - src.top * sy;
+    if (stf == ScaleToFit.CENTER || stf == ScaleToFit.END) {
+      float dx = dst.width() - src.width() * sx, dy = dst.height() - src.height() * sy;
+      if (stf == ScaleToFit.CENTER) {
+        dx *= 0.5f;
+        dy *= 0.5f;
+      }
+      tx += dx;
+      ty += dy;
+    }
+    transform.setTransform(sx, 0, 0, sy, tx, ty);
+    return true;
+  }
+  // The bounds of `src` mapped; true when the result is the mapped rectangle
+  // itself (no rotation or skew).
+  public boolean mapRect(RectF dst, RectF src) {
+    if (dst == null || src == null) throw new NullPointerException();
+    float[] corners = {src.left, src.top, src.right, src.top, src.right, src.bottom, src.left, src.bottom};
+    mapPoints(corners);
+    float l = corners[0], t = corners[1], r = corners[0], b = corners[1];
+    for (int i = 2; i < 8; i += 2) {
+      l = Math.min(l, corners[i]);
+      r = Math.max(r, corners[i]);
+      t = Math.min(t, corners[i + 1]);
+      b = Math.max(b, corners[i + 1]);
+    }
+    dst.set(l, t, r, b);
+    return rectStaysRect();
+  }
+  public boolean mapRect(RectF rect) {
+    return mapRect(rect, rect);
+  }
+  public boolean rectStaysRect() {
+    double a = transform.getScaleX(), b = transform.getShearX(), c = transform.getShearY(), d = transform.getScaleY();
+    return (b == 0 && c == 0 && a != 0 && d != 0) || (a == 0 && d == 0 && b != 0 && c != 0);
+  }
+  public boolean invert(Matrix inverse) {
+    try {
+      AffineTransform inverted = transform.createInverse();
+      if (inverse != null) inverse.transform.setTransform(inverted);
+      return true;
+    } catch (java.awt.geom.NoninvertibleTransformException e) {
+      return false;
+    }
+  }
   @Override public boolean equals(Object o) {
     return o instanceof Matrix m && m.transform.equals(transform);
   }
