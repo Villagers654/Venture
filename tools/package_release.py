@@ -476,6 +476,9 @@ def package(build, output, angle, strip, readobj):
     # natives, data and licenses, on hosts that build it (x86_64).
     if (bin_dir / "venture-framework-2d.jar").is_file():
         copy(bin_dir / "venture-framework-2d.jar", output / "venture-framework-2d.jar")
+        # What the 2D side adds, read when a game dies without it; ships in the
+        # main download so it works before the component is downloaded.
+        copy(bin_dir / "android-2d-index.txt", output / "android-2d-index.txt")
         tree(bin_dir / "layoutlib", output / "layoutlib")
     for name in ("LGPL-2.1.txt", "ffmpeg-8.1.3.tar.xz", "ffmpeg-8.1.3.tar.xz.asc"):
         copy(bin_dir / "LICENSES" / name, output / "licenses/ffmpeg" / name)

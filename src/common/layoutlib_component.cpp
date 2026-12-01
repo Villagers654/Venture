@@ -98,4 +98,145 @@ fs::path ensure(const fs::path &bin, const fs::path &data, std::stop_token stop,
   log::info("layoutlib", "The Android 2D component is installed in {}", paths::utf8(target));
   return target / "layoutlib" / "layoutlib.jar";
 }
+
+namespace {
+bool package_name(std::string_view package) {
+  return !package.empty() && package.size() < 256 && package.front() != '.' &&
+         package.find("..") == std::string_view::npos &&
+         std::ranges::all_of(package, [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '.'; });
+}
+fs::path needs_2d_file(const fs::path &data, std::string_view package) {
+  return data / "components" / "android-2d-apps" / std::string(package);
+}
+// A type as HotSpot's messages write it ("int", "java.lang.String[]") as a descriptor.
+std::string descriptor(std::string_view type) {
+  std::string arrays;
+  while (type.ends_with("[]")) {
+    arrays += '[';
+    type.remove_suffix(2);
+  }
+  static constexpr std::pair<std::string_view, char> base[] = {
+      {"void", 'V'}, {"boolean", 'Z'}, {"byte", 'B'}, {"char", 'C'}, {"short", 'S'},
+      {"int", 'I'},  {"long", 'J'},    {"float", 'F'}, {"double", 'D'}};
+  for (const auto &[name, code] : base)
+    if (type == name) return arrays + code;
+  if (type.empty()) return {};
+  std::string object(type);
+  std::ranges::replace(object, '.', '/');
+  return arrays + "L" + object + ";";
+}
+std::string_view trim(std::string_view s) {
+  while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
+  while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
+  return s;
+}
+bool binary_name(std::string_view name) {
+  return !name.empty() && std::ranges::all_of(name, [](unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '$' || c == '.' || c == '/';
+  });
+}
+std::string internal(std::string_view name) {
+  std::string out(name);
+  std::ranges::replace(out, '.', '/');
+  return out;
+}
+// The class that declares the member, the class itself or a superclass on the
+// 2D side; empty when the index does not list it.
+std::string listed_member(const Index &index, std::string cls, const std::string &member) {
+  const bool constructor = member.starts_with("<init>");
+  for (int depth = 0; depth < 64 && !cls.empty(); ++depth) {
+    if (index.entries.contains(cls + "." + member)) return cls + "." + member;
+    if (constructor) return {};  // constructors are not inherited
+    const auto parent = index.parents.find(cls);
+    if (parent == index.parents.end()) return {};
+    cls = parent->second;
+  }
+  return {};
+}
+}  // namespace
+
+bool needs_2d(const fs::path &data, std::string_view package) {
+  std::error_code ec;
+  return package_name(package) && fs::is_regular_file(needs_2d_file(data, package), ec);
+}
+
+void mark_needs_2d(const fs::path &data, std::string_view package) {
+  if (!package_name(package)) return;
+  const auto file = needs_2d_file(data, package);
+  std::error_code ec;
+  fs::create_directories(file.parent_path(), ec);
+  std::ofstream(file, std::ios::binary) << "Android 2D support\n";
+}
+
+std::optional<Index> read_index(const fs::path &file) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return std::nullopt;
+  Index index;
+  for (std::string line; std::getline(in, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    // A member line has a dot ("C.<init>(...)V" has a '>' too); a superclass line has none.
+    if (const auto at = line.find('>'); at != std::string::npos && line.find('.') == std::string::npos)
+      index.parents.emplace(line.substr(0, at), line.substr(at + 1));
+    else
+      index.entries.insert(std::move(line));
+  }
+  return index;
+}
+
+std::string missing_2d_api(const Index &index, std::string_view kind, std::string_view message) {
+  message = trim(message);
+  if (kind == "java.lang.NoClassDefFoundError" || kind == "java.lang.ClassNotFoundException") {
+    // The bare class name; "Could not initialize class X" and the like name a class that exists.
+    if (!binary_name(message)) return {};
+    auto cls = internal(message);
+    return cls.starts_with("android/") && index.entries.contains(cls) ? cls : std::string{};
+  }
+  if (kind == "java.lang.NoSuchMethodError") {
+    // 'void android.view.View.setFoo(int, java.lang.String)'. JNI's GetMethodID
+    // names only the method, which does not say whose it is.
+    if (message.size() < 2 || message.front() != '\'' || message.back() != '\'') return {};
+    message = message.substr(1, message.size() - 2);
+    const auto space = message.find(' '), open = message.find('(');
+    if (space == std::string_view::npos || open == std::string_view::npos || open < space ||
+        !message.ends_with(")"))
+      return {};
+    const auto qualified = message.substr(space + 1, open - space - 1);
+    const auto dot = qualified.rfind('.');
+    if (dot == std::string_view::npos || !binary_name(qualified.substr(0, dot))) return {};
+    if (const auto name = qualified.substr(dot + 1); name != "<init>" && !binary_name(name)) return {};
+    const auto cls = internal(qualified.substr(0, dot));
+    std::string member = std::string(qualified.substr(dot + 1)) + "(";
+    for (auto params = message.substr(open + 1, message.size() - open - 2); !trim(params).empty();) {
+      const auto comma = params.find(',');
+      const auto type = descriptor(trim(params.substr(0, comma)));
+      if (type.empty()) return {};
+      member += type;
+      if (comma == std::string_view::npos) break;
+      params.remove_prefix(comma + 1);
+    }
+    const auto result = descriptor(trim(message.substr(0, space)));
+    if (result.empty()) return {};
+    member += ")" + result;
+    return cls.starts_with("android/") ? listed_member(index, cls, member) : std::string{};
+  }
+  if (kind == "java.lang.NoSuchFieldError") {
+    // "Class android.x.Y does not have member field 'boolean name'"; a bare
+    // field name does not say whose it is.
+    constexpr std::string_view head = "Class ", middle = " does not have member field '";
+    if (!message.starts_with(head) || !message.ends_with("'")) return {};
+    const auto at = message.find(middle);
+    if (at == std::string_view::npos) return {};
+    const auto qualified = message.substr(head.size(), at - head.size());
+    const auto field = message.substr(at + middle.size(), message.size() - at - middle.size() - 1);
+    const auto space = field.rfind(' ');
+    if (!binary_name(qualified) || space == std::string_view::npos) return {};
+    const auto type = descriptor(trim(field.substr(0, space)));
+    if (type.empty()) return {};
+    const auto cls = internal(qualified);
+    const auto member = std::string(field.substr(space + 1)) + ":" + type;
+    return cls.starts_with("android/") ? listed_member(index, cls, member) : std::string{};
+  }
+  return {};
+}
 }  // namespace venture::layoutlib_component

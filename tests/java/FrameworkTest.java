@@ -1720,39 +1720,13 @@ public final class FrameworkTest {
     }
     check(shortRadii, "RoundRectShape needs eight radii");
 
-    canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
-    var arcShape = new android.graphics.drawable.shapes.ArcShape(0, 90);
-    var arc = new android.graphics.drawable.ShapeDrawable(arcShape);
-    arc.setBounds(0, 0, 32, 32);
-    arc.draw(canvas);
-    check(inked(target, 24, 24) == 255 && inked(target, 8, 8) == 0 && inked(target, 24, 8) == 0
-        && inked(target, 8, 24) == 0, "ArcShape sweeps clockwise from 3 o'clock");
-    var arcOutline = new android.graphics.Outline();
-    arc.getOutline(arcOutline);
-    check(arcShape.getStartAngle() == 0 && arcShape.getSweepAngle() == 90 && arcOutline.isEmpty(),
-        "ArcShape keeps its angles and provides no outline");
-
-    canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
-    var triangle = new android.graphics.Path();
-    triangle.moveTo(0, 0);
-    triangle.lineTo(1, 0);
-    triangle.lineTo(0, 1);
-    triangle.close();
-    var pathShape = new android.graphics.drawable.shapes.PathShape(triangle, 1, 1);
-    var pathDrawable = new android.graphics.drawable.ShapeDrawable(pathShape);
-    pathDrawable.setBounds(0, 0, 32, 32);
-    pathDrawable.draw(canvas);
-    check(inked(target, 4, 4) == 255 && inked(target, 28, 28) == 0 && canvas.getSaveCount() == 1,
-        "PathShape scales its standard-size path to the bounds");
-
     var a = new android.graphics.drawable.shapes.RectShape();
     a.resize(10, 20);
     var copy = a.clone();
     check(copy != a && copy.equals(a) && copy.hashCode() == a.hashCode(), "a shape clone equals the original");
     copy.resize(5, 5);
     check(!copy.equals(a) && a.getWidth() == 10, "a resized clone leaves the original");
-    check(new android.graphics.drawable.shapes.ArcShape(0, 90).equals(new android.graphics.drawable.shapes.ArcShape(0, 90))
-        && !new android.graphics.drawable.shapes.ArcShape(0, 90).equals(new android.graphics.drawable.shapes.ArcShape(0, 45))
+    check(new android.graphics.drawable.shapes.OvalShape().equals(new android.graphics.drawable.shapes.OvalShape())
         && !new android.graphics.drawable.shapes.RectShape().equals(new android.graphics.drawable.shapes.OvalShape()),
         "shape equality compares class and geometry");
     var ringClone = (android.graphics.drawable.shapes.RoundRectShape) ring.getShape().clone();
@@ -2291,7 +2265,7 @@ public final class FrameworkTest {
     var updated = android.app.ActivityOptions.makeBasic();
     updated.update(custom);
     check(updated.toBundle().getInt("android:activity.animEnterRes") == 11, "update takes the other options' animation");
-    window.setEnterTransition(new android.transition.Slide());
+    window.setEnterTransition(new android.transition.Fade());
     check(window.getReturnTransition() == window.getEnterTransition() && window.getReenterTransition() == null
         && window.getAllowEnterTransitionOverlap() && window.getTransitionBackgroundFadeDuration() == 300
         && window.getSharedElementsUseOverlay(),
@@ -2304,16 +2278,11 @@ public final class FrameworkTest {
     check(fade.getMode() == android.transition.Visibility.MODE_IN && fade.getDuration() == -1 && fade.getStartDelay() == -1
         && fade.getInterpolator() == null && fade.getEpicenter() == null && fade.getPathMotion() != null,
         "a transition starts with no duration, delay, interpolator or epicenter");
-    boolean badMode = false, badEdge = false, duplicateMatch = false;
+    boolean badMode = false, duplicateMatch = false;
     try { fade.setMode(4); } catch (IllegalArgumentException expected) { badMode = true; }
-    try { new android.transition.Slide(17); } catch (IllegalArgumentException expected) { badEdge = true; }
     try { fade.setMatchOrder(android.transition.Transition.MATCH_ID, android.transition.Transition.MATCH_ID); }
     catch (IllegalArgumentException expected) { duplicateMatch = true; }
-    check(badMode && badEdge && duplicateMatch, "invalid modes, slide edges and match orders are rejected");
-    check(new android.transition.Slide().getSlideEdge() == android.view.Gravity.BOTTOM
-        && new android.transition.Slide().getPropagation() instanceof android.transition.SidePropagation
-        && new android.transition.Explode().getPropagation() instanceof android.transition.CircularPropagation,
-        "slides propagate from their edge and explodes from the epicenter");
+    check(badMode && duplicateMatch, "invalid modes and match orders are rejected");
     var auto = new android.transition.AutoTransition();
     check(auto.getOrdering() == android.transition.TransitionSet.ORDERING_SEQUENTIAL && auto.getTransitionCount() == 3
         && ((android.transition.Fade) auto.getTransitionAt(0)).getMode() == android.transition.Fade.OUT

@@ -621,6 +621,12 @@ std::string game_dialog(const fs::path &log) {
   }
   return shown >= 0 && last - shown < 60 && frames - frames_at_dialog < 10 ? text : std::string{};
 }
+bool needed_android_2d(const fs::path &log) {
+  std::ifstream in(log, std::ios::binary);
+  for (std::string line; std::getline(in, line);)
+    if (line.find("[launch] Needs Android 2D support: ") != std::string::npos) return true;
+  return false;
+}
 std::string missing_expansion(const fs::path &log) {
   std::ifstream in(log, std::ios::binary);
   std::string name;

@@ -51,6 +51,7 @@ private:
   void on_install_queued() override;
   void on_import_scan() override;
   void on_art_changed(std::string_view id) override;
+  void on_needs_android_2d(std::string_view id) override;
   void tick() override;
   SDL_Window *window_ = nullptr;
   SDL_Renderer *renderer_ = nullptr;
@@ -136,6 +137,9 @@ private:
     std::shared_ptr<Transfer> transfer;
   };
   std::optional<Android2dAsk> android_2d_ask_;
+  // Games that closed needing Android 2D support (on_needs_android_2d): asked
+  // about the component when it is missing, else started again with it.
+  std::vector<std::string> android_2d_after_exit_;
   // Play, or the Android 2D component's question first.
   void request_play(const meta::Game& game);
   void draw_android_2d();

@@ -115,6 +115,10 @@ std::uint32_t android_hardware_version();
 // Accepts and records device loss. Does not destroy guest devices or children;
 // on false the worker must terminate nonzero, without further graphics cleanup.
 bool wait_devices_for_os_quit(std::chrono::milliseconds bound);
+// Starts, at launch, the idle thread wait_devices_for_os_quit runs its bounded
+// wait on. Windows starts no thread while another holds the loader lock, and an
+// exiting driver thread held it for seconds when the app's window closed.
+void prestart_os_quit_worker();
 // A device reported VK_ERROR_DEVICE_LOST while waiting for OS quit; its native objects are left to process exit.
 bool os_quit_device_lost();
 void release_os_device_resources(VkDevice);

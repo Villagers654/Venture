@@ -1,4 +1,6 @@
 #include "common/environment.h"
+#include "common/android/manifest.h"
+#include "common/layoutlib_component.h"
 #include "core/process_runtime.h"
 #include "core/launch_payload.h"
 #include "core/java_script_loader.h"
@@ -142,7 +144,14 @@ void configure_game(const std::filesystem::path& install,
     // its VR activities are view-based too (a 2D menu that starts an AppCompat
     // VR activity in a new task). A restart into a 2D activity of a VR game
     // gets them as well.
-    config.launches_2d = config.has_code && (manifest_launches_2d(manifest) || config.starts_on_panel);
+    // An immersive app whose own code draws Android views gets them too
+    // (android::uses_android_views: 4XVR's menus are LinearLayouts it renders
+    // into VR textures).
+    // A game whose main thread died on API only they have gets them as well
+    // (layoutlib_component::needs_2d).
+    config.launches_2d = config.has_code && (manifest_launches_2d(manifest) || config.starts_on_panel ||
+                                             android::uses_android_views(config.apk, config.package) ||
+                                             layoutlib_component::needs_2d(paths::data_dir(), config.package));
   log::info("launch", "Guest device identity: {} ({}){}", config.device_identity->model,
             config.device_identity->device,
             config.device_identity == &native_device_identity() ? "" : " via Horizon compatibility mode");

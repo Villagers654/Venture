@@ -494,7 +494,10 @@ void launch_android_app(const AppLaunchOptions& options) {
   struct ClearObserver { ~ClearObserver() { xr::set_frame_observer(nullptr); xr::set_display_observer(nullptr); } } clear_observer;
 
   platform::RuntimeStop stop(options.parent_pid);
-  if (os_quit::enabled) os_quit::thread_cleanup = gfx::release_thread_for_os_quit;
+  if (os_quit::enabled) {
+    os_quit::thread_cleanup = gfx::release_thread_for_os_quit;
+    vulkan::prestart_os_quit_worker();
+  }
   std::atomic<bool> closing{false}, host_stop{false};
   std::jthread monitor([&](std::stop_token token) {
     const auto started = std::chrono::steady_clock::now();

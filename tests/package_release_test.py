@@ -35,7 +35,7 @@ expected |= {"avutil-60.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dl
 # Android 2D apps' framework ships where the build made it (x86_64 hosts).
 layoutlib = (layout_parent / "bin/venture-framework-2d.jar").is_file()
 if layoutlib:
-    expected |= {"venture-framework-2d.jar", "layoutlib.json"}
+    expected |= {"venture-framework-2d.jar", "layoutlib.json", "android-2d-index.txt"}
 assert {p for p in actual if "/" not in p} == expected
 directories = {"java", "licenses"}
 if layoutlib:

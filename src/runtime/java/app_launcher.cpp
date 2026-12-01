@@ -6,8 +6,11 @@
 #include <array>
 #include <exception>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "android/package_assets.h"
+#include "common/layoutlib_component.h"
 #include "common/log.h"
 #include "common/paths.h"
 #include "core/process.h"
@@ -39,6 +42,62 @@ std::string throwable_text(JNIEnv* env, jthrowable throwable) {
   std::ranges::replace(text, '\r', ' ');
   if (text.size() > 400) text = text.substr(0, 400) + "...";
   return text;
+}
+std::string java_string(JNIEnv* env, jobject value) {
+  std::string text;
+  if (!value) return text;
+  if (const char* chars = env->GetStringUTFChars(static_cast<jstring>(value), nullptr)) {
+    text = chars;
+    env->ReleaseStringUTFChars(static_cast<jstring>(value), chars);
+  }
+  env->DeleteLocalRef(value);
+  return text;
+}
+// Each throwable of the cause chain as its class name and message.
+std::vector<std::pair<std::string, std::string>> throwable_chain(JNIEnv* env, jthrowable throwable) {
+  std::vector<std::pair<std::string, std::string>> chain;
+  auto throwable_class = env->FindClass("java/lang/Throwable");
+  auto class_class = env->FindClass("java/lang/Class");
+  auto get_message = throwable_class ? env->GetMethodID(throwable_class, "getMessage", "()Ljava/lang/String;") : nullptr;
+  auto get_cause = throwable_class ? env->GetMethodID(throwable_class, "getCause", "()Ljava/lang/Throwable;") : nullptr;
+  auto get_name = class_class ? env->GetMethodID(class_class, "getName", "()Ljava/lang/String;") : nullptr;
+  if (get_message && get_cause && get_name) {
+    jobject current = throwable ? env->NewLocalRef(throwable) : nullptr;
+    for (int depth = 0; current && depth < 8 && !env->ExceptionCheck(); ++depth) {
+      auto cls = env->GetObjectClass(current);
+      auto kind = java_string(env, env->CallObjectMethod(cls, get_name));
+      env->DeleteLocalRef(cls);
+      auto message = env->ExceptionCheck() ? std::string{} : java_string(env, env->CallObjectMethod(current, get_message));
+      if (env->ExceptionCheck()) break;
+      chain.emplace_back(std::move(kind), std::move(message));
+      auto cause = env->CallObjectMethod(current, get_cause);
+      if (cause && env->IsSameObject(cause, current)) {
+        env->DeleteLocalRef(cause);
+        cause = nullptr;
+      }
+      env->DeleteLocalRef(current);
+      current = cause;
+    }
+    if (current) env->DeleteLocalRef(current);
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  if (throwable_class) env->DeleteLocalRef(throwable_class);
+  if (class_class) env->DeleteLocalRef(class_class);
+  return chain;
+}
+// A game whose main thread died on Android API only the 2D class path has
+// (its classes extend a widget Venture's framework lacks, say) runs with AOSP's
+// views from its next launch on; the launcher reads the line this logs.
+void note_needs_android_2d(const std::vector<std::pair<std::string, std::string>>& chain) {
+  if (chain.empty() || process_config().launches_2d) return;
+  const auto index = layoutlib_component::read_index(paths::executable().parent_path() / "android-2d-index.txt");
+  if (!index) return;
+  for (const auto& [kind, message] : chain)
+    if (const auto api = layoutlib_component::missing_2d_api(*index, kind, message); !api.empty()) {
+      layoutlib_component::mark_needs_2d(paths::data_dir(), process_config().package);
+      log::error("launch", "Needs Android 2D support: the game uses {}, which only Android 2D support has", api);
+      return;
+    }
 }
 }  // namespace
 
@@ -122,6 +181,7 @@ bool run_app_main(const std::string& converted_jar, std::string* error) {
       auto throwable = env->ExceptionOccurred();
       env->ExceptionDescribe();
       env->ExceptionClear();
+      note_needs_android_2d(throwable_chain(env, throwable));
       uncaught = throwable_text(env, throwable);
     }
     if (!failed) {

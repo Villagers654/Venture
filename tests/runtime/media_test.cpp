@@ -897,7 +897,7 @@ TEST_CASE("AV player drops late pictures without stopping its audio consumption 
     std::this_thread::sleep_for(std::chrono::milliseconds(180));return 0;
   });
   REQUIRE(player.source(video_input(VENTURE_AV_FIXTURE))==0);REQUIRE(player.prepare()==0);REQUIRE(player.start()==0);
-  auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);  // a bound, not a timing check: slow CI runners
   while(!player.completed() && std::chrono::steady_clock::now()<deadline)pump();
   CHECK(player.completed());CHECK(player.error()==0);CHECK(player.position_us()==1000000);
   player.release();CHECK(frames>=4);

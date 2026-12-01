@@ -725,6 +725,45 @@ std::vector<std::uint8_t> dex_file(const std::vector<std::string>& names) {
   return out;
 }
 
+// A dex file defining each class with its superclass ("" for none).
+std::vector<std::uint8_t> dex_with_parents(const std::vector<std::pair<std::string, std::string>>& classes) {
+  std::vector<std::string> types;
+  auto type = [&](const std::string& name) {
+    const auto it = std::ranges::find(types, name);
+    if (it != types.end()) return std::uint32_t(it - types.begin());
+    types.push_back(name);
+    return std::uint32_t(types.size() - 1);
+  };
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> defs;
+  for (const auto& [name, parent] : classes) {
+    const auto self = type(name);
+    defs.emplace_back(self, parent.empty() ? 0xffffffffu : type(parent));
+  }
+  const auto n = std::uint32_t(types.size()), count = std::uint32_t(defs.size());
+  const std::uint32_t string_ids = 0x70, type_ids = string_ids + 4 * n, class_defs = type_ids + 4 * n;
+  std::vector<std::uint8_t> out(class_defs + 32 * count, 0);
+  auto put = [&](std::size_t at, std::uint32_t v) { std::memcpy(out.data() + at, &v, 4); };
+  std::memcpy(out.data(), "dex\n035", 8);
+  put(0x38, n);
+  put(0x3c, string_ids);
+  put(0x40, n);
+  put(0x44, type_ids);
+  put(0x60, count);
+  put(0x64, class_defs);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    put(string_ids + 4 * i, std::uint32_t(out.size()));
+    out.push_back(std::uint8_t(types[i].size()));
+    out.insert(out.end(), types[i].begin(), types[i].end());
+    out.push_back(0);
+    put(type_ids + 4 * i, i);
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    put(class_defs + 32 * i, defs[i].first);
+    put(class_defs + 32 * i + 8, defs[i].second);
+  }
+  return out;
+}
+
 fs::path temp_file(const std::string& suffix) {
   return fs::temp_directory_path() /
          ("venture-native-host-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + suffix);
@@ -755,6 +794,32 @@ TEST_CASE("the classes a dex file defines are read from its class table") {
   auto truncated = dex;
   truncated.resize(0x80);
   CHECK_THROWS(android::dex::classes(truncated));
+}
+
+TEST_CASE("an app whose own classes extend Android views, or that bundles Compose, uses Android views") {
+  using Classes = std::vector<std::pair<std::string, std::string>>;
+  auto uses = [](const std::string& package, const std::vector<Member>& members) {
+    const auto apk = temp_file(".apk");
+    write_zip(apk, members);
+    const bool result = android::uses_android_views(apk, package);
+    fs::remove(apk);
+    return result;
+  };
+  CHECK(android::dex::class_parents(dex_with_parents({{"Lcom/a/B;", "Ljava/lang/Object;"}, {"Ljava/lang/Object;", ""}})) ==
+        Classes{{"Lcom/a/B;", "Ljava/lang/Object;"}, {"Ljava/lang/Object;", ""}});
+  // An own class reaching android.widget through the app's own and library classes.
+  CHECK(uses("cn.vr4p.player", {{"classes.dex", dex_with_parents({{"Lcn/vr4p/player/ui/Menu;", "Lcn/vr4p/Base;"}})},
+                                {"classes2.dex", dex_with_parents({{"Lcn/vr4p/Base;", "Landroidx/appcompat/widget/LinearLayoutCompat;"},
+                                                                   {"Landroidx/appcompat/widget/LinearLayoutCompat;", "Landroid/widget/LinearLayout;"}})}}));
+  CHECK(uses("com.example.game", {{"classes.dex", dex_with_parents({{"Lcom/example/Panel;", "Landroid/view/View;"}})}}));
+  CHECK(uses("app.example", {{"classes.dex", dex_with_parents({{"Landroidx/compose/ui/platform/AndroidComposeView;", "Landroid/view/ViewGroup;"}})}}));
+  // Engine and library views, a GL surface or a non-view class of its own do not count.
+  CHECK_FALSE(uses("com.studio.game", {{"classes.dex", dex_with_parents({{"Lcom/unity3d/player/UnityPlayer;", "Landroid/widget/FrameLayout;"},
+                                                                           {"Landroidx/core/widget/NestedScrollView;", "Landroid/widget/FrameLayout;"},
+                                                                           {"Lcom/studio/game/Surface;", "Landroid/opengl/GLSurfaceView;"},
+                                                                           {"Lcom/studio/game/Main;", "Lcom/unity3d/player/UnityPlayerActivity;"},
+                                                                           {"Lcom/studio/game/Watcher;", "Landroid/view/ViewTreeObserver;"}})},
+                                       {"assets/classes9.dex", dex_with_parents({{"Lcom/studio/game/Menu;", "Landroid/widget/LinearLayout;"}})}}));
 }
 
 TEST_CASE("an adapted APK keeps the game's entries, drops its signature and aligns stored entries") {

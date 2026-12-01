@@ -45,6 +45,10 @@
       "name": "Cosmic XR - Space In Your Room",
       "multiplier": 1.6
     },
+    "com.BucketheadEntertainment.RUMBLE2": {
+      "name": "RUMBLE",
+      "multiplier": 1.034
+    },
     "com.CactusVRStudios.CactusCowboyPlantsAtWar": {
       "name": "Cactus Cowboy - Plants At War",
       "multiplier": 1.001
@@ -96,6 +100,10 @@
       "name": "DeoVR Classic - VR Video Player",
       "multiplier": 1.703
     },
+    "com.DigitalLode.Espire1": {
+      "name": "Espire 1: VR Operative",
+      "multiplier": 1.003
+    },
     "com.fasttravelgames.lollipop": {
       "multiplier": 1.005
     },
@@ -118,6 +126,10 @@
     "com.gritGames.Nope": {
       "name": "NOPE CHALLENGE",
       "multiplier": 0.999
+    },
+    "com.gunraiders": {
+      "name": "Gun Raiders",
+      "multiplier": 1.003
     },
     "com.Icosa.OpenBrush": {
       "name": "Open Brush - 3D Painting",
@@ -142,6 +154,10 @@
     "com.ILMxLAB.VaderImmortal.ep3": {
       "name": "Vader Immortal: Episode III",
       "multiplier": 1.001
+    },
+    "com.immersification.vrfs": {
+      "name": "VRFS",
+      "multiplier": 1.75
     },
     "com.InterplayLearning.SkillMillApp": {
       "name": "Interplay Learning",
@@ -205,6 +221,10 @@
       "name": "First Touch for Meta Quest Touch Pro controllers",
       "multiplier": 1.001
     },
+    "com.onehamsa.underdogs": {
+      "name": "UNDERDOGS",
+      "multiplier": 1.759
+    },
     "com.owlchemylabs.jobsimulator": {
       "name": "Job Simulator",
       "multiplier": 1.001
@@ -212,6 +232,10 @@
     "com.parkline.wander": {
       "name": "Wander",
       "multiplier": 1.001
+    },
+    "com.PeopleCanFly.Thunder": {
+      "name": "Bulletstorm VR",
+      "multiplier": 1.194
     },
     "com.PolarityOne.ExoShock": {
       "name": "Exoshock",
@@ -228,6 +252,9 @@
     "com.poncle.vampiresurvivorsvr": {
       "name": "Vampire Survivors VR",
       "multiplier": 1.396
+    },
+    "com.protostar.vrshooter": {
+      "multiplier": 1.2
     },
     "com.Raetae.Artheon": {
       "name": "Artheon – The Living Museum",
@@ -253,6 +280,10 @@
       "name": "Home Sports",
       "multiplier": 1.001
     },
+    "com.resolutiongames.ignis": {
+      "name": "Blaston",
+      "multiplier": 1.002
+    },
     "com.Rockhopper.GuitarGods": {
       "multiplier": 1.323
     },
@@ -272,6 +303,9 @@
       "name": "1776",
       "multiplier": 1.0
     },
+    "com.SDI.BHM": {
+      "multiplier": 1.001
+    },
     "com.SDI.TWD": {
       "name": "The Walking Dead: Saints & Sinners",
       "multiplier": 1.001
@@ -285,6 +319,10 @@
     },
     "com.slindev.grab_demo": {
       "name": "GRAB",
+      "multiplier": 1.0
+    },
+    "com.spectralgames.lightkeepers": {
+      "name": "The Lightkeepers: Protect the Lighthouse",
       "multiplier": 1.0
     },
     "com.squidostudio.spellcast": {
@@ -316,6 +354,10 @@
     "com.twistedpixelgames.PILO": {
       "name": "Marvel's Deadpool VR",
       "multiplier": 0.999
+    },
+    "com.twolivesleft.kbs": {
+      "name": "Kaiju Battle Simulator",
+      "multiplier": 1.007
     },
     "com.Ubisoft.ACNexusVR": {
       "name": "Assassin’s Creed® Nexus VR",

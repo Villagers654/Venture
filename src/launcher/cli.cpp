@@ -920,7 +920,7 @@ int Cli::play_game(const Args &args) {
   if (auto as = args.value("--as"))
     key = resolve_account(*as, true);
   if (const auto size = android_2d_download(g.id)) {
-    if (!confirm(args, std::format("{} is a 2D Android app. Download Venture's Android 2D support ({} MB, once)?",
+    if (!confirm(args, std::format("{} uses Android's 2D interface. Download Venture's Android 2D support ({} MB, once)?",
                                    g.name, (*size + (1 << 20) - 1) >> 20)))
       return 1;
     if (!json_) std::cout << "Downloading Android 2D support..." << std::endl;

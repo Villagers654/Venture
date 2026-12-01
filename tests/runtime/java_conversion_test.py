@@ -264,6 +264,34 @@ public class Holder {
             self.assertTrue(report["translation_complete"], report["failures"])
             self.assertTrue(any(f.get("kind") == "java.lang.IllegalAccessError" for f in report["failures"]))
 
+    def test_app_class_extending_bundled_jdk_internal_class_is_deferred(self):
+        # 4XVR bundles the JDK's XML classes. HotSpot resolves their package to its java.xml
+        # module, which does not export it; ART uses the app's copy.
+        with tempfile.TemporaryDirectory(prefix="java-module-", dir=ROOT / "build") as temp:
+            root = Path(temp)
+            base = root / "com/sun/org/apache/xerces/internal/dom/ElementNSImpl.java"
+            base.parent.mkdir(parents=True)
+            base.write_text("package com.sun.org.apache.xerces.internal.dom; public class ElementNSImpl {}", encoding="utf-8")
+            (root / "app").mkdir()
+            (root / "app/Element.java").write_text(
+                "package app; public class Element extends com.sun.org.apache.xerces.internal.dom.ElementNSImpl {}", encoding="utf-8")
+            subprocess.run([java_tool("javac"), "-Xlint:-options", "--release", "8", "-d", str(root / "classes"),
+                            str(base), str(root / "app/Element.java")], check=True)
+            classes = root / "classes.jar"
+            with zipfile.ZipFile(classes, "w") as archive:
+                for name in ("com/sun/org/apache/xerces/internal/dom/ElementNSImpl.class", "app/Element.class"):
+                    archive.write(root / "classes" / name, name)
+            dex = root / "classes.dex"
+            subprocess.run([java_tool("java"), "-cp", str(DEPS / "dex2jar/lib/*"), "com.android.dx.command.Main",
+                            "--dex", "--min-sdk-version=26", "--output=" + str(dex), str(classes)], check=True)
+            apk = root / "module.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.write(dex, "classes.dex")
+            _, report = convert(apk, "com.venture.module", root / "cache")
+            self.assertTrue(report["translation_complete"], report["failures"])
+            self.assertTrue(any("superclass access check failed" in str(f.get("detail")) for f in report["failures"]),
+                            report["failures"])
+
     def test_missing_external_class_never_publishes_ready_cache(self):
         with tempfile.TemporaryDirectory(prefix="java-missing-", dir=ROOT / "build") as temp:
             root = Path(temp)

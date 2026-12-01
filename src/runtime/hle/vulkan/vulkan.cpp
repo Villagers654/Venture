@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
 #include <future>
 #include <thread>
 #include <exception>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -3282,6 +3284,36 @@ stall_finder::GpuEvidence stall_evidence() {
 }
 static std::atomic<bool> quit_device_lost{false};
 bool os_quit_device_lost() { return quit_device_lost.load(); }
+namespace {
+// One thread, started early, that runs the quit's bounded wait (see vulkan.h).
+struct OsQuitWorker {
+  std::mutex mutex;
+  std::condition_variable ready;
+  std::function<void()> job;
+  bool started = false, taken = false;
+};
+OsQuitWorker& os_quit_worker() {
+  static auto* worker = new OsQuitWorker;  // a detached thread may outlive exit
+  return *worker;
+}
+}  // namespace
+void prestart_os_quit_worker() {
+  auto& w = os_quit_worker();
+  std::lock_guard lock(w.mutex);
+  if (w.started) return;
+  try {
+    std::thread([&w] {
+      std::unique_lock lock(w.mutex);
+      w.ready.wait(lock, [&] { return bool(w.job); });
+      auto job = std::move(w.job);
+      lock.unlock();
+      job();
+    }).detach();
+    w.started = true;
+  } catch (const std::system_error& error) {
+    log::warn("launch", "OS quit Vulkan worker not started early: {}", error.what());
+  }
+}
 bool wait_devices_for_os_quit(std::chrono::milliseconds bound) {
   // Guest execution must already be stopped. Snapshot the dispatch pointers;
   // never retain the registry lock while acquiring queue locks or in a driver.
@@ -3335,13 +3367,28 @@ bool wait_devices_for_os_quit(std::chrono::milliseconds bound) {
     return true;
   });
   auto complete = task->get_future();
-  std::thread worker([task] { (*task)(); });
+  std::thread worker;
+  {
+    auto& w = os_quit_worker();
+    std::unique_lock lock(w.mutex);
+    if (w.started && !w.taken) {
+      w.taken = true;
+      w.job = [task] { (*task)(); };
+      lock.unlock();
+      w.ready.notify_one();
+    } else {
+      lock.unlock();
+      worker = std::thread([task] { (*task)(); });
+    }
+  }
   if (complete.wait_for(bound) != std::future_status::ready) {
-    worker.detach();
+    if (worker.joinable()) worker.detach();
     log::error("launch", "OS quit Vulkan queue/device idle timed out after {} ms (P1)", bound.count());
+    for (const auto& [queue, owner] : gfx::held_queue_locks())
+      log::error("launch", "OS quit Vulkan queue={} lock still held by thread {}", sync_trace::handle(queue), owner);
     return false;
   }
-  worker.join();
+  if (worker.joinable()) worker.join();
   try { return complete.get(); }
   catch (const std::exception& error) {
     log::error("launch", "OS quit Vulkan idle exception: {}", error.what());

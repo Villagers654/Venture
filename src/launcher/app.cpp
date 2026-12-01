@@ -13,6 +13,7 @@
 #include <chrono>
 #include <csignal>
 #include <fstream>
+#include <utility>
 #include "launcher/ui/logo.h"
 #include "launcher/ui/style.h"
 #include "launcher/window_style.h"
@@ -277,6 +278,7 @@ void App::wake() {
 }
 void App::on_refresh() { textures_->retry(); }
 void App::on_art_changed(std::string_view id) { textures_->forget(id); }
+void App::on_needs_android_2d(std::string_view id) { android_2d_after_exit_.emplace_back(id); }
 void App::on_install_queued() {
   // A smoke that opens a game page keeps it so the page's progress is visible.
   if (options_.smoke_select.empty())
@@ -491,6 +493,14 @@ SDL_Texture *App::heart(int pixels, bool outline) {
 }
 void App::tick() {
   Core::tick();
+  for (const auto ids = std::exchange(android_2d_after_exit_, {}); const auto &id : ids) {
+    const auto *g = game(id);
+    if (!g || (running_.contains(id) && !running_.at(id).exit)) continue;
+    if (const auto size = android_2d_download(id))
+      android_2d_ask_ = Android2dAsk{id, play_key(id), g->name, *size};
+    else
+      action([&] { play_as(id, play_key(id)); });
+  }
   take_import_picks();
   take_controls_files();
   textures_->drain();

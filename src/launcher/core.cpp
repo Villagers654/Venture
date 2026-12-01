@@ -1796,7 +1796,14 @@ std::optional<std::uint64_t> Core::android_2d_download(std::string_view id) cons
   for (const auto &f : install->plan.files) {
     if (f.kind != "apk" || !f.base()) continue;
     try {
-      if (android::launches_2d(android::read_apk(install->directory / paths::from_utf8(f.name)))) return component->size;
+      // The runtime's rule (core/process.cpp): a 2D launch activity, an
+      // immersive app whose own code draws Android views, or a game that died
+      // on Android API only the component has.
+      const auto apk = install->directory / paths::from_utf8(f.name);
+      const auto manifest = android::read_apk(apk);
+      if (android::launches_2d(manifest) || android::uses_android_views(apk, manifest.package) ||
+          layoutlib_component::needs_2d(data_, manifest.package))
+        return component->size;
     } catch (const std::exception &e) {
       log::warn("launch", "Could not read {}'s manifest: {}", f.name, e.what());
     }
@@ -2576,7 +2583,13 @@ void Core::tick() {
         game_locks_.erase(id);
         log::info("runtime", "Quest application {} exited with code {}.", id,
                   *r.exit);
-        if (auto obb = library::missing_expansion(r.log); !obb.empty()) {
+        if (library::needed_android_2d(r.log)) {
+          auto entry = game(id);
+          // i18n: Why a game closed, on its card in the library.
+          r.failure = i18n::tr("It needs Android 2D support. Start it again.");
+          log::info("runtime", "{} needs Android 2D support from its next launch on.", id);
+          on_needs_android_2d(id);
+        } else if (auto obb = library::missing_expansion(r.log); !obb.empty()) {
           auto entry = game(id);
           r.failure = i18n::trf("Its install lacks the expansion file {0}. Import the game again together with "
                                 "that file (it is in Android/obb/{1} on the headset).", obb,

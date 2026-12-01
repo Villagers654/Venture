@@ -32,9 +32,15 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 LOCK = json.loads((HERE / "toolchain.lock.json").read_text())
+# Upstream ANGLE commit Venture's fork is based on. It names the .deps slot
+# (cmake/AngleRoot.cmake), the cache entries and Chromium's toolchain pins.
 PIN = "d2e5e488da0c6215f8276e5b8d992a4a6ec20c32"
+# Venture's ANGLE: github.com/Villagers654/venture-angle, branch `venture`
+# (PIN plus one commit per Venture change). Changes to ANGLE go there.
+FORK = "2348f33df40538d2ea740361e69cbaa45c79a267"
+ANGLE_URL = "https://github.com/Villagers654/venture-angle.git"
+# Only Chromium's build scripts (build/, a DEPS checkout) are still patched.
 PATCHES = sorted((ROOT / "third_party/angle-patches").rglob("*.patch"))
-ANGLE_URL = "https://chromium.googlesource.com/angle/angle.git"
 DEPOT_URL = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
 
 
@@ -88,7 +94,8 @@ def checkout(path: Path, url: str, revision: str, env):
         run(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=path, env=env)
     actual = run(["git", "rev-parse", "HEAD"], cwd=path, env=env, capture=True).strip()
     if actual != revision:
-        raise RuntimeError(f"{path}: expected {revision}, found {actual}; use a separate --cache")
+        raise RuntimeError(f"{path}: expected {revision}, found {actual}; use a separate --cache "
+                           f"(or check out {revision} from {url} there)")
 
 
 def prepare(cache: Path, swiftshader: bool, env, cpu: str = "x64"):
@@ -107,7 +114,7 @@ def prepare(cache: Path, swiftshader: bool, env, cpu: str = "x64"):
     # checkout itself is already in the shared cache, so no second mirror is needed.
     env.pop("GIT_CACHE_PATH", None)
     source = cache / "source"
-    checkout(source, ANGLE_URL, PIN, env)
+    checkout(source, ANGLE_URL, FORK, env)
     custom_deps = {"third_party/VK-GL-CTS/src": None, "third_party/catapult": None}
     if not swiftshader:
         custom_deps["third_party/SwiftShader"] = None
@@ -117,10 +124,18 @@ def prepare(cache: Path, swiftshader: bool, env, cpu: str = "x64"):
         "custom_vars": {"checkout_angle_cl_deps": False, "checkout_angle_dawn_deps": False},
     }]) + "\n"
     (source / ".gclient").write_text(config)
-    sync_key = hashlib.sha256((PIN + config).encode()).hexdigest()
+    # The checkouts gclient makes follow DEPS, whatever the fork commit.
+    sync_key = hashlib.sha256((source / "DEPS").read_bytes() + config.encode()).hexdigest()
     stamp = cache / "sync.json"
     if not stamp.exists() or json.loads(stamp.read_text()).get("key") != sync_key:
         gclient = depot / ("gclient.bat" if os.name == "nt" else "gclient")
+        # gclient refuses to sync a checkout with local changes: take the build/
+        # patches back out first (prepare applies them again below).
+        if (source / "build/.git").exists():
+            for patch in reversed([p for p in PATCHES if p.parent.name == "chromium-build"]):
+                if subprocess.run(["git", "apply", "-R", "--check", patch], cwd=source / "build", env=env,
+                                  capture_output=True).returncode == 0:
+                    run(["git", "apply", "-R", patch], cwd=source / "build", env=env)
         run([gclient, "sync", "--nohooks", "--shallow", "-j", "4"], cwd=source, env=env)
         stamp.write_text(json.dumps({"key": sync_key}) + "\n")
 
@@ -259,76 +274,6 @@ def valid_artifact(path: Path, key: str, target_os: str = sys.platform) -> bool:
         for name, digest in data["files"].items())
 
 
-def reuse_legacy_artifact(cache: Path, swiftshader: bool) -> Path | None:
-    """Verify the exact equivalent pre-rebrand patch stack, then stage locally.
-
-    DLL ABI/layout and numeric EGL tokens did not change. The runtime accepts
-    the legacy advertised extension; no shared cache artifact is edited.
-    """
-    legacy_lower = "questport"  # rebrand: legacy ANGLE patch/header names
-    legacy_title = "QuestPort"  # rebrand: legacy ANGLE patch contents
-    legacy_upper = "QUESTPORT"  # rebrand: legacy ANGLE patch contents
-    def legacy_bytes(data):
-        return data.replace(b"venture", legacy_lower.encode()).replace(b"Venture", legacy_title.encode()).replace(b"VENTURE", legacy_upper.encode())
-    expected = {p.name.replace("venture", legacy_lower): hashlib.sha256(legacy_bytes(p.read_bytes())).hexdigest() for p in PATCHES}
-    legacy_header = f"include/EGL/eglext_angle_{legacy_lower}.h"
-    for candidate in sorted((cache / "prebuilt").glob(f"{PIN}-*-{sys.platform}-x64")):
-        try:
-            manifest = json.loads((candidate / "manifest.json").read_text())
-            if manifest.get("angle_commit") != PIN or manifest.get("patches") != expected or manifest.get("toolchain") != LOCK:
-                continue
-            files = manifest["files"]
-            suffix = ".dll" if os.name == "nt" else ".so"
-            required = {"bin/libEGL" + suffix, "bin/libGLESv2" + suffix, legacy_header, "LICENSE"}
-            if not required <= files.keys() or (swiftshader and not any("vk_swiftshader" in name for name in files)):
-                continue
-            if not all((candidate / name).is_file() and sha(candidate / name) == digest for name, digest in files.items()):
-                continue
-        except (OSError, ValueError, KeyError):
-            continue
-        # Header adaptation belongs to this worktree; preserve the verified DLLs
-        # and legal notices through junctions/symlinks without copying large data.
-        staged = ROOT / ".deps/angle-venture" / candidate.name
-        if not staged.exists():
-            staged.mkdir(parents=True)
-            shutil.copytree(candidate / "include", staged / "include")
-            header = staged / legacy_header
-            updated = header.read_bytes().replace(legacy_upper.encode(), b"VENTURE").replace(legacy_lower.encode(), b"venture").replace(legacy_title.encode(), b"Venture")
-            header.unlink()
-            (staged / "include/EGL/eglext_angle_venture.h").write_bytes(updated)
-            for name in ("bin", "lib", "licenses"):
-                if (candidate / name).exists():
-                    link_install(staged / name, candidate / name)
-            shutil.copy2(candidate / "LICENSE", staged / "LICENSE")
-            (staged / "legacy-artifact.json").write_text(json.dumps({"source": str(candidate), "key": manifest["key"]}) + "\n")
-        adapted = {}
-        for name, digest in files.items():
-            new_name = name.replace(legacy_lower, "venture").replace(legacy_upper, "VENTURE")
-            if name.startswith("include/EGL/") or name.startswith("EGL_"):
-                original = (candidate / name).read_bytes()
-                updated = original.replace(legacy_upper.encode(), b"VENTURE").replace(legacy_lower.encode(), b"venture").replace(legacy_title.encode(), b"Venture")
-                destination = staged / new_name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if not destination.exists() or destination.read_bytes() != updated:
-                    destination.write_bytes(updated)
-                if new_name != name and (staged / name).exists(): (staged / name).unlink()
-                adapted[new_name] = hashlib.sha256(updated).hexdigest()
-            else:
-                if "/" not in name and not (staged / name).exists(): shutil.copy2(candidate / name, staged / name)
-                adapted[new_name] = digest
-        adapted_manifest = dict(manifest, key="venture-legacy-" + manifest["key"],
-            source_key=manifest["key"], legacy_abi=True,
-            patches={p.name: sha(p) for p in PATCHES}, files=adapted)
-        (staged / "manifest.json").write_text(json.dumps(adapted_manifest, indent=2) + "\n")
-        # A default-directory migration moves the shared artifact. Refresh even
-        # existing adapters so their absolute junction targets keep resolving.
-        for name in ("bin", "lib", "licenses"):
-            if (candidate / name).exists(): link_install(staged / name, candidate / name)
-        print("Reusing SHA-256-verified pre-rebrand ANGLE ABI; adapted headers in .deps/angle-venture", flush=True)
-        return staged
-    return None
-
-
 def install(source: Path, output: Path, destination: Path, key: str, elapsed: float, compiler: str = ""):
     destination.mkdir(parents=True)
     for subdir in ("bin", "lib", "licenses"):
@@ -369,7 +314,7 @@ def install(source: Path, output: Path, destination: Path, key: str, elapsed: fl
     shutil.copy2(output / "args.gn", destination / "args.gn")
     files = {p.relative_to(destination).as_posix(): sha(p)
              for p in sorted(destination.rglob("*")) if p.is_file()}
-    manifest = {"key": key, "angle_commit": PIN,
+    manifest = {"key": key, "angle_commit": FORK, "upstream_commit": PIN,
                 "patches": {p.name: sha(p) for p in PATCHES},
                 "toolchain": LOCK, "build_seconds": elapsed, "files": files}
     if compiler:
@@ -412,8 +357,8 @@ def main():
     if args.target == "host" and (platform.machine().lower() not in ("amd64", "x86_64") or sys.platform not in ("win32", "linux")):
         parser.error("Only Windows x64 and Linux x64 hosts are supported")
     if not PATCHES:
-        raise RuntimeError("Missing Venture ANGLE patch")
-    recipe = {"pin": PIN, "patches": [sha(p) for p in PATCHES], "lock": LOCK,
+        raise RuntimeError("Missing Chromium build patch")
+    recipe = {"pin": PIN, "fork": FORK, "patches": [sha(p) for p in PATCHES], "lock": LOCK,
               "script": sha(Path(__file__)), "provision": sha(HERE / "provision_msvc.py"),
               "platform": target_os, "swiftshader": args.swiftshader}
     if cpu != "x64":
@@ -427,11 +372,6 @@ def main():
     artifact = cache / "prebuilt" / key
     with cache_lock(cache / "build.lock"):
         valid = valid_artifact(artifact, key, target_os)
-        if not valid and not args.prepare_only and args.target == "host":
-            compatible = reuse_legacy_artifact(cache, args.swiftshader)
-            if compatible:
-                link_install(slot, compatible)
-                return
         if (args.prepare_only or not valid) and args.target != "host" and (
                 sys.platform != "linux" or platform.machine().lower() not in ("amd64", "x86_64", "aarch64", "arm64")):
             parser.error(f"{args.target} builds on a Linux x64 or arm64 host; copy its {key} artifact into {cache / 'prebuilt'}")

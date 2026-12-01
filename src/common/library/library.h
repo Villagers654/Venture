@@ -105,6 +105,9 @@ std::vector<std::string> missing_expansions(const Install &install);
 // The expansion file (.obb) a run looked for and its install lacks, when the
 // game then never rendered past its first frames; empty otherwise.
 std::string missing_expansion(const fs::path &log);
+// A run whose game's Android main thread died on Android API only Android 2D
+// support has (java/app_launcher.cpp); its next launch has it.
+bool needed_android_2d(const fs::path &log);
 // A run whose game asked for Meta device attestation (an integrity token only
 // a real headset can produce), was refused, and closed within a minute.
 bool needed_device_attestation(const fs::path &log);

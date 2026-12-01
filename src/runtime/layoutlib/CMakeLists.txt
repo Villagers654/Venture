@@ -138,5 +138,19 @@ add_custom_command(OUTPUT "${venture_stamp}"
   DEPENDS "${PROJECT_SOURCE_DIR}/LICENSES/Apache-2.0.txt"
   VERBATIM)
 
+# What the 2D class path has that Venture's own framework lacks. It ships beside
+# the runtime, not in the downloaded component: the runtime reads it when a game
+# dies on a missing Android class, before layoutlib is on the PC
+# (java/android_views.cpp).
+set(VENTURE_ANDROID_2D_INDEX "${CMAKE_BINARY_DIR}/bin/android-2d-index.txt" CACHE INTERNAL "Android 2D API index")
+add_custom_command(OUTPUT "${VENTURE_ANDROID_2D_INDEX}"
+  COMMAND "${venture_java}" -cp "${venture_asm}" "${venture_tools}/Android2dIndex.java" "${VENTURE_ANDROID_2D_INDEX}"
+    "${VENTURE_FRAMEWORK_JAR}" "${VENTURE_FRAMEWORK_2D_JAR}" "${VENTURE_LAYOUTLIB_JAR}"
+  DEPENDS "${venture_tools}/Android2dIndex.java" "${VENTURE_FRAMEWORK_JAR}" "${VENTURE_FRAMEWORK_2D_JAR}"
+    "${VENTURE_LAYOUTLIB_JAR}"
+  VERBATIM)
+
 add_custom_target(venture-layoutlib ALL DEPENDS "${VENTURE_FRAMEWORK_2D_JAR}" "${VENTURE_LAYOUTLIB_JAR}"
-  "${venture_out}/framework-res.apk" "${venture_stamp}")
+  "${venture_out}/framework-res.apk" "${venture_stamp}" "${VENTURE_ANDROID_2D_INDEX}")
+# The index reads venture-framework.jar, built in another directory.
+add_dependencies(venture-layoutlib venture-framework)

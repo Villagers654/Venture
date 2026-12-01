@@ -36,6 +36,26 @@ TEST_CASE("libc A UTF-8 split state, overlong rejection, size queries and UTF-32
   CHECK(f.invoke("wcsnrtombs", {h2g(out), h2g(&wide_source), 4, 2, h2g(&state)}) == 1);
   CHECK(wide_source == wide + 1);
 }
+TEST_CASE("libc A UTF-16 conversion splits and joins surrogate pairs") {
+  test::LibcFixture f;
+  std::uint64_t state = 0;
+  std::uint16_t unit = 0;
+  char out[16]{};
+  CHECK(f.invoke("mbrtoc16", {h2g(&unit), h2g("\xf0\x9f\x98\x80"), 4, h2g(&state)}) == 4);
+  CHECK(unit == 0xd83d);
+  CHECK(f.invoke("mbsinit", {h2g(&state)}) == 0);
+  CHECK(f.invoke("mbrtoc16", {h2g(&unit), h2g(""), 0, h2g(&state)}) == UINT64_MAX - 2);
+  CHECK(unit == 0xde00);
+  CHECK(state == 0);
+  CHECK(f.invoke("mbrtoc16", {h2g(&unit), h2g("\xe2\x82\xac"), 3, h2g(&state)}) == 3);
+  CHECK(unit == 0x20ac);
+  CHECK(f.invoke("c16rtomb", {h2g(out), 0xd83d, h2g(&state)}) == 0);
+  CHECK(f.invoke("c16rtomb", {h2g(out), 0xde00, h2g(&state)}) == 4);
+  CHECK(std::string(out, 4) == "\xf0\x9f\x98\x80");
+  CHECK(state == 0);
+  CHECK(f.invoke("c16rtomb", {h2g(out), 0xde00, h2g(&state)}) == UINT64_MAX);
+  CHECK(f.invoke("c16rtomb", {h2g(out), 'A', h2g(&state)}) == 1);
+}
 TEST_CASE("libc A UTC normalization, leap years, ISO weeks and strptime") {
   test::LibcFixture f;
   hle::libc::GuestTm tm{};

@@ -330,7 +330,11 @@ public final class ApkCache {
         return publish(work, context, report);
     }
 
-    static final Pattern INACCESSIBLE_SUPER = Pattern.compile("cannot access its (?:abstract )?super(?:class|interface) (\\S+)");
+    // The class an app class could not link against. A JDK module that owns the package of
+    // a class the APK bundles hides the app's copy, which ART would use (4XVR ships the JDK's
+    // XML, naming and Kerberos classes, #197); HotSpot then reports it inaccessible, final or sealed.
+    static final Pattern UNLINKABLE_CLASS = Pattern.compile("cannot access its (?:abstract )?super(?:class|interface) (\\S+)"
+        + "|cannot access class (\\S+) \\(in (?:unnamed )?module|cannot inherit from (?:final|sealed) class (\\S+)");
 
     static Set<String> classNames(List<Path> jars) throws IOException {
         Set<String> names = new HashSet<>();
@@ -357,11 +361,13 @@ public final class ApkCache {
             // Stremio's libVLC bundles Blu-ray menu classes in java.awt and java.io.
             if ("java.lang.SecurityException".equals(kind)) return str(f, "detail").startsWith("Prohibited package name:");
             // ART links a class when it is first used and fails it then. An app class that cannot
-            // access another app class (Alcove's media-compat classes extend a package-private
-            // Stub in another package) is the app's own; an inaccessible framework class is ours.
-            if ("java.lang.IllegalAccessError".equals(kind)) {
-                Matcher m = INACCESSIBLE_SUPER.matcher(str(f, "detail"));
-                return m.find() && !frameworkClasses.contains(m.group(1).replace('.', '/'));
+            // link against another app class (Alcove's media-compat classes extend a package-private
+            // Stub in another package) is the app's own; an unlinkable framework class is ours.
+            if ("java.lang.IllegalAccessError".equals(kind) || "java.lang.IncompatibleClassChangeError".equals(kind)) {
+                Matcher m = UNLINKABLE_CLASS.matcher(str(f, "detail"));
+                if (!m.find()) return false;
+                String other = m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
+                return !frameworkClasses.contains(other.replace('.', '/'));
             }
             return "java.lang.NoClassDefFoundError".equals(kind) || "java.lang.ClassNotFoundException".equals(kind)
                 || "java.lang.VerifyError".equals(kind);

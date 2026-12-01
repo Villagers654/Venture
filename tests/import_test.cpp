@@ -1000,3 +1000,58 @@ TEST_CASE("the Android 2D component is found where a build or a release put it, 
   CHECK(lc::find(bin, data) == bin / "layoutlib" / "layoutlib.jar");
   fs::remove_all(root, ec);
 }
+
+TEST_CASE("a game that died on Android API only the 2D class path has needs Android 2D support") {
+  namespace lc = layoutlib_component;
+  Directory d;
+  paths::atomic_write(d.root / "index.txt",
+                      "android/app/Activity>android/view/ContextThemeWrapper\n"
+                      "android/view/View.animate()Landroid/view/ViewPropertyAnimator;\n"
+                      "android/widget/CompoundButton>android/widget/Button\n"
+                      "android/widget/Button>android/widget/TextView\n"
+                      "android/widget/TextView>android/view/View\n"
+                      "android/widget/Switch>android/widget/CompoundButton\n"
+                      "android/widget/Switch\n"
+                      "android/widget/TextView.<init>(Landroid/content/Context;)V\n"
+                      "android/widget/TextView.setText(Ljava/lang/CharSequence;[I)V\n"
+                      "android/graphics/BitmapFactory$Options.inPremultiplied:Z\n");
+  REQUIRE_FALSE(lc::read_index(d.root / "missing.txt"));
+  const auto index = lc::read_index(d.root / "index.txt");
+  REQUIRE(index);
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoClassDefFoundError", "android/widget/Switch") == "android/widget/Switch");
+  CHECK(lc::missing_2d_api(*index, "java.lang.ClassNotFoundException", "android.widget.Switch") == "android/widget/Switch");
+  // Methods resolve through the 2D side's superclasses, as the JVM resolves them; constructors do not.
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'android.view.ViewPropertyAnimator android.widget.Switch.animate()'") ==
+        "android/view/View.animate()Landroid/view/ViewPropertyAnimator;");
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'void android.widget.TextView.setText(java.lang.CharSequence, int[])'") ==
+        "android/widget/TextView.setText(Ljava/lang/CharSequence;[I)V");
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'void android.widget.TextView.<init>(android.content.Context)'") ==
+        "android/widget/TextView.<init>(Landroid/content/Context;)V");
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'void android.widget.Button.<init>(android.content.Context)'").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchFieldError",
+                           "Class android.graphics.BitmapFactory$Options does not have member field 'boolean inPremultiplied'") ==
+        "android/graphics/BitmapFactory$Options.inPremultiplied:Z");
+  // Nothing else: API the index does not list, messages that do not say whose
+  // member it is, a class that exists but failed to initialize, other errors.
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoClassDefFoundError", "android/widget/Button").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoClassDefFoundError", "Could not initialize class android.widget.Switch").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoClassDefFoundError", "com/example/Switch").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError", "animate").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'android.view.ViewPropertyAnimator android.widget.Switch.animate(int)'").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchFieldError", "inPremultiplied").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.UnsatisfiedLinkError", "android/widget/Switch").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.RuntimeException", "android.widget.Switch").empty());
+  // The mark lasts, per package, and only for package names.
+  CHECK_FALSE(lc::needs_2d(d.root, "com.example.game"));
+  lc::mark_needs_2d(d.root, "com.example.game");
+  CHECK(lc::needs_2d(d.root, "com.example.game"));
+  CHECK_FALSE(lc::needs_2d(d.root, "com.example.other"));
+  lc::mark_needs_2d(d.root, "../escape");
+  CHECK_FALSE(lc::needs_2d(d.root, "../escape"));
+  CHECK_FALSE(fs::exists(d.root / "components" / "escape"));
+}

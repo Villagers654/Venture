@@ -556,6 +556,11 @@ msgstr "La connexion Meta est prête."
 msgid "{0} closed: {1}"
 msgstr "{0} s'est fermé : {1}"
 
+#. Why a game closed, on its card in the library.
+#: src/launcher/core.cpp:2589
+msgid "It needs Android 2D support. Start it again."
+msgstr "Il a besoin de la prise en charge Android 2D. Relancez-le."
+
 #. Why a game closed, on its card in the library. "Sign in" is the sidebar's button.
 #: src/launcher/core.cpp:2588
 msgid "It needs a Meta account. Use Sign in at the bottom left with the account that owns it, then start it again."
@@ -2568,8 +2573,8 @@ msgstr "Le téléchargement a échoué"
 
 #: src/launcher/ui/views.cpp:4239
 #, python-brace-format
-msgid "{0} is a 2D Android app. Venture needs to download its Android 2D support once to run it ({1}). Download it now?"
-msgstr "{0} est une application Android 2D. Venture doit télécharger une fois sa prise en charge Android 2D pour la lancer ({1}). La télécharger maintenant ?"
+msgid "{0} uses Android's 2D interface. Venture needs to download its Android 2D support once to run it ({1}). Download it now?"
+msgstr "{0} utilise l'interface 2D d'Android. Venture doit télécharger une fois sa prise en charge Android 2D pour la lancer ({1}). La télécharger maintenant ?"
 
 #: src/launcher/ui/views.cpp:4242
 msgid "Download and play"

@@ -146,7 +146,31 @@ bool user_shadow_stack_active() {
   return GetProcessMitigationPolicy(GetCurrentProcess(), ProcessUserShadowStackPolicy, &policy, sizeof(policy)) &&
          policy.EnableUserShadowStack;
 }
-std::string mutex_owner_thread(std::recursive_mutex&) { return "unknown"; }
+std::string mutex_owner_thread(std::recursive_mutex& m) {
+  // libc++'s Windows recursive_mutex is a CRITICAL_SECTION; OwningThread holds
+  // the owner's thread id. A racy read is fine for a diagnostic.
+  static_assert(sizeof(*m.native_handle()) >= sizeof(CRITICAL_SECTION));
+  const auto* section = reinterpret_cast<const CRITICAL_SECTION*>(m.native_handle());
+  const auto tid = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(
+      reinterpret_cast<const volatile HANDLE&>(section->OwningThread)));
+  if (!tid) return "none";
+  std::string name;
+  using Description = HRESULT (WINAPI*)(HANDLE, PWSTR*);
+  static const auto describe = reinterpret_cast<Description>(
+      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
+  if (HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid)) {
+    PWSTR wide = nullptr;
+    if (describe && SUCCEEDED(describe(thread, &wide)) && wide) {
+      if (const int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr); n > 1) {
+        name.resize(n - 1);
+        WideCharToMultiByte(CP_UTF8, 0, wide, -1, name.data(), n, nullptr, nullptr);
+      }
+      LocalFree(wide);
+    }
+    CloseHandle(thread);
+  }
+  return std::to_string(tid) + " (" + name + ")";
+}
 bool process_resident_memory(ProcessResidentMemory& out) {
   PROCESS_MEMORY_COUNTERS counters{};
   counters.cb = sizeof(counters);

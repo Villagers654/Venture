@@ -107,6 +107,9 @@ protected:
   virtual void on_import_scan() {}
   // A game's cached art changed on disk (a store link was set or removed).
   virtual void on_art_changed(std::string_view /*id*/) {}
+  // A game closed because it needs Android 2D support it ran without
+  // (library::needed_android_2d); it gets it from its next launch on.
+  virtual void on_needs_android_2d(std::string_view /*id*/) {}
 
   Options options_;
   // What this machine can do (host_features.h): the interface shows only what applies.

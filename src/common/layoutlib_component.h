@@ -17,6 +17,9 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace venture::layoutlib_component {
 struct Manifest {
@@ -38,4 +41,24 @@ fs::path ensure(const fs::path &bin, const fs::path &data, std::stop_token stop 
 // Unpacks a downloaded archive into `target` (through a sibling temporary folder
 // and one rename); every member must stay inside it. Exposed for tests.
 void unpack(const fs::path &archive, const fs::path &target, std::stop_token stop = {});
+
+// Games that need Android 2D support although their APK does not show it: their
+// Android main thread died on Android API that only the 2D class path has
+// (java/app_launcher.cpp). Their later launches get AOSP's views, and the
+// launcher offers the component for them as for any 2D app.
+bool needs_2d(const fs::path &data, std::string_view package);
+void mark_needs_2d(const fs::path &data, std::string_view package);
+
+// bin/android-2d-index.txt (tools/layoutlib/Android2dIndex.java): the Android
+// API the 2D class path has and Venture's own framework does not.
+struct Index {
+  std::unordered_set<std::string> entries;
+  std::unordered_map<std::string, std::string> parents;  // a class's superclass on the 2D side
+};
+std::optional<Index> read_index(const fs::path &file);
+// What an uncaught throwable (its class name and message, as HotSpot words them)
+// says was missing, when the index lists it: "android/widget/Switch",
+// "android/view/View.animate()Landroid/view/ViewPropertyAnimator;". Empty for
+// anything else, including the messages that do not name the class.
+std::string missing_2d_api(const Index &index, std::string_view kind, std::string_view message);
 }  // namespace venture::layoutlib_component

@@ -16,6 +16,9 @@ public class MotionEvent extends InputEvent {
       AXIS_THROTTLE = 19, AXIS_RUDDER = 20, AXIS_WHEEL = 21, AXIS_GAS = 22, AXIS_BRAKE = 23,
       AXIS_DISTANCE = 24, AXIS_TILT = 25, AXIS_SCROLL = 26, AXIS_RELATIVE_X = 27, AXIS_RELATIVE_Y = 28,
       AXIS_GENERIC_1 = 32;
+  public static final int ACTION_HOVER_ENTER = 9, ACTION_HOVER_EXIT = 10, ACTION_BUTTON_PRESS = 11,
+      ACTION_BUTTON_RELEASE = 12, BUTTON_PRIMARY = 1, BUTTON_SECONDARY = 2, BUTTON_TERTIARY = 4,
+      BUTTON_BACK = 8, BUTTON_FORWARD = 16, BUTTON_STYLUS_PRIMARY = 32, BUTTON_STYLUS_SECONDARY = 64;
   // AOSP's axis names, by axis number (AXIS_GENERIC_1..16 are 32..47).
   private static final String[] AXIS_NAMES = {"AXIS_X", "AXIS_Y", "AXIS_PRESSURE", "AXIS_SIZE",
       "AXIS_TOUCH_MAJOR", "AXIS_TOUCH_MINOR", "AXIS_TOOL_MAJOR", "AXIS_TOOL_MINOR", "AXIS_ORIENTATION",
@@ -111,6 +114,15 @@ public class MotionEvent extends InputEvent {
       event.properties[i] = new PointerProperties(); event.properties[i].copyFrom(properties[i]);
     }
     event.sample = new Sample(time, copy(coords, count)); return event;
+  }
+  public static MotionEvent obtain(MotionEvent other) {
+    if (other == null) throw new IllegalArgumentException("other motion event must not be null");
+    MotionEvent event = obtain(other.downTime, other.sample.time(), other.action, other.properties.length,
+        other.properties, other.sample.points(), other.meta, other.buttons, other.xPrecision, other.yPrecision,
+        other.device, other.edges, other.source, other.flags);
+    event.actionButton = other.actionButton;
+    for (Sample s : other.history) event.history.add(new Sample(s.time(), copy(s.points(), s.points().length)));
+    return event;
   }
   public int getSource() { return source; }
   public void setSource(int value) { source = value; }

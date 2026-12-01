@@ -1116,23 +1116,28 @@ std::string redact(std::string text, const std::vector<std::string> &private_tex
     if (std::string_view(home).starts_with("/home/")) names.push_back({"/var" + std::string(home), "~", false});
 #endif
   }
-  // Short names would also match ordinary words.
-  if (user && std::strlen(user) >= 3) names.push_back({user, "<user>", true});
-  // A computer named after its distribution (bazzite, fedora) would also
-  // hide the OS line; that name says nothing about the person.
-  bool distribution_name = false;
+  // A user or computer named after its system (SteamOS's default user, a
+  // headset or handheld's stock host name, bazzite, fedora) says nothing about
+  // the person, and replacing it would also hide the OS line and every
+  // ordinary word it spells. The system names itself in os-release and its
+  // firmware's model name.
+  std::string system_names;
 #ifndef _WIN32
-  if (host) {
-    std::string low_host(host), os;
-    for (char &c : low_host) c = char(std::tolower(static_cast<unsigned char>(c)));
-    std::ifstream release("/etc/os-release");
-    for (std::string line; std::getline(release, line);)
-      if (line.starts_with("ID=") || line.starts_with("NAME=") || line.starts_with("PRETTY_NAME=")) os += line + " ";
-    for (char &c : os) c = char(std::tolower(static_cast<unsigned char>(c)));
-    distribution_name = !low_host.empty() && os.find(low_host) != std::string::npos;
+  for (const char *file : {"/etc/os-release", "/sys/firmware/devicetree/base/model",
+                           "/sys/devices/virtual/dmi/id/product_name", "/sys/devices/virtual/dmi/id/product_family"}) {
+    std::ifstream in(file, std::ios::binary);
+    for (std::string line; std::getline(in, line);) system_names += line + " ";
   }
+  for (char &c : system_names) c = char(std::tolower(static_cast<unsigned char>(c)));
 #endif
-  if (host && std::strlen(host) >= 3 && !distribution_name) names.push_back({host, "<computer>", true});
+  auto system_name = [&](const char *name) {
+    std::string low(name);
+    for (char &c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return !low.empty() && system_names.find(low) != std::string::npos;
+  };
+  // Short names would also match ordinary words.
+  if (user && std::strlen(user) >= 3 && !system_name(user)) names.push_back({user, "<user>", true});
+  if (host && std::strlen(host) >= 3 && !system_name(host)) names.push_back({host, "<computer>", true});
   for (const auto &p : private_text)
     if (p.size() >= 3) names.push_back({p, "<account>", true});
   std::ranges::sort(names, std::greater{}, [](const auto &n) { return n.text.size(); });

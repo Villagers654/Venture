@@ -1,12 +1,14 @@
 #include "common/android/manifest.h"
 
 #include "common/android/archive.h"
+#include "common/android/dex.h"
 
 #include <algorithm>
 #include <miniz.h>
 
 #include <climits>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace venture::android {
@@ -251,6 +253,39 @@ bool launches_2d(const Manifest &m) {
     for (const auto &filter : m.launch_filters)
       if (std::ranges::find(filter.categories, category) != filter.categories.end())
         return !m.vr_only && !filter.immersive && filter.activity != "android.app.NativeActivity";
+  return false;
+}
+bool uses_android_views(const fs::path &apk, std::string_view package) {
+  const auto dot = package.find('.');
+  const auto end = dot == std::string_view::npos ? package.size() : package.find('.', dot + 1);
+  std::string own = "L" + std::string(package.substr(0, end)) + "/";
+  std::ranges::replace(own, '.', '/');
+  std::unordered_map<std::string, std::string> parents;
+  Archive archive(apk);
+  for (const auto &entry : archive.entries()) {
+    // classes.dex, classes2.dex, ... at the root, as ART loads them.
+    const std::string_view member = entry.name;
+    if (!member.starts_with("classes") || !member.ends_with(".dex") ||
+        !std::ranges::all_of(member.substr(7, member.size() - 11), [](char c) { return c >= '0' && c <= '9'; }))
+      continue;
+    for (auto &[name, parent] : dex::class_parents(archive.read(entry, 512ull << 20))) {
+      if (name == "Landroidx/compose/ui/platform/AndroidComposeView;") return true;
+      parents.emplace(std::move(name), std::move(parent));
+    }
+  }
+  for (const auto &[name, first] : parents) {
+    if (!name.starts_with(own)) continue;
+    // The first superclass the app does not define itself decides.
+    auto parent = first;
+    for (int depth = 0; depth < 64; ++depth) {
+      const auto it = parents.find(parent);
+      if (it == parents.end()) break;
+      parent = it->second;
+    }
+    if (parent.starts_with("Landroid/widget/") ||
+        (parent.starts_with("Landroid/view/View") && !parent.starts_with("Landroid/view/ViewTreeObserver")))
+      return true;
+  }
   return false;
 }
 Manifest read_apk(const fs::path &apk) {

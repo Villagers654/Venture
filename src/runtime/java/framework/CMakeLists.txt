@@ -21,7 +21,9 @@ foreach(source IN LISTS VENTURE_FRAMEWORK_JAVA)
   string(APPEND VENTURE_FRAMEWORK_ARGS "\"${source}\"\n")
 endforeach()
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sources.txt" CONTENT "${VENTURE_FRAMEWORK_ARGS}")
+# Compiled into an empty folder, so a removed source leaves no class behind.
 add_custom_command(OUTPUT "${VENTURE_FRAMEWORK_JAR}"
+  COMMAND ${CMAKE_COMMAND} -E rm -rf "${VENTURE_FRAMEWORK_CLASSES}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${VENTURE_FRAMEWORK_CLASSES}" "${CMAKE_BINARY_DIR}/bin"
   COMMAND "${VENTURE_JAVAC}" -encoding UTF-8 --release 21 -d "${VENTURE_FRAMEWORK_CLASSES}" "@${CMAKE_CURRENT_BINARY_DIR}/sources.txt"
   COMMAND "${VENTURE_JAR}" --create --file "${VENTURE_FRAMEWORK_JAR}" -C "${VENTURE_FRAMEWORK_CLASSES}" . -C "${VENTURE_ANDROID_RESOURCES}" venture

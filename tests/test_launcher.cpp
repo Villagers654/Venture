@@ -1305,6 +1305,10 @@ TEST_CASE("a game that asked Meta for its user without a sign-in is recognised f
   CHECK(library::missing_expansion(write("obb.log", missing_line + unity_error)) == "patch.42.com.example.game.obb");
   CHECK(library::missing_expansion(write("obb-error-first.log", unity_error + missing_line)) ==
         "patch.42.com.example.game.obb");
+  CHECK(library::needed_android_2d(write("android-2d.log", "  3.0 1 E [launch] Needs Android 2D support: the game "
+                                         "uses android/widget/Switch, which only Android 2D support has\n")));
+  CHECK_FALSE(library::needed_android_2d(write("android-2d-other.log", unity_error)));
+  CHECK_FALSE(library::needed_android_2d(dir / "missing.log"));
   // A probe for an optional file the game never complains about is not the cause.
   CHECK(library::missing_expansion(write("obb-probe.log", missing_line)).empty());
   CHECK(library::missing_expansion(write("obb-played.log", missing_line + unity_error +

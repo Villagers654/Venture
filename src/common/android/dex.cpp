@@ -26,19 +26,29 @@ struct Reader {
 };
 }  // namespace
 
-std::vector<std::string> classes(std::span<const std::uint8_t> dex) {
+std::vector<std::pair<std::string, std::string>> class_parents(std::span<const std::uint8_t> dex) {
   const Reader r{dex};
   if (dex.size() < 0x70 || std::memcmp(dex.data(), "dex\n", 4) != 0) malformed();
   const auto string_count = r.u32(0x38), string_ids = r.u32(0x3c);
   const auto type_count = r.u32(0x40), type_ids = r.u32(0x44);
   const auto class_count = r.u32(0x60), class_defs = r.u32(0x64);
-  std::vector<std::string> out;
+  auto type_name = [&](std::uint32_t type) {
+    if (type >= type_count) malformed();
+    return r.string(r.u32(type_ids + std::uint64_t(type) * 4), string_ids, string_count);
+  };
+  std::vector<std::pair<std::string, std::string>> out;
   out.reserve(class_count);
   for (std::uint32_t i = 0; i < class_count; ++i) {
-    const auto type = r.u32(class_defs + std::uint64_t(i) * 32);  // class_def_item.class_idx
-    if (type >= type_count) malformed();
-    out.push_back(r.string(r.u32(type_ids + std::uint64_t(type) * 4), string_ids, string_count));
+    const auto item = class_defs + std::uint64_t(i) * 32;  // class_def_item: class_idx, access_flags, superclass_idx
+    const auto parent = r.u32(item + 8);
+    out.emplace_back(type_name(r.u32(item)), parent == 0xffffffffu ? std::string() : type_name(parent));
   }
+  return out;
+}
+
+std::vector<std::string> classes(std::span<const std::uint8_t> dex) {
+  std::vector<std::string> out;
+  for (auto& entry : class_parents(dex)) out.push_back(std::move(entry.first));
   return out;
 }
 }  // namespace venture::android::dex

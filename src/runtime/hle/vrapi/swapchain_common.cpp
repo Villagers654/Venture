@@ -40,6 +40,12 @@ bool valid_swapchain_create(const SwapChainCreate &ci) {
 }
 SwapChainCreate normalized_swapchain_create(const SwapChainCreate &ci) {
   auto out = ci;
+  // Art Plunge's OVRPlugin (Gear VR, 2018) asks for 0x0 rings with zero
+  // levels before Unity sizes its layers, then divides by the ring's length.
+  // It gets a 1x1 single-level ring with the requested image count.
+  if (out.width == 0) out.width = 1;
+  if (out.height == 0) out.height = 1;
+  if (out.levels == 0) out.levels = 1;
   if (out.levels == kFullMipChain)
     out.levels = std::int32_t(std::bit_width(std::uint32_t(std::max(ci.width, ci.height))));
   return out;

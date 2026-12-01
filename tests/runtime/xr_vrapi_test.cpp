@@ -3423,4 +3423,13 @@ TEST_CASE("VrApi swapchain requests take VrApi's conventions") {
   ci.create_flags = 0;
   ci.levels = 0;
   CHECK(!abi::valid_swapchain_create(ci));
+  // A 0x0 zero-level request (Art Plunge's OVRPlugin) becomes a 1x1 ring.
+  ci.width = ci.height = 0;
+  const auto tiny = abi::normalized_swapchain_create(ci);
+  CHECK(tiny.width == 1);
+  CHECK(tiny.height == 1);
+  CHECK(tiny.levels == 1);
+  CHECK(abi::valid_swapchain_create(tiny));
+  ci.width = -4;
+  CHECK(!abi::valid_swapchain_create(abi::normalized_swapchain_create(ci)));
 }

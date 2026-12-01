@@ -459,11 +459,11 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
     failure("CreateTextureSwapChain4", not_initialized);
     return nullptr;
   }
-  if (!valid_swapchain_create(*ci)) {
+  const auto normalized = normalized_swapchain_create(*ci);
+  if (!valid_swapchain_create(normalized)) {
     failure("CreateTextureSwapChain4", invalid);
     return nullptr;
   }
-  const auto normalized = normalized_swapchain_create(*ci);
   ci = &normalized;
   const bool vulkan = state().init.graphics_api == vulkan_api;
   auto format = vulkan ? (ci->format > 0 && ci->format <= std::numeric_limits<std::int32_t>::max()

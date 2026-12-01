@@ -4232,10 +4232,10 @@ void App::draw_android_2d() {
     action([&] { play_as(id, key); });
     return;
   } else {
-    // i18n: Asked when Play is chosen on a 2D Android app (a flat window, not VR) before its support is downloaded.
+    // i18n: Asked when Play is chosen on an app that uses Android's 2D interface (a flat window, or menus inside a VR app) before its support is downloaded.
     dialog_text(error.empty() ? tr("This game needs Android 2D support") : tr("The download failed"),
                 error.empty()
-                    ? trf("{0} is a 2D Android app. Venture needs to download its Android 2D support once to run "
+                    ? trf("{0} uses Android's 2D interface. Venture needs to download its Android 2D support once to run "
                           "it ({1}). Download it now?", ask.name, bytes(ask.size))
                     : error);
     clicked = dialog_footer({{tr("Cancel")}, {error.empty() ? tr("Download and play") : tr("Try again"), Tone::primary,
