@@ -377,9 +377,15 @@ bool close_session(const char *operation) {
 namespace guest {
 std::int32_t vrapi_Initialize(const Init *info) {
   std::lock_guard lock(state().mutex);
-  if (!info || info->type != 1 || info->product != 1 || info->major != 1 || !info->java.vm ||
-      !info->java.activity)
+  // VrApi 1.0.0.0 (Mobile SDK 1.0, 2016: major 0) and every later 1.x pass the same ovrInitParms.
+  if (!info || info->type != 1 || info->product != 1 || info->major < 0 || info->major > 1 ||
+      !info->java.vm || !info->java.activity) {
+    if (info)
+      log::warn("vrapi", "Initialize rejected: type={} version={}.{}.{}.{} graphics={:#x} vm={} activity={}",
+                info->type, info->product, info->major, info->minor, info->patch, info->graphics_api,
+                info->java.vm != 0, info->java.activity != 0);
     return -1;
+  }
   const bool vulkan = info->graphics_api == vulkan_api && host::vulkan_available();
   if (info->graphics_api != 0x10000 + 0x300 && info->graphics_api != 0x10000 + 0x200 && !vulkan) {
     failure("Initialize graphics API", unsupported);

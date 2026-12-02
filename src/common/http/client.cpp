@@ -648,6 +648,27 @@ std::string delivery_file_name(std::string url, std::stop_token stop) {
   }
   throw std::runtime_error("Too many file redirects.");
 }
+std::string delivery_range(std::string url, uint64_t offset, uint64_t length, std::stop_token stop) {
+  if (!length || length > 16 * 1024 * 1024 || offset > UINT64_MAX - length)
+    throw std::runtime_error("Invalid file range.");
+  const auto last = offset + length - 1;
+  for (int i = 0; i < 8; ++i) {
+    if (!allowed_delivery(url))
+      throw std::runtime_error("File URL is outside Meta delivery domains.");
+    auto r = memory(url, nullptr, length, stop,
+                    {{"Range", "bytes=" + std::to_string(offset) + '-' + std::to_string(last)}});
+    if (redirected(r.status)) {
+      url = redirect(url, r);
+      continue;
+    }
+    if (r.status != 206)
+      throw std::runtime_error(r.status == 200 ? "File server ignored the range request." : refusal(r.status));
+    if (r.body.size() != length)
+      throw std::runtime_error("File server sent part of the range.");
+    return std::move(r.body);
+  }
+  throw std::runtime_error("Too many file redirects.");
+}
 RangeDecision check_range(long status, uint64_t offset, uint64_t expected,
                           std::string_view range, uint64_t length) {
   if (status != 200 && status != 206)

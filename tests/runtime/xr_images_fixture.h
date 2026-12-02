@@ -362,6 +362,18 @@ public:
     foreign.insert(name);
     return name;
   }
+  // Off by default: rings then refuse application textures of another size.
+  bool report_texture_sizes = false;
+  bool texture_size(std::uint32_t name, const xr::ImageDesc &desc, std::uint32_t &width,
+                    std::uint32_t &height) override {
+    auto it = images.find(name);
+    if (!report_texture_sizes || !foreign.contains(name) || it == images.end() ||
+        it->second.desc.layers != desc.layers || it->second.desc.vk_format != desc.vk_format)
+      return false;
+    width = it->second.desc.width;
+    height = it->second.desc.height;
+    return true;
+  }
   bool adopt_texture(std::uint32_t name, const xr::ImageDesc &desc) override {
     auto it = images.find(name);
     if (!foreign.contains(name) || it == images.end() || it->second.desc.width != desc.width ||

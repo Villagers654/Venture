@@ -463,6 +463,21 @@ public:
     };
     return matches(owned) || (matches(adopted) && storage_fits({current.get(), name}, d));
   }
+  bool texture_size(std::uint32_t name, const ImageDesc &d, std::uint32_t &width, std::uint32_t &height) override {
+    if (!group() || !name || d.samples != 1 || d.face_count != 1) return false;
+    gfx::preserve_gl_errors();
+    if (!gfx::angle_function<PFNGLISTEXTUREPROC>("glIsTexture")(name)) {
+      own_gl_error();
+      return false;
+    }
+    const auto level = base_level(name, d);
+    if (!level.bound || level.width <= 0 || level.height <= 0 || std::uint32_t(level.depth) != d.layers ||
+        level.format != d.gl_format)
+      return false;
+    width = std::uint32_t(level.width);
+    height = std::uint32_t(level.height);
+    return true;
+  }
   bool adopt_texture(std::uint32_t name, const ImageDesc &d) override {
     auto current = group();
     if (!current || !name || owned.contains({current.get(), name}) || d.samples != 1 || d.face_count != 1)

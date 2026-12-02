@@ -1,6 +1,7 @@
 // Game import: APK manifests, adb output, source discovery, the import plan
 // against Meta's catalog, and a whole import through the download queue.
 #include "common/android/adb.h"
+#include "common/android/apk_salvage.h"
 #include "common/android/archive.h"
 #include "common/android/manifest.h"
 #include "common/digest.h"
@@ -285,6 +286,90 @@ TEST_CASE("resource tables resolve labels for an en-US device and the densest la
   CHECK_THROWS(android::resource_string(truncated, 0x7f010000));
 }
 
+TEST_CASE("an APK the file server stops sending is rebuilt only when what arrived runs") {
+  // CubeyTube 2 on Meta's storage: every request past 20 MB fails, inside the x86 Unity library,
+  // so the ARM game, its data and the signer of another build make a complete APK.
+  const auto root = fs::temp_directory_path() / "venture-apk-salvage";
+  fs::remove_all(root);
+  fs::create_directories(root);
+  struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{root};
+  std::string noise(300000, '\0');
+  std::uint32_t seed = 12345;
+  for (auto &c : noise) c = char((seed = seed * 1103515245u + 12345u) >> 24);
+  const auto full = root / "game.apk";
+  // Written by hand like a 2016 build tool: sizes in each local header, no data descriptors.
+  const auto stored_zip = [](const fs::path &file, const std::vector<std::pair<std::string, std::string>> &members) {
+    std::string out, directory;
+    const auto put16 = [](std::string &o, std::uint32_t v) { o += char(v & 0xff); o += char(v >> 8 & 0xff); };
+    const auto put32 = [&](std::string &o, std::uint32_t v) { put16(o, v & 0xffff); put16(o, v >> 16); };
+    for (const auto &[name, data] : members) {
+      const auto crc = std::uint32_t(mz_crc32(MZ_CRC32_INIT, reinterpret_cast<const unsigned char *>(data.data()), data.size()));
+      const auto offset = std::uint32_t(out.size());
+      put32(out, 0x04034b50); put16(out, 10); put16(out, 0); put16(out, 0); put16(out, 0); put16(out, 0x21);
+      put32(out, crc); put32(out, std::uint32_t(data.size())); put32(out, std::uint32_t(data.size()));
+      put16(out, std::uint32_t(name.size())); put16(out, 0); out += name; out += data;
+      put32(directory, 0x02014b50); put16(directory, 10); put16(directory, 10); put16(directory, 0); put16(directory, 0);
+      put16(directory, 0); put16(directory, 0x21); put32(directory, crc); put32(directory, std::uint32_t(data.size()));
+      put32(directory, std::uint32_t(data.size())); put16(directory, std::uint32_t(name.size())); put16(directory, 0);
+      put16(directory, 0); put16(directory, 0); put16(directory, 0); put32(directory, 0); put32(directory, offset);
+      directory += name;
+    }
+    const auto at = std::uint32_t(out.size());
+    out += directory;
+    put32(out, 0x06054b50); put16(out, 0); put16(out, 0); put16(out, std::uint32_t(members.size()));
+    put16(out, std::uint32_t(members.size())); put32(out, std::uint32_t(directory.size())); put32(out, at); put16(out, 0);
+    std::ofstream(file, std::ios::binary) << out;
+  };
+  stored_zip(full, {{"AndroidManifest.xml", as_string(axml("com.example.cut", 2, "2", "Cut"))},
+             {"classes.dex", std::string(5000, 'd')},
+             {"assets/bin/Data/level0", noise.substr(0, 100000)},
+             {"lib/armeabi-v7a/libgame.so", std::string(20000, 'a')},
+             {"lib/x86/libgame.so", noise},
+             {"META-INF/CERT.RSA", "signer"}});
+  std::string bytes;
+  {
+    std::ifstream in(full, std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  const auto x86 = bytes.find("lib/x86/libgame.so");
+  REQUIRE(x86 != bytes.npos);
+  const auto cut = [&](std::size_t at) {
+    write(root / "game.apk.part", bytes.substr(0, at));
+    return root / "game.apk.part";
+  };
+  const std::vector<android::Member> signer{{"META-INF/CERT.RSA", {'o', 't', 'h', 'e', 'r'}}};
+  const auto salvage = android::salvage_truncated_apk(cut(x86 + 100000), bytes.size(), root / "rebuilt.apk", signer);
+  INFO(salvage.reason);
+  REQUIRE(salvage.ok);
+  CHECK(salvage.lost == "lib/x86/libgame.so");
+  CHECK(salvage.members == 5);
+  CHECK(salvage.size == fs::file_size(root / "rebuilt.apk"));
+  android::Archive rebuilt(root / "rebuilt.apk");
+  CHECK(rebuilt.find("lib/x86/libgame.so") == nullptr);
+  REQUIRE(rebuilt.find("assets/bin/Data/level0"));
+  CHECK(as_string(rebuilt.read(*rebuilt.find("assets/bin/Data/level0"))) == noise.substr(0, 100000));
+  CHECK(as_string(rebuilt.read(*rebuilt.find("classes.dex"))) == std::string(5000, 'd'));
+  CHECK(as_string(rebuilt.read(*rebuilt.find("META-INF/CERT.RSA"))) == "other");
+  CHECK(android::signing_members(root / "rebuilt.apk").size() == 1);
+  // Stopped inside the game's own data: refused.
+  const auto data = bytes.find("assets/bin/Data/level0");
+  const auto refused = android::salvage_truncated_apk(cut(data + 50000), bytes.size(), root / "no.apk", signer);
+  CHECK_FALSE(refused.ok);
+  CHECK(refused.reason.find("assets/bin/Data/level0") != std::string::npos);
+  // A whole file is not partial.
+  CHECK_FALSE(android::salvage_truncated_apk(full, bytes.size(), root / "no.apk").ok);
+  // Another build's signer, read by ranges from its end record and central directory.
+  int fetches = 0;
+  const auto remote = android::signing_members(bytes.size(), [&](std::uint64_t offset, std::uint64_t length) {
+    ++fetches;
+    REQUIRE(offset + length <= bytes.size());
+    return bytes.substr(std::size_t(offset), std::size_t(length));
+  });
+  REQUIRE(remote.size() == 1);
+  CHECK(remote[0].name == "META-INF/CERT.RSA");
+  CHECK(as_string(remote[0].data) == "signer");
+  CHECK(fetches == 4);
+}
 TEST_CASE("APKs and archives are read through miniz from files and memory") {
   Directory d;
   apk(d.root / "game.apk", "com.example.game", 7, 100);

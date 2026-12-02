@@ -31,6 +31,7 @@ add_library(venture_common STATIC
   library/save_import.cpp
   library/mods.cpp
   android/adb.cpp
+  android/apk_salvage.cpp
   android/archive.cpp
   layoutlib_component.cpp
   android/manifest.cpp

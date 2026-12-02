@@ -3434,6 +3434,39 @@ TEST_CASE("VrApi swapchain requests take VrApi's conventions") {
   CHECK(!abi::valid_swapchain_create(abi::normalized_swapchain_create(ci)));
 }
 
+TEST_CASE("VrApi 1.0 initializes and its rings take the size of the application's textures") {
+  // Unity 5.3's Gear VR integration (VrApi 1.0.0.0, major 0, e.g. CubeyTube) creates 1x1 rings,
+  // hands over its 1024x1024 eye textures and clears the slots it does not draw with texture 0.
+  venture::test::XrImageFixture images;
+  images.report_texture_sizes = true;
+  venture::xr::install_xr_images(&images);
+  struct Restore { ~Restore() { venture::xr::install_xr_images(nullptr); } } restore;
+  vr::abi::Init future{1, 1, 2, 0, 0, 0x10300, {1, 2, 3}};
+  CHECK(vg::vrapi_Initialize(&future) == -1);
+  vr::abi::Init init{1, 1, 0, 0, 0, 0x10300, {1, 2, 3}};
+  REQUIRE(vg::vrapi_Initialize(&init) == 0);
+  struct Shutdown { ~Shutdown() { vg::vrapi_Shutdown(); } } shutdown;
+  auto *ring = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 1, 1, 1, 3);
+  REQUIRE(ring);
+  const auto ours = vg::vrapi_GetTextureSwapChainHandle(ring, 2);
+  const venture::xr::ImageDesc desc{0x8058, VK_FORMAT_R8G8B8A8_UNORM, 64, 32, 1, 1, 1, 1};
+  const auto app = images.make_foreign(desc);
+  vg::vrapi_SetTextureSwapChainHandle(ring, 0, app);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(ring, 0) == app);
+  CHECK(images.owns_texture(app, desc));
+  CHECK(vr::state().rings.at(ring)->desc.width == 64);
+  CHECK(vr::state().rings.at(ring)->desc.height == 32);
+  // The ring's own slots were made again at the new size.
+  const auto remade = vg::vrapi_GetTextureSwapChainHandle(ring, 2);
+  CHECK(remade != ours);
+  CHECK(images.owns_texture(remade, desc));
+  CHECK_FALSE(images.owns_texture(ours, desc));
+  vg::vrapi_SetTextureSwapChainHandle(ring, 1, 0);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(ring, 1) != 0);
+  vg::vrapi_DestroyTextureSwapChain(ring);
+  CHECK(images.forgotten.contains(app));
+}
+
 TEST_CASE("VrApi ring slots accept the application's own matching textures") {
   // Gear VR era Unity integrations hand their eye textures to
   // SetTextureSwapChainHandle; frames then copy from them.

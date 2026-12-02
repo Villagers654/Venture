@@ -341,6 +341,27 @@ TEST_CASE("A32 pthread wire sizes, static types and live owner indices") {
   CHECK(call("pthread_rwlock_unlock", {p}) == 0);
   CHECK(words[10] == 0xdeadbeef);
 }
+TEST_CASE("A32 pthread_create with an explicit real-time policy starts the thread as 32-bit bionic does") {
+  // FMOD (Unity 5 games such as CubeyTube) starts its mixer with SCHED_FIFO; 32-bit bionic only warns.
+  test::LowMemory32 memory, code(false, true);
+  // ARM: ldr r1,[r0]; add r1,r1,#1; str r1,[r0]; mov r0,#0; bx lr.
+  const std::uint32_t body[]{0xe5901000, 0xe2811001, 0xe5801000, 0xe3a00000, 0xe12fff1e};
+  std::memcpy(code.at<void>(), body, sizeof(body));
+  auto p = h2g32(memory.at<void>());
+  auto* words = memory.at<std::uint32_t>();
+  const auto attr = p, handle = p + 64, param = p + 96, counter = p + 128;
+  words[32] = 0;
+  REQUIRE(call("pthread_attr_init", {attr}) == 0);
+  REQUIRE(call("pthread_attr_setinheritsched", {attr, 0}) == 0);
+  REQUIRE(call("pthread_attr_setschedpolicy", {attr, 1}) == 0);
+  words[24] = 94;
+  REQUIRE(call("pthread_attr_setschedparam", {attr, param}) == 0);
+  REQUIRE(call("pthread_create", {handle, attr, std::uint32_t(code.address), counter}) == 0);
+  CHECK(call("pthread_join", {words[16], 0}) == 0);
+  CHECK(words[32] == 1);
+  REQUIRE(call("pthread_attr_setschedpolicy", {attr, 0}) == 0);
+  CHECK(call("pthread_create", {handle, attr, std::uint32_t(code.address), counter}) == err::kEINVAL);
+}
 TEST_CASE("A32 LP32-only relative condition waits time out and reacquire the mutex") {
   test::LowMemory32 memory;
   auto base = h2g32(memory.at<void>());

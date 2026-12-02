@@ -62,6 +62,8 @@ std::string get_image(std::string url, std::stop_token stop = {});
 // The file name a Meta delivery URL serves (its Content-Disposition), read
 // with a one-byte range request; empty when the server names none.
 std::string delivery_file_name(std::string url, std::stop_token stop = {});
+// Bytes [offset, offset + length) of a Meta delivery file (at most 16 MiB), by a range request.
+std::string delivery_range(std::string url, uint64_t offset, uint64_t length, std::stop_token stop = {});
 struct RangeDecision {
   uint64_t offset, total;
 };
