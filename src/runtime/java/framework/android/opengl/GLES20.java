@@ -3,10 +3,10 @@ package android.opengl;
 /** GLES 2.0 on the calling thread's current context (ANGLE), as android.opengl.GLES20.
  *  Unreal's MediaPlayer14 bitmap renderer and Unity's video helpers draw with it on a
  *  context shared with the game's. Arrays and buffers are checked like Android's. */
-public final class GLES20 {
+public class GLES20 {
   public static final int GL_VENDOR = 0x1f00, GL_RENDERER = 0x1f01,
       GL_VERSION = 0x1f02, GL_EXTENSIONS = 0x1f03;
-  private GLES20() {}
+  GLES20() {}
 
   private static void array(Object array, int offset, int count, String name) {
     if (array == null) throw new IllegalArgumentException(name + " == null");
@@ -98,8 +98,8 @@ public final class GLES20 {
   }
   private static native void shaderSource(int shader, String string);
 
-  // names(): 0 textures, 1 buffers, 2 framebuffers, 3 renderbuffers; generate +0, delete +4.
-  private static void names(int op, int n, int[] names, int offset, String what) {
+  // names(): 0 textures, 1 buffers, 2 framebuffers, 3 renderbuffers, 8 vertex arrays; generate +0, delete +4.
+  static void names(int op, int n, int[] names, int offset, String what) {
     if (n < 0) throw new IllegalArgumentException("n < 0");
     array(names, offset, n, what);
     names(op, n, names, offset);
@@ -112,8 +112,28 @@ public final class GLES20 {
   public static void glDeleteBuffers(int n, int[] buffers, int offset) { names(5, n, buffers, offset, "buffers"); }
   public static void glDeleteFramebuffers(int n, int[] framebuffers, int offset) { names(6, n, framebuffers, offset, "framebuffers"); }
   public static void glDeleteRenderbuffers(int n, int[] renderbuffers, int offset) { names(7, n, renderbuffers, offset, "renderbuffers"); }
+  // IntBuffer forms (AVPro Video, for one): the names go through an array; like Android's, the
+  // buffer's position does not move.
+  static void names(int op, int n, java.nio.IntBuffer names, String what) {
+    if (names == null) throw new IllegalArgumentException(what + " == null");
+    if (n < 0) throw new IllegalArgumentException("n < 0");
+    if (names.remaining() < n) throw new IllegalArgumentException("remaining() < n < needed");
+    int[] values = new int[n];
+    int at = names.position();
+    if ((op & 4) != 0) for (int i = 0; i < n; ++i) values[i] = names.get(at + i);
+    names(op, n, values, 0);
+    if ((op & 4) == 0) for (int i = 0; i < n; ++i) names.put(at + i, values[i]);
+  }
+  public static void glGenTextures(int n, java.nio.IntBuffer textures) { names(0, n, textures, "textures"); }
+  public static void glGenBuffers(int n, java.nio.IntBuffer buffers) { names(1, n, buffers, "buffers"); }
+  public static void glGenFramebuffers(int n, java.nio.IntBuffer framebuffers) { names(2, n, framebuffers, "framebuffers"); }
+  public static void glGenRenderbuffers(int n, java.nio.IntBuffer renderbuffers) { names(3, n, renderbuffers, "renderbuffers"); }
+  public static void glDeleteTextures(int n, java.nio.IntBuffer textures) { names(4, n, textures, "textures"); }
+  public static void glDeleteBuffers(int n, java.nio.IntBuffer buffers) { names(5, n, buffers, "buffers"); }
+  public static void glDeleteFramebuffers(int n, java.nio.IntBuffer framebuffers) { names(6, n, framebuffers, "framebuffers"); }
+  public static void glDeleteRenderbuffers(int n, java.nio.IntBuffer renderbuffers) { names(7, n, renderbuffers, "renderbuffers"); }
 
-  // integers(): 0 glGetIntegerv, 1 glGetShaderiv, 2 glGetProgramiv, 3 glGetTexParameteriv.
+  // integers(): 0 glGetIntegerv, 1 glGetShaderiv, 2 glGetProgramiv, 3 glGetTexParameteriv, 4 glGetBooleanv (0 or 1).
   // Every query writes at most 4 values except GL_COMPRESSED_TEXTURE_FORMATS and friends.
   private static void query(int op, int a, int b, int[] params, int offset) {
     array(params, offset, 1, "params");
@@ -123,12 +143,39 @@ public final class GLES20 {
   public static void glGetShaderiv(int shader, int pname, int[] params, int offset) { query(1, shader, pname, params, offset); }
   public static void glGetProgramiv(int program, int pname, int[] params, int offset) { query(2, program, pname, params, offset); }
   public static void glGetTexParameteriv(int target, int pname, int[] params, int offset) { query(3, target, pname, params, offset); }
+  private static void query(int op, int a, int b, java.nio.IntBuffer params) {
+    if (params == null) throw new IllegalArgumentException("params == null");
+    if (params.remaining() < 1) throw new IllegalArgumentException("remaining() < 1 < needed");
+    int[] values = new int[params.remaining()];
+    integers(op, a, b, values, 0);
+    int at = params.position();
+    for (int i = 0; i < values.length; ++i) params.put(at + i, values[i]);
+  }
+  public static void glGetIntegerv(int pname, java.nio.IntBuffer params) { query(0, pname, 0, params); }
+  public static void glGetShaderiv(int shader, int pname, java.nio.IntBuffer params) { query(1, shader, pname, params); }
+  public static void glGetProgramiv(int program, int pname, java.nio.IntBuffer params) { query(2, program, pname, params); }
+  public static void glGetTexParameteriv(int target, int pname, java.nio.IntBuffer params) { query(3, target, pname, params); }
+  public static void glGetBooleanv(int pname, java.nio.IntBuffer params) { query(4, pname, 0, params); }
+  public static void glGetBooleanv(int pname, boolean[] params, int offset) {
+    array(params, offset, 1, "params");
+    int[] values = new int[params.length - offset];
+    integers(4, pname, 0, values, 0);
+    for (int i = 0; i < values.length; ++i) params[offset + i] = values[i] != 0;
+  }
 
   // floats(): 0 glUniformMatrix4fv, 1 glUniform4fv, 2 glUniform1fv.
   public static void glUniformMatrix4fv(int location, int count, boolean transpose, float[] value, int offset) {
     if (count < 0) throw new IllegalArgumentException("count < 0");
     array(value, offset, count * 16, "value");
     floats(0, location, count, transpose, value, offset);
+  }
+  public static void glUniformMatrix4fv(int location, int count, boolean transpose, java.nio.FloatBuffer value) {
+    if (value == null) throw new IllegalArgumentException("value == null");
+    if (count < 0) throw new IllegalArgumentException("count < 0");
+    if (value.remaining() < count * 16) throw new IllegalArgumentException("remaining() < needed");
+    float[] values = new float[count * 16];
+    value.duplicate().get(values);
+    floats(0, location, count, transpose, values, 0);
   }
   public static void glUniform4fv(int location, int count, float[] v, int offset) {
     if (count < 0) throw new IllegalArgumentException("count < 0");

@@ -6,6 +6,7 @@
 // the PC runtime's too (xr/panel_window.h): on a headset the system shows 2D
 // apps, so a VR session never has a panel session to release first.
 #include "xr/eye_gaze.h"
+#include "xr/host_teardown.h"
 #include "xr/panel_window.h"
 #include "xr/stats_overlay.h"
 
@@ -29,3 +30,12 @@ void reset_session(XrSession) {}
 namespace venture::xr::panel {
 void release_headset() {}
 }  // namespace venture::xr::panel
+
+// The guard against a PC runtime that faults in its own teardown (xr/host_teardown.h) is
+// a Windows one; the headset's runtime is called directly.
+namespace venture::xr {
+XrResult guarded_host_teardown(const char*, const std::function<XrResult()>& teardown) { return teardown(); }
+bool host_teardown_faulted() { return false; }
+void reset_host_teardown_fault() {}
+void note_host_teardown_fault() {}
+}  // namespace venture::xr

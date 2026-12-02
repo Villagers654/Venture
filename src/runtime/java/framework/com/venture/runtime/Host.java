@@ -83,6 +83,13 @@ public interface Host {
   void releaseSurface(long handle);
   long createNativeActivity(android.app.NativeActivity activity, String library, String entry);
   void nativeActivityEvent(long handle, int event, long surface);
+  /**
+   * Queues an input event on a NativeActivity's input queue (fields: type, device, source, action,
+   * key code, scan code, meta state, repeat count, flags; axes by axis number); false without a queue.
+   */
+  default boolean nativeActivityInput(long handle, int[] fields, float[] axes, long downNanos, long eventNanos) {
+    return false;
+  }
   byte[] readAsset(String path);
   default java.io.InputStream openAsset(String path, int mode) throws java.io.IOException {
     byte[] data = readAsset(path);

@@ -127,6 +127,19 @@ TEST_CASE("entitlements support nodes and edges while retaining completeness") {
   c["page_info"] = {{"has_next_page", "false"}};
   CHECK_THROWS(meta::parse_library(j));
 }
+TEST_CASE("the library lists Gear VR and Go apps, never Rift ones") {
+  auto gear = Json{{"id", "1091161604315290"}, {"display_name", "Gear"}, {"platform", "ANDROID"},
+                   {"latest_supported_binary", {{"__typename", "AndroidBinary"}, {"package_name", "com.example.gear"}, {"id", "1172913769473406"}}}};
+  auto go = Json{{"id", "929143807179080"}, {"display_name", "Go"}, {"platform", "ANDROID_3DOF"}};
+  auto rift = Json{{"id", "1368187813209608"}, {"display_name", "Rift"}, {"platform", "PC"},
+                   {"latest_supported_binary", {{"__typename", "PCBinary"}}}};
+  auto s = meta::parse_library(library_response(Json::array({Json{{"item", gear}}, Json{{"item", go}}, Json{{"item", rift}}})));
+  REQUIRE(s.games.size() == 2);
+  CHECK(s.games[0].package == "com.example.gear");
+  CHECK(s.games[0].live_id == "1172913769473406");
+  CHECK(s.games[1].id == "929143807179080");
+  CHECK(s.complete);
+}
 TEST_CASE("malformed entitlements reject the whole snapshot") {
   for (auto items :
        {Json::array({Json{{"item", {{"id", "bad"}}}}}),

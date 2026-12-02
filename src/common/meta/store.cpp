@@ -110,12 +110,15 @@ Json nodes(const Json &j) {
 }
 bool quest_app(const Json &record) {
   const auto declared = platform(record);
-  if (declared == "ANDROID_6DOF")
+  // ANDROID_3DOF, and plain ANDROID with an Android build: Gear VR and Go apps, which a Quest also
+  // installs and Venture runs.
+  if (declared == "ANDROID_6DOF" || declared == "ANDROID_3DOF")
     return true;
   if (!declared.empty() && declared != "ANDROID")
     return false;
-  if (declared.empty() &&
-      str(field(record, "latest_supported_binary"), "__typename") != "AndroidBinary")
+  if (str(field(record, "latest_supported_binary"), "__typename") == "AndroidBinary")
+    return true;
+  if (declared.empty())
     return false;
   static const std::set<std::string> headsets{
       "EUREKA", "HOLLYWOOD", "MONTEREY", "PANTHER", "QUEST", "QUEST_2",

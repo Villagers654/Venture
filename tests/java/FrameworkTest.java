@@ -776,6 +776,10 @@ public final class FrameworkTest {
     check(!pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_USB_HOST)
         && !pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_USB_ACCESSORY)
         && !pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_MIDI), "no USB host, accessory or MIDI feature");
+    // Google VR's VrCoreUtils (Land's End) lists install sessions when VR Services is absent.
+    check(pm.getPackageInstaller() != null && pm.getPackageInstaller() == pm.getPackageInstaller()
+        && pm.getPackageInstaller().getAllSessions().isEmpty() && pm.getPackageInstaller().getMySessions().isEmpty(),
+        "the package installer has no install sessions");
     var device = new android.hardware.usb.UsbDevice("/dev/bus/usb/001/002", 0x0499, 0x1000,
         android.hardware.usb.UsbConstants.USB_CLASS_PER_INTERFACE, 0, 0, "Maker", "Keys", "1.00", null);
     var configuration = new android.hardware.usb.UsbConfiguration(1, null, 0x80, 50);
@@ -1905,6 +1909,24 @@ public final class FrameworkTest {
   // Rust android-activity binds KeyCharacterMap at startup (Starworn); maps follow Virtual.kcm.
   // Issue 160: a text field opens Venture's system keyboard; its keys edit the
   // field through the field's own InputConnection, as an Android input method.
+  // A picked file belongs to its drive's volume, which apps that scan volumes once already know.
+  private static void pickedFileVolume() throws Exception {
+    java.io.File file = java.io.File.createTempFile("venture-pick", ".cia").getCanonicalFile();
+    try {
+      String id = com.venture.runtime.HostDocuments.grantFile(file);
+      int colon = id.indexOf(':');
+      java.io.File drive = file.toPath().getRoot().toFile();
+      check(colon == 9 && id.charAt(4) == '-', "a picked file's document is on a volume");
+      check(drive.equals(com.venture.runtime.HostDocuments.roots().get(id.substring(0, colon))),
+          "the volume is the file's drive");
+      check(new java.io.File(drive, id.substring(colon + 1)).getCanonicalFile().equals(file),
+          "the document names the file below its drive");
+      check(com.venture.runtime.HostDocuments.grantFile(file).equals(id), "the same file has the same document");
+    } finally {
+      file.delete();
+    }
+  }
+
   private static void systemKeyboard() throws Exception {
     var context = new android.content.Context();
     var input = (android.view.inputmethod.InputMethodManager) context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
@@ -2073,6 +2095,135 @@ public final class FrameworkTest {
         "the close key presses its negative button");
     check(logged.contains("dialog: Text field; the system keyboard answers"), "the text dialog is logged: " + logged);
   }
+  // Host gamepads (com.venture.runtime.Gamepads) are Xbox-style Android input devices.
+  private static void gamepads() throws Exception {
+    var events = new java.util.ArrayList<android.view.InputEvent>();
+    var changes = new java.util.ArrayList<String>();
+    com.venture.runtime.Gamepads.Listener listener = (id, added) -> changes.add(id + (added ? "+" : "-"));
+    com.venture.runtime.Gamepads.addListener(listener);
+    com.venture.runtime.Gamepads.start(events::add);
+    check(android.view.InputDevice.getDeviceIds().length == 1, "only the virtual keyboard without a gamepad");
+    String name = "Xbox", descriptor = "d1";
+    int[] add = new int[8 + name.length() + descriptor.length()];
+    int at = 0;
+    for (int v : new int[] {3, 10, 1, 0x045e, 0x0b12, 1, name.length()}) add[at++] = v;
+    for (char c : name.toCharArray()) add[at++] = c;
+    add[at++] = descriptor.length();
+    for (char c : descriptor.toCharArray()) add[at++] = c;
+    com.venture.runtime.Gamepads.dispatch(add);
+    check(changes.equals(java.util.List.of("10+")), "listeners hear of a new pad");
+    var ids = android.view.InputDevice.getDeviceIds();
+    check(ids.length == 2 && ids[1] == 10, "a connected pad is an input device");
+    var pad = android.view.InputDevice.getDevice(10);
+    check(pad != null && pad.getName().equals("Xbox") && pad.getDescriptor().equals("d1")
+        && pad.getVendorId() == 0x045e && pad.getProductId() == 0x0b12 && pad.getControllerNumber() == 1
+        && pad.isExternal() && !pad.isVirtual(), "a pad reports its identity");
+    check(pad.supportsSource(android.view.InputDevice.SOURCE_GAMEPAD)
+        && pad.supportsSource(android.view.InputDevice.SOURCE_JOYSTICK)
+        && pad.supportsSource(android.view.InputDevice.SOURCE_KEYBOARD)
+        && pad.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC,
+        "a pad is a keyboard, gamepad and joystick, as an Xbox pad on Android");
+    var hat = pad.getMotionRange(android.view.MotionEvent.AXIS_HAT_X, android.view.InputDevice.SOURCE_JOYSTICK);
+    var stick = pad.getMotionRange(android.view.MotionEvent.AXIS_X);
+    var trigger = pad.getMotionRange(android.view.MotionEvent.AXIS_RTRIGGER);
+    check(pad.getMotionRanges().size() == 10 && hat != null && hat.getMin() == -1 && hat.getMax() == 1
+        && stick.getFlat() > 0 && trigger.getMin() == 0 && trigger.getRange() == 1
+        && pad.getMotionRange(android.view.MotionEvent.AXIS_GAS) != null
+        && pad.getMotionRange(android.view.MotionEvent.AXIS_RX) == null,
+        "a pad has stick, trigger and hat axes");
+    boolean[] has = pad.hasKeys(96, 97, 104, 108, android.view.KeyEvent.KEYCODE_A);
+    check(has[0] && has[1] && has[2] && has[3] && !has[4], "a pad has its BUTTON_* keys");
+    check(android.hardware.input.InputManager.getInstance().deviceHasKeys(-1, new int[] {96, 29})[0]
+        && !android.hardware.input.InputManager.getInstance().deviceHasKeys(-1, new int[] {96, 29})[1],
+        "InputManager finds a pad's keys");
+
+    float[] axes = {0.5f, -1f, 0, 0, 0.25f, 0, 0.25f, 0, -1f, 0};
+    int[] batch = new int[4 + 2 + axes.length];
+    batch[0] = 1; batch[1] = 10; batch[2] = 0; batch[3] = 97;
+    batch[4] = 2; batch[5] = 10;
+    for (int i = 0; i < axes.length; ++i) batch[6 + i] = Float.floatToIntBits(axes[i]);
+    com.venture.runtime.Gamepads.dispatch(batch);
+    check(events.size() == 2 && events.get(0) instanceof android.view.KeyEvent key && key.getKeyCode() == 97
+        && key.getAction() == 0 && key.getDeviceId() == 10 && key.getSource() == 0x501,
+        "a button is a gamepad key event");
+    check(events.get(1) instanceof android.view.MotionEvent motion && motion.getDeviceId() == 10
+        && motion.getSource() == android.view.InputDevice.SOURCE_JOYSTICK
+        && motion.getAction() == android.view.MotionEvent.ACTION_MOVE
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_X) == 0.5f
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_Y) == -1f
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_LTRIGGER) == 0.25f
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_BRAKE) == 0.25f
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_HAT_X) == -1f,
+        "sticks, triggers and the d-pad are joystick axes");
+
+    // An activity takes them as Android's dispatch gives them: the focused view, then its callbacks.
+    var seen = new java.util.ArrayList<String>();
+    var activity = new android.app.Activity() {
+      @Override public boolean onKeyDown(int code, android.view.KeyEvent e) { seen.add("down" + code); return true; }
+      @Override public boolean onKeyUp(int code, android.view.KeyEvent e) { seen.add("up" + code); return true; }
+      @Override public boolean onGenericMotionEvent(android.view.MotionEvent e) {
+        seen.add("axis" + e.getAxisValue(android.view.MotionEvent.AXIS_X));
+        return true;
+      }
+    };
+    check(activity.dispatchKeyEvent((android.view.KeyEvent) events.get(0))
+        && activity.dispatchGenericMotionEvent((android.view.MotionEvent) events.get(1))
+        && seen.equals(java.util.List.of("down97", "axis0.5")), "an activity receives gamepad keys and axes");
+
+    // Rumble: a pad's vibrators drive its motors through timed host commands.
+    var commands = new java.util.concurrent.LinkedBlockingQueue<int[]>();
+    com.venture.runtime.Gamepads.rumbleTrace = (id, low, high, ms) -> commands.add(new int[] {id, low, high, ms});
+    var vibrator = pad.getVibrator();
+    check(vibrator.hasVibrator() && vibrator.hasAmplitudeControl(), "a pad has a vibrator");
+    vibrator.vibrate(android.os.VibrationEffect.createOneShot(60, 128));
+    int[] c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[0] == 10 && c[1] == 128 && c[2] == 128 && c[3] >= 100 && c[3] <= 160,
+        "a one-shot drives both motors for its length");
+    c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[1] == 0 && c[2] == 0 && !vibrator.isVibrating(), "a one-shot stops when it ends");
+    var manager = pad.getVibratorManager();
+    check(java.util.Arrays.equals(manager.getVibratorIds(), new int[] {0, 1}), "a pad has two motors");
+    manager.getVibrator(1).vibrate(android.os.VibrationEffect.createWaveform(new long[] {0, 30, 30}, new int[] {0, 200, 0}, 1));
+    c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[1] == 0 && c[2] == 200, "one motor's waveform leaves the other still");
+    c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[2] == 0, "a waveform steps through its amplitudes");
+    c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[2] == 200, "a waveform repeats");
+    manager.cancel();
+    long deadline = System.currentTimeMillis() + 2000;
+    int[] last = null;
+    while (System.currentTimeMillis() < deadline) {
+      int[] next = commands.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+      if (next == null) break;
+      last = next;
+    }
+    check(last != null && last[1] == 0 && last[2] == 0 && last[3] == 0 && !vibrator.isVibrating(),
+        "cancel stops the motors and the repeat");
+    com.venture.runtime.Gamepads.rumbleTrace = null;
+    check(!android.view.InputDevice.getDevice(-1).getVibrator().hasVibrator(), "the virtual keyboard has no vibrator");
+
+    com.venture.runtime.Gamepads.dispatch(new int[] {3, 10, 0, 0, 0, 0, 0, 0});
+    check(changes.equals(java.util.List.of("10+", "10-")) && android.view.InputDevice.getDevice(10) == null
+        && android.view.InputDevice.getDeviceIds().length == 1, "a disconnected pad is gone");
+    com.venture.runtime.Gamepads.removeListener(listener);
+  }
+
+  // NotificationCompat writes the custom-view fields and calls the API 24-30 builder methods.
+  private static void notificationCompatSurface() {
+    var views = new android.widget.RemoteViews("app", 7);
+    var bubble = new android.app.Notification.BubbleMetadata.Builder("shortcut").setDesiredHeight(40).build();
+    var input = new android.app.RemoteInput.Builder("reply").setLabel("Reply").build();
+    var action = new android.app.Notification.Action.Builder(0, "Reply", null).addRemoteInput(input).build();
+    var n = new android.app.Notification.Builder(new android.content.Context(), "c").setContent(views)
+        .setCustomBigContentView(views).setCustomHeadsUpContentView(views).setTicker("t", views)
+        .setBubbleMetadata(bubble).setLocusId(new android.content.LocusId("l")).addAction(action).build();
+    check(n.contentView == views && n.bigContentView == views && n.headsUpContentView == views
+        && n.getBubbleMetadata().getDesiredHeight() == 40 && n.getLocusId() != null
+        && "t".contentEquals(n.tickerText) && input.getResultKey().equals("reply"),
+        "notifications keep custom views, bubble metadata and remote inputs");
+  }
+
   private static void keyCharacterMap() throws Exception {
     var map = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD);
     check(map == android.view.KeyCharacterMap.load(7) && map.getKeyboardType() == android.view.KeyCharacterMap.FULL
@@ -2381,6 +2532,9 @@ public final class FrameworkTest {
     textToSpeech();
     attributionSource();
     keyCharacterMap();
+    gamepads();
+    notificationCompatSurface();
+    pickedFileVolume();
     systemKeyboard();
     var power = new PowerManager();
     check(Float.isNaN(power.getThermalHeadroom(0)) && Float.isNaN(power.getThermalHeadroom(60)),
@@ -2647,8 +2801,8 @@ public final class FrameworkTest {
     check(trackingPermissions.checkPermission(bodyPermission, "test.intent") == 0
         && trackingPermissions.checkPermission(bodyPermission, "other.package") == -1,
         "declared install-time body permission is granted only to its package");
-    check(trackingPermissions.checkPermission("com.oculus.permission.EYE_TRACKING", "test.intent") == -1,
-        "body install-time grant does not grant dangerous eye permission");
+    check(trackingPermissions.checkPermission("com.oculus.permission.EYE_TRACKING", "test.intent") == 0,
+        "a declared runtime (dangerous) eye permission is granted like any other");
     // Unity enables the Quest system keyboard from the manifest's features (#160).
     check(trackingPermissions.getPackageInfo("test.intent", 0).reqFeatures == null,
         "a manifest without uses-feature has no requested features");
@@ -2664,23 +2818,24 @@ public final class FrameworkTest {
         && packageManager.getPermissionInfo("android.permission.INTERNET", 0).getProtection()
             == android.content.pm.PermissionInfo.PROTECTION_NORMAL,
         "platform permissions report Android's protection levels");
-    // RECORD_AUDIO follows a Quest's permission dialog (issue 89): denied until the app asks,
-    // then granted, and only when declared. Quest apps get no camera.
+    // Every declared permission is granted from install, runtime ones too (CitraVR's
+    // microphone and camera); an undeclared one is not.
     var micManifest = manifestNode("manifest", "package", "test.mic");
     micManifest.children.add(manifestNode("uses-permission", "name", "android.permission.RECORD_AUDIO"));
     micManifest.children.add(manifestNode("uses-permission", "name", "android.permission.CAMERA"));
+    micManifest.children.add(manifestNode("uses-permission", "name", "android.permission.READ_CONTACTS"));
+    micManifest.children.add(manifestNode("uses-permission", "name", "android.permission.READ_PHONE_STATE"));
     micManifest.children.add(manifestNode("application"));
     var micModel = new PackageModel(micManifest);
     micModel.info.applicationInfo.targetSdkVersion = 32;
     var micPackages = new android.content.pm.PackageManager(micModel);
-    check(micPackages.checkPermission("android.permission.RECORD_AUDIO", "test.mic") == -1,
-        "a declared microphone permission is denied before the app requests it");
-    com.venture.runtime.RuntimePermissions.request(micModel, new String[] {
-        "android.permission.RECORD_AUDIO", "android.permission.CAMERA", null});
     check(micPackages.checkPermission("android.permission.RECORD_AUDIO", "test.mic") == 0
-        && micPackages.checkPermission("android.permission.RECORD_AUDIO", "other.package") == -1
-        && micPackages.checkPermission("android.permission.CAMERA", "test.mic") == -1,
-        "the permission dialog grants the microphone, not the camera");
+        && micPackages.checkPermission("android.permission.CAMERA", "test.mic") == 0
+        && micPackages.checkPermission("android.permission.RECORD_AUDIO", "other.package") == -1,
+        "declared runtime permissions are granted without a request");
+    check(micPackages.checkPermission("android.permission.READ_CONTACTS", "test.mic") == -1
+        && micPackages.checkPermission("android.permission.READ_PHONE_STATE", "test.mic") == -1,
+        "declared phone-only permissions (contacts, phone state) stay denied");
     // WRITE_EXTERNAL_STORAGE implies READ_EXTERNAL_STORAGE (Android split permission, #198).
     var storageManifest = manifestNode("manifest", "package", "test.storage");
     storageManifest.children.add(manifestNode("uses-permission", "name", "android.permission.WRITE_EXTERNAL_STORAGE"));
@@ -2689,15 +2844,9 @@ public final class FrameworkTest {
     check(storagePackages.checkPermission("android.permission.READ_EXTERNAL_STORAGE", "test.storage") == 0
         && micPackages.checkPermission("android.permission.READ_EXTERNAL_STORAGE", "test.mic") == -1,
         "declaring storage write also grants storage read");
-    var undeclaredMic = new PackageModel(manifest);
-    undeclaredMic.info.applicationInfo.targetSdkVersion = 32;
-    com.venture.runtime.RuntimePermissions.request(undeclaredMic, new String[] {"android.permission.RECORD_AUDIO"});
-    check(new android.content.pm.PackageManager(undeclaredMic).checkPermission("android.permission.RECORD_AUDIO", "test.intent") == -1,
-        "an undeclared microphone permission cannot be granted");
-    var legacyMic = new PackageModel(micManifest);
-    legacyMic.info.applicationInfo.targetSdkVersion = 22;
-    check(new android.content.pm.PackageManager(legacyMic).checkPermission("android.permission.RECORD_AUDIO", "test.mic") == 0,
-        "an API 22 app holds its declared microphone permission from install");
+    check(new android.content.pm.PackageManager(new PackageModel(manifest))
+            .checkPermission("android.permission.RECORD_AUDIO", "test.intent") == -1,
+        "an undeclared permission is not granted");
     check(packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_MICROPHONE),
         "a Quest reports a microphone");
     try {
@@ -4170,17 +4319,13 @@ public final class FrameworkTest {
       bluetoothApp.targetSdkVersion = 31;
       bluetoothPermissions.add("android.permission.BLUETOOTH_CONNECT");
       check(bluetooth.getAdapter().isEnabled(), "target 31 can read adapter power without CONNECT grant");
-      // Declaring a dangerous permission is not a runtime grant.
-      for (Runnable query : new Runnable[] {
-          () -> bluetooth.getConnectedDevices(android.bluetooth.BluetoothProfile.GATT),
-          () -> bluetooth.getDevicesMatchingConnectionStates(android.bluetooth.BluetoothProfile.GATT_SERVER, new int[] {2}),
-          () -> bluetooth.getConnectionState(null, android.bluetooth.BluetoothProfile.GATT),
-          () -> bluetooth.getAdapter().getBondedDevices(),
-          () -> bluetooth.getAdapter().getProfileConnectionState(android.bluetooth.BluetoothProfile.A2DP)}) {
-        boolean denied = false;
-        try { query.run(); } catch (SecurityException expected) { denied = true; }
-        check(denied, "target 31 device query enforces denied BLUETOOTH_CONNECT");
-      }
+      // A declared runtime (dangerous) permission is granted: the queries see the empty adapter.
+      check(bluetooth.getConnectedDevices(android.bluetooth.BluetoothProfile.GATT).isEmpty()
+          && bluetooth.getDevicesMatchingConnectionStates(android.bluetooth.BluetoothProfile.GATT_SERVER, new int[] {2}).isEmpty()
+          && bluetooth.getConnectionState(null, android.bluetooth.BluetoothProfile.GATT) == 0
+          && bluetooth.getAdapter().getBondedDevices().isEmpty()
+          && bluetooth.getAdapter().getProfileConnectionState(android.bluetooth.BluetoothProfile.A2DP) == 0,
+          "target 31 device queries work with a declared BLUETOOTH_CONNECT");
       Build.VERSION.SDK_INT = 30;
       check(bluetooth.getConnectedDevices(android.bluetooth.BluetoothProfile.GATT).isEmpty(),
           "pre-31 platform uses the legacy permission even for a newer target");
@@ -4205,24 +4350,19 @@ public final class FrameworkTest {
       bluetoothApp.targetSdkVersion = savedBluetoothTarget; Build.VERSION.SDK_INT = savedPlatformSdk;
       bluetoothPermissions.clear(); bluetoothPermissions.addAll(savedBluetoothPermissions);
     }
-    // The hosted app's microphone request (issue 89): Activity.requestPermissions answers as
-    // the Quest dialog's Allow, and the grant outlives the process beside the user's ANDROID_ID key.
+    // The hosted app's microphone (issue 89): a declared runtime permission is granted from the
+    // start, with no request or stored grant needed.
     var micApp = obbContext.getApplicationInfo();
     int savedMicTarget = micApp.targetSdkVersion;
     var micPermissions = RuntimeEnvironment.get().manifest.permissions;
     try {
       micApp.targetSdkVersion = 32;
       micPermissions.add("android.permission.RECORD_AUDIO");
-      check(obbContext.checkSelfPermission("android.permission.RECORD_AUDIO") == -1,
-          "the hosted app has no microphone before it asks");
+      check(obbContext.checkSelfPermission("android.permission.RECORD_AUDIO") == 0,
+          "the hosted app has its declared microphone before it asks");
       new android.app.Activity().requestPermissions(new String[] {"android.permission.RECORD_AUDIO"}, 7);
       check(obbContext.checkSelfPermission("android.permission.RECORD_AUDIO") == 0,
-          "the hosted app's microphone request is granted");
-      check(Files.readAllLines(obbRoot.resolve("runtime-permissions/test.game.txt"))
-              .equals(List.of("android.permission.RECORD_AUDIO")),
-          "the microphone grant is stored for later launches");
-      check(providerWarnings.remove("Granted android.permission.RECORD_AUDIO to test.game"),
-          "the microphone grant is logged");
+          "the hosted app's microphone stays granted after its request");
     } finally {
       micApp.targetSdkVersion = savedMicTarget;
       micPermissions.remove("android.permission.RECORD_AUDIO");
@@ -4457,8 +4597,8 @@ public final class FrameworkTest {
     AppMain.startActivity(new android.content.Intent().setComponent(
         new android.content.ComponentName(info.packageName, info.name)));
     handler.post(() -> {
-      check(("42 [android.permission.RECORD_AUDIO, android.permission.CAMERA] [0, -1]").equals(permissionResults.get()),
-          "the microphone request reports granted and the camera denied: " + permissionResults.get());
+      check(("42 [android.permission.RECORD_AUDIO, android.permission.CAMERA] [0, 0]").equals(permissionResults.get()),
+          "declared permissions report granted: " + permissionResults.get());
       check(HostQuitActivity.instance != null, "host quit activity launched");
       check(AppMain.requestTaskRemoval(), "menu quit task removal posted to main Looper");
       handler.post(() -> {

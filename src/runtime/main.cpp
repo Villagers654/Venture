@@ -1,6 +1,7 @@
 #include "xr/eye_scale.h"
 #include "xr/panel_window.h"
 #include "xr/system_keyboard.h"
+#include "xr/gamepads.h"
 #include "common/environment.h"
 #include "common/log.h"
 #include "common/paths.h"
@@ -106,6 +107,8 @@ std::unique_ptr<venture::ovrplatform::Session> register_libraries(const std::fil
   if (!game.empty()) venture::java::install_horizon_bridge(*session);
   // The system keyboard games open through InputMethodManager.
   if (!game.empty()) venture::xr::keyboard::install_java_bridge();
+  // Host gamepads, as the Android input devices a Quest app finds.
+  if (!game.empty()) venture::xr::gamepads::install_java_bridge();
   // A 2D app's panel window (opens on its first frame; VR games present none).
   if (!game.empty()) venture::xr::panel::install_java_bridge();
   // An installed game: Meta hears it is being played, as from a headset.

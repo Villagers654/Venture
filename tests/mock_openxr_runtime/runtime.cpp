@@ -1448,6 +1448,7 @@ XrResult m_xrCreateSession(XrInstance, const XrSessionCreateInfo *info, XrSessio
   events = {XR_SESSION_STATE_IDLE, XR_SESSION_STATE_READY};
   return XR_SUCCESS;
 }
+std::atomic<bool> fault_next_destroy_session{false};
 XrResult m_xrDestroySession(XrSession s) {
   std::lock_guard lock(mutex);
   if (gated_end) ++destroys_during_end;
@@ -2843,6 +2844,15 @@ XrResult XRAPI_CALL d3d11_requirements(XrInstance instance, XrSystemId system, v
   return d3d11::requirements(instance, system, out);
 }
 #include "dispatch.inc"
+// The Oculus PC runtime called through a null pointer in xrDestroySession after its menu quit a
+// game. The fault comes before the dispatch lock: nothing unwinds a lock the fault skips past.
+XrResult XRAPI_CALL faulting_destroy_session(XrSession session) {
+  if (fault_next_destroy_session.exchange(false)) {
+    static void (*volatile null_call)() = nullptr;
+    null_call();
+  }
+  return dispatch_xrDestroySession(session);
+}
 XrResult m_xrGetInstanceProcAddr(XrInstance, const char *name, PFN_xrVoidFunction *out) {
   if (!out || !name)
     return XR_ERROR_VALIDATION_FAILURE;
@@ -2869,6 +2879,8 @@ XrResult m_xrGetInstanceProcAddr(XrInstance, const char *name, PFN_xrVoidFunctio
   for (const auto &entry : dispatch)
     if (std::strcmp(name, entry.name) == 0)
       *out = entry.function;
+  if (std::strcmp(name, "xrDestroySession") == 0)
+    *out = reinterpret_cast<PFN_xrVoidFunction>(&faulting_destroy_session);
   if (color_space() && std::strcmp(name, "xrEnumerateColorSpacesFB") == 0)
     *out = reinterpret_cast<PFN_xrVoidFunction>(&enumerate_color_spaces);
   if (color_space() && std::strcmp(name, "xrSetColorSpaceFB") == 0)
@@ -2934,6 +2946,9 @@ extern "C" VENTURE_MOCK_EXPORT void ventureMockXrEndSession() {
   if (!mock::exit_pending && mock::session_state != XR_SESSION_STATE_STOPPING)
     mock::events.push_back(XR_SESSION_STATE_STOPPING);
   mock::exit_pending = true;
+}
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrFaultNextDestroySession() {
+  mock::fault_next_destroy_session = true;
 }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrLoseSession() {
   std::lock_guard lock(mock::mutex);

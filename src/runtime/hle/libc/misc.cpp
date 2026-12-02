@@ -13,6 +13,7 @@
 #include "core/shutdown_trace.h"
 #include "core/guest_storage.h"
 #include "core/signals.h"
+#include "core/thread_api.h"
 #include "hle/libc/libc_a.h"
 #include "abi32.h"
 #include "platform/libc_host.h"
@@ -244,6 +245,32 @@ void finalize(GuestThread& thread, GuestAddr dso) {
   }
 }
 void cxa_finalize_impl(CallContext& c, GuestAddr dso) { finalize(c.thread(), dso); }
+// C11 quick_exit: its own handler list, run newest first, then _Exit (no
+// atexit handlers, no stdio flush), as bionic does.
+std::vector<GuestAddr> quick_exit_handlers;
+int at_quick_exit_impl(GuestAddr f) {
+  std::lock_guard lock(exit_mutex);
+  try {
+    quick_exit_handlers.push_back(f);
+    return 0;
+  } catch (const std::bad_alloc&) {
+    set_error(err::kENOMEM);
+    return -1;
+  }
+}
+void quick_exit_impl(CallContext& c, int status) {
+  for (;;) {
+    GuestAddr f = 0;
+    {
+      std::lock_guard lock(exit_mutex);
+      if (quick_exit_handlers.empty()) break;
+      f = quick_exit_handlers.back();
+      quick_exit_handlers.pop_back();
+    }
+    c.thread().call(f, {});
+  }
+  threads::exit_process(c.thread(), status);
+}
 int cxa_thread_atexit_impl(GuestAddr f, GuestAddr arg, GuestAddr dso) {
   shutdown_trace::trace_destructor("__cxa_thread_atexit register", f, dso);
   try {
@@ -275,6 +302,7 @@ void register_misc(HleLibrary& lib) {
     abi32::adapt<&cxa_thread_atexit_impl>("__cxa_thread_atexit");
     abi32::adapt<&cxa_thread_atexit_impl>("__cxa_thread_atexit_impl");
     abi32::adapt<&atexit_impl>("atexit");
+    abi32::adapt<&at_quick_exit_impl>("at_quick_exit");
     abi32::adapt<&register_atfork_impl>("__register_atfork");
     abi32::adapt<&property_find32>("__system_property_find");
     abi32::adapt<&property_read32>("__system_property_read");
@@ -320,6 +348,8 @@ void register_misc(HleLibrary& lib) {
   B("__cxa_finalize", cxa_finalize_impl);
   if (process_config().isa() == GuestIsa::a32) B("__aeabi_atexit", aeabi_atexit_impl);
   B("atexit", atexit_impl);
+  B("at_quick_exit", at_quick_exit_impl);
+  B("quick_exit", quick_exit_impl);
   B("__cxa_thread_atexit_impl", cxa_thread_atexit_impl);
   B("__cxa_thread_atexit", cxa_thread_atexit_impl);
   B("__register_atfork", register_atfork_impl);

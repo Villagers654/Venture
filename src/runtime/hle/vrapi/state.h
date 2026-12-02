@@ -23,6 +23,8 @@ struct Ring {
   ImageDesc desc;
   std::vector<std::uint32_t> textures;
   std::vector<bool> owned;
+  // The application's own texture in that slot (XrImages::adopt_texture).
+  std::vector<bool> adopted;
   // Four host chains per slot: one per displayed row order (XrImages
   // bottom_up), and the same again sampled by drawn layers (drawn_layers.h).
   // Each is created when first used.

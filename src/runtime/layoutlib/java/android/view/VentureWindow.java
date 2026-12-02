@@ -167,6 +167,11 @@ public final class VentureWindow extends ViewRootImpl {
       mAttachInfo.mTreeObserver.dispatchOnWindowAttachedChange(true);
       dispatchApplyInsets(host);
     }
+    // As ViewRootImpl.performTraversals: a view that asked for the insets again
+    // (View.requestApplyInsets, as AndroidX does for each fragment view it
+    // attaches) gets them before the layout, so padding an insets listener sets
+    // (a navigation rail's spacing) takes effect.
+    if (mApplyInsetsRequested) dispatchApplyInsets(host);
     boolean layout = host.isLayoutRequested() || bounds.isEmpty() || host.getWidth() == 0;
     if (layout) {
       // ViewRootImpl.measureHierarchy: a wrap-content window first tries the

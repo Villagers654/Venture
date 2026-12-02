@@ -156,6 +156,8 @@ bool in_host_query(jvmtiEnv* ti, jthread thread, jint state) {
     // The 2D panel's input thread waits in nativeEvents for the window's next
     // events; it posts them to the main thread and runs no app code itself.
     if (c == "Lcom/venture/runtime/layoutlib/PanelHost;") return m == "nativeEvents";
+    // The gamepad thread polls the host's pads in nativeWait the same way.
+    if (c == "Lcom/venture/runtime/Gamepads;") return m == "nativeWait";
     return c == "Lcom/venture/runtime/NativeHost;" && std::ranges::find(queries, m) != std::end(queries);
   });
 }

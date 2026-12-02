@@ -234,8 +234,11 @@ bool vrapi_GetPropertyInt(const Java *, std::int32_t property, std::int32_t *out
 }
 void vrapi_SetPropertyInt(const Java *, std::int32_t property, std::int32_t value) {
   std::lock_guard lock(state().mutex);
-  if ((property == 15 && value >= 0 && value <= 3) ||
-      ((property == 20 || property == 30) && (value == 0 || value == 1))) {
+  // 15 VRAPI_FOVEATION_LEVEL (0 off to 4 high-top, VrApi 1.1.x); 0/1 switches: 18
+  // VRAPI_LATCH_BACK_BUTTON_ENTIRE_FRAME and 19 VRAPI_BLOCK_REMOTE_BUTTONS_WHEN_NOT_EMULATING_HMT
+  // (Gear VR input, set by OVRPlugin 1.24 at EnterVrMode), 20 VRAPI_EAT_NATIVE_GAMEPAD_EVENTS, 30.
+  if ((property == 15 && value >= 0 && value <= 4) ||
+      ((property == 18 || property == 19 || property == 20 || property == 30) && (value == 0 || value == 1))) {
     state().properties[property] = value;
     return;
   }

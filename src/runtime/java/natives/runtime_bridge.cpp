@@ -515,6 +515,36 @@ bool activity_event(GuestAddr address, NativeActivityEvent event, GuestAddr surf
   }
   return true;
 }
+bool activity_input(GuestAddr address, const NativeActivityInput& in) {
+  std::shared_ptr<ActivityState> state;
+  {
+    std::lock_guard lock(activity_mutex);
+    auto it = activities.find(address);
+    if (it == activities.end()) return false;
+    state = it->second;
+  }
+  android::InputEvent event;
+  event.type = in.type;
+  event.device_id = in.device;
+  event.source = in.source;
+  event.action = in.action;
+  event.flags = in.flags;
+  event.key_code = in.key_code;
+  event.scan_code = in.scan_code;
+  event.meta_state = in.meta_state;
+  event.repeat_count = in.repeat_count;
+  event.down_time = in.down_time;
+  event.event_time = in.event_time;
+  if (in.type == 2) {
+    // A joystick's one pointer has no tool (AMOTION_EVENT_TOOL_TYPE_UNKNOWN).
+    auto& pointer = event.pointers.emplace_back();
+    pointer.tool_type = 0;
+    std::copy(std::begin(in.axes), std::end(in.axes), pointer.axes);
+  }
+  // The queue is the one the app attached in onInputQueueCreated; events before
+  // that, or after the surface went, have nowhere to go, as on a device.
+  return state->input && android::enqueue_input(state->input, std::move(event));
+}
 android::NativeWindow* from_surface(void*, jobject object) {
   return acquire_surface_window(host_env(), object);
 }
@@ -557,7 +587,7 @@ void install_runtime_framework_bridges() {
   static std::once_flag once;
   std::call_once(once, [] { add_framework_natives(register_loopers); add_framework_natives(register_audio_tracks); add_framework_natives(register_media_players); });
   android::set_surface_bridge({from_surface, to_surface, from_hardware_buffer, to_hardware_buffer});
-  set_native_activity_bridge({create_activity, activity_event});
+  set_native_activity_bridge({create_activity, activity_event, activity_input});
 }
 void destroy_native_activities() {
   std::map<GuestAddr, std::shared_ptr<ActivityState>> ending;

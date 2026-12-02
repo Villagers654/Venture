@@ -7,6 +7,7 @@
 #include "hle/vrapi/state.h"
 #include "hle/vrapi/vrapi.h"
 #include "xr/haptic_output.h"
+#include <mutex>
 #include <variant>
 
 namespace venture::hle::vrapi {
@@ -392,6 +393,14 @@ void legacy_submit(CallContext &ctx) {
   n.performance = w.performance;
   n.java = java(w.java);
   if (w.layer_count < 0 || w.layer_count > 4) {
+    // The words a report needs to place the game's ovrFrameParms layout (type, the count's slot, the tail).
+    static std::once_flag described;
+    std::call_once(described, [&] {
+      const auto word = [&](std::uint32_t offset) { return load<std::uint32_t>(ctx.x(1) + offset); };
+      log::warn("vrapi", "SubmitFrame: A32 frame type={} count={} words@0x6c0=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x}] "
+                "java@0x734=[{:#x} {:#x} {:#x}]", w.type, w.layer_count, word(0x6c0), word(0x6c4), word(0x6c8),
+                word(0x6cc), word(0x6d0), word(0x6d8), word(0x734), word(0x738), word(0x73c));
+    });
     log::warn("vrapi", "SubmitFrame: invalid A32 layer count");
     return;
   }

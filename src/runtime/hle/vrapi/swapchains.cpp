@@ -451,6 +451,15 @@ class PcImages {
   std::optional<Submission> submission_;
   DrawnLayers drawn_;
 };
+// An adopted application texture leaving `slot`: XrImages stops copying from
+// it unless another slot still holds it.
+void forget_adopted(std::uint32_t texture, const Ring *ring, int slot) {
+  for (const auto &[token, other] : state().rings)
+    for (std::size_t i = 0; i < other->textures.size(); ++i)
+      if ((other.get() != ring || int(i) != slot) && other->adopted[i] && other->textures[i] == texture)
+        return;
+  xr_images()->forget_textures(std::span(&texture, 1));
+}
 } // namespace
 namespace guest {
 TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
@@ -483,6 +492,7 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
                 std::uint32_t(ci->faces)};
   ring->textures.resize(ci->count);
   ring->owned.assign(ci->count, true);
+  ring->adopted.assign(ci->count, false);
   ring->host.resize(4 * std::size_t(ci->count));  // Ring::host_chain
   std::unique_lock queue(gfx::gpu_device().queue_lock, std::defer_lock);
   if (state().init.graphics_api != vulkan_api) queue.lock();
@@ -537,6 +547,8 @@ void vrapi_DestroyTextureSwapChain(TextureSwapChain *token) {
   for (std::size_t i = 0; i < it->second->textures.size(); ++i)
     if (it->second->owned[i])
       owned.push_back(it->second->textures[i]);
+    else if (it->second->adopted[i])
+      forget_adopted(it->second->textures[i], it->second.get(), int(i));
   xr_images()->destroy_ring(owned);
   state().rings.erase(it);
 }
@@ -570,20 +582,33 @@ void vrapi_SetTextureSwapChainHandle(TextureSwapChain *token, std::int32_t index
     return;
   }
   auto it = state().rings.find(token);
-  if (it == state().rings.end() || index < 0 || std::size_t(index) >= it->second->textures.size() ||
-      !xr_images()->owns_texture(handle, it->second->desc)) {
+  if (it == state().rings.end() || index < 0 || std::size_t(index) >= it->second->textures.size()) {
     failure("SetTextureSwapChainHandle", invalid);
     return;
   }
   auto &ring = *it->second;
   if (ring.textures[index] == handle)
     return;
-  std::unique_lock queue(gfx::gpu_device().queue_lock, std::defer_lock);
-  if (state().init.graphics_api != vulkan_api) queue.lock();
+  std::unique_lock queue(gfx::gpu_device().queue_lock);
+  // Gear VR era integrations render into their own GL textures and hand them
+  // over here; each frame copies from the texture like from a ring texture.
+  bool ring_texture = false;
+  for (const auto &[other_token, other] : state().rings)
+    for (std::size_t i = 0; i < other->textures.size(); ++i)
+      ring_texture = ring_texture || (other->owned[i] && other->textures[i] == handle);
+  const bool adopted = !ring_texture && (xr_images()->owns_texture(handle, ring.desc) ||
+                                         xr_images()->adopt_texture(handle, ring.desc));
+  if (!adopted && !(ring_texture && xr_images()->owns_texture(handle, ring.desc))) {
+    failure("SetTextureSwapChainHandle", invalid);
+    return;
+  }
   if (ring.owned[index])
     xr_images()->destroy_ring(std::span(&ring.textures[index], 1));
+  else if (ring.adopted[index])
+    forget_adopted(ring.textures[index], &ring, index);
   ring.textures[index] = handle;
   ring.owned[index] = false;
+  ring.adopted[index] = adopted;
 }
 std::int32_t vrapi_GetTextureSwapChainSamplerState(TextureSwapChain *token,
                                                  TextureSamplerState *out) {

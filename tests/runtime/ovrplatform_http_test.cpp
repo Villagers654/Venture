@@ -459,6 +459,22 @@ TEST_CASE(
         std::string::npos);
 }
 
+TEST_CASE("Platform entitlement accepts the app's Gear VR and Go listings") {
+  Server server;
+  auto store = std::make_shared<optest::FakeStore>();
+  auto provider = owned_library_provider(optest::app(), store, loopback_http_transport(server.port));
+  REQUIRE_FALSE(provider->prepare());
+  auto body = library();
+  auto &item = body["data"]["viewer"]["user"]["active_entitlements"]["nodes"][0]["item"];
+  SUBCASE("ANDROID_3DOF") { item["platform"] = "ANDROID_3DOF"; }
+  SUBCASE("Android with its Android build") {
+    item["platform"] = "ANDROID";
+    item["latest_supported_binary"] = {{"__typename", "AndroidBinary"}, {"package_name", optest::app().package}};
+  }
+  server.push(body.dump());
+  CHECK_FALSE(provider->entitlement({}).error);
+}
+
 TEST_CASE("Platform initialization never asks Meta about entitlement; only the game's own request does") {
   Server server;
   auto store = std::make_shared<optest::FakeStore>();

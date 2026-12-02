@@ -190,6 +190,7 @@ XrResult apply_haptic(std::string_view api, XrSession session, const XrHapticAct
   // Negative and nonfinite amplitudes retain normal validation errors.
   auto translated = pulse;
   if (std::isfinite(translated.amplitude)) translated.amplitude = std::min(translated.amplitude, 1.f);
+  if (translated.duration == XR_MIN_HAPTIC_DURATION) translated.duration = min_haptic_pulse;
   // The player's vibration (off, or a strength) on each hand's controller.
   float scale = 1;
   if (info.subactionPath) {
@@ -217,7 +218,7 @@ XrResult apply_haptic(std::string_view api, XrSession session, const XrHapticAct
   auto result = ::xrApplyHapticFeedback(session, &info, reinterpret_cast<const XrHapticBaseHeader *>(&translated));
   if (av::enabled()) {
     nlohmann::json fields{{"payload_type", int(pulse.type)}, {"has_next", pulse.next != nullptr}, {"stage", stage}};
-    fields.update({{"input_amplitude", pulse.amplitude},
+    fields.update({{"input_amplitude", pulse.amplitude}, {"input_duration_ns", pulse.duration},
                    {"amplitude_clamped", std::isfinite(pulse.amplitude) && pulse.amplitude > 1}});
     if (result != XR_SUCCESS) fields.update({{"amplitude_bits", std::bit_cast<uint32_t>(translated.amplitude)},
                                             {"input_amplitude_bits", std::bit_cast<uint32_t>(pulse.amplitude)},

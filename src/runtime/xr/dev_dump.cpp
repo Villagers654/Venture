@@ -2,6 +2,7 @@
 #include "xr/dev_dump.h"
 #include "xr/capture.h"
 #include "xr/host_xr.h"
+#include "xr/host_teardown.h"
 #include "xr/sampler.h"
 #include "gfx/gpu_device.h"
 #include <algorithm>
@@ -346,8 +347,8 @@ void adopt_pool_session(XrSession s) {
   std::erase_if(live_chains, [&](const auto& entry) { return entry.second.session != s; });
 }
 XrResult destroy_now(XrSwapchain s) {
-  auto result = ::xrDestroySwapchain(s);
-  if (dev_dump_enabled() && XR_SUCCEEDED(result)) {
+  auto result = guarded_host_teardown("xrDestroySwapchain", [&] { return ::xrDestroySwapchain(s); });
+  if (dev_dump_enabled() && (XR_SUCCEEDED(result) || host_teardown_faulted())) {
     std::lock_guard lock(mutex); chains.erase(s);
   }
   return result;

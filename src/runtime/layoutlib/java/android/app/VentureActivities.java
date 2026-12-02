@@ -70,6 +70,14 @@ public final class VentureActivities {
     } catch (ReflectiveOperationException e) {
       throw new IllegalStateException(e);
     }
+    // The bound application's process: Application.getProcessName() and
+    // ActivityThread.currentProcessName() read it (WorkManager runs its jobs
+    // only in the app's default process).
+    var info = RuntimeEnvironment.get().manifest.info;
+    ActivityThread.AppBindData data = new ActivityThread.AppBindData();
+    data.appInfo = info.applicationInfo;
+    data.processName = info.applicationInfo.processName != null ? info.applicationInfo.processName : info.packageName;
+    thread.mBoundApplication = data;
     ActivityClient.setActivityClientController(proxy(IActivityClientController.class, VentureActivities::activityClient));
   }
 

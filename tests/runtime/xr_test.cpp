@@ -31,7 +31,9 @@ using EGLenum = unsigned int;
 #include "common/paths.h"
 #include "xr/hands.h"
 #include "xr/host_xr.h"
+#include "xr/host_teardown.h"
 #include "xr/math.h"
+#include "xr/haptic_output.h"
 #include "xr/haptic_sequence.h"
 #include "platform/thread_priority.h"
 #include "xr_images_fixture.h"
@@ -976,6 +978,29 @@ TEST_CASE("XR haptics on a slow host never block the guest's OpenXR calls") {
       CHECK(record.pcm_samples == 0);
     }
   }
+}
+
+// XR_MIN_HAPTIC_DURATION is a tap (Unity's haptic impulse of duration 0; H3VR2's hover and slot taps).
+// SteamVR plays it as 250 ms at 200 Hz, so the host gets an explicit short pulse; explicit durations
+// pass unchanged.
+TEST_CASE("XR minimum-duration haptics reach the host as a short explicit pulse") {
+  HapticSession s;
+  auto apply = [&](int hand, XrDuration duration) {
+    XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr, duration, XR_FREQUENCY_UNSPECIFIED, 0.5f};
+    const auto info = s.hand(hand);
+    REQUIRE(xg::xrApplyHapticFeedback(s.session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&pulse)) == XR_SUCCESS);
+    REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
+  };
+  apply(0, XR_MIN_HAPTIC_DURATION);
+  apply(1, 50'000'000);
+  const auto log = HapticSession::log();
+  REQUIRE(log.size() == 2);
+  CHECK(log[0].hand == 0);
+  CHECK(log[0].duration_ns == venture::xr::min_haptic_pulse);
+  CHECK(log[0].duration_ns == 20'000'000);
+  CHECK(log[0].amplitude == doctest::Approx(0.5f));
+  CHECK(log[1].hand == 1);
+  CHECK(log[1].duration_ns == 50'000'000);
 }
 
 // The emulated PCM path (hosts without XR_FB_haptic_pcm, such as SteamVR) plays a clip as
@@ -6241,3 +6266,33 @@ TEST_CASE("A vibration renewed every frame is cut to a few frames; a one-off rum
   CHECK(cap.duration(two_s, now += 1'000'000'000) == two_s);
   CHECK(cap.duration(1'500'000'000, now += 400'000'000) == 1'500'000'000);
 }
+#ifdef _WIN32
+TEST_CASE("XR a VR runtime that faults inside xrDestroySession ends the session, not the game") {
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char *extensions[]{"XR_KHR_opengl_es_enable"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionCount = 1;
+  create.enabledExtensionNames = extensions;
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding graphics{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo ci{XR_TYPE_SESSION_CREATE_INFO, &graphics, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &ci, &session) == XR_SUCCESS);
+  // Dead and Buried on Meta Horizon 1.208: the runtime's menu quit, then a null call inside its xrDestroySession.
+  const auto host = venture::xr::session().handle;
+  ventureMockXrFaultNextDestroySession();
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(venture::xr::host_teardown_faulted());
+  CHECK(venture::xr::session().handle == XR_NULL_HANDLE);
+  CHECK(venture::xr::session().owner == venture::xr::SessionOwner::none);
+  CHECK(venture::xr::guarded_host_teardown("xrDestroySwapchain", [] { return XR_SUCCESS; }) == XR_ERROR_RUNTIME_FAILURE);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  venture::xr::reset_host_teardown_fault();
+  // The mock never got past its fault; later cases need its session slot.
+  CHECK(::xrDestroySession(host) == XR_SUCCESS);
+  venture::xr::install_xr_images(nullptr);
+}
+#endif

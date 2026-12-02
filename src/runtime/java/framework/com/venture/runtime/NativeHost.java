@@ -56,6 +56,7 @@ public final class NativeHost implements Host {
   public native long createNativeActivity(
       android.app.NativeActivity activity, String library, String entry);
   public native void nativeActivityEvent(long handle, int event, long surface);
+  public native boolean nativeActivityInput(long handle, int[] fields, float[] axes, long downNanos, long eventNanos);
   public native byte[] readAsset(String path);
   private static native long openAssetStream(String path) throws java.io.IOException;
   private static native long assetStreamLength(long handle);

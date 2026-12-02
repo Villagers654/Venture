@@ -7,6 +7,7 @@
 #include <doctest/doctest.h>
 #include <functional>
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -351,7 +352,32 @@ public:
     }
   }
   bool owns_texture(std::uint32_t name, const xr::ImageDesc &) const override {
-    return images.contains(name);
+    return images.contains(name) && !foreign.contains(name);
+  }
+  // Application textures (adopt_texture): images the "application" made.
+  std::set<std::uint32_t> foreign, forgotten;
+  std::uint32_t make_foreign(const xr::ImageDesc &desc) {
+    auto name = next++;
+    images[name] = make_image(desc, true);
+    foreign.insert(name);
+    return name;
+  }
+  bool adopt_texture(std::uint32_t name, const xr::ImageDesc &desc) override {
+    auto it = images.find(name);
+    if (!foreign.contains(name) || it == images.end() || it->second.desc.width != desc.width ||
+        it->second.desc.height != desc.height || it->second.desc.layers != desc.layers ||
+        it->second.desc.vk_format != desc.vk_format)
+      return false;
+    foreign.erase(name);
+    forgotten.erase(name);
+    return true;
+  }
+  void forget_textures(std::span<const std::uint32_t> names) override {
+    for (auto name : names)
+      if (images.contains(name)) {
+        foreign.insert(name);
+        forgotten.insert(name);
+      }
   }
   XrResult wait_producer_sync(std::uint64_t fence) override {
     if (fence) producer_syncs.push_back(fence);

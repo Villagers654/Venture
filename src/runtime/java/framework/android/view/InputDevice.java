@@ -3,8 +3,9 @@ package android.view;
 /**
  * Android input devices are distinct from controllers supplied by OpenXR. As on any Android device
  * (a Quest included), EventHub's virtual keyboard always exists: id -1, named "Virtual", an
- * alphabetic keyboard source with the virtual key character map and no physical keys. No other
- * Android input-device producer is installed; never invent controller IDs.
+ * alphabetic keyboard source with the virtual key character map and no physical keys. The PC's
+ * gamepads are the other devices (com.venture.runtime.Gamepads), as a paired Bluetooth gamepad is
+ * on a Quest.
  */
 public final class InputDevice {
   public static final int SOURCE_KEYBOARD = 0x101, SOURCE_DPAD = 0x201,
@@ -17,41 +18,136 @@ public final class InputDevice {
       "a718a782d34bc767f4689c232d64d527998ea7fd", SOURCE_KEYBOARD, KEYBOARD_TYPE_ALPHABETIC);
   private static final android.os.Vibrator NO_VIBRATOR = new android.os.Vibrator();
 
-  private final int id, sources, keyboardType;
+  /** One axis a device reports (AOSP InputDevice.MotionRange). */
+  public static final class MotionRange {
+    private final int axis, source;
+    private final float min, max, flat, fuzz, resolution;
+    private MotionRange(int axis, int source, float min, float max, float flat, float fuzz, float resolution) {
+      this.axis = axis;
+      this.source = source;
+      this.min = min;
+      this.max = max;
+      this.flat = flat;
+      this.fuzz = fuzz;
+      this.resolution = resolution;
+    }
+    public int getAxis() { return axis; }
+    public int getSource() { return source; }
+    public boolean isFromSource(int source) { return (this.source & source) == source; }
+    public float getMin() { return min; }
+    public float getMax() { return max; }
+    public float getRange() { return max - min; }
+    public float getFlat() { return flat; }
+    public float getFuzz() { return fuzz; }
+    public float getResolution() { return resolution; }
+  }
+
+  private final int id, sources, keyboardType, vendor, product, controllerNumber;
   private final String name, descriptor;
+  private final java.util.List<MotionRange> ranges;
   private android.os.VibratorManager vibratorManager;
   private InputDevice(int id, String name, String descriptor, int sources, int keyboardType) {
+    this(id, name, descriptor, sources, keyboardType, 0, 0, 0, java.util.List.of());
+  }
+  private InputDevice(int id, String name, String descriptor, int sources, int keyboardType, int vendor,
+      int product, int controllerNumber, java.util.List<MotionRange> ranges) {
     this.id = id;
     this.name = name;
     this.descriptor = descriptor;
     this.sources = sources;
     this.keyboardType = keyboardType;
+    this.vendor = vendor;
+    this.product = product;
+    this.controllerNumber = controllerNumber;
+    this.ranges = ranges;
+  }
+  private static InputDevice of(com.venture.runtime.Gamepads.Device pad) {
+    var ranges = new java.util.ArrayList<MotionRange>();
+    for (int axis : com.venture.runtime.Gamepads.AXES) {
+      float[] r = com.venture.runtime.Gamepads.range(axis);
+      ranges.add(new MotionRange(axis, SOURCE_JOYSTICK, r[0], r[1], r[2], r[3], 0));
+    }
+    return new InputDevice(pad.id, pad.name, pad.descriptor, com.venture.runtime.Gamepads.SOURCES,
+        KEYBOARD_TYPE_NON_ALPHABETIC, pad.vendor, pad.product, pad.controllerNumber,
+        java.util.Collections.unmodifiableList(ranges));
   }
   public int getId() { return id; }
-  public int getControllerNumber() { return 0; }
+  public int getControllerNumber() { return controllerNumber; }
   public String getDescriptor() { return descriptor; }
   public String getName() { return name; }
-  public int getVendorId() { return 0; }
-  public int getProductId() { return 0; }
+  public int getVendorId() { return vendor; }
+  public int getProductId() { return product; }
+  public java.util.List<MotionRange> getMotionRanges() { return ranges; }
+  public MotionRange getMotionRange(int axis) {
+    for (MotionRange range : ranges) if (range.axis == axis) return range;
+    return null;
+  }
+  public MotionRange getMotionRange(int axis, int source) {
+    for (MotionRange range : ranges) if (range.axis == axis && range.isFromSource(source)) return range;
+    return null;
+  }
   public int getSources() { return sources; }
   public boolean supportsSource(int source) { return (sources & source) == source; }
   public int getKeyboardType() { return keyboardType; }
   public KeyCharacterMap getKeyCharacterMap() { return KeyCharacterMap.load(id); }
   public boolean isVirtual() { return id < 0; }
-  public boolean isExternal() { return false; }
+  public boolean isExternal() { return id >= 0; }
   public boolean isEnabled() { return true; }
   public boolean hasMicrophone() { return false; }
-  /** No key layout backs the virtual keyboard, so it has none of the keys (InputManager.deviceHasKeys). */
-  public boolean[] hasKeys(int... keys) { return new boolean[keys.length]; }
+  /** A gamepad has its BUTTON_* keys; no key layout backs the virtual keyboard, so it has none (InputManager.deviceHasKeys). */
+  public boolean[] hasKeys(int... keys) {
+    boolean[] result = new boolean[keys.length];
+    if (id >= 0) for (int i = 0; i < keys.length; ++i) result[i] = com.venture.runtime.Gamepads.hasKey(keys[i]);
+    return result;
+  }
   // Devices without a vibrator return a NullVibrator and an empty vibrator manager, never null.
-  public android.os.Vibrator getVibrator() { return NO_VIBRATOR; }
+  // A gamepad has its two motors (Gamepads.LOW_MOTOR, HIGH_MOTOR), as an Xbox pad on Android.
+  private android.os.Vibrator vibrator;
+  public synchronized android.os.Vibrator getVibrator() {
+    if (id < 0) return NO_VIBRATOR;
+    if (vibrator == null) vibrator = new com.venture.runtime.Gamepads.PadVibrator(id, -1);
+    return vibrator;
+  }
   public synchronized android.os.VibratorManager getVibratorManager() {
-    if (vibratorManager == null)
+    if (vibratorManager != null) return vibratorManager;
+    if (id < 0) {
       vibratorManager = new android.os.VibratorManager(new android.content.Context()) {
         @Override public android.os.Vibrator getDefaultVibrator() { return NO_VIBRATOR; }
       };
+      return vibratorManager;
+    }
+    final int pad = id;
+    final android.os.Vibrator both = getVibrator();
+    final android.os.Vibrator[] motors = {new com.venture.runtime.Gamepads.PadVibrator(pad, 0),
+        new com.venture.runtime.Gamepads.PadVibrator(pad, 1)};
+    vibratorManager = new android.os.VibratorManager() {
+      @Override public int[] getVibratorIds() { return new int[] {0, 1}; }
+      @Override public android.os.Vibrator getVibrator(int vibratorId) {
+        return vibratorId == 0 || vibratorId == 1 ? motors[vibratorId] : NO_VIBRATOR;
+      }
+      @Override public android.os.Vibrator getDefaultVibrator() { return both; }
+      @Override public void vibrate(int uid, String opPkg, android.os.CombinedVibration effect, String reason,
+          android.os.VibrationAttributes attributes) {
+        if (effect instanceof android.os.CombinedVibration.Mono mono) {
+          com.venture.runtime.Gamepads.rumble(pad, mono.getEffect(), mono.getEffect());
+        } else if (effect instanceof android.os.CombinedVibration.Stereo stereo) {
+          com.venture.runtime.Gamepads.rumble(pad, stereo.getEffects().get(0), stereo.getEffects().get(1));
+        }
+      }
+      @Override public void cancel() { com.venture.runtime.Gamepads.cancelRumble(pad); }
+    };
     return vibratorManager;
   }
-  public static int[] getDeviceIds() { return new int[] {KeyCharacterMap.VIRTUAL_KEYBOARD}; }
-  public static InputDevice getDevice(int id) { return id == KeyCharacterMap.VIRTUAL_KEYBOARD ? VIRTUAL : null; }
+  public static int[] getDeviceIds() {
+    var pads = com.venture.runtime.Gamepads.devices();
+    int[] ids = new int[pads.length + 1];
+    ids[0] = KeyCharacterMap.VIRTUAL_KEYBOARD;
+    for (int i = 0; i < pads.length; ++i) ids[i + 1] = pads[i].id;
+    return ids;
+  }
+  public static InputDevice getDevice(int id) {
+    if (id == KeyCharacterMap.VIRTUAL_KEYBOARD) return VIRTUAL;
+    var pad = com.venture.runtime.Gamepads.device(id);
+    return pad == null ? null : of(pad);
+  }
 }

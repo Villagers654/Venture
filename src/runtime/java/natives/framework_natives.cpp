@@ -399,6 +399,31 @@ jlong JNICALL create_activity(JNIEnv* env, jobject, jobject activity,
   });
 }
 
+// fields: type, device, source, action, key code, scan code, meta state, repeat
+// count, flags; axes by Android axis number (motion events).
+jboolean JNICALL activity_input(JNIEnv* env, jobject, jlong activity, jintArray fields, jfloatArray axes,
+                                jlong down_time, jlong event_time) {
+  return guarded(env, [&]() -> jboolean {
+    NativeActivityBridge bridge;
+    {
+      std::lock_guard lock(bridge_mutex);
+      bridge = activity_bridge;
+    }
+    if (!bridge.input || !fields || env->GetArrayLength(fields) < 9) return JNI_FALSE;
+    NativeActivityInput event;
+    jint f[9];
+    env->GetIntArrayRegion(fields, 0, 9, f);
+    event.type = f[0]; event.device = f[1]; event.source = f[2]; event.action = f[3]; event.key_code = f[4];
+    event.scan_code = f[5]; event.meta_state = f[6]; event.repeat_count = f[7]; event.flags = f[8];
+    if (axes)
+      env->GetFloatArrayRegion(axes, 0, std::min<jsize>(env->GetArrayLength(axes), jsize(std::size(event.axes))),
+                               event.axes);
+    event.down_time = down_time;
+    event.event_time = event_time;
+    return bridge.input(static_cast<GuestAddr>(activity), event) ? JNI_TRUE : JNI_FALSE;
+  });
+}
+
 void JNICALL activity_event(JNIEnv* env, jobject, jlong activity, jint event,
                             jlong surface) {
   guarded(env, [&] {
@@ -568,6 +593,8 @@ void register_natives(JNIEnv* env) {
        reinterpret_cast<void*>(create_activity)},
       {const_cast<char*>("nativeActivityEvent"), const_cast<char*>("(JIJ)V"),
        reinterpret_cast<void*>(activity_event)},
+      {const_cast<char*>("nativeActivityInput"), const_cast<char*>("(J[I[FJJ)Z"),
+       reinterpret_cast<void*>(activity_input)},
   };
   if (env->RegisterNatives(cls, methods,
                            static_cast<jint>(std::size(methods))) != JNI_OK)

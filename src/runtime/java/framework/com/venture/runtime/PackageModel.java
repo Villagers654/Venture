@@ -78,6 +78,7 @@ public final class PackageModel {
     app.enabled = application.integer("enabled", 1) != 0;
     app.processName = processName(application.text("process", info.packageName));
     app.metaData = metadata(application, resources);
+    label(app, application);
     app.theme = application.integer("theme", 0);
     app.flags = application.integer("debuggable", 0) != 0 ? ApplicationInfo.FLAG_DEBUGGABLE : 0;
     // The manifest flags framework code reads (a view's RTL and text alignment
@@ -97,6 +98,7 @@ public final class PackageModel {
         a.targetActivity = target == null ? null : qualified(target);
         a.applicationInfo = app;
         a.metaData = metadata(n, resources);
+        label(a, n);
         a.theme = n.integer("theme", app.theme);
         a.screenOrientation = n.integer("screenOrientation", -1);
         a.configChanges = n.integer("configChanges", 0);
@@ -336,6 +338,18 @@ public final class PackageModel {
         : name.contains(".")    ? name
                                 : info.packageName + "." + name;
   }
+  /**
+   * android:label, as PackageItemInfo.loadLabel and an activity's title read it:
+   * a string resource, or literal text.
+   */
+  private static void label(android.content.pm.PackageItemInfo info, BinaryResources.Node n) {
+    BinaryResources.Value label = n.attributes.get("label");
+    if (label != null) {
+      if (label.type() == 1) info.labelRes = label.data();
+      else if (label.type() == 3) info.nonLocalizedLabel = label.text();
+    }
+  }
+
   // AOSP ParsingPackageUtils.parseMetaData: android:resource keeps its id;
   // android:value is read through the TypedArray, so a reference (such as
   // @string/sentry_dsn) arrives resolved, as the string, boolean or number it names.

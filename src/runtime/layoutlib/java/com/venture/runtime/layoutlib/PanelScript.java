@@ -31,6 +31,12 @@ import java.util.List;
  *   type <text>       characters to the focused view, as typed text (Panel.text)
  *   pick <path>       answers the app's next document picker with a host path
  *                     instead of the host's dialog ("pick" alone cancels it)
+ *   pad connect       a virtual gamepad on the host, read like a real one
+ *   pad press <B>     holds button A, B, X, Y, BACK, GUIDE, START, L3, R3, LB, RB,
+ *                     UP, DOWN, LEFT or RIGHT (positional, Xbox labels)
+ *   pad release <B>
+ *   pad axis <A> <v>  LX, LY, RX, RY (-1..1, +y down), LT or RT (0..1)
+ *   pad disconnect
  *   quit              the host's close request
  *
  * Blank lines and lines starting with # are ignored. A step that waits gives up
@@ -142,6 +148,29 @@ final class PanelScript {
       case "quit" -> {
         PanelHost.close();
         return 0;
+      }
+      case "pad" -> {
+        String[] parts = argument.split(" ");
+        java.util.List<String> buttons = java.util.List.of("A", "B", "X", "Y", "BACK", "GUIDE", "START", "L3", "R3",
+            "LB", "RB", "UP", "DOWN", "LEFT", "RIGHT");
+        java.util.List<String> axes = java.util.List.of("LX", "LY", "RX", "RY", "LT", "RT");
+        switch (parts[0]) {
+          case "connect" -> com.venture.runtime.Gamepads.virtualPad(0, 0, 0);
+          case "press", "release" -> {
+            int button = buttons.indexOf(parts[1]);
+            if (button < 0) throw new IllegalArgumentException("unknown button " + parts[1]);
+            com.venture.runtime.Gamepads.virtualPad(1, button, parts[0].equals("press") ? 1 : 0);
+          }
+          case "axis" -> {
+            int axis = axes.indexOf(parts[1]);
+            if (axis < 0) throw new IllegalArgumentException("unknown axis " + parts[1]);
+            float value = Math.max(-1f, Math.min(1f, Float.parseFloat(parts[2])));
+            com.venture.runtime.Gamepads.virtualPad(2, axis, Math.round(value * 32767));
+          }
+          case "disconnect" -> com.venture.runtime.Gamepads.virtualPad(3, 0, 0);
+          default -> throw new IllegalArgumentException("unknown pad step");
+        }
+        return 100;
       }
       default -> throw new IllegalArgumentException("unknown step");
     }

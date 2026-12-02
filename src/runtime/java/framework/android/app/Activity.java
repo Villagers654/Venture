@@ -278,8 +278,35 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
   public void onWindowFocusChanged(boolean focus) {
     window.getDecorView().onWindowFocusChanged(focus);
   }
+  // AOSP Activity.dispatchKeyEvent: the window's focused view first
+  // (DecorView.superDispatchKeyEvent), then the activity's key callbacks.
   public boolean dispatchKeyEvent(KeyEvent e) {
-    return e.getAction() == 0 ? onKeyDown(e.getKeyCode(), e) : onKeyUp(e.getKeyCode(), e);
+    View focused = window.getCurrentFocus();
+    if (focused != null && focused.dispatchKeyEvent(e)) return true;
+    return switch (e.getAction()) {
+      case KeyEvent.ACTION_DOWN -> onKeyDown(e.getKeyCode(), e);
+      case KeyEvent.ACTION_UP -> onKeyUp(e.getKeyCode(), e);
+      default -> false;
+    };
+  }
+  // AOSP Activity.dispatchGenericMotionEvent: a joystick's events go to the
+  // focused view (ViewGroup.dispatchGenericFocusedEvent), then onGenericMotionEvent.
+  public boolean dispatchGenericMotionEvent(MotionEvent e) {
+    View focused = window.getCurrentFocus();
+    if (focused != null && focused.dispatchGenericMotionEvent(e)) return true;
+    return onGenericMotionEvent(e);
+  }
+  // The resumed activity has input focus: gamepad events reach it here, as
+  // Android's input dispatcher sends them to the focused window.
+  private static volatile Activity focusedActivity;
+  private static void deliverGamepad(InputEvent event) {
+    Activity activity = focusedActivity;
+    if (activity != null && activity.resumed && !activity.finished) activity.dispatchInput(event);
+  }
+  /** One input event from a device, as the window's input channel delivers it. */
+  void dispatchInput(InputEvent event) {
+    if (event instanceof KeyEvent key) dispatchKeyEvent(key);
+    else if (event instanceof MotionEvent motion) dispatchGenericMotionEvent(motion);
   }
   public boolean onKeyDown(int code, KeyEvent e) {
     return false;
@@ -300,8 +327,6 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
     return false;
   }
   public void requestPermissions(String[] permissions, int request) {
-    // The Quest permission dialog's answer, before the results are read back.
-    com.venture.runtime.RuntimePermissions.request(getPackageName(), permissions);
     int[] results =
         java.util.Arrays.stream(permissions).mapToInt(this::checkSelfPermission).toArray();
     new Handler(getMainLooper())
@@ -339,6 +364,8 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
       onPostCreate(null);
     }
     resumed = true;
+    focusedActivity = this;
+    com.venture.runtime.Gamepads.start(Activity::deliverGamepad);
     for (var c : lifecycleCallbacks()) c.onActivityPreResumed(this);
     onResume();
     fragments.dispatch(3);
@@ -372,6 +399,7 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
     }
     com.venture.runtime.SystemKeyboard.windowClosed(window.getDecorView());
     resumed = false;
+    if (focusedActivity == this) focusedActivity = null;
     fragments.dispatch(2);
     for (var c : lifecycleCallbacks()) c.onActivityPrePaused(this);
     if (AppMain.QUIT_DIAGNOSTICS) AppMain.quitLog("Activity onPause begin activity=" + getClass().getName());

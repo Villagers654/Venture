@@ -143,7 +143,12 @@ class OwnedLibrary final : public Provider {
               quest_device |= value.find(name) != std::string::npos;
           }
         }
-        if (platform != "ANDROID_6DOF" && !(platform == "ANDROID" && quest_device))
+        // Gear VR and Go apps (ANDROID_3DOF, or ANDROID with an Android build) run here too.
+        const bool android_build = item.contains("latest_supported_binary") &&
+                                   item["latest_supported_binary"].is_object() &&
+                                   string(item["latest_supported_binary"], "__typename") == "AndroidBinary";
+        if (platform != "ANDROID_6DOF" && platform != "ANDROID_3DOF" &&
+            !(platform == "ANDROID" && (quest_device || android_build)))
           return {failure(ErrorCode::identity_mismatch)};
         if (item.contains("latest_supported_binary") &&
             item["latest_supported_binary"].is_object()) {

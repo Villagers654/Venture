@@ -1,5 +1,6 @@
 #include "xr/application_identity.h"
 #include "xr/host_xr.h"
+#include "xr/host_teardown.h"
 #include "xr/host_extensions.h"
 #include "xr/display_memory.h"
 #include "xr/openxr_layers.h"
@@ -370,6 +371,7 @@ bool retry_host_xr() {
     h.available_extensions = std::move(fresh.available_extensions);
     h.enabled_extensions = std::move(fresh.enabled_extensions);
     h.instance = fresh.instance;
+    reset_host_teardown_fault();
     XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
     if (XR_SUCCEEDED(xrGetInstanceProperties(h.instance, &properties))) {
       h.runtime_name = properties.runtimeName;
@@ -412,10 +414,22 @@ std::string headset_audio_endpoint(bool input) {
   return {};
 #endif
 }
+namespace {
+std::atomic<bool> teardown_faulted{false};
+}
+bool host_teardown_faulted() { return teardown_faulted.load(std::memory_order_acquire); }
+void reset_host_teardown_fault() { teardown_faulted.store(false, std::memory_order_release); }
+void note_host_teardown_fault() { teardown_faulted.store(true, std::memory_order_release); }
 bool shutdown_host_xr() {
   std::lock_guard audio_lock(audio_endpoint_mutex);
   auto& host = host_xr();
   if (!host.instance) return true;
+  if (host_teardown_faulted()) {
+    // The process exit releases the instance; the runtime faulted tearing down its session.
+    host.instance = nullptr; host.system = 0; host.available = false;
+    invalidate_host_procedures();
+    return true;
+  }
   auto get = reinterpret_cast<PFN_xrGetInstanceProcAddr>(host.get_instance_proc_addr);
   PFN_xrVoidFunction raw{};
   if (!get || XR_FAILED(get(host.instance, "xrDestroyInstance", &raw)) || !raw) return false;

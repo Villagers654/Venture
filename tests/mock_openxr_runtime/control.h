@@ -73,6 +73,8 @@ struct MockXrStats {
   std::uint32_t swapchain_destroys;  // xrDestroySwapchain calls that destroyed a swapchain
 };
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrRefreshEnvironment();
+// The next xrDestroySession calls through a null pointer (an access violation).
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrFaultNextDestroySession();
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetScript(const MockXrScript *);
 // The interaction profile the mock reports for both hands (null: the input timeline's).
 // The next xrPollEvent reports the change.

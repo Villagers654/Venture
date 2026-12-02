@@ -435,6 +435,11 @@ public final class Panel {
   }
 
   public void key(KeyEvent event) {
+    input(event);
+  }
+
+  /** A device's key or joystick event, to the focused window (as a gamepad's on Android). */
+  public void input(android.view.InputEvent event) {
     VentureWindow window = focusedWindow();
     if (window != null) window.deliver(event);
   }

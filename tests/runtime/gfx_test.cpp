@@ -2051,6 +2051,46 @@ TEST_CASE("gfx XR staging exports every GLES ring layer for Vulkan and hands it 
   CHECK(call("glGetError") == GL_NO_ERROR);
 }
 
+TEST_CASE("gfx GLES cube rings allocate and stage each face for Vulkan") {
+  // VrApi and OpenXR cube chains (Art Plunge's Gear VR OVRPlugin asks for a 1x1 sRGB cube): a cube map in GLES,
+  // staged as one exported image per face, +X to -Z, as the host copy reads a cube's layers.
+  if (!have_angle()) return;
+  EglSession egl;
+  REQUIRE(xr::install_angle_xr_images());
+  auto* provider = xr::xr_images();
+  xr::ImageDesc description{GL_RGBA8, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 1, 1, 6};
+  GLuint texture{};
+  REQUIRE(provider->create_ring(description, {&texture, 1}) == XR_SUCCESS);
+  CHECK(provider->owns_texture(texture, description));
+  xr::StagedImage slot;
+  const std::array<std::uint32_t, 1> names{texture};
+  REQUIRE(provider->create_staging(description, names, {&slot, 1}) == XR_SUCCESS);
+  REQUIRE(slot.layers.size() == 6);
+  GLuint fbo{};
+  call("glGenFramebuffers", 1, &fbo);
+  call("glBindFramebuffer", GL_FRAMEBUFFER, fbo);
+  for (GLenum face = 0; face < 6; ++face) {
+    call("glFramebufferTexture2D", GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+         texture, 0);
+    REQUIRE(call("glCheckFramebufferStatus", GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    call("glClearColor", float(face * 40) / 255.0f, 0.0f, 1.0f, 1.0f);
+    call("glClear", GL_COLOR_BUFFER_BIT);
+  }
+  call("glBindFramebuffer", GL_FRAMEBUFFER, 0);
+  call("glDeleteFramebuffers", 1, &fbo);
+  REQUIRE(provider->stage(texture, slot, description) == XR_SUCCESS);
+  for (std::uint32_t face = 0; face < 6; ++face) {
+    CAPTURE(face);
+    CopyTarget target(1);
+    auto bytes = target.read(nullptr, slot.layers[face], slot.layouts[face]);
+    CHECK(int(bytes[0]) == int(face * 40));
+    CHECK(int(bytes[2]) == 255);
+  }
+  provider->destroy_staging({&slot, 1});
+  provider->destroy_ring({&texture, 1});
+  CHECK(call("glGetError") == GL_NO_ERROR);
+}
+
 TEST_CASE("gfx guest sample limits match Quest's 4x MSAA") {
   if (!have_angle()) return;
   EglSession egl(3, false);
@@ -2282,6 +2322,68 @@ TEST_CASE("gfx integer varyings without flat compile, link and render through th
   call("glDeleteProgram", program);
   for (auto shader : shaders) call("glDeleteShader", shader);
   CHECK(call("glGetError") == GL_NO_ERROR);
+}
+
+TEST_CASE("gfx varyings whose interpolation differs between stages link, and the fragment shader's qualifier decides") {
+  // Adreno and Mali link a flat vertex output to a smooth fragment input and the reverse (Thumper's io_slice_index);
+  // the fragment shader's qualifier decides, as in desktop GL 4.3 and Vulkan.
+  if (!have_angle()) return;
+  EglSession egl;
+  const auto draw = [](const char* vertex_qualifier, const char* fragment_qualifier) {
+    const std::string vs = std::string("#version 300 es\n") + vertex_qualifier +
+                           " out highp float v;\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+                           "gl_Position=vec4(p*2.-1.,0,1);v=gl_VertexID==2?1.:0.;}\n";
+    const std::string fs = std::string("#version 300 es\nprecision highp float;\n") + fragment_qualifier +
+                           " in highp float v;\nout vec4 color;\nvoid main(){color=vec4(v,0.,0.,1.);}\n";
+    const char* sources[]{vs.c_str(), fs.c_str()};
+    GLuint shaders[2];
+    const auto program = static_cast<GLuint>(call("glCreateProgram"));
+    for (int i = 0; i < 2; ++i) {
+      shaders[i] = static_cast<GLuint>(call("glCreateShader", i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER));
+      call("glShaderSource", shaders[i], 1, &sources[i], 0);
+      call("glCompileShader", shaders[i]);
+      GLint compiled{};
+      call("glGetShaderiv", shaders[i], GL_COMPILE_STATUS, &compiled);
+      REQUIRE(compiled);
+      call("glAttachShader", program, shaders[i]);
+    }
+    call("glLinkProgram", program);
+    GLint linked{};
+    call("glGetProgramiv", program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+      char log[512]{};
+      call("glGetProgramInfoLog", program, GLsizei(sizeof log), 0, log);
+      MESSAGE(vertex_qualifier, " -> ", fragment_qualifier, ": ", log);
+    }
+    REQUIRE(linked);
+    call("glUseProgram", program);
+    GLuint texture{}, fbo{};
+    call("glGenTextures", 1, &texture);
+    call("glBindTexture", GL_TEXTURE_2D, texture);
+    call("glTexStorage2D", GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+    call("glGenFramebuffers", 1, &fbo);
+    call("glBindFramebuffer", GL_FRAMEBUFFER, fbo);
+    call("glFramebufferTexture2D", GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    REQUIRE(call("glCheckFramebufferStatus", GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    call("glViewport", 0, 0, 1, 1);
+    call("glDrawArrays", GL_TRIANGLES, 0, 3);
+    std::array<std::uint8_t, 4> pixel{};
+    call("glReadPixels", 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+    call("glDeleteFramebuffers", 1, &fbo);
+    call("glDeleteTextures", 1, &texture);
+    call("glDeleteProgram", program);
+    for (auto shader : shaders) call("glDeleteShader", shader);
+    CHECK(call("glGetError") == GL_NO_ERROR);
+    return int(pixel[0]);
+  };
+  // The pixel centre sees a quarter of the last (provoking) vertex's 1 when smooth, all of it when flat.
+  const int smooth = draw("smooth", "smooth");
+  CHECK(smooth > 40);
+  CHECK(smooth < 90);
+  CHECK(draw("flat", "flat") == 255);
+  CHECK(std::abs(draw("flat", "smooth") - smooth) <= 1);
+  CHECK(draw("smooth", "flat") == 255);
+  CHECK(draw("", "flat") == 255);
 }
 
 TEST_SUITE_END();

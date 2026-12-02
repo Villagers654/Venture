@@ -153,7 +153,7 @@ class Storage {
 };
 void JNICALL gl_names(JNIEnv* env, jclass, jint op, jint n, jintArray names, jint offset) {
   std::vector<GLuint> values(n);
-  if (op >= 4) env->GetIntArrayRegion(names, offset, n, reinterpret_cast<jint*>(values.data()));
+  if (op & 4) env->GetIntArrayRegion(names, offset, n, reinterpret_cast<jint*>(values.data()));
   switch (op) {
     case 0: GL(PFNGLGENTEXTURESPROC, glGenTextures)(n, values.data()); break;
     case 1: GL(PFNGLGENBUFFERSPROC, glGenBuffers)(n, values.data()); break;
@@ -163,8 +163,10 @@ void JNICALL gl_names(JNIEnv* env, jclass, jint op, jint n, jintArray names, jin
     case 5: GL(PFNGLDELETEBUFFERSPROC, glDeleteBuffers)(n, values.data()); break;
     case 6: GL(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers)(n, values.data()); break;
     case 7: GL(PFNGLDELETERENDERBUFFERSPROC, glDeleteRenderbuffers)(n, values.data()); break;
+    case 8: GL(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays)(n, values.data()); break;
+    case 12: GL(PFNGLDELETEVERTEXARRAYSPROC, glDeleteVertexArrays)(n, values.data()); break;
   }
-  if (op < 4) env->SetIntArrayRegion(names, offset, n, reinterpret_cast<const jint*>(values.data()));
+  if (!(op & 4)) env->SetIntArrayRegion(names, offset, n, reinterpret_cast<const jint*>(values.data()));
 }
 void JNICALL gl_integers(JNIEnv* env, jclass, jint op, jint a, jint b, jintArray params, jint offset) {
   // A query writes as many values as its name needs (GL_VIEWPORT 4); values it
@@ -177,6 +179,12 @@ void JNICALL gl_integers(JNIEnv* env, jclass, jint op, jint a, jint b, jintArray
     case 1: GL(PFNGLGETSHADERIVPROC, glGetShaderiv)(a, b, values); break;
     case 2: GL(PFNGLGETPROGRAMIVPROC, glGetProgramiv)(a, b, values); break;
     case 3: GL(PFNGLGETTEXPARAMETERIVPROC, glGetTexParameteriv)(a, b, values); break;
+    case 4: {
+      GLboolean flags[64]{};
+      GL(PFNGLGETBOOLEANVPROC, glGetBooleanv)(a, flags);
+      for (jsize i = 0; i < count; ++i) values[i] = flags[i] ? 1 : 0;
+      break;
+    }
   }
   env->SetIntArrayRegion(params, offset, count, values);
 }
@@ -333,9 +341,15 @@ void register_natives(JNIEnv* env) {
     FORWARD(glUniform4f, "(IFFFF)V", PFNGLUNIFORM4FPROC, void, jint, jfloat, jfloat, jfloat, jfloat),
     FORWARD(glUseProgram, "(I)V", PFNGLUSEPROGRAMPROC, void, jint),
     FORWARD(glViewport, "(IIII)V", PFNGLVIEWPORTPROC, void, jint, jint, jint, jint)};
-#undef FORWARD
   env->RegisterNatives(cls, gl, std::size(gl));
   env->DeleteLocalRef(cls);
+  if (env->ExceptionCheck()) return;
+  cls = env->FindClass("android/opengl/GLES30");
+  if (!cls) return;
+  const JNINativeMethod gl30[]{FORWARD(glBindVertexArray, "(I)V", PFNGLBINDVERTEXARRAYPROC, void, jint)};
+  env->RegisterNatives(cls, gl30, std::size(gl30));
+  env->DeleteLocalRef(cls);
+#undef FORWARD
 #undef METHOD
 }
 }

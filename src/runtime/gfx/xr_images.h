@@ -36,6 +36,8 @@ struct XrImageDescription {
   // Destination mip_count may select only its base or a prefix of its levels.
   // Export subresources only; no guest-visible aggregate texture is needed.
   bool external_subresources = false;
+  // The external source's GL target when not implied by layers (GL_TEXTURE_CUBE_MAP: layers are its faces).
+  std::uint32_t source_target = 0;
   // Size of the destination images when smaller than the source (zero: the
   // same). The handoff blit scales the base level with linear filtering.
   std::uint32_t target_width = 0, target_height = 0;

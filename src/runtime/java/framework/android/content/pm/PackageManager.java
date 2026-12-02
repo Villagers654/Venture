@@ -23,9 +23,11 @@ public class PackageManager {
     }
   }
   private final PackageModel model;
+  private final PackageInstaller installer = new PackageInstaller();
   public PackageManager(PackageModel m) {
     model = m;
   }
+  public PackageInstaller getPackageInstaller() { return installer; }
   // The permission dialog's request, as AOSP's Activity.requestPermissions starts
   // it (values from AOSP PackageManager.java). Venture answers it in process.
   public static final String ACTION_REQUEST_PERMISSIONS = "android.content.pm.action.REQUEST_PERMISSIONS",
@@ -346,23 +348,21 @@ public class PackageManager {
     return false;
   }
   public int checkPermission(String permission, String pkg) {
+    // A declared permission is granted when a PC app would have it by default: install-time ones,
+    // and runtime ones for the microphone, camera, storage, location, Bluetooth and the headset's
+    // tracking (the computer's OS keeps its own consent for those). Personal data a phone holds
+    // (contacts, calendar, calls, messages, phone identity, body sensors, activity) stays denied.
     if (!model.info.packageName.equals(pkg) || !model.permissions.contains(permission)) return -1;
-    // Runtime permissions the Quest permission dialog grants (RECORD_AUDIO).
-    if (com.venture.runtime.RuntimePermissions.granted(model, permission)) return 0;
-    return java.util.Set
-                   .of("android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE",
-                       "android.permission.BLUETOOTH", "android.permission.BLUETOOTH_ADMIN",
-                       "android.permission.WAKE_LOCK", "android.permission.READ_EXTERNAL_STORAGE",
-                       "android.permission.WRITE_EXTERNAL_STORAGE",
-                       // Normal (install-time) permissions: granted when declared.
-                       "android.permission.ACCESS_WIFI_STATE", "android.permission.CHANGE_WIFI_MULTICAST_STATE",
-                       // Meta documents BODY_TRACKING as an automatically granted
-                       // install-time permission. This grant does not imply XR support.
-                       "com.oculus.permission.BODY_TRACKING")
-                   .contains(permission)
-        ? 0
-        : -1;
+    final String platform = "android.permission.";
+    return permission.startsWith(platform) && PHONE_ONLY.contains(permission.substring(platform.length())) ? -1 : 0;
   }
+  // Runtime permissions to data a PC app never gets by default.
+  private static final java.util.Set<String> PHONE_ONLY = java.util.Set.of(
+      "READ_CALENDAR", "WRITE_CALENDAR", "READ_CONTACTS", "WRITE_CONTACTS", "GET_ACCOUNTS",
+      "READ_PHONE_STATE", "READ_PHONE_NUMBERS", "CALL_PHONE", "ANSWER_PHONE_CALLS", "READ_CALL_LOG",
+      "WRITE_CALL_LOG", "ADD_VOICEMAIL", "USE_SIP", "PROCESS_OUTGOING_CALLS", "ACCEPT_HANDOVER", "BODY_SENSORS",
+      "BODY_SENSORS_BACKGROUND", "ACTIVITY_RECOGNITION", "SEND_SMS", "RECEIVE_SMS", "READ_SMS", "RECEIVE_WAP_PUSH",
+      "RECEIVE_MMS");
   // Android 12L's runtime ("dangerous") platform permissions; other platform permissions
   // are install-time. Unity reads each requested permission's level to pick what to request.
   private static final java.util.Set<String> DANGEROUS = java.util.Set.of(

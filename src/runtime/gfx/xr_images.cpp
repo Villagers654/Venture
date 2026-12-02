@@ -527,7 +527,8 @@ bool XrImageBridge::release(std::uint32_t index, std::string* error, bool bottom
       for (GLuint layer = 0; layer < desc.layers; ++layer)
         for (GLuint level = 0; level < desc.mip_count; ++level)
           copy(source_texture ? source_texture : impl_->textures[index],
-               desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D,
+               source_texture && desc.source_target ? GLenum(desc.source_target)
+               : desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D,
                level, 0, 0, layer, image.bridge_textures[layer * desc.mip_count + level],
                GL_TEXTURE_2D, 0, 0, 0, 0,
                std::max(1u, desc.width >> level), std::max(1u, desc.height >> level), 1);

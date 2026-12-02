@@ -8,7 +8,6 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import com.venture.runtime.HostDocuments;
-import com.venture.runtime.RuntimePermissions;
 import com.venture.runtime.layoutlib.PanelHost;
 import java.io.File;
 import java.io.IOException;
@@ -19,7 +18,7 @@ import java.util.List;
  * The system's own activities a 2D app starts for a result: the permission
  * dialog and the storage access framework's document picker. Android runs them
  * in other packages; Venture answers them in process. The permission dialog
- * answers as a Quest's does (RuntimePermissions). The picker is the host's file
+ * reports each declared permission granted (PackageManager.checkPermission). The picker is the host's file
  * or folder dialog, and what the person picks becomes documents of
  * com.android.externalstorage.documents (HostDocuments).
  */
@@ -41,7 +40,6 @@ final class SystemActivities {
       case PackageManager.ACTION_REQUEST_PERMISSIONS -> {
         String[] names = intent.getStringArrayExtra(PackageManager.EXTRA_REQUEST_PERMISSIONS_NAMES);
         if (names == null) names = new String[0];
-        RuntimePermissions.request(who.getPackageName(), names);
         int[] results = new int[names.length];
         for (int i = 0; i < names.length; ++i) results[i] = who.checkSelfPermission(names[i]);
         Intent data = new Intent(PackageManager.ACTION_REQUEST_PERMISSIONS);
@@ -99,9 +97,8 @@ final class SystemActivities {
           if (kind == PanelHost.PICK_SAVE && !file.exists() && !file.createNewFile())
             throw new IOException("Cannot create the file");
           if (!file.isFile()) throw new IOException("Not a file");
-          // A single document: its folder becomes a root, as a picked tree does.
-          String root = HostDocuments.grant(file.getAbsoluteFile().getParentFile());
-          uris.add(HostDocuments.documentUri(HostDocuments.documentId(root, file.getName())));
+          // A single document, on its drive's volume (HostDocuments.grantFile).
+          uris.add(HostDocuments.documentUri(HostDocuments.grantFile(file)));
         }
       }
       Intent data = new Intent();

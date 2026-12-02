@@ -68,6 +68,8 @@ public final class PanelHost {
     }, "Venture panel input");
     thread.setDaemon(true);
     thread.start();
+    // The host's gamepads, as Android input devices of the panel's app.
+    com.venture.runtime.Gamepads.start(panel::input);
   }
 
   static void dispatch(Panel panel, int[] events) {

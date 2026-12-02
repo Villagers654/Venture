@@ -28,6 +28,7 @@
 # The package model, content providers, broadcasts and services run on Venture's
 # component host (LocalServices, PackageModel).
 ^android/content/pm/PackageManager$
+^android/content/pm/PackageInstaller(\$.*)?$
 ^android/content/(ContentResolver|ContentProvider|BroadcastReceiver)$
 ^android/app/(Service|IntentService|QueuedWork)$
 

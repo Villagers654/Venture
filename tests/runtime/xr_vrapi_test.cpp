@@ -3433,3 +3433,39 @@ TEST_CASE("VrApi swapchain requests take VrApi's conventions") {
   ci.width = -4;
   CHECK(!abi::valid_swapchain_create(abi::normalized_swapchain_create(ci)));
 }
+
+TEST_CASE("VrApi ring slots accept the application's own matching textures") {
+  // Gear VR era Unity integrations hand their eye textures to
+  // SetTextureSwapChainHandle; frames then copy from them.
+  venture::test::XrImageFixture images;
+  venture::xr::install_xr_images(&images);
+  vr::abi::Init init{1, 1, 1, 5, 0, 0x10300, {1, 2, 3}};
+  REQUIRE(vg::vrapi_Initialize(&init) == 0);
+  auto *ring = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 64, 64, 1, 3);
+  REQUIRE(ring);
+  auto *other = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 64, 64, 1, 3);
+  REQUIRE(other);
+  const auto ours = vg::vrapi_GetTextureSwapChainHandle(ring, 1);
+  const venture::xr::ImageDesc desc{0x8058, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 1, 1};
+  const auto app = images.make_foreign(desc);
+  vg::vrapi_SetTextureSwapChainHandle(ring, 1, app);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(ring, 1) == app);
+  CHECK(images.owns_texture(app, desc));
+  // The same texture in a second slot stays a copy source while either holds it.
+  vg::vrapi_SetTextureSwapChainHandle(other, 0, app);
+  vg::vrapi_SetTextureSwapChainHandle(ring, 1, vg::vrapi_GetTextureSwapChainHandle(ring, 2));
+  CHECK(images.owns_texture(app, desc));
+  CHECK_FALSE(images.forgotten.contains(app));
+  // A texture of another size is refused and the slot keeps its texture.
+  const auto wrong = images.make_foreign({0x8058, VK_FORMAT_R8G8B8A8_UNORM, 32, 64, 1, 1, 1, 1});
+  vg::vrapi_SetTextureSwapChainHandle(other, 1, wrong);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(other, 1) != wrong);
+  vg::vrapi_DestroyTextureSwapChain(other);
+  // Forgotten, not deleted: the application still owns it.
+  CHECK(images.forgotten.contains(app));
+  CHECK_FALSE(images.owns_texture(app, desc));
+  CHECK(ours != app);
+  vg::vrapi_DestroyTextureSwapChain(ring);
+  vg::vrapi_Shutdown();
+  venture::xr::install_xr_images(nullptr);
+}

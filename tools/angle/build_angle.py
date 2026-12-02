@@ -37,7 +37,7 @@ LOCK = json.loads((HERE / "toolchain.lock.json").read_text())
 PIN = "d2e5e488da0c6215f8276e5b8d992a4a6ec20c32"
 # Venture's ANGLE: github.com/Villagers654/venture-angle, branch `venture`
 # (PIN plus one commit per Venture change). Changes to ANGLE go there.
-FORK = "2348f33df40538d2ea740361e69cbaa45c79a267"
+FORK = "3928013e95490ef979ed96bb638d2339de89b29b"
 ANGLE_URL = "https://github.com/Villagers654/venture-angle.git"
 # Only Chromium's build scripts (build/, a DEPS checkout) are still patched.
 PATCHES = sorted((ROOT / "third_party/angle-patches").rglob("*.patch"))

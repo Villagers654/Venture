@@ -45,7 +45,8 @@ public final class HostDocuments extends ContentProvider {
 
   /** Installs the provider under its authority (once per process). */
   public static void install() {
-    var env = RuntimeEnvironment.get();
+    var env = RuntimeEnvironment.current();
+    if (env == null) return;  // no app (tests)
     env.contentProviders.putIfAbsent(AUTHORITY, new HostDocuments());
   }
 
@@ -70,6 +71,38 @@ public final class HostDocuments extends ContentProvider {
     File canonical = folder.getCanonicalFile();
     for (var entry : roots.entrySet())
       if (entry.getValue().equals(canonical)) return entry.getKey();
+    String id = volumeId(canonical);
+    roots.put(id, canonical);
+    save();
+    mount(id, canonical);
+    install();
+    return id;
+  }
+
+  /**
+   * The document ID of a picked file. On Android a picked file belongs to a volume that was
+   * mounted before the app started, and apps that turn a document URI into a path (CitraVR)
+   * scan the volumes once. So a file belongs to its drive's volume, which is granted and, for an
+   * app that already holds a root on that drive, mounted from launch (load), rather than to a
+   * new volume for its folder.
+   */
+  public static synchronized String grantFile(File file) throws IOException {
+    File canonical = file.getCanonicalFile();
+    File drive = canonical.toPath().getRoot().toFile();
+    String root = grant(drive);
+    String relative = drive.toPath().relativize(canonical.toPath()).toString().replace(File.separatorChar, '/');
+    return documentId(root, relative);
+  }
+
+  /** Whether `file` is `folder` or inside it (a drive's root path ends in its separator). */
+  static boolean inside(File file, File folder) {
+    String base = folder.getPath();
+    if (!base.endsWith(File.separator)) base += File.separator;
+    return file.equals(folder) || file.getPath().startsWith(base);
+  }
+
+  /** A free volume ID with a UUID's form, from the folder's path. */
+  private static String volumeId(File canonical) {
     java.util.zip.CRC32 crc = new java.util.zip.CRC32();
     crc.update(canonical.getPath().getBytes(StandardCharsets.UTF_8));
     long value = crc.getValue();
@@ -78,10 +111,6 @@ public final class HostDocuments extends ContentProvider {
       id = String.format("%04X-%04X", (value >>> 16) & 0xffff, value & 0xffff);
       ++value;
     } while (roots.containsKey(id));
-    roots.put(id, canonical);
-    save();
-    mount(id, canonical);
-    install();
     return id;
   }
 
@@ -116,6 +145,17 @@ public final class HostDocuments extends ContentProvider {
     } catch (IOException e) {
       android.util.Log.w("HostDocuments", "Cannot read document roots: " + e);
     }
+    // The drives of the app's roots are volumes from launch, so a file picked on one later
+    // belongs to a volume the app already knows (grantFile).
+    boolean added = false;
+    for (File folder : new ArrayList<>(roots.values())) {
+      java.nio.file.Path drive = folder.toPath().getRoot();
+      if (drive == null || roots.containsValue(drive.toFile())) continue;
+      roots.put(volumeId(drive.toFile()), drive.toFile());
+      mount(volumeId(drive.toFile()), drive.toFile());
+      added = true;
+    }
+    if (added) save();
   }
 
   private static void save() {
@@ -162,7 +202,7 @@ public final class HostDocuments extends ContentProvider {
     File file = relative.isEmpty() ? root : new File(root, relative.replace('/', File.separatorChar));
     try {
       File canonical = file.getCanonicalFile();
-      if (!canonical.equals(root) && !canonical.getPath().startsWith(root.getPath() + File.separator))
+      if (!inside(canonical, root))
         throw new FileNotFoundException("Document outside its root " + documentId);
       return canonical;
     } catch (IOException e) {
@@ -319,7 +359,7 @@ public final class HostDocuments extends ContentProvider {
       case "android:isChildDocument" -> {
         Uri target = (Uri) extras.getParcelable(EXTRA_TARGET_URI);
         File child = file(documentIdOf(target));
-        out.putBoolean(EXTRA_RESULT, child.getPath().startsWith(file.getPath() + File.separator));
+        out.putBoolean(EXTRA_RESULT, !child.equals(file) && inside(child, file));
       }
       default -> throw new UnsupportedOperationException("Document method " + method);
     }

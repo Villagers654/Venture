@@ -7,6 +7,7 @@
 #include "common/injected_modules.h"
 #include "common/startup_progress.h"
 #include "xr/dev_dump.h"
+#include "xr/host_teardown.h"
 #include "xr/session.h"
 #include "xr/display_memory.h"
 #include "xr/display_override.h"
@@ -412,7 +413,9 @@ XrResult Session::destroy(SessionOwner requested) {
   // No haptic call for this session may still be waiting or running on the haptics worker.
   cancel_sequence(handle);
   log::info("xr", "Destroying the host session with {} parked swapchain(s)", dev_forget_parked_swapchains());
-  auto result = xrDestroySession(handle);
+  auto result = guarded_host_teardown("xrDestroySession", [&] { return xrDestroySession(handle); });
+  // A runtime that faulted in its teardown keeps nothing Venture can use: the session is gone.
+  if (host_teardown_faulted()) result = XR_SUCCESS;
   if (XR_SUCCEEDED(result)) {
     log::info("xr", "Session ended: submitted={} xrEndFrame_errors={}", frame_index, end_errors);
     clear_haptic_bindings(handle);
