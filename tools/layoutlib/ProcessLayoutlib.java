@@ -497,6 +497,7 @@ public class ProcessLayoutlib {
   static byte[] addWindowHandle(byte[] data, String cls) {
     ClassReader reader = new ClassReader(data);
     ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+    boolean[] replacedTextureConstructor = {false};
     reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
       // A Surface holding a Venture window is valid while it holds it, and
       // release() gives the window back (com.venture.runtime.layoutlib.Layoutlib.releaseWindow).
@@ -504,6 +505,30 @@ public class ProcessLayoutlib {
       @Override
       public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
         MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+        // Surface(SurfaceTexture) holds the texture's Venture window (Venture's
+        // SurfaceTexture, venture-keeps.txt) in place of the native AOSP creates
+        // from a BufferQueue: ventureWindow = texture.ventureAcquireWindow(), and
+        // AOSP's native object stays 0, as for Surface().
+        if (name.equals("<init>") && descriptor.equals("(Landroid/graphics/SurfaceTexture;)V")) {
+          return new MethodVisitor(Opcodes.ASM9, mv) {
+            @Override
+            public void visitMethodInsn(int opcode, String owner, String method, String desc, boolean itf) {
+              if (opcode != Opcodes.INVOKESTATIC || !owner.equals(cls) || !method.equals("nativeCreateFromSurfaceTexture")) {
+                super.visitMethodInsn(opcode, owner, method, desc, itf);
+                return;
+              }
+              // Under setNativeObjectLocked's receiver: [texture] -> [window] -> [window, this]
+              // -> [this, window, this] -> [this, window] -> [] -> [0L]
+              super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "android/graphics/SurfaceTexture", "ventureAcquireWindow", "()J", false);
+              super.visitVarInsn(Opcodes.ALOAD, 0);
+              super.visitInsn(Opcodes.DUP_X2);
+              super.visitInsn(Opcodes.POP);
+              super.visitFieldInsn(Opcodes.PUTFIELD, cls, "ventureWindow", "J");
+              super.visitInsn(Opcodes.LCONST_0);
+              replacedTextureConstructor[0] = true;
+            }
+          };
+        }
         boolean valid = name.equals("isValid") && descriptor.equals("()Z");
         boolean release = name.equals("release") && descriptor.equals("()V");
         if (!valid && !release) return mv;
@@ -560,6 +585,7 @@ public class ProcessLayoutlib {
         super.visitEnd();
       }
     }, 0);
+    if (!replacedTextureConstructor[0]) throw new IllegalStateException("window-handle: " + cls + "(SurfaceTexture) no longer calls nativeCreateFromSurfaceTexture");
     return writer.toByteArray();
   }
 

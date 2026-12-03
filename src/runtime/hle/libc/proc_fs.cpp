@@ -1,4 +1,5 @@
 #include "vfs.h"
+#include "cpu_topology.h"
 #include "system_fonts.h"
 #include "core/address_space.h"
 #include "core/process_image.h"
@@ -69,6 +70,19 @@ bool proc_directory(std::string_view p, std::vector<Dirent>* out) {
   else if (p == "/sys/devices/system/cpu") {
     names = {{"possible", 8}, {"present", 8}, {"online", 8}};
     for (unsigned i = 0; i < cpu_count(); ++i) names.emplace_back("cpu" + std::to_string(i), 4);
+  } else if (std::string_view path(p); path.starts_with("/sys/devices/system/cpu/cpu") && path.size() > 27) {
+    const auto rest = path.substr(27);
+    const auto slash = rest.find('/');
+    const auto number = rest.substr(0, slash);
+    if (number.size() != 1 || number[0] < '0' || static_cast<unsigned>(number[0] - '0') >= cpu_count())
+      return false;
+    if (slash == std::string_view::npos)
+      names = {{"online", 8}, {"cpu_capacity", 8}, {"cpufreq", 4}};
+    else if (rest.substr(slash) == "/cpufreq")
+      names = {{"cpuinfo_max_freq", 8}, {"cpuinfo_min_freq", 8}, {"scaling_max_freq", 8},
+               {"scaling_min_freq", 8}, {"scaling_cur_freq", 8}};
+    else
+      return false;
   } else
     return false;
   if (out) {
@@ -216,7 +230,9 @@ std::string proc_file(std::string_view p, bool* exists) {
     if (p == root + "online") return "1\n";
     if (p == root + "cpufreq/cpuinfo_max_freq" || p == root + "cpufreq/scaling_max_freq" ||
         p == root + "cpufreq/scaling_cur_freq")
-      return "2400000\n";
+      return std::format("{}\n", cpu_topology::max_freq_khz(cpu_topology::get(), i));
+    // Per performance class, as an Android kernel reports big and little cores.
+    if (p == root + "cpu_capacity") return std::format("{}\n", cpu_topology::capacity(cpu_topology::get(), i));
     if (p == root + "cpufreq/cpuinfo_min_freq" || p == root + "cpufreq/scaling_min_freq")
       return "300000\n";
   }

@@ -1,3 +1,4 @@
+#include "core/capture.h"
 #include "core/wait.h"
 #include "core/trace_threads.h"
 #include "core/diagnostic_trace.h"
@@ -234,12 +235,25 @@ int wait(GuestThread& thread, GuestAddr address, std::uint32_t expected, std::in
   b.remove(w);
   const auto waker = w.waker;
   lock.unlock();
-  if (entered_ns)
-    frame_path::wait_ended(thread.tid(),
-                           sleeping ? frame_path::Kind::sleep
-                           : signalled ? frame_path::Kind::futex
-                                       : frame_path::Kind::timeout,
-                           address, entered_ns, monotonic_ns(), w.woken.load() ? waker : 0);
+  if (entered_ns) {
+    const auto kind = sleeping ? frame_path::Kind::sleep : signalled ? frame_path::Kind::futex : frame_path::Kind::timeout;
+    const auto ended = monotonic_ns();
+    const auto woke_by = w.woken.load() ? waker : 0;
+    frame_path::wait_ended(thread.tid(), kind, address, entered_ns, ended, woke_by);
+    if (capture::enabled()) {
+      // The guest code that waited: the call's return address, and its caller's
+      // (the frame record at x29) past wrappers such as a futex helper.
+      std::uint64_t site = 0, caller = 0;
+      if (thread.has_cpu() && GuestThread::current() == &thread) {
+        site = thread.cpu().lr();
+        if (thread.cpu().isa() == GuestIsa::a64)
+          if (const auto fp = thread.cpu().frame_pointer(); fp && !(fp & 7) && !platform::read_memory(fp + 8, &caller, 8))
+            caller = 0;
+      }
+      capture::wait(thread.tid(), std::uint8_t(kind), address, site, caller, entered_ns, ended, woke_by,
+                    !signalled && deadline >= 0 ? ended - deadline : 0);
+    }
+  }
   if (wait_begin)
     spin_credit = w.woken.load() && monotonic_ns() - wait_begin + idled_ns <= spin_ns ? std::min(spin_credit + 2, 16)
                                                                             : std::max(spin_credit - 1, 0);

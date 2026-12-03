@@ -367,6 +367,9 @@ struct Finder::Impl {
           if (f.os_tid == t.os_tid)
             for (const auto& q : f.polls)
               if (q.fence == p.fence && q.since_ns == p.since_ns) { checks = q.checks; still = true; }
+        // One look is not a wait: engines check a frame's fence once and move on,
+        // so a fence checked once, perhaps long before, held nothing up.
+        if (checks < 2) continue;
         const auto text = std::format("{} checked fence {:#x} {} times from {} on and found it unsignalled{}; {}",
                                       name, p.fence, checks, signed_secs(p.since_ns - start_ns),
                                       still ? " every time, still when the stall was recorded"

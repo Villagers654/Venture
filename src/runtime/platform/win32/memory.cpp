@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <mutex>
 #include <bit>
 #include <string>
 #include <vector>
@@ -337,6 +338,11 @@ std::int64_t hard_faults() {
   static const auto query = reinterpret_cast<Query>(
       reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
   if (!query) return -1;
+  // One buffer for every caller (the session timeline, the stall finder and the
+  // capture writer ask from their own threads): a second query filling or
+  // growing it under a walk sent the walk through freed or torn records.
+  static std::mutex lock;
+  std::lock_guard hold(lock);
   static std::vector<std::uint64_t> buffer(1 << 17);  // grows to what the system needs; stall diagnostics only
   for (int attempt = 0; attempt < 4; ++attempt) {
     ULONG needed = 0;

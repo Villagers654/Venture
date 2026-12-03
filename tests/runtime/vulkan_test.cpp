@@ -1587,7 +1587,7 @@ TEST_CASE("Vulkan Android surfaces retain windows and follow buffer geometry") {
   REQUIRE(has("VK_KHR_get_surface_capabilities2"));
   CHECK_FALSE(has("VK_KHR_xcb_surface"));
   CHECK_FALSE(has("VK_KHR_wayland_surface"));
-  CHECK_FALSE(has("VK_EXT_headless_surface"));
+  REQUIRE(has("VK_EXT_headless_surface"));  // emulated too: Meta Spatial SDK renders offscreen through it
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.apiVersion = VK_API_VERSION_1_0;
   const char* names[] = {"VK_KHR_surface", "VK_KHR_android_surface", "VK_KHR_get_surface_capabilities2"};

@@ -176,7 +176,7 @@ bool run_app_main(const std::string& converted_jar, std::string* error) {
       }
     }
     bool failed = env->ExceptionCheck();
-    std::string uncaught;
+    std::string uncaught, other_thread;
     if (failed) {
       auto throwable = env->ExceptionOccurred();
       env->ExceptionDescribe();
@@ -189,12 +189,26 @@ bool run_app_main(const std::string& converted_jar, std::string* error) {
       auto status = main ? env->GetStaticMethodID(main, "exitStatus", "()I") : nullptr;
       failed = !status || env->CallStaticIntMethod(main, status) != 0;
       if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); failed = true; }
+      // An uncaught exception on another game thread ends the app as on Android:
+      // name it rather than pointing at a trace of the main thread.
+      auto fatal = failed && main ? env->GetStaticMethodID(main, "fatalText", "()Ljava/lang/String;") : nullptr;
+      if (fatal) {
+        auto text = static_cast<jstring>(env->CallStaticObjectMethod(main, fatal));
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        else if (text) {
+          if (const char* chars = env->GetStringUTFChars(text, nullptr)) {
+            other_thread = chars;
+            env->ReleaseStringUTFChars(text, chars);
+          }
+          env->DeleteLocalRef(text);
+        }
+      }
     }
     env->PopLocalFrame(nullptr);
     if (!failed) return true;
-    return fail(uncaught.empty()
-                    ? std::string("Java application launch failed; see Java exception trace")
-                    : "The game's Android main thread stopped on an uncaught " + uncaught);
+    if (!uncaught.empty()) return fail("The game's Android main thread stopped on an uncaught " + uncaught);
+    if (!other_thread.empty()) return fail("The game stopped on an uncaught exception on its " + other_thread);
+    return fail("Java application launch failed; see Java exception trace");
   } catch (const std::exception& exception) {
     return fail(exception.what());
   }

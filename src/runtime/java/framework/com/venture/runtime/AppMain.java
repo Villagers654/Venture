@@ -147,6 +147,10 @@ public final class AppMain {
   }
   public static void discardPendingRelaunch() { pendingRelaunch.set(null); }
   public static int exitStatus() { return failureStatus; }
+  // The first uncaught exception on another thread that ended the app, as
+  // "<thread>: <exception>"; null when the failure was elsewhere.
+  private static volatile String fatalThread, fatalFailure;
+  public static String fatalText() { return fatalThread == null ? null : fatalThread + " thread: " + fatalFailure; }
   private static boolean isThreadExit(Throwable failure) {
     // Unity's uncaught-exception handler wraps native exits in a diagnostic
     // Error before delegating to ours. Preserve the termination signal.
@@ -199,6 +203,7 @@ public final class AppMain {
     Thread.setDefaultUncaughtExceptionHandler((thread, failure) -> {
       if (isThreadExit(failure)) return;
       failureStatus = 1;
+      if (fatalThread == null) { fatalThread = thread.getName(); fatalFailure = String.valueOf(failure); }
       // Android's AndroidRuntime names the thread and exception in the log
       // before the process dies; the launcher quotes it as the stop reason.
       try {

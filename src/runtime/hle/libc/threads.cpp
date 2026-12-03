@@ -1,4 +1,5 @@
 #include "vfs.h"
+#include "cpu_topology.h"
 #include "abi32.h"
 #include "condition_waiter.h"
 #include "yield_backoff.h"
@@ -17,6 +18,8 @@
 #include "platform/cpu_affinity.h"
 #include "platform/thread_priority.h"
 #include <array>
+#include <unordered_map>
+#include <mutex>
 #include <cstddef>
 #include <bit>
 #include <climits>
@@ -716,26 +719,56 @@ std::int32_t cpucount(std::uint64_t size, const void* mask) {
   }
   return count;
 }
-int getaffinity(int, std::uint64_t size, void* mask) {
+// Guest affinity masks, per thread, as the guest last set them (all CPUs until
+// then). A mask is applied on the host by performance class (cpu_topology.h):
+// it keeps a thread on the host's fast or slow cores, as the engine asked of an
+// Android big.LITTLE device, without pinning it to single host CPUs.
+std::mutex affinity_mutex;
+std::unordered_map<std::int32_t, std::uint64_t> affinity_masks;
+std::uint64_t all_cpus_mask() { return cpu_count() >= 64 ? ~0ull : (1ull << cpu_count()) - 1; }
+std::int32_t affinity_tid(int pid) { return pid ? pid : GuestThread::current()->tid(); }
+int getaffinity(int pid, std::uint64_t size, void* mask) {
   auto bytes = (cpu_count() + 7) / 8;
   if (size < bytes) return failure(err::einval);
+  std::uint64_t bits = all_cpus_mask();
+  {
+    std::lock_guard lock(affinity_mutex);
+    if (auto it = affinity_masks.find(affinity_tid(pid)); it != affinity_masks.end()) bits = it->second;
+  }
   std::memset(mask, 0, size);
   for (unsigned i = 0; i < cpu_count(); ++i)
-    static_cast<unsigned char*>(mask)[i / 8] |= 1u << (i % 8);
+    if (bits & (1ull << i)) static_cast<unsigned char*>(mask)[i / 8] |= static_cast<unsigned char>(1u << (i % 8));
   return 0;
 }
 int getcpu() {
   const int cpu = platform::current_cpu();
   if (cpu < 0) return static_cast<int>(result(cpu));
   // /proc and sysconf expose a compact virtual CPU set (at most eight).
-  // Project the host's current scheduler location into that same set.
-  return static_cast<int>(static_cast<unsigned>(cpu) % cpu_count());
+  // Report the guest CPU that stands for the host CPU the thread is on.
+  return cpu_topology::guest_cpu(cpu_topology::get(), cpu);
 }
-int setaffinity(int, std::uint64_t size, const void* mask) {
+int setaffinity(int pid, std::uint64_t size, const void* mask) {
   if (!mask || !size) return failure(err::einval);
-  for (std::uint64_t i = 0; i < size; ++i)
-    if (static_cast<const unsigned char*>(mask)[i]) return 0;
-  return failure(err::einval);
+  std::uint64_t bits = 0;
+  for (std::uint64_t i = 0; i < size && i < 8; ++i)
+    bits |= std::uint64_t{static_cast<const unsigned char*>(mask)[i]} << (8 * i);
+  bits &= all_cpus_mask();
+  // Linux: EINVAL when the mask names no online CPU.
+  if (!bits) return failure(err::einval);
+  const auto target = affinity_tid(pid);
+  {
+    std::lock_guard lock(affinity_mutex);
+    affinity_masks[target] = bits;
+  }
+  const auto& topology = cpu_topology::get();
+  const auto hosts = cpu_topology::host_set(topology, bits);
+  if (hosts.empty()) return 0;  // one performance class: nothing to steer
+  const int applied = platform::thread_hints_enabled() ? platform::set_thread_affinity(target, hosts) : 0;
+  static std::atomic<int> reports{0};
+  if (reports.fetch_add(1, std::memory_order_relaxed) < 64)
+    log::info("libc", "sched_setaffinity tid={} mask={:#x} -> {} host CPUs result={}", target, bits, hosts.size(), applied);
+  // Advisory, as before: an unbound or exited thread or a host refusal does not fail the guest.
+  return 0;
 }
 std::mutex atfork_mutex;
 std::vector<std::array<GuestAddr, 4>> atfork_handlers;

@@ -1,4 +1,5 @@
 #include "core/stall_watch.h"
+#include "core/capture.h"
 #include "core/thread.h"
 #include "core/thread_lifetime.h"
 #include "platform/profile.h"
@@ -180,6 +181,10 @@ void Op::finish(int result) noexcept {
   if (finished_) return;
   finished_ = true;
   if (kind_ == Kind::xr) xr_ring.add(Event::xr, name_, 0, 0, 0, start_, now_ns() - start_, result);
+  if (capture::enabled()) {
+    const auto* guest = GuestThread::current();
+    capture::host_call(guest ? guest->tid() : 0, std::uint8_t(kind_), name_, 0, start_, now_ns());
+  }
   // An outer call that ended first (an XR call's finish) already unwound this one.
   if (auto* s = static_cast<Slot*>(slot_); s && s->depth.load(relaxed) > depth_)
     s->depth.store(depth_, std::memory_order_release);
