@@ -3,6 +3,7 @@
 #include "support.h"
 #include "lifecycle_host.h"
 #include "core/session_timeline.h"
+#include "core/frame_path.h"
 #include "common/injected_modules.h"
 #include "core/stall_watch.h"
 #include "core/wait.h"
@@ -97,6 +98,11 @@ void end_prep(std::int64_t) {}
 void eye_rect(std::int32_t, std::int32_t) {}
 void recommended_size(std::int32_t, std::int32_t) {}
 void timed_wait_expired(std::int64_t) {}
+}
+namespace frame_path {
+bool enabled() noexcept { return false; }
+void wait_ended(std::int32_t, Kind, std::uint64_t, std::int64_t, std::int64_t, std::int32_t) noexcept {}
+void frame_ended(std::int32_t, std::int64_t, std::int64_t) {}
 }
 // The first frame's check for injected modules is the runtime's (venture_common is not linked).
 namespace injected_modules { void log_loaded(bool) {} }

@@ -10,6 +10,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <algorithm>
+#include <mutex>
 #include <thread>
 #include "../async_wait.h"
 
@@ -134,4 +136,36 @@ TEST_CASE("core futex value, timeout, bitset wake and interrupt") {
   std::thread sleeper([&] { result = sleep_until(waiting, monotonic_ns() + 2 * venture::test::hang_timeout_ns); });
   waiting.interrupt(); // Also exercises interrupt-before-enqueue.
   sleeper.join(); CHECK(result == -err::kEINTR);
+}
+
+TEST_CASE("Timed waits of a few milliseconds end near their deadline, and a notification ends one at once") {
+  // Windows 11 rounds a condition variable's millisecond timeout to the
+  // process's 15.6 ms timer tick: a 2 ms wait came back 13 ms late.
+  venture::platform::TimedWait wait;
+  std::mutex mutex;
+  std::unique_lock lock(mutex);
+  for (const std::int64_t ms : {2, 5, 10}) {
+    std::int64_t worst = 0;
+    for (int i = 0; i < 5; ++i) {
+      const auto deadline = venture::platform::steady_ns() + ms * 1'000'000;
+      int result = 0;
+      while ((result = wait.wait_until(lock, deadline)) == 0) {}
+      CHECK(result == -venture::err::kETIMEDOUT);
+      worst = std::max(worst, venture::platform::steady_ns() - deadline);
+    }
+    INFO(ms << " ms wait, worst late " << worst / 1e6 << " ms");
+    CHECK(worst < 4'000'000);
+  }
+  bool notified = false;
+  std::thread notifier([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::lock_guard guard(mutex);
+    notified = true;
+    wait.notify();
+  });
+  const auto begin = venture::platform::steady_ns();
+  while (!notified) CHECK(wait.wait_until(lock, begin + 5'000'000'000) == 0);
+  CHECK(venture::platform::steady_ns() - begin < 1'000'000'000);
+  lock.unlock();
+  notifier.join();
 }

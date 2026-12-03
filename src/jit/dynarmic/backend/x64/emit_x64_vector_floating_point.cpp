@@ -407,6 +407,7 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
 
     code.movaps(result, xmm_a);
 
+    Xbyak::Xmm operand_b = xmm_b;
     if (check_input_nan == CheckInputNaN::Yes) {
         if (code.HasHostFeature(HostFeature::AVX)) {
             FCODE(vcmpunordp)(nan_mask, xmm_a, xmm_b);
@@ -414,12 +415,21 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
             code.movaps(nan_mask, xmm_b);
             FCODE(cmpunordp)(nan_mask, xmm_a);
         }
+        // HandleNaNs rebuilds the NaN lanes from the inputs, so the operation
+        // sees zeros there: x86 max/min raise MXCSR.IE for a quiet NaN, which
+        // the guest saw as IOC. The quiet compare above raises IE for a
+        // signalling NaN, as the guest instruction does.
+        operand_b = ctx.reg_alloc.ScratchXmm(code);
+        code.movaps(operand_b, nan_mask);
+        code.andnps(operand_b, xmm_b);
+        code.movaps(result, nan_mask);
+        code.andnps(result, xmm_a);
     }
 
     if constexpr (std::is_member_function_pointer_v<Function>) {
-        (code.*fn)(result, xmm_b);
+        (code.*fn)(result, operand_b);
     } else {
-        fn(result, xmm_b);
+        fn(result, operand_b);
     }
 
     if (check_input_nan == CheckInputNaN::Yes) {
@@ -978,7 +988,11 @@ static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
         const Xbyak::Xmm mask = xmm0;
         const Xbyak::Xmm eq = ctx.reg_alloc.ScratchXmm(code);
         const Xbyak::Xmm nan_mask = ctx.reg_alloc.ScratchXmm(code);
+        const Xbyak::Xmm clean_b = ctx.reg_alloc.ScratchXmm(code);
 
+        // x86 max/min raise MXCSR.IE for a quiet NaN, and FMAX/FMIN raise IOC
+        // only for a signalling one (as the quiet compares do): max/min see
+        // zeros in the NaN lanes, which become the default NaN anyway.
         MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
             DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {result, xmm_b}, mask);
 
@@ -990,12 +1004,14 @@ static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
             } else if (code.HasHostFeature(HostFeature::AVX)) {
                 FCODE(vcmpeqp)(mask, result, xmm_b);
                 FCODE(vcmpunordp)(nan_mask, result, xmm_b);
+                code.vandnps(result, nan_mask, result);
+                code.vandnps(clean_b, nan_mask, xmm_b);
                 if constexpr (is_max) {
-                    FCODE(vandp)(eq, result, xmm_b);
-                    FCODE(vmaxp)(result, result, xmm_b);
+                    FCODE(vandp)(eq, result, clean_b);
+                    FCODE(vmaxp)(result, result, clean_b);
                 } else {
-                    FCODE(vorp)(eq, result, xmm_b);
-                    FCODE(vminp)(result, result, xmm_b);
+                    FCODE(vorp)(eq, result, clean_b);
+                    FCODE(vminp)(result, result, clean_b);
                 }
                 FCODE(blendvp)(result, eq);
                 FCODE(vblendvp)(result, result, GetNaNVector<fsize>(code), nan_mask);
@@ -1005,13 +1021,16 @@ static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
                 code.movaps(nan_mask, result);
                 FCODE(cmpneqp)(mask, xmm_b);
                 FCODE(cmpordp)(nan_mask, xmm_b);
+                code.andps(result, nan_mask);
+                code.movaps(clean_b, xmm_b);
+                code.andps(clean_b, nan_mask);
 
                 if constexpr (is_max) {
                     code.andps(eq, xmm_b);
-                    FCODE(maxp)(result, xmm_b);
+                    FCODE(maxp)(result, clean_b);
                 } else {
                     code.orps(eq, xmm_b);
-                    FCODE(minp)(result, xmm_b);
+                    FCODE(minp)(result, clean_b);
                 }
 
                 code.andps(result, mask);
@@ -1090,7 +1109,13 @@ static void EmitFPVectorMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::I
 
     const Xbyak::Xmm tmp1 = xmm0;
     const Xbyak::Xmm tmp2 = ctx.reg_alloc.ScratchXmm(code);
+    const Xbyak::Xmm nan_any = ctx.reg_alloc.ScratchXmm(code);
+    const Xbyak::Xmm clean_a = ctx.reg_alloc.ScratchXmm(code);
 
+    // x86 max/min raise MXCSR.IE for a quiet NaN, and FMAXNM/FMINNM raise IOC
+    // only for a signalling one (as the quiet compares below do): max/min see
+    // zeros in lanes with a NaN, and those lanes take op2, which is the result
+    // wherever the op1 select below does not apply.
     // NaN requirements:
     // op1     op2      result
     // SNaN    anything op1
@@ -1133,22 +1158,26 @@ static void EmitFPVectorMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::I
             // Denormalization quiets SNaNs, therefore should happen after SNaN detection!
             DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {xmm_a, xmm_b}, tmp1);
 
-            // intermediate result = max/min(xmm_a, xmm_b)
+            // intermediate result = max/min(xmm_a, xmm_b), op2 where either is NaN
             {
                 const Xbyak::Xmm eq_mask = tmp1;
                 const Xbyak::Xmm eq = tmp2;
 
-                FCODE(vcmpeqp)(eq_mask, xmm_a, xmm_b);
+                FCODE(vcmpunordp)(nan_any, xmm_a, xmm_b);
+                code.vandnps(clean_a, nan_any, xmm_a);
+                code.vandnps(intermediate_result, nan_any, xmm_b);
+                FCODE(vcmpeqp)(eq_mask, clean_a, intermediate_result);
 
                 if constexpr (is_max) {
-                    code.vandps(eq, xmm_a, xmm_b);
-                    FCODE(vmaxp)(intermediate_result, xmm_a, xmm_b);
+                    code.vandps(eq, clean_a, intermediate_result);
+                    FCODE(vmaxp)(intermediate_result, clean_a, intermediate_result);
                 } else {
-                    code.vorps(eq, xmm_a, xmm_b);
-                    FCODE(vminp)(intermediate_result, xmm_a, xmm_b);
+                    code.vorps(eq, clean_a, intermediate_result);
+                    FCODE(vminp)(intermediate_result, clean_a, intermediate_result);
                 }
 
                 code.blendvps(intermediate_result, eq);  // eq_mask is in xmm0
+                code.vblendvps(intermediate_result, intermediate_result, xmm_b, nan_any);
             }
 
             {
@@ -1212,27 +1241,38 @@ static void EmitFPVectorMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::I
         // Denormalization quiets SNaNs, therefore should happen after SNaN detection!
         DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {xmm_a, xmm_b}, tmp1);
 
-        // intermediate result = max/min(xmm_a, xmm_b)
+        // intermediate result = max/min(xmm_a, xmm_b), op2 where either is NaN
         {
             const Xbyak::Xmm eq_mask = tmp1;
             const Xbyak::Xmm eq = tmp2;
 
-            code.movaps(eq_mask, xmm_a);
-            FCODE(cmpneqp)(eq_mask, xmm_b);
+            code.movaps(nan_any, xmm_a);
+            FCODE(cmpunordp)(nan_any, xmm_b);
+            code.movaps(clean_a, nan_any);
+            code.andnps(clean_a, xmm_a);
+            code.movaps(intermediate_result, nan_any);
+            code.andnps(intermediate_result, xmm_b);  // op2 without NaNs
 
-            code.movaps(eq, xmm_a);
-            code.movaps(intermediate_result, xmm_a);
+            code.movaps(eq_mask, clean_a);
+            FCODE(cmpneqp)(eq_mask, intermediate_result);
+
+            code.movaps(eq, clean_a);
             if constexpr (is_max) {
-                code.andps(eq, xmm_b);
-                FCODE(maxp)(intermediate_result, xmm_b);
+                code.andps(eq, intermediate_result);
+                FCODE(maxp)(clean_a, intermediate_result);
             } else {
-                code.orps(eq, xmm_b);
-                FCODE(minp)(intermediate_result, xmm_b);
+                code.orps(eq, intermediate_result);
+                FCODE(minp)(clean_a, intermediate_result);
             }
 
-            code.andps(intermediate_result, eq_mask);
+            code.andps(clean_a, eq_mask);
             code.andnps(eq_mask, eq);
-            code.orps(intermediate_result, eq_mask);
+            code.orps(clean_a, eq_mask);
+
+            code.movaps(intermediate_result, xmm_b);
+            code.andps(intermediate_result, nan_any);
+            code.andnps(nan_any, clean_a);
+            code.orps(intermediate_result, nan_any);
         }
 
         {
@@ -1940,20 +1980,41 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
 
             SharedLabel bad_values = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
+            // Detect NaNs, negatives, zeros, denormals and infinities by their
+            // bits: a positive normal is a signed integer from the smallest
+            // normal to the largest finite value. An FP compare raised MXCSR.IE
+            // for an infinity, which the rounding bit below turned into a
+            // signalling NaN, and the guest saw IOC (FRSQRTE of +inf raises
+            // nothing).
+            code.movdqa(result, GetVectorOf<fsize, (FPT(1) << FP::FPInfo<FPT>::explicit_mantissa_width)>(code));
+            if constexpr (fsize == 32) {
+                code.vpcmpgtd(result, result, operand);
+                code.vpcmpgtd(value, operand, GetVectorOf<32, 0x7F7FFFFF>(code));
+            } else {
+                code.vpcmpgtq(result, result, operand);
+                code.vpcmpgtq(value, operand, GetVectorOf<64, 0x7FEF'FFFF'FFFF'FFFF>(code));
+            }
+            code.vpor(result, result, value);
+            code.vptest(result, result);
+            code.jnz(*bad_values, code.T_NEAR);
+
             code.movaps(value, operand);
 
             code.movaps(xmm0, GetVectorOf<fsize, (fsize == 32 ? 0xFFFF8000 : 0xFFFF'F000'0000'0000)>(code));
             code.pand(value, xmm0);
             code.por(value, GetVectorOf<fsize, (fsize == 32 ? 0x00008000 : 0x0000'1000'0000'0000)>(code));
 
-            // Detect NaNs, negatives, zeros, denormals and infinities
-            FCODE(vcmpnge_uqp)(result, value, GetVectorOf<fsize, (FPT(1) << FP::FPInfo<FPT>::explicit_mantissa_width)>(code));
-            code.vptest(result, result);
-            code.jnz(*bad_values, code.T_NEAR);
-
+            // The estimate needs round-to-nearest, and FRSQRTE of a positive
+            // normal raises nothing: the guest's MXCSR (its rounding mode and
+            // its sticky flags, which become FPSR) is set aside meanwhile.
+            code.lea(rsp, ptr[rsp - 8]);
+            code.stmxcsr(dword[rsp]);
+            code.ldmxcsr(code.Const(xword, 0x1F80, 0));
             FCODE(sqrtp)(value, value);
             code.vmovaps(result, GetVectorOf<fsize, FP::FPValue<FPT, false, 0, 1>()>(code));
             FCODE(divp)(result, value);
+            code.ldmxcsr(dword[rsp]);
+            code.lea(rsp, ptr[rsp + 8]);
 
             ICODE(padd)(result, GetVectorOf<fsize, (fsize == 32 ? 0x00004000 : 0x0000'0800'0000'0000)>(code));
             code.pand(result, xmm0);
@@ -2234,6 +2295,11 @@ void EmitFPVectorToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     const Xbyak::Xmm exceed_unsigned = ctx.reg_alloc.ScratchXmm(code);
                     code.movaps(exceed_unsigned, GetVectorOf<fsize, float_upper_limit_unsigned>(code));
                     FCODE(cmplep)(exceed_unsigned, src);
+                    // Clamp to the unsigned limit first: subtracting 2^(n-1)
+                    // from a larger value is inexact, and its PE reached the
+                    // guest as IXC (out of range raises only IOC, from the
+                    // conversion below, as with AVX-512's vcvttp*2u*).
+                    FCODE(minp)(src, GetVectorOf<fsize, float_upper_limit_unsigned>(code));
 
                     // Will be exceed signed range?
                     const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm(code);

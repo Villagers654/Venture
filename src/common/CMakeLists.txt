@@ -24,6 +24,7 @@ add_library(venture_common STATIC
   meta/store.cpp
   meta/commerce.cpp
   library/library.cpp
+  library/trial.cpp
   library/display.cpp
   standalone.cpp
   library/eye_scale_db.cpp

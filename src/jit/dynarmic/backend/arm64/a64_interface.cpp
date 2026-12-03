@@ -167,6 +167,15 @@ struct Jit::Impl final {
         current_address_space.ReserveBlocks(count);
     }
 
+    void ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const {
+        current_address_space.ResolveHostAddresses(addresses, pcs, count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (pcs[i]) {
+                pcs[i] = A64::LocationDescriptor{IR::LocationDescriptor{pcs[i]}}.PC();
+            }
+        }
+    }
+
 private:
     void PerformRequestedCacheInvalidation(HaltReason hr) {
         if (Has(hr, HaltReason::CacheInvalidation)) {
@@ -346,6 +355,10 @@ bool Jit::PrecompileIdle(std::uint64_t) {
 
 void Jit::ReserveBlocks(std::size_t count) {
     impl->ReserveBlocks(count);
+}
+
+void Jit::ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const {
+    impl->ResolveHostAddresses(addresses, pcs, count);
 }
 
 // The x64 backend's dispatcher profile cookie; not emitted by this backend.

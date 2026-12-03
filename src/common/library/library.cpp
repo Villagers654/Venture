@@ -219,6 +219,11 @@ void merge(std::vector<meta::Game> &games, const meta::Snapshot &s,
       g.live_id = known(&meta::Game::live_id);
       g.live_version_code = known(&meta::Game::live_version_code);
     }
+    // Trial grants Meta did not list this time stay as this account knew them.
+    if (!s.trials_known && found != games.end()) {
+      g.trial_seconds = found->trial_seconds;
+      g.trial_expires = found->trial_expires;
+    }
     if (found == games.end())
       games.push_back(g);
     else {
@@ -258,6 +263,8 @@ std::vector<meta::Game> load(const fs::path &file) {
     g.owned = field(r, "owned") == true;
     g.system = field(r, "system") == true;
     g.recent = number(r, "recent");
+    g.trial_seconds = std::uint32_t(std::min<std::uint64_t>(number(r, "trialSeconds"), UINT32_MAX));
+    g.trial_expires = number(r, "trialExpires");
     // Artwork itself lives in cache/art/<id>.image. Never persist expiring
     // signed URLs.
     games.push_back(std::move(g));
@@ -278,7 +285,9 @@ void save(const fs::path &file, const std::vector<meta::Game> &games) {
                     {"owned", g.owned},
                     {"system", g.system},
                     {"accountId", g.ownership_account},
-                    {"recent", g.recent}});
+                    {"recent", g.recent},
+                    {"trialSeconds", g.trial_seconds},
+                    {"trialExpires", g.trial_expires}});
   paths::atomic_write(
       file,
       Json{{"version", 1}, {"savedAt", paths::timestamp()}, {"games", rows}}
@@ -363,13 +372,16 @@ std::vector<Install> superseded(const std::vector<Install> &installs) {
 std::vector<std::string> owning_accounts(const std::vector<meta::Game> &games,
                                          const meta::AccountIndex &accounts,
                                          std::string_view app_id) {
-  std::vector<std::string> keys;
+  // Accounts that bought the game come before those holding only its trial,
+  // so a launch uses a purchase when one is signed in.
+  std::vector<std::string> keys, trials;
   for (const auto &account : accounts.accounts)
-    if (std::ranges::any_of(games, [&](const auto &g) {
-          return g.id == app_id && g.owned &&
-                 g.ownership_account == account.account_id;
-        }))
-      keys.push_back(account.key);
+    for (const auto &g : games)
+      if (g.id == app_id && g.owned && g.ownership_account == account.account_id) {
+        (g.trial_seconds ? trials : keys).push_back(account.key);
+        break;
+      }
+  keys.insert(keys.end(), trials.begin(), trials.end());
   return keys;
 }
 LaunchChoice launch_choice(const meta::AccountIndex &accounts,

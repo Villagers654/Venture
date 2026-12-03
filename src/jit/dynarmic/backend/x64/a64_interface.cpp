@@ -284,6 +284,14 @@ public:
     }
 
     void ReserveBlocks(size_t count) { emitter.ReserveBlocks(count); }
+    void ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const {
+        emitter.ResolveHostAddresses(addresses, pcs, count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (pcs[i]) {
+                pcs[i] = A64::LocationDescriptor{IR::LocationDescriptor{pcs[i]}}.PC();
+            }
+        }
+    }
 
     bool PrecompileIdle(u64 value) {
         if (Atomic::Load(&jit_state.halt_reason) != 0) return false;
@@ -509,6 +517,10 @@ bool Jit::Precompile(std::uint64_t descriptor) {
 
 void Jit::ReserveBlocks(std::size_t count) {
     impl->ReserveBlocks(count);
+}
+
+void Jit::ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const {
+    impl->ResolveHostAddresses(addresses, pcs, count);
 }
 
 bool Jit::PrecompileIdle(std::uint64_t descriptor) {

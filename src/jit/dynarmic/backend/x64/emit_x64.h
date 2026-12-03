@@ -225,6 +225,8 @@ public:
 
     /// Looks up an emitted host block in the cache.
     std::optional<BlockDescriptor> GetBasicBlock(IR::LocationDescriptor descriptor) const;
+    /// Venture: the location of the block whose code holds each host address (0: none).
+    void ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* locations, std::size_t count) const;
 
     /// Empties the entire cache.
     virtual void ClearCache();

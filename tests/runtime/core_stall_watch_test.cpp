@@ -112,6 +112,26 @@ TEST_CASE("stall watch: fences keep their submission, polls count until signalle
   for (const auto& p : mine->polls) CHECK(p.fence != 0xF00D);
   for (std::uint64_t fence = 1; fence <= 4; ++fence) sw::fence_checked(fence, true);
   CHECK(find_thread(sw::threads(), tid) == nullptr);
+
+  // A reused fence: found unsignalled once, reset and resubmitted without a
+  // signalled check here. The next check starts a new run from the new
+  // submission instead of counting from the first.
+  sw::fence_checked(0xF00D, false);
+  threads = sw::threads();
+  mine = find_thread(threads, tid);
+  REQUIRE(mine);
+  const auto first_since = mine->polls[0].since_ns;
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));  // distinct timestamps
+  sw::guest_submit(0x51, 0xF00D, false);
+  sw::fence_checked(0xF00D, false);
+  threads = sw::threads();
+  mine = find_thread(threads, tid);
+  REQUIRE(mine);
+  REQUIRE(mine->polls.size() == 1);
+  CHECK(mine->polls[0].checks == 1);
+  CHECK(mine->polls[0].since_ns >= sw::fence(0xF00D).submitted_ns);
+  CHECK(mine->polls[0].since_ns > first_since);
+  sw::fence_checked(0xF00D, true);
 }
 
 TEST_CASE("stall watch: event rings keep the newest entries in order") {

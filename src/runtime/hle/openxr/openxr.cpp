@@ -51,7 +51,9 @@ namespace {
 // bridged swapchain, including projection views and their next chains.
 // XR_FB_composition_layer_image_layout is applied here, not by the host: a
 // VERTICAL_FLIP layer's chains are copied with reversed rows, which mirrors
-// their rects again, and the node never reaches the host.
+// their rects again, and the node never reaches the host. An Android Surface
+// chain is the other way round: its rows reverse unless the layer asks for
+// VERTICAL_FLIP, as a Quest compositor samples its buffers bottom row first.
 // Guest handles are replaced by lazy host presentation handles in these
 // copies; application structures and private image handles stay unchanged.
 class PresentationLayers {
@@ -1689,8 +1691,11 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   for (auto chain : rects.submitted) {
     auto& r = state().swapchains.at(chain);
     r.ever_submitted = true;
-    // Blits, which reverse rows, take single-sample images only.
-    r.flip_rows = rects.flipped.contains(chain) && r.info.sampleCount == 1;
+    // Blits, which reverse rows, take single-sample images only. A Quest
+    // compositor samples an Android Surface swapchain like a GL texture, its
+    // first row at the bottom, so such a chain shows upright with VERTICAL_FLIP
+    // (CitraVR sets it on every layer) and upside down without it.
+    r.flip_rows = (rects.flipped.contains(chain) != bool(r.android_surface)) && r.info.sampleCount == 1;
   }
   foveate_eye_views(layers, info->displayTime);
   if (venture::environment::getenv("VENTURE_XR_SWAPCHAIN_STATS")) {

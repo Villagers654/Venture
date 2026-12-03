@@ -79,6 +79,13 @@ struct Sample {
   // The busiest engine's GPU clock (now and at most) and the GPU's temperature; 0 unknown.
   std::uint64_t gpu_mhz = 0, gpu_max_mhz = 0;
   double gpu_celsius = 0;
+  // This window's page faults (all, and read from disk; < 0 unknown) and bytes read,
+  // the whole machine's busy CPU share (< 0 unknown), and the CPU clock and
+  // temperature now (0 unknown).
+  std::int64_t faults = -1, hard_faults = -1, read_bytes = -1;
+  double machine_cpu_percent = -1;
+  std::uint64_t cpu_mhz = 0, cpu_max_mhz = 0;
+  double cpu_celsius = 0;
   std::size_t threads = 0;
 };
 std::string format(const Sample&);

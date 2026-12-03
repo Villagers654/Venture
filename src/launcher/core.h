@@ -11,6 +11,7 @@
 #include "common/launch_details.h"
 #include "common/library/library.h"
 #include "common/library/save_import.h"
+#include "common/library/trial.h"
 #include "common/meta/accounts.h"
 #include "common/process.h"
 #include "common/steam_library.h"
@@ -66,6 +67,12 @@ public:
   void install_all_owned_addons(std::string_view app);
   const std::vector<AccountView> &accounts() const { return accounts_; }
   std::vector<std::string> game_owners(std::string_view app_id) const;
+  // The library entry of `app_id` (a pinned version: its game) owned by the
+  // account `key`, null when that account holds no grant for it.
+  const meta::Game *account_game(std::string_view app_id, std::string_view key) const;
+  // The free trial Play would launch `app_id` with (library/trial.h): none
+  // when the account that plays it bought it or holds no grant.
+  library::TrialStatus trial(std::string_view app_id) const;
   library::LaunchChoice launch_choice(std::string_view app_id,
                                       std::string_view account = {}) const;
   void add_account();
@@ -328,6 +335,12 @@ protected:
   std::mutex headset_status_mutex_;
   std::string headset_status_;  // the install's latest step, shown as the notice
   mutable std::mutex adb_mutex_;       // read by the download thread
+  // trial(): records read from disk at most every few seconds, by app id.
+  struct TrialSeen {
+    library::TrialStatus status;
+    std::chrono::steady_clock::time_point read;
+  };
+  mutable std::map<std::string, TrialSeen, std::less<>> trials_seen_;
   fs::path adb_setting_;
   static ImportItem import_item(const import::Source &source);
   void scan_headset();

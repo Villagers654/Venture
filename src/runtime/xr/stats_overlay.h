@@ -10,6 +10,10 @@
 // by default) shows it. Off, Session::end reads one relaxed atomic and nothing
 // else runs: no thread, no swapchain, no clock reads.
 //
+// The same panel shows Venture's own notices to the player, such as a free
+// trial running out (show_notice), in place of the performance figures and
+// with the overlay off too.
+//
 // Threads: a sampler thread, started by the first frame with the overlay on,
 // samples the load and paints the panel twice a second. The frame thread
 // (extend, in Session::end under the session lock) uploads a new picture only
@@ -29,9 +33,12 @@
 
 namespace venture::xr::stats_overlay {
 namespace detail {
-inline std::atomic<int> state{-1};  // -1 until VENTURE_STATS_OVERLAY is read
+// -1 until VENTURE_STATS_OVERLAY is read; then kStats and kNotice bits.
+inline constexpr int kStats = 1, kNotice = 2;
+inline std::atomic<int> state{-1};
 }  // namespace detail
-// Shown this run. One relaxed load after the first call.
+// The panel is shown this run: the performance overlay or a notice. One
+// relaxed load after the first call.
 inline bool enabled() {
   int state = detail::state.load(std::memory_order_relaxed);
   if (state < 0) [[unlikely]] {
@@ -40,13 +47,19 @@ inline bool enabled() {
       return v ? v : "";
     }();
     int unknown = -1;
-    detail::state.compare_exchange_strong(unknown, value == "on" || value == "1" ? 1 : 0, std::memory_order_relaxed);
+    detail::state.compare_exchange_strong(unknown, value == "on" || value == "1" ? detail::kStats : 0,
+                                          std::memory_order_relaxed);
     state = detail::state.load(std::memory_order_relaxed);
   }
   return state != 0;
 }
 // Tests: shows or hides it regardless of VENTURE_STATS_OVERLAY.
 void set_enabled(bool shown);
+// A notice for the player, shown on the panel until clear_notice: `title` in
+// large letters over `detail`. Upper case ASCII; other letters are drawn as
+// their upper case or as spaces.
+void show_notice(std::string_view title, std::string_view detail);
+void clear_notice();
 
 // ---- The frame thread (Session::end) -----------------------------------------------
 // The game's End with the overlay on top, owning everything `info` points to
@@ -78,6 +91,8 @@ struct Snapshot {
 // Premultiplied 0xAARRGGBB, row 0 at the top. `headset` and `game` are rate
 // histories, oldest first.
 std::vector<std::uint32_t> paint(const Snapshot &, std::span<const float> headset, std::span<const float> game);
+// A notice's picture.
+std::vector<std::uint32_t> paint_notice(std::string_view title, std::string_view detail);
 // A frame of `layers` layers has room for the overlay under the host's limit
 // (0: unknown, assumed to have room).
 constexpr bool fits(std::size_t layers, std::uint32_t limit) { return !limit || layers < limit; }

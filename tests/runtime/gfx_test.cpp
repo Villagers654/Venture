@@ -2459,10 +2459,13 @@ TEST_CASE("Foveation: full rate in the middle, half then quarter towards the edg
   CHECK(parse_mode("dynamic") == Mode::dynamic);
   CHECK(parse_mode("fixed") == Mode::fixed);
   CHECK(parse_mode("off") == Mode::off);
-  // Venture's level whatever the game asks for.
-  CHECK(effective_level(Level::none) == Level::medium);
-  CHECK(effective_level(Level::low) == Level::medium);
-  CHECK(effective_level(Level::high) == Level::medium);
+  // Venture's level whatever the game asks for: High following the gaze,
+  // Medium fixed.
+  CHECK(effective_level(Level::none, false) == Level::medium);
+  CHECK(effective_level(Level::low, false) == Level::medium);
+  CHECK(effective_level(Level::high, false) == Level::medium);
+  CHECK(effective_level(Level::low, true) == Level::high);
+  CHECK(effective_level(Level::medium, true) == Level::high);
   const float d = 3.14159265f / 180;
   const Fov fov{-52 * d, 42 * d, 43 * d, -50 * d};  // about a Quest 3 left eye
   const Centre ahead{};

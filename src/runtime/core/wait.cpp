@@ -9,6 +9,8 @@
 #include "core/error.h"
 #include "core/profile.h"
 #include "core/session_timeline.h"
+#include "core/frame_path.h"
+#include "core/hot_spots.h"
 #include "platform/memory.h"
 #include "platform/timed_wait.h"
 #include <array>
@@ -91,6 +93,7 @@ struct Waiter {
   std::uint32_t expected = 0;
   std::int64_t deadline = -1;
   profile::FutexEvent* event = nullptr;
+  std::int32_t waker = 0;           // Under the bucket lock: the guest thread that woke it.
   void notify() {
     if (timed) timed->notify(); else cv.notify_one();
   }
@@ -139,6 +142,9 @@ int wait(GuestThread& thread, GuestAddr address, std::uint32_t expected, std::in
     timing.bitset = bitset; timing.deadline_ns = deadline;
   }
   w.expected = expected; w.deadline = deadline;
+  // About to block: a good moment for this thread's sampled code lookups.
+  if (GuestThread::current() == &thread) hot_spots::resolve(thread);
+  const auto entered_ns = frame_path::enabled() ? monotonic_ns() : 0;
   const auto epoch = thread.interrupt_epoch.load();
   std::unique_lock lock(b.mutex, std::defer_lock);
   if (event && event->counters && (sleeping || &b == &buckets[0])) {
@@ -170,7 +176,9 @@ int wait(GuestThread& thread, GuestAddr address, std::uint32_t expected, std::in
     constexpr std::int64_t margin = 1'500'000;
     if (const auto now = monotonic_ns(); deadline < 0 || deadline - now > 2 * margin) {
       lock.unlock();
+      thread.idle_working.store(true, std::memory_order_relaxed);
       thread.cpu().idle([&] { return ready() || (deadline >= 0 && monotonic_ns() > deadline - margin); });
+      thread.idle_working.store(false, std::memory_order_relaxed);
       lock.lock();
       idled_ns = monotonic_ns() - now;
     }
@@ -221,9 +229,17 @@ int wait(GuestThread& thread, GuestAddr address, std::uint32_t expected, std::in
     if (!signalled) session_timeline::timed_wait_expired(monotonic_ns() - deadline);
   }
   park.release();
+  if (GuestThread::current() == &thread) hot_spots::woke(thread);
   if (w.event) w.event->timing.resumed_ns = monotonic_ns();
   b.remove(w);
+  const auto waker = w.waker;
   lock.unlock();
+  if (entered_ns)
+    frame_path::wait_ended(thread.tid(),
+                           sleeping ? frame_path::Kind::sleep
+                           : signalled ? frame_path::Kind::futex
+                                       : frame_path::Kind::timeout,
+                           address, entered_ns, monotonic_ns(), w.woken.load() ? waker : 0);
   if (wait_begin)
     spin_credit = w.woken.load() && monotonic_ns() - wait_begin + idled_ns <= spin_ns ? std::min(spin_credit + 2, 16)
                                                                             : std::max(spin_credit - 1, 0);
@@ -273,6 +289,9 @@ int futex_wake(GuestAddr address, int count, std::uint32_t bitset, sync_census::
     const auto locked = profile::futex_handoff_enabled ? monotonic_ns() : 0;
     for (auto* w = b.first; w; w = w->next) if (!w->woken.load(std::memory_order_relaxed) && w->address == address && (w->bitset & bitset) && woke < count) {
       w->woken.store(true, std::memory_order_release); ++woke;
+      if (frame_path::enabled()) {
+        if (const auto* waking = GuestThread::current()) w->waker = waking->tid();
+      }
       if (w->event) profile::futex_notifying(*w->event, requested, locked);
       const auto cpu_notify = cpu_begin >= 0 && w->event ? profile::futex_cpu_clock() : -1;
       if (w->parked) w->notify();

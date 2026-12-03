@@ -121,6 +121,12 @@ class Cpu {
   // Must be lock-free, allocation-free and noexcept. PC is the last PC spilled
   // by the JIT dispatcher, not necessarily the current linked block's PC.
   virtual CpuProfileSnapshot profile_snapshot(std::uintptr_t) const noexcept { return {}; }
+  // Owner thread, outside guest code: the guest PC of the compiled block holding
+  // each host address sampled from this thread (0: unknown), for core/hot_spots.h.
+  virtual void resolve_code(const std::uintptr_t* addresses, GuestAddr* pcs, std::size_t count) const {
+    (void)addresses;
+    for (std::size_t i = 0; i < count; ++i) pcs[i] = 0;
+  }
   // Owner thread: the guest named this thread.
   virtual void set_thread_name(std::string_view name) { (void)name; }
   // Optional owner-thread work while guest code waits in a host call, until stop() is true.

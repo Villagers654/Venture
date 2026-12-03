@@ -1,5 +1,6 @@
 #pragma once
 #include "common/meta/auth.h"
+#include <map>
 #include <set>
 namespace venture::meta {
 struct Game {
@@ -14,11 +15,24 @@ struct Game {
   bool owned = false;
   bool system = false; // a Quest OS component or home environment
   uint64_t recent = 0;
+  // A timed free trial (Meta's TRIAL_OFFER grant, "Try before you buy"): this
+  // many seconds of play, 0 for a game the account owns outright. A Quest
+  // counts the time itself and ends the game when it runs out (library/trial.h).
+  uint32_t trial_seconds = 0;
+  // The trial entitlement's end as Meta sets it (Unix seconds; 0: none).
+  uint64_t trial_expires = 0;
 };
 struct Snapshot {
   std::vector<Game> games;
   std::string account_id, alias, display_name, warning;
   bool complete = false;
+  // The games' trial fields came from Meta; false keeps the ones known before.
+  bool trials_known = false;
+};
+// A trial grant of the account's library (Game::trial_seconds, trial_expires).
+struct Trial {
+  uint32_t seconds = 0;
+  uint64_t expires = 0;
 };
 struct File {
   std::string id, name, uri, kind;
@@ -161,7 +175,11 @@ public:
   std::string download_url(const File &file) const;
 
 private:
-  Snapshot headset_library() const;
+  // The library query a Quest runs; `trials` gets its trial grants, which
+  // only this query lists.
+  Snapshot headset_library(std::map<std::string, Trial> *trials = nullptr) const;
+  // The account's trial grants by app id; throws when the list is incomplete.
+  std::map<std::string, Trial> trials() const;
   Json binary_details(std::string_view id) const;
   Json fallback_assets(std::string_view id) const;
   std::string token_;

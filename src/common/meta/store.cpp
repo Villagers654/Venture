@@ -611,7 +611,22 @@ Snapshot Store::library() const {
   // a persistent 5xx lists the headset's library instead, a page at a time.
   for (int attempt = 0;; ++attempt) {
     try {
-      return parse_library(query("4850747515044496"));
+      auto snapshot = parse_library(query("4850747515044496"));
+      // This query has no trial grants; the headset's own library query lists
+      // them. Without it the trials known before stay (library::merge).
+      try {
+        const auto grants = trials();
+        for (auto &g : snapshot.games)
+          if (auto t = grants.find(g.id); t != grants.end()) {
+            g.trial_seconds = t->second.seconds;
+            g.trial_expires = t->second.expires;
+          }
+        snapshot.trials_known = true;
+      } catch (const std::exception &error) {
+        if (stop_.stop_requested()) throw;
+        log::warn("meta", "Trial grants are unavailable; the ones known before stay: {}", error.what());
+      }
+      return snapshot;
     } catch (const RequestError &error) {
       if (error.status < 500 || error.status >= 600 || stop_.stop_requested()) throw;
       log::warn("meta", "Library query (doc 4850747515044496) attempt {} failed: {}", attempt + 1, error.what());
@@ -635,7 +650,13 @@ Snapshot Store::library() const {
 // The library query a Quest itself runs: Android entitlements only, paged
 // by cursor. The variables are the headset's own; a persisted query takes
 // the variables it was built with.
-Snapshot Store::headset_library() const {
+std::map<std::string, Trial> Store::trials() const {
+  std::map<std::string, Trial> grants;
+  if (!headset_library(&grants).complete)
+    throw std::runtime_error("Meta returned a partial headset library.");
+  return grants;
+}
+Snapshot Store::headset_library(std::map<std::string, Trial> *trials) const {
   Json vars = {{"smallLandscapeImageSize", "180x100"},
                {"skipFetchingRequiredUpdates", true},
                {"coverSquareImageSize", "225x225"},
@@ -649,7 +670,7 @@ Snapshot Store::headset_library() const {
                {"allFields", true},
                {"onlyDefaultApps", false},
                {"excludePackages", nullptr},
-               {"fetchAchievementBasedTrialInfo", false},
+               {"fetchAchievementBasedTrialInfo", true},
                {"compatibilityFilter", "DEFAULT"}};
   auto s = identity();
   std::set<std::string> seen;
@@ -668,9 +689,21 @@ Snapshot Store::headset_library() const {
       auto id = str(item, "id");
       if (!item.is_object() || !digits(id, 5))
         throw std::runtime_error("Meta returned incomplete entitlements. Previous library was kept.");
+      // A timed trial: the grant says so and the app its allowed play time.
+      Trial trial;
+      if (str(e, "grant_reason") == "TRIAL_OFFER") {
+        trial.seconds = std::uint32_t(std::min<std::uint64_t>(number(item, "allowed_play_time"), UINT32_MAX));
+        trial.expires = number(e, "expiration_time");
+        if (!trial.seconds)
+          log::warn("meta", "Trial of {} has no allowed play time; it counts as owned.", id);
+        else if (trials)
+          (*trials)[id] = trial;
+      }
       if (quest_app(item) && seen.insert(id).second) {
         auto g = card(item);
         g.owned = true;
+        g.trial_seconds = trial.seconds;
+        g.trial_expires = trial.seconds ? trial.expires : 0;
         s.games.push_back(std::move(g));
       }
     }
@@ -684,6 +717,7 @@ Snapshot Store::headset_library() const {
       break;
     vars["cursorID"] = cursor;
   }
+  s.trials_known = s.complete;
   if (!s.complete)
     s.warning = "Meta returned a partial or unconfirmed library. Previously "
                 "confirmed titles were kept.";

@@ -267,6 +267,24 @@ bool AddressSpace::Precompile(IR::LocationDescriptor descriptor, std::size_t min
     return true;
 }
 
+// A block's code runs to the next block's entry (its own thunks follow it).
+void AddressSpace::ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* locations,
+                                        std::size_t count) const {
+    const auto first = reinterpret_cast<std::uintptr_t>(CodeBegin());
+    for (std::size_t i = 0; i < count; ++i) {
+        locations[i] = 0;
+        if (addresses[i] < first || addresses[i] - first >= CodeSize()) {
+            continue;
+        }
+        auto it = reverse_block_entries.upper_bound(reinterpret_cast<CodePtr>(addresses[i]));
+        if (it == reverse_block_entries.begin()) {
+            continue;
+        }
+        --it;
+        locations[i] = it->second.Value();
+    }
+}
+
 void AddressSpace::ReserveBlocks(std::size_t count) {
     block_entries.reserve(block_entries.size() + count);
     block_infos.reserve(block_infos.size() + count);

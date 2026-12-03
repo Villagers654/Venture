@@ -16,6 +16,7 @@
 #include "common/first_launch.h"
 #include "common/http/client.h"
 #include "common/library/import.h"
+#include "common/library/trial.h"
 #include "common/log.h"
 #include "common/openxr_layers.h"
 #include "common/process.h"
@@ -832,6 +833,32 @@ void Core::remove_store_link(std::string_view target) {
 std::vector<std::string> Core::game_owners(std::string_view app_id) const {
   // A pinned version belongs to whoever owns the game.
   return library::owning_accounts(games_, account_index_, meta::base_app(app_id));
+}
+const meta::Game *Core::account_game(std::string_view app_id, std::string_view key) const {
+  const auto *account = key.empty() ? nullptr : account_index_.find(key);
+  if (!account) return nullptr;
+  const auto base = meta::base_app(app_id);
+  for (const auto &g : games_)
+    if (g.id == base && g.owned && g.ownership_account == account->account_id) return &g;
+  return nullptr;
+}
+library::TrialStatus Core::trial(std::string_view app_id) const {
+  const auto now = std::chrono::steady_clock::now();
+  if (auto seen = trials_seen_.find(app_id);
+      seen != trials_seen_.end() && now - seen->second.read < std::chrono::seconds(3))
+    return seen->second.status;
+  library::TrialStatus status;
+  const auto key = launch_choice(app_id, play_key(app_id)).account_key;
+  if (const auto *g = account_game(app_id, key); g && g->trial_seconds) {
+    try {
+      status = library::trial_status(
+          *g, library::read_trial(library::trial_file(data_, key, g->id)),
+          std::uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+    } catch (const std::exception &) {
+    }
+  }
+  trials_seen_[std::string(app_id)] = {status, now};
+  return status;
 }
 library::LaunchChoice Core::launch_choice(std::string_view app_id,
                                          std::string_view account) const {
@@ -1840,6 +1867,21 @@ void Core::launch_game(std::string_view id, std::string_view requested,
     throw std::runtime_error(
         i18n::tr("This game is not completely installed. Resume its download first."));
   }
+  // A free trial the account holds ends as on a Quest: once its play time,
+  // its 30 days or Meta's grant is used up the game no longer starts, and its
+  // saves stay for when it is bought. The runtime counts the play time.
+  [[maybe_unused]] std::string trial_path;
+  [[maybe_unused]] std::uint32_t trial_seconds = 0;
+  if (const auto *g = account_game(game_id, choice.account_key); g && g->trial_seconds) {
+    const auto file = library::trial_file(data_, choice.account_key, g->id);
+    const auto now = std::uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+    if (library::trial_status(*g, library::read_trial(file), now).ended)
+      throw std::runtime_error(i18n::tr(
+          "The free trial of this game has ended. Buy it on the Meta Horizon Store to keep playing; your progress "
+          "is kept."));
+    trial_path = paths::utf8(file);
+    trial_seconds = g->trial_seconds;
+  }
 #ifdef __ANDROID__
   // On a headset a game runs as its own app, adapted and installed on the
   // device (headset_play.h), not through venture-runtime.
@@ -1931,7 +1973,8 @@ void Core::launch_game(std::string_view id, std::string_view requested,
   // and the game starts once it is gone.
   auto preparation = stop_preparation();
   worker_->submit([this, install, app_id, key, runtime, root, details, reply,
-                   console, catalog_token, preparation](std::stop_token stop) -> Worker::Completion {
+                   console, catalog_token, preparation, trial_path,
+                   trial_seconds](std::stop_token stop) -> Worker::Completion {
     try {
       if (preparation) finish_preparation(*preparation);
       if (reply) {
@@ -1979,7 +2022,7 @@ void Core::launch_game(std::string_view id, std::string_view requested,
       if (stop.stop_requested())
         throw std::runtime_error(i18n::tr("Game launch cancelled."));
       return [this, install, app_id, key, runtime, root, console, broker,
-              details, reply, catalog = std::move(catalog)] {
+              details, reply, catalog = std::move(catalog), trial_path, trial_seconds] {
         launch_pending_.erase(app_id);
         if (reply && !reply->begin()) {
           game_locks_.erase(app_id);
@@ -2043,6 +2086,11 @@ void Core::launch_game(std::string_view id, std::string_view requested,
           // The newest Meta VR OS SDK seen; the runtime's own floor without one.
           if (const int sdk = library::cached_metavr_os_sdk(data_))
             environment.push_back({"VENTURE_METAVR_OS_SDK", std::to_string(sdk)});
+          // A trial's play time, which the runtime counts into its record.
+          if (trial_seconds) {
+            environment.push_back({"VENTURE_TRIAL_FILE", trial_path});
+            environment.push_back({"VENTURE_TRIAL_SECONDS", std::to_string(trial_seconds)});
+          }
           const auto removed = own_identity(environment);
           r.process.spawn(runtime, args, r.console, console,
                           [broker, routes = std::move(routes), details, key, queue = launch_queue_](const Json &request) {

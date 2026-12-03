@@ -29,6 +29,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <format>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -396,6 +397,9 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   CpuProfileSnapshot profile_snapshot(std::uintptr_t ip) const noexcept override {
     return {jit_->GetPC(), ip >= cache_begin_ && ip < cache_end_, outlined_enabled_, outlined_counts_};
   }
+  void resolve_code(const std::uintptr_t* addresses, GuestAddr* pcs, std::size_t count) const override {
+    jit_->ResolveHostAddresses(addresses, pcs, count);
+  }
  private:
   Backend& backend_;
   std::size_t slot_;
@@ -603,6 +607,21 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     jit_->SetPC(address);
     if (exception == E::NoExecuteFault) { exit_ = CpuExit::MemoryFault; fault_ = {address, false, true}; }
     else exit_ = exception == E::Breakpoint ? CpuExit::Breakpoint : CpuExit::UndefinedInstruction;
+    if (exit_ == CpuExit::UndefinedInstruction) {
+      // The instruction the JIT refused, for a report: a guest SIGILL alone
+      // does not say whether the code was unsupported or not code at all.
+      static std::atomic<int> reported{0};
+      if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+        std::uint32_t word = 0;
+        const bool read = platform::read_memory(address, &word, sizeof(word));
+        constexpr const char* kinds[] = {"unallocated encoding", "reserved value", "unpredictable instruction",
+                                         "WFI", "WFE", "SEV", "SEVL", "YIELD", "BRK", "no-execute fault"};
+        const auto kind = std::size_t(exception);
+        log::warn("jit", "Undefined instruction at {:#x}: {} ({})", address,
+                  read ? std::format("{:08x}", word) : std::string("unreadable"),
+                  kind < std::size(kinds) ? kinds[kind] : "unknown exception");
+      }
+    }
     jit_->HaltExecution();
   }
   void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation, VAddr address) override {

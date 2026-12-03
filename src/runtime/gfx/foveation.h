@@ -30,12 +30,15 @@ const char* mode_name(Mode mode);
 
 // XR_FB_foveation_configuration's levels.
 enum class Level : std::uint8_t { none, low, medium, high };
-// The level Venture renders at: Medium, Meta's recommended balance, whatever
-// the game asked for (XR_FB_foveation profiles, VrApi's foveation level).
-// Foveation is Venture's own setting: a game's fixed foveation (often a Quest
-// tuning) neither replaces Venture's eye-tracked or fixed pattern nor turns it
-// off, and with the setting off nothing is foveated.
-Level effective_level(Level requested);
+// The level Venture renders at, whatever the game asked for (XR_FB_foveation
+// profiles, VrApi's foveation level): High while the gaze drives the pattern,
+// whose regions follow the eye so the coarse ones stay where acuity is low
+// (Meta's eye-tracked foveation runs at High), and Medium, Meta's recommended
+// balance, for the fixed pattern around the lens centre, which the eye moves
+// across. Foveation is Venture's own setting: a game's fixed foveation (often
+// a Quest tuning) neither replaces Venture's eye-tracked or fixed pattern nor
+// turns it off, and with the setting off nothing is foveated.
+Level effective_level(Level requested, bool eye_tracked);
 
 // Fragment sizes the pattern uses: 1x1, 2x1 and 1x2 (radial), 2x2, 4x2 and
 // 2x4 (radial), 4x4. Every GPU with shading-rate attachments takes up to 2x2

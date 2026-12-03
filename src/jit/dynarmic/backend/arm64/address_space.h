@@ -56,6 +56,8 @@ public:
     bool Precompile(IR::LocationDescriptor descriptor, std::size_t min_space);
     // Venture: size the block tables for count more blocks.
     void ReserveBlocks(std::size_t count);
+    // Venture: the location of the block whose code holds each host address (0: none).
+    void ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* locations, std::size_t count) const;
 
     // Venture: the fast dispatch table (as on x64): indirect branches look up
     // their target in emitted code instead of calling GetOrEmit. The emitted

@@ -6,6 +6,8 @@
 // GetSetElimination, the default without ConstProp, the default without
 // LowLaneAliasing (scalar-lane IR folds and backend lane aliasing), the default
 // without AddressFolding (immediate offsets in identity-fastmem operands) and the
+// default without the AVX-512 code paths (on an AVX-512 host, or under Intel SDE,
+// they must match AVX2 bit for bit), the
 // default without per-site fast dispatch and RSB pops (the default engine enables both;
 // some body instructions are preceded by a call/return or indirect branch through
 // x30), and the default with deferred handlers and unlinked block exits in the
@@ -292,12 +294,14 @@ std::string difference(const State& a, const State& b) {
     return out.str();
 }
 
-constexpr unsigned config_count = 10;
+constexpr unsigned config_count = 11;
 constexpr std::array<const char*, config_count> config_names{"default", "no-GetSetElimination", "no-ConstProp", "no-LowLaneAliasing",
                                                              "no-AddressFolding", "no-InlineSites", "inaccurate-nan", "inaccurate-nan-no-AVX",
-                                                             "cold-region", "compact-rsb-pop"};
+                                                             "cold-region", "compact-rsb-pop", "no-AVX512"};
 // Backend::X64::HostFeature AVX, AVX2 and AVX512F-AVX512VBMI: the SSE encodings.
 constexpr std::uint32_t vex_features = 0x0ff8;
+// AVX512F-AVX512VBMI only: the AVX2 paths.
+constexpr std::uint32_t avx512_features = 0x0fe0;
 constexpr unsigned inaccurate_nan = 6;
 // Each configuration is compared with its base; the inaccurate-NaN pair with each other.
 constexpr unsigned base_of(unsigned peer) { return peer == inaccurate_nan + 1 ? inaccurate_nan : 0; }
@@ -335,6 +339,8 @@ struct Harness {
                 engines[cache][halt][8] = std::make_unique<Engine>(Dynarmic::all_safe_optimizations, cache, halt, true, false, 0, true);
                 // Returns through the shared lookup that each site calls and then jumps on.
                 engines[cache][halt][9] = std::make_unique<Engine>(Dynarmic::all_safe_optimizations, cache, halt, true, false, 0, false, true);
+                // The AVX-512 lowerings against AVX2 (the same without an AVX-512 host).
+                engines[cache][halt][10] = std::make_unique<Engine>(Dynarmic::all_safe_optimizations, cache, halt, true, false, avx512_features);
             }
         }
     }
@@ -345,7 +351,7 @@ struct Harness {
         auto& e = engines[c.register_cache][c.halt_on_memory];
         const auto s = next_slot();
         return {e[0]->run(c, s), e[1]->run(c, s), e[2]->run(c, s), e[3]->run(c, s), e[4]->run(c, s), e[5]->run(c, s),
-                e[6]->run(c, s), e[7]->run(c, s), e[8]->run(c, s), e[9]->run(c, s)};
+                e[6]->run(c, s), e[7]->run(c, s), e[8]->run(c, s), e[9]->run(c, s), e[10]->run(c, s)};
     }
     // Peer cross_mode compares the default passes between the two memory modes:
     // a backend fault on one access path, even when every pass set shares it.
@@ -668,7 +674,7 @@ Case report(Harness& h, const Case& c, unsigned peer, const std::filesystem::pat
     std::vector<std::pair<std::string, State>> results{
         {"default", outputs[0]}, {"no-GetSetElimination", outputs[1]}, {"no-ConstProp", outputs[2]}, {"no-LowLaneAliasing", outputs[3]},
         {"no-AddressFolding", outputs[4]}, {"no-InlineSites", outputs[5]}, {"inaccurate-nan", outputs[6]},
-        {"inaccurate-nan-no-AVX", outputs[7]}, {"cold-region", outputs[8]}, {"compact-rsb-pop", outputs[9]}};
+        {"inaccurate-nan-no-AVX", outputs[7]}, {"cold-region", outputs[8]}, {"compact-rsb-pop", outputs[9]}, {"no-AVX512", outputs[10]}};
     for (auto [flags, name] : {std::pair{Dynarmic::no_optimizations, "no-passes"},
                               {Flags::GetSetElimination, "GetSetElimination-only"}, {Flags::ConstProp, "ConstProp-only"},
                               {Dynarmic::all_safe_optimizations & ~(Flags::GetSetElimination | Flags::ConstProp), "default-without-both"}}) {
@@ -872,7 +878,8 @@ int main(int argc, char** argv) {
                   << coverage.mismatches[5][0] + coverage.mismatches[5][1] << ", inaccurate-nan no-AVX "
                   << coverage.mismatches[7][0] + coverage.mismatches[7][1] << ", cold-region "
                   << coverage.mismatches[8][0] + coverage.mismatches[8][1] << ", compact-rsb-pop "
-                  << coverage.mismatches[9][0] + coverage.mismatches[9][1] << (cross ? ", across memory modes " + std::to_string(cross_mismatches) : std::string())
+                  << coverage.mismatches[9][0] + coverage.mismatches[9][1] << ", no-AVX512 "
+                  << coverage.mismatches[10][0] + coverage.mismatches[10][1] << (cross ? ", across memory modes " + std::to_string(cross_mismatches) : std::string())
                   << "); compared all GPR/SP/vector/NZCV/FPCR/FPSR/memory bits\n";
         return mismatched_programs ? 1 : 0;
     } catch (const std::exception& e) {

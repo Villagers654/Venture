@@ -216,6 +216,9 @@ XrResult SphereLayers::add(const XrCompositionLayerBaseHeader* layer,
     }
   if (!valid_handle(s.sub.swapchain, "XrSwapchain")) return XR_ERROR_VALIDATION_FAILURE;
   const auto& chain = state().swapchains.at(s.sub.swapchain);
+  // An Android Surface chain's buffers are sampled bottom row first, as on a
+  // Quest (openxr.cpp's layer copies): upright only with VERTICAL_FLIP.
+  if (chain.android_surface) s.flip = !s.flip;
   if (chain.released_index < 0) return XR_ERROR_LAYER_INVALID;
   if (s.type == XR_TYPE_COMPOSITION_LAYER_CUBE_KHR ? chain.info.faceCount != 6 || s.sub.imageArrayIndex >= chain.info.arraySize
                                                    : s.sub.imageArrayIndex >= chain.info.arraySize * chain.info.faceCount)

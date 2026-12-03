@@ -382,6 +382,37 @@ bool process_activity(ProcessActivity& out) {
   out.hard_faults = hard_faults();
   return true;
 }
+bool cpu_clock(CpuClock& out) {
+  // PROCESSOR_POWER_INFORMATION (powerbase.h), from powrprof.dll, loaded here.
+  struct Info { ULONG number, max_mhz, current_mhz, limit_mhz, max_idle_state, current_idle_state; };
+  using Query = LONG(WINAPI*)(int, PVOID, ULONG, PVOID, ULONG);
+  static const auto query = [] {
+    const auto module = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return module ? reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(module, "CallNtPowerInformation"))) : nullptr;
+  }();
+  if (!query) return false;
+  SYSTEM_INFO system{};
+  GetSystemInfo(&system);
+  std::vector<Info> cpus(system.dwNumberOfProcessors ? system.dwNumberOfProcessors : 1);
+  constexpr int kProcessorInformation = 11;
+  if (query(kProcessorInformation, nullptr, 0, cpus.data(), ULONG(cpus.size() * sizeof(Info))) != 0) return false;
+  std::uint64_t sum = 0;
+  out = {};
+  for (const auto& cpu : cpus) {
+    sum += cpu.current_mhz;
+    out.max_mhz = std::max<std::uint64_t>(out.max_mhz, cpu.max_mhz);
+  }
+  out.mean_mhz = sum / cpus.size();
+  return out.mean_mhz != 0;
+}
+bool system_cpu_times(std::uint64_t& busy_ns, std::uint64_t& total_ns) {
+  FILETIME idle, kernel, user;
+  if (!GetSystemTimes(&idle, &kernel, &user)) return false;
+  const auto ticks = [](FILETIME t) { return std::uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime; };
+  total_ns = (ticks(kernel) + ticks(user)) * 100;  // kernel time includes idle time
+  busy_ns = total_ns - std::min(total_ns, ticks(idle) * 100);
+  return true;
+}
 bool process_memory(ProcessMemory& out) {
   // PSAPI_WORKING_SET_INFORMATION/PSAPI_WORKING_SET_BLOCK (psapi.h).
   // ShareCount is capped at 7 by Windows; proportional shared residency is

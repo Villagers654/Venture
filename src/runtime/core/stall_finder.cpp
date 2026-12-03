@@ -357,6 +357,9 @@ struct Finder::Impl {
     for (const auto& t : latest.threads)
       for (const auto& p : t.polls) {
         if (latest.at_ns - p.since_ns < 100 * kMs) continue;
+        // Checks from before the fence's latest submission were of an earlier
+        // use of the same (reset and resubmitted) fence, not of this one.
+        if (const auto f = stall_watch::fence(p.fence); f.known && f.submitted_ns > p.since_ns) continue;
         const auto name = thread_name(t.os_tid, t.guest_tid, guest_names);
         std::uint64_t checks = p.checks;
         bool still = false;

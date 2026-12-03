@@ -20,6 +20,7 @@
 #include "core/av_telemetry.h"
 #include "core/profile.h"
 #include "core/session_timeline.h"
+#include "core/frame_path.h"
 #include "core/thread.h"
 #include "core/wait.h"
 #include "gfx/gpu_device.h"
@@ -77,6 +78,10 @@ void host_wait(std::int64_t) {}
 void frame_phases(std::int64_t, std::int64_t, std::int64_t) {}
 void eye_rect(std::int32_t, std::int32_t) {}
 }  // namespace session_timeline
+
+namespace frame_path {
+void frame_ended(std::int32_t, std::int64_t, std::int64_t) {}
+}  // namespace frame_path
 
 namespace vulkan {
 ScopedHostWait::ScopedHostWait(const char*) {}

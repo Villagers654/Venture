@@ -116,6 +116,10 @@ void run() {
   std::map<std::string, std::uint64_t> previous_gpu;  // GPU engine running time at the last sample
   std::vector<platform::GpuEngineTime> engines;
   auto work = read_work();
+  platform::ProcessActivity activity{};
+  bool have_activity = platform::process_activity(activity);
+  std::uint64_t machine_busy = 0, machine_total = 0;
+  bool have_machine = platform::system_cpu_times(machine_busy, machine_total);
   for (;;) {
     std::this_thread::sleep_for(kInterval);
     const auto now = clock::now();
@@ -180,6 +184,28 @@ void run() {
         s.gpu_celsius = clock.celsius;
       }
       previous_gpu = std::move(current_gpu);
+    }
+    if (platform::ProcessActivity now_activity; platform::process_activity(now_activity)) {
+      if (have_activity) {
+        if (now_activity.faults >= activity.faults) s.faults = std::int64_t(now_activity.faults - activity.faults);
+        if (now_activity.hard_faults >= 0 && activity.hard_faults >= 0 && now_activity.hard_faults >= activity.hard_faults)
+          s.hard_faults = now_activity.hard_faults - activity.hard_faults;
+        if (now_activity.read_bytes >= activity.read_bytes) s.read_bytes = std::int64_t(now_activity.read_bytes - activity.read_bytes);
+      }
+      activity = now_activity;
+      have_activity = true;
+    }
+    if (std::uint64_t busy = 0, all = 0; platform::system_cpu_times(busy, all)) {
+      if (have_machine && all > machine_total && busy >= machine_busy)
+        s.machine_cpu_percent = double(busy - machine_busy) / double(all - machine_total) * 100;
+      machine_busy = busy;
+      machine_total = all;
+      have_machine = true;
+    }
+    if (platform::CpuClock cpu; platform::cpu_clock(cpu)) {
+      s.cpu_mhz = cpu.mean_mhz;
+      s.cpu_max_mhz = cpu.max_mhz;
+      s.cpu_celsius = cpu.celsius;
     }
     platform::CommitCharge commit;
     if (platform::commit_charge(commit)) s.private_bytes = commit.process;
@@ -293,6 +319,12 @@ std::string format(const Sample& s) {
   if (s.recommended_width > 0) out += std::format(" rec={}x{}", s.recommended_width, s.recommended_height);
   if (s.gpu_mhz) out += s.gpu_max_mhz ? std::format(" gpu_mhz={}/{}", s.gpu_mhz, s.gpu_max_mhz) : std::format(" gpu_mhz={}", s.gpu_mhz);
   if (s.gpu_celsius > 0) out += std::format(" gpu_c={:.0f}", s.gpu_celsius);
+  if (s.faults >= 0) out += std::format(" faults={}", s.faults);
+  if (s.hard_faults >= 0) out += std::format(" hard_faults={}", s.hard_faults);
+  if (s.read_bytes >= 0) out += std::format(" read_mib={:.1f}", double(s.read_bytes) / MiB);
+  if (s.machine_cpu_percent >= 0) out += std::format(" machine_cpu={:.0f}%", s.machine_cpu_percent);
+  if (s.cpu_mhz) out += s.cpu_max_mhz ? std::format(" cpu_mhz={}/{}", s.cpu_mhz, s.cpu_max_mhz) : std::format(" cpu_mhz={}", s.cpu_mhz);
+  if (s.cpu_celsius > 0) out += std::format(" cpu_c={:.0f}", s.cpu_celsius);
   if (s.private_bytes) out += std::format(" private_mib={}", s.private_bytes / MiB);
   if (s.gpu_budget) out += std::format(" gpu_mib={}/{}", s.gpu_used / MiB, s.gpu_budget / MiB);
   if (const auto& w = s.work; w.valid)

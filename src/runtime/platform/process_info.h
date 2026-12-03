@@ -34,6 +34,16 @@ struct ProcessActivity {
   std::int64_t hard_faults = -1;
 };
 bool process_activity(ProcessActivity& out);
+// The host CPU's clock now: the mean of its logical CPUs' current clocks and the
+// highest rated maximum, and the hottest CPU temperature sensor; 0 unknown.
+// Windows: CallNtPowerInformation(ProcessorInformation), no temperature; Linux:
+// cpufreq scaling_cur_freq and cpuinfo_max_freq, and the thermal zones whose type
+// names a CPU. A CPU that clocks down or heats up over a session shows here.
+struct CpuClock { std::uint64_t mean_mhz = 0, max_mhz = 0; double celsius = 0; };
+bool cpu_clock(CpuClock& out);
+// The whole machine's CPU time, busy and in all, summed over its logical CPUs:
+// other processes competing with the game show as busy time that is not its own.
+bool system_cpu_times(std::uint64_t& busy_ns, std::uint64_t& total_ns);
 // Cumulative time each GPU engine has spent running this process's work, as the OS
 // accounts it: Windows "GPU Engine" Running Time (Task Manager's per-process GPU
 // usage); Linux DRM fdinfo drm-engine-* (amdgpu, i915, xe, panfrost, ...). Keyed by

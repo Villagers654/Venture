@@ -217,6 +217,15 @@ void fence_checked(std::uint64_t fence, bool signalled) noexcept {
         p.checks.store(0, relaxed);
         return;
       }
+      // Checked before its latest submission: a reused fence the thread found
+      // unsignalled once in an earlier run (since reset without a signalled
+      // check here). That run is over; this check starts a new one.
+      if (const auto f = stall_watch::fence(fence); f.known && f.submitted_ns > p.since.load(relaxed)) {
+        p.since.store(now_ns(), relaxed);
+        p.checks.store(1, relaxed);
+        p.used = s->checks;
+        return;
+      }
       p.checks.store(p.checks.load(relaxed) + 1, relaxed);
       p.used = s->checks;
       return;

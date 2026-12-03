@@ -11,6 +11,7 @@
 #include <xmmintrin.h>
 #endif
 #include "core/profile.h"
+#include "core/hot_spots.h"
 #include "core/invalidation_stats.h"
 #include "core/xr_call_trace.h"
 #include "core/thread_api.h"
@@ -131,6 +132,7 @@ GuestThread::GuestThread(std::int32_t tid)
   RegistryLock lock(registry_mutex); resources.emplace(this, Resources{});
 }
 GuestThread::~GuestThread() {
+  hot_spots::detach(*this);
   process_image::thread_detached(*this);
   if (current_thread == this && cpu_) {
     try { finish_guest_thread(*this); }
@@ -139,6 +141,7 @@ GuestThread::~GuestThread() {
   }
   frame_cpu::detach(tid_);
   profile::detach(*this);
+  hot_spots::detach(*this);
   RegistryLock lock(registry_mutex);
   if (mutex_owner_index_) mutex_owner_indices.reset(mutex_owner_index_);
   clear_tid(*this);
@@ -205,6 +208,7 @@ void GuestThread::attach_locked() {
   live_threads.emplace(tid_, this);
   frame_cpu::attach(tid_);
   profile::attach(*this);
+  hot_spots::attach(*this);
   hle::census_guest_threads(live_threads.size());
 }
 GuestThread::ConditionWaitCleanup::~ConditionWaitCleanup() {
@@ -231,6 +235,7 @@ void GuestThread::detach_from_current_host_thread() {
     if (current_thread != this) throw std::runtime_error("guest detach on wrong host thread");
     frame_cpu::detach(tid_);
     profile::detach(*this);
+    hot_spots::detach(*this);
     live_threads.erase(tid_);
     platform::unbind_thread_priority(tid_);
     current_thread = resources.at(this).previous;

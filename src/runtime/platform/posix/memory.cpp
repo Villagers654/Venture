@@ -2,6 +2,7 @@
 #include "platform/process_info.h"
 #include "core/address_space.h"
 #include "core/error.h"
+#include <cctype>
 #include <cerrno>
 #include <dirent.h>
 #include <sys/mman.h>
@@ -246,6 +247,58 @@ bool process_activity(ProcessActivity& out) {
   std::ifstream io("/proc/self/io");
   for (std::string line; std::getline(io, line);)
     if (line.starts_with("rchar: ")) { out.read_bytes = std::strtoull(line.c_str() + 7, nullptr, 10); break; }
+  return true;
+}
+bool cpu_clock(CpuClock& out) {
+  out = {};
+  std::uint64_t sum = 0, count = 0;
+  const auto read_number = [](const std::string& path, double& value) {
+    std::ifstream in(path);
+    return bool(in >> value);
+  };
+  for (unsigned cpu = 0; cpu < 1024; ++cpu) {
+    const auto base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/";
+    double khz = 0;
+    if (!read_number(base + "scaling_cur_freq", khz)) {
+      if (access(("/sys/devices/system/cpu/cpu" + std::to_string(cpu)).c_str(), F_OK)) break;
+      continue;  // offline or no cpufreq
+    }
+    sum += std::uint64_t(khz / 1000);
+    ++count;
+    if (double max = 0; read_number(base + "cpuinfo_max_freq", max)) out.max_mhz = std::max(out.max_mhz, std::uint64_t(max / 1000));
+  }
+  if (count) out.mean_mhz = sum / count;
+  if (DIR* zones = opendir("/sys/class/thermal")) {
+    while (const dirent* entry = readdir(zones)) {
+      const std::string name = entry->d_name;
+      if (!name.starts_with("thermal_zone")) continue;
+      std::ifstream type_file("/sys/class/thermal/" + name + "/type");
+      std::string type;
+      std::getline(type_file, type);
+      for (auto& c : type) c = char(std::tolower(static_cast<unsigned char>(c)));
+      if (type.find("cpu") == std::string::npos && type.find("x86_pkg") == std::string::npos) continue;
+      if (double milli = 0; read_number("/sys/class/thermal/" + name + "/temp", milli) && milli > 0 && milli < 200'000)
+        out.celsius = std::max(out.celsius, milli / 1000);
+    }
+    closedir(zones);
+  }
+  return out.mean_mhz || out.celsius > 0;
+}
+bool system_cpu_times(std::uint64_t& busy_ns, std::uint64_t& total_ns) {
+  std::ifstream in("/proc/stat");
+  std::string label;
+  if (!(in >> label) || label != "cpu") return false;
+  std::uint64_t values[8]{}, total = 0;
+  for (auto& v : values) {
+    if (!(in >> v)) break;
+    total += v;
+  }
+  const auto idle = values[3] + values[4];  // idle, iowait
+  const long hz = sysconf(_SC_CLK_TCK);
+  if (hz <= 0) return false;
+  const auto ns = 1'000'000'000ull / std::uint64_t(hz);
+  total_ns = total * ns;
+  busy_ns = (total - std::min(total, idle)) * ns;
   return true;
 }
 bool process_resident_memory(ProcessResidentMemory& out) {

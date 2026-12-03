@@ -4,6 +4,7 @@
 #include "core/syscall_runtime.h"
 #include "core/signals.h"
 #include "common/log.h"
+#include <algorithm>
 #include <array>
 #include <set>
 
@@ -90,6 +91,9 @@ struct KernelAction {
 std::int64_t syscall_fn(CallContext& c, std::uint64_t number, VarArgs args) {
   std::uint64_t a[6];
   for (auto& v : a) v = args.next<std::uint64_t>();
+  c.thread().syscall_detail.store(std::uint32_t(std::min<std::uint64_t>(number, 0xfffe) + 1) |
+                                      (number == 98 ? (std::uint32_t(a[1] & 127) + 1) << 16 : 0),
+                                  std::memory_order_relaxed);
   return result(syscall_impl(c.thread(), number, a));
 }
 bool try_syscall(CallContext& c) {

@@ -6,6 +6,7 @@
 #include "hle/vrapi/vrapi.h"
 #include "xr/session.h"
 #include "xr/stats_overlay.h"
+#include "xr/trial_timer.h"
 #include "xr_images_fixture.h"
 #include <doctest/doctest.h>
 #include <array>
@@ -153,4 +154,52 @@ TEST_CASE("The overlay is drawn over a VrApi game only while it is on, and comes
   CHECK(ventureMockXrStats().live_swapchains == baseline);
   VrApiGame again;
   REQUIRE(again.frames_until_overlay());
+}
+
+TEST_CASE("A notice takes the overlay's place, with the overlay off too, until it is cleared") {
+  const auto pixels = so::paint_notice("Free trial - 5 minutes left", "Buy it on the Meta Horizon Store.");
+  REQUIRE(pixels.size() == std::size_t(so::panel_width) * so::panel_height);
+  constexpr std::uint32_t amber = 0xffffbf3fu, label = 0xffd8d8d8u;
+  CHECK(at(pixels, 5, 2) == 0);
+  CHECK(any_opaque(pixels, 0, 6, 960, 8, amber));     // its rules
+  CHECK(any_opaque(pixels, 200, 16, 760, 37, amber)); // the title, centred
+  CHECK_FALSE(any_opaque(pixels, 0, 16, 150, 37, amber));
+  CHECK(any_opaque(pixels, 250, 48, 710, 62, label)); // the detail
+  Shown off(false);
+  so::show_notice("Free trial ended", "Buy it on the Meta Horizon Store.");
+  CHECK(so::enabled());
+  {
+    VrApiGame game;
+    REQUIRE(game.frames_until_overlay());
+  }
+  so::clear_notice();
+  CHECK_FALSE(so::enabled());
+}
+
+TEST_CASE("A free trial counts only time the game is shown, warns at five minutes and one, and ends") {
+  venture::xr::trial::Clock clock;
+  clock.allowed_ms = 10 * 60 * 1000;
+  using Event = venture::xr::trial::Clock::Event;
+  // Hidden time (the launcher, the host's menu) is not counted.
+  CHECK(clock.tick(60'000, false, 1000) == Event::none);
+  CHECK(clock.record.played_ms == 0);
+  CHECK(clock.record.started == 0);
+  CHECK(clock.tick(1000, true, 1001) == Event::none);
+  CHECK(clock.record.started == 1001);
+  CHECK(clock.tick(298'999, true, 1300) == Event::none);
+  CHECK(clock.seconds_left() == 301);
+  CHECK(clock.tick(1, true, 1300) == Event::warning);  // five minutes left
+  CHECK(clock.tick(1000, true, 1301) == Event::none);
+  CHECK(clock.tick(239'000, true, 1540) == Event::warning);  // one minute left
+  CHECK(clock.tick(1000, true, 1541) == Event::none);
+  CHECK(clock.record.started == 1001);
+  CHECK(clock.tick(59'000, true, 1600) == Event::ended);
+  CHECK(clock.seconds_left() == 0);
+  // A launch with less than a minute left warns once at once.
+  venture::xr::trial::Clock late;
+  late.allowed_ms = 10 * 60 * 1000;
+  late.record = {500, 10 * 60 * 1000 - 30'000};
+  CHECK(late.tick(1000, true, 1000) == Event::warning);
+  CHECK(late.tick(1000, true, 1001) == Event::none);
+  CHECK(late.record.started == 500);
 }

@@ -6,6 +6,8 @@
 #include "launcher/updater.h"
 #include "common/library/library.h"
 #include "common/library/save_import.h"
+#include "common/library/trial.h"
+#include "common/meta/accounts.h"
 #include "common/download/manager.h"
 #include "launcher/options.h"
 #include "http_loopback.h"
@@ -443,6 +445,104 @@ TEST_CASE("a library Meta keeps failing is listed a page at a time from the head
   CHECK(snapshot.games[0].owned);
   CHECK(snapshot.games[1].system);
   CHECK(snapshot.games[2].id == "345678");
+}
+
+TEST_CASE("free trials come from the headset's library and end as a Quest ends them") {
+  // The library query has no trial grants; the headset's lists them with each
+  // app's allowed play time.
+  unsigned headset_queries = 0;
+  meta::Store store("fixture", {}, [&](std::string_view url, const http::Fields& fields) -> Json {
+    std::map<std::string, std::string> f(fields.begin(), fields.end());
+    if (http::parse_url(url).path == "/me") return Json{{"id", "777777"}, {"alias", "fixture"}};
+    if (f["doc_id"] == "4850747515044496")
+      return library_response(Json::array({Json{{"item", title("123456")}}, Json{{"item", title("234567")}}}));
+    CHECK(f["client_doc_id"] == "412097616712440770934752951129");
+    CHECK(parse_json(f["variables"])["fetchAchievementBasedTrialInfo"] == true);
+    ++headset_queries;
+    auto node = [](std::string id, Json extra, Json item_extra) {
+      Json item{{"id", id}, {"display_name", "Game " + id}, {"platform", "ANDROID_6DOF"},
+                {"package_name", "com.example.g" + id}};
+      item.update(item_extra);
+      Json n{{"item", item}};
+      n.update(extra);
+      return Json{{"node", n}};
+    };
+    Json edges = Json::array({node("123456", {{"grant_reason", "TRIAL_OFFER"}, {"expiration_time", 1900000000}},
+                                   {{"allowed_play_time", 1800}}),
+                              node("234567", {{"grant_reason", "PAID_OFFER"}}, Json::object())});
+    return Json{{"data",
+                 {{"entitlements",
+                   {{"active_android_entitlements",
+                     {{"edges", edges}, {"page_info", {{"has_next_page", false}}}}}}}}}};
+  });
+  auto snapshot = store.library();
+  CHECK(headset_queries == 1);
+  CHECK(snapshot.trials_known);
+  REQUIRE(snapshot.games.size() == 2);
+  const auto trial = std::ranges::find(snapshot.games, std::string("123456"), &meta::Game::id);
+  const auto bought = std::ranges::find(snapshot.games, std::string("234567"), &meta::Game::id);
+  REQUIRE(trial != snapshot.games.end());
+  REQUIRE(bought != snapshot.games.end());
+  CHECK(trial->trial_seconds == 1800);
+  CHECK(trial->trial_expires == 1900000000);
+  CHECK(bought->trial_seconds == 0);
+
+  // library.json keeps them, and a listing without trial grants keeps the known ones.
+  Directory d;
+  std::vector<meta::Game> games;
+  library::merge(games, snapshot, "777777");
+  library::save(d.root / "library.json", games);
+  games = library::load(d.root / "library.json");
+  auto saved = std::ranges::find(games, std::string("123456"), &meta::Game::id);
+  REQUIRE(saved != games.end());
+  CHECK(saved->trial_seconds == 1800);
+  auto unknown = snapshot;
+  for (auto& g : unknown.games) g.trial_seconds = 0, g.trial_expires = 0;
+  unknown.trials_known = false;
+  library::merge(games, unknown, "777777");
+  CHECK(std::ranges::find(games, std::string("123456"), &meta::Game::id)->trial_seconds == 1800);
+  // Bought since: Meta lists it without a trial.
+  unknown.trials_known = true;
+  library::merge(games, unknown, "777777");
+  CHECK(std::ranges::find(games, std::string("123456"), &meta::Game::id)->trial_seconds == 0);
+
+  // A purchase on another account is played before a trial.
+  meta::AccountIndex accounts;
+  accounts.accounts = {meta::Account{}, meta::Account{}};
+  accounts.accounts[0].key = "aaaaaaaaaaaa";
+  accounts.accounts[0].account_id = "111";
+  accounts.accounts[1].key = "bbbbbbbbbbbb";
+  accounts.accounts[1].account_id = "222";
+  auto held = meta::card(title("123456"));
+  held.owned = true;
+  held.ownership_account = "111";
+  held.trial_seconds = 1800;
+  auto purchase = held;
+  purchase.ownership_account = "222";
+  purchase.trial_seconds = 0;
+  CHECK(library::owning_accounts({held, purchase}, accounts, "123456") ==
+        std::vector<std::string>{"bbbbbbbbbbbb", "aaaaaaaaaaaa"});
+
+  // The trial ends with its play time, 30 days after its first launch, or with Meta's grant.
+  const std::uint64_t now = 1800000000;
+  CHECK_FALSE(library::trial_status(purchase, {}, now).trial);
+  auto fresh = library::trial_status(held, {}, now);
+  CHECK(fresh.trial);
+  CHECK_FALSE(fresh.ended);
+  CHECK(fresh.seconds_left == 1800);
+  CHECK(library::trial_status(held, {now - 60, 1799001}, now).seconds_left == 1);
+  CHECK(library::trial_status(held, {now - 60, 1800000}, now).ended);
+  CHECK(library::trial_status(held, {now - library::kTrialWindowSeconds, 0}, now).ended);
+  held.trial_expires = now;
+  CHECK(library::trial_status(held, {}, now).ended);
+
+  const auto file = library::trial_file(d.root, "aaaaaaaaaaaa", "123456");
+  CHECK(library::read_trial(file).started == 0);
+  library::write_trial(file, {now, 4242});
+  CHECK(library::read_trial(file).played_ms == 4242);
+  CHECK(library::read_trial(file).started == now);
+  CHECK_THROWS(library::trial_file(d.root, "../escape", "123456"));
+  CHECK_THROWS(library::trial_file(d.root, "aaaaaaaaaaaa", "../1"));
 }
 
 TEST_CASE("plans reject collisions with manifests and partial files") {

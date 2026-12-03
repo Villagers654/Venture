@@ -45,6 +45,14 @@ std::string bytes(uint64_t n) {
   return trf("{0} KB", n / 1024);
 }
 
+// A free trial's play time left, or that it ended.
+std::string trial_label(const library::TrialStatus &t) {
+  // i18n: Library status of a game the account holds only a free trial of, once its play time is used up.
+  if (t.ended) return tr("Free trial ended");
+  // i18n: Library status of a game the account holds only a free trial of; {0} is the minutes of play left.
+  return trf("Free trial \xC2\xB7 {0} min left", (t.seconds_left + 59) / 60);
+}
+
 // Remaining time the way the Quest store words it: "12 min left".
 std::string time_left(uint64_t seconds) {
   // i18n: Time left of a download.
@@ -1021,6 +1029,8 @@ void App::draw_library() {
         status = installed(g.id, false) ? tr("Partly downloaded") : tr("Not installed");
       else if (update)
         status = tr("Update available"), status_col = color::accent_text;
+      else if (const auto t = g.trial_seconds ? trial(g.id) : library::TrialStatus{}; t.trial)
+        status = trial_label(t), status_col = t.ended ? color::warning : color::accent_text;
       else
         status = g.publisher;
       if (is_hidden) {
@@ -1203,6 +1213,13 @@ void App::draw_game_page() {
     if (update) {
       ImGui::SameLine(0, s(6));
       badge(tr("Update available"), color::accent_text, color::accent_wash, icons::update);
+    }
+    if (const auto t = g.trial_seconds ? trial(g.id) : library::TrialStatus{}; t.trial) {
+      ImGui::SameLine(0, s(6));
+      if (t.ended)
+        badge(trial_label(t), color::warning, color::alpha(color::warning, 0.14f));
+      else
+        badge(trial_label(t), color::accent_text, color::accent_wash);
     }
     if (hidden(g.id)) {
       ImGui::SameLine(0, s(6));

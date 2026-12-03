@@ -3406,3 +3406,13 @@ msgid "{0} installed"
 msgid_plural "{0} installed"
 msgstr[0] "{0} installé"
 msgstr[1] "{0} installés"
+
+msgid "The free trial of this game has ended. Buy it on the Meta Horizon Store to keep playing; your progress is kept."
+msgstr "L'essai gratuit de ce jeu est terminé. Achetez-le sur la boutique Meta Horizon pour continuer à jouer ; votre progression est conservée."
+
+msgid "Free trial ended"
+msgstr "Essai gratuit terminé"
+
+#, python-brace-format
+msgid "Free trial · {0} min left"
+msgstr "Essai gratuit · {0} min restantes"

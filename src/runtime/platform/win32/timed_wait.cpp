@@ -56,8 +56,6 @@ int failure(const char* operation, DWORD error) {
 }
 }
 struct TimedWait::State {
-  std::condition_variable cv;
-  bool using_cv = false; // Protected by the caller's predicate mutex.
   bool yielding = false;  // Protected by the caller's predicate mutex.
   std::atomic<bool> yield_notified{false};
   HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -90,15 +88,13 @@ int TimedWait::wait_until(std::unique_lock<std::mutex>& lock, std::int64_t deadl
   const auto now = now_ns();
   if (deadline <= now) return -err::kETIMEDOUT;
   const auto remaining = deadline - now;
-  // Keep the low-latency condition-variable notification path for waits with
-  // a whole millisecond to spare. Its non-predicate overload returns after one
-  // native wait, so a rounded-down timeout comes back here for the precise tail
-  // instead of looping through libc++'s zero-millisecond timeout path.
-  state_->using_cv = remaining >= 2'000'000;
-  if (state_->using_cv) {
-    const auto end = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(deadline));
-    return state_->cv.wait_until(lock, end) == std::cv_status::timeout ? -err::kETIMEDOUT : 0;
-  }
+  // Every timed wait takes the high-resolution timer, never a condition
+  // variable's millisecond timeout: Windows 11 rounds that to the process's own
+  // timer resolution, 15.6 ms unless the process raised it, whatever the system
+  // timer runs at. A 2 ms wait came back 13 ms late and a 5 ms wait 10 ms late,
+  // where the timer is under 0.6 ms late (H3VR2's timed waits were 5.8 ms late
+  // on average, up to 15 ms, hundreds of times a second). A notification sets
+  // the event and wakes the wait at once.
   if (remaining <= (notifiable ? futex_tail_ns : tail_ns)) {
     state_->yielding = true;
     state_->yield_notified.store(false, std::memory_order_relaxed);
@@ -127,7 +123,6 @@ int TimedWait::wait_until(std::unique_lock<std::mutex>& lock, std::int64_t deadl
   return failure("WaitForMultipleObjects unexpected result", result);
 }
 void TimedWait::notify() {
-  if (state_->using_cv) { state_->cv.notify_one(); return; }
   if (state_->yielding) { state_->yield_notified.store(true, std::memory_order_release); return; }
   if (!state_->error && !SetEvent(state_->event)) failure("SetEvent", GetLastError());
 }

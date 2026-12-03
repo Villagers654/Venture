@@ -1,3 +1,4 @@
+#include "xr/trial_timer.h"
 #include "xr/eye_scale.h"
 #include "xr/panel_window.h"
 #include "xr/system_keyboard.h"
@@ -763,6 +764,8 @@ int main(int argc, char** argv) {
     if (!boot_native) {
       // Headroom watch for the game's lifetime: caches give memory back before allocations fail.
       venture::memory_pressure::start();
+      // A free trial's play time; its end stops the game through the supervisor.
+      venture::xr::trial::start(runtime_worker ? parent_pid : 0);
       // A restart must not reset the launch's time limit. Account for worker
       // startup before the Android lifecycle monitor begins.
       if (runtime_worker && run_seconds > 0) run_seconds = std::max(0.001, run_seconds -

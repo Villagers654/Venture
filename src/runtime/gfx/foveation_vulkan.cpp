@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -45,6 +46,13 @@ constexpr VkImageLayout kDensityLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OP
 constexpr std::uint32_t kDensityTexel = 32;
 
 std::atomic<int> host_eye_tracking{-1};  // -1: ask xr/eye_gaze.h
+// A minute's passes and frames for the "Foveation: last minute" line, so a
+// report shows what was foveated: every render pass and dynamic rendering
+// begun, those reading a density map or shading-rate image (the game's own
+// that Venture fills, or Venture's), and the frames whose pattern followed
+// the gaze.
+std::atomic<std::uint64_t> passes_begun{0}, passes_foveated{0}, pattern_frames{0}, gaze_frames{0};
+std::atomic<std::int64_t> stats_logged_ns{0};
 
 Mode configured_mode() {
   static const Mode mode = [] {
@@ -1145,6 +1153,9 @@ void VKAPI_CALL begin_render_pass(VkCommandBuffer command, const VkRenderPassBeg
   {
     std::lock_guard lock(d->mutex);
     density = reads_host_density(*d, info->renderPass);
+    passes_begun.fetch_add(1, std::memory_order_relaxed);
+    if (d->passes.contains(info->renderPass) || d->density_passes.contains(info->renderPass))
+      passes_foveated.fetch_add(1, std::memory_order_relaxed);
   }
   if (density) density_pass_begins(*d, command);
   d->vkCmdBeginRenderPass(command, added ? &copy : info, contents);
@@ -1181,6 +1192,9 @@ void VKAPI_CALL begin_render_pass2(VkCommandBuffer command, const VkRenderPassBe
   {
     std::lock_guard lock(d->mutex);
     density = reads_host_density(*d, info->renderPass);
+    passes_begun.fetch_add(1, std::memory_order_relaxed);
+    if (d->passes.contains(info->renderPass) || d->density_passes.contains(info->renderPass))
+      passes_foveated.fetch_add(1, std::memory_order_relaxed);
   }
   if (density) density_pass_begins(*d, command);
   d->vkCmdBeginRenderPass2(command, added ? &copy : info, sub);
@@ -1190,6 +1204,7 @@ void VKAPI_CALL begin_render_pass2(VkCommandBuffer command, const VkRenderPassBe
 // depth gets a density map (patch_pipelines flags the pipelines it may use),
 // unless it brings a density map or shading-rate image of its own.
 void begin_density_rendering(Device& d, VkCommandBuffer command, const VkRenderingInfo* info) {
+  passes_begun.fetch_add(1, std::memory_order_relaxed);
   VkRenderingFragmentDensityMapAttachmentInfoEXT density{
       VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT};
   VkRenderingInfo copy = *info;
@@ -1198,6 +1213,7 @@ void begin_density_rendering(Device& d, VkCommandBuffer command, const VkRenderi
     own |= p->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR ||
            p->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT;
   const bool drawn = info->colorAttachmentCount && info->pDepthAttachment && info->pDepthAttachment->imageView;
+  if (own) passes_foveated.fetch_add(1, std::memory_order_relaxed);
   if (!own && drawn) {
     std::lock_guard lock(d.mutex);
     std::vector<VkImageView> views;
@@ -1217,6 +1233,7 @@ void begin_density_rendering(Device& d, VkCommandBuffer command, const VkRenderi
       view = scene_map_view(d, w, h, false);
       if (view) note_pass(d, false, width, height, "dynamic rendering");
     }
+    if (view) passes_foveated.fetch_add(1, std::memory_order_relaxed);
     if (!view) view = full_rate_view(d, w, h, 1);
     if (view) {
       density.imageView = view;
@@ -1233,6 +1250,7 @@ void VKAPI_CALL begin_rendering(VkCommandBuffer command, const VkRenderingInfo* 
   const auto d = find(command);
   if (!d) return fallback<PFN_vkCmdBeginRendering>("vkCmdBeginRendering")(command, info);
   if (d->inject) return begin_density_rendering(*d, command, info);
+  passes_begun.fetch_add(1, std::memory_order_relaxed);
   VkRenderingFragmentShadingRateAttachmentInfoKHR rate{
       VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR};
   VkRenderingInfo copy;
@@ -1273,6 +1291,7 @@ void VKAPI_CALL begin_rendering(VkCommandBuffer command, const VkRenderingInfo* 
   }
   // Pending uploads (a map created just now among them) go first. Nothing may
   // come between a suspended render pass instance and its resumption.
+  if (rate.imageView || uses_density(copy.pNext)) passes_foveated.fetch_add(1, std::memory_order_relaxed);
   if (!(info->flags & VK_RENDERING_RESUMING_BIT)) record_pending(*d, command);
   if (d->host_density && d->native_density && uses_density(info->pNext)) density_pass_begins(*d, command);
   d->vkCmdBeginRendering(command, &copy);
@@ -1746,7 +1765,21 @@ namespace {
 // Eye-tracked regions only while the gaze is known; without it (tracking
 // lost, a blink held too long) the wider fixed regions, as Quest does.
 Pattern frame_pattern(Level requested, float vertical_offset_degrees, bool gaze) {
-  return {effective_level(requested), eye_tracked() && gaze, vertical_offset_degrees};
+  const bool tracked = eye_tracked() && gaze;
+  Pattern pattern{effective_level(requested, tracked), tracked, vertical_offset_degrees};
+  pattern_frames.fetch_add(1, std::memory_order_relaxed);
+  if (pattern.eye_tracked) gaze_frames.fetch_add(1, std::memory_order_relaxed);
+  const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count();
+  auto logged = stats_logged_ns.load(std::memory_order_relaxed);
+  if (!logged) stats_logged_ns.compare_exchange_strong(logged, now);
+  else if (now - logged >= 60'000'000'000 && stats_logged_ns.compare_exchange_strong(logged, now)) {
+    const auto begun = passes_begun.exchange(0), foveated = passes_foveated.exchange(0);
+    const auto frames = pattern_frames.exchange(0), gazed = gaze_frames.exchange(0);
+    log::info("gfx", "Foveation: last minute {} passes begun, {} foveated; level {}, {:.0f}% of pattern updates "
+              "eye-tracked", begun, foveated, int(pattern.level), frames ? 100.0 * double(gazed) / double(frames) : 0.0);
+  }
+  return pattern;
 }
 // What a map is filled from. Centres go in quarter-degree steps (gaze
 // trackers are accurate to about a degree): a map refills when the gaze moves

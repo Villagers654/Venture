@@ -521,10 +521,9 @@ void facts_section(std::string &out, const fs::path &file) {
 // The runtime's once-a-minute "[timeline]" lines from the whole log, which log_section
 // cuts in the middle: a slowdown that starts half an hour in shows when it began and
 // what changed with it. A long session keeps 120 lines spread evenly, first and last.
-void timeline_section(std::string &out, const fs::path &file) {
+void minute_lines_section(std::string &out, const fs::path &file, std::string_view marker, std::string_view title) {
   // Two passes, counting then taking the chosen lines, so that memory stays at
   // the 120 lines shown however long the session was.
-  constexpr std::string_view marker = " [timeline] ";
   std::size_t total = 0;
   {
     std::ifstream in(file, std::ios::binary);
@@ -534,7 +533,7 @@ void timeline_section(std::string &out, const fs::path &file) {
   }
   if (!total) return;
   constexpr std::size_t kKeep = 120;
-  out += std::format("\n=== Session timeline ({} minutes{}) ===\n", total,
+  out += std::format("\n=== {} ({} minutes{}) ===\n", title, total,
                      total > kKeep ? std::format(", {} shown", kKeep) : std::string());
   std::ifstream in(file, std::ios::binary);
   std::size_t index = 0, shown = 0;
@@ -544,6 +543,149 @@ void timeline_section(std::string &out, const fs::path &file) {
     if (index++ != wanted) continue;
     out += line.substr(0, 1024) + "\n";
     ++shown;
+  }
+}
+
+void timeline_section(std::string &out, const fs::path &file) {
+  minute_lines_section(out, file, " [timeline] ", "Session timeline");
+}
+// The once-a-minute "[gpu]" lines (core/gpu_frames.h): the GPU time of each
+// minute's frames against the display period, and what foveation covered.
+void gpu_section(std::string &out, const fs::path &file) {
+  minute_lines_section(out, file, " [gpu] ", "GPU time per frame");
+  minute_lines_section(out, file, " Foveation: last minute ", "Foveation coverage");
+}
+
+// The runtime's once-a-minute "[frame-path]" lines (core/frame_path.h): what held up
+// each slow frame, summed over the whole session, costliest first.
+void frame_path_section(std::string &out, const fs::path &file) {
+  struct Path { std::uint64_t frames = 0; double over_ms = 0, worst_ms = 0; std::string worst; };
+  std::map<std::string, Path> paths;
+  std::uint64_t slow = 0, minutes = 0;
+  double slow_ms = 0;
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return;
+  static const std::regex total(R"( \[frame-path\] (\d+) slow frames, ([\d.]+) ms over)");
+  static const std::regex row(R"( \[frame-path\] #\d+ (\d+) frames, ([\d.]+) ms over, mean [\d.]+ ms: (.*) \| worst ([\d.]+) ms: (.*)$)");
+  for (std::string line; std::getline(in, line);) {
+    if (line.find(" [frame-path] ") == std::string::npos) continue;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::smatch m;
+    if (std::regex_search(line, m, row)) {
+      auto &p = paths[m[3].str().substr(0, 600)];
+      p.frames += std::stoull(m[1].str());
+      p.over_ms += std::stod(m[2].str());
+      if (const auto worst = std::stod(m[4].str()); worst > p.worst_ms) p.worst_ms = worst, p.worst = m[5].str().substr(0, 600);
+    } else if (std::regex_search(line, m, total)) {
+      ++minutes;
+      slow += std::stoull(m[1].str());
+      slow_ms += std::stod(m[2].str());
+    }
+  }
+  if (!minutes) return;
+  std::vector<std::pair<std::string, Path>> ranked(paths.begin(), paths.end());
+  std::ranges::sort(ranked, std::greater{}, [](const auto &p) { return p.second.over_ms; });
+  out += std::format("\n=== Slow frames: what held them up ({} slow frames in {} minutes, {:.0f} ms over their display periods) ===\n",
+                     slow, minutes, slow_ms);
+  for (std::size_t i = 0; i < ranked.size() && i < 12; ++i) {
+    const auto &[key, p] = ranked[i];
+    out += std::format("{:.0f} ms over in {} frames: {}\n  worst frame {:.1f} ms: {}\n", p.over_ms, p.frames, key,
+                       p.worst_ms, p.worst);
+  }
+}
+
+// The runtime's once-a-minute "[hot]" lines (core/hot_spots.h): where the busiest
+// guest threads ran, summed per thread over the whole session.
+void hot_spots_section(std::string &out, const fs::path &file) {
+  struct Thread {
+    std::uint64_t samples = 0, looks = 0, minutes = 0, efficiency_minutes = 0;
+    double efficiency = 0;  // sum of the minutes' percentages
+    std::map<std::string, std::uint64_t> places;
+    // Each minute's samples and places in order, for the early and late comparison.
+    std::vector<std::pair<std::uint64_t, std::map<std::string, std::uint64_t>>> by_minute;
+  };
+  std::map<std::string, Thread> threads;
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return;
+  static const std::regex line_re(R"( \[hot\] (.*) (\d+) samples \(\d+% of (\d+) looks running(?:, (\d+)% on efficiency cores)?\): (.*)$)");
+  static const std::regex place_re(R"((\d+) (.+))");
+  for (std::string line; std::getline(in, line);) {
+    if (line.find(" [hot] ") == std::string::npos) continue;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::smatch m;
+    if (!std::regex_search(line, m, line_re)) continue;
+    auto &t = threads[m[1].str()];
+    t.samples += std::stoull(m[2].str());
+    t.looks += std::stoull(m[3].str());
+    ++t.minutes;
+    if (m[4].matched) t.efficiency += std::stod(m[4].str()), ++t.efficiency_minutes;
+    if (t.by_minute.size() < 600) t.by_minute.emplace_back(std::stoull(m[2].str()), std::map<std::string, std::uint64_t>{});
+    const std::string places = m[5].str();
+    for (std::size_t at = 0; at < places.size();) {
+      auto end = places.find(", ", at);
+      if (end == std::string::npos) end = places.size();
+      const std::string item = places.substr(at, end - at);
+      at = end + 2;
+      std::smatch p;
+      if (item.ends_with(" elsewhere") || !std::regex_match(item, p, place_re)) continue;
+      if (t.places.size() < 4096 || t.places.contains(p[2].str())) t.places[p[2].str()] += std::stoull(p[1].str());
+      if (t.by_minute.size() < 600 && t.by_minute.back().second.size() < 256)
+        t.by_minute.back().second[p[2].str()] += std::stoull(p[1].str());
+    }
+  }
+  if (threads.empty()) return;
+  std::vector<std::pair<std::string, Thread>> ranked(threads.begin(), threads.end());
+  std::ranges::sort(ranked, std::greater{}, [](const auto &t) { return t.second.samples; });
+  out += "\n=== Where the busiest threads ran (CPU samples, 100 a second) ===\n";
+  for (std::size_t i = 0; i < ranked.size() && i < 6; ++i) {
+    const auto &[name, t] = ranked[i];
+    out += std::format("{}: {} samples in {} minutes, running {:.0f}% of the time it was sampled{}\n", name, t.samples,
+                       t.minutes, t.looks ? 100.0 * double(t.samples) / double(t.looks) : 0.0,
+                       t.efficiency_minutes ? std::format(", {:.0f}% of its running time on efficiency cores",
+                                                          t.efficiency / double(t.efficiency_minutes))
+                                            : std::string());
+    std::vector<std::pair<std::string, std::uint64_t>> places(t.places.begin(), t.places.end());
+    std::ranges::sort(places, std::greater{}, &std::pair<std::string, std::uint64_t>::second);
+    for (std::size_t j = 0; j < places.size() && j < 30; ++j)
+      out += std::format("  {:5.1f}% {}\n", t.samples ? 100.0 * double(places[j].second) / double(t.samples) : 0.0,
+                         places[j].first.substr(0, 300));
+  }
+  // A session that slows down: what each busy thread did more of late than early.
+  // Early skips the first two minutes it was sampled (loading); both spans are five
+  // of its minutes.
+  bool header = false;
+  for (std::size_t i = 0; i < ranked.size() && i < 4; ++i) {
+    const auto &[name, t] = ranked[i];
+    if (t.by_minute.size() < 14) continue;
+    const auto span = [&](std::size_t from, std::size_t to) {
+      std::pair<std::uint64_t, std::map<std::string, std::uint64_t>> sum;
+      for (std::size_t k = from; k < to; ++k) {
+        sum.first += t.by_minute[k].first;
+        for (const auto &[place, n] : t.by_minute[k].second) sum.second[place] += n;
+      }
+      return sum;
+    };
+    const auto early = span(2, 7), late = span(t.by_minute.size() - 5, t.by_minute.size());
+    if (!early.first || !late.first) continue;
+    if (!header) {
+      out += "\n=== Early versus late in the session (five sampled minutes each) ===\n";
+      header = true;
+    }
+    out += std::format("{}: {:.0f} running samples a minute early, {:.0f} late\n", name, early.first / 5.0,
+                       late.first / 5.0);
+    // Per-minute samples of each place, late minus early: the places that grew.
+    std::map<std::string, double> change;
+    for (const auto &[place, n] : late.second) change[place] += n / 5.0;
+    for (const auto &[place, n] : early.second) change[place] -= n / 5.0;
+    std::vector<std::pair<double, std::string>> grew;
+    for (const auto &[place, d] : change)
+      if (d >= 1) grew.emplace_back(d, place);
+    std::ranges::sort(grew, std::greater{});
+    for (std::size_t j = 0; j < grew.size() && j < 12; ++j) {
+      const auto e = early.second.contains(grew[j].second) ? early.second.at(grew[j].second) / 5.0 : 0.0;
+      out += std::format("  +{:.0f} a minute ({:.0f} -> {:.0f}) {}\n", grew[j].first, e, e + grew[j].first,
+                         grew[j].second.substr(0, 300));
+    }
   }
 }
 
@@ -1503,6 +1645,9 @@ fs::path write_debug_report(const DebugReport &request) {
     }
     facts_section(out, logs / (base + ".log"));
     timeline_section(out, logs / (base + ".log"));
+    gpu_section(out, logs / (base + ".log"));
+    frame_path_section(out, logs / (base + ".log"));
+    hot_spots_section(out, logs / (base + ".log"));
     stalls_section(out, logs / (base + ".log"));
     layers_section(out, logs / (base + ".log"));
     missing_classes_section(out, logs / (base + ".log"));

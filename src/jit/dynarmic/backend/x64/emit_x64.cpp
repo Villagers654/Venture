@@ -8,7 +8,10 @@
 
 #include "dynarmic/backend/x64/emit_x64.h"
 
+#include <algorithm>
 #include <iterator>
+#include <numeric>
+#include <vector>
 
 #include "common/assert.h"
 #include <boost/variant/detail/apply_visitor_binary.hpp>
@@ -54,6 +57,26 @@ std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescr
         return std::nullopt;
     }
     return iter->second;
+}
+
+// One pass over the blocks for all the addresses (a sampler's batch), sorted.
+void EmitX64::ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* locations, std::size_t count) const {
+    std::fill(locations, locations + count, std::uint64_t{0});
+    if (!count) {
+        return;
+    }
+    std::vector<std::size_t> order(count);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return addresses[a] < addresses[b]; });
+    for (const auto& [location, block] : block_descriptors) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(block.entrypoint);
+        const auto end = begin + block.size;
+        auto it = std::lower_bound(order.begin(), order.end(), begin,
+                                   [&](std::size_t i, std::uintptr_t value) { return addresses[i] < value; });
+        for (; it != order.end() && addresses[*it] < end; ++it) {
+            locations[*it] = location.Value();
+        }
+    }
 }
 
 void EmitX64::EmitInvalid(EmitContext&, IR::Inst* inst) {

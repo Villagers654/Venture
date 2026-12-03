@@ -141,6 +141,11 @@ struct Picture {
   std::vector<std::uint32_t> pixels;
   std::uint64_t generation = 0;
 } picture;
+// The notice shown in place of the figures, under its mutex.
+struct Notice {
+  std::mutex mutex;
+  std::string title, detail;
+} notice;
 std::int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
@@ -171,6 +176,18 @@ void sample() {
     if (!first) std::this_thread::sleep_for(kInterval);
     // Nothing to show between sessions or while the game shows no frames.
     if (now_ns() - measured.last_frame_ns.load(std::memory_order_relaxed) > 2'000'000'000) continue;
+    if (detail::state.load(std::memory_order_relaxed) & detail::kNotice) {
+      std::vector<std::uint32_t> pixels;
+      {
+        std::lock_guard lock(notice.mutex);
+        pixels = paint_notice(notice.title, notice.detail);
+      }
+      std::lock_guard lock(picture.mutex);
+      picture.pixels = std::move(pixels);
+      ++picture.generation;
+      continue;
+    }
+    if (!(detail::state.load(std::memory_order_relaxed) & detail::kStats)) continue;
     Snapshot s;
     const auto wall = Clock::now();
     const double wall_ns = double(std::chrono::duration_cast<std::chrono::nanoseconds>(wall - wall_before).count());
@@ -493,7 +510,28 @@ std::uint32_t host_layer_limit() {
 }
 }  // namespace
 
-void set_enabled(bool shown) { detail::state.store(shown ? 1 : 0, std::memory_order_relaxed); }
+void set_enabled(bool shown) {
+  enabled();
+  if (shown) detail::state.fetch_or(detail::kStats, std::memory_order_relaxed);
+  else detail::state.fetch_and(~detail::kStats, std::memory_order_relaxed);
+}
+void show_notice(std::string_view title, std::string_view text) {
+  enabled();
+  {
+    std::lock_guard lock(notice.mutex);
+    notice.title = title;
+    notice.detail = text;
+  }
+  detail::state.fetch_or(detail::kNotice, std::memory_order_relaxed);
+  log::info("overlay", "Notice: {} {}", title, text);
+}
+void clear_notice() {
+  enabled();
+  detail::state.fetch_and(~detail::kNotice, std::memory_order_relaxed);
+  // The figures do not show an old notice when they come back.
+  std::lock_guard lock(picture.mutex);
+  picture.pixels.clear();
+}
 
 std::shared_ptr<const Frame> extend(XrSession handle, const XrFrameEndInfo &info, std::shared_ptr<const void> game) {
   note_frame(info);
@@ -546,6 +584,28 @@ void reset_session(XrSession handle) {
   auto &r = render();
   if (r.session == handle) destroy_render();
   window = {};
+}
+
+std::vector<std::uint32_t> paint_notice(std::string_view title, std::string_view text) {
+  Canvas c;
+  c.fill(0, kBandTop, int(panel_width), kBandBottom, kBand);
+  c.fill(0, kBandTop, int(panel_width), kBandTop + 2, kAmber);
+  c.fill(0, kBandBottom - 2, int(panel_width), kBandBottom, kAmber);
+  const auto upper = [](std::string_view s) {
+    std::string out(s);
+    for (auto &ch : out)
+      if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+    return out;
+  };
+  // Centred: 6 pixels a character at scale 1.
+  const auto centred = [&](int y, int scale, std::string_view s, std::uint32_t color) {
+    const auto line = upper(s);
+    const int width = int(line.size()) * 6 * scale - scale;
+    c.text(std::max(0, (int(panel_width) - width) / 2), y, scale, line, color);
+  };
+  centred(16, 3, title, kAmber);
+  centred(48, 2, text, kLabel);
+  return std::move(c.pixels);
 }
 
 std::vector<std::uint32_t> paint(const Snapshot &s, std::span<const float> headset, std::span<const float> game) {

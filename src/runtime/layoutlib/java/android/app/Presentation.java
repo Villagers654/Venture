@@ -18,7 +18,8 @@ import com.venture.runtime.layoutlib.Panel;
  * AOSP android.app.Presentation, which layoutlib does not ship: a dialog shown
  * on another display. Its context is that display's: the window manager adds
  * its windows to the display's panel (a virtual display's panel draws into the
- * display's Surface), and its resources keep the outer context's. As on
+ * display's Surface), and its resources are the outer context's with the
+ * display's density and size, as Context.createDisplayContext gives them. As on
  * Android, it dismisses itself when its display goes away.
  */
 public class Presentation extends Dialog {
@@ -101,11 +102,46 @@ public class Presentation extends Dialog {
   private static final class DisplayContext extends ContextWrapper {
     private final Display display;
     private WindowManagerImpl windowManager;
+    private Resources resources;
 
     DisplayContext(Context base, Display display) {
       super(base);
       this.display = display;
     }
+
+    // Layouts inflate in the display's density: CitraVR's VR panels ask for
+    // 160 dpi virtual displays and size their surfaces for it.
+    @Override
+    public Resources getResources() {
+      if (resources == null) {
+        android.view.DisplayInfo info = new android.view.DisplayInfo();
+        display.getDisplayInfo(info);
+        Resources base = getBaseContext().getResources();
+        if (info.logicalDensityDpi <= 0 || info.logicalWidth <= 0 || info.logicalHeight <= 0) {
+          resources = base;
+        } else {
+          android.content.res.Configuration override = new android.content.res.Configuration();
+          float density = info.logicalDensityDpi / 160f;
+          override.densityDpi = info.logicalDensityDpi;
+          override.screenWidthDp = Math.round(info.logicalWidth / density);
+          override.screenHeightDp = Math.round(info.logicalHeight / density);
+          override.smallestScreenWidthDp = Math.min(override.screenWidthDp, override.screenHeightDp);
+          override.orientation = info.logicalWidth >= info.logicalHeight
+              ? android.content.res.Configuration.ORIENTATION_LANDSCAPE
+              : android.content.res.Configuration.ORIENTATION_PORTRAIT;
+          resources = getBaseContext().createConfigurationContext(override).getResources();
+          android.util.DisplayMetrics metrics = resources.getDisplayMetrics();
+          metrics.widthPixels = metrics.noncompatWidthPixels = info.logicalWidth;
+          metrics.heightPixels = metrics.noncompatHeightPixels = info.logicalHeight;
+          metrics.densityDpi = info.logicalDensityDpi;
+          metrics.density = metrics.scaledDensity = density;
+          metrics.xdpi = metrics.ydpi = info.logicalDensityDpi;
+        }
+      }
+      return resources;
+    }
+
+    @Override public android.content.res.AssetManager getAssets() { return getResources().getAssets(); }
 
     @Override public Display getDisplay() { return display; }
 

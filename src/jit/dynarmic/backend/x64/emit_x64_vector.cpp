@@ -1117,38 +1117,29 @@ void EmitX64::EmitVectorCountLeadingZeros32(EmitContext& ctx, IR::Inst* inst) {
         auto const data = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         code.vplzcntd(data, data);
         ctx.reg_alloc.DefineValue(code, inst, data);
-    } else if (code.HasHostFeature(HostFeature::AVX2)) {
-        // See https://stackoverflow.com/questions/58823140/count-leading-zero-bits-for-each-element-in-avx2-vector-emulate-mm256-lzcnt-ep/58827596#58827596
+    } else {
+        // Each lane keeps only its highest set bit, a power of two (or zero, or
+        // INT32_MIN) that converts to float exactly: the conversion raises no
+        // MXCSR flag and ignores the guest's rounding mode. The earlier tricks
+        // converted values with more than 24 significant bits, which raised
+        // PE, and the guest saw IXC from an integer instruction.
         auto const data = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         auto const temp = ctx.reg_alloc.ScratchXmm(code);
-        code.vmovdqa(temp, data);
-        code.vpsrld(data, data, 8);
-        code.vpandn(data, data, temp);
-        code.vmovdqa(temp, code.Const(xword, 0x0000009E0000009E, 0x0000009E0000009E));
-        code.vcvtdq2ps(data, data);
-        code.vpsrld(data, data, 23);
-        code.vpsubusw(data, temp, data);
-        code.vpminsw(data, data, code.Const(xword, 0x0000002000000020, 0x0000002000000020));
+        for (int shift : {1, 2, 4, 8, 16}) {
+            code.movdqa(temp, data);
+            code.psrld(temp, shift);
+            code.por(data, temp);
+        }
+        code.movdqa(temp, data);
+        code.psrld(temp, 1);
+        code.pandn(temp, data);  // temp = data & ~(data >> 1)
+        code.cvtdq2ps(temp, temp);
+        code.psrld(temp, 23);
+        code.pand(temp, code.Const(xword, 0x000000FF000000FF, 0x000000FF000000FF));
+        code.movdqa(data, code.Const(xword, 0x0000009E0000009E, 0x0000009E0000009E));
+        code.psubd(data, temp);  // 158 - exponent; 158 for a zero lane
+        code.pminsw(data, code.Const(xword, 0x0000002000000020, 0x0000002000000020));
         ctx.reg_alloc.DefineValue(code, inst, data);
-    } else {
-        // See https://stackoverflow.com/a/58829453
-        auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-        auto const tmp1 = ctx.reg_alloc.ScratchXmm(code);
-        auto const tmp2 = ctx.reg_alloc.ScratchXmm(code);
-        code.pxor(tmp1, tmp1);
-        code.movdqa(tmp2, tmp0);
-        code.pcmpeqd(tmp1, tmp0);
-        code.psrld(tmp0, 1);
-        code.psrld(tmp2, 2);
-        code.pandn(tmp2, tmp0);
-        code.cvtdq2ps(tmp0, tmp2);
-        code.addps(tmp0, tmp0);
-        code.addps(tmp0, code.Const(xword, 0x3f8000003f800000, 0x3f8000003f800000));
-        code.psrld(tmp0, 23);
-        code.paddd(tmp1, tmp0);
-        code.movdqa(tmp0, code.Const(xword, 0x0000009E0000009E, 0x0000009E0000009E));
-        code.psubd(tmp0, tmp1);
-        ctx.reg_alloc.DefineValue(code, inst, tmp0);
     }
 }
 
