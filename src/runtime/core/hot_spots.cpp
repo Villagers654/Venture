@@ -1,6 +1,7 @@
 #include "core/hot_spots.h"
 #include "common/environment.h"
 #include "common/log.h"
+#include "core/capture.h"
 #include "core/elf.h"
 #include "core/hle.h"
 #include "core/linker.h"
@@ -26,8 +27,14 @@
 namespace venture::hot_spots {
 namespace {
 constexpr auto relaxed = std::memory_order_relaxed;
-constexpr unsigned kHz = 100;
-constexpr std::size_t kTargets = 4;     // threads sampled at a time
+// The session capture (core/capture.h) samples faster, more threads, with stacks.
+unsigned capture_option(const char* name, unsigned fallback) {
+  const auto* e = environment::getenv(name);
+  return e && *e ? unsigned(std::strtoul(e, nullptr, 10)) : fallback;
+}
+const unsigned kHz = capture::enabled() ? std::clamp(capture_option("VENTURE_CAPTURE_HZ", 250), 10u, 1000u) : 100;
+const std::size_t kTargets = capture::enabled() ? std::clamp(capture_option("VENTURE_CAPTURE_THREADS", 8), 1u, 32u) : 4;
+const bool kStacks = capture::enabled() && capture_option("VENTURE_CAPTURE_STACKS", 1) != 0;
 constexpr std::size_t kPending = 8192;  // translated samples awaiting their thread's lookup
 constexpr std::size_t kShown = 64;      // places a thread's line lists
 constexpr std::int64_t kResolveSpacingNs = 250'000'000;
@@ -224,6 +231,7 @@ void run() {
           if (!t->guest || !platform::profile_cpu_time(t->native, ns)) continue;
           const auto delta = ns >= t->cpu_second && t->cpu_second ? ns - t->cpu_second : 0;
           t->cpu_second = ns;
+          if (delta) capture::thread_cpu(t->tid, delta);
           if (delta > 10'000'000) busy.emplace_back(delta, t);  // 1% of a core or more
         }
       }
@@ -240,6 +248,7 @@ void run() {
       std::lock_guard pin(t->lifetime);
       if (!t->guest) continue;
       platform::ProfileSample sample;
+      sample.frames_only = kStacks;
       if (!platform::profile_sample(t->native, t->cpu, nullptr, sample)) continue;
       const auto host_call = t->guest->host_call.load(relaxed);
       const auto compiling = t->guest->jit_compiling.load(relaxed);
@@ -270,7 +279,18 @@ void run() {
         } else spot = {Spot::unresolved, 0};
       } else if (host_call) spot = {Spot::hle, call_value};
       if (spot.kind != Spot::pending) ++t->counts[spot];
-      t->recent[t->recent_next++ % kRecent] = {monotonic_ns(), spot};
+      const auto at = monotonic_ns();
+      t->recent[t->recent_next++ % kRecent] = {at, spot};
+      if (capture::enabled()) {
+        // The stack: the return address, then the frame records' (repeats dropped).
+        std::array<std::uint64_t, 18> stack{};
+        std::size_t depth = 0;
+        if (sample.guest_lr) stack[depth++] = sample.guest_lr;
+        for (unsigned i = 0; i < sample.frame_count && depth < stack.size(); ++i)
+          if (!depth || stack[depth - 1] != sample.frame_returns[i]) stack[depth++] = sample.frame_returns[i];
+        capture::sample(t->tid, at, std::uint8_t(spot.kind), spot.kind == Spot::pending ? sample.ip : spot.value,
+                        std::span(stack.data(), depth));
+      }
     }
     if (now >= minute) {
       minute += std::chrono::seconds(60);
@@ -371,6 +391,7 @@ void resolve(GuestThread& thread) noexcept {
     std::lock_guard lock(t->mutex);
     for (std::size_t i = 0; i < pcs.size(); ++i) {
       const Spot spot = pcs[i] ? Spot{Spot::guest, pcs[i]} : Spot{Spot::unresolved, 0};
+      capture::code(ips[i], pcs[i]);
       ++t->counts[spot];
       // The same sample in the recent ring, unless it has been overwritten since.
       if (i < slots.size() && t->recent_next - slots[i] <= kRecent) {
@@ -416,6 +437,31 @@ std::string syscall_name(std::uint32_t detail) {
   }
 }
 
+namespace {
+std::mutex shared_naming;
+Namer shared_namer;
+std::int64_t shared_named_ns = 0;
+Namer& refreshed_namer() {
+  if (const auto now = monotonic_ns(); now - shared_named_ns > 30'000'000'000) {
+    shared_namer = {};
+    shared_named_ns = now;
+  }
+  return shared_namer;
+}
+}  // namespace
+
+std::string place_name(std::uint8_t kind, std::uint64_t value) {
+  if (kind == Spot::host || kind > Spot::pending) return {};
+  std::lock_guard lock(shared_naming);
+  return refreshed_namer()({Spot::Kind(kind), value});
+}
+
+std::string guest_address_name(std::uint64_t address) {
+  std::lock_guard lock(shared_naming);
+  auto text = refreshed_namer()({Spot::guest, address});
+  return text.starts_with("guest+") ? std::string() : text;
+}
+
 std::string during(std::int32_t tid, std::int64_t begin_ns, std::int64_t end_ns) {
   if (!on || end_ns <= begin_ns) return {};
   std::shared_ptr<Thread> found;
@@ -440,16 +486,10 @@ std::string during(std::int32_t tid, std::int64_t begin_ns, std::int64_t end_ns)
   if (total < 3) return {};
   // One namer for all callers (core/frame_path's analyser), refreshed now and then
   // as libraries load.
-  static std::mutex naming;
-  static Namer namer;
-  static std::int64_t named_ns = 0;
   std::map<std::string, std::uint64_t> merged;
   {
-    std::lock_guard lock(naming);
-    if (const auto now = monotonic_ns(); now - named_ns > 30'000'000'000) {
-      namer = {};
-      named_ns = now;
-    }
+    std::lock_guard lock(shared_naming);
+    auto& namer = refreshed_namer();
     for (const auto& [spot, n] : counts) merged[namer(spot)] += n;
   }
   std::vector<std::pair<std::uint64_t, std::string>> ranked;

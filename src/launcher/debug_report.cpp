@@ -720,6 +720,25 @@ void stalls_section(std::string &out, const fs::path &file) {
 // given) and the host session states, from the whole log, which log_section cuts in
 // the middle: a menu that shows black has its frame here whenever it opened. More
 // than 120 lines keep the first and last 60.
+// The diagnostic build's session captures (src/runtime/core/capture.h): the
+// newest of the game's, which a tester sends beside this report.
+void capture_section(std::string &out, const fs::path &logs, const std::string &base) {
+  std::error_code ec;
+  std::vector<fs::path> found;
+  for (const auto &entry : fs::directory_iterator(logs, ec)) {
+    const auto name = paths::utf8(entry.path().filename());
+    if (name.starts_with(base + "-") && name.ends_with(".vcap")) found.push_back(entry.path());
+  }
+  if (found.empty()) return;
+  std::ranges::sort(found);
+  out += "\n=== Session capture ===\n";
+  out += "Please send the newest file below together with this report (attach it to your GitHub issue or Discord "
+         "message). It records where the game's time went, in detail, and holds no personal data.\n";
+  for (auto it = found.rbegin(); it != found.rend(); ++it)
+    out += std::format("{} ({:.1f} MB, written {})\n", paths::utf8(*it), double(fs::file_size(*it, ec)) / 1048576.0,
+                       local_time(fs::last_write_time(*it, ec)));
+}
+
 void layers_section(std::string &out, const fs::path &file) {
   std::ifstream in(file, std::ios::binary);
   if (!in) return;
@@ -1649,6 +1668,7 @@ fs::path write_debug_report(const DebugReport &request) {
     frame_path_section(out, logs / (base + ".log"));
     hot_spots_section(out, logs / (base + ".log"));
     stalls_section(out, logs / (base + ".log"));
+    capture_section(out, logs, base);
     layers_section(out, logs / (base + ".log"));
     missing_classes_section(out, logs / (base + ".log"));
     if (window) {

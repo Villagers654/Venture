@@ -36,6 +36,12 @@ void woke(GuestThread& thread) noexcept;
 std::string during(std::int32_t tid, std::int64_t begin_ns, std::int64_t end_ns);
 // A libc syscall() sample's name suffix from GuestThread::syscall_detail.
 std::string syscall_name(std::uint32_t detail);
+// Names for core/capture: a place by its kind and value as sampled (empty for
+// a host address, which the capture names offline), and a guest code address
+// ("libunity.so!name" or "libil2cpp.so+48b4538"; empty outside the guest's
+// libraries). Any thread; the guest libraries are read again now and then.
+std::string place_name(std::uint8_t kind, std::uint64_t value);
+std::string guest_address_name(std::uint64_t address);
 
 // One minute of one thread, for the log line; tests build these.
 struct Place {

@@ -9,7 +9,7 @@ endif()
 project(Venture VERSION 0.3.0 LANGUAGES C CXX)
 # A pre-release label ("alpha.1" makes 0.3.0-alpha.1). It shows in the launcher and
 # its update check; packages keep the plain numbers, which their formats need.
-set(VENTURE_VERSION_SUFFIX "alpha.16")
+set(VENTURE_VERSION_SUFFIX "alpha.16-diag")
 if(VENTURE_VERSION_SUFFIX)
   set(VENTURE_VERSION_FULL "${PROJECT_VERSION}-${VENTURE_VERSION_SUFFIX}")
 else()
@@ -21,6 +21,11 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 option(VENTURE_BUILD_LAUNCHER "Build the native launcher" ON)
 option(VENTURE_BUILD_RUNTIME "Build the game runtime" ON)
 option(VENTURE_BUILD_TESTS "Build tests" ON)
+# The diagnostic build: the session capture (src/runtime/core/capture.h) on by default.
+option(VENTURE_DIAG_BUILD "Build the diagnostic build" ON)
+if(VENTURE_DIAG_BUILD)
+  add_compile_definitions(VENTURE_DIAG_BUILD=1)
+endif()
 option(VENTURE_INSTALLED_GAME_TESTS "Register optional tests that scan installed games" OFF)
 option(VENTURE_BUILD_ANGLE_SMOKE "Build the native ANGLE Vulkan callback/render smoke test" OFF)
 # Android only: just the libraries installed games get (src/android_game), for

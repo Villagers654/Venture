@@ -19,6 +19,10 @@ struct ProfileSample {
   // Diagnostic only. Spilled architectural state is not a reconstruction of
   // registers cached in emitted code. Probe memory is a best-effort OS copy.
   bool inspect_state = false;
+  // Session capture: only the guest's return address and frame records
+  // (frame_returns), walked after the thread runs on (statistical).
+  bool frames_only = false;
+  std::uint64_t guest_lr = 0;
   unsigned spilled_register_count = 0;
   std::array<std::uint64_t, 31> spilled_registers{};
   struct MemoryProbe {

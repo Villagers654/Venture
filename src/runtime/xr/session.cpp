@@ -16,6 +16,7 @@
 #include "core/profile.h"
 #include "core/pipeline_stats.h"
 #include "core/session_timeline.h"
+#include "core/capture.h"
 #include "core/frame_path.h"
 #include "core/thread.h"
 #include "core/wait.h"
@@ -1096,7 +1097,10 @@ XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> ow
       const auto period = display_timing.period.load();
       hitches.submitted(now, period);
       session_timeline::frame_submitted(now, period);
-      if (const auto* guest = GuestThread::current()) frame_path::frame_ended(guest->tid(), now, period);
+      if (const auto* guest = GuestThread::current()) {
+        frame_path::frame_ended(guest->tid(), now, period);
+        capture::frame(guest->tid(), now, period);
+      }
       session_timeline::frame_phases(app_ns, end_ns, margin_ns);
       for (std::uint32_t i = 0; i < info->layerCount; ++i)
         if (info->layers[i] && info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
