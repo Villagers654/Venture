@@ -7,6 +7,8 @@
 #endif
 #include <openxr/openxr_platform.h>
 #include "xr/host_xr.h"
+#include "core/capture.h"
+#include "core/stall_watch.h"
 #include <mutex>
 #include <set>
 
@@ -51,7 +53,14 @@ template <class F, HostProcedureName Name> F host_proc() {
 }
 template <class F, HostProcedureName Name, class... A> XrResult host_call(A... args) {
   auto f = host_proc<F, Name>();
-  return f ? f(args...) : XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (!f) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (!capture::enabled()) [[likely]] return f(args...);
+  // Session capture: the host runtime's own time in each call, under the
+  // runtime's name for it, so a stall inside the runtime shows by name.
+  stall_watch::Op op(stall_watch::Kind::xr, Name.value);
+  const auto result = f(args...);
+  op.finish(static_cast<int>(result));
+  return result;
 }
 // VkInstances the host made through xrCreateVulkanInstanceKHR (enable2 games).
 inline std::set<VkInstance>& runtime_created_instances(std::unique_lock<std::mutex>& lock) {

@@ -1,6 +1,7 @@
 #include "xr/hands.h"
 #include "common/log.h"
 #include "hle/openxr/state.h"
+#include "hle/openxr/controller_layer.h"
 #include <algorithm>
 #include <cstring>
 #include <cmath>
@@ -95,7 +96,7 @@ XrResult xrDestroyHandTrackerEXT(XrHandTrackerEXT tracker) {
 }
 XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocateInfoEXT *info,
                                XrHandJointLocationsEXT *out) {
-  std::lock_guard lock(state().mutex);
+  std::unique_lock lock(state().mutex);
   if (!valid_handle(tracker, "XrHandTrackerEXT"))
     return XR_ERROR_HANDLE_INVALID;
   // XR_EXT_hand_joints_motion_range on a host without it: the host's default
@@ -186,7 +187,35 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
       copy.next = &scale_copy;
     }
   }
+  // A Quest tracks no hands while they hold controllers (Venture offers no
+  // simultaneous hands and controllers), unless the tracker asked for
+  // controller-held hands. Hosts that make hands from controllers (SteamVR's
+  // skeletons) are not asked then: the call cost a game's render thread a fifth
+  // of its time and sometimes blocked for a second in the runtime (H3VR2, #154).
+  if (const auto& h = state().hands.at(tracker);
+      std::find(h.requested_sources.begin(), h.requested_sources.end(), XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT) ==
+          h.requested_sources.end() &&
+      controls::controller_held(h.left ? 0 : 1)) {
+    out->isActive = XR_FALSE;
+    for (std::uint32_t i = 0; i < out->jointCount; ++i) out->jointLocations[i].locationFlags = 0;
+    if (velocities)
+      for (std::uint32_t i = 0; i < velocities->jointCount; ++i) velocities->jointVelocities[i].velocityFlags = 0;
+    if (aim) aim->status = 0;
+    for (auto* s : {source, local_source})
+      if (s) {
+        s->isActive = XR_FALSE;
+        s->dataSource = XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;
+      }
+    return XR_SUCCESS;
+  }
+  // The host call runs unlocked, as xrWaitFrame's and xrEndFrame's do: runtimes
+  // may take a while here (SteamVR's skeletons from controllers), and holding
+  // the lock stalled the game's main thread in xrSyncActions meanwhile.
+  lock.unlock();
   auto r = host_call<PFN_xrLocateHandJointsEXT, "xrLocateHandJointsEXT">(tracker, info, &copy);
+  lock.lock();
+  const auto hand = state().hands.find(tracker);
+  if (XR_SUCCEEDED(r) && hand == state().hands.end()) return XR_ERROR_HANDLE_INVALID;
   if (XR_SUCCEEDED(r)) {
     for (std::uint32_t i = 0; i < copy.jointCount; ++i) {
       auto& joint = copy.jointLocations[i];
@@ -202,11 +231,11 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
       if (native_scale) {
         scale->sensorOutput = scale_copy.sensorOutput;
         scale->currentOutput = scale_copy.currentOutput;
-      } else if (auto scaled = hand_scale(state().hands.at(tracker).left, copy, velocities, *scale);
+      } else if (auto scaled = hand_scale(hand->second.left, copy, velocities, *scale);
                  XR_FAILED(scaled)) return scaled;
     }
     if (aim)
-      hand_aim(copy, state().hands.at(tracker).pinching, *aim);
+      hand_aim(copy, hand->second.pinching, *aim);
     if (capsules)
       hand_capsules(copy, *capsules);
     if (source) {
@@ -215,7 +244,7 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
     }
     if (local_source) {
       // A Quest reports free hands unless the tracker asked for controller-held hands only.
-      const auto& requested = state().hands.at(tracker).requested_sources;
+      const auto& requested = hand->second.requested_sources;
       const bool free_hands = requested.empty() ||
           std::find(requested.begin(), requested.end(), XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT) != requested.end();
       local_source->isActive = copy.isActive;

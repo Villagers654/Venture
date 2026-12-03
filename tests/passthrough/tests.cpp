@@ -4,6 +4,7 @@
 #include "xr/tracked_camera.h"
 #include "core/process.h"
 #include "xr/host_xr.h"
+#include "core/capture.h"
 #include <doctest/doctest.h>
 #include <deque>
 #include <limits>
@@ -12,6 +13,8 @@ using namespace venture;
 using namespace venture::hle::openxr;
 using namespace venture::test::passthrough;
 namespace sbn1 = venture::xr::passthrough_source_sbn1;
+// Session capture (core/capture.cpp) is off here; host_call asks before each host call.
+namespace venture::capture { bool enabled() noexcept { return false; } }
 
 namespace {
 // The layer's form at its place in the ordinary path (forwarded or host form).
