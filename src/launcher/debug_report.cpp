@@ -1066,22 +1066,50 @@ void windows_events(std::string &out, std::string &evidence, const Window &windo
   for (const auto &query : queries) {
     const auto text = capture(which(L"wevtutil.exe"),
                               {"qe", query.log, "/q:" + query.filter, "/f:text", "/c:100", "/rd:true"});
+    // The same events as XML, in the same order, for their raw data: a driver
+    // whose messages Windows cannot format (nvlddmkm's Xid reports read "N/A")
+    // still records what happened there.
+    std::vector<std::string> data;
+    if (query.all) {
+      const auto xml = capture(which(L"wevtutil.exe"),
+                               {"qe", query.log, "/q:" + query.filter, "/f:xml", "/c:100", "/rd:true"});
+      for (size_t at = xml.find("<Event "); at != std::string::npos;) {
+        const size_t next = xml.find("<Event ", at + 7);
+        const auto event = xml.substr(at, next == std::string::npos ? std::string::npos : next - at);
+        at = next;
+        std::string values;
+        for (size_t d = event.find("<Data"); d != std::string::npos; d = event.find("<Data", d + 5)) {
+          const auto open = event.find('>', d);
+          if (open == std::string::npos || event[open - 1] == '/') continue;
+          const auto close = event.find("</Data>", open);
+          if (close == std::string::npos) break;
+          auto value = event.substr(open + 1, close - open - 1);
+          if (value.empty() || value.size() > 300) continue;
+          if (values.size() < 400) values += (values.empty() ? "" : " | ") + value;
+        }
+        data.push_back(std::move(values));
+      }
+    }
+    std::size_t index = 0;
     // Blocks of "Event[n]:" followed by indented "Name: value" lines and a description.
-    for (size_t at = text.find("Event["); at != std::string::npos;) {
+    for (size_t at = text.find("Event["); at != std::string::npos; ++index) {
       size_t next = text.find("Event[", at + 6);
       std::string block = text.substr(at, next == std::string::npos ? std::string::npos : next - at);
       at = next;
       if (!query.all && !std::regex_search(block, relevant)) continue;
-      std::string date, source, description;
+      std::string date, source, id, description;
       bool in_description = false;
       for (const auto &raw : lines_of(block)) {
         auto line = one_line(raw, 300);
         if (line.starts_with("Date: ")) date = line.substr(6);
         else if (line.starts_with("Source: ")) source = line.substr(8);
+        else if (line.starts_with("Event ID: ")) id = line.substr(10);
         else if (line.starts_with("Description:")) in_description = true;
         else if (in_description && !line.empty() && description.size() < 400) description += (description.empty() ? "" : " ") + line;
       }
-      std::string entry = std::format("{} {}: {}", date, source, description);
+      if ((description.empty() || description == "N/A") && index < data.size() && !data[index].empty())
+        description = data[index];
+      std::string entry = std::format("{} {}{}: {}", date, source, id.empty() ? "" : " event " + id, description);
       std::erase_if(entry, [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
       found.push_back(std::move(entry));
       if (found.size() >= 12) break;

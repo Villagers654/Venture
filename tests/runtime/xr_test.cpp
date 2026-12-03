@@ -4743,6 +4743,10 @@ TEST_CASE("XR Android chains, GLES image copies, host-clock conversion and hands
   mesh.vertexBlendIndices = blends.data(); mesh.vertexBlendWeights = weights.data(); mesh.indices = mesh_indices.data();
   CHECK(xg::xrGetHandMeshFB(tracker, &mesh) == XR_SUCCESS);
   CHECK(bind[XR_HAND_JOINT_WRIST_EXT].orientation.w == doctest::Approx(1));
+  // Every blend slot names a joint, weighted or not, as on Quest (Meta Spatial SDK reads all four).
+  for (std::uint32_t v = 0; v < mesh.vertexCountOutput; ++v)
+    for (auto index : {blends[v].x, blends[v].y, blends[v].z, blends[v].w})
+      CHECK((index >= 0 && index < std::int16_t(mesh.jointCountOutput)));
   CHECK(future.untouched == 0x123456789abcdef0ull);
   MockXrScript lost{};
   lost.active = false;

@@ -17,7 +17,10 @@
 // - core/hot_spots' samples at a higher rate, with each sample's guest call
 //   stack (frame records);
 // - each second's process counters: CPU, page faults, disk reads, the whole
-//   machine's CPU, the CPU clock and temperature, memory, JIT compiles.
+//   machine's CPU, the CPU clock and temperature, memory, JIT compiles;
+// - each second, every logical CPU's clock, and each busy guest thread's CPU
+//   time, run-queue delay (runnable, waiting for a CPU) and context switches;
+// - per minute, the host CPUs each thread's samples found it on.
 //
 // Samples, waits and host calls are summed per minute (by thread, stack, call
 // site); the raw events are kept for the seconds around every hitch (a frame
@@ -37,10 +40,14 @@ void host_call(std::int32_t tid, std::uint8_t kind, const char* name, std::uint6
 void frame(std::int32_t tid, std::int64_t end_ns, std::int64_t period_ns) noexcept;
 // The sampler thread only. kind and value as core/hot_spots' places; stack:
 // guest return addresses, innermost first.
+// processor: the host CPU it ran on (-1 unknown).
 void sample(std::int32_t tid, std::int64_t ns, std::uint8_t kind, std::uint64_t value,
-            std::span<const std::uint64_t> stack) noexcept;
-// A guest thread's CPU time in the last second (the sampler, once a second).
-void thread_cpu(std::int32_t tid, std::uint64_t ns) noexcept;
+            std::span<const std::uint64_t> stack, int processor = -1) noexcept;
+// A guest thread's CPU time in the last second (the sampler, once a second),
+// with the scheduler's account of that second when `sched`: time runnable but
+// waiting for a CPU, and context switches made (blocking) and suffered (preempted).
+void thread_cpu(std::int32_t tid, std::uint64_t ns, bool sched = false, std::uint64_t runq_ns = 0,
+                std::uint32_t voluntary = 0, std::uint32_t involuntary = 0) noexcept;
 // Translated code at host address `host` is guest PC `pc` (a sample's owner
 // looked it up).
 void code(std::uint64_t host, std::uint64_t pc) noexcept;

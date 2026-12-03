@@ -229,6 +229,7 @@ TEST_CASE("stall finder: a synthetic freeze names the render thread's xrEndFrame
     auto& thread = GuestThread::adopt_current();
     threads::set_name(thread.pthread_self, "UnityMain");
     submission = sw::guest_submit(0x51, 0xF00D, false);
+    sw::fence_checked(0xBEEF, false);  // one look at another fence: no wait on it
     ++ready;
     while (!stop.load()) {
       sw::fence_checked(0xF00D, false);  // vkGetFenceStatus: VK_NOT_READY
@@ -261,6 +262,7 @@ TEST_CASE("stall finder: a synthetic freeze names the render thread's xrEndFrame
   CHECK(r.clock.size() == 8);  // HH:MM:SS
   CHECK(r.summary.find("UnityGfxDeviceW was in guest.xrEndFrame from") != std::string::npos);
   CHECK(r.summary.find("UnityMain polled fence 0xf00d") != std::string::npos);
+  CHECK(r.summary.find("0xbeef") == std::string::npos);
   CHECK(r.summary.find(std::format("guest submission #{} on queue 0x51", submission)) != std::string::npos);
   bool op = false, fence = false, xr = false, host = false;
   for (const auto& e : r.evidence) {

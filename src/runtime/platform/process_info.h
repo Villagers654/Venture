@@ -39,7 +39,11 @@ bool process_activity(ProcessActivity& out);
 // Windows: CallNtPowerInformation(ProcessorInformation), no temperature; Linux:
 // cpufreq scaling_cur_freq and cpuinfo_max_freq, and the thermal zones whose type
 // names a CPU. A CPU that clocks down or heats up over a session shows here.
-struct CpuClock { std::uint64_t mean_mhz = 0, max_mhz = 0; double celsius = 0; };
+struct CpuClock {
+  std::uint64_t mean_mhz = 0, max_mhz = 0;
+  double celsius = 0;
+  std::vector<std::uint32_t> core_mhz;  // by logical CPU; 0 where unknown or offline
+};
 bool cpu_clock(CpuClock& out);
 // The whole machine's CPU time, busy and in all, summed over its logical CPUs:
 // other processes competing with the game show as busy time that is not its own.

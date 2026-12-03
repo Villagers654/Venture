@@ -51,9 +51,12 @@ public class WifiManager {
     private boolean counted = true;
     WifiLock(String tag) { this.tag = tag; }
     public synchronized void acquire() { count = counted ? count + 1 : 1; }
+    // As AOSP: an uncounted lock releases quietly when not held (ExoPlayer's
+    // WifiLockManager turns counting off and releases first).
     public synchronized void release() {
+      if (!counted) { count = 0; return; }
       if (count == 0) throw new RuntimeException("WifiLock under-locked " + tag);
-      count = counted ? count - 1 : 0;
+      --count;
     }
     public synchronized boolean isHeld() { return count > 0; }
     public synchronized void setReferenceCounted(boolean refCounted) { counted = refCounted; }

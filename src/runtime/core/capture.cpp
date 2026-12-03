@@ -63,7 +63,10 @@ enum Type : std::uint16_t { wait_event = 1, host_event, frame_event, sample_even
 // One event. Wait: t0..t1, x object, y site, v its caller, z waker, w late (us, capped), aux kind.
 // Host call: t0..t1, x object, y name (pointer, a string id once written), aux kind.
 // Frame: t0 end, t1 period. Sample: t0 time, x value, y stack id, aux kind.
-// Thread CPU: t0 time, x CPU ns in the last second. Code: x host address, y guest PC.
+// Sample: z host CPU + 1 (0 unknown).
+// Thread CPU: t0 time, x CPU ns in the last second; aux 1 when the scheduler's
+// account follows: y run-queue ns, z involuntary and w voluntary switches.
+// Code: x host address, y guest PC.
 struct Event {
   std::uint16_t type = 0;
   std::uint16_t aux = 0;
@@ -95,7 +98,8 @@ void put(const Event& e) noexcept {
 
 // The writer's file: chunks of "VCAP", type, raw size, compressed size, zlib data.
 enum Chunk : std::uint32_t {
-  header = 1, strings, threads, modules, stacks, minute, seconds, window, marks, place_names
+  header = 1, strings, threads, modules, stacks, minute, seconds, window, marks, place_names,
+  sched, placement, cores
 };
 struct Out {
   std::string bytes;
@@ -148,6 +152,8 @@ struct Writer {
   std::unordered_map<std::uint64_t, std::uint64_t> code;  // translated code's host address to guest PC
   std::size_t frames_timed = 0;
   std::vector<Second> secs;
+  std::map<std::pair<std::int32_t, std::uint16_t>, std::uint32_t> placed;  // (tid, host CPU) -> samples
+  Out core_clocks;  // per second: time, count, MHz by logical CPU
   // Strings: host call names by pointer.
   std::unordered_map<const char*, std::uint32_t> names;
   Out new_names;
@@ -289,7 +295,10 @@ struct Writer {
         }
         break;
       }
-      case sample_event: ++samples[{e.tid, std::uint8_t(e.aux), e.x, e.y}]; break;
+      case sample_event:
+        ++samples[{e.tid, std::uint8_t(e.aux), e.x, e.y}];
+        if (e.z && placed.size() < 100'000) ++placed[{e.tid, std::uint16_t(e.z - 1)}];
+        break;
       case cpu_event: cpu.push_back(e); break;
       case code_event:
         if (code.size() < 1'000'000) code[e.x] = e.y;
@@ -417,6 +426,12 @@ struct Writer {
       s.mhz = std::uint32_t(clock.mean_mhz);
       s.max_mhz = std::uint32_t(clock.max_mhz);
       s.celsius = float(clock.celsius);
+      if (!clock.core_mhz.empty()) {
+        core_clocks.put(now);
+        core_clocks.put(std::uint16_t(std::min<std::size_t>(clock.core_mhz.size(), 1024)));
+        for (std::size_t i = 0; i < clock.core_mhz.size() && i < 1024; ++i)
+          core_clocks.put(std::uint16_t(std::min<std::uint32_t>(clock.core_mhz[i], 65535)));
+      }
     }
     platform::CommitCharge commit;
     if (platform::commit_charge(commit)) s.private_bytes = commit.process;
@@ -497,6 +512,31 @@ struct Writer {
       o.put(e.x);
     }
     chunk(minute, o.bytes);
+    // The scheduler's account: tid, time, CPU ns, run-queue ns, involuntary, voluntary.
+    Out sch;
+    for (const auto& e : cpu) {
+      if (e.aux != 1) continue;
+      sch.put(e.tid);
+      sch.put(e.t0);
+      sch.put(e.x);
+      sch.put(e.y);
+      sch.put(e.z);
+      sch.put(e.w);
+    }
+    chunk(sched, sch.bytes);
+    // Where samples found each thread: minute begin and end, then tid, host CPU, samples.
+    if (!placed.empty()) {
+      Out pl;
+      pl.put(minute_begin);
+      pl.put(now);
+      for (const auto& [k, n] : placed) {
+        pl.put(k.first);
+        pl.put(k.second);
+        pl.put(n);
+      }
+      chunk(placement, pl.bytes);
+      placed.clear();
+    }
     write_names(named_places);
     cpu.clear();
     if (code.size() > 200'000) code.clear();
@@ -515,6 +555,8 @@ struct Writer {
     for (const auto& s : secs) o.put(s);
     chunk(seconds, o.bytes);
     secs.clear();
+    chunk(cores, core_clocks.bytes);
+    core_clocks.bytes.clear();
   }
 };
 
@@ -671,7 +713,7 @@ void frame(std::int32_t tid, std::int64_t end_ns, std::int64_t period_ns) noexce
 }
 
 void sample(std::int32_t tid, std::int64_t ns, std::uint8_t kind, std::uint64_t value,
-            std::span<const std::uint64_t> stack) noexcept {
+            std::span<const std::uint64_t> stack, int processor) noexcept {
   if (!flag()) return;
   start();
   std::uint32_t id = 0;
@@ -700,17 +742,23 @@ void sample(std::int32_t tid, std::int64_t ns, std::uint8_t kind, std::uint64_t 
   e.t0 = ns;
   e.x = value;
   e.y = id;
+  e.z = processor >= 0 && processor < 65535 ? std::uint32_t(processor + 1) : 0;
   put(e);
 }
 
-void thread_cpu(std::int32_t tid, std::uint64_t ns) noexcept {
+void thread_cpu(std::int32_t tid, std::uint64_t ns, bool sched, std::uint64_t runq_ns, std::uint32_t voluntary,
+                std::uint32_t involuntary) noexcept {
   if (!flag()) return;
   start();
   Event e;
   e.type = cpu_event;
+  e.aux = sched ? 1 : 0;
   e.tid = tid;
   e.t0 = now_ns();
   e.x = ns;
+  e.y = runq_ns;
+  e.z = involuntary;
+  e.w = voluntary;
   put(e);
 }
 

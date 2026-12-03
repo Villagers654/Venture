@@ -263,8 +263,13 @@ std::map<std::string, std::uint32_t> capabilities() {
       result.emplace(extension.name, extension.version);
   if (xr_images())
     result["XR_KHR_opengl_es_enable"] = 10;
-  if (process_config().isa() == GuestIsa::a64 && java::host_vm() && android::surface_bridge().to_surface)
+  if (process_config().isa() == GuestIsa::a64 && java::host_vm() && android::surface_bridge().to_surface) {
     result["XR_KHR_android_surface_swapchain"] = 4;
+    // Meta Spatial SDK requires it. Its one structure only picks the producer's
+    // queueing mode; Venture's consumer takes every buffer and shows the newest
+    // either way, and create_swapchain skips the node like any Android structure.
+    result["XR_FB_android_surface_swapchain_create"] = 1;
+  }
   const auto &host = host_xr();
   for (const auto &[name, version] : host.available_extensions) {
     if (!host.enabled_extensions.contains(name))

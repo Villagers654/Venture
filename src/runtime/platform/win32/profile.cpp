@@ -154,6 +154,7 @@ bool profile_cpu_time(const ProfileThread& t, std::uint64_t& ns) noexcept {
   ns = (ticks(kernel) + ticks(user)) * 100;
   return true;
 }
+bool profile_sched(const ProfileThread&, ProfileSched&) noexcept { return false; }
 std::int64_t profile_cpu_cycles(const ProfileThread& t) noexcept {
   ULONG64 cycles = 0;
   return QueryThreadCycleTime(t.handle.get(), &cycles) ? static_cast<std::int64_t>(cycles) : -1;

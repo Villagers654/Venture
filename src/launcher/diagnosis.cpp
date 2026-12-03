@@ -166,7 +166,8 @@ constexpr Rule kRules[] = {
     // (Pinball FX VR: PackageManager$PackageInfoFlags); a reinstall never helps.
     // java/app_launcher.cpp: the same on the game's Android main thread
     // (Ballrs: CameraManager$AvailabilityCallback while Unity starts).
-    {{"[androidruntime] fatal exception: ", "android main thread stopped on an uncaught "},
+    {{"[androidruntime] fatal exception: ", "android main thread stopped on an uncaught ",
+      "stopped on an uncaught exception on its "},
      "The game stopped on an uncaught Java exception, most often an Android class or method that Venture does not "
      "provide yet.",
      kSendReport},

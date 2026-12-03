@@ -147,6 +147,8 @@ TEST_CASE("Legacy XR Vulkan requirements separate Android capabilities from nati
       if (!expected.empty()) expected += ' ';
       expected += name;
     }
+    // Never empty: some engines split the list on spaces and read "" as one missing name.
+    if (expected.empty()) expected = device ? "VK_KHR_external_memory" : "VK_KHR_get_physical_device_properties2";
     auto get = [&](std::uint32_t cap, std::uint32_t* count, char* out) {
       return device ? hle::openxr::guest::xrGetVulkanDeviceExtensionsKHR(guest, host.system, cap, count, out)
                     : hle::openxr::guest::xrGetVulkanInstanceExtensionsKHR(guest, host.system, cap, count, out);

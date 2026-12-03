@@ -72,6 +72,11 @@ struct Thread {
   std::map<Spot, std::uint64_t> counts;
   std::uint64_t samples = 0, ticks = 0;  // counted, and looked at, this minute
   std::uint64_t cpu_last = 0, cpu_second = 0;  // sampler only
+  // The scheduler's account (sampler only): the last cumulative reading, and
+  // this minute's CPU time, run-queue delay and preemptions.
+  platform::ProfileSched sched_last;
+  bool sched_known = false;
+  std::uint64_t minute_cpu_ns = 0, minute_runq_ns = 0, minute_involuntary = 0;
   std::int64_t resolved_ns = 0;               // owner only
   std::int64_t woke_ns = 0;                   // owner only
   // Running time by core kind (hybrid CPUs), between waking and the next wait.
@@ -181,7 +186,7 @@ void summarize(std::uint64_t ticks_per_thread) {
   Namer namer;
   std::map<std::int32_t, std::string> names;
   if (std::vector<std::pair<std::int32_t, std::string>> list; threads::try_list(list)) names.insert(list.begin(), list.end());
-  struct Line { std::string thread; std::uint64_t samples, ticks; std::map<Spot, std::uint64_t> counts; double efficiency = -1; };
+  struct Line { std::string thread; std::uint64_t samples, ticks; std::map<Spot, std::uint64_t> counts; double efficiency = -1; std::string sched; };
   std::vector<Line> lines;
   for (const auto& t : all) {
     Line line;
@@ -191,6 +196,12 @@ void summarize(std::uint64_t ticks_per_thread) {
       line = {{}, t->samples, t->ticks, std::move(t->counts)};
       const auto p = t->performance_ns.exchange(0, relaxed), e = t->efficiency_ns.exchange(0, relaxed);
       if (p + e) line.efficiency = double(e) / double(p + e);
+      // Runnable but waiting for a CPU, as a share of the time it wanted one.
+      if (t->minute_cpu_ns + t->minute_runq_ns && t->minute_cpu_ns)
+        line.sched = std::format("; waited for a CPU {:.1f}% of its runnable time ({:.0f} ms), preempted {}x",
+                                 100.0 * double(t->minute_runq_ns) / double(t->minute_cpu_ns + t->minute_runq_ns),
+                                 double(t->minute_runq_ns) / 1e6, t->minute_involuntary);
+      t->minute_cpu_ns = t->minute_runq_ns = t->minute_involuntary = 0;
       t->counts.clear();
       t->samples = t->ticks = 0;
     }
@@ -205,7 +216,7 @@ void summarize(std::uint64_t ticks_per_thread) {
     for (const auto& [place, n] : line.counts) merged[namer(place)] += n;
     std::vector<Place> places;
     for (auto& [text, n] : merged) places.push_back({text, n});
-    log::info("hot", "{}", format(line.thread, line.samples, line.ticks, std::move(places), line.efficiency));
+    log::info("hot", "{}{}", format(line.thread, line.samples, line.ticks, std::move(places), line.efficiency), line.sched);
   }
 }
 
@@ -231,7 +242,26 @@ void run() {
           if (!t->guest || !platform::profile_cpu_time(t->native, ns)) continue;
           const auto delta = ns >= t->cpu_second && t->cpu_second ? ns - t->cpu_second : 0;
           t->cpu_second = ns;
-          if (delta) capture::thread_cpu(t->tid, delta);
+          platform::ProfileSched sched;
+          const bool known = platform::profile_sched(t->native, sched);
+          std::uint64_t runq = 0, voluntary = 0, involuntary = 0;
+          if (known && t->sched_known) {
+            runq = sched.runq_ns >= t->sched_last.runq_ns ? sched.runq_ns - t->sched_last.runq_ns : 0;
+            voluntary = sched.voluntary >= t->sched_last.voluntary ? sched.voluntary - t->sched_last.voluntary : 0;
+            involuntary = sched.involuntary >= t->sched_last.involuntary ? sched.involuntary - t->sched_last.involuntary : 0;
+            {
+              std::lock_guard counts(t->mutex);
+              t->minute_cpu_ns += delta;
+              t->minute_runq_ns += runq;
+              t->minute_involuntary += involuntary;
+            }
+          }
+          if (known) t->sched_last = sched;
+          const bool account = known && t->sched_known;
+          t->sched_known = known;
+          if (delta || runq)
+            capture::thread_cpu(t->tid, delta, account, runq, std::uint32_t(std::min<std::uint64_t>(voluntary, 0xffffffffu)),
+                                std::uint32_t(std::min<std::uint64_t>(involuntary, 0xffffffffu)));
           if (delta > 10'000'000) busy.emplace_back(delta, t);  // 1% of a core or more
         }
       }
@@ -289,7 +319,7 @@ void run() {
         for (unsigned i = 0; i < sample.frame_count && depth < stack.size(); ++i)
           if (!depth || stack[depth - 1] != sample.frame_returns[i]) stack[depth++] = sample.frame_returns[i];
         capture::sample(t->tid, at, std::uint8_t(spot.kind), spot.kind == Spot::pending ? sample.ip : spot.value,
-                        std::span(stack.data(), depth));
+                        std::span(stack.data(), depth), sample.processor);
       }
     }
     if (now >= minute) {

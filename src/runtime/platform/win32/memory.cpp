@@ -406,6 +406,7 @@ bool cpu_clock(CpuClock& out) {
   out = {};
   for (const auto& cpu : cpus) {
     sum += cpu.current_mhz;
+    out.core_mhz.push_back(cpu.current_mhz);
     out.max_mhz = std::max<std::uint64_t>(out.max_mhz, cpu.max_mhz);
   }
   out.mean_mhz = sum / cpus.size();

@@ -73,13 +73,26 @@ public class PowerManager {
   public static class WakeLock {
     private int count;
     private boolean referenceCounted = true;
+    // AOSP PowerManager.WakeLock: a lock that is not reference counted is held
+    // or not, and releasing it when not held does nothing (ExoPlayer's
+    // WakeLockManager does so); only a counted lock can be under-locked.
     public synchronized void acquire() {
       count = referenceCounted ? count + 1 : 1;
     }
-    public synchronized void release() {
+    public void acquire(long timeout) {
+      acquire();
+    }
+    public void release() {
+      release(0);
+    }
+    public synchronized void release(int flags) {
+      if (!referenceCounted) {
+        count = 0;
+        return;
+      }
       if (count == 0)
-        throw new IllegalStateException("WakeLock under-locked");
-      count = referenceCounted ? count - 1 : 0;
+        throw new RuntimeException("WakeLock under-locked");
+      --count;
     }
     public synchronized boolean isHeld() {
       return count > 0;

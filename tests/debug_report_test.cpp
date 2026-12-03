@@ -108,6 +108,11 @@ TEST_CASE("debug report: known causes, most specific first") {
                               "Callback\n");
   REQUIRE(main_thread);
   CHECK(main_thread->cause.find("uncaught Java exception") != std::string::npos);
+  // Another game thread's exception that ended the app (RDR's Play Games shortcuts thread).
+  auto other_thread = diagnose("E [runtime] The game stopped on an uncaught exception on its initialize-shortcuts "
+                               "thread: java.lang.NoClassDefFoundError: android/content/pm/ShortcutManager\n");
+  REQUIRE(other_thread);
+  CHECK(other_thread->cause.find("uncaught Java exception") != std::string::npos);
   // UE4 and Unity probe for optional patch OBBs at every start: the probe alone
   // names no cause (Pinball FX VR quit for another reason and was told to reinstall).
   CHECK_FALSE(diagnose("W [vfs] Missing expansion file: the game looked for patch.com.example.obb, which this "

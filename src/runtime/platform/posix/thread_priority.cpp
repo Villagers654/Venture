@@ -202,6 +202,26 @@ void restore_thread_priority_for_exit(std::int32_t tid) {
   if (target < current) setpriority(PRIO_PROCESS, id, target);
 #endif
 }
+int set_thread_affinity(std::int32_t tid, std::span<const std::uint32_t> host_cpus) {
+  auto& state = threads();
+  std::lock_guard lock(state.mutex);
+  auto it = state.ids.find(tid);
+  if (it == state.ids.end()) return -err::kESRCH;
+#ifdef __linux__
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (host_cpus.empty()) {
+    // Lifted: every CPU the process may use.
+    if (sched_getaffinity(0, sizeof(set), &set)) return -errno;
+  } else {
+    for (auto cpu : host_cpus) if (cpu < CPU_SETSIZE) CPU_SET(cpu, &set);
+  }
+  if (sched_setaffinity(static_cast<pid_t>(it->second->id), sizeof(set), &set)) return -errno;
+#else
+  (void)host_cpus;
+#endif
+  return 0;
+}
 int set_audio_thread_priority(std::int32_t tid, int fifo_priority) {
   if (fifo_priority != 0 && fifo_priority != 2 && fifo_priority != 3) return -err::kEINVAL;
   auto& state = threads();

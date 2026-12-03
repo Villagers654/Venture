@@ -10,6 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace venture::platform {
 void lower_background_thread_priority() {
@@ -184,6 +185,45 @@ int get_thread_priority(std::int32_t tid, int* nice) {
   auto it = state.handles.find(tid);
   if (it == state.handles.end()) return -err::kESRCH;
   *nice = it->second->nice.load(std::memory_order_relaxed);
+  return 0;
+}
+namespace {
+// Logical processor index (group * 64 + number) -> Windows CPU set ID.
+const std::map<std::uint32_t, ULONG>& cpu_set_ids() {
+  static const auto ids = [] {
+    std::map<std::uint32_t, ULONG> out;
+    ULONG size = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
+    std::vector<std::byte> buffer(size);
+    if (!size || !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), size, &size,
+                                             GetCurrentProcess(), 0))
+      return out;
+    for (ULONG at = 0; at < size;) {
+      const auto* item = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + at);
+      if (item->Type == CpuSetInformation)
+        out[item->CpuSet.Group * 64u + item->CpuSet.LogicalProcessorIndex] = item->CpuSet.Id;
+      at += item->Size;
+    }
+    return out;
+  }();
+  return ids;
+}
+}  // namespace
+int set_thread_affinity(std::int32_t tid, std::span<const std::uint32_t> host_cpus) {
+  auto& state = threads();
+  std::lock_guard lock(state.mutex);
+  auto it = state.handles.find(tid);
+  if (it == state.handles.end() || WaitForSingleObject(it->second->handle, 0) == WAIT_OBJECT_0) return -err::kESRCH;
+  // CPU sets, not hard affinity: they span processor groups and leave the
+  // scheduler's hybrid-core policy in charge within the chosen cores.
+  std::vector<ULONG> ids;
+  const auto& known = cpu_set_ids();
+  for (auto cpu : host_cpus)
+    if (auto found = known.find(cpu); found != known.end()) ids.push_back(found->second);
+  if (!host_cpus.empty() && ids.empty()) return -err::kEINVAL;
+  const bool lifted = host_cpus.empty() || ids.size() == known.size();
+  if (!SetThreadSelectedCpuSets(it->second->handle, lifted ? nullptr : ids.data(), lifted ? 0 : static_cast<ULONG>(ids.size())))
+    return GetLastError() == ERROR_ACCESS_DENIED ? -err::kEPERM : -err::kEINVAL;
   return 0;
 }
 int set_thread_priority(std::int32_t tid, int nice) {

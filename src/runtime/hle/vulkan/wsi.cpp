@@ -102,6 +102,7 @@ std::vector<VkFormat> offered_formats(VkPhysicalDevice physical) {
   return out;
 }
 VkExtent2D window_extent(android::NativeWindow* window) {
+  if (!window) return {UINT32_MAX, UINT32_MAX};  // headless: the swapchain decides
   std::lock_guard lock(window->lock);
   if (window->width <= 0 || window->height <= 0) return {UINT32_MAX, UINT32_MAX};
   return {std::uint32_t(window->width), std::uint32_t(window->height)};
@@ -133,6 +134,19 @@ VkResult VKAPI_CALL create_android_surface(VkInstance, const VkAndroidSurfaceCre
   auto surface = std::make_shared<Surface>();
   android::acquire(window.get());
   surface->window = window.get();
+  std::lock_guard lock(mutex);
+  *out = new_handle<VkSurfaceKHR>();
+  surfaces.emplace(*out, std::move(surface));
+  return VK_SUCCESS;
+}
+// VK_EXT_headless_surface: a surface with no window, as Meta Spatial SDK makes
+// for OpenXR rendering. Its swapchains are offscreen and presents go nowhere.
+VkResult VKAPI_CALL create_headless_surface(VkInstance, const VkHeadlessSurfaceCreateInfoEXT* info,
+                                            const VkAllocationCallbacks*, VkSurfaceKHR* out) {
+  if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+  *out = VK_NULL_HANDLE;
+  if (!info || info->flags) return VK_ERROR_INITIALIZATION_FAILED;
+  auto surface = std::make_shared<Surface>();
   std::lock_guard lock(mutex);
   *out = new_handle<VkSurfaceKHR>();
   surfaces.emplace(*out, std::move(surface));
@@ -351,7 +365,7 @@ VkResult VKAPI_CALL create_swapchain(VkDevice device, const VkSwapchainCreateInf
     return r == VK_ERROR_FORMAT_NOT_SUPPORTED ? VK_ERROR_INITIALIZATION_FAILED : r;
   }
   for (std::uint32_t i = 0; i < chain->images.size(); ++i) chain->available.push_back(i);
-  android::acquire(surface->window);
+  if (surface->window) android::acquire(surface->window);
   chain->window = surface->window;
   log::info("vulkan", "Guest swapchain {}x{} format {} with {} images (offscreen)", info->imageExtent.width,
             info->imageExtent.height, int(info->imageFormat), chain->images.size());
@@ -455,7 +469,7 @@ VkResult queue_present_impl(VkQueue queue, const VkPresentInfoKHR* info, bool* w
   std::span<const VkSemaphore> waits{info->pWaitSemaphores, info->waitSemaphoreCount};
   // A window consumer gets the completed pixels; the readback executes the waits.
   for (auto& [chain, index] : presents) {
-    if (!android::has_window_image_consumer(chain->window)) continue;
+    if (!chain->window || !android::has_window_image_consumer(chain->window)) continue;
     auto r = publish_window_image(binding->device, queue, binding->family, chain->images[index].image,
                                   chain->format, chain->extent, chain->window, waits);
     if (r != VK_SUCCESS) return r;
@@ -709,7 +723,8 @@ VkResult VKAPI_CALL create_render_pass2(VkDevice device, const VkRenderPassCreat
 }  // namespace
 
 bool emulated_wsi_extension(std::string_view name) {
-  return name == "VK_KHR_surface" || name == "VK_KHR_android_surface" || name == "VK_KHR_get_surface_capabilities2" ||
+  return name == "VK_KHR_surface" || name == "VK_KHR_android_surface" || name == "VK_EXT_headless_surface" ||
+         name == "VK_KHR_get_surface_capabilities2" ||
          name == "VK_KHR_swapchain" || name == "VK_KHR_swapchain_mutable_format";
 }
 bool host_wsi_extension(std::string_view name) {
@@ -723,6 +738,7 @@ void wsi_instance_extensions(std::vector<VkExtensionProperties>& values) {
   std::erase_if(values, [](auto& p) { return host_wsi_extension(p.extensionName) || emulated_wsi_extension(p.extensionName); });
   values.push_back({"VK_KHR_surface", VK_KHR_SURFACE_SPEC_VERSION});
   values.push_back({"VK_KHR_android_surface", VK_KHR_ANDROID_SURFACE_SPEC_VERSION});
+  values.push_back({"VK_EXT_headless_surface", VK_EXT_HEADLESS_SURFACE_SPEC_VERSION});
   values.push_back({"VK_KHR_get_surface_capabilities2", VK_KHR_GET_SURFACE_CAPABILITIES_2_SPEC_VERSION});
 }
 void wsi_device_extensions(std::vector<VkExtensionProperties>& values) {
@@ -734,6 +750,7 @@ PFN_vkVoidFunction wsi_override(std::string_view name) {
 #define FN(command, function) \
   if (name == #command) return reinterpret_cast<PFN_vkVoidFunction>(function)
   FN(vkCreateAndroidSurfaceKHR, create_android_surface);
+  FN(vkCreateHeadlessSurfaceEXT, create_headless_surface);
   FN(vkDestroySurfaceKHR, destroy_surface);
   FN(vkGetPhysicalDeviceSurfaceSupportKHR, surface_support);
   FN(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, surface_capabilities);

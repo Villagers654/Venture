@@ -48,6 +48,8 @@ struct ProfileSample {
   std::uint64_t cpu_ns = 0;
   std::int64_t cpu_cycles = -1;
   std::uint32_t activity = 0;
+  // The host CPU the thread was on when interrupted (-1: the host cannot say).
+  int processor = -1;
 };
 struct ProfileSymbol { std::uintptr_t begin = 0, end = 0; std::string name; };
 struct ProfileModule {
@@ -69,6 +71,11 @@ struct ProfilePowerThrottling {
 ProfilePowerThrottling profile_power_throttling() noexcept;
 ProfileThread profile_current_thread();
 bool profile_cpu_time(const ProfileThread&, std::uint64_t& nanoseconds) noexcept;
+// The scheduler's account of a thread, cumulative: time spent runnable but
+// waiting for a CPU (run-queue delay) and context switches it made itself
+// (blocking) or suffered (preemption). False when the host does not say.
+struct ProfileSched { std::uint64_t runq_ns = 0, voluntary = 0, involuntary = 0; };
+bool profile_sched(const ProfileThread&, ProfileSched&) noexcept;
 std::int64_t profile_cpu_cycles(const ProfileThread&) noexcept;
 std::vector<ProfileThread> profile_threads();
 // File name of the module a thread started in (e.g. "nvoglv64.dll"), for naming threads that

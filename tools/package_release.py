@@ -537,6 +537,15 @@ def package(build, output, angle, strip, readobj):
         subprocess.run([str(strip), "--strip-all", str(path)], check=True)
         if windows:
             remap_pe_source_names(path)
+    # Diagnostic build: the runtime's symbol index ships beside it, so session
+    # captures and debug reports name Venture's own functions (core/profile.cpp
+    # loads it; tools/capture_report.py --symbols reads it).
+    runtime = output / ("venture-runtime.exe" if windows else "venture-runtime")
+    nm = Path(strip).with_name(Path(strip).name.replace("strip", "nm"))
+    if runtime.is_file():
+        if not nm.is_file() and shutil.which(nm.name):
+            nm = Path(shutil.which(nm.name))
+        subprocess.run([sys.executable, str(ROOT / "tools/profile_symbols.py"), str(nm), str(runtime)], check=True)
     natives = [path for path in sorted(output.rglob("*")) if not path.is_relative_to(output / "layoutlib")
                and path.is_file() and (path.suffix in (".dll", ".exe") or (not windows and (".so" in path.name or path.name in ("venture", "venture-runtime", "java"))))]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:

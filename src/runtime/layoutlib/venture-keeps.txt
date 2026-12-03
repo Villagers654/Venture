@@ -10,6 +10,9 @@
 # activity and context classes) comes from layoutlib.
 # layoutlib's renderer draws into AOSP's ImageReader, whose natives are layoutlib's.
 ^android/media/(?!ImageReader$|Image$)
+# Video and camera frames reach a GL texture through Venture's SurfaceTexture; a
+# Surface made from one carries its native window (layoutlib-rules.txt window-handle).
+^android/graphics/SurfaceTexture$
 ^android/(database|hardware|net|bluetooth|location|telephony|security|system|print|nfc|accounts|accessibilityservice)/
 # AOSP's DocumentsContract stays: it reaches HostDocuments through ContentResolver.call as Venture's does.
 ^android/provider/(?!DocumentsContract(\$.*)?$)

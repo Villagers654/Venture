@@ -261,8 +261,10 @@ bool cpu_clock(CpuClock& out) {
     double khz = 0;
     if (!read_number(base + "scaling_cur_freq", khz)) {
       if (access(("/sys/devices/system/cpu/cpu" + std::to_string(cpu)).c_str(), F_OK)) break;
+      out.core_mhz.push_back(0);
       continue;  // offline or no cpufreq
     }
+    out.core_mhz.push_back(std::uint32_t(khz / 1000));
     sum += std::uint64_t(khz / 1000);
     ++count;
     if (double max = 0; read_number(base + "cpuinfo_max_freq", max)) out.max_mhz = std::max(out.max_mhz, std::uint64_t(max / 1000));

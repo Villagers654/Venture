@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
@@ -14,6 +15,7 @@
 #include <link.h>
 #include <linux/futex.h>
 #include <mutex>
+#include <sched.h>
 #include <sstream>
 #include <string_view>
 #include <sys/prctl.h>
@@ -36,6 +38,7 @@ struct Slot {
   std::atomic<std::uint32_t> state{idle};
   std::atomic<pid_t> target{0};
   std::uintptr_t rip = 0, rbp = 0, rsp = 0, lr = 0;
+  int processor = -1;
 };
 Slot slot;
 std::mutex sampler_mutex;  // samplers only; never taken by a parked target
@@ -73,6 +76,7 @@ void park(int, siginfo_t*, void* raw) {
     slot.rbp = static_cast<std::uintptr_t>(context.gregs[REG_RBP]);
     slot.rsp = static_cast<std::uintptr_t>(context.gregs[REG_RSP]);
 #endif
+    slot.processor = sched_getcpu();
     futex(slot.state, FUTEX_WAKE, 1);
     // Bounded: a sampler that vanished must not wedge the target.
     wait_change(slot.state, captured, 2'000'000'000);
@@ -227,6 +231,29 @@ bool profile_cpu_time(const ProfileThread& t, std::uint64_t& ns) noexcept {
   return true;
 }
 std::int64_t profile_cpu_cycles(const ProfileThread&) noexcept { return -1; }
+bool profile_sched(const ProfileThread& t, ProfileSched& out) noexcept {
+  // /proc/<tid>/schedstat: time on a CPU, time runnable and waiting, timeslices.
+  char path[64];
+  std::snprintf(path, sizeof path, "/proc/self/task/%u/schedstat", t.id);
+  std::FILE* f = std::fopen(path, "r");
+  if (!f) return false;
+  unsigned long long run = 0, wait = 0;
+  const bool ok = std::fscanf(f, "%llu %llu", &run, &wait) == 2;
+  std::fclose(f);
+  if (!ok) return false;
+  out.runq_ns = wait;
+  std::snprintf(path, sizeof path, "/proc/self/task/%u/status", t.id);
+  if (std::FILE* s = std::fopen(path, "r")) {
+    char line[256];
+    while (std::fgets(line, sizeof line, s)) {
+      unsigned long long n = 0;
+      if (std::sscanf(line, "voluntary_ctxt_switches: %llu", &n) == 1) out.voluntary = n;
+      else if (std::sscanf(line, "nonvoluntary_ctxt_switches: %llu", &n) == 1) out.involuntary = n;
+    }
+    std::fclose(s);
+  }
+  return true;
+}
 bool profile_sample(const ProfileThread& t, const Cpu* cpu, const std::atomic<std::uint32_t>* activity, ProfileSample& out) noexcept {
   if (!install_handler() || t.id == profile_thread_id()) return false;
   std::lock_guard lock(sampler_mutex);
@@ -247,6 +274,7 @@ bool profile_sample(const ProfileThread& t, const Cpu* cpu, const std::atomic<st
   }
   if (activity) out.activity = activity->load(std::memory_order_relaxed);
   out.ip = slot.rip;
+  out.processor = slot.processor;
   if (cpu) {
     const auto snapshot = cpu->profile_snapshot(out.ip);
     out.guest_pc = snapshot.pc; out.translated = snapshot.translated;

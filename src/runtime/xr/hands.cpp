@@ -56,7 +56,10 @@ HandModel make_model(bool left) {
         m.positions.push_back(p);
         m.normals.push_back(normal);
         m.uv.push_back({float(k) / 6, float(end)});
-        m.blends.push_back({static_cast<std::int16_t>(parent), -1, -1, -1});
+        // Every slot names a real joint, as Quest's meshes do; the unused ones
+        // weigh 0. Meta Spatial SDK looks all four up (a -1 read out of bounds).
+        const auto bone = static_cast<std::int16_t>(parent);
+        m.blends.push_back({bone, bone, bone, bone});
         m.weights.push_back({1, 0, 0, 0});
       }
     for (int k = 0; k < 6; ++k) {
