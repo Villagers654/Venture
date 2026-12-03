@@ -5,6 +5,7 @@
 // (stats_overlay.h: extend is null there). A 2D app's panel in the headset is
 // the PC runtime's too (xr/panel_window.h): on a headset the system shows 2D
 // apps, so a VR session never has a panel session to release first.
+#include "core/capture.h"
 #include "xr/eye_gaze.h"
 #include "xr/host_teardown.h"
 #include "xr/panel_window.h"
@@ -39,3 +40,11 @@ bool host_teardown_faulted() { return false; }
 void reset_host_teardown_fault() {}
 void note_host_teardown_fault() {}
 }  // namespace venture::xr
+
+// The diagnostic build's session recorder (core/capture.h) is the PC runtime's;
+// the stall watcher and the XR session report to it, and a headset game records nothing.
+namespace venture::capture {
+bool enabled() noexcept { return false; }
+void host_call(std::int32_t, std::uint8_t, const char*, std::uint64_t, std::int64_t, std::int64_t) noexcept {}
+void frame(std::int32_t, std::int64_t, std::int64_t) noexcept {}
+}  // namespace venture::capture
