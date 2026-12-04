@@ -2,10 +2,14 @@
 
 #include <atomic>
 #include <bit>
+#include <cstdint>
 #include <format>
 #include <limits>
+#include <mutex>
+#include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "common/log.h"
 #include "core/address_space.h"
@@ -17,10 +21,69 @@
 #include "hle/libc/libc_a.h"
 namespace venture::hle::libc {
 namespace {
-std::atomic<std::uint64_t> allocated_bytes{0};
+// Per-thread byte deltas keep malloc/free off a shared atomic cache line while
+// keeping mallinfo() exact across threads.
+struct alignas(64) ThreadAllocatedBytes {
+  std::atomic<std::int64_t> delta{0};
+};
+struct AllocatedBytesRegistry {
+  std::mutex mutex;
+  std::atomic<std::int64_t> retired{0};
+  std::vector<ThreadAllocatedBytes*> live;
+};
+AllocatedBytesRegistry& allocated_bytes_registry() {
+  static auto* registry = new AllocatedBytesRegistry;
+  return *registry;
+}
+inline ThreadAllocatedBytes* const kRetiredBytesSlot =
+    reinterpret_cast<ThreadAllocatedBytes*>(static_cast<std::uintptr_t>(1));
+constinit thread_local ThreadAllocatedBytes* thread_allocated_bytes = nullptr;
+struct ThreadAllocatedBytesOwner {
+  ThreadAllocatedBytes* slot;
+  ThreadAllocatedBytesOwner() noexcept : slot(new (std::nothrow) ThreadAllocatedBytes{}) {
+    if (!slot) return;
+    try {
+      auto& r = allocated_bytes_registry();
+      std::lock_guard lock(r.mutex);
+      r.live.push_back(slot);
+      thread_allocated_bytes = slot;
+    } catch (...) {
+      delete slot;
+      slot = nullptr;
+    }
+  }
+  ~ThreadAllocatedBytesOwner() {
+    thread_allocated_bytes = kRetiredBytesSlot;
+    if (!slot || os_quit::requested()) return;
+    auto& r = allocated_bytes_registry();
+    std::lock_guard lock(r.mutex);
+    r.retired.fetch_add(slot->delta.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    std::erase(r.live, slot);
+    delete slot;
+  }
+};
+void adjust_allocated_bytes(std::int64_t delta) noexcept {
+  auto* slot = thread_allocated_bytes;
+  if (!slot) [[unlikely]] {
+    thread_local ThreadAllocatedBytesOwner owner;
+    slot = owner.slot;
+  }
+  if (!slot || slot == kRetiredBytesSlot) [[unlikely]] {
+    allocated_bytes_registry().retired.fetch_add(delta, std::memory_order_relaxed);
+    return;
+  }
+  slot->delta.store(slot->delta.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+}
+std::uint64_t total_allocated_bytes() {
+  auto& r = allocated_bytes_registry();
+  std::lock_guard lock(r.mutex);
+  std::int64_t total = r.retired.load(std::memory_order_relaxed);
+  for (const auto* slot : r.live) total += slot->delta.load(std::memory_order_relaxed);
+  return total > 0 ? static_cast<std::uint64_t>(total) : 0;
+}
 void* record(void* p) {
   if (p)
-    allocated_bytes.fetch_add(mi_usable_size(p), std::memory_order_relaxed);
+    adjust_allocated_bytes(static_cast<std::int64_t>(mi_usable_size(p)));
   else
     set_error(err::kENOMEM);
   return p;
@@ -77,7 +140,7 @@ void* allocate(std::uint64_t size) { return record(guest_heap::allocator.aligned
 void deallocate(void* p) {
   if (!p || !owned("free", p)) return;
   const auto size = mi_usable_size(p);
-  allocated_bytes.fetch_sub(size, std::memory_order_relaxed);
+  adjust_allocated_bytes(-static_cast<std::int64_t>(size));
   if (size > RecentFrees::max_bytes) return guest_heap::allocator.free(p);
   auto& recent = recent_frees;
   auto* oldest = std::exchange(recent.blocks[recent.next], p);
@@ -110,7 +173,7 @@ void* reallocate(void* p, std::uint64_t size) {
     set_error(err::kENOMEM);
     return nullptr;
   }
-  allocated_bytes.fetch_sub(old, std::memory_order_relaxed);
+  adjust_allocated_bytes(-static_cast<std::int64_t>(old));
   return record(out);
 }
 namespace {
@@ -151,7 +214,7 @@ void* rounded_page_allocate(std::uint64_t n) {
 void mallinfo_handler(CallContext& c) {
   auto out = g2h<std::uint64_t>(c.x(8));
   std::fill_n(out, 10, 0);
-  out[0] = out[7] = allocated_bytes.load(std::memory_order_relaxed);
+  out[0] = out[7] = total_allocated_bytes();
 }
 int mallopt_impl(int, int) {
   log::warn("libc", "mallopt: unsupported allocator tuning");
