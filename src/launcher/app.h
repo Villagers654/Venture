@@ -85,7 +85,32 @@ private:
   std::string toast_;         // notice_ as currently shown
   double toast_since_ = 0;    // ImGui time it appeared
   std::set<std::string> log_open_; // games whose runtime log is expanded
-  int page_ = 0, sort_ = 1, game_tab_ = 0;
+  enum class GameTab { about, changelog, addons, mods, controls, settings };
+  enum class ViewTransition { none, page, forward, back };
+  int page_ = 0, sort_ = 1;
+  bool updates_only_ = false;
+  GameTab game_tab_ = GameTab::about;
+  std::set<std::string> expanded_posts_;
+  // View transition state (page switches, library <-> game drill-in, game tab switches).
+  int last_view_page_ = -1;
+  std::string last_view_selected_;
+  ViewTransition view_transition_ = ViewTransition::none;
+  double view_transition_start_ = -10.0;
+  std::string last_tab_game_;
+  GameTab last_game_tab_ = GameTab::about;
+  double tab_transition_start_ = -10.0;
+  float tab_transition_dir_ = 0.f;  // +1: moved right, -1: moved left
+  float game_tab_floor_h_ = 0.f;    // prevents scroll yank when switching tabs while scrolled
+  // Library responsive grid stability (column hysteresis + smooth card reflow on reflow/sort/filter).
+  struct GridCardPos {
+    float x = 0.f, y = 0.f;      // last rendered grid-local position
+    float ox = 0.f, oy = 0.f;    // decaying spring offset toward target
+    float vx = 0.f, vy = 0.f;    // spring velocity
+    int last_frame = -10;
+    size_t last_index = 0;
+  };
+  int library_columns_ = 0;
+  std::map<std::string, GridCardPos> library_card_pos_;
   std::map<int, SDL_Texture *> logos_; // rasterized logo by pixel size
   SDL_Texture *logo(int pixels);
   std::map<int, SDL_Texture *> steam_logos_;
@@ -162,6 +187,7 @@ private:
   std::vector<openxr_layers::Runtime> xr_runtimes_;
   double xr_runtimes_checked_ = -10;
   void draw_game_settings(const meta::Game& g, float width);
+  void draw_game_changelog(const meta::Game& g, float width);
   bool smoke_played_ = false, smoke_auth_opened_ = false, smoke_reported_ = false;
   bool smoke_detail_started_ = false;
   uint64_t smoke_play_requested_unix_ms_ = 0;
@@ -182,6 +208,13 @@ private:
   std::string exit_reason_;
   float scale_ = 1;
   chrome::Frame chrome_{};  // last frame's window chrome, for the hit test
+  SDL_FRect titlebar_controls_{};  // left-side interactive titlebar controls (collapse toggle, badge)
+  float sidebar_width_ = 216;  // live animated sidebar width in pixels, shared with draw_toast()
+  bool in_frame_ = false;  // guards re-entrant live redraw during Windows modal resize
+  uint64_t last_frame_ns_ = 0;    // frame-start timestamp for true frame-to-frame DeltaTime
+  uint64_t last_present_ns_ = 0;  // post-present timestamp for duplicate expose debounce
+  bool steam_banner_dismissed_ = false;
+  std::string steam_banner_reason_;
   uint64_t last_input_ = 0;
   std::optional<library::Install> uninstall_target_;
   std::optional<download::Job> cancel_target_;
@@ -335,6 +368,9 @@ private:
   void art(std::string_view id, ImVec2 size, float rounding, float zoom = 0,
            ImDrawFlags corners = 0);
   void draw_sidebar();
+  void draw_titlebar();
+  void toggle_sidebar();
+  void render_frame(bool clamp_dt, float refresh_hz);
   void draw_game_page();
   void draw_toast();
   void draw_chrome();
