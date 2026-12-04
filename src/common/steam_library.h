@@ -47,6 +47,9 @@ struct Result {
   // shortcut starts <old exe>"), so a restart prompt that keeps coming back
   // shows what keeps changing.
   std::string reason;
+  // While pending: how many games actually need shortcuts added or updated
+  // (as distinct from `games`, which is the full synced library size).
+  size_t pending_games = 0;
 };
 // Steam's own way to add a non-Steam game while it runs (Linux): a desktop
 // entry handed to its steam://addnonsteamgame handler, which takes a local file
