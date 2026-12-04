@@ -10,8 +10,7 @@ void style_native_window(SDL_Window* window, unsigned char r, unsigned char g, u
 void prefer_native_video_driver();
 // What to tell the user when SDL video cannot start.
 const char* video_unavailable_message();
-// Whether the launcher frames its own window (a borderless window with its
-// own title strip and buttons): on Wayland, where decorations would otherwise
-// need libdecor and its GTK/cairo plugins. Windows frames the window natively.
+// Whether the launcher frames its own window with an integrated titlebar
+// (Windows and Linux desktop; Android panels keep the headset's OS frame).
 bool client_side_decorations();
 }

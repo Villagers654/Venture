@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <fstream>
 #include <utility>
@@ -62,6 +63,15 @@ static float ui_scale(SDL_Window *window) {
 static float pixel_density(SDL_Window *window) {
   const auto density = SDL_GetWindowPixelDensity(window);
   return density > 0 ? density : 1.f;
+}
+// Current display's native refresh rate for the monitor hosting `window`.
+static float window_refresh_hz(SDL_Window *window) {
+  SDL_DisplayID display = window ? SDL_GetDisplayForWindow(window) : 0;
+  if (!display) display = SDL_GetPrimaryDisplay();
+  const SDL_DisplayMode *mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
+  if (mode && mode->refresh_rate >= 24.f && mode->refresh_rate <= 1000.f)
+    return mode->refresh_rate;
+  return 60.f;
 }
 namespace {
 SDL_Renderer *g_ime_renderer = nullptr;
@@ -131,7 +141,13 @@ App::App(Options options) : Core(std::move(options)) {
           float x = float(point->x), y = float(point->y);
           if (app->renderer_)
             SDL_RenderCoordinatesFromWindow(app->renderer_, x, y, &x, &y);
-          return chrome::hit_test(app->chrome_, {int(x), int(y)});
+          const auto result = chrome::hit_test(app->chrome_, {int(x), int(y)});
+          if (result == SDL_HITTEST_DRAGGABLE) {
+            const auto &lc = app->titlebar_controls_;
+            if (x >= lc.x && x < lc.x + lc.w && y >= lc.y && y < lc.y + lc.h)
+              return SDL_HITTEST_NORMAL;
+          }
+          return result;
         },
         this);
   SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED,
@@ -168,6 +184,8 @@ App::App(Options options) : Core(std::move(options)) {
     SDL_ShowWindow(window_);
   if (options_.smoke_view == "downloads")
     page_ = 1;
+  if (options_.smoke_view == "library-collapsed" || options_.smoke_view == "library-collapsed-tip")
+    settings_.sidebar_collapsed = true;
   // The library searched for the text after ':' (library-search:, library-hover:,
   // library-menu:), for screenshots of particular cards.
   if (const auto colon = options_.smoke_view.find(':');
@@ -737,20 +755,104 @@ void App::report_smoke() {
     SDL_DestroySurface(surface);
   }
 }
+void App::toggle_sidebar() {
+  settings_.sidebar_collapsed = !settings_.sidebar_collapsed;
+  if (options_.smoke_view.empty())
+    action([&] { settings_.save(data_); });
+}
+void App::render_frame(bool clamp_dt, float refresh_hz) {
+  struct Guard {
+    bool &flag;
+    ~Guard() { flag = false; }
+  };
+  in_frame_ = true;
+  Guard guard{in_frame_};
+  ui::load_script_fonts(i18n::language());  // a language chosen in Settings applies at once
+  ui::begin_motion_frame();
+  ImGui_ImplSDLRenderer3_NewFrame();
+  ImGui_ImplSDL3_NewFrame();
+  {
+    // ImGui works in framebuffer pixels (see ui_scale), not window coordinates.
+    auto &io = ImGui::GetIO();
+    int w = 0, h = 0;
+    if (io.DisplaySize.x > 0 && io.DisplaySize.y > 0 && SDL_GetCurrentRenderOutputSize(renderer_, &w, &h)) {
+      io.DisplaySize = {float(w), float(h)};
+      io.DisplayFramebufferScale = {1, 1};
+    }
+    const uint64_t now_ns = SDL_GetTicksNS();
+    // Measure frame-to-frame elapsed time at the same point every frame (never
+    // from post-Present, which excluded the vblank wait and made animations run
+    // in slow motion). On the first frame waking from idle sleep, clamp to one
+    // host frame so animations glide cleanly instead of jumping.
+    if (clamp_dt || last_frame_ns_ == 0) {
+      io.DeltaTime = 1.f / std::max(refresh_hz, 30.f);
+    } else {
+      const float real_dt = float(double(now_ns - last_frame_ns_) / 1'000'000'000.0);
+      io.DeltaTime = std::clamp(real_dt, 1.f / 1000.f, 1.f / 20.f);
+    }
+    last_frame_ns_ = now_ns;
+  }
+  ImGui::NewFrame();
+  draw();
+  ui::draw_tooltip();
+  ImGui::Render();
+  SDL_SetRenderDrawColor(renderer_, 26, 27, 30, 255);
+  SDL_RenderClear(renderer_);
+  ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
+}
 int App::run() {
   exit_signal = 0;
   const auto previous_int = std::signal(SIGINT, request_signal_exit);
   const auto previous_term = std::signal(SIGTERM, request_signal_exit);
   auto started = SDL_GetTicks();
   last_input_ = started;
+  // Live-redraw on Windows during modal border resize drags so the layout
+  // reflows smoothly at host refresh instead of freezing until release.
+  auto live_resize = [](void *userdata, SDL_Event *e) -> bool {
+    auto *app = static_cast<App *>(userdata);
+    if (!e || !app->window_ || e->window.windowID != SDL_GetWindowID(app->window_))
+      return true;
+    if (e->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+      app->scale_ = ui_scale(app->window_) * float(app->settings_.interface_size) / 100;
+      if (ImGui::GetCurrentContext()) app->theme();
+      return true;
+    }
+    if (e->type != SDL_EVENT_WINDOW_EXPOSED)
+      return true;
+    if (app->in_frame_ || app->quit_ || !app->renderer_ || !ImGui::GetCurrentContext() ||
+        app->options_.launch_requested || !app->options_.screenshot.empty())
+      return true;
+    // Skip redundant back-to-back expose notifications if the size didn't change
+    // and we just presented within the last millisecond.
+    int rw = 0, rh = 0;
+    SDL_GetCurrentRenderOutputSize(app->renderer_, &rw, &rh);
+    const auto &io = ImGui::GetIO();
+    const bool size_changed = int(io.DisplaySize.x) != rw || int(io.DisplaySize.y) != rh;
+    const uint64_t now_ns = SDL_GetTicksNS();
+    if (!size_changed && app->last_present_ns_ && (now_ns - app->last_present_ns_) < 1'500'000ULL)
+      return true;
+    ui::begin_input_frame();
+    app->render_frame(false, window_refresh_hz(app->window_));
+    SDL_RenderPresent(app->renderer_);
+    app->last_present_ns_ = SDL_GetTicksNS();
+    app->last_input_ = SDL_GetTicks();
+    return true;
+  };
+  SDL_AddEventWatch(live_resize, this);
+  int fast_frames = 0;
+  int settle_frames = 4;  // render initial startup frames cleanly before idling
+  bool slept_last_frame = false;
+  uint64_t last_render_ms = 0;
   while (!quit_) {
     if (exit_signal) {
       exit_reason_ = "signal";
       smoke_exit_ = 128 + int(exit_signal);
       break;
     }
-    auto frame = SDL_GetTicks();
+    const float refresh_hz = window_refresh_hz(window_);
+    ui::begin_input_frame();
     SDL_Event event{};
+    bool got_event = false;
     auto process = [&](SDL_Event &e) {
       // Pointer positions from window coordinates to pixels, ImGui's coordinates.
       SDL_ConvertEventToRenderCoordinates(renderer_, &e);
@@ -762,8 +864,34 @@ int App::run() {
           exit_reason_ = e.type == SDL_EVENT_QUIT ? "quit_event" : "window_close";
         quit_ = true;
       }
-      if (e.type >= SDL_EVENT_KEY_DOWN && e.type <= SDL_EVENT_MOUSE_WHEEL)
+      if (e.type == SDL_EVENT_MOUSE_WHEEL) {
+        const float wy = e.wheel.y;
+        const float wx = e.wheel.x;
+        const float frac = std::abs(wy - std::round(wy));
+        const bool precision = (std::abs(wy) > 0.f && std::abs(wy) < 0.95f) || frac > 0.01f;
+        ui::feed_wheel(wy, wx, precision);
+      }
+      if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_B && (e.key.mod & SDL_KMOD_CTRL) &&
+          !e.key.repeat && ImGui::GetCurrentContext() && !ImGui::GetIO().WantTextInput) {
+        toggle_sidebar();
+      }
+      // Ignore sub-deadzone gamepad stick jitter so a plugged-in controller or
+      // VR joystick never keeps the launcher rendering at full refresh while idle.
+      const bool gamepad_axis =
+          e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(int(e.gaxis.value)) >= 8000;
+      const bool is_ui_event =
+          (e.type >= SDL_EVENT_KEY_DOWN && e.type <= SDL_EVENT_MOUSE_WHEEL) ||
+          (e.type >= SDL_EVENT_FINGER_DOWN && e.type <= SDL_EVENT_FINGER_CANCELED) ||
+          gamepad_axis ||
+          (e.type >= SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.type <= SDL_EVENT_GAMEPAD_TOUCHPAD_UP) ||
+          (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST) ||
+          e.type == SDL_EVENT_DROP_FILE ||
+          e.type == wake_event_;
+      if (is_ui_event) {
+        got_event = true;
         last_input_ = SDL_GetTicks();
+        settle_frames = std::max(settle_frames, 3);
+      }
       // A dropped APK, folder or archive opens the import page with it.
       // A .json dropped on a Controls page is a controls file. Mods (a .qmod,
       // a patched APK of an installed version, a file a game's mod takes on its
@@ -788,19 +916,56 @@ int App::run() {
         theme();
       }
     };
-    // Idle, the window redraws 10 times a second; while a game plays, once a
-    // second, so it takes next to no GPU time from the game (on a standalone
-    // headset they share one mobile GPU). Any input redraws at once.
+    // Full host refresh rate only while animating, dragging, or settling right
+    // after input. When completely still, block in SDL_WaitEventTimeout and skip
+    // redundant GPU frames altogether (~0% CPU, 0% GPU at idle).
     const bool playing = std::ranges::any_of(running_, [](const auto& r) { return r.second.process.active(); });
-    int wait =
-        (frame - last_input_ > 1200 && !ImGui::IsAnyItemActive()) ? (playing ? 1000 : 100) : 0;
-    if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)
+    const SDL_WindowFlags win_flags = SDL_GetWindowFlags(window_);
+    const bool minimized = (win_flags & SDL_WINDOW_MINIMIZED) != 0;
+    const bool focused = (win_flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+    const bool active_motion = ui::is_animating() && (!playing || focused);
+    const bool pointer_drag =
+        ImGui::IsAnyItemActive() &&
+        (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+         ImGui::IsMouseDown(ImGuiMouseButton_Middle));
+    const bool text_caret = focused && ImGui::GetIO().WantTextInput;
+    const bool busy_dl = downloads_->busy();
+    const bool has_toast = !toast_.empty() || !notice_.empty();
+    const bool smoke_active = options_.smoke_seconds > 0 || !options_.smoke_install.empty() ||
+                              options_.smoke_import_start || options_.launch_requested;
+    int wait = 0;
+    if (minimized && !smoke_active) {
+      wait = 1000;
+    } else if (active_motion || pointer_drag || settle_frames > 0) {
+      wait = 0;
+    } else if (smoke_active) {
+      wait = 50;
+    } else if (playing && !focused) {
+      wait = 1000;
+    } else if (busy_dl) {
+      wait = 100;
+    } else if (text_caret || signing_in_) {
       wait = 250;
+    } else if (has_toast || !running_.empty() || !launch_pending_.empty()) {
+      wait = 400;
+    } else if (steam_pending_ || steam_restart_) {
+      wait = 1000;
+    } else {
+      wait = 2000;
+    }
+    slept_last_frame = wait > 0;
     if (wait && SDL_WaitEventTimeout(&event, wait))
       process(event);
     while (SDL_PollEvent(&event))
       process(event);
+    const std::string notice_before = notice_;
+    const bool steam_before = steam_pending_;
+    const std::string selected_before = selected_;
     tick();
+    if (notice_ != notice_before || steam_pending_ != steam_before) {
+      got_event = true;
+      settle_frames = std::max(settle_frames, 3);
+    }
     if (options_.launch_requested) {
       if (!direct_started_ && !scanning_) {
         direct_started_ = true;
@@ -921,27 +1086,29 @@ int App::run() {
       smoke_auth_opened_ = true;
       sign_in();
     }
-    ui::load_script_fonts(i18n::language());  // a language chosen in Settings applies at once
-    ImGui_ImplSDLRenderer3_NewFrame();
-    ImGui_ImplSDL3_NewFrame();
-    {
-      // ImGui works in framebuffer pixels (see ui_scale), not window coordinates.
-      auto &io = ImGui::GetIO();
-      int w = 0, h = 0;
-      if (io.DisplaySize.x > 0 && io.DisplaySize.y > 0 && SDL_GetCurrentRenderOutputSize(renderer_, &w, &h)) {
-        io.DisplaySize = {float(w), float(h)};
-        io.DisplayFramebufferScale = {1, 1};
-      }
+    if (selected_ != selected_before) {
+      got_event = true;
+      settle_frames = std::max(settle_frames, 3);
     }
-    ImGui::NewFrame();
-    draw();
-    ImGui::Render();
-    SDL_SetRenderDrawColor(renderer_, 26, 27, 30, 255);
-    SDL_RenderClear(renderer_);
-    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
+    const uint64_t now_ms = SDL_GetTicks();
     const bool timed_out =
         options_.smoke_seconds &&
-        SDL_GetTicks() - started >= uint64_t(options_.smoke_seconds) * 1000;
+        now_ms - started >= uint64_t(options_.smoke_seconds) * 1000;
+    const bool need_caret_frame = text_caret && (now_ms - last_render_ms >= 350);
+    const bool need_toast_frame = has_toast && (now_ms - last_render_ms >= 500);
+    const bool need_dl_frame = busy_dl && (now_ms - last_render_ms >= 100);
+    const bool need_running_frame = !running_.empty() && (now_ms - last_render_ms >= 1000);
+    const bool should_render =
+        (!minimized && (got_event || active_motion || pointer_drag || settle_frames > 0 ||
+                        need_caret_frame || need_toast_frame || need_dl_frame || need_running_frame)) ||
+        timed_out || smoke_exit_.has_value() || (smoke_active && last_render_ms == 0);
+    if (!should_render) {
+      fast_frames = 0;
+      continue;
+    }
+    const uint64_t frame_start_ns = SDL_GetTicksNS();
+    if (settle_frames > 0 && !got_event) --settle_frames;
+    render_frame(slept_last_frame, refresh_hz);
     if (timed_out && !options_.smoke_install.empty() && !smoke_exit_) {
       smoke_install_error_ = "Timed out before the install finished.";
       smoke_exit_ = 1;
@@ -960,10 +1127,23 @@ int App::run() {
       quit_ = true;
     }
     SDL_RenderPresent(renderer_);
-    auto elapsed = SDL_GetTicks() - frame;
-    if (elapsed < 17)
-      SDL_Delay(Uint32(17 - elapsed));
+    last_render_ms = SDL_GetTicks();
+    last_present_ns_ = SDL_GetTicksNS();
+    // Present paces directly to the host display's vblank when VSync is active.
+    // Only pace manually (via pure OS sleep SDL_DelayNS, never busy-spinning
+    // SDL_DelayPrecise) if VSync is unavailable or not blocking.
+    const uint64_t frame_ns = last_present_ns_ - frame_start_ns;
+    const uint64_t target_ns = uint64_t(1'000'000'000.0 / double(refresh_hz));
+    int vsync = 0;
+    SDL_GetRenderVSync(renderer_, &vsync);
+    if (!slept_last_frame && vsync == 1 && frame_ns < (target_ns * 4) / 10)
+      ++fast_frames;
+    else
+      fast_frames = 0;
+    if ((vsync <= 0 || fast_frames >= 4) && frame_ns < target_ns)
+      SDL_DelayNS(target_ns - frame_ns);
   }
+  SDL_RemoveEventWatch(live_resize, this);
   if (exit_reason_.empty()) exit_reason_ = "launcher_quit";
   std::vector<std::optional<int>> codes;
   for (auto &[id, r] : running_) {
