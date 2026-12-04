@@ -196,14 +196,13 @@ void Core::start(bool refresh_library) {
   if (refresh_library && session_ && !options_.offline && !options_.launch_requested)
     refresh();
 }
-bool Core::update_available(std::string_view id) const {
+bool Core::newer_build_available(std::string_view id) const {
   const auto *local = installed(id);
-  if (!local)
+  if (!local || !meta::version_binary(id).empty())
     return false;
   auto detail = details_.find(std::string(id));
   if (detail == details_.end()) {
     // Until the details are read: a newer version code in the library listing.
-    // Pinned versions have their own id, so they never match a listing here.
     const auto current = number(Json(local->plan.version_code));
     uint64_t live = 0;
     for (const auto &g : games_)
@@ -214,6 +213,9 @@ bool Core::update_available(std::string_view id) const {
   auto live = number(Json(detail->second.version_code)), current = number(Json(local->plan.version_code));
   return live && current ? live > current
                          : (!detail->second.live_id.empty() && detail->second.live_id != local->plan.binary_id);
+}
+bool Core::update_available(std::string_view id) const {
+  return !update_pinned(id) && newer_build_available(id);
 }
 void Core::shutdown() {
   if (stopped_)
@@ -1463,6 +1465,42 @@ void Core::set_in_steam(std::string_view app_id, bool in) {
   settings_.save(data_);
   sync_steam();
 }
+void Core::set_update_pinned(std::string_view app_id, bool pinned) {
+  if (!meta::version_binary(app_id).empty()) return;
+  const std::string id(app_id);
+  if (pinned == settings_.pinned_updates.contains(id)) return;
+  if (pinned) settings_.pinned_updates.insert(id);
+  else settings_.pinned_updates.erase(id);
+  settings_.save(data_);
+}
+void Core::request_developer_posts(std::string_view app_id, bool force) {
+  const std::string store_id = store_id_of(app_id);
+  if (options_.offline || !digits(store_id, 5)) return;
+  if (!force && (dev_posts_.contains(store_id) || dev_posts_error_.contains(store_id))) return;
+  if (!dev_posts_pending_.insert(store_id).second) return;
+  dev_posts_error_.erase(store_id);
+  const auto epoch = epoch_;
+  worker_->submit([this, epoch, store_id](std::stop_token stop) -> Worker::Completion {
+    std::vector<meta::DeveloperPost> posts;
+    std::string failure;
+    try {
+      // Anonymous public storefront request: never sends account credentials.
+      posts = meta::Store({}, stop).developer_posts(store_id);
+    } catch (...) {
+      failure = exception_text();
+    }
+    return [this, epoch, store_id, posts = std::move(posts), failure = std::move(failure)] {
+      dev_posts_pending_.erase(store_id);
+      if (epoch != epoch_) return;
+      if (failure.empty()) {
+        dev_posts_[store_id] = std::move(posts);
+        dev_posts_error_.erase(store_id);
+      } else {
+        dev_posts_error_[store_id] = failure;
+      }
+    };
+  });
+}
 void Core::set_hidden(std::string_view app_id, bool hidden) {
   const std::string id(app_id);
   if (hidden == settings_.hidden.contains(id)) return;
@@ -2292,6 +2330,8 @@ void Core::sync_steam() {
   if (scanning_) return;  // the scan in flight syncs when it finishes
   if (!steam_scan_reliable_) {
     steam_pending_ = false;
+    steam_pending_games_ = 0;
+    steam_pending_reason_.clear();
     if (!steam_unreliable_reported_)
       log::warn("steam", "Steam sync waits for a complete installation scan; shortcuts stay as they are.");
     steam_unreliable_reported_ = true;
@@ -2303,7 +2343,12 @@ void Core::sync_steam() {
   }
   steam_unreliable_reported_ = false;
   if (options_.launch_requested || steam_busy_) return;
-  if (!settings_.add_games_to_steam) { steam_pending_ = false; return; }
+  if (!settings_.add_games_to_steam) {
+    steam_pending_ = false;
+    steam_pending_games_ = 0;
+    steam_pending_reason_.clear();
+    return;
+  }
   steam_busy_ = true;
   const auto generation = steam_generation_.load();
   std::vector<steam_library::Game> titles;
@@ -2361,9 +2406,11 @@ void Core::sync_steam() {
         steam_busy_ = false;
         steam_pending_ = result.pending;
         steam_games_ = result.games;
+        steam_pending_games_ = result.pending_games;
+        steam_pending_reason_ = result.reason;
         steam_titles_ = titles;
         if (result.pending)
-          log::info("steam", "{} games wait for Steam to close ({}).", result.games, result.reason);
+          log::info("steam", "{} games wait for Steam to close ({}).", result.pending_games, result.reason);
         else
           log::info("steam", "Steam has {} Venture games.", result.games);
         if (generation != steam_generation_) { sync_steam(); return; }
@@ -2379,6 +2426,8 @@ void Core::sync_steam() {
         // Retrying every poll cannot fix it (an ambiguous Steam profile, an
         // unreadable root); the next scan or install tries again.
         steam_pending_ = false;
+        steam_pending_games_ = 0;
+        steam_pending_reason_.clear();
         log::warn("steam", "Steam sync skipped: {}", message);
         if (steam_restart_) {
           steam_restart_ = false;
