@@ -149,6 +149,58 @@ TEST_CASE("Hidden library entries and Show hidden survive a settings round trip"
   CHECK(loaded.hidden == std::set<std::string>{"1234567890"});
   CHECK_FALSE(loaded.show_hidden);
 }
+TEST_CASE("Sidebar collapsed state survives a settings round trip") {
+  Profile profile;
+  auto settings = library::Settings::load(profile.root);
+  CHECK_FALSE(settings.sidebar_collapsed);
+  settings.sidebar_collapsed = true;
+  settings.save(profile.root);
+  CHECK(library::Settings::load(profile.root).sidebar_collapsed);
+  settings.sidebar_collapsed = false;
+  settings.save(profile.root);
+  CHECK_FALSE(library::Settings::load(profile.root).sidebar_collapsed);
+}
+TEST_CASE("Pinned game updates survive a settings round trip") {
+  Profile profile;
+  auto settings = library::Settings::load(profile.root);
+  CHECK(settings.pinned_updates.empty());
+  settings.pinned_updates = {"26291709480509388", "2448060205267927"};
+  settings.save(profile.root);
+  const auto loaded = library::Settings::load(profile.root);
+  CHECK(loaded.pinned_updates == std::set<std::string>{"26291709480509388", "2448060205267927"});
+}
+TEST_CASE("Meta Store developer posts parse from storefront HTML and GraphQL responses") {
+  const std::string html = R"({"label":"MDCAppStoreV2ParityAppDevposts_app","data":{"id":"26291709480509388",)"
+                           R"("grouping":{"posts":{"count_up_to":3,"nodes":[)"
+                           R"({"id":"1125297213670110","title":"Patch 2","publish_time":1795554000,)"
+                           R"("tile_landscape_image":{"uri":"https://scontent-dfw5-1.oculuscdn.com/v/t64/a.webp"}},)"
+                           R"({"id":"1291259603205685","title":"Update 1","publish_time":1796332500,)"
+                           R"("tile_landscape_image":{"uri":"https://scontent-dfw6-1.oculuscdn.com/v/t64/b.webp"}})"
+                           R"(]}}})";
+  const auto posts = meta::parse_developer_posts_from_page(html);
+  REQUIRE(posts.size() == 2);
+  CHECK(posts[0].id == "1291259603205685");
+  CHECK(posts[0].title == "Update 1");
+  CHECK(posts[0].publish_time == 1796332500);
+  CHECK(posts[0].url() == "https://www.meta.com/experiences/app/developer-post/1291259603205685/");
+  CHECK(posts[1].id == "1125297213670110");
+
+  const Json reply = Json::parse(R"({
+    "data": {
+      "post": {
+        "id": "1291259603205685",
+        "title": "H3VR2 - Update 1 is now LIVE!!!",
+        "publish_time": 1796332500,
+        "body_text_with_markdown": "Greetings!\n\n- New gun\n- Economy rebalance",
+        "organization": { "builder_profile": { "name": "RUST LTD." } }
+      }
+    }
+  })");
+  const auto full = meta::parse_developer_post_response(reply);
+  CHECK(full.id == "1291259603205685");
+  CHECK(full.author == "RUST LTD.");
+  CHECK(full.body_markdown.find("New gun") != std::string::npos);
+}
 TEST_CASE("SteamVR runtime manifests are recognised by path, link or contents") {
   CHECK(environment::steamvr_manifest("/home/u/.local/share/Steam/steamapps/common/SteamVR/steamxr_linux64.json", ""));
   CHECK(environment::steamvr_manifest("/home/u/.config/openxr/1/active_runtime.json /x/SteamVR/steamxr_linux64.json", ""));

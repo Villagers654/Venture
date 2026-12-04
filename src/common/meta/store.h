@@ -115,6 +115,22 @@ struct Details {
   uint64_t size = 0;
   Plan plan;
 };
+// A public Meta Store developer post (changelog / update announcement).
+struct DeveloperPost {
+  std::string id;
+  std::string title;
+  std::string body_markdown;
+  std::string image_url;
+  std::string author;
+  uint64_t publish_time = 0;  // Unix seconds
+  std::string url() const {
+    return "https://www.meta.com/experiences/app/developer-post/" + id + "/";
+  }
+};
+// Extracts the developer post stubs embedded in a public Meta Store app page.
+std::vector<DeveloperPost> parse_developer_posts_from_page(std::string_view html);
+// Parses a single post reply from Meta's public ocapi/graphql post query.
+DeveloperPost parse_developer_post_response(const Json &response);
 inline constexpr const char *catalog_unavailable =
     "Meta's asset catalog is temporarily unavailable. Try again later.";
 // Throws catalog_unavailable for a plan without its asset catalog.
@@ -157,6 +173,9 @@ public:
   // The landscape cover from the public store page. Graph only offers the
   // wide hero banner and the square icon.
   std::string cover(std::string_view id) const;
+  // Public Meta Store developer posts (changelogs / patch notes) for an app.
+  // Fetched anonymously from www.meta.com; no account token is sent.
+  std::vector<DeveloperPost> developer_posts(std::string_view id) const;
   Json builds(std::string_view id) const;
   // Every published build of an owned app (release_builds), newest first.
   std::vector<Build> all_builds(std::string_view id) const;
