@@ -48,7 +48,9 @@ struct Barrier {
   std::uint32_t arrivals, sequence, count, reserved[5];
 };
 struct Sem {
-  std::uint32_t count, reserved[3];
+  // waiters counts threads parked on count == 0, so uncontended posts skip the
+  // futex bucket. Zeroed by sem_init.
+  std::uint32_t count, waiters, reserved[2];
 };
 struct Attr {
   std::uint32_t flags, pad;
@@ -157,21 +159,37 @@ bool try_mutex(CallContext& ctx, bool unlock) {
   if (!m) return false;
   return watch_mutex(m, unlock ? "fast_unlock" : "fast_lock", [&]() -> bool {
     auto state = atom(m->state);
-    std::uint32_t expected = unlock ? 1 : 0;
+    auto value = state.load(std::memory_order_relaxed);
+    const auto type = (value >> 14) & 3;
+    const auto me = static_cast<std::uint32_t>(ctx.thread().tid());
+    if (value == 0xffff || type == 3) return false;
     if (unlock) {
-      if (state.load(std::memory_order_relaxed) != 1) return false;
-      // Clear before the release CAS: a subsequent owner must retain its tid.
-      // If a waiter changes 1 to 2, the original unlock performs its futex wake.
-      const auto owner = atom(m->owner).load(std::memory_order_relaxed);
-      atom(m->owner).store(0, std::memory_order_relaxed);
-      if (!state.compare_exchange_strong(expected, 0, std::memory_order_release)) {
-        atom(m->owner).store(owner, std::memory_order_relaxed);
-        return false;
+      if (!(value & 3)) return false;
+      if (type && atom(m->owner).load(std::memory_order_relaxed) != me) return false;
+      if (type == 1 && m->depth > 1) {
+        --m->depth;
+      } else {
+        // Contended final release ((value & 3) == 2) leaves the JIT for futex_wake.
+        if ((value & 3) != 1) return false;
+        // Clear before the release CAS: a subsequent owner must retain its tid.
+        // If a waiter changes 1 to 2, the original unlock performs its futex wake.
+        const auto owner = atom(m->owner).load(std::memory_order_relaxed);
+        atom(m->owner).store(0, std::memory_order_relaxed);
+        if (!state.compare_exchange_strong(value, value & ~3u, std::memory_order_release)) {
+          atom(m->owner).store(owner, std::memory_order_relaxed);
+          return false;
+        }
       }
     } else {
-      if (!state.compare_exchange_strong(expected, 1, std::memory_order_acquire)) return false;
-      atom(m->owner).store(static_cast<std::uint32_t>(ctx.thread().tid()), std::memory_order_relaxed);
-      m->depth = 1;
+      if (!(value & 3)) {
+        if (!state.compare_exchange_strong(value, value | 1u, std::memory_order_acquire)) return false;
+        atom(m->owner).store(me, std::memory_order_relaxed);
+        m->depth = 1;
+      } else {
+        if (type != 1 || !me || atom(m->owner).load(std::memory_order_relaxed) != me || m->depth == UINT_MAX)
+          return false;
+        ++m->depth;
+      }
     }
     ctx.return_x(0);
     return true;
@@ -205,6 +223,13 @@ int cond_wake(Cond* c, int count) {
 }
 int cond_signal(Cond* c) { return cond_wake(c, 1); }
 int cond_broadcast(Cond* c) { return cond_wake(c, INT_MAX); }
+template<int Count> bool try_cond_wake(CallContext& ctx) {
+  if (ctx.cpu().isa() == GuestIsa::a32) return false;
+  auto* c = static_cast<Cond*>(g2h(ctx.x(0)));
+  if (!c) return false;
+  ctx.return_x(static_cast<std::uint64_t>(cond_wake(c, Count)));
+  return true;
+}
 int cond_clock(Cond* c, Mutex* m, int clock, const Timespec* time) {
   return watch_mutex(m, "cond_wait", [&]() -> int {
     shutdown_trace::WaitScope wait_trace(*GuestThread::current(), shutdown_trace::Wait::condition, h2g(c), h2g(m));
@@ -390,11 +415,14 @@ int sem_value(Sem* s, int* value) {
   return 0;
 }
 int sem_post(Sem* s) {
-  auto n = atom(s->count).load();
+  auto n = atom(s->count).load(std::memory_order_relaxed);
   do {
     if (n == INT_MAX) return failure(err::eoverflow);
-  } while (!atom(s->count).compare_exchange_weak(n, n + 1, std::memory_order_release));
-  futex_wake(h2g(s), 1, sync_census::WakeSource::semaphore);
+  } while (!atom(s->count).compare_exchange_weak(n, n + 1, std::memory_order_seq_cst));
+  // Pairs with sem_acquire's seq_cst waiters increment then count recheck:
+  // uncontended posts skip the futex bucket.
+  if (atom(s->waiters).load(std::memory_order_seq_cst))
+    futex_wake(h2g(&s->count), 1, sync_census::WakeSource::semaphore);
   return 0;
 }
 int sem_acquire(Sem* s, bool attempt, std::int64_t end = -1) {
@@ -405,12 +433,45 @@ int sem_acquire(Sem* s, bool attempt, std::int64_t end = -1) {
       continue;
     }
     if (attempt) return failure(err::eagain);
+    struct WaiterGuard {
+      std::uint32_t& waiters;
+      explicit WaiterGuard(std::uint32_t& w) : waiters(w) { atom(waiters).fetch_add(1, std::memory_order_seq_cst); }
+      ~WaiterGuard() { atom(waiters).fetch_sub(1, std::memory_order_relaxed); }
+    } waiting(s->waiters);
+    if (atom(s->count).load(std::memory_order_seq_cst)) continue;
     int r = wait(s->count, 0, end);
     if (r == -err::eintr || r == -err::etimedout) return static_cast<int>(result(r));
   }
 }
 int sem_wait(Sem* s) { return sem_acquire(s, false); }
 int sem_try(Sem* s) { return sem_acquire(s, true); }
+bool try_sem_post(CallContext& ctx) {
+  if (ctx.cpu().isa() == GuestIsa::a32) return false;
+  auto* s = static_cast<Sem*>(g2h(ctx.x(0)));
+  if (!s) return false;
+  ctx.return_x(static_cast<std::uint64_t>(sem_post(s)));
+  return true;
+}
+bool try_sem_wait(CallContext& ctx) {
+  if (ctx.cpu().isa() == GuestIsa::a32) return false;
+  auto* s = static_cast<Sem*>(g2h(ctx.x(0)));
+  if (!s) return false;
+  auto n = atom(s->count).load(std::memory_order_relaxed);
+  while (n) {
+    if (atom(s->count).compare_exchange_weak(n, n - 1, std::memory_order_acquire)) {
+      ctx.return_x(0);
+      return true;
+    }
+  }
+  return false;
+}
+bool try_sem_trywait(CallContext& ctx) {
+  if (ctx.cpu().isa() == GuestIsa::a32) return false;
+  auto* s = static_cast<Sem*>(g2h(ctx.x(0)));
+  if (!s) return false;
+  ctx.return_x(static_cast<std::uint64_t>(sem_try(s)));
+  return true;
+}
 int sem_clock(Sem* s, int clock, const Timespec* t) {
   std::int64_t end;
   int r = deadline(t, clock, &end);
@@ -436,6 +497,13 @@ int once(std::uint32_t* state, GuestAddr fn) {
     }
     wait(*state, 1);
   }
+}
+bool try_once(CallContext& ctx) {
+  if (ctx.cpu().isa() == GuestIsa::a32) return false;
+  auto* state = static_cast<std::uint32_t*>(g2h(ctx.x(0)));
+  if (!state || atom(*state).load(std::memory_order_acquire) != 2) return false;
+  ctx.return_x(0);
+  return true;
 }
 struct Key {
   // bionic libc/bionic/pthread_key.cpp: bit zero is live, and each create or
@@ -1005,7 +1073,7 @@ void register_threads(HleLibrary& lib) {
   B("pthread_key_delete", key_delete);
   add(lib, "pthread_getspecific", wrap<&get_specific>(), Execution::InJit);
   add(lib, "pthread_setspecific", wrap<&set_specific>(), Execution::InJit);
-  B("pthread_once", once);
+  add(lib, "pthread_once", wrap<&once>(), Execution::InJit, try_once);
   B("pthread_attr_init", attr_init);
   B("pthread_attr_destroy", attr_destroy);
   B("pthread_attr_setstack", attr_setstack);
@@ -1035,8 +1103,8 @@ void register_threads(HleLibrary& lib) {
   B("pthread_cond_timedwait", cond_timed);
   B("pthread_cond_timedwait_monotonic_np", cond_monotonic);
   B("pthread_cond_clockwait", cond_clock);
-  B("pthread_cond_signal", cond_signal);
-  B("pthread_cond_broadcast", cond_broadcast);
+  add(lib, "pthread_cond_signal", wrap<&cond_signal>(), Execution::InJit, try_cond_wake<1>);
+  add(lib, "pthread_cond_broadcast", wrap<&cond_broadcast>(), Execution::InJit, try_cond_wake<INT_MAX>);
   B("pthread_rwlock_init", rw_init);
   B("pthread_rwlock_destroy", rw_destroy);
   add(lib, "pthread_rwlock_rdlock", wrap<&rw_read>(), Execution::InJit, try_rw<RwFast::read>);
@@ -1057,9 +1125,9 @@ void register_threads(HleLibrary& lib) {
   B("sem_init", sem_init);
   B("sem_destroy", sem_destroy);
   B("sem_getvalue", sem_value);
-  B("sem_post", sem_post);
-  B("sem_wait", sem_wait);
-  B("sem_trywait", sem_try);
+  add(lib, "sem_post", wrap<&sem_post>(), Execution::InJit, try_sem_post);
+  add(lib, "sem_wait", wrap<&sem_wait>(), Execution::InJit, try_sem_wait);
+  add(lib, "sem_trywait", wrap<&sem_try>(), Execution::InJit, try_sem_trywait);
   B("sem_timedwait", sem_timed);
   B("sem_clockwait", sem_clock);
   B("pthread_mutexattr_init", small_init);
