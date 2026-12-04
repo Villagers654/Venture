@@ -815,7 +815,10 @@ class Invocation {
           auto result = reinterpret_cast<F>(fast_function_)(args...);
           if constexpr (std::is_same_v<R, VkResult>) {
             trace.finish(result);
-            if (result != VK_SUCCESS) {
+            // Non-negative Vulkan statuses (VK_NOT_READY, VK_TIMEOUT, VK_INCOMPLETE,
+            // VK_SUBOPTIMAL_KHR) are not errors and ResultObservation::report ignores
+            // them; return them directly in-JIT instead of halting the JIT on every poll.
+            if (result < VK_SUCCESS) {
               pending_state() = {true, Slot, handle, result, true, {}};
               return false;
             }

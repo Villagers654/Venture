@@ -230,3 +230,79 @@ TEST_CASE("libc B: pthread_exit runs cleanup handlers before their stack frames 
   CHECK(result == 7);
   CHECK(*g2h<std::uint64_t>(fixture.count) == 2);
 }
+
+TEST_CASE("libc B: A64 recursive/errorcheck mutexes, semaphores, cond wake and pthread_once run in-JIT") {
+  Thread parent(1350);
+  auto try_call = [&](const char* name, std::initializer_list<std::uint64_t> args, std::uint64_t& out) {
+    const auto thunk = library().find_symbol(name);
+    REQUIRE(thunk);
+    const auto& info = hle::function(function_id(thunk));
+    REQUIRE(info.execution == hle::Execution::InJit);
+    REQUIRE(info.try_handler);
+    auto& cpu = parent.thread.cpu();
+    std::size_t i = 0;
+    for (auto v : args) cpu.set_x(static_cast<int>(i++), v);
+    hle::CallContext ctx(parent.thread, cpu, info);
+    const bool ok = info.try_handler(ctx);
+    if (ok) out = cpu.x(0);
+    return ok;
+  };
+  // Recursive mutex: acquire, re-enter, nested unlock, final unlock all stay in-JIT.
+  alignas(8) std::uint32_t mutex[10]{};
+  std::uint64_t attr = 0, rv = ~0ull;
+  REQUIRE(call("pthread_mutexattr_settype", {h2g(&attr), 1}) == 0);
+  REQUIRE(call("pthread_mutex_init", {h2g(mutex), h2g(&attr)}) == 0);
+  CHECK(try_call("pthread_mutex_lock", {h2g(mutex)}, rv));
+  CHECK(rv == 0);
+  CHECK(try_call("pthread_mutex_lock", {h2g(mutex)}, rv));
+  CHECK(rv == 0);
+  CHECK(try_call("pthread_mutex_unlock", {h2g(mutex)}, rv));
+  CHECK(rv == 0);
+  CHECK(call("pthread_mutex_destroy", {h2g(mutex)}) == err::ebusy);
+  CHECK(try_call("pthread_mutex_unlock", {h2g(mutex)}, rv));
+  CHECK(rv == 0);
+  // Errorcheck mutex: uncontended lock/unlock stay in-JIT, self-deadlock declines to slow handler.
+  attr = 2;
+  REQUIRE(call("pthread_mutex_init", {h2g(mutex), h2g(&attr)}) == 0);
+  CHECK(try_call("pthread_mutex_lock", {h2g(mutex)}, rv));
+  CHECK(rv == 0);
+  CHECK_FALSE(try_call("pthread_mutex_lock", {h2g(mutex)}, rv));
+  CHECK(call("pthread_mutex_lock", {h2g(mutex)}) == err::edeadlk);
+  CHECK(try_call("pthread_mutex_unlock", {h2g(mutex)}, rv));
+  CHECK(rv == 0);
+  // Semaphores: uncontended post/wait/trywait stay in-JIT; contended producer/consumer never misses a wake.
+  alignas(8) std::uint32_t sem[4]{};
+  REQUIRE(call("sem_init", {h2g(sem), 0, 0}) == 0);
+  CHECK_FALSE(try_call("sem_wait", {h2g(sem)}, rv));
+  CHECK(try_call("sem_trywait", {h2g(sem)}, rv));
+  CHECK(static_cast<std::int64_t>(rv) == -1);
+  CHECK(*parent.thread.errno_location() == err::eagain);
+  CHECK(try_call("sem_post", {h2g(sem)}, rv));
+  CHECK(rv == 0);
+  CHECK(try_call("sem_wait", {h2g(sem)}, rv));
+  CHECK(rv == 0);
+  std::atomic<int> consumed = 0;
+  std::vector<std::thread> consumers;
+  for (int i = 0; i < 3; ++i)
+    consumers.emplace_back([&, i] {
+      Thread t(1360 + i);
+      for (int n = 0; n < 200; ++n) {
+        REQUIRE(call("sem_wait", {h2g(sem)}) == 0);
+        ++consumed;
+      }
+    });
+  for (int n = 0; n < 600; ++n) REQUIRE(call("sem_post", {h2g(sem)}) == 0);
+  for (auto& c : consumers) c.join();
+  CHECK(consumed == 600);
+  CHECK(sem[1] == 0); // waiters
+  // Condition signal/broadcast stay in-JIT.
+  alignas(8) std::uint32_t cond[12]{};
+  CHECK(try_call("pthread_cond_signal", {h2g(cond)}, rv));
+  CHECK(rv == 0);
+  CHECK(try_call("pthread_cond_broadcast", {h2g(cond)}, rv));
+  CHECK(rv == 0);
+  // pthread_once stays in-JIT once completed.
+  std::uint32_t once_state = 2;
+  CHECK(try_call("pthread_once", {h2g(&once_state), 0}, rv));
+  CHECK(rv == 0);
+}

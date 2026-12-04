@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <optional>
 #include <functional>
 #include <future>
@@ -16,6 +17,7 @@
 #include <set>
 #include <tuple>
 #include <thread>
+#include <unordered_map>
 #include <format>
 #include <stdexcept>
 #include <vector>
@@ -69,6 +71,16 @@ F vk(VkDevice device, const char* name) {
   auto f = reinterpret_cast<F>(raw_device_proc(device, name));
   if (!f) throw std::runtime_error(std::string("missing Vulkan device command ") + name);
   return f;
+}
+template <class F, ProcedureName Name>
+F next_cmd(VkCommandBuffer cmd) {
+  if (auto f = cached_layer_proc<Layer::texture, Name>()) return reinterpret_cast<F>(f);
+  return vk<F>(command_device(cmd), Name.value);
+}
+template <class F, ProcedureName Name>
+F next_dev(VkDevice device) {
+  if (auto f = cached_layer_proc<Layer::texture, Name>()) return reinterpret_cast<F>(f);
+  return vk<F>(device, Name.value);
 }
 template <class F>
 F phys(VkPhysicalDevice physical, const char* name) {
@@ -383,9 +395,6 @@ struct Commands {
   std::vector<std::shared_ptr<Buffer>> decoded;
   bool reuse_decoded = true;
   std::vector<std::shared_ptr<Buffer>> decoded_planes;
-  // Decode binds only compute state. Replay application compute state in order
-  // (descriptor layout compatibility and push-constant layout history matter).
-  std::vector<std::function<void()>> compute_state;
   struct Upload { std::shared_ptr<Image> image; std::uint32_t mip, layer, z; };
   std::vector<Upload> uploads;
   std::vector<VkCommandBuffer> secondary;
@@ -398,6 +407,68 @@ struct Commands {
   // Secondaries with Venture state that this primary executes.
   std::vector<VkCommandBuffer> executed;
 };
+// Decode binds only compute state. Replay application compute state in order
+// (descriptor layout compatibility and push-constant layout history matter).
+// Command buffer recording is externally synchronized, so per-command compute
+// state lives off texture_lock behind a small per-thread cache.
+struct ComputeStateEntry {
+  PFN_vkCmdPushConstants push_fn{};
+  VkCommandBuffer cmd{};
+  VkPipelineLayout layout{};
+  VkShaderStageFlags stages{};
+  std::uint32_t offset{}, size{};
+  std::size_t data_offset{};
+  std::function<void()> callback;
+  ComputeStateEntry() = default;
+  explicit ComputeStateEntry(std::function<void()> fn) : callback(std::move(fn)) {}
+  void replay(const std::vector<std::byte>& push_bytes) const {
+    if (push_fn) push_fn(cmd, layout, stages, offset, size, push_bytes.data() + data_offset);
+    else if (callback) callback();
+  }
+};
+struct ComputeState {
+  std::atomic<VkCommandBuffer> owner{};
+  VkDevice device{};
+  std::vector<ComputeStateEntry> entries;
+  std::vector<std::byte> push_bytes;
+};
+std::mutex compute_states_mutex;
+std::unordered_map<VkCommandBuffer, ComputeState*> compute_states;
+std::deque<ComputeState> compute_state_storage;  // never shrinks: per-thread caches may point at a record
+std::vector<ComputeState*> free_compute_states;
+void clear_compute_state(ComputeState& s) {
+  s.entries.clear();
+  s.push_bytes.clear();
+}
+ComputeState* find_compute_state(VkCommandBuffer cmd, bool create) {
+  struct Entry {
+    VkCommandBuffer cmd{};
+    ComputeState* state{};
+  };
+  thread_local std::array<Entry, 4> cache;
+  thread_local std::uint32_t next_slot = 0;
+  for (const auto& e : cache)
+    if (e.state && e.cmd == cmd && e.state->owner.load(std::memory_order_acquire) == cmd) return e.state;
+  std::lock_guard lock(compute_states_mutex);
+  ComputeState* state = nullptr;
+  auto it = compute_states.find(cmd);
+  if (it != compute_states.end()) {
+    state = it->second;
+  } else if (create) {
+    if (free_compute_states.empty()) {
+      state = &compute_state_storage.emplace_back();
+    } else {
+      state = free_compute_states.back();
+      free_compute_states.pop_back();
+    }
+    clear_compute_state(*state);
+    state->device = command_device(cmd);
+    state->owner.store(cmd, std::memory_order_release);
+    compute_states.emplace(cmd, state);
+  }
+  if (state) cache[next_slot++ % cache.size()] = {cmd, state};
+  return state;
+}
 std::recursive_mutex texture_lock;
 // Objects of Venture's passes the GPU may read from the command buffer's executions.
 static bool holds_pass_objects(const Commands& c) {
@@ -421,6 +492,7 @@ struct LazyTextureDevice {
 };
 std::map<VkDevice, LazyTextureDevice> lazy_devices;
 std::map<std::pair<VkDevice, VkImageView>, std::weak_ptr<Image>> companion_views;
+std::atomic<std::size_t> companion_view_count{0};
 VkResult materialize_companion(const std::shared_ptr<Image>& image, std::size_t plane);
 std::map<VkDevice, std::shared_future<std::shared_ptr<Pipeline>>> pipelines;
 std::map<std::pair<VkDevice, unsigned>, std::shared_future<std::shared_ptr<Pipeline>>> image_pipelines;
@@ -858,8 +930,9 @@ std::uint32_t copy_slices(const Image& img, std::uint32_t layer_count, std::uint
 // Decode binds only compute state; replay the application's afterwards.
 void restore_compute(VkCommandBuffer cmd) {
   note_venture_compute_pass(cmd);
-  std::lock_guard lock(texture_lock);
-  for (auto& restore : command_state[cmd].compute_state) restore();
+  auto* state = find_compute_state(cmd, false);
+  if (!state) return;
+  for (const auto& restore : state->entries) restore.replay(state->push_bytes);
 }
 void decode_mip(VkCommandBuffer cmd, const std::shared_ptr<Image>& img, std::uint32_t mip,
                 std::uint32_t layer, std::uint32_t z, VkImageLayout layout) {
@@ -1850,14 +1923,21 @@ VkResult VKAPI_CALL create_view(VkDevice d, const VkImageViewCreateInfo* info,
         copy.pNext = &usage;
       }
       auto r = vk<PFN_vkCreateImageView>(d, "vkCreateImageView")(d, &copy, alloc, out);
-      if (r == VK_SUCCESS) companion_views[{d, *out}] = img;
+      if (r == VK_SUCCESS) {
+        companion_views[{d, *out}] = img;
+        companion_view_count.store(companion_views.size(), std::memory_order_release);
+      }
       return r;
     }
   }
   return vk<PFN_vkCreateImageView>(d, "vkCreateImageView")(d, &copy, alloc, out);
 }
 void VKAPI_CALL destroy_view(VkDevice d, VkImageView view, const VkAllocationCallbacks* alloc) {
-  { std::lock_guard lock(texture_lock); companion_views.erase({d, view}); }
+  if (companion_view_count.load(std::memory_order_acquire)) {
+    std::lock_guard lock(texture_lock);
+    if (companion_views.erase({d, view}))
+      companion_view_count.store(companion_views.size(), std::memory_order_release);
+  }
   vk<PFN_vkDestroyImageView>(d, "vkDestroyImageView")(d, view, alloc);
 }
 void VKAPI_CALL device_image_requirements(VkDevice d, const VkDeviceImageMemoryRequirements* info,
@@ -2510,43 +2590,57 @@ VkResult VKAPI_CALL reset(VkCommandBuffer cmd, VkCommandBufferResetFlags flags) 
 void VKAPI_CALL bind_pipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline p) {
   // The guest's pipeline may be a background-created proxy that only the
   // pipeline layer below resolves.
-  auto f = reinterpret_cast<PFN_vkCmdBindPipeline>(cached_layer_proc<Layer::texture, "vkCmdBindPipeline">());
-  if (!f) f = vk<PFN_vkCmdBindPipeline>(command_device(cmd), "vkCmdBindPipeline");
+  auto f = next_cmd<PFN_vkCmdBindPipeline, "vkCmdBindPipeline">(cmd);
   f(cmd, point, p);
   if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-    std::lock_guard lock(texture_lock);
-    command_state[cmd].compute_state.push_back([=] { f(cmd, point, p); });
+    find_compute_state(cmd, true)->entries.emplace_back([=] { f(cmd, point, p); });
   }
 }
 void VKAPI_CALL bind_sets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout,
                           std::uint32_t first, std::uint32_t count, const VkDescriptorSet* sets,
                           std::uint32_t dynamic_count, const std::uint32_t* dynamic) {
-  auto f = vk<PFN_vkCmdBindDescriptorSets>(command_device(cmd), "vkCmdBindDescriptorSets");
+  auto f = next_cmd<PFN_vkCmdBindDescriptorSets, "vkCmdBindDescriptorSets">(cmd);
   f(cmd, point, layout, first, count, sets, dynamic_count, dynamic);
   if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
     std::vector<VkDescriptorSet> s;
     if (count) s.assign(sets, sets + count);
     std::vector<std::uint32_t> offsets;
     if (dynamic_count) offsets.assign(dynamic, dynamic + dynamic_count);
-    std::lock_guard lock(texture_lock);
-    command_state[cmd].compute_state.push_back(
+    find_compute_state(cmd, true)->entries.emplace_back(
         [=] { f(cmd, point, layout, first, count, s.data(), dynamic_count, offsets.data()); });
   }
 }
 void VKAPI_CALL push_constants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
                                std::uint32_t offset, std::uint32_t size, const void* values) {
-  auto f = vk<PFN_vkCmdPushConstants>(command_device(cmd), "vkCmdPushConstants");
+  auto f = next_cmd<PFN_vkCmdPushConstants, "vkCmdPushConstants">(cmd);
   f(cmd, layout, stages, offset, size, values);
-  {
-    std::vector<std::byte> data(size);
-    std::memcpy(data.data(), values, size);
-    std::lock_guard lock(texture_lock);
-    command_state[cmd].compute_state.push_back([=] { f(cmd, layout, stages, offset, size, data.data()); });
+  auto& state = *find_compute_state(cmd, true);
+  if (!state.entries.empty()) {
+    auto& last = state.entries.back();
+    if (last.push_fn == f && last.layout == layout && last.stages == stages &&
+        last.offset == offset && last.size == size) {
+      if (size) std::memcpy(state.push_bytes.data() + last.data_offset, values, size);
+      return;
+    }
   }
+  const auto data_offset = state.push_bytes.size();
+  if (size) {
+    state.push_bytes.resize(data_offset + size);
+    std::memcpy(state.push_bytes.data() + data_offset, values, size);
+  }
+  ComputeStateEntry entry;
+  entry.push_fn = f;
+  entry.cmd = cmd;
+  entry.layout = layout;
+  entry.stages = stages;
+  entry.offset = offset;
+  entry.size = size;
+  entry.data_offset = data_offset;
+  state.entries.push_back(std::move(entry));
 }
 void VKAPI_CALL bind_sets2(VkCommandBuffer cmd, const VkBindDescriptorSetsInfo* info) {
   if (info->pNext) throw std::runtime_error("descriptor set chain unsupported during texture emulation");
-  auto f = vk<PFN_vkCmdBindDescriptorSets2>(command_device(cmd), "vkCmdBindDescriptorSets2");
+  auto f = next_cmd<PFN_vkCmdBindDescriptorSets2, "vkCmdBindDescriptorSets2">(cmd);
   f(cmd, info);
   if (info->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
     auto copy = *info;
@@ -2556,8 +2650,7 @@ void VKAPI_CALL bind_sets2(VkCommandBuffer cmd, const VkBindDescriptorSetsInfo* 
     std::vector<std::uint32_t> offsets;
     if (info->dynamicOffsetCount)
       offsets.assign(info->pDynamicOffsets, info->pDynamicOffsets + info->dynamicOffsetCount);
-    std::lock_guard lock(texture_lock);
-    command_state[cmd].compute_state.push_back([=]() mutable {
+    find_compute_state(cmd, true)->entries.emplace_back([=]() mutable {
       copy.pDescriptorSets = sets.data();
       copy.pDynamicOffsets = offsets.data();
       f(cmd, &copy);
@@ -2617,34 +2710,59 @@ std::vector<VkWriteDescriptorSet> sampled_input_writes(std::uint32_t count, cons
 }
 void VKAPI_CALL update_descriptors(VkDevice d, std::uint32_t count, const VkWriteDescriptorSet* writes,
                                     std::uint32_t copy_count, const VkCopyDescriptorSet* copies) {
+  auto update = next_dev<PFN_vkUpdateDescriptorSets, "vkUpdateDescriptorSets">(d);
   std::vector<std::vector<VkDescriptorImageInfo>> input_images;
   const auto inputs = sampled_input_writes(count, writes, input_images);
   if (!inputs.empty()) writes = inputs.data();
-  {
-    std::lock_guard lock(texture_lock);
-    if (companion_views.empty()) {
-      vk<PFN_vkUpdateDescriptorSets>(d, "vkUpdateDescriptorSets")(d, count, writes, copy_count, copies);
-      return;
+  if (!companion_view_count.load(std::memory_order_acquire)) {
+    update(d, count, writes, copy_count, copies);
+    return;
+  }
+  bool has_image = false;
+  for (std::uint32_t i = 0; i < count; ++i)
+    if (image_descriptor(writes[i].descriptorType) && writes[i].descriptorCount) {
+      has_image = true;
+      break;
     }
+  if (!has_image) {
+    update(d, count, writes, copy_count, copies);
+    return;
   }
   std::vector<VkWriteDescriptorSet> translated;
-  std::vector<std::vector<VkDescriptorImageInfo>> images(count);
-  for (std::uint32_t i = 0; i < count; ++i) {
-    const auto& write = writes[i];
-    if (!image_descriptor(write.descriptorType) || !write.descriptorCount) continue;
-    bool changed = false;
-    for (std::uint32_t j = 0; j < write.descriptorCount; ++j) {
-      auto image = write.pImageInfo[j];
-      changed |= translate_descriptor(d, image);
+  std::vector<std::vector<VkDescriptorImageInfo>> images_storage;
+  {
+    std::lock_guard lock(texture_lock);
+    if (!companion_views.empty()) {
+      for (std::uint32_t i = 0; i < count; ++i) {
+        const auto& write = writes[i];
+        if (!image_descriptor(write.descriptorType) || !write.descriptorCount) continue;
+        bool changed = false;
+        for (std::uint32_t j = 0; j < write.descriptorCount; ++j) {
+          const auto& image = write.pImageInfo[j];
+          if (image.imageLayout == VK_IMAGE_LAYOUT_GENERAL) continue;
+          auto it = companion_views.find({d, image.imageView});
+          if (it != companion_views.end() && !it->second.expired()) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) continue;
+        if (translated.empty()) {
+          translated.assign(writes, writes + count);
+          images_storage.resize(count);
+        }
+        images_storage[i].assign(write.pImageInfo, write.pImageInfo + write.descriptorCount);
+        for (auto& info : images_storage[i]) {
+          if (info.imageLayout == VK_IMAGE_LAYOUT_GENERAL) continue;
+          auto it = companion_views.find({d, info.imageView});
+          if (it != companion_views.end() && !it->second.expired())
+            info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        translated[i].pImageInfo = images_storage[i].data();
+      }
     }
-    if (!changed) continue;
-    if (translated.empty()) translated.assign(writes, writes + count);
-    images[i].assign(write.pImageInfo, write.pImageInfo + write.descriptorCount);
-    translated[i].pImageInfo = images[i].data();
-    translate_write(d, translated[i]);
   }
-  vk<PFN_vkUpdateDescriptorSets>(d, "vkUpdateDescriptorSets")(
-      d, count, translated.empty() ? writes : translated.data(), copy_count, copies);
+  update(d, count, translated.empty() ? writes : translated.data(), copy_count, copies);
 }
 std::size_t descriptor_size(VkDescriptorType type) {
   switch (type) {
@@ -2703,14 +2821,13 @@ std::shared_ptr<PushWrites> copy_writes(VkDevice d, std::uint32_t count, const V
 }
 void record_push(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout, std::uint32_t set,
                  const std::shared_ptr<PushWrites>& copy) {
-  auto f = vk<PFN_vkCmdPushDescriptorSet>(command_device(cmd), "vkCmdPushDescriptorSet");
+  auto f = next_cmd<PFN_vkCmdPushDescriptorSet, "vkCmdPushDescriptorSet">(cmd);
   auto record = [=] {
     f(cmd, point, layout, set, static_cast<std::uint32_t>(copy->writes.size()), copy->writes.data());
   };
   record();
   if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-    std::lock_guard lock(texture_lock);
-    command_state[cmd].compute_state.push_back(std::move(record));
+    find_compute_state(cmd, true)->entries.emplace_back(std::move(record));
   }
 }
 void VKAPI_CALL push_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout,
@@ -2718,17 +2835,15 @@ void VKAPI_CALL push_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint point,
   record_push(cmd, point, layout, set, copy_writes(command_device(cmd), count, writes));
 }
 void VKAPI_CALL push_descriptors2(VkCommandBuffer cmd, const VkPushDescriptorSetInfo* info) {
-  auto f = vk<PFN_vkCmdPushDescriptorSet2>(command_device(cmd), "vkCmdPushDescriptorSet2");
+  auto f = next_cmd<PFN_vkCmdPushDescriptorSet2, "vkCmdPushDescriptorSet2">(cmd);
   if (info->pNext) throw std::runtime_error("push descriptor info chain unsupported");
   auto writes = copy_writes(command_device(cmd), info->descriptorWriteCount, info->pDescriptorWrites);
   auto copy = *info;
   copy.pDescriptorWrites = writes->writes.data();
-  auto record = [=] { f(cmd, &copy); };
+  auto record = [f, cmd, copy, writes] { f(cmd, &copy); };
   record();
   if (info->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
-    std::lock_guard lock(texture_lock);
-    command_state[cmd].resources.push_back(writes);
-    command_state[cmd].compute_state.push_back(std::move(record));
+    find_compute_state(cmd, true)->entries.emplace_back(std::move(record));
   }
 }
 VkResult VKAPI_CALL create_template(VkDevice d, const VkDescriptorUpdateTemplateCreateInfo* info,
@@ -3840,6 +3955,15 @@ static void finish_retiring(std::uint64_t id) {
   }
 }
 void release_texture_commands(VkDevice device, VkCommandBuffer command) {
+  {
+    std::lock_guard lock(compute_states_mutex);
+    if (auto it = compute_states.find(command); it != compute_states.end()) {
+      it->second->owner.store(VK_NULL_HANDLE, std::memory_order_release);
+      clear_compute_state(*it->second);
+      free_compute_states.push_back(it->second);
+      compute_states.erase(it);
+    }
+  }
   Commands removed;
   std::uint64_t id = 0;
   std::vector<std::pair<VkQueue, std::uint64_t>> waits;
@@ -3928,6 +4052,19 @@ void release_texture_device(VkDevice device) {
   std::vector<std::shared_ptr<Image>> removed_images;
   std::vector<std::vector<std::shared_ptr<Buffer>>> removed_scratch;
   {
+    std::lock_guard lock(compute_states_mutex);
+    for (auto it = compute_states.begin(); it != compute_states.end();) {
+      if (it->second->device != device) {
+        ++it;
+        continue;
+      }
+      it->second->owner.store(VK_NULL_HANDLE, std::memory_order_release);
+      clear_compute_state(*it->second);
+      free_compute_states.push_back(it->second);
+      it = compute_states.erase(it);
+    }
+  }
+  {
     std::lock_guard lock(texture_lock);
     std::erase_if(command_state, [&](auto& p) {
       if (command_device(p.first) != device) return false;
@@ -3957,6 +4094,7 @@ void release_texture_device(VkDevice device) {
       auto image = entry.second.lock();
       return !image || image->device == device;
     });
+    companion_view_count.store(companion_views.size(), std::memory_order_release);
     lazy_devices.erase(device);
     source_workers.erase(device);
   }

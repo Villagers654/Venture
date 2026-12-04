@@ -30,10 +30,12 @@
 // - Render passes reach the host with the subpass dependencies their
 //   attachment accesses need (subpass_sync.cpp).
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <tuple>
@@ -50,21 +52,26 @@
 namespace venture::vulkan {
 namespace {
 struct Scissors {
-  std::optional<VkRect2D> area;  // the open render pass instance's render area
-  std::vector<VkRect2D> rects;   // the guest's dynamic scissors, unclamped
-  bool with_count{};             // last set by vkCmdSetScissorWithCount
-  std::vector<VkRect2D> host;    // the scissors last sent to the host
+  std::atomic<VkCommandBuffer> owner{};  // the command buffer this record belongs to now
+  std::optional<VkRect2D> area;          // the open render pass instance's render area
+  std::vector<VkRect2D> rects;           // the guest's dynamic scissors, unclamped
+  bool with_count{};                     // last set by vkCmdSetScissorWithCount
+  std::vector<VkRect2D> host;            // the scissors last sent to the host
   // Final-layout transitions of guest images replaced in the open instance.
   std::vector<VkImageMemoryBarrier> after;
 };
 std::mutex mutex;
-std::unordered_map<VkCommandBuffer, Scissors> states;
+std::mutex states_mutex;
+std::unordered_map<VkCommandBuffer, Scissors*> states;
+std::deque<Scissors> state_storage;  // never shrinks: per-thread caches may point at a record
+std::vector<Scissors*> free_states;
 // Graphics pipelines whose scissors are static: binding one invalidates the
 // dynamic scissors ("made invalid by another pipeline bind with that state
 // specified as static", Pipeline Dynamic State).
 // Pipelines whose scissors the guest baked in: the host pipeline takes them
 // as dynamic state, so they can be clamped to each render area like dynamic ones.
 std::unordered_map<VkPipeline, std::vector<VkRect2D>> static_scissor;
+std::atomic<std::size_t> static_scissor_count{0};
 // Images that can be attachments (extent of mip 0), their views (extent of the
 // base mip), and host framebuffers created smaller than the guest asked.
 struct Image {
@@ -142,6 +149,48 @@ F next(VkDevice device) {
   if (auto f = cached_layer_proc<Layer::render_area, Name>()) return reinterpret_cast<F>(f);
   return reinterpret_cast<F>(raw_device_proc(device, Name.value));
 }
+template <class F, ProcedureName Name>
+F next_cmd(VkCommandBuffer cmd) {
+  if (auto f = cached_layer_proc<Layer::render_area, Name>()) return reinterpret_cast<F>(f);
+  return reinterpret_cast<F>(raw_device_proc(command_device(cmd), Name.value));
+}
+void clear_scissors(Scissors& s) {
+  s.area.reset();
+  s.rects.clear();
+  s.with_count = false;
+  s.host.clear();
+  s.after.clear();
+}
+// Command buffer recording is externally synchronized, so a per-thread cache
+// lets vkCmdSetScissor and render pass boundaries avoid states_mutex.
+Scissors* find_scissors(VkCommandBuffer cmd, bool create) {
+  struct Entry {
+    VkCommandBuffer cmd{};
+    Scissors* state{};
+  };
+  thread_local std::array<Entry, 4> cache;
+  thread_local std::uint32_t next_slot = 0;
+  for (const auto& e : cache)
+    if (e.state && e.cmd == cmd && e.state->owner.load(std::memory_order_acquire) == cmd) return e.state;
+  std::lock_guard lock(states_mutex);
+  Scissors* state = nullptr;
+  auto it = states.find(cmd);
+  if (it != states.end()) {
+    state = it->second;
+  } else if (create) {
+    if (free_states.empty()) {
+      state = &state_storage.emplace_back();
+    } else {
+      state = free_states.back();
+      free_states.pop_back();
+    }
+    clear_scissors(*state);
+    state->owner.store(cmd, std::memory_order_release);
+    states.emplace(cmd, state);
+  }
+  if (state) cache[next_slot++ % cache.size()] = {cmd, state};
+  return state;
+}
 template <class T>
 const T* find_chain(const void* next, VkStructureType type) {
   for (auto* p = static_cast<const VkBaseInStructure*>(next); p; p = p->pNext)
@@ -209,17 +258,14 @@ void forward(VkCommandBuffer cmd, const Forward& f) {
 // command (VkSubpassContents), and its secondaries inherit no dynamic state.
 void begin_area(VkCommandBuffer cmd, const VkRect2D& area, bool inline_contents,
                 std::vector<VkImageMemoryBarrier> after = {}) {
-  Forward f;
-  {
-    std::lock_guard lock(mutex);
-    auto& s = states[cmd];
-    s.area = area;
-    s.after = std::move(after);
-    if (!inline_contents || s.rects.empty()) return;
-    const auto host = s.host;
-    f = forwarded(s, 0, static_cast<std::uint32_t>(s.rects.size()));
-    if (host.size() == f.rects.size() && std::equal(host.begin(), host.end(), f.rects.begin(), same)) return;
-  }
+  auto& s = *find_scissors(cmd, true);
+  s.area = area;
+  s.after = std::move(after);
+  if (!inline_contents || s.rects.empty()) return;
+  const auto host_prev = s.host;
+  auto f = forwarded(s, 0, static_cast<std::uint32_t>(s.rects.size()));
+  if (host_prev.size() == f.rects.size() && std::equal(host_prev.begin(), host_prev.end(), f.rects.begin(), same))
+    return;
   forward(cmd, f);
 }
 bool inline_subpass(VkSubpassContents contents) {
@@ -227,11 +273,10 @@ bool inline_subpass(VkSubpassContents contents) {
 }
 // Returns the final-layout transitions of guest images replaced in the instance.
 std::vector<VkImageMemoryBarrier> end_area(VkCommandBuffer cmd) {
-  std::lock_guard lock(mutex);
-  auto it = states.find(cmd);
-  if (it == states.end()) return {};
-  it->second.area.reset();
-  return std::exchange(it->second.after, {});
+  auto* s = find_scissors(cmd, false);
+  if (!s) return {};
+  s->area.reset();
+  return std::exchange(s->after, {});
 }
 // Layout transitions of stand-ins and replaced guest images, outside instances.
 void transition(VkCommandBuffer cmd, const std::vector<VkImageMemoryBarrier>& barriers) {
@@ -972,28 +1017,35 @@ Info with_area(const Info& info, const VkRect2D& area) {
 }
 
 void VKAPI_CALL set_scissor(VkCommandBuffer cmd, std::uint32_t first, std::uint32_t count, const VkRect2D* rects) {
-  Forward f;
-  {
-    std::lock_guard lock(mutex);
-    auto& s = states[cmd];
-    if (s.with_count) s.rects.clear();
-    s.with_count = false;
-    if (s.rects.size() < first + count) s.rects.resize(first + count);
-    std::copy_n(rects, count, s.rects.begin() + first);
-    f = forwarded(s, first, count);
-  }
-  forward(cmd, f);
+  auto& s = *find_scissors(cmd, true);
+  if (s.with_count) s.rects.clear();
+  s.with_count = false;
+  if (s.rects.size() < first + count) s.rects.resize(first + count);
+  std::copy_n(rects, count, s.rects.begin() + first);
+  std::array<VkRect2D, 8> inline_rects;
+  std::vector<VkRect2D> overflow;
+  VkRect2D* dst = count <= inline_rects.size() ? inline_rects.data() : (overflow.resize(count), overflow.data());
+  if (s.area)
+    for (std::uint32_t i = 0; i < count; ++i) dst[i] = clamp(rects[i], *s.area);
+  else
+    std::copy_n(rects, count, dst);
+  if (s.host.size() < first + count) s.host.resize(first + count);
+  std::copy_n(dst, count, s.host.begin() + first);
+  host<PFN_vkCmdSetScissor>(cmd, "vkCmdSetScissor")(cmd, first, count, dst);
 }
 void VKAPI_CALL set_scissor_with_count(VkCommandBuffer cmd, std::uint32_t count, const VkRect2D* rects) {
-  Forward f;
-  {
-    std::lock_guard lock(mutex);
-    auto& s = states[cmd];
-    s.with_count = true;
-    s.rects.assign(rects, rects + count);
-    f = forwarded(s, 0, count);
-  }
-  forward(cmd, f);
+  auto& s = *find_scissors(cmd, true);
+  s.with_count = true;
+  s.rects.assign(rects, rects + count);
+  std::array<VkRect2D, 8> inline_rects;
+  std::vector<VkRect2D> overflow;
+  VkRect2D* dst = count <= inline_rects.size() ? inline_rects.data() : (overflow.resize(count), overflow.data());
+  if (s.area)
+    for (std::uint32_t i = 0; i < count; ++i) dst[i] = clamp(rects[i], *s.area);
+  else
+    std::copy_n(rects, count, dst);
+  s.host.assign(dst, dst + count);
+  host<PFN_vkCmdSetScissorWithCount>(cmd, "vkCmdSetScissorWithCount")(cmd, count, dst);
 }
 void VKAPI_CALL begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents contents) {
   note_final_layouts(cmd, info);
@@ -1074,35 +1126,43 @@ VkResult VKAPI_CALL create_graphics_pipelines(VkDevice d, VkPipelineCache cache,
   }
   auto r = next<PFN_vkCreateGraphicsPipelines, "vkCreateGraphicsPipelines">(d)(
       d, cache, count, copies.empty() ? infos : copies.data(), alloc, out);
-  std::lock_guard lock(mutex);
-  for (std::uint32_t i = 0; i < count; ++i)
-    if (out[i] && converts_scissor(infos[i])) {
-      const auto& viewport = *infos[i].pViewportState;
-      static_scissor[out[i]].assign(viewport.pScissors, viewport.pScissors + viewport.scissorCount);
-    }
+  if (!copies.empty()) {
+    std::lock_guard lock(mutex);
+    for (std::uint32_t i = 0; i < count; ++i)
+      if (out[i] && converts_scissor(infos[i])) {
+        const auto& viewport = *infos[i].pViewportState;
+        auto [it, inserted] = static_scissor.try_emplace(out[i]);
+        if (inserted) static_scissor_count.fetch_add(1, std::memory_order_release);
+        it->second.assign(viewport.pScissors, viewport.pScissors + viewport.scissorCount);
+      }
+  }
   return r;
 }
 void VKAPI_CALL destroy_pipeline(VkDevice d, VkPipeline pipeline, const VkAllocationCallbacks* alloc) {
-  {
+  if (static_scissor_count.load(std::memory_order_acquire)) {
     std::lock_guard lock(mutex);
-    static_scissor.erase(pipeline);
+    if (static_scissor.erase(pipeline)) static_scissor_count.fetch_sub(1, std::memory_order_release);
   }
   next<PFN_vkDestroyPipeline, "vkDestroyPipeline">(d)(d, pipeline, alloc);
 }
 void VKAPI_CALL bind_pipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
   std::optional<Forward> f;
-  if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-    std::lock_guard lock(mutex);
-    if (auto it = static_scissor.find(pipeline); it != static_scissor.end()) {
+  if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && static_scissor_count.load(std::memory_order_acquire)) {
+    std::vector<VkRect2D> baked;
+    {
+      std::lock_guard lock(mutex);
+      if (auto it = static_scissor.find(pipeline); it != static_scissor.end()) baked = it->second;
+    }
+    if (!baked.empty()) {
       // The baked rects become this command buffer's scissors, as if set.
-      auto& s = states[cmd];
+      auto& s = *find_scissors(cmd, true);
       s.with_count = false;
-      s.rects = it->second;
+      s.rects = std::move(baked);
       s.host.clear();
       f = forwarded(s, 0, static_cast<std::uint32_t>(s.rects.size()));
     }
   }
-  next<PFN_vkCmdBindPipeline, "vkCmdBindPipeline">(command_device(cmd))(cmd, point, pipeline);
+  next_cmd<PFN_vkCmdBindPipeline, "vkCmdBindPipeline">(cmd)(cmd, point, pipeline);
   if (f) forward(cmd, *f);
 }
 void VKAPI_CALL end_pass(VkCommandBuffer cmd) {
@@ -1153,8 +1213,13 @@ VkExtent2D attachment_extent(VkImage image) {
 }
 void release_render_commands(VkCommandBuffer command) {
   forget_command_layouts(command);
-  std::lock_guard lock(mutex);
-  states.erase(command);
+  std::lock_guard lock(states_mutex);
+  if (auto it = states.find(command); it != states.end()) {
+    it->second->owner.store(VK_NULL_HANDLE, std::memory_order_release);
+    clear_scissors(*it->second);
+    free_states.push_back(it->second);
+    states.erase(it);
+  }
 }
 void force_resolve_stand_ins(std::optional<bool> enabled) {
   std::lock_guard lock(mutex);
