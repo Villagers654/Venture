@@ -146,9 +146,14 @@ struct Settings {
   // hidden game stays installed, launchable and in Steam; the library lists it
   // again while show_hidden is on (the library's "Show hidden" toggle).
   std::set<std::string> hidden;
+  // Installed games whose current build is pinned against updates (by app id),
+  // useful when mods depend on a specific game version.
+  std::set<std::string> pinned_updates;
   bool show_hidden = false;
   // The library shows installed games only (its "Installed" filter); remembered.
   bool installed_only = false;
+  // The launcher's left navigation sidebar collapsed to an icon rail; remembered.
+  bool sidebar_collapsed = false;
   // Whether the library lists `id`: not hidden, or hidden ones are shown.
   bool listed(std::string_view id) const { return show_hidden || !hidden.contains(std::string(id)); }
   // Starting a new game's install asks where it goes and whether it goes to

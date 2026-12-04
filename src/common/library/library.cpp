@@ -913,8 +913,13 @@ Settings Settings::load(const fs::path &data) {
     for (const auto &id : hidden)
       if (id.is_string() && !id.get<std::string>().empty() && id.get<std::string>().size() <= 64)
         s.hidden.insert(id.get<std::string>());
+  if (const auto &pinned = field(j, "pinnedUpdates"); pinned.is_array())
+    for (const auto &id : pinned)
+      if (id.is_string() && !id.get<std::string>().empty() && id.get<std::string>().size() <= 64)
+        s.pinned_updates.insert(id.get<std::string>());
   s.show_hidden = field(j, "showHiddenGames") == true;
   s.installed_only = field(j, "libraryInstalledOnly") == true;
+  s.sidebar_collapsed = field(j, "sidebarCollapsed") == true;
   return s;
 }
 void Settings::save(const fs::path &data) const {
@@ -947,8 +952,10 @@ void Settings::save(const fs::path &data) const {
          {"lookupImportsOnline", lookup_imports_online},
          {"steamSkip", steam_skip},
          {"hiddenGames", hidden},
+         {"pinnedUpdates", pinned_updates},
          {"showHiddenGames", show_hidden},
-         {"libraryInstalledOnly", installed_only}};
+         {"libraryInstalledOnly", installed_only},
+         {"sidebarCollapsed", sidebar_collapsed}};
   {
     Json games = Json::object();
     for (const auto& [id, config] : game_controls) games[id] = Json::parse(controls::encode(config));

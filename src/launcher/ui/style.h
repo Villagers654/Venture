@@ -74,9 +74,33 @@ inline constexpr char32_t library = 0xE8F1, download = 0xE896, settings = 0xE713
 void set_scale(float scale);
 float scale();
 inline float s(float v) { return v * scale(); }
-// Smoothly approaches `target` (critically damped-ish), keyed by ImGui id.
+// Monotonic wall-clock seconds (unaffected by zero-FPS idle sleep).
+double wall_time();
+// Per-frame motion tracking so the event loop runs at full host refresh rate
+// while any animation, spring, spinner or smooth scroll is active, and sleeps
+// cleanly when completely still.
+void begin_motion_frame();
+void request_motion();
+bool is_animating();
+// Smoothly approaches `target` (exponential ease-out), keyed by ImGui id.
 float anim(ImGuiID id, float target, float speed = 16.f);
 float anim(const char* key, float target, float speed = 16.f);
+// Critically damped spring (Apple damping=1.0): velocity-continuous, zero overshoot.
+float spring(ImGuiID id, float target, float response = 0.22f);
+float spring(const char* key, float target, float response = 0.22f);
+// Strong UI ease-out (matches cubic-bezier(0.23, 1, 0.32, 1)) for view transitions.
+float ease_out(float t);
+
+// --- Device-native smooth scrolling -----------------------------------------
+// Call before polling SDL events each frame to clear per-frame wheel deltas.
+void begin_input_frame();
+// Call from the SDL event loop for each SDL_EVENT_MOUSE_WHEEL event.
+// `precision` is true for high-resolution trackpad / free-spin fractional deltas.
+void feed_wheel(float delta_y, float delta_x, bool precision);
+// Apply smooth scrolling to the current ImGui window / child window (which should
+// pass ImGuiWindowFlags_NoScrollWithMouse). Syncs cleanly with scrollbar drags,
+// keyboard navigation, and programmatic SetScrollY / SetScrollHereY.
+void smooth_scroll();
 
 void apply_style();
 
@@ -94,6 +118,12 @@ ImVec2 measure(ImFont* font, float size, std::string_view text, float wrap_width
 std::string ellipsize(ImFont* font, float size, std::string_view text, float max_width);
 void soft_shadow(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float spread, float strength);
 void vertical_fade(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom);
+// Soft top-edge gradient under a sticky header that fades in once scrolled.
+void scroll_edge_fade(ImDrawList* dl, ImVec2 top_left, float width, float scroll_y, ImU32 bg_col = color::bg);
+// Crisp vector panel-left icon for toggling the sidebar (platform-independent).
+void draw_sidebar_icon(ImDrawList* dl, ImVec2 center, float size, bool collapsed, ImU32 col);
+// Small crisp status indicator dot.
+void status_dot(ImDrawList* dl, ImVec2 center, float radius, ImU32 col);
 // Top of a line of text whose cap height is centered in [top, top+height];
 // with height 0 the caps center on `top`.
 float text_y(ImFont* font, float size, float top, float height = 0);
@@ -109,6 +139,8 @@ float cap_center(ImFont* font, float size, float top);
 void draw_glyph(ImDrawList* dl, char32_t glyph, float size, ImVec2 center, ImU32 col);
 // A one-pixel horizontal rule (filled, so every renderer draws it evenly).
 void hline(ImDrawList* dl, float x0, float x1, float y, ImU32 col = color::stroke);
+// A one-pixel vertical rule (filled, so every renderer draws it evenly).
+void vline(ImDrawList* dl, float x, float y0, float y1, ImU32 col = color::stroke);
 // Controls drawn on a card use one step lighter fills than on the page.
 void set_on_card(bool on_card);
 
@@ -186,6 +218,11 @@ bool toggle(const char* id, bool* value);
 // sits before the label.
 bool checkbox(const char* id, std::string_view label, bool* value, std::string_view hint = {}, bool small = false,
               ImTextureID image = {});
-void tooltip(std::string_view text);
+enum class TooltipSide { auto_place, right, bottom, top };
+// Floating Oculus-style pill/card tooltip rendered on the foreground draw list.
+void tooltip(std::string_view text, TooltipSide side = TooltipSide::auto_place, std::string_view shortcut = {});
+void tooltip_for(ImVec2 anchor_min, ImVec2 anchor_max, std::string_view text,
+                 TooltipSide side = TooltipSide::auto_place, std::string_view shortcut = {});
+void draw_tooltip();
 
 }  // namespace venture::launcher::ui

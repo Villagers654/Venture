@@ -299,7 +299,11 @@ size_t write_memory(char *b, size_t s, size_t c, void *p) {
 Response memory(std::string_view url, const Fields *fields, size_t limit,
                 std::stop_token stop, const Fields &extra_headers = {},
                 bool /*loopback: only http://127.0.0.1 is let through as plain HTTP*/ = false) {
-  Fields sent{{"Accept", "application/json"}};
+  Fields sent;
+  const bool has_accept = std::ranges::any_of(extra_headers, [](const auto &kv) {
+    return lower(kv.first) == "accept";
+  });
+  if (!has_accept) sent.emplace_back("Accept", "application/json");
   sent.insert(sent.end(), extra_headers.begin(), extra_headers.end());
   auto request = android_request(url, sent);
   request.read_seconds = 40;
@@ -347,12 +351,17 @@ Response memory(std::string_view url, const Fields *fields, size_t limit,
     curl_easy_setopt(h.get(), CURLOPT_POSTFIELDSIZE_LARGE,
                      curl_off_t(body.size()));
   }
-  raw_headers = curl_slist_append(nullptr, "Accept: application/json");
-  if (!raw_headers)
-    throw std::runtime_error("HTTP initialization failed.");
+  const bool has_accept = std::ranges::any_of(extra_headers, [](const auto &kv) {
+    return lower(kv.first) == "accept";
+  });
   std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> hs(
       nullptr, curl_slist_free_all);
-  hs.reset(raw_headers);
+  if (!has_accept) {
+    raw_headers = curl_slist_append(nullptr, "Accept: application/json");
+    if (!raw_headers)
+      throw std::runtime_error("HTTP initialization failed.");
+    hs.reset(raw_headers);
+  }
   for (auto &[key, value] : extra_headers) {
     if (key.empty() || key.find_first_of("\r\n:") != key.npos ||
         value.find_first_of("\r\n") != value.npos)
@@ -569,7 +578,24 @@ Response post_guest(std::string url, std::stop_token stop) {
   return memory(url, &none, 16 * 1024 * 1024, stop);
 }
 std::string get_public(std::string url, std::stop_token stop) {
-  return get_image(std::move(url), stop);
+  static const Fields nav_headers{
+      {"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+      {"Accept-Language", "en-US,en;q=0.9"},
+      {"Sec-Fetch-Mode", "navigate"},
+  };
+  for (int i = 0; i < 8; ++i) {
+    if (!allowed_delivery(url))
+      throw std::runtime_error("Store page URL is outside Meta domains.");
+    auto r = memory(url, nullptr, 20 * 1024 * 1024, stop, nav_headers);
+    if (redirected(r.status)) {
+      url = redirect(url, r);
+      continue;
+    }
+    if (r.status != 200)
+      throw std::runtime_error("Store page is unavailable. Refresh to retry.");
+    return r.body;
+  }
+  throw std::runtime_error("Too many store page redirects.");
 }
 Response post_loopback(uint16_t port, std::string_view path, const Fields &fields,
                        std::stop_token stop) {
