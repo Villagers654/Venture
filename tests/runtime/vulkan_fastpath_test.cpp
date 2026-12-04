@@ -62,6 +62,7 @@ struct Resolver {
   const VkAllocationCallbacks* allocator{};
   unsigned calls{}, fence_calls{}, borrowed{}, cache_calls{}, query_calls{}, viewport_mxcsr{};
   bool probe_fp = false, throw_fence = false;
+  VkResult fence_result = VK_NOT_READY;
   static void VKAPI_CALL set_viewport(VkCommandBuffer command, std::uint32_t first,
       std::uint32_t count, const VkViewport* views) {
     auto& self = *active;
@@ -115,7 +116,7 @@ struct Resolver {
       REQUIRE(memory);
       a->pfnFree(a->pUserData, memory);
     }
-    return VK_NOT_READY;
+    return active->fence_result;
   }
   static VkResult VKAPI_CALL query_results(VkDevice, VkQueryPool, std::uint32_t,
       std::uint32_t, std::size_t, void*, VkDeviceSize, VkQueryResultFlags) {
@@ -252,7 +253,7 @@ TEST_CASE("Vulkan native pointer-argument forwards isolate host FP state from gu
   REQUIRE(test::vk_call("vkEndCommandBuffer", d.command) == VK_SUCCESS);
 }
 
-TEST_CASE("Vulkan fast forwarding defers driver status without repeating the native call") {
+TEST_CASE("Vulkan fast forwarding completes non-error statuses in-JIT and defers errors without repeating") {
   using namespace venture;
   Resolver resolver;
   test::VulkanDevice d;
@@ -260,22 +261,30 @@ TEST_CASE("Vulkan fast forwarding defers driver status without repeating the nat
   REQUIRE(thunk);
   const auto& info = test::vulkan_thunk_info(thunk);
   REQUIRE(info.try_handler);
-  // The resolver supplies a deterministic NOT_READY without accessing a fence.
+  // Warm snapshot via outer boundary; non-error VK_NOT_READY completes directly in-JIT.
   CHECK(test::vk_call("vkGetFenceStatus", d.device, VK_NULL_HANDLE) == static_cast<std::uint64_t>(VK_NOT_READY));
-  const auto before = resolver.fence_calls;
-  auto* result_ring = api_result_trace::enabled() ? api_result_trace::thread_ring() : nullptr;
-  const auto result_start = result_ring ? result_ring->total() : 0;
+  const auto before_status = resolver.fence_calls;
   auto& thread = GuestThread::adopt_current();
   test::FakeCpu cpu;
   cpu.set_x(0, h2g(d.device)); cpu.set_x(1, 0);
   hle::CallContext ctx(thread, cpu, info);
+  CHECK(info.try_handler(ctx));
+  CHECK(cpu.x(0) == VK_NOT_READY);
+  CHECK(resolver.fence_calls == before_status + 1);
+  // Negative driver errors still defer to outer-boundary reporting without replaying the driver call.
+  resolver.fence_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+  const auto before = resolver.fence_calls;
+  auto* result_ring = api_result_trace::enabled() ? api_result_trace::thread_ring() : nullptr;
+  const auto result_start = result_ring ? result_ring->total() : 0;
+  cpu.set_x(0, h2g(d.device)); cpu.set_x(1, 0);
   CHECK_FALSE(info.try_handler(ctx));
   CHECK(resolver.fence_calls == before + 1);
   CHECK(cpu.x(0) == h2g(d.device)); // no consumed arguments on decline
   info.handler(ctx);
-  CHECK(cpu.x(0) == VK_NOT_READY);
+  CHECK(static_cast<VkResult>(static_cast<std::int32_t>(cpu.x(0))) == VK_ERROR_OUT_OF_HOST_MEMORY);
   CHECK(resolver.fence_calls == before + 1);
-  CHECK(thread.call(thunk, {h2g(d.device), 0}) == VK_NOT_READY);
+  CHECK(static_cast<VkResult>(static_cast<std::int32_t>(thread.call(thunk, {h2g(d.device), 0}))) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY);
   CHECK(resolver.fence_calls == before + 2);
   if (result_ring) {
     std::vector<api_result_trace::Record> records;
@@ -286,7 +295,7 @@ TEST_CASE("Vulkan fast forwarding defers driver status without repeating the nat
     REQUIRE(records.size() == 4); // Two fast calls, each followed by result delivery; no native replay.
     for (std::size_t i = 0; i < records.size(); ++i) {
       CHECK(records[i].state == api_result_trace::State::returned);
-      CHECK(records[i].result == VK_NOT_READY);
+      CHECK(records[i].result == VK_ERROR_OUT_OF_HOST_MEMORY);
       CHECK(records[i].phase == (i % 2 ? api_result_trace::Phase::vulkan_delivery : api_result_trace::Phase::vulkan_fast));
     }
   }
