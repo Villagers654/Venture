@@ -25,8 +25,8 @@ class CacheTest(unittest.TestCase):
             base = Path(tmp)
             install = base / ('install' if os.name == 'nt' else 'install-posix')
             install.mkdir()
-            names = ['bin/avutil-60.dll', 'bin/avcodec-62.dll', 'bin/avformat-62.dll', 'bin/swscale-9.dll'] if os.name == 'nt' else [
-                'lib/libavutil.so.60', 'lib/libavcodec.so.62', 'lib/libavformat.so.62', 'lib/libswscale.so.9']
+            names = ['bin/avutil-60.dll', 'bin/swresample-6.dll', 'bin/avcodec-62.dll', 'bin/avformat-62.dll', 'bin/swscale-9.dll'] if os.name == 'nt' else [
+                'lib/libavutil.so.60', 'lib/libswresample.so.6', 'lib/libavcodec.so.62', 'lib/libavformat.so.62', 'lib/libswscale.so.9']
             hashes = {}
             for name in names + ['include/libavcodec/avcodec.h']:
                 path = install / name

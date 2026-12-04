@@ -86,6 +86,9 @@ struct State {
   std::int64_t input_frame_index = -1; // Latest frame whose prediction sampled input.
   bool prediction_input_sampled = false; // One legacy input sample until the next actual wait.
   std::uint32_t recenter_count = 0;
+  // vrapi_SetRemoteEmulation: a Gear VR-era app's controller also acts as the
+  // headset's touchpad and back button (on until the app turns it off).
+  bool remote_emulation = true;
   std::map<TextureSwapChain *, std::unique_ptr<Ring>> rings;
   std::map<std::int32_t, std::int32_t> properties;
   std::map<std::int32_t, float> float_properties;

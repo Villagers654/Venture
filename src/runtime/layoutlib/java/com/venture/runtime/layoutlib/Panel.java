@@ -168,6 +168,10 @@ public final class Panel {
   /** A virtual display's new Surface or size (VirtualDisplay.setSurface, resize). */
   public void output(android.view.Surface surface, int width, int height) {
     main.post(() -> {
+      // A display that gains or loses its Surface turns on or off; its windows'
+      // views hear it, as ViewRootImpl tells them (a SurfaceView's Surface follows).
+      boolean on = surface != null;
+      if (on != (output != null)) for (VentureWindow window : new ArrayList<>(windows)) window.displayStateChanged(on);
       output = surface;
       if (width != this.width || height != this.height) {
         resize(width, height);

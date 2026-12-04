@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <span>
 #include <vector>
 
 namespace venture::xr::gamepads {
@@ -85,6 +86,12 @@ bool rumble(std::int32_t id, std::uint16_t low, std::uint16_t high, std::uint32_
 // Blocks up to about a second for the next records, polling the host's pads;
 // empty when nothing changed. One caller at a time.
 std::vector<std::int32_t> wait();
+
+// Queues records from another input source for the next wait(), waking it: a
+// Gear VR headset's back key (KEY, device id -1) and touchpad (TOUCH: kind 4,
+// device id, MotionEvent action, x and y in thousandths of the screen).
+void post(std::span<const std::int32_t> records);
+inline constexpr std::int32_t kKeyRecord = 1, kTouchRecord = 4;
 
 // Registers com.venture.runtime.Gamepads' natives (before or after the JVM starts).
 void install_java_bridge();

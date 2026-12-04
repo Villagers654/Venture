@@ -487,7 +487,32 @@ VkResult select_device(VkInstance instance, VkPhysicalDevice* out) {
       info.vulkanInstance = instance;
       auto r = xr_proc<PFN_xrGetVulkanGraphicsDevice2KHR>(
           "xrGetVulkanGraphicsDevice2KHR")(host.instance, &info, out);
+      bool only_gpu = false;
       if (XR_FAILED(r)) {
+        // The runtime renders on one GPU. When Vulkan lists exactly one
+        // hardware GPU there is no other it could mean, so a refused query
+        // (SteamVR with a Pico headset: XR_ERROR_RUNTIME_FAILURE) uses that one;
+        // session creation still tells whether the runtime accepts it.
+        auto enumerate = vk<PFN_vkEnumeratePhysicalDevices>(instance, "vkEnumeratePhysicalDevices");
+        auto properties = vk<PFN_vkGetPhysicalDeviceProperties>(instance, "vkGetPhysicalDeviceProperties");
+        std::vector<VkPhysicalDevice> devices, hardware;
+        if (enumerate && properties &&
+            enumerate_vulkan(devices, [&](std::uint32_t* n, VkPhysicalDevice* p) { return enumerate(instance, n, p); }) >= 0)
+          for (auto p : devices) {
+            VkPhysicalDeviceProperties prop{};
+            properties(p, &prop);
+            if (prop.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) hardware.push_back(p);
+          }
+        if (hardware.size() == 1) {
+          VkPhysicalDeviceProperties prop{};
+          properties(hardware.front(), &prop);
+          log::warn("gfx", "{} refused the Vulkan GPU query ({}); using the only GPU Vulkan lists, {}", host.runtime_name,
+                    static_cast<int>(r), prop.deviceName);
+          *out = hardware.front();
+          only_gpu = true;
+        }
+      }
+      if (XR_FAILED(r) && !only_gpu) {
         const auto adapters = describe_vulkan_adapters();
         log::error("gfx", "{} xrGetVulkanGraphicsDevice2KHR failed: {}; Vulkan on this PC: {}", host.runtime_name,
                    static_cast<int>(r), adapters);

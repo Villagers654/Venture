@@ -85,6 +85,8 @@ extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrSuggestedBindings(cons
                                                                           std::uint32_t capacity);
 extern "C" VENTURE_MOCK_EXPORT MockXrStats ventureMockXrStats();
 extern "C" VENTURE_MOCK_EXPORT XrTime ventureMockXrLastDisplayTime();
+// The VkAllocationCallbacks pointer the last xrCreateVulkanDeviceKHR received.
+extern "C" VENTURE_MOCK_EXPORT const void *ventureMockXrLastVulkanAllocator();
 // Hold a host frame wait before it returns a prediction; queries may proceed.
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrGateWait(bool hold);
 extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitGatedWait(std::uint32_t milliseconds);

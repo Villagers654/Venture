@@ -463,8 +463,8 @@ def package(build, output, angle, strip, readobj):
         names += ["WebView2Loader.dll", "libEGL.dll", "libGLESv2.dll"]
     elif angle:
         names += ["libEGL.so", "libGLESv2.so"]
-    names += ["avutil-60.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dll"] if windows else [
-        "libavutil.so.60", "libavcodec.so.62", "libavformat.so.62", "libswscale.so.9"]
+    names += ["avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dll"] if windows else [
+        "libavutil.so.60", "libswresample.so.6", "libavcodec.so.62", "libavformat.so.62", "libswscale.so.9"]
     if not windows:
         names.append("libsqlite3.so.0")
     for name in names:

@@ -1040,6 +1040,13 @@ void destroy_space(XrSpace space) {
   }
 }
 void profiles_changed() { layer().profiles_stale = true; }
+bool controller_held(int hand) {
+  if (hand < 0 || hand > 1) return false;
+  const auto path = layer().profiles[std::size_t(hand)];
+  if (!path) return false;
+  const std::string name(name_of(path));
+  return !name.empty() && name.find("hand_interaction") == std::string::npos;
+}
 void reset_session(XrSession session) {
   auto& L = layer();
   // The session's action spaces go with it, whether or not it attached actions.

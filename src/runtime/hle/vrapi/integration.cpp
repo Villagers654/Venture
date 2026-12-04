@@ -1,4 +1,5 @@
 #include "hle/vrapi/integration.h"
+#include "platform/cpu_affinity.h"
 #include <algorithm>
 #include <map>
 #include <mutex>
@@ -59,6 +60,6 @@ std::int32_t auto_thread_scheduling(std::uint32_t count, const std::uint32_t *ti
   return 0;
 }
 std::int32_t usable_cores() {
-  return std::int32_t(std::max(1u, std::thread::hardware_concurrency()));
+  return std::int32_t(platform::usable_cpu_count());
 }
 } // namespace venture::hle::vrapi::integration

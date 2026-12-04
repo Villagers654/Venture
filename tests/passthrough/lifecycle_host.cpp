@@ -6,6 +6,7 @@
 #include "core/frame_path.h"
 #include "common/injected_modules.h"
 #include "core/stall_watch.h"
+#include "core/capture.h"
 #include "core/wait.h"
 #include "xr/bindings.h"
 #include "xr/clock.h"
@@ -73,6 +74,8 @@ Op::Op(Kind, const char* name, std::uint64_t) noexcept
 Op::~Op() = default;
 void Op::finish(int) noexcept { finished_ = slot_ || name_ || depth_ || kind_ != Kind::none || true; }
 }  // namespace stall_watch
+// Session capture (core/capture.cpp) is off here; host_call asks before each host call.
+namespace capture { bool enabled() noexcept { return false; } }
 GuestThread* GuestThread::current() { return nullptr; }
 int futex_wake(GuestAddr, int, std::uint32_t, sync_census::WakeSource) { return 0; }
 int futex_wait(GuestThread&, GuestAddr, std::uint32_t, std::int64_t, std::uint32_t, bool) {

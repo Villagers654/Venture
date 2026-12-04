@@ -116,6 +116,17 @@ public class ViewGroup extends View implements ViewManager {
   }
   // No accessibility service is connected; AOSP returns false without a parent to send through.
   public boolean requestSendAccessibilityEvent(View child, android.view.accessibility.AccessibilityEvent event) { return false; }
+  // AOSP ViewGroup.dispatchTouchEvent, without hit testing (a game's views fill
+  // the window): the top child that handles the event, then this view.
+  public boolean onInterceptTouchEvent(MotionEvent e) { return false; }
+  @Override public boolean dispatchTouchEvent(MotionEvent e) {
+    if (!onInterceptTouchEvent(e))
+      for (int i = getChildCount() - 1; i >= 0; --i) {
+        View child = getChildAt(i);
+        if (child.getVisibility() == VISIBLE && child.dispatchTouchEvent(e)) return true;
+      }
+    return super.dispatchTouchEvent(e);
+  }
   @Override public View findFocus() {
     if (isFocused()) return this;
     for (int i = 0; i < getChildCount(); ++i) {

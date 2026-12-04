@@ -3200,6 +3200,16 @@ XrResolverScope::XrResolverScope(GuestAddr resolver) : previous_(current_), reso
   current_ = this;
 }
 XrResolverScope::~XrResolverScope() { current_ = previous_; }
+const VkAllocationCallbacks* XrResolverScope::allocator(const VkAllocationCallbacks* guest) {
+  guest_allocator_ = guest;
+  try {
+    host_allocator_ = translate_allocator(guest);
+  } catch (const std::exception& e) {
+    log::warn("vulkan", "The game's XR Vulkan allocator is unusable ({}); the runtime allocates for itself", e.what());
+    host_allocator_ = nullptr;
+  }
+  return host_allocator_;
+}
 bool XrResolverScope::active() { return current_ != nullptr; }
 PFN_vkVoidFunction VKAPI_CALL XrResolverScope::proc(VkInstance instance, const char* name) {
   if (!name) return nullptr;
@@ -3230,7 +3240,7 @@ VkResult VKAPI_CALL XrResolverScope::create_instance_callback(const VkInstanceCr
   if (!current_ || !current_->instance_create_) return VK_ERROR_INITIALIZATION_FAILED;
   try {
     return static_cast<VkResult>(GuestThread::adopt_current().call(
-        current_->instance_create_, {h2g(info), h2g(alloc), h2g(out)}));
+        current_->instance_create_, {h2g(info), h2g(current_->guest_allocator(alloc)), h2g(out)}));
   } catch (const std::exception& e) {
     log::error("vulkan", "XR guest vkCreateInstance callback failed: {}", e.what());
     return VK_ERROR_INITIALIZATION_FAILED;
@@ -3242,7 +3252,7 @@ VkResult VKAPI_CALL XrResolverScope::create_device_callback(VkPhysicalDevice phy
   ++current_->device_calls_;
   try {
     return static_cast<VkResult>(GuestThread::adopt_current().call(
-        current_->device_create_, {h2g(physical), h2g(info), h2g(alloc), h2g(out)}));
+        current_->device_create_, {h2g(physical), h2g(info), h2g(current_->guest_allocator(alloc)), h2g(out)}));
   } catch (const std::exception& e) {
     log::error("vulkan", "XR guest vkCreateDevice callback failed: {}", e.what());
     return VK_ERROR_INITIALIZATION_FAILED;

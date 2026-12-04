@@ -1,4 +1,5 @@
 #include "gfx/pipeline_trace.h"
+#include "platform/cpu_affinity.h"
 #include "gfx/anisotropy.h"
 #include "gfx/foveation_vulkan.h"
 #include "core/thread_lifetime.h"
@@ -695,7 +696,7 @@ bool submit(const std::shared_ptr<const Device>& d, VkPipelineCache cache, std::
   std::lock_guard lock(a.mutex);
   if (a.used + count > kProxies && !a.free_list) return false;
   if (!a.workers) {
-    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned cores = std::max(1u, platform::usable_cpu_count());
     a.workers = std::clamp(cores - 1, 2u, 32u);
     if (const auto* e = environment::getenv("VENTURE_VK_ASYNC_WORKERS"))
       a.workers = std::clamp(unsigned(std::strtoul(e, nullptr, 10)), 1u, 64u);

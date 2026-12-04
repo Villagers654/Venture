@@ -51,11 +51,19 @@ class XrResolverScope {
   static PFN_vkVoidFunction VKAPI_CALL proc(VkInstance instance, const char* name);
   // Whether the runtime called the application's vkCreateDevice in this scope.
   bool device_created() const { return device_calls_ != 0; }
+  // The runtime may keep the allocator for objects it later makes on the
+  // game's instance or device (Virtual Desktop in xrCreateSession), so it gets
+  // host callbacks. The game's own create hooks get its original pointer back.
+  const VkAllocationCallbacks* allocator(const VkAllocationCallbacks* guest);
  private:
   static thread_local XrResolverScope* current_;
   XrResolverScope* previous_;
   GuestAddr resolver_, instance_create_ = 0, device_create_ = 0;
   unsigned device_calls_ = 0;
+  const VkAllocationCallbacks *guest_allocator_ = nullptr, *host_allocator_ = nullptr;
+  const VkAllocationCallbacks* guest_allocator(const VkAllocationCallbacks* alloc) const {
+    return alloc && alloc == host_allocator_ ? guest_allocator_ : alloc;
+  }
   static VkResult VKAPI_CALL create_instance_callback(const VkInstanceCreateInfo*,
       const VkAllocationCallbacks*, VkInstance*);
   static VkResult VKAPI_CALL create_device_callback(VkPhysicalDevice, const VkDeviceCreateInfo*,

@@ -94,11 +94,13 @@ public class BaseDexClassLoader extends java.net.URLClassLoader {
   }
   // Optional SDK contracts exist only to link signatures retained by Unity
   // callbacks and by SDKs that probe for androidx.lifecycle. Prefer the APK's
-  // own SDK implementation whenever it ships one.
+  // own SDK implementation whenever it ships one. Android's legacy Apache
+  // HttpClient (org.apache.http) is the framework's only for apps that bring
+  // no copy of their own; one that bundles a newer HttpClient keeps it whole.
   private static final String[] APK_FIRST = {
     "com.google.android.gms.tasks.", "com.google.android.play.core.tasks.",
     "com.google.android.play.core.assetpacks.", "com.google.android.play.core.listener.",
-    "androidx.lifecycle.",
+    "androidx.lifecycle.", "org.apache.http.",
   };
   private static boolean apkFirst(String binaryName) {
     for (String prefix : APK_FIRST)

@@ -78,7 +78,8 @@ struct Slot {
   std::atomic<std::uint64_t> seq{0};
   Event e;
 };
-std::unique_ptr<Slot[]> ring;
+// Made once and never freed: threads still running at exit may put into it.
+Slot* ring = nullptr;
 std::atomic<std::uint64_t> head{0};
 std::atomic<std::uint64_t> dropped{0};
 std::once_flag started;
@@ -524,12 +525,23 @@ std::mutex marks_mutex;
 std::vector<std::pair<std::int64_t, std::string>> pending_marks;
 std::vector<std::pair<std::int32_t, std::string>> pending_names;
 std::atomic<bool> stopping{false};
+std::atomic<bool> exiting{false};  // the process is running its exit handlers
 
 std::int64_t now_ns() { return platform::steady_ns(); }
 
 
+void finish_at_exit() {
+  exiting.store(true, relaxed);
+  flush();
+}
+
 void run() {
   using namespace std::chrono;
+  // Registered here, holding nothing, not in start(): the first event can come
+  // from another thread while the process exits, holding its own locks (hot_spots'
+  // thread registry), and atexit() then waits for the exit lock the exiting
+  // thread holds. Here such a wait blocks only this thread until the process ends.
+  std::atexit(finish_at_exit);
   std::unique_lock lock(writing);
   auto& w = *writer;
   auto next_second = now_ns() + 1'000'000'000;
@@ -581,11 +593,9 @@ void run() {
   }
 }
 
-void finish_at_exit() { flush(); }
-
 void start() {
   std::call_once(started, [] {
-    if (!flag()) return;
+    if (!flag() || exiting.load(relaxed)) return;
     // Beside the runtime log, one file per session ("runtime-<package>-<time>.vcap"),
     // keeping the newest three of the game's.
     const auto log = std::filesystem::path(log::file());
@@ -605,7 +615,7 @@ void start() {
       log::warn("capture", "Could not open {}", path);
       return;
     }
-    ring.reset(new Slot[kRing]);
+    ring = new Slot[kRing];
     writer = new Writer;
     writer->file = file;
     Out o;
@@ -614,7 +624,6 @@ void start() {
     o.bytes = text;
     writer->chunk(header, o.bytes);
     log::info("capture", "Session capture: {}", path);
-    std::atexit(finish_at_exit);
     std::thread(run).detach();
   });
 }

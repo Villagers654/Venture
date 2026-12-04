@@ -29,8 +29,11 @@ COMPONENTS = {'CONFIG_AAC_DECODER', 'CONFIG_H264_DECODER', 'CONFIG_HEVC_DECODER'
               'CONFIG_VP8_DECODER', 'CONFIG_VP9_DECODER', 'CONFIG_MOV_DEMUXER',
               'CONFIG_MATROSKA_DEMUXER', 'CONFIG_VP9_PARSER', 'CONFIG_VP9_SUPERFRAME_SPLIT_BSF',
               'CONFIG_MP3_DEMUXER', 'CONFIG_MP3FLOAT_DECODER', 'CONFIG_MPEGAUDIO_PARSER',
-              'CONFIG_H264_VULKAN_HWACCEL', 'CONFIG_HEVC_VULKAN_HWACCEL', 'CONFIG_VP9_VULKAN_HWACCEL'}
-WINDOWS_COMPONENTS = {'CONFIG_'+codec+'_'+entry+'_HWACCEL' for codec in ('H264','HEVC','VP9')
+              'CONFIG_H264_VULKAN_HWACCEL', 'CONFIG_HEVC_VULKAN_HWACCEL', 'CONFIG_VP9_VULKAN_HWACCEL',
+              'CONFIG_AV1_DECODER', 'CONFIG_AV1_PARSER', 'CONFIG_AV1_VULKAN_HWACCEL',
+              'CONFIG_OPUS_DECODER', 'CONFIG_OPUS_PARSER', 'CONFIG_AC3_DECODER', 'CONFIG_EAC3_DECODER',
+              'CONFIG_AC3_PARSER'}
+WINDOWS_COMPONENTS = {'CONFIG_'+codec+'_'+entry+'_HWACCEL' for codec in ('H264','HEVC','VP9','AV1')
                       for entry in ('D3D11VA','D3D11VA2')}
 
 
@@ -53,8 +56,8 @@ def link_name():
 
 
 def library_names():
-    return {'bin/avutil-60.dll', 'bin/avcodec-62.dll', 'bin/avformat-62.dll', 'bin/swscale-9.dll'} if WINDOWS_TARGET else {
-        'lib/libavutil.so.60', 'lib/libavcodec.so.62', 'lib/libavformat.so.62', 'lib/libswscale.so.9'}
+    return {'bin/avutil-60.dll', 'bin/swresample-6.dll', 'bin/avcodec-62.dll', 'bin/avformat-62.dll', 'bin/swscale-9.dll'} if WINDOWS_TARGET else {
+        'lib/libavutil.so.60', 'lib/libswresample.so.6', 'lib/libavcodec.so.62', 'lib/libavformat.so.62', 'lib/libswscale.so.9'}
 
 
 BASE_COMPONENTS = set(COMPONENTS)
@@ -339,9 +342,9 @@ def build_dependency():
             report = subprocess.check_output([str(tools/'llvm-readobj.exe'), '--coff-imports',
                 str(install/name)], text=True)
             dependencies = re.findall(r'^  Name: (.+)$', report, re.MULTILINE)
-            allowed = {'avutil-60.dll','avcodec-62.dll','avformat-62.dll','kernel32.dll','bcrypt.dll'}
+            allowed = {'avutil-60.dll','swresample-6.dll','avcodec-62.dll','avformat-62.dll','kernel32.dll','bcrypt.dll'}
             if any(d.lower() not in allowed and not d.lower().startswith('api-ms-win-crt-') for d in dependencies):
-                raise RuntimeError('Unexpected FFmpeg DLL dependency')
+                raise RuntimeError('Unexpected FFmpeg DLL dependency: '+name+' imports '+repr(dependencies))
             imports[name] = dependencies
     headers = {p.relative_to(install).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                for p in (install/'include').rglob('*.h')}

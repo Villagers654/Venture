@@ -259,8 +259,14 @@ public final class Layoutlib {
     return display;
   }
 
-  /** A virtual display an app made (DisplayManager.createVirtualDisplay), as DisplayManagerService describes it. */
-  public static Display virtualDisplay(int id, String name, int width, int height, int densityDpi, int flags) {
+  // Virtual displays' DisplayInfo, which their Display objects read.
+  private static final java.util.Map<Integer, DisplayInfo> virtualInfo = new java.util.concurrent.ConcurrentHashMap<>();
+
+  /**
+   * A virtual display an app made (DisplayManager.createVirtualDisplay), as DisplayManagerService describes it.
+   * It is on while it has a Surface (VirtualDisplayAdapter).
+   */
+  public static Display virtualDisplay(int id, String name, int width, int height, int densityDpi, int flags, boolean on) {
     DisplayInfo info = new DisplayInfo();
     info.type = Display.TYPE_VIRTUAL;
     info.logicalWidth = info.appWidth = width;
@@ -272,12 +278,21 @@ public final class Layoutlib {
     info.modeId = info.defaultModeId = 1;
     info.displayCutout = DisplayCutout.NO_CUTOUT;
     info.name = name;
-    info.state = Display.STATE_ON;
+    info.state = on ? Display.STATE_ON : Display.STATE_OFF;
+    virtualInfo.put(id, info);
     // DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION and _SECURE.
     if ((flags & 2) != 0) info.flags |= Display.FLAG_PRESENTATION;
     if ((flags & 4) != 0) info.flags |= Display.FLAG_SECURE;
     return new Display(null, id, info, RuntimeEnvironment.resources());
   }
+
+  /** A virtual display gained or lost its Surface (VirtualDisplay.setSurface): it turns on or off. */
+  public static void virtualDisplayOn(int id, boolean on) {
+    DisplayInfo info = virtualInfo.get(id);
+    if (info != null) info.state = on ? Display.STATE_ON : Display.STATE_OFF;
+  }
+
+  public static void virtualDisplayReleased(int id) { virtualInfo.remove(id); }
 
   /** Surface.release of a Surface holding a Venture window (tools/layoutlib/ProcessLayoutlib window-handle). */
   public static void releaseWindow(long handle) {

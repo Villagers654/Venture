@@ -1,4 +1,5 @@
 #include "cpu/pretranslate.h"
+#include "platform/cpu_affinity.h"
 #include "cpu/cpu.h"
 #include "cpu/portable_cache.h"
 #include "cpu/jit_backend.h"
@@ -472,7 +473,7 @@ void start() {
   // A third of the logical processors, at most 8: at background priority they take idle time, and a first
   // launch's blocks are ready sooner (8 instead of 2 on 24 threads: guest translations after the first eye
   // fell from 56k to 7.7k in Batman, hitch excess in North Star from 4.6 s to 2.0 s). Each costs a code cache.
-  unsigned workers = std::clamp(std::thread::hardware_concurrency() / 3, 1u, 8u);
+  unsigned workers = std::clamp(platform::usable_cpu_count() / 3, 1u, 8u);
   if (const auto* e = environment::getenv("VENTURE_JIT_AOT_WORKERS")) workers = unsigned(std::clamp(std::atoi(e), 1, 16));
   for (unsigned i = 0; i < workers; ++i) std::thread([i] { work(i); }).detach();
   log::info("jit", "Background translation: {} workers", workers);

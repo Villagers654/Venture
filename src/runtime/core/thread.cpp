@@ -1,3 +1,4 @@
+#include "core/capture.h"
 #include "core/pc_trace.h"
 #include "core/thread_lifetime.h"
 #include "platform/runtime_child.h"
@@ -662,6 +663,9 @@ void flush_guest_process_files(int status) {
   api_result_trace::flush();
   pc_trace::flush();
   xr_call_trace::flush();
+  // The session capture's last minute and open windows: its atexit flush does
+  // not run on this path (H3VR2's capture lost a session's last 53 s).
+  capture::flush();
   pretranslate::stop();
   profile::stop();
   if (profile::invalidation_tracing) profile::report_invalidation_at_exit();

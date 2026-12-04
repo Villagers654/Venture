@@ -9,6 +9,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace venture::platform {
 int current_cpu() {
@@ -100,6 +101,12 @@ std::vector<HostCpu> host_cpus() {
     out.push_back(it != classified.end() ? *it : HostCpu{i, 0, false});
   }
   return out;
+}
+unsigned usable_cpu_count() {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (!sched_getaffinity(0, sizeof(set), &set) && CPU_COUNT(&set) > 0) return static_cast<unsigned>(CPU_COUNT(&set));
+  return std::max(1u, std::thread::hardware_concurrency());
 }
 bool pin_current_thread(std::uint32_t index) {
   if (index >= CPU_SETSIZE) return false;

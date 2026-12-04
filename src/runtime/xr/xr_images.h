@@ -83,7 +83,7 @@ public:
   // The base level size of an application texture of the desc's target and format (VrApi 1.0 era
   // Unity hands 1024x1024 textures to 1x1 rings): false when it is another target or format, or
   // has no storage yet. Render thread, shared GPU queue lock held.
-  virtual bool texture_size(std::uint32_t, const ImageDesc &, std::uint32_t &, std::uint32_t &) { return false; }
+  virtual bool texture_size(std::uint32_t, const ImageDesc &, std::uint32_t &, std::uint32_t &, std::int64_t &) { return false; }
   // Stops accepting adopted textures as copy sources, without deleting them.
   virtual void forget_textures(std::span<const std::uint32_t>) {}
   // Vulkan-only providers have no application GLES sampler state to update.

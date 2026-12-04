@@ -68,7 +68,9 @@ public final class MediaCodec {
     String mime = lower.contains("avc") || lower.contains("h264") ? "video/avc"
         : lower.contains("hevc") || lower.contains("h265") ? "video/hevc"
         : lower.contains("vp9") ? "video/x-vnd.on2.vp9" : lower.contains("vp8") ? "video/x-vnd.on2.vp8"
-        : lower.contains("aac") ? "audio/mp4a-latm" : null;
+        : lower.contains("av1") ? "video/av01"
+        : lower.contains("aac") ? "audio/mp4a-latm" : lower.contains("opus") ? "audio/opus"
+        : lower.contains("eac3") ? "audio/eac3" : lower.contains("ac3") ? "audio/ac3" : null;
     if (mime == null) throw new IllegalArgumentException("Unknown codec name: " + name);
     var codec = new MediaCodec(mime);
     codec.name = name;
@@ -327,7 +329,8 @@ public final class MediaCodec {
       else{output.setInteger("color-format",(int)nativeControl(peer,6,0));output.setInteger("stride",(width+1)&~1);output.setInteger("slice-height",(height+1)&~1);}
       output.setInteger("crop-left",0);output.setInteger("crop-top",0);output.setInteger("crop-right",width-1);output.setInteger("crop-bottom",height-1);return output;
     }
-    var output=MediaFormat.createAudioFormat("audio/raw",format.getInteger("sample-rate"),format.getInteger("channel-count"));output.setInteger("pcm-encoding",2);return output;
+    // Surround input decodes to stereo PCM: the host decoder folds it down.
+    var output=MediaFormat.createAudioFormat("audio/raw",format.getInteger("sample-rate"),Math.min(format.getInteger("channel-count"),2));output.setInteger("pcm-encoding",2);return output;
   }
   public MediaFormat getOutputFormat(int index){return getOutputFormat();}
   public MediaFormat getInputFormat(){live();return format;}

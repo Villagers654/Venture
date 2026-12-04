@@ -4,6 +4,7 @@
 #include "file_io_trace.h"
 #include "system_fonts.h"
 #include "common/log.h"
+#include "platform/cpu_affinity.h"
 #include "core/process_paths.h"
 #include "core/process_image.h"
 #include <algorithm>
@@ -140,7 +141,13 @@ class VirtualDirectory final : public File {
   std::int64_t position_ = 0;
 };
 }  // namespace
-std::uint32_t cpu_count() { return std::clamp(std::thread::hardware_concurrency(), 1u, 8u); }
+// The CPUs the process may use, as the guest's CPU count: a game sizes its worker
+// pools from it, and on a Steam Frame (five of eight CPUs) eight guest CPUs put
+// H3VR2's job workers in the run queue 75-85% of the time they were runnable.
+std::uint32_t cpu_count() {
+  static const unsigned count = std::clamp(platform::usable_cpu_count(), 1u, 8u);
+  return count;
+}
 std::string cwd() {
   std::lock_guard lock(cwd_mutex);
   return current_directory;

@@ -101,11 +101,11 @@ public final class MediaCodecInfo {
       return ranges;
     }
     public boolean isSampleRateSupported(int rate) { return rate >= 8000 && rate <= 96000; }
-    // Venture's host decoder outputs mono or stereo PCM.
-    public int getMaxInputChannelCount() { return 2; }
+    // Up to 7.1 input; Venture's host decoder outputs mono or stereo PCM.
+    public int getMaxInputChannelCount() { return 8; }
     public int getMinInputChannelCount() { return 1; }
     public android.util.Range<Integer>[] getInputChannelCountRanges() {
-      @SuppressWarnings("unchecked") var ranges = (android.util.Range<Integer>[]) new android.util.Range<?>[] {android.util.Range.create(1, 2)};
+      @SuppressWarnings("unchecked") var ranges = (android.util.Range<Integer>[]) new android.util.Range<?>[] {android.util.Range.create(1, 8)};
       return ranges;
     }
   }
@@ -204,6 +204,9 @@ public final class MediaCodecInfo {
         case "video/x-vnd.on2.vp9" -> new CodecProfileLevel[] {
             level(CodecProfileLevel.VP9Profile0, CodecProfileLevel.VP9Level62),
             level(CodecProfileLevel.VP9Profile2, CodecProfileLevel.VP9Level62)};
+        case "video/av01" -> new CodecProfileLevel[] {
+            level(CodecProfileLevel.AV1ProfileMain8, CodecProfileLevel.AV1Level62),
+            level(CodecProfileLevel.AV1ProfileMain10, CodecProfileLevel.AV1Level62)};
         case "video/x-vnd.on2.vp8" -> new CodecProfileLevel[] {
             level(CodecProfileLevel.VP8ProfileMain, CodecProfileLevel.VP8Level_Version0)};
         case "audio/mp4a-latm" -> new CodecProfileLevel[] {

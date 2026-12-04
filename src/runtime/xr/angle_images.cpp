@@ -463,7 +463,8 @@ public:
     };
     return matches(owned) || (matches(adopted) && storage_fits({current.get(), name}, d));
   }
-  bool texture_size(std::uint32_t name, const ImageDesc &d, std::uint32_t &width, std::uint32_t &height) override {
+  bool texture_size(std::uint32_t name, const ImageDesc &d, std::uint32_t &width, std::uint32_t &height,
+                    std::int64_t &gl_format) override {
     if (!group() || !name || d.samples != 1 || d.face_count != 1) return false;
     gfx::preserve_gl_errors();
     if (!gfx::angle_function<PFNGLISTEXTUREPROC>("glIsTexture")(name)) {
@@ -472,10 +473,11 @@ public:
     }
     const auto level = base_level(name, d);
     if (!level.bound || level.width <= 0 || level.height <= 0 || std::uint32_t(level.depth) != d.layers ||
-        level.format != d.gl_format)
+        level.format <= 0)
       return false;
     width = std::uint32_t(level.width);
     height = std::uint32_t(level.height);
+    gl_format = level.format;
     return true;
   }
   bool adopt_texture(std::uint32_t name, const ImageDesc &d) override {

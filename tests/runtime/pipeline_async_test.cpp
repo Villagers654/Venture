@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <format>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -291,6 +292,12 @@ void VKAPI_CALL logged_push_descriptors(VkCommandBuffer, VkPipelineBindPoint, Vk
                                         std::uint32_t, const VkWriteDescriptorSet*) {
   command_log.add("push descriptors");
 }
+void VKAPI_CALL logged_vertex_input(VkCommandBuffer, std::uint32_t binding_count,
+                                    const VkVertexInputBindingDescription2EXT* bindings, std::uint32_t attribute_count,
+                                    const VkVertexInputAttributeDescription2EXT* attributes) {
+  command_log.add(std::format("vertex input {} stride {} {} offset {}", binding_count, bindings[binding_count - 1].stride,
+                              attribute_count, attributes[attribute_count - 1].offset));
+}
 VkResult VKAPI_CALL logged_end(VkCommandBuffer) { return VK_SUCCESS; }
 VkResult VKAPI_CALL logged_reset(VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; }
 using venture::vulkan::deferred::intercept;
@@ -354,6 +361,38 @@ TEST_CASE("Commands after binding a pipeline still being created replay in order
   CHECK(events() == expected);
   // Nothing remains recorded: the next command runs at once.
   CHECK_FALSE(intercept<"vkCmdDraw">(key(), no_pool, static_cast<PFN_vkCmdDraw>(logged_draw), c, 6u, 1u, 0u, 0u));
+  proc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device(), pipeline, nullptr);
+}
+
+TEST_CASE("Dynamic vertex input is recorded behind a pending pipeline, not flushed mid-buffer") {
+  // Unity sets it before most draws; a flush there created pending pipelines
+  // on the render thread in the middle of its recording.
+  const auto pipeline = pending_pipeline(0x980);
+  const auto c = command();
+  CHECK(intercept<"vkCmdBindPipeline">(key(), no_pool, static_cast<PFN_vkCmdBindPipeline>(logged_bind), c,
+                                       VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline));
+  {
+    std::vector<VkVertexInputBindingDescription2EXT> bindings(
+        2, {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, 0, 32, VK_VERTEX_INPUT_RATE_VERTEX, 1});
+    std::vector<VkVertexInputAttributeDescription2EXT> attributes(
+        3, {VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, nullptr, 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 12});
+    CHECK(intercept<"vkCmdSetVertexInputEXT">(key(), no_pool,
+        static_cast<PFN_vkCmdSetVertexInputEXT>(logged_vertex_input), c, 2u, bindings.data(), 3u, attributes.data()));
+    bindings.assign(2, {});
+    attributes.assign(3, {});
+  }
+  CHECK(intercept<"vkCmdDraw">(key(), no_pool, static_cast<PFN_vkCmdDraw>(logged_draw), c, 3u, 1u, 0u, 0u));
+  CHECK(events().empty());
+  CHECK(venture::gfx::pipeline_pending(pipeline));
+  std::thread release;
+  release_later(release);
+  CHECK_FALSE(intercept<"vkEndCommandBuffer">(key(), no_pool, static_cast<PFN_vkEndCommandBuffer>(logged_end), c));
+  release.join();
+  const auto log = events();
+  REQUIRE(log.size() == 3);
+  CHECK(log[0].starts_with("bind "));
+  CHECK(log[1] == "vertex input 2 stride 32 3 offset 12");
+  CHECK(log[2] == "draw 3");
   proc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device(), pipeline, nullptr);
 }
 

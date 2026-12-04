@@ -157,6 +157,40 @@ public final class FrameworkTest {
     modes.removeContrastChangeListener(listener);
     check(modes.getContrast() == 0f, "standard contrast");
   }
+  // Android's legacy Apache HttpClient (Cerevrum's Google Analytics v3 links it), over a local server.
+  private static void legacyApacheHttp() throws Exception {
+    var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/hit", exchange -> {
+      byte[] body = exchange.getRequestBody().readAllBytes();
+      String reply = exchange.getRequestMethod() + " " + exchange.getRequestURI().getQuery() + " "
+          + exchange.getRequestHeaders().getFirst("X-Test") + " " + new String(body, "UTF-8");
+      exchange.getResponseHeaders().add("Content-Type", "text/plain; charset=UTF-8");
+      byte[] out = reply.getBytes("UTF-8");
+      exchange.sendResponseHeaders(201, out.length);
+      exchange.getResponseBody().write(out);
+      exchange.close();
+    });
+    server.start();
+    try {
+      int port = server.getAddress().getPort();
+      org.apache.http.client.HttpClient client = new org.apache.http.impl.client.DefaultHttpClient();
+      org.apache.http.params.HttpConnectionParams.setConnectionTimeout(client.getParams(), 5000);
+      var post = new org.apache.http.client.methods.HttpPost("http://127.0.0.1:" + port + "/hit?v=1");
+      post.addHeader("X-Test", "yes");
+      post.setEntity(new org.apache.http.entity.StringEntity("payload", "UTF-8"));
+      org.apache.http.HttpResponse response = client.execute(post);
+      check(response.getStatusLine().getStatusCode() == 201, "legacy HttpClient reads the status");
+      check(org.apache.http.util.EntityUtils.toString(response.getEntity()).equals("POST v=1 yes payload"),
+          "legacy HttpClient sends method, query, headers and body");
+      var hit = new org.apache.http.message.BasicHttpEntityEnclosingRequest("GET", "/hit?v=2");
+      org.apache.http.HttpResponse second = client.execute(new org.apache.http.HttpHost("127.0.0.1", port), hit);
+      check(new org.apache.http.impl.client.BasicResponseHandler().handleResponse(second).equals("GET v=2 null "),
+          "legacy HttpClient sends a host-relative request");
+      client.getConnectionManager().shutdown();
+    } finally {
+      server.stop(0);
+    }
+  }
   private static void censusValues() {
     byte[] bytes = {0, 1, 2, (byte) 251, (byte) 255};
     check(android.util.Base64.encodeToString(bytes, 0).equals("AAEC+/8=\n"), "Android Base64 DEFAULT ends in LF");
@@ -1054,8 +1088,8 @@ public final class FrameworkTest {
       still.setInteger(android.media.MediaFormat.KEY_PROFILE, android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMainStill);
       var aac = new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).findDecoderForFormat(
           android.media.MediaFormat.createAudioFormat("audio/mp4a-latm", 48000, 2));
-      var aacType = Arrays.stream(android.media.MediaCodecList.getCodecInfoAt(4).getSupportedTypes()).findFirst().orElseThrow();
-      var audioCaps = android.media.MediaCodecList.getCodecInfoAt(4).getCapabilitiesForType(aacType).getAudioCapabilities();
+      var aacType = Arrays.stream(android.media.MediaCodecList.getCodecInfoAt(5).getSupportedTypes()).findFirst().orElseThrow();
+      var audioCaps = android.media.MediaCodecList.getCodecInfoAt(5).getCapabilitiesForType(aacType).getAudioCapabilities();
       var p1080 = new android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint(1920, 1080, 60);
       check(high != null && high.profileLevels.length == 1
           && high.profileLevels[0].level == android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel51
@@ -1074,7 +1108,7 @@ public final class FrameworkTest {
           && p1080.covers(new android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint(1280, 720, 60))
           && !p1080.covers(new android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint(3840, 2160, 30))
           && p1080.covers(main) && "c2.android.aac.decoder".equals(aac)
-          && audioCaps.getInputChannelCountRanges()[0].getUpper() == 2,
+          && "audio/mp4a-latm".equals(aacType) && audioCaps.getInputChannelCountRanges()[0].getUpper() == 8,
           "MediaCodecInfo answers capability queries for the host decoders");
       boolean odd = false;
       try { video.getAchievableFrameRatesFor(1919, 1080); } catch (IllegalArgumentException e) { odd = true; }
@@ -2525,6 +2559,7 @@ public final class FrameworkTest {
     check(AppMain.quitProgress() == 0 && AppMain.quitNativeCount() == 0,
         "default lifecycle has no menu termination admission state before a quit");
     questTlsClient();
+    legacyApacheHttp();
     jsonStreams();
     guestReflection();
     disabledTelemetry();

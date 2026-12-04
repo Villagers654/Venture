@@ -3469,6 +3469,28 @@ TEST_CASE("VrApi 1.0 initializes and its rings take the size of the application'
   CHECK(images.forgotten.contains(app));
 }
 
+TEST_CASE("A 1x1 VrApi 1.0 ring takes the format of the application's texture") {
+  // Unity 5.4's Gear VR integration (Cerevrum) asks for sRGB 1x1 rings and hands over RGBA8 eye textures.
+  venture::test::XrImageFixture images;
+  images.report_texture_sizes = true;
+  venture::xr::install_xr_images(&images);
+  struct Restore { ~Restore() { venture::xr::install_xr_images(nullptr); } } restore;
+  vr::abi::Init init{1, 1, 0, 4, 0, 0x10300, {1, 2, 3}};
+  REQUIRE(vg::vrapi_Initialize(&init) == 0);
+  struct Shutdown { ~Shutdown() { vg::vrapi_Shutdown(); } } shutdown;
+  auto *ring = vg::vrapi_CreateTextureSwapChain3(0, 0x8c43, 1, 1, 1, 3);
+  REQUIRE(ring);
+  const venture::xr::ImageDesc desc{0x8058, VK_FORMAT_R8G8B8A8_UNORM, 1024, 1024, 1, 1, 1, 1};
+  const auto app = images.make_foreign(desc);
+  vg::vrapi_SetTextureSwapChainHandle(ring, 0, app);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(ring, 0) == app);
+  CHECK(images.owns_texture(app, desc));
+  CHECK(vr::state().rings.at(ring)->desc.gl_format == 0x8058);
+  CHECK(vr::state().rings.at(ring)->desc.vk_format == VK_FORMAT_R8G8B8A8_UNORM);
+  CHECK(vr::state().rings.at(ring)->desc.width == 1024);
+  vg::vrapi_DestroyTextureSwapChain(ring);
+}
+
 TEST_CASE("VrApi ring slots accept the application's own matching textures") {
   // Gear VR era Unity integrations hand their eye textures to
   // SetTextureSwapChainHandle; frames then copy from them.
