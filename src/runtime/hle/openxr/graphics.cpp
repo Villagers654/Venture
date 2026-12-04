@@ -1684,6 +1684,7 @@ XrResult xrCreateVulkanInstanceKHR(XrInstance i, const XrVulkanInstanceCreateInf
   copy.vulkanCreateInfo = &vk;
   vulkan::XrResolverScope resolver(reinterpret_cast<GuestAddr>(info->pfnGetInstanceProcAddr));
   copy.pfnGetInstanceProcAddr = vulkan::XrResolverScope::proc;
+  copy.vulkanAllocator = resolver.allocator(info->vulkanAllocator);
   const auto result = host_call<PFN_xrCreateVulkanInstanceKHR, "xrCreateVulkanInstanceKHR">(i, &copy, out,
                                                                                          vk_result);
   if (XR_SUCCEEDED(result) && *vk_result == VK_SUCCESS)
@@ -1717,6 +1718,7 @@ XrResult xrCreateVulkanDeviceKHR(XrInstance i, const XrVulkanDeviceCreateInfoKHR
   copy.vulkanCreateInfo = &vk;
   vulkan::XrResolverScope resolver(reinterpret_cast<GuestAddr>(info->pfnGetInstanceProcAddr));
   copy.pfnGetInstanceProcAddr = vulkan::XrResolverScope::proc;
+  copy.vulkanAllocator = resolver.allocator(info->vulkanAllocator);
   *vk_result = VK_ERROR_INITIALIZATION_FAILED;
   auto result = host_call<PFN_xrCreateVulkanDeviceKHR, "xrCreateVulkanDeviceKHR">(i, &copy, out,
                                                        vk_result);

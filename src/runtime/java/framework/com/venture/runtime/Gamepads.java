@@ -57,7 +57,8 @@ public final class Gamepads {
     };
   }
 
-  private static final int KEY = 1, MOTION = 2, DEVICE = 3;
+  private static final int KEY = 1, MOTION = 2, DEVICE = 3, TOUCH = 4;
+  private static long touchDown;
   private static final java.util.Map<Integer, Device> devices = new java.util.LinkedHashMap<>();
   private static final java.util.List<Listener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
   private static final java.util.Map<Long, Long> keyDown = new java.util.HashMap<>();
@@ -143,6 +144,19 @@ public final class Gamepads {
           send(MotionEvent.obtain(now, now, MotionEvent.ACTION_MOVE, 1,
               new MotionEvent.PointerProperties[] {properties}, new MotionEvent.PointerCoords[] {coords}, 0, 0,
               1f, 1f, id, 0, MOTION_SOURCE, 0));
+        }
+        case TOUCH -> {
+          // A Gear VR headset's touchpad (VrApi remote emulation): a touchscreen
+          // pointer at thousandths of the screen, as the headset reported it.
+          if (i + 4 >= r.length) return;
+          int action = r[i + 2];
+          android.util.DisplayMetrics metrics = android.content.res.Resources.getSystem().getDisplayMetrics();
+          float x = r[i + 3] / 1000f * metrics.widthPixels, y = r[i + 4] / 1000f * metrics.heightPixels;
+          i += 5;
+          if (action == MotionEvent.ACTION_DOWN) touchDown = now;
+          MotionEvent event = MotionEvent.obtain(touchDown, now, action, x, y, 0);
+          event.setSource(0x1002);  // InputDevice.SOURCE_TOUCHSCREEN
+          send(event);
         }
         case DEVICE -> {
           if (i + 6 >= r.length) return;

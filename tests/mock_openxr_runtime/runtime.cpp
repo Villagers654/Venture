@@ -1389,10 +1389,12 @@ XrResult m_xrGetVulkanGraphicsDeviceKHR(XrInstance, XrSystemId, VkInstance v, Vk
   }
   return graphics_device(v, out);  // XR_KHR_vulkan_enable: application-created instances
 }
+const VkAllocationCallbacks *last_vulkan_allocator = nullptr;
 XrResult m_xrCreateVulkanDeviceKHR(XrInstance, const XrVulkanDeviceCreateInfoKHR *info,
                                    VkDevice *out, VkResult *result) {
   // XR_KHR_vulkan_enable2 requires using the supplied resolver. It can wrap
   // allocation callbacks and feature requests before the native driver call.
+  last_vulkan_allocator = info->vulkanAllocator;
   if (script.refuse_vulkan_devices) return XR_ERROR_HANDLE_INVALID;
   auto create = reinterpret_cast<PFN_vkCreateDevice>(
       info->pfnGetInstanceProcAddr(vulkan_instance, "vkCreateDevice"));
@@ -2909,6 +2911,7 @@ extern "C" VENTURE_MOCK_EXPORT XrResult XRAPI_CALL xrNegotiateLoaderRuntimeInter
   return XR_SUCCESS;
 }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrRefreshEnvironment() { venture::environment::refresh(); }
+extern "C" VENTURE_MOCK_EXPORT const void *ventureMockXrLastVulkanAllocator() { return mock::last_vulkan_allocator; }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetProfile(const char *profile) {
   std::lock_guard lock(mock::mutex);
   mock::profile_override = profile ? profile : "";

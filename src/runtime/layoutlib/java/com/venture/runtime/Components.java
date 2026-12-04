@@ -60,13 +60,17 @@ public final class Components {
   /** A virtual display: its own panel, composited into the display's Surface. */
   public static android.view.Display virtualDisplay(int id, String name, int width, int height, int densityDpi,
       int flags, android.view.Surface surface) {
-    android.view.Display display = Layoutlib.virtualDisplay(id, name, width, height, densityDpi, flags);
+    android.view.Display display = Layoutlib.virtualDisplay(id, name, width, height, densityDpi, flags, surface != null);
     com.venture.runtime.layoutlib.Panel.createForDisplay(display, width, height, surface);
     return display;
   }
   public static void virtualDisplayChanged(int id, android.view.Surface surface, int width, int height, int densityDpi) {
+    Layoutlib.virtualDisplayOn(id, surface != null);
     com.venture.runtime.layoutlib.Panel panel = com.venture.runtime.layoutlib.Panel.forDisplay(id);
     if (panel != null) panel.output(surface, width, height);
   }
-  public static void virtualDisplayReleased(int id) { com.venture.runtime.layoutlib.Panel.releaseDisplay(id); }
+  public static void virtualDisplayReleased(int id) {
+    Layoutlib.virtualDisplayReleased(id);
+    com.venture.runtime.layoutlib.Panel.releaseDisplay(id);
+  }
 }

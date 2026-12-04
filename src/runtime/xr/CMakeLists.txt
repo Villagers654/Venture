@@ -32,7 +32,7 @@ add_library(venture_xr STATIC system_keyboard.cpp gamepads.cpp stats_overlay.cpp
   ../hle/openxr/image_upload.cpp ../hle/openxr/passthrough_report.cpp ../hle/openxr/layer_layout.cpp
   ../hle/vrapi/vrapi.cpp ../hle/vrapi/swapchains.cpp ../hle/vrapi/swapchain_common.cpp ../hle/vrapi/runtime_host.cpp ../hle/vrapi/input.cpp
   ../hle/vrapi/layers.cpp ../hle/vrapi/drawn_layers.cpp ../hle/vrapi/a32.cpp
-  ../hle/vrapi/haptics.cpp
+  ../hle/vrapi/haptics.cpp ../hle/vrapi/remote_emulation.cpp
   ../hle/vrapi/vulkan_images.cpp
   ../hle/vrapi/properties.cpp ../hle/vrapi/integration.cpp ../hle/vrapi/register.cpp)
 if(WIN32)

@@ -355,6 +355,67 @@ TEST_CASE("MP3 sources extract as audio/mpeg and decode the authored tone") {
   CHECK(samples>=10000);CHECK(samples<=13000);CHECK(peak>0.09f);CHECK(peak<0.2f);  // lavfi sine peaks at 1/8
   REQUIRE(extractor.seek(100000,0)==0);CHECK(extractor.sample().time_us<=100000);
 }
+namespace {
+// Decodes a fixture's only track; returns the stereo-or-mono output sample count and peak.
+std::pair<std::size_t,float> decode_tone(const char* name,const char* mime,int rate,int channels) {
+  media::Extractor extractor;
+  REQUIRE(extractor.open(memory_input(fixture_bytes((std::string(VENTURE_FIXTURE_DIR)+"/"+name).c_str())))==0);
+  REQUIRE(extractor.tracks().size()==1);
+  auto track=extractor.tracks()[0];
+  CHECK(track.mime==mime);CHECK(track.rate==rate);CHECK(track.channels==channels);
+  media::Decoder decoder;REQUIRE(decoder.configure(track)==0);
+  REQUIRE(extractor.select(0)==0);
+  std::size_t samples=0;float peak=0;
+  auto take=[&](media::Pcm& pcm) {
+    CHECK(pcm.rate==rate);CHECK(pcm.channels==std::min(channels,2));samples+=pcm.samples.size()/pcm.channels;
+    for(auto value:pcm.samples)peak=std::max(peak,std::abs(value));
+  };
+  do {
+    REQUIRE(decoder.send(&extractor.sample())==0);
+    for(media::Pcm pcm;decoder.receive(&pcm)==1;)take(pcm);
+  } while(extractor.advance());
+  REQUIRE(decoder.send(nullptr)>=0);
+  for(media::Pcm pcm;decoder.receive(&pcm)==1;)take(pcm);
+  return {samples,peak};
+}
+}
+TEST_CASE("Opus, AC-3 and surround E-AC-3 extract with Android's types and decode the authored tone") {
+  // 0.25 s of a 1 kHz sine at 1/8 full scale, 48 kHz (fixtures/media/README.md).
+  for(auto [name,mime,channels]:{std::tuple{"tone-opus.webm","audio/opus",2},std::tuple{"tone-ac3.mp4","audio/ac3",2},
+                                 std::tuple{"tone-eac3-51.mkv","audio/eac3",6}}) {
+    CAPTURE(name);
+    auto [frames,peak]=decode_tone(name,mime,48000,channels);
+    CHECK(frames>=11000);CHECK(frames<=16000);
+    // The 5.1 tone has the sine on every channel; the stereo fold-down keeps it
+    // near 1/8 (AC-3 coding loses up to about 3 dB of this tone).
+    CHECK(peak>0.07f);CHECK(peak<0.2f);
+  }
+}
+TEST_CASE("AV1 extracts as video/av01 and decodes only on a GPU video decoder") {
+  media::Extractor extractor;REQUIRE(extractor.open(memory_input(fixture_bytes((std::string(VENTURE_FIXTURE_DIR)+"/pattern-av1.mp4").c_str())))==0);
+  REQUIRE(extractor.tracks().size()==1);auto track=extractor.tracks()[0];
+  CHECK(track.mime=="video/av01");CHECK(track.width==256);CHECK(track.height==144);
+  REQUIRE(extractor.select(0)==0);media::Decoder decoder;
+  const auto configured=decoder.configure(track);
+  // Without an AV1-capable GPU decoder (or under software admission) the codec
+  // refuses at configure, as MediaCodec does for a type it cannot decode.
+  if(configured!=0) {CHECK(configured==media::unsupported);return;}
+  int frames=0;bool draining=false,eos=false;
+  for(int budget=0;budget<200;++budget) {
+    media::VideoFrame frame;auto result=decoder.receive(&frame);
+    if(result==-1){eos=true;break;}REQUIRE(result>=0);
+    if(result==1){CHECK(frame.rgba.size()==256*144*4);++frames;}
+    else if(extractor.sample().track>=0) {
+      const auto sent=decoder.send(&extractor.sample());
+      // A video device without AV1 decoding (a CI runner's basic adapter)
+      // fails the first picture, which the app sees as a codec error.
+      if(sent!=0 && !frames && extractor.sample().time_us<=0) {MESSAGE("GPU video device without AV1 decoding");return;}
+      REQUIRE(sent==0);extractor.advance();
+    }
+    else {REQUIRE_FALSE(draining);REQUIRE(decoder.send(nullptr)==0);draining=true;}
+  }
+  CHECK(frames==12);CHECK(eos);
+}
 TEST_CASE("NDK extractor and an audio/mpeg MediaCodec decode an MP3 file descriptor") {
   auto file=std::make_shared<MemoryFile>(fixture_bytes(VENTURE_MP3_FIXTURE));
   auto fd=hle::libc::FdTable::get().insert(file);

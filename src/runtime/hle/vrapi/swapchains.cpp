@@ -7,6 +7,7 @@
 #include "hle/openxr/state.h"
 #include "hle/vrapi/drawn_layers.h"
 #include "hle/vrapi/layers.h"
+#include "hle/vrapi/remote_emulation.h"
 #include "hle/vrapi/state.h"
 #include "hle/vrapi/submit.h"
 #include "hle/vrapi/vulkan_images.h"
@@ -600,22 +601,28 @@ void vrapi_SetTextureSwapChainHandle(TextureSwapChain *token, std::int32_t index
   for (const auto &[other_token, other] : state().rings)
     for (std::size_t i = 0; i < other->textures.size(); ++i)
       ring_texture = ring_texture || (other->owned[i] && other->textures[i] == handle);
-  // VrApi takes a texture of any size here: Unity's Gear VR integration (VrApi 1.0) creates 1x1
-  // rings and hands over its 1024x1024 eye textures. Before the ring reaches the host, it takes
-  // the texture's size; its own slots are made again at that size.
+  // VrApi takes a texture of any size and format here: Unity's Gear VR integration (VrApi 1.0)
+  // creates 1x1 rings and hands over its 1024x1024 eye textures, which Unity 5.4 makes RGBA8 for
+  // an sRGB ring (Cerevrum). Before the ring reaches the host, it takes the texture's size and
+  // format; its own slots are made again to match.
   if (!ring_texture && !xr_images()->owns_texture(handle, ring.desc) && !ring.present.width &&
       std::none_of(ring.host.begin(), ring.host.end(), [](const HostChain &h) { return h.handle != XR_NULL_HANDLE; })) {
     std::uint32_t width = 0, height = 0;
-    if (xr_images()->texture_size(handle, ring.desc, width, height) &&
-        (width != ring.desc.width || height != ring.desc.height)) {
+    std::int64_t gl_format = 0;
+    const bool sized = xr_images()->texture_size(handle, ring.desc, width, height, gl_format);
+    const auto vk_format = sized ? hle::openxr::gl_to_vk(gl_format) : VK_FORMAT_UNDEFINED;
+    if (sized && vk_format != VK_FORMAT_UNDEFINED &&
+        (width != ring.desc.width || height != ring.desc.height || gl_format != ring.desc.gl_format)) {
       auto desc = ring.desc;
       desc.width = width;
       desc.height = height;
       desc.mip_count = 1;
+      desc.gl_format = gl_format;
+      desc.vk_format = vk_format;
       std::vector<std::uint32_t> fresh(ring.textures.size());
       if (XR_SUCCEEDED(xr_images()->create_ring(desc, fresh))) {
-        log::info("vrapi", "Swap chain {}x{} takes the size of the application's texture: {}x{}",
-                  ring.desc.width, ring.desc.height, width, height);
+        log::info("vrapi", "Swap chain {}x{} {:#x} takes the size and format of the application's texture: {}x{} {:#x}",
+                  ring.desc.width, ring.desc.height, ring.desc.gl_format, width, height, gl_format);
         for (std::size_t i = 0; i < ring.textures.size(); ++i) {
           if (ring.owned[i]) {
             xr_images()->destroy_ring(std::span(&ring.textures[i], 1));
@@ -698,8 +705,12 @@ std::int32_t vrapi_SetTextureSwapChainSamplerState(TextureSwapChain *token,
   return success;
 }
 std::int32_t vrapi_SubmitFrame2(Mobile *mobile, const Submit *frame) {
+  remote_emulation::frame(mobile);
   return submit_frame<PcImages>(mobile, frame, nullptr);
 }
-void vrapi_SubmitFrame(Mobile *mobile, const LegacyFrame *legacy) { submit_legacy_frame<PcImages>(mobile, legacy); }
+void vrapi_SubmitFrame(Mobile *mobile, const LegacyFrame *legacy) {
+  remote_emulation::frame(mobile);
+  submit_legacy_frame<PcImages>(mobile, legacy);
+}
 } // namespace guest
 } // namespace venture::hle::vrapi

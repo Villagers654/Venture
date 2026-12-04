@@ -5,6 +5,7 @@
 #include <jni.h>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <format>
 #include <mutex>
@@ -232,6 +233,40 @@ void poll(Host& h, std::vector<std::int32_t>& out) {
 }
 }  // namespace
 
+namespace {
+// Records other input sources post (post()), delivered with the pads' own.
+struct Posted {
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::vector<std::int32_t> records;
+};
+Posted& posted() {
+  static Posted p;
+  return p;
+}
+void take_posted(std::vector<std::int32_t>& out) {
+  auto& p = posted();
+  std::lock_guard lock(p.mutex);
+  out.insert(out.end(), p.records.begin(), p.records.end());
+  p.records.clear();
+}
+// Sleeps for d, or until a record is posted.
+void nap(std::chrono::milliseconds d) {
+  auto& p = posted();
+  std::unique_lock lock(p.mutex);
+  p.changed.wait_for(lock, d, [&] { return !p.records.empty(); });
+}
+}  // namespace
+
+void post(std::span<const std::int32_t> records) {
+  auto& p = posted();
+  {
+    std::lock_guard lock(p.mutex);
+    p.records.insert(p.records.end(), records.begin(), records.end());
+  }
+  p.changed.notify_all();
+}
+
 std::vector<std::int32_t> wait() {
   using namespace std::chrono;
   auto& h = host();
@@ -241,19 +276,16 @@ std::vector<std::int32_t> wait() {
     std::lock_guard lock(h.mutex);
     ready = open_host(h);
   }
-  if (!ready) {
-    std::this_thread::sleep_for(seconds(1));
-    return out;
-  }
   const auto until = steady_clock::now() + seconds(1);
   while (true) {
-    {
+    if (ready) {
       std::lock_guard lock(h.mutex);
       poll(h, out);
     }
+    take_posted(out);
     if (!out.empty() || steady_clock::now() >= until) return out;
     // Input every 4 ms (250 Hz) while a pad is connected; hotplug checks otherwise.
-    std::this_thread::sleep_for(h.open.empty() ? milliseconds(250) : milliseconds(4));
+    nap(!ready ? milliseconds(1000) : h.open.empty() ? milliseconds(250) : milliseconds(4));
   }
 }
 

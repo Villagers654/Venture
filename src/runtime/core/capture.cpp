@@ -41,7 +41,7 @@ constexpr std::int64_t kAfterNs = 500'000'000;    // and after it
 constexpr std::int64_t kWindowSpacingNs = 15'000'000'000;
 constexpr std::int64_t kPeriodicNs = 300'000'000'000;  // a plain window every five minutes
 constexpr std::int64_t kPeriodicLengthNs = 3'000'000'000;
-constexpr std::size_t kMaxWindows = 48;
+constexpr std::size_t kMaxWindows = 128;
 constexpr std::int64_t kWindowWaitNs = 100'000;  // waits a window keeps
 constexpr std::size_t kMaxStackDepth = 24;
 

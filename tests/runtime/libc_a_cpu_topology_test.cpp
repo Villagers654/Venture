@@ -112,3 +112,17 @@ TEST_CASE("libc A sched affinity masks read back as the guest set them") {
   CHECK(hle::libc::proc_directory("/sys/devices/system/cpu/cpu0/cpufreq", &entries));
   CHECK_FALSE(hle::libc::proc_directory("/sys/devices/system/cpu/cpu9", nullptr));
 }
+TEST_CASE("The guest's CPU count is the CPUs the process may use") {
+  // A Steam Frame running a game under SteamVR allows CPUs 0-4: two efficiency
+  // cores and three fast ones. Five guest CPUs map one to one, by class.
+  const auto allowed = topo::build(cpus({0, 0, 1, 1, 1}), 5);
+  REQUIRE(allowed.cpus.size() == 5);
+  CHECK(allowed.ranks == 2);
+  for (unsigned i = 0; i < 5; ++i) {
+    CHECK(allowed.cpus[i].hosts == std::vector<std::uint32_t>{i});
+    CHECK(allowed.cpus[i].rank == (i < 2 ? 0 : 1));
+  }
+  const auto usable = platform::usable_cpu_count();
+  CHECK(usable >= 1);
+  CHECK(hle::libc::cpu_count() == std::min(usable, 8u));
+}

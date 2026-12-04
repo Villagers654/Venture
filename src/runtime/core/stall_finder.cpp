@@ -370,6 +370,10 @@ struct Finder::Impl {
         // One look is not a wait: engines check a frame's fence once and move on,
         // so a fence checked once, perhaps long before, held nothing up.
         if (checks < 2) continue;
+        // A run that began before the stall with fewer than one check a second
+        // is a fence the engine looked at now and then (H3VR2: twice, an hour
+        // before a freeze), not one a thread was waiting on.
+        if (p.since_ns < start_ns && checks * 1000 * kMs < static_cast<std::uint64_t>(now - p.since_ns)) continue;
         const auto text = std::format("{} checked fence {:#x} {} times from {} on and found it unsignalled{}; {}",
                                       name, p.fence, checks, signed_secs(p.since_ns - start_ns),
                                       still ? " every time, still when the stall was recorded"

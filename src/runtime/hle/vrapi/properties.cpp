@@ -50,13 +50,13 @@ XrResult bounds(XrExtent2Df &extent, XrPosef &stage) {
   return r;
 }
 } // namespace
-std::int32_t vrapi_SetRemoteEmulation(Mobile *mobile, bool /*enabled*/) {
+std::int32_t vrapi_SetRemoteEmulation(Mobile *mobile, bool enabled) {
   std::lock_guard lock(state().mutex);
   if (!valid(mobile)) return invalid;
-  // VrApi_Input.h limits this switch to GearVR controller emulation of the
-  // headset buttons/touchpad. We expose Quest Touch controllers, never a
-  // ModelGearVR remote, so neither setting has an Android event producer to
-  // change. A valid session can toggle it without rejecting Touch input.
+  // VrApi_Input.h: the Gear VR controller also emulates the headset's touchpad
+  // and back button until the app turns that off. Venture emulates them for
+  // apps built before Quest support (remote_emulation.cpp).
+  state().remote_emulation = enabled;
   return success;
 }
 std::int32_t vrapi_GetSystemPropertyInt(const Java *, std::int32_t property) {

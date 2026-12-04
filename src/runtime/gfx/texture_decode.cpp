@@ -1,4 +1,5 @@
 #include "gfx/texture_decode.h"
+#include "platform/cpu_affinity.h"
 
 #include <astcenc.h>
 
@@ -393,7 +394,7 @@ void parallel(unsigned workers, const std::function<void(unsigned)>& job) {
     return;
   }
   // Never destroyed: its threads outlive static destruction.
-  static auto* pool = new Pool(std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u) - 1);
+  static auto* pool = new Pool(std::clamp(platform::usable_cpu_count() / 2, 2u, 8u) - 1);
   std::latch done(workers - 1);
   {
     std::lock_guard held(pool->mutex);
@@ -421,7 +422,7 @@ void decode_into(std::uint32_t f, std::uint32_t w, std::uint32_t h,
   const unsigned workers =
       w * h <= 1024
           ? 1
-          : std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+          : std::clamp(platform::usable_cpu_count() / 2, 1u, 8u);
   auto context = decoder(format, workers);
   std::lock_guard decode_lock(context->lock);
   const astcenc_swizzle swizzle{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B,
@@ -679,7 +680,7 @@ std::vector<std::uint8_t> encode_bc7(std::uint32_t w, std::uint32_t h,
   const unsigned workers =
       std::uint64_t(columns) * total <= 256
           ? 1
-          : std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+          : std::clamp(platform::usable_cpu_count() / 2, 1u, 8u);
   std::atomic<unsigned> next{0};
   // Each worker takes the next row of blocks, across all slices.
   auto job = [&] {

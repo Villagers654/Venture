@@ -306,7 +306,14 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
   /** One input event from a device, as the window's input channel delivers it. */
   void dispatchInput(InputEvent event) {
     if (event instanceof KeyEvent key) dispatchKeyEvent(key);
+    else if (event instanceof MotionEvent motion && (motion.getSource() & 0x1002) == 0x1002) dispatchTouchEvent(motion);
     else if (event instanceof MotionEvent motion) dispatchGenericMotionEvent(motion);
+  }
+  // AOSP Activity.dispatchTouchEvent: the window's views first
+  // (DecorView.superDispatchTouchEvent), then onTouchEvent.
+  public boolean dispatchTouchEvent(MotionEvent e) {
+    if (window.getDecorView().dispatchTouchEvent(e)) return true;
+    return onTouchEvent(e);
   }
   public boolean onKeyDown(int code, KeyEvent e) {
     return false;

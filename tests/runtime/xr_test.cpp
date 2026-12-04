@@ -3395,9 +3395,11 @@ TEST_CASE("XR enable2 creates tracked guest Vulkan objects with feature chains")
   CHECK(dci.pNext == &features);
   CHECK(features.features.textureCompressionASTC_LDR == VK_TRUE);
   CHECK(features.features.textureCompressionETC2 == VK_TRUE);
-  struct DeviceHook { VkDevice device; venture::GuestAddr thunk{}; unsigned resolves{}, creates{}; } hook{device};
+  struct DeviceHook { VkDevice device; venture::GuestAddr thunk{}, allocator{}; unsigned resolves{}, creates{}; } hook{device};
   hook.thunk = venture::hle::make_thunk("xr-test", "existing device", [](venture::hle::CallContext& ctx) {
     auto& hook = *static_cast<DeviceHook*>(ctx.user());
+    // The game's own vkCreateDevice gets back the allocator it passed.
+    CHECK(ctx.x(2) == hook.allocator);
     *venture::g2h<VkDevice>(ctx.x(3)) = hook.device;
     ++hook.creates;
     ctx.return_x(VK_SUCCESS);
@@ -3409,9 +3411,24 @@ TEST_CASE("XR enable2 creates tracked guest Vulkan objects with feature chains")
     ctx.return_x(hook.thunk);
   }, &hook);
   deviceInfo.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(resolve);
+  // A game allocator is guest code. A runtime may keep it for objects it makes
+  // on the device later (Virtual Desktop in xrCreateSession, Lumenoir), so it
+  // must receive host callbacks, never the guest functions.
+  const auto guest_fn = hook.thunk;
+  VkAllocationCallbacks game_allocator{reinterpret_cast<void*>(0x5150),
+      reinterpret_cast<PFN_vkAllocationFunction>(guest_fn), reinterpret_cast<PFN_vkReallocationFunction>(guest_fn),
+      reinterpret_cast<PFN_vkFreeFunction>(guest_fn), nullptr, nullptr};
+  deviceInfo.vulkanAllocator = &game_allocator;
+  hook.allocator = venture::h2g(&game_allocator);
   VkDevice reused{};
   REQUIRE(xg::xrCreateVulkanDeviceKHR(instance, &deviceInfo, &reused, &result) == XR_SUCCESS);
   REQUIRE(result == VK_SUCCESS);
+  const auto* runtime_allocator = static_cast<const VkAllocationCallbacks*>(ventureMockXrLastVulkanAllocator());
+  REQUIRE(runtime_allocator);
+  CHECK(runtime_allocator != &game_allocator);
+  CHECK(reinterpret_cast<venture::GuestAddr>(runtime_allocator->pfnAllocation) != guest_fn);
+  CHECK(reinterpret_cast<venture::GuestAddr>(runtime_allocator->pfnFree) != guest_fn);
+  deviceInfo.vulkanAllocator = nullptr;
   CHECK(reused == device);
   CHECK(hook.resolves == 1);
   CHECK(hook.creates == 1);

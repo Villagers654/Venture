@@ -35,10 +35,10 @@ file(GLOB_RECURSE venture_overlay_java CONFIGURE_DEPENDS "${venture_overlay}/*.j
 include(FetchContent)
 include("${PROJECT_SOURCE_DIR}/cmake/DataPaths.cmake")
 FetchContent_Declare(venture_layoutlib_fork
-  URL https://github.com/Villagers654/venture-layoutlib/archive/8ff654b48ff2922c7b1b0d20416ec0911ed9dac4.tar.gz
-  URL_HASH SHA256=4da66e2506ba6ef0826befb0d9b7333ebd5df189e85eda90f77ae21d1a6dbf48
+  URL https://github.com/Villagers654/venture-layoutlib/archive/4781c69d4ce8a294f006709ef68f23ee108d8e7a.tar.gz
+  URL_HASH SHA256=3ff9a49e12f35d04bdbd693e399a1b4ff88ac16ef4920bf39a3972a5205103de
   DOWNLOAD_DIR "${VENTURE_GFX_DOWNLOAD_CACHE}"
-  DOWNLOAD_NAME venture-layoutlib-8ff654b48ff2922c7b1b0d20416ec0911ed9dac4.tar.gz
+  DOWNLOAD_NAME venture-layoutlib-4781c69d4ce8a294f006709ef68f23ee108d8e7a.tar.gz
   SOURCE_SUBDIR venture-no-build)
 FetchContent_MakeAvailable(venture_layoutlib_fork)
 set(venture_fork_classes

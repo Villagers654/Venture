@@ -115,6 +115,14 @@ public final class VentureWindow extends ViewRootImpl {
     panel.windowStopped(this);
   }
 
+  /** The display turned on or off: views hear it as ViewRootImpl's display listener tells them. */
+  public void displayStateChanged(boolean on) {
+    mAttachInfo.mDisplayState = on ? Display.STATE_ON : Display.STATE_OFF;
+    View host = mView;
+    if (attached && host != null && !removed)
+      host.dispatchScreenStateChanged(on ? View.SCREEN_STATE_ON : View.SCREEN_STATE_OFF);
+  }
+
   @Override
   void scheduleTraversals() {
     dirty = true;

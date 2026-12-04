@@ -1,5 +1,10 @@
+#include <atomic>
+#include <cstddef>
+#include <format>
+#include <string>
 #include "common/log.h"
 #include "core/a32_abi.h"
+#include "core/linker.h"
 #include "core/token32.h"
 #include "gfx/a32_handles.h"
 #include "hle/vrapi/abi32.h"
@@ -145,6 +150,8 @@ template <auto F> void guarded(CallContext &ctx) {
   }
 }
 template <auto F> void forward(CallContext &ctx) { invoke(F, ctx); }
+// The VrApi minor version the game initialized with (major 1; 0 for older).
+std::atomic<std::int32_t> client_minor{21};
 void initialize(CallContext &ctx) {
   if (!ctx.x(0)) {
     ctx.return_x(abi::invalid);
@@ -154,6 +161,7 @@ void initialize(CallContext &ctx) {
   abi::Init n{w.type,  w.product,      w.major,     w.minor,
               w.patch, w.graphics_api, java(w.java)};
   auto r = guest::vrapi_Initialize(&n);
+  if (r == abi::success) client_minor = n.major == 1 ? n.minor : 0;
   log::info("vrapi", "A32 Initialize {}.{}.{} -> {}", n.major, n.minor, n.patch,
             r);
   ctx.return_x(r);
@@ -228,8 +236,11 @@ void input_state(CallContext &ctx) {
                                              ctx.x(1), &value.header);
   // FC MapControllerState4 @0x32fc0 clears 0x48 bytes at sp+0x38;
   // RemoteState contains no pointers and double alignment is unchanged.
+  // Before 1.16 the struct ended after the recenter count (no triggers,
+  // touches or sticks), as the capabilities below do.
+  const auto size = client_minor >= 16 ? sizeof(value) : offsetof(abi::RemoteState, trigger);
   if (r == abi::success)
-    store(out, value);
+    a32::write_bytes(out, &value, size);
   ctx.return_x(r);
 }
 void input_capabilities(CallContext &ctx) {
@@ -247,8 +258,12 @@ void input_capabilities(CallContext &ctx) {
   value.header = header;
   auto r = guest::vrapi_GetInputDeviceCapabilities(
       resolve<abi::Mobile>(ctx.x(0)), &value.header);
+  // VrApi before 1.16 ended ovrInputTrackedRemoteCapabilities after the
+  // trackpad size; the haptic and touch fields came with Quest support. A 1.13
+  // game (Relic Seeker: Hypogeum) keeps the shorter struct on its stack.
+  const auto size = client_minor >= 16 ? sizeof(value) : offsetof(abi::RemoteCapabilities, haptic_max);
   if (r == abi::success)
-    store(out, value);
+    a32::write_bytes(out, &value, size);
   ctx.return_x(r);
 }
 void enumerate_input(CallContext &ctx) {
@@ -396,10 +411,18 @@ void legacy_submit(CallContext &ctx) {
     // The words a report needs to place the game's ovrFrameParms layout (type, the count's slot, the tail).
     static std::once_flag described;
     std::call_once(described, [&] {
-      const auto word = [&](std::uint32_t offset) { return load<std::uint32_t>(ctx.x(1) + offset); };
-      log::warn("vrapi", "SubmitFrame: A32 frame type={} count={} words@0x6c0=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x}] "
-                "java@0x734=[{:#x} {:#x} {:#x}]", w.type, w.layer_count, word(0x6c0), word(0x6c4), word(0x6c8),
-                word(0x6cc), word(0x6d0), word(0x6d8), word(0x734), word(0x738), word(0x73c));
+      const auto words = [&](std::uint32_t from, std::uint32_t to) {
+        std::string out;
+        for (auto offset = from; offset < to; offset += 4)
+          out += std::format(" {:x}", load<std::uint32_t>(ctx.x(1) + offset));
+        return out;
+      };
+      const auto lr = ctx.cpu().lr();
+      const auto *caller = Linker::get().library_at(lr);
+      log::warn("vrapi", "SubmitFrame: A32 frame at {:#x} type={:#x} count={} from {}+{:#x}; words 0x0:{}; 0x6a0:{}; 0x720:{}",
+                std::uint32_t(ctx.x(1)), std::uint32_t(w.type), w.layer_count, caller ? caller->soname() : "?",
+                std::uint64_t(lr - (caller ? caller->load_bias : 0)),
+                words(0, 0x80), words(0x6a0, 0x6f0), words(0x720, 0x760));
     });
     log::warn("vrapi", "SubmitFrame: invalid A32 layer count");
     return;
