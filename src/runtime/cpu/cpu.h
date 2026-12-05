@@ -130,6 +130,7 @@ class Cpu {
   // Owner thread: the guest named this thread.
   virtual void set_thread_name(std::string_view name) { (void)name; }
   // Optional owner-thread work while guest code waits in a host call, until stop() is true.
+  virtual bool has_idle_work() const noexcept { return false; }
   virtual void idle(const std::function<bool()>& stop) noexcept { (void)stop; }
   // Owner thread, around a host wait that may block for long (futex, sleep):
   // the JIT run counts as stopped meanwhile, so code invalidation (mprotect,

@@ -515,6 +515,10 @@ void reached(std::uint64_t descriptor) noexcept {
   if (pending.count == pending.items.size()) hand_over();
 }
 
+bool has_pending_reached() noexcept {
+  return pending.count != 0;
+}
+
 void flush_reached() noexcept {
   if (pending.count) hand_over();
 }

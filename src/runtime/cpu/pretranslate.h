@@ -16,6 +16,8 @@ namespace venture::pretranslate {
 
 // A guest JIT translated or installed this block (any thread; cheap).
 void reached(std::uint64_t descriptor) noexcept;
+// Whether the calling thread has reached blocks waiting to be handed to the workers.
+bool has_pending_reached() noexcept;
 // The calling thread's batch of reached blocks goes to the workers now (it is about to wait).
 void flush_reached() noexcept;
 // Process exit: workers finish their current block and stop.
