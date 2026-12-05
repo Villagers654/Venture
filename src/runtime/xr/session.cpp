@@ -278,7 +278,7 @@ void Session::created(SessionOwner requested) {
     if (std::isfinite(ms) && ms > 0 && ms <= 8) lead.fixed_ns = lead.lead_ns = std::int64_t(ms * 1e6);
   }
   const auto* async_setting = venture::environment::getenv("VENTURE_XR_ASYNC_END");
-  lead.async = lead.enabled && async_setting && std::string_view(async_setting) == "1";
+  lead.async = async_setting && std::string_view(async_setting) == "1";
   display_timing.restart();
   guest_swap_interval = 1;
   logged_swap_interval = 0;
@@ -488,7 +488,7 @@ bool Session::request_host_end(const XrFrameEndInfo& info, std::shared_ptr<const
   if (host_waiter->state != HostWaiter::State::idle) return false;
   host_waiter->ending = owned != nullptr;
   host_waiter->end_owner = std::move(owned);
-  host_waiter->end_alone = bool(completed);
+  host_waiter->end_alone = bool(completed) || !lead_active();
   host_waiter->end_completed = std::move(completed);
   host_waiter->end_info = info;
   host_waiter->shared_queue = uses_shared_gpu;
@@ -544,7 +544,7 @@ void Session::observe_host_frame(const XrFrameState& host, std::int64_t returned
     lead.base_period_ns = host.predictedDisplayPeriod;
   const auto period = lead.base_period_ns;
   // Adapt in gameplay only; loading and menus skip displays for other reasons.
-  if (lead.host_valid && !lead.pipelined && period > 0 && state == XR_SESSION_STATE_FOCUSED) {
+  if (lead.enabled && lead.host_valid && !lead.pipelined && period > 0 && state == XR_SESSION_STATE_FOCUSED) {
     // A runtime that skips a display for a late frame predicts two periods on.
     // Only a frame that fit a period missed on the deadline: a longer one is a
     // hitch or throughput-bound, which lead cannot help and would only delay.
