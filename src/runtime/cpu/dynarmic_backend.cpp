@@ -323,6 +323,12 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     }
   }
   void set_thread_name(std::string_view name) override { if (hints_) block_list_.name(name, false); }
+  bool has_idle_work() const noexcept override {
+    if (pretranslate::has_pending_reached()) return true;
+    if (!hints_ || external_halt_.load(std::memory_order_relaxed)) return false;
+    if (block_list_.hints_pending()) return true;
+    return block_list_.has_unsaved() && block_list_.snapshot_due(monotonic_ns());
+  }
   void idle(const std::function<bool()>& stop) noexcept override {
     pretranslate::flush_reached();
     if (!hints_ || external_halt_.load()) return;

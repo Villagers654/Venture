@@ -99,10 +99,13 @@ struct Waiter {
     if (timed) timed->notify(); else cv.notify_one();
   }
 };
-struct Bucket {
+struct alignas(64) Bucket {
   std::mutex mutex;
   Waiter* first = nullptr;
   Waiter* last = nullptr;
+  // Active waiters (including threads validating *address == expected under
+  // `mutex`). Dekker-ordered with guest futex writes so empty wakes skip locking.
+  std::atomic<std::uint32_t> waiters{0};
   void append(Waiter& waiter) {
     waiter.previous = last;
     if (last) last->next = &waiter;
@@ -154,10 +157,25 @@ int wait(GuestThread& thread, GuestAddr address, std::uint32_t expected, std::in
     if (!lock.try_lock()) { event->lock_contended = true; lock.lock(); }
     event->lock_ns = monotonic_ns() - before;
   } else lock.lock();
+  struct BucketWaiter {
+    std::atomic<std::uint32_t>& count;
+    bool active = false;
+    explicit BucketWaiter(std::atomic<std::uint32_t>& c) noexcept : count(c) {
+      count.fetch_add(1, std::memory_order_seq_cst);
+      active = true;
+    }
+    void leave() noexcept {
+      if (active) {
+        count.fetch_sub(1, std::memory_order_release);
+        active = false;
+      }
+    }
+    ~BucketWaiter() { leave(); }
+  } bucket_waiter(b.waiters);
   if (!sleeping) {
     std::uint32_t value{};
     if (!platform::read_memory(address, &value, 4)) return -err::kEFAULT;
-    if (std::atomic_ref(*g2h<std::uint32_t>(address)).load(std::memory_order_acquire) != expected) return -err::kEAGAIN;
+    if (std::atomic_ref(*g2h<std::uint32_t>(address)).load(std::memory_order_seq_cst) != expected) return -err::kEAGAIN;
   }
   if (deadline >= 0) {
     // Reuse native timer/event resources across the owning thread's waits.
@@ -171,7 +189,7 @@ int wait(GuestThread& thread, GuestAddr address, std::uint32_t expected, std::in
   shutdown_trace::FutexScope wait_trace(thread, address, expected, sleeping);
   auto ready = [&] { return w.woken.load() || thread.interrupted.load() || thread.interrupt_epoch.load() != epoch; };
   std::int64_t idled_ns = 0;
-  if (idle_work && thread.has_cpu() && GuestThread::current() == &thread) {
+  if (idle_work && thread.has_cpu() && GuestThread::current() == &thread && thread.cpu().has_idle_work()) {
     // Registered, so a wake still selects this waiter while it works unlocked.
     // Cpu::idle is noexcept: the waiter must leave the bucket on every path.
     constexpr std::int64_t margin = 1'500'000;
@@ -233,6 +251,7 @@ int wait(GuestThread& thread, GuestAddr address, std::uint32_t expected, std::in
   if (GuestThread::current() == &thread) hot_spots::woke(thread);
   if (w.event) w.event->timing.resumed_ns = monotonic_ns();
   b.remove(w);
+  bucket_waiter.leave();
   const auto waker = w.waker;
   lock.unlock();
   if (entered_ns) {
@@ -287,6 +306,12 @@ int futex_wait(GuestThread& thread, GuestAddr address, std::uint32_t expected, s
   if (recording) record_futex("ns={} tid={} wait-exit object={:#x} result={}", monotonic_ns(), thread.tid(), address, result);
   return result;
 }
+bool futex_wait_already_changed(GuestAddr address, std::uint32_t expected) noexcept {
+  if (trace_futex || profile::futex_timing_enabled) return false;
+  std::uint32_t value{};
+  if (!platform::read_memory(address, &value, 4)) return false;
+  return std::atomic_ref(*g2h<std::uint32_t>(address)).load(std::memory_order_acquire) != expected;
+}
 int futex_wake(GuestAddr address, int count, std::uint32_t bitset, sync_census::WakeSource source) {
   const auto* thread = trace_futex ? GuestThread::current() : nullptr;
   const bool recording = trace_futex && trace_guest_tid(thread ? thread->tid() : 0);
@@ -297,7 +322,10 @@ int futex_wake(GuestAddr address, int count, std::uint32_t bitset, sync_census::
   // Both diagnostic views share one request timestamp and completion hook.
   const auto requested = (sync_census::enabled || profile::futex_handoff_enabled) ? monotonic_ns() : 0;
   int woke = 0;
-  {
+  // Pairs with BucketWaiter's seq_cst increment before reading *address:
+  // empty buckets skip locking `b.mutex` completely.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (count > 0 && b.waiters.load(std::memory_order_acquire) != 0) {
     std::lock_guard lock(b.mutex);
     const auto cpu_locked = cpu_begin >= 0 ? profile::futex_cpu_clock() : -1;
     const auto locked = profile::futex_handoff_enabled ? monotonic_ns() : 0;
@@ -361,7 +389,9 @@ std::vector<FutexWaitSnapshot> futex_wait_snapshot() {
 void interrupt_waits(GuestThread& thread) {
   const auto begin = sync_census::enabled ? monotonic_ns() : 0;
   std::uint64_t scanned = 0;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   for (auto& b : buckets) {
+    if (!b.waiters.load(std::memory_order_acquire)) continue;
     std::lock_guard lock(b.mutex);
     for (auto* w = b.first; w; w = w->next) {
       if (sync_census::enabled) ++scanned;

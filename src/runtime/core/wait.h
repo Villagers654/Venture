@@ -32,6 +32,10 @@ std::int64_t monotonic_ns();
 int futex_wait(GuestThread& thread, GuestAddr address, std::uint32_t expected,
                std::int64_t deadline_ns, std::uint32_t bitset = 0xffffffffu,
                bool deliver_signals = true);
+// Fast in-JIT check for an untimed futex wait: true when tracing/profiling are
+// off, `address` is readable, and *address != expected (so the caller can return
+// -EAGAIN without exiting the JIT or locking a futex bucket).
+bool futex_wait_already_changed(GuestAddr address, std::uint32_t expected) noexcept;
 // futex(FUTEX_WAKE_BITSET): wakes up to `count` waiters; returns the number woken.
 int futex_wake(GuestAddr address, int count, std::uint32_t bitset = 0xffffffffu,
                sync_census::WakeSource source = sync_census::WakeSource::other);
