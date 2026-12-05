@@ -96,11 +96,10 @@ struct Session {
     // one, and the largest difference: the guest located poses for its time.
     std::uint64_t mispredicted = 0;
     std::int64_t max_misprediction_ns = 0;
-    // Asynchronous submission (VENTURE_XR_ASYNC_END=1, with the lead): the host
-    // waiter makes a led session's host xrEndFrame and then its next host wait.
-    // A runtime that blocks in xrEndFrame until its next wake-up (SteamVR) then
-    // holds the waiter instead of the guest's frame thread, and led waits can
-    // start the next frame before that wake-up.
+    // Asynchronous submission (VENTURE_XR_ASYNC_END=1): the host waiter makes
+    // the host xrEndFrame (and, when adaptive lead is active, its next host wait).
+    // A runtime that blocks in xrEndFrame (SteamVR) then holds the waiter instead
+    // of the guest's render thread; without lead, the next xrWaitFrame awaits it.
     bool async = false;
     std::uint64_t async_ends = 0;
   } lead;
@@ -161,7 +160,7 @@ struct Session {
   XrResult end(const XrFrameEndInfo *, std::shared_ptr<const void> owned = {},
                std::function<void()> completed = {});
   // The next end() may submit asynchronously; the caller holds the mutex.
-  bool async_end_ready() const { return lead.async && lead_active(); }
+  bool async_end_ready() const { return lead.async && owner == SessionOwner::openxr && state == XR_SESSION_STATE_FOCUSED; }
   // Waits until an asynchronous host xrEndFrame has returned: the submission
   // borrows host swapchain and space handles. Destroying any host object first
   // calls this. The caller may hold the API state lock, never a queue lock.
