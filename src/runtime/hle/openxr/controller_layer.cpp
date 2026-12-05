@@ -621,11 +621,18 @@ float dpad(XrVector2f v, Part part) {
 }
 void read_inputs(XrSession session) {
   auto& L = layer();
-  for (int hand = 0; hand < 2; ++hand)
+  for (int hand = 0; hand < 2; ++hand) {
+    const auto profile = L.profiles[std::size_t(hand)];
+    const auto bound_it = profile ? L.bound.find(profile) : L.bound.end();
+    const auto* bound = bound_it != L.bound.end() ? &bound_it->second : nullptr;
+    const auto hand_bit = static_cast<std::uint8_t>(1u << hand);
     for (int i = 0; i < input_count; ++i) {
       auto& out = L.inputs[std::size_t(hand)][std::size_t(i)];
       out = {};
-      if (!L.used[std::size_t(i)]) continue;
+      if (!L.used[std::size_t(i)] || kInputs[i].type == kVibration) continue;
+      // Skip host inputs not bound on the active profile for this hand, except
+      // left menu which menu_action_state() may synthesize from a chord.
+      if (bound && !((*bound)[std::size_t(i)] & hand_bit) && !(i == menu && hand == 0)) continue;
       XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, L.host[std::size_t(i)], L.hands[std::size_t(hand)]};
       switch (kInputs[i].type) {
         case kBool: {
@@ -657,6 +664,7 @@ void read_inputs(XrSession session) {
         default: break;
       }
     }
+  }
 }
 // Without XR_EXT_dpad_binding: each row's pad halves pressed where the pad is
 // pressed, merged into the row's fixed inputs beside its other host inputs.
