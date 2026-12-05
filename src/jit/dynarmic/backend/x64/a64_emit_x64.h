@@ -227,9 +227,13 @@ public:
     std::optional<FastDispatchTable> census_shadow;
     // dispatch_site_cache: one slot (last target PC, host code) per indirect-branch
     // site, assigned in emission order and reused round robin once all are taken.
-    static constexpr size_t dispatch_site_count = size_t(1) << 13;
+    // Demand-paged (pages=true) and lazily initialized so idle threads commit
+    // only the pages they actually emit while large titles avoid slot aliasing.
+    static constexpr size_t dispatch_site_count = size_t(1) << 16;
     std::optional<FastDispatchTable> dispatch_sites;
     size_t next_dispatch_site = 0;
+    size_t initialized_dispatch_sites = 0;
+    size_t AllocDispatchSite();
     ::Common::unordered_map<u64, FastmemPatchInfo> fastmem_patch_info;
     void EmplaceFastmemPatch(u64 location, const FastmemPatchInfo& info) {
         fastmem_patch_info.emplace(location, info);
