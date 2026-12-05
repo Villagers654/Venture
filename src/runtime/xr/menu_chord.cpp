@@ -55,8 +55,14 @@ struct Snapshot {
   bool synthesized = false;  // the current profile's menu comes from its sources
   unsigned source_count = 2;
   std::map<XrAction, unsigned> unbound_menus;
-  std::map<XrActionSet, unsigned> active_sets;
+  std::vector<std::pair<XrActionSet, unsigned>> active_sets;
+  std::vector<XrActiveActionSet> sync_sets;
   std::map<std::pair<XrAction, XrPath>, Merged> states;
+  unsigned active_set_mask(XrActionSet set) const noexcept {
+    for (const auto& [entry, bits] : active_sets)
+      if (entry == set) return bits;
+    return 0u;
+  }
 };
 std::map<XrSession, Snapshot> sessions;
 std::string path_string(XrInstance instance, XrPath path) {
@@ -262,7 +268,8 @@ XrResult sync_with_menu_chord(XrSession session, const XrActionsSyncInfo* info) 
   std::lock_guard lock(mutex);
   auto& snapshot = sessions[session];
   if (!snapshot.attached) return host_call<PFN_xrSyncActions, "xrSyncActions">(session, info);
-  std::vector<XrActiveActionSet> sets;
+  auto& sets = snapshot.sync_sets;
+  sets.clear();
   if (info->countActiveActionSets) sets.assign(info->activeActionSets, info->activeActionSets + info->countActiveActionSets);
   sets.push_back({chord_set, XR_NULL_PATH});
   if (const auto gaze = eye_gaze::action_set(host_xr().instance)) sets.push_back({gaze, XR_NULL_PATH});
@@ -271,8 +278,19 @@ XrResult sync_with_menu_chord(XrSession session, const XrActionsSyncInfo* info) 
   if (XR_FAILED(result)) return result;
   ++snapshot.sync;
   snapshot.active_sets.clear();
-  for (std::uint32_t i = 0; i < info->countActiveActionSets; ++i)
-    snapshot.active_sets[info->activeActionSets[i].actionSet] |= mask(info->activeActionSets[i].subactionPath);
+  for (std::uint32_t i = 0; i < info->countActiveActionSets; ++i) {
+    const auto set = info->activeActionSets[i].actionSet;
+    const auto bits = mask(info->activeActionSets[i].subactionPath);
+    bool found = false;
+    for (auto& entry : snapshot.active_sets) {
+      if (entry.first == set) {
+        entry.second |= bits;
+        found = true;
+        break;
+      }
+    }
+    if (!found) snapshot.active_sets.emplace_back(set, bits);
+  }
   const bool refresh = result == XR_SUCCESS && (snapshot.profiles_stale || snapshot.sync % profile_refresh_syncs == 1);
   if (refresh) {
     snapshot.profiles_stale = false;
@@ -398,7 +416,7 @@ void menu_action_state(XrSession session, const XrActionStateGetInfo* info, XrAc
     auto action = profile->second.find(info->action);
     if (action != profile->second.end()) eligible |= action->second & (1u << hand);
   }
-  eligible &= mask(info->subactionPath) & snapshot.active_sets[parent->second];
+  eligible &= mask(info->subactionPath) & snapshot.active_set_mask(parent->second);
   if (!eligible) { snapshot.states.erase({info->action, info->subactionPath}); return; }
   auto& merged = snapshot.states[{info->action, info->subactionPath}];
   if (!snapshot.active && !value->isActive) {

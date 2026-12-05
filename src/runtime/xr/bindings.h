@@ -2,6 +2,7 @@
 #include "common/controls.h"
 #include "xr/api.h"
 #include <array>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,7 +23,7 @@ std::vector<std::string> touch_targets();
 // does not remap (khr/simple_controller, profiles a game binds itself). Where
 // the host runtime's render model names another controller with the same
 // inputs (controls::evident_profile), that controller's controls.
-std::optional<controls::Resolved> resolved_controls(std::string_view profile);
+std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view profile);
 // The host binds trackpad and stick halves (XR_EXT_dpad_binding).
 bool host_dpad();
 // Without XR_EXT_dpad_binding: the host paths of the pads one hand's rows use

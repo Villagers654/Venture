@@ -21,7 +21,7 @@ namespace venture::xr {
 namespace {
 struct Controls {
   std::uint64_t generation = ~0ull;
-  std::map<std::string, controls::Resolved, std::less<>> resolved;
+  std::map<std::string, std::shared_ptr<const controls::Resolved>, std::less<>> resolved;
   // By host profile, the controller whose player controls apply there: the host
   // profile, or the controller the host's evidence names (evident_profile).
   // Kept once known, so every binding of an instance follows one controller.
@@ -39,7 +39,9 @@ Controls& current() {
     const auto config = controls::decode(text ? text : "");
     for (const auto& p : controls::kProfiles) {
       const auto it = config.find(p.path);
-      controls.resolved.emplace(std::string(p.path), controls::resolve(p, it == config.end() ? nullptr : &it->second));
+      controls.resolved.emplace(
+          std::string(p.path),
+          std::make_shared<controls::Resolved>(controls::resolve(p, it == config.end() ? nullptr : &it->second)));
     }
     if (!config.empty()) log::info("xr", "Player controls for {} controller(s)", config.size());
   }
@@ -89,7 +91,7 @@ bool host_dpad() {
   const auto& extensions = host_xr().enabled_extensions;
   return extensions.contains("XR_EXT_dpad_binding") && extensions.contains("XR_KHR_binding_modification");
 }
-std::optional<controls::Resolved> resolved_controls(std::string_view profile) {
+std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view profile) {
   std::lock_guard lock(controls_mutex);
   auto& c = current();
   std::string_view key = profile;
@@ -104,7 +106,7 @@ std::optional<controls::Resolved> resolved_controls(std::string_view profile) {
     }
   }
   const auto it = c.resolved.find(key);
-  if (it == c.resolved.end()) return std::nullopt;
+  if (it == c.resolved.end()) return nullptr;
   return it->second;
 }
 std::vector<std::string> touch_bindings(std::string_view path, std::string_view profile) {
