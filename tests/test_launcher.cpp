@@ -1779,11 +1779,6 @@ TEST_CASE("updates pick this platform's release file and its checksum") {
   CHECK(image->size == 7);
   // Only GitHub serves Venture's releases.
   CHECK_FALSE(update::pick(release, update::Method::installer));
-#ifndef _WIN32
-  // An extracted tarball updates from this processor's tarball.
-  CHECK(update::pick(release, update::Method::folder, "aarch64")->name == "Venture-0.3.0-linux-aarch64.tar.gz");
-  CHECK_FALSE(update::pick(release, update::Method::folder, "x86_64"));
-#endif
   CHECK_FALSE(update::pick(release, update::Method::page));
   CHECK(update::sums(release));
   const std::string a(64, 'A'), b(64, 'b');
@@ -1946,6 +1941,11 @@ TEST_CASE("pre-release assets are picked for each update method and processor") 
         "Venture-0.3.0-alpha.2-linux-aarch64.AppImage");
   CHECK_FALSE(update::pick(release, update::Method::page));
   CHECK(update::sums(release));
+#ifndef _WIN32
+  // An extracted tarball updates from this processor's tarball.
+  CHECK(update::pick(release, update::Method::folder, "aarch64")->name == "Venture-0.3.0-linux-aarch64.tar.gz");
+  CHECK_FALSE(update::pick(release, update::Method::folder, "x86_64"));
+#endif
   // A release without this processor's AppImage falls back to the page (no file).
   const Json x86_only{{"assets", Json::array({asset("Venture-0.3.0-linux-x86_64.AppImage")})}};
   CHECK_FALSE(update::pick(x86_only, update::Method::appimage, "aarch64"));
