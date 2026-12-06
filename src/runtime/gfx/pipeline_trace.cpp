@@ -96,11 +96,19 @@ void save(PersistentCache& p) {
   {
     std::shared_lock use(p.use);
     if (!p.alive) return;
-    std::size_t size = 0;
-    if (p.data(p.device, p.cache, &size, nullptr) != VK_SUCCESS || !size || size > kCacheLimit) return;
-    bytes.resize(size);
-    if (p.data(p.device, p.cache, &size, bytes.data()) != VK_SUCCESS) return;
-    bytes.resize(size);
+    VkResult result = VK_INCOMPLETE;
+    for (int attempt = 0; attempt < 4 && result == VK_INCOMPLETE; ++attempt) {
+      std::size_t size = 0;
+      if (p.data(p.device, p.cache, &size, nullptr) != VK_SUCCESS || !size || size > kCacheLimit) return;
+      bytes.resize(size);
+      result = p.data(p.device, p.cache, &size, bytes.data());
+      if (result == VK_SUCCESS) bytes.resize(size);
+    }
+    if (result != VK_SUCCESS) {
+      // Cache grew concurrently across all retries: leave dirty for the next quiet window.
+      if (result == VK_INCOMPLETE) p.dirty = true;
+      return;
+    }
   }
   auto temporary = p.file;
   temporary += ".tmp";
@@ -441,8 +449,41 @@ struct GraphicsCopy {
   VkGraphicsPipelineCreateInfo info{};
   std::vector<Ref> refs;
 };
+struct ComputeCopy {
+  Arena arena;
+  VkComputePipelineCreateInfo info{};
+  std::vector<Ref> refs;
+};
 VkPipeline resolve(VkPipeline pipeline, const char* via = "other");
 bool is_proxy(VkPipeline pipeline) noexcept;
+bool copy_stage(Arena& a, VkPipelineShaderStageCreateInfo& stage, std::vector<Ref>& refs) {
+  if (!copy_chain(a, stage.pNext)) return false;
+  stage.pName = a.copy_string(stage.pName);
+  if (stage.pSpecializationInfo) {
+    auto* special = a.copy(stage.pSpecializationInfo, 1);
+    special->pMapEntries = a.copy(special->pMapEntries, special->mapEntryCount);
+    special->pData = a.copy(static_cast<const std::byte*>(special->pData), special->dataSize);
+    stage.pSpecializationInfo = special;
+  }
+  if (stage.module) refs.emplace_back(RefType::shader_module, reinterpret_cast<std::uint64_t>(stage.module));
+  else if (!stage.pNext) return false;  // a module identifier or an unsupported source
+  return true;
+}
+std::unique_ptr<ComputeCopy> copy_compute(const VkComputePipelineCreateInfo& in) {
+  if (in.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO) return nullptr;
+  if (VkPipelineCreateFlags2(in.flags) & ~kAsyncFlags) return nullptr;
+  if ((in.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) && in.basePipelineIndex != -1 && !in.basePipelineHandle) return nullptr;
+  auto c = std::make_unique<ComputeCopy>();
+  auto& a = c->arena;
+  auto& info = c->info;
+  info = in;
+  if (!copy_chain(a, info.pNext)) return nullptr;
+  if (info.basePipelineHandle && is_proxy(info.basePipelineHandle))
+    info.basePipelineHandle = resolve(info.basePipelineHandle, "base");
+  if (!copy_stage(a, info.stage, c->refs)) return nullptr;
+  if (info.layout) c->refs.emplace_back(RefType::pipeline_layout, reinterpret_cast<std::uint64_t>(info.layout));
+  return c;
+}
 std::unique_ptr<GraphicsCopy> copy_graphics(const VkGraphicsPipelineCreateInfo& in) {
   if (in.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) return nullptr;
   if (VkPipelineCreateFlags2(in.flags) & ~kAsyncFlags) return nullptr;
@@ -455,19 +496,8 @@ std::unique_ptr<GraphicsCopy> copy_graphics(const VkGraphicsPipelineCreateInfo& 
   if (info.basePipelineHandle && is_proxy(info.basePipelineHandle)) info.basePipelineHandle = resolve(info.basePipelineHandle);
   if (info.stageCount > 8 || !info.pStages) return nullptr;
   auto* stages = a.copy(info.pStages, info.stageCount);
-  for (std::uint32_t i = 0; i < info.stageCount; ++i) {
-    auto& stage = stages[i];
-    if (!copy_chain(a, stage.pNext)) return nullptr;
-    stage.pName = a.copy_string(stage.pName);
-    if (stage.pSpecializationInfo) {
-      auto* special = a.copy(stage.pSpecializationInfo, 1);
-      special->pMapEntries = a.copy(special->pMapEntries, special->mapEntryCount);
-      special->pData = a.copy(static_cast<const std::byte*>(special->pData), special->dataSize);
-      stage.pSpecializationInfo = special;
-    }
-    if (stage.module) c->refs.emplace_back(RefType::shader_module, reinterpret_cast<std::uint64_t>(stage.module));
-    else if (!stage.pNext) return nullptr;  // a module identifier or an unsupported source
-  }
+  for (std::uint32_t i = 0; i < info.stageCount; ++i)
+    if (!copy_stage(a, stages[i], c->refs)) return nullptr;
   info.pStages = stages;
   bool dynamic_viewport = false, dynamic_scissor = false, dynamic_sample_mask = false;
   if (info.pDynamicState) {
@@ -521,7 +551,9 @@ std::unique_ptr<GraphicsCopy> copy_graphics(const VkGraphicsPipelineCreateInfo& 
 enum ProxyState : std::uint32_t { free_slot, queued, running, done, failed };
 struct Job {
   std::shared_ptr<const Device> device;
-  std::unique_ptr<GraphicsCopy> copy;
+  std::unique_ptr<GraphicsCopy> graphics;
+  std::unique_ptr<ComputeCopy> compute;
+  const std::vector<Ref>& refs() const { return graphics ? graphics->refs : compute->refs; }
 };
 struct Proxy {
   std::atomic<std::uint32_t> state{free_slot};
@@ -604,11 +636,16 @@ void run(Proxy& p, const char* trace_kind, const char* via = nullptr) {
   const auto start = monotonic_ns();
   try {
     auto& d = *job->device;
-    auto info = job->copy->info;
-    foveation::PipelineStorage foveated;
-    foveation::patch_pipelines(d.handle, {&info, 1}, foveated);
-    create_traced(d, profile::PipelineSource::async, d.graphics, d.handle, VK_NULL_HANDLE, 1, &info, nullptr,
-                  &pipeline, result);
+    if (job->graphics) {
+      auto info = job->graphics->info;
+      foveation::PipelineStorage foveated;
+      foveation::patch_pipelines(d.handle, {&info, 1}, foveated);
+      create_traced(d, profile::PipelineSource::async, d.graphics, d.handle, VK_NULL_HANDLE, 1, &info, nullptr,
+                    &pipeline, result);
+    } else if (job->compute) {
+      create_traced(d, profile::PipelineSource::async, d.compute, d.handle, VK_NULL_HANDLE, 1, &job->compute->info,
+                    nullptr, &pipeline, result);
+    }
   } catch (...) {
     result = VK_ERROR_OUT_OF_HOST_MEMORY;
   }
@@ -625,7 +662,7 @@ void run(Proxy& p, const char* trace_kind, const char* via = nullptr) {
     std::lock_guard lock(a.mutex);
     p.real.store(pipeline, std::memory_order_relaxed);
     p.state.store(pipeline ? done : failed, std::memory_order_release);
-    destroys = release_refs(a, job->copy->refs);
+    destroys = release_refs(a, job->refs());
     destroy_now = p.destroy_requested;
     if (destroy_now) release_proxy(a, p);
   }
@@ -678,21 +715,8 @@ VkPipeline resolve(VkPipeline pipeline, const char* via) {
   }
   return s == done ? p.real.load(std::memory_order_relaxed) : VK_NULL_HANDLE;
 }
-// Returns false when the whole call must be created synchronously.
-bool submit(const std::shared_ptr<const Device>& d, VkPipelineCache cache, std::uint32_t count,
-            const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* out) {
-  if (!d->async || !async_enabled() || allocator || !count || !infos || !out || count > 64) return false;
-  // Workers create with the persistent cache. Without it, the game's own
-  // cache (possibly externally synchronized, and what a later launch of the
-  // game reloads) is used on its own thread.
-  if (cache && !d->persistent) return false;
-  std::vector<std::unique_ptr<GraphicsCopy>> copies;
-  copies.reserve(count);
-  for (std::uint32_t i = 0; i < count; ++i) {
-    auto c = copy_graphics(infos[i]);
-    if (!c) return false;
-    copies.push_back(std::move(c));
-  }
+bool enqueue_jobs(const std::shared_ptr<const Device>& d, std::vector<Job>& jobs, VkPipeline* out) {
+  const auto count = jobs.size();
   auto& a = async_state();
   std::lock_guard lock(a.mutex);
   if (a.used + count > kProxies && !a.free_list) return false;
@@ -705,7 +729,8 @@ bool submit(const std::shared_ptr<const Device>& d, VkPipelineCache cache, std::
     log::info("vulkan", "Background pipeline creation: {} workers", a.workers);
   }
   std::vector<Proxy*> taken;
-  for (std::uint32_t i = 0; i < count; ++i) {
+  taken.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
     Proxy* p = a.free_list;
     if (p) a.free_list = p->next_free;
     else if (a.used < kProxies) p = &proxy_array()[a.used++];
@@ -715,10 +740,10 @@ bool submit(const std::shared_ptr<const Device>& d, VkPipelineCache cache, std::
     }
     taken.push_back(p);
   }
-  for (std::uint32_t i = 0; i < count; ++i) {
+  for (std::size_t i = 0; i < count; ++i) {
     auto& p = *taken[i];
-    for (const auto& ref : copies[i]->refs) ++a.pending_refs[ref];
-    p.job = std::make_unique<Job>(Job{d, std::move(copies[i])});
+    for (const auto& ref : jobs[i].refs()) ++a.pending_refs[ref];
+    p.job = std::make_unique<Job>(std::move(jobs[i]));
     p.destroy_requested = false;
     p.state.store(queued, std::memory_order_release);
     a.queue.push_back(&p);
@@ -728,6 +753,36 @@ bool submit(const std::shared_ptr<const Device>& d, VkPipelineCache cache, std::
   a.submitted += count;
   a.work.notify_all();
   return true;
+}
+// Returns false when the whole call must be created synchronously.
+bool submit(const std::shared_ptr<const Device>& d, VkPipelineCache cache, std::uint32_t count,
+            const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* out) {
+  if (!d->async || !async_enabled() || allocator || !count || !infos || !out || count > 64) return false;
+  // Workers create with the persistent cache. Without it, the game's own
+  // cache (possibly externally synchronized, and what a later launch of the
+  // game reloads) is used on its own thread.
+  if (cache && !d->persistent) return false;
+  std::vector<Job> jobs;
+  jobs.reserve(count);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto c = copy_graphics(infos[i]);
+    if (!c) return false;
+    jobs.push_back({d, std::move(c), nullptr});
+  }
+  return enqueue_jobs(d, jobs, out);
+}
+bool submit_compute(const std::shared_ptr<const Device>& d, VkPipelineCache cache, std::uint32_t count,
+                    const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* out) {
+  if (!d->async || !async_enabled() || allocator || !count || !infos || !out || count > 64) return false;
+  if (cache && !d->persistent) return false;
+  std::vector<Job> jobs;
+  jobs.reserve(count);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto c = copy_compute(infos[i]);
+    if (!c) return false;
+    jobs.push_back({d, nullptr, std::move(c)});
+  }
+  return enqueue_jobs(d, jobs, out);
 }
 // Waits for every background creation on the device (before it is destroyed).
 void drain(VkDevice d) {
@@ -802,6 +857,14 @@ VkResult VKAPI_CALL compute(VkDevice handle, VkPipelineCache cache, std::uint32_
   return guarded([&] {
     const auto d = device(handle);
     if (!d || !d->compute) return VK_ERROR_INITIALIZATION_FAILED;
+    if (d->source == profile::PipelineSource::guest) {
+      const auto start = monotonic_ns();
+      if (submit_compute(d, cache, count, infos, a, out)) {
+        profile::trace_compile("vk_async_submit", start, static_cast<std::uint64_t>(monotonic_ns() - start), count);
+        return VK_SUCCESS;
+      }
+      if (d->async && async_enabled()) { auto& s = async_state(); std::lock_guard lock(s.mutex); s.synchronous += count; }
+    }
     std::vector<VkComputePipelineCreateInfo> resolved;
     for (std::uint32_t i = 0; infos && i < count; ++i)
       if (infos[i].basePipelineHandle && is_proxy(infos[i].basePipelineHandle)) {
@@ -890,7 +953,7 @@ void VKAPI_CALL destroy_pipeline(VkDevice handle, VkPipeline pipeline, const VkA
           std::erase(a.queue, &p);
           std::vector<std::function<void()>> destroys;
           const VkDevice owner = p.job ? p.job->device->handle : VK_NULL_HANDLE;
-          if (p.job) destroys = release_refs(a, p.job->copy->refs);
+          if (p.job) destroys = release_refs(a, p.job->refs());
           release_proxy(a, p);
           // Run outside the lock below.
           if (!destroys.empty()) {
