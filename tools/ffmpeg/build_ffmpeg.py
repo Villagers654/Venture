@@ -217,15 +217,18 @@ def build_dependency():
     if not gpg or not gpgv:
         raise RuntimeError('GnuPG (gpg and gpgv) is required to verify the pinned FFmpeg release')
     keyring = BASE / 'keyring'; keyring.mkdir(exist_ok=True)
-    # Git's GnuPG uses MSYS paths; native POSIX uses ordinary absolute paths.
-    gp = lambda p: shell_path(p) if os.name == 'nt' else str(p)
+    # Git's GnuPG (MSYS) expects POSIX paths; native Windows GnuPG (e.g. Gpg4win) expects native paths.
+    msys_gpg = os.name == 'nt' and (Path(gpg).resolve().parent / 'msys-2.0.dll').exists()
+    msys_gpgv = os.name == 'nt' and (Path(gpgv).resolve().parent / 'msys-2.0.dll').exists()
+    gp_gpg = lambda p: shell_path(p) if msys_gpg else str(p)
+    gp_gpgv = lambda p: shell_path(p) if msys_gpgv else str(p)
     # gpgv verifies against only the hash-pinned public key. No user keyring,
     # trust database or gpg-agent/socket is needed in the long hash-keyed path.
     public_keyring = keyring / 'release.gpg'
-    subprocess.run([gpg, '--batch', '--yes', '--dearmor', '--output', gp(public_keyring), gp(key)],
+    subprocess.run([gpg, '--batch', '--yes', '--dearmor', '--output', gp_gpg(public_keyring), gp_gpg(key)],
                    check=True, capture_output=True)
-    verified = subprocess.run([gpgv, '--homedir', gp(keyring), '--keyring', gp(public_keyring),
-                               '--status-fd', '1', gp(signature), gp(archive)],
+    verified = subprocess.run([gpgv, '--homedir', gp_gpgv(keyring), '--keyring', gp_gpgv(public_keyring),
+                               '--status-fd', '1', gp_gpgv(signature), gp_gpgv(archive)],
                               check=True, capture_output=True, text=True)
     if '[GNUPG:] VALIDSIG '+LOCK['fingerprint']+' ' not in verified.stdout:
         raise RuntimeError('FFmpeg signature fingerprint mismatch')
