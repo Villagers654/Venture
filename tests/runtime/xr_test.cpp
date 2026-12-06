@@ -1708,6 +1708,94 @@ TEST_CASE("XR hand tracking data source is reported as a Quest reports it on a h
   venture::xr::install_xr_images(nullptr);
 }
 
+TEST_CASE("XR hand trackers requesting controller data stay active while holding controllers on hosts with the extension") {
+  struct DataSourceHost {
+    bool enabled = venture::xr::host_xr().enabled_extensions.contains("XR_EXT_hand_tracking_data_source");
+    DataSourceHost() { venture::xr::host_xr().enabled_extensions.insert("XR_EXT_hand_tracking_data_source"); }
+    ~DataSourceHost() {
+      if (!enabled) venture::xr::host_xr().enabled_extensions.erase("XR_EXT_hand_tracking_data_source");
+    }
+  } host;
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = kCivExtensions;
+  create.enabledExtensionCount = 9;
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+  std::strcpy(set_info.actionSetName, "hand_source_test");
+  std::strcpy(set_info.localizedActionSetName, "Hand source test");
+  XrActionSet set{};
+  REQUIRE(xg::xrCreateActionSet(instance, &set_info, &set) == XR_SUCCESS);
+  XrPath right_hand{}, trigger_path{}, touch_profile{};
+  REQUIRE(xg::xrStringToPath(instance, "/user/hand/right", &right_hand) == XR_SUCCESS);
+  REQUIRE(xg::xrStringToPath(instance, "/user/hand/right/input/trigger/value", &trigger_path) == XR_SUCCESS);
+  REQUIRE(xg::xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &touch_profile) == XR_SUCCESS);
+  XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+  ai.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
+  ai.countSubactionPaths = 1;
+  ai.subactionPaths = &right_hand;
+  std::strcpy(ai.actionName, "trigger");
+  std::strcpy(ai.localizedActionName, "Trigger");
+  XrAction trigger{};
+  REQUIRE(xg::xrCreateAction(set, &ai, &trigger) == XR_SUCCESS);
+  XrActionSuggestedBinding suggested{trigger, trigger_path};
+  XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, nullptr,
+                                                  touch_profile, 1, &suggested};
+  REQUIRE(xg::xrSuggestInteractionProfileBindings(instance, &suggestion) == XR_SUCCESS);
+  XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr, 1, &set};
+  REQUIRE(xg::xrAttachSessionActionSets(session, &attach) == XR_SUCCESS);
+  auto poll = [&] {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xg::xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  };
+  poll();
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  REQUIRE(xg::xrBeginSession(session, &begin) == XR_SUCCESS);
+  poll();
+  MockXrScript script{};
+  ventureMockXrSetScript(&script);
+  XrActiveActionSet active_set{set, XR_NULL_PATH};
+  XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO, nullptr, 1, &active_set};
+  REQUIRE(xg::xrSyncActions(session, &sync) == XR_SUCCESS);
+  XrReferenceSpaceCreateInfo ri{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_LOCAL,
+                                {{0, 0, 0, 1}, {0, 0, 0}}};
+  XrSpace local{};
+  REQUIRE(xg::xrCreateReferenceSpace(session, &ri, &local) == XR_SUCCESS);
+  const auto active_for = [&](std::vector<XrHandTrackingDataSourceEXT> sources) {
+    XrHandTrackingDataSourceInfoEXT request{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT, nullptr,
+                                            std::uint32_t(sources.size()), sources.data()};
+    XrHandTrackerCreateInfoEXT hi{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT,
+                                  sources.empty() ? nullptr : &request,
+                                  XR_HAND_RIGHT_EXT, XR_HAND_JOINT_SET_DEFAULT_EXT};
+    XrHandTrackerEXT tracker{};
+    REQUIRE(xg::xrCreateHandTrackerEXT(session, &hi, &tracker) == XR_SUCCESS);
+    XrHandJointLocationEXT joints[26]{};
+    XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE, 26, joints};
+    XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT, nullptr, local, 1'000'000};
+    REQUIRE(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
+    CHECK(xg::xrDestroyHandTrackerEXT(tracker) == XR_SUCCESS);
+    return locations.isActive == XR_TRUE;
+  };
+  // While a Touch controller is active, only trackers that opted into controller-held
+  // hand data may query host joints; default/unobstructed trackers stay inactive.
+  CHECK(active_for({XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT}));
+  CHECK(active_for({XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT, XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT}));
+  CHECK_FALSE(active_for({XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT}));
+  CHECK_FALSE(active_for({}));
+  CHECK(xg::xrDestroySpace(local) == XR_SUCCESS);
+  CHECK(xg::xrDestroyActionSet(set) == XR_SUCCESS);
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  venture::xr::install_xr_images(nullptr);
+}
+
 TEST_CASE("XR layer sizing uses runtime pixels, honors allocation limits and rejects stale time") {
   venture::test::XrImageFixture interop;
   venture::xr::install_xr_images(&interop);
