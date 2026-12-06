@@ -77,6 +77,9 @@ XrResult xrCreateHandTrackerEXT(XrSession handle, const XrHandTrackerCreateInfoE
   }
   auto r = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(handle, &native, out);
   if (XR_SUCCEEDED(r)) {
+    if (native.next == &source && source.requestedDataSources)
+      requested_sources.assign(source.requestedDataSources,
+                               source.requestedDataSources + source.requestedDataSourceCount);
     track_handle(*out, "XrHandTrackerEXT", handle);
     state().hands[*out] = {info->hand == XR_HAND_LEFT_EXT, {}, std::move(requested_sources)};
   }
