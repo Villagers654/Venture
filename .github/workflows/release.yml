@@ -20,9 +20,9 @@ on:
         type: string
         default: ""
       signing-policy:
-        description: SignPath policy for the Windows downloads (test-signing for a trial run)
+        description: SignPath policy for the Windows downloads (test-signing for a trial run, unsigned for none)
         type: choice
-        options: [release-signing, test-signing]
+        options: [release-signing, test-signing, unsigned]
         default: release-signing
 
 permissions:
@@ -40,7 +40,7 @@ jobs:
       ref: ${{ inputs.tag }}
       test: false
       package: true
-      signing-policy: ${{ inputs.signing-policy || 'release-signing' }}
+      signing-policy: ${{ inputs.signing-policy != 'unsigned' && (inputs.signing-policy || 'release-signing') || '' }}
     secrets:
       SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
   linux:

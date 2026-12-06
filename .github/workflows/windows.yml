@@ -180,16 +180,33 @@ jobs:
           Set-ItemProperty $key ActiveRuntime "$pwd\build\windows-release\bin\mock_openxr_runtime.json"
           .deps/cmake/bin/ctest --preset windows-release -E '^xr_missing_runtime$' -j 4 --timeout 900 --output-on-failure
 
+      # Signing goes through SignPath's GitHub Actions connector (its trusted build system for
+      # GitHub.com): it takes the zip as an artifact of this run, so SignPath verifies the origin.
+      - name: Pack the programs for signing
+        if: inputs.package && inputs.signing-policy != ''
+        run: python tools/packaging/windows/signing.py pack-layout dist/Venture-win64 dist/sign/programs.zip
+      - id: programs-artifact
+        if: inputs.package && inputs.signing-policy != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/sign/programs.zip
+          archive: false
+          retention-days: 1
       - name: Sign the programs
         if: inputs.package && inputs.signing-policy != ''
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-        run: |
-          python tools/packaging/windows/signing.py pack-layout dist/Venture-win64 dist/sign/programs.zip
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./tools/packaging/windows/signpath_submit.ps1 -InputZip dist/sign/programs.zip -OutputZip dist/sign/programs-signed.zip -Policy "${{ inputs.signing-policy }}"
-          python tools/packaging/windows/signing.py unpack-layout dist/Venture-win64 dist/sign/programs-signed.zip
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: Venture
+          signing-policy-slug: ${{ inputs.signing-policy }}
+          github-artifact-id: ${{ steps.programs-artifact.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/sign/programs-signed
+          skip-decompress: true
+      - name: Unpack the signed programs
+        if: inputs.package && inputs.signing-policy != ''
+        run: python tools/packaging/windows/signing.py unpack-layout dist/Venture-win64 dist/sign/programs-signed/programs.zip
       - name: Package (zip and installer)
         if: inputs.package
         run: |
@@ -200,16 +217,31 @@ jobs:
             if (-not (Test-Path $makensis)) { Start-Sleep -Seconds (30 * $i) }
           }
           python tools/packaging/windows/build_installer.py --makensis "C:\Program Files (x86)\NSIS\makensis.exe" --readobj .deps/llvm-mingw/bin/llvm-readobj.exe
+      - name: Pack the installer for signing
+        if: inputs.package && inputs.signing-policy != ''
+        run: python tools/packaging/windows/signing.py pack-file dist/Venture-windows64-setup.exe dist/sign/setup.zip
+      - id: setup-artifact
+        if: inputs.package && inputs.signing-policy != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/sign/setup.zip
+          archive: false
+          retention-days: 1
       - name: Sign the installer
         if: inputs.package && inputs.signing-policy != ''
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-        run: |
-          python tools/packaging/windows/signing.py pack-file dist/Venture-windows64-setup.exe dist/sign/setup.zip
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./tools/packaging/windows/signpath_submit.ps1 -InputZip dist/sign/setup.zip -OutputZip dist/sign/setup-signed.zip -Policy "${{ inputs.signing-policy }}"
-          python tools/packaging/windows/signing.py unpack-file dist/Venture-windows64-setup.exe dist/sign/setup-signed.zip
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: Venture
+          signing-policy-slug: ${{ inputs.signing-policy }}
+          github-artifact-id: ${{ steps.setup-artifact.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/sign/setup-signed
+          skip-decompress: true
+      - name: Unpack the signed installer
+        if: inputs.package && inputs.signing-policy != ''
+        run: python tools/packaging/windows/signing.py unpack-file dist/Venture-windows64-setup.exe dist/sign/setup-signed/setup.zip
       - uses: actions/upload-artifact@v4
         if: inputs.package
         with:
