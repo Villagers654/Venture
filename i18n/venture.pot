@@ -458,7 +458,7 @@ msgstr ""
 
 #. {0} is an expansion (OBB) file name, {1} the game's Android package name.
 #: src/launcher/core.cpp:1858
-#: src/launcher/core.cpp:2642
+#: src/launcher/core.cpp:2641
 #, python-brace-format
 msgid "Its install lacks the expansion file {0}. Import the game again together with that file (it is in Android/obb/{1} on the headset)."
 msgstr ""
@@ -554,50 +554,50 @@ msgid "Meta sign-in is ready."
 msgstr ""
 
 #. Why a game closed, on its card in the library.
-#: src/launcher/core.cpp:2637
+#: src/launcher/core.cpp:2636
 msgid "It needs Android 2D support. Start it again."
 msgstr ""
 
 #. A game closed on its own; {0} is its name, {1} why (a sentence such as "It needs a Meta account...").
-#: src/launcher/core.cpp:2646
-#: src/launcher/core.cpp:2652
-#: src/launcher/core.cpp:2658
-#: src/launcher/core.cpp:2664
-#: src/launcher/core.cpp:2669
-#: src/launcher/core.cpp:2690
+#: src/launcher/core.cpp:2645
+#: src/launcher/core.cpp:2651
+#: src/launcher/core.cpp:2657
+#: src/launcher/core.cpp:2663
+#: src/launcher/core.cpp:2668
+#: src/launcher/core.cpp:2689
 #, python-brace-format
 msgid "{0} closed: {1}"
 msgstr ""
 
 #. Why a game closed, on its card in the library. "Sign in" is the sidebar's button.
-#: src/launcher/core.cpp:2650
+#: src/launcher/core.cpp:2649
 msgid "It needs a Meta account. Use Sign in at the bottom left with the account that owns it, then start it again."
 msgstr ""
 
 #. Why a game closed, on its card in the library.
-#: src/launcher/core.cpp:2656
+#: src/launcher/core.cpp:2655
 msgid "Meta says the signed-in account does not own it, and the game closed. Sign in with the account that bought it, then start it again."
 msgstr ""
 
 #. Why a game closed, on its card in the library.
-#: src/launcher/core.cpp:2662
+#: src/launcher/core.cpp:2661
 msgid "It requires Meta device attestation, which only a real Quest headset can provide, so it cannot run in Venture."
 msgstr ""
 
 #. Why a game closed, on its card in the library; {0} is the game's own message, as it wrote it.
-#: src/launcher/core.cpp:2668
+#: src/launcher/core.cpp:2667
 #, python-brace-format
 msgid "It showed the message \"{0}\" and then quit."
 msgstr ""
 
 #. Why a game closed, on its card in the library. {0} is an OpenXR layer's name (such as XR_APILAYER_FREDEMMOTT_d3d11_metrics), {1} the folder of its files, which names the program.
-#: src/launcher/core.cpp:2686
+#: src/launcher/core.cpp:2685
 #, python-brace-format
 msgid "It crashed inside the OpenXR layer {0}, which another program installed on this PC (its files are in {1}). Venture cannot fix a crash inside another program's layer: update or uninstall that program, then start the game again."
 msgstr ""
 
 #. {0} is the game's name. "Import save data" is the item in the game's menu.
-#: src/launcher/core.cpp:2710
+#: src/launcher/core.cpp:2709
 #, python-brace-format
 msgid "{0} is installed with the saves already on this PC. To use the headset's saves instead, choose Import save data in its menu."
 msgstr ""
@@ -3347,38 +3347,39 @@ msgid "Reset"
 msgstr ""
 
 #. {0} is the update's file name.
-#: src/launcher/updater.cpp:230
+#: src/launcher/updater.cpp:243
 #, python-brace-format
 msgid "The release does not list a checksum for {0}."
 msgstr ""
 
-#: src/launcher/updater.cpp:239
+#: src/launcher/updater.cpp:252
 msgid "The downloaded update did not match its checksum. Try again."
 msgstr ""
 
-#: src/launcher/updater.cpp:256
-#: src/launcher/updater.cpp:273
+#: src/launcher/updater.cpp:269
+#: src/launcher/updater.cpp:292
 msgid "The update names a file outside Venture's folder."
 msgstr ""
 
-#: src/launcher/updater.cpp:276
+#: src/launcher/updater.cpp:295
 #, python-brace-format
 msgid "Could not write {0}."
 msgstr ""
 
-#: src/launcher/updater.cpp:280
+#: src/launcher/updater.cpp:299
 #, python-brace-format
 msgid "Could not write {0}. Is the disk full?"
 msgstr ""
 
-#: src/launcher/updater.cpp:283
+#: src/launcher/updater.cpp:307
+#: src/launcher/updater.cpp:311
 msgid "The update is not a Venture release."
 msgstr ""
 
-#: src/launcher/updater.cpp:383
+#: src/launcher/updater.cpp:411
 msgid "This copy of Venture updates from the release page."
 msgstr ""
 
-#: src/launcher/updater.cpp:385
+#: src/launcher/updater.cpp:413
 msgid "Could not find this AppImage."
 msgstr ""

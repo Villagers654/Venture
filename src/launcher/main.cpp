@@ -48,8 +48,14 @@ int main(int argc, char **argv) {
 #include "common/environment.h"
 #include "common/steam_library.h"
 #include "launcher/auth_browser.h"
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
+#include <unistd.h>
 int main(int argc, char **argv) {
   // Package managers and smoke tests check the installed binary headlessly.
   if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
@@ -74,6 +80,13 @@ int main(int argc, char **argv) {
   venture::environment::use_gamescope_wayland();
   if (int helper = venture::launcher::auth_browser_helper(argc, argv); helper >= 0)
     return helper;
-  return venture::launcher::run(venture::launcher::parse_options({argv, argv + argc}));
+  std::vector<std::string> args(argv, argv + argc);
+  // Started by an update (updater.h): waits up to 30 s for the launcher that updated to quit.
+  if (args.size() == 3 && args[1] == "--after-update") {
+    if (const auto pid = pid_t(std::strtol(args[2].c_str(), nullptr, 10)); pid > 0)
+      for (int i = 0; i < 300 && (kill(pid, 0) == 0 || errno == EPERM); ++i) usleep(100'000);
+    args.resize(1);
+  }
+  return venture::launcher::run(venture::launcher::parse_options(args));
 }
 #endif

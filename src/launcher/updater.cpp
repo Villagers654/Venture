@@ -39,6 +39,13 @@ Method method() {
 #else
   if (const auto *image = environment::getenv("APPIMAGE"); image && *image && !environment::getenv("FLATPAK_ID"))
     return Method::appimage;
+  // An extracted tarball the user can write: a release layout, as on Windows. A deb or rpm
+  // installs the same layout under /opt, owned by root; the package manager updates those.
+  std::error_code ec;
+  const auto folder = paths::executable().parent_path();
+  if (!environment::getenv("FLATPAK_ID") && fs::is_regular_file(folder / "release-files.json", ec) &&
+      access(folder.c_str(), W_OK) == 0)
+    return Method::folder;
 #endif
   return Method::page;
 }
@@ -64,8 +71,14 @@ std::optional<Asset> pick(const Json &release, Method method, std::string_view a
   switch (method) {
     case Method::installer:
       return find(release, [](std::string_view n) { return n == "Venture-windows64-setup.exe"; });
-    case Method::folder:
+    case Method::folder: {
+#ifdef _WIN32
       return find(release, [](std::string_view n) { return n == "Venture-windows64.zip"; });
+#else
+      const std::string tail = "-linux-" + std::string(arch) + ".tar.gz";
+      return find(release, [&](std::string_view n) { return n.starts_with("Venture-") && n.ends_with(tail); });
+#endif
+    }
     case Method::appimage: {
       // Packages carry the plain numbers; a pre-release's name may carry its suffix too.
       const std::string tail = "-linux-" + std::string(arch) + ".AppImage";
@@ -258,12 +271,18 @@ std::vector<std::string> release_files(const fs::path &layout) {
   return files;
 }
 fs::path aside(const fs::path &file) { return fs::path(file).concat(std::string(kAside)); }
-// The zip's release layout extracted into `staged`: one top folder (Venture/) dropped.
-void extract_release(const fs::path &zip, const fs::path &staged) {
+#ifdef _WIN32
+constexpr std::string_view kLauncher = "venture.exe";
+#else
+constexpr std::string_view kLauncher = "venture";
+#endif
+// The release archive's layout extracted into `staged`: its one top folder dropped.
+void extract_release(const fs::path &archive_file, const fs::path &staged) {
   std::error_code ec;
   fs::remove_all(staged, ec);
   fs::create_directories(staged);
-  android::Archive archive(zip);
+#ifdef _WIN32
+  android::Archive archive(archive_file);
   for (const auto &entry : archive.entries()) {
     if (entry.name.empty() || entry.name.back() == '/') continue;
     const auto slash = entry.name.find('/');
@@ -279,7 +298,16 @@ void extract_release(const fs::path &zip, const fs::path &staged) {
     });
     if (!out) throw std::runtime_error(i18n::trf("Could not write {0}. Is the disk full?", paths::utf8(path)));
   }
-  if (!fs::is_regular_file(staged / "release-files.json", ec) || !fs::is_regular_file(staged / "venture.exe", ec))
+#else
+  // The tarball keeps the programs' modes; tar skips members naming a parent folder.
+  std::string error;
+  if (run_tool("/usr/bin/env", {"tar", "-xzf", paths::utf8(archive_file), "-C", paths::utf8(staged), "--strip-components=1"},
+               [](std::string_view) {}, &error) != 0) {
+    log::warn("launcher", "tar could not unpack the update: {}", error);
+    throw std::runtime_error(i18n::tr("The update is not a Venture release."));
+  }
+#endif
+  if (!fs::is_regular_file(staged / "release-files.json", ec) || !fs::is_regular_file(staged / kLauncher, ec))
     throw std::runtime_error(i18n::tr("The update is not a Venture release."));
 }
 std::string process_id() {
@@ -371,7 +399,7 @@ void apply(Method method, const fs::path &file, bool unattended) {
     fs::remove_all(staged, ec);
     fs::remove(file, ec);
     // The new launcher waits for this one to quit before it starts.
-    start_detached(root / "venture.exe", {"--after-update", process_id()});
+    start_detached(root / kLauncher, {"--after-update", process_id()});
     return;
   }
   if (method == Method::apk) {

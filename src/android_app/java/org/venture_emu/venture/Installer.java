@@ -160,6 +160,8 @@ final class Installer {
             Intent intent = new Intent(action).setPackage(context.getPackageName());
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
             PendingIntent pending = PendingIntent.getBroadcast(context, id, intent, flags);
+            // Updating Venture itself: it opens again once the new version is in place (Updated).
+            if (packageName.equals(context.getPackageName())) Updated.restartAfterInstall(context);
             session.commit(pending.getIntentSender());
             if (!done.await(CONFIRM_MINUTES, TimeUnit.MINUTES)) return "The install was not confirmed.";
         } catch (Exception e) {
@@ -170,6 +172,8 @@ final class Installer {
             return "The install failed: " + e.getMessage();
         } finally {
             context.unregisterReceiver(receiver);
+            if (status[0] != PackageInstaller.STATUS_SUCCESS)
+                context.getSharedPreferences(Updated.PREFS, Context.MODE_PRIVATE).edit().remove(Updated.RESTART).commit();
         }
         switch (status[0]) {
             case PackageInstaller.STATUS_SUCCESS:

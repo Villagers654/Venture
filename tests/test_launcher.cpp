@@ -1779,6 +1779,11 @@ TEST_CASE("updates pick this platform's release file and its checksum") {
   CHECK(image->size == 7);
   // Only GitHub serves Venture's releases.
   CHECK_FALSE(update::pick(release, update::Method::installer));
+#ifndef _WIN32
+  // An extracted tarball updates from this processor's tarball.
+  CHECK(update::pick(release, update::Method::folder, "aarch64")->name == "Venture-0.3.0-linux-aarch64.tar.gz");
+  CHECK_FALSE(update::pick(release, update::Method::folder, "x86_64"));
+#endif
   CHECK_FALSE(update::pick(release, update::Method::page));
   CHECK(update::sums(release));
   const std::string a(64, 'A'), b(64, 'b');
@@ -1951,7 +1956,9 @@ TEST_CASE("a zip copy's update swaps in the new release's files and removes the 
   const std::string base = "https://github.com/Villagers654/Venture/releases/download/v0.3.0-alpha.19/";
   const Json release{{"assets", Json::array({Json{{"name", "Venture-windows64.zip"}, {"size", 5},
                                                   {"browser_download_url", base + "Venture-windows64.zip"}}})}};
+#ifdef _WIN32
   CHECK(update::pick(release, update::Method::folder)->name == "Venture-windows64.zip");
+#endif
   const auto dir = fs::temp_directory_path() / ("venture-folder-update-" + std::to_string(current_process_id()));
   std::error_code ec;
   fs::remove_all(dir, ec);

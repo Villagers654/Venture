@@ -87,5 +87,13 @@
              them, signed with the user's game key (PlatformService). -->
         <service android:name=".PlatformService"
             android:exported="true" />
+
+        <!-- Opens Venture again after its own Update installed the new APK (Updated). -->
+        <receiver android:name=".Updated"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
