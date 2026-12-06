@@ -534,6 +534,12 @@ TEST_CASE("A32 libc process, numeric, inet, syslog and mremap adapters keep ARM 
   const auto text = call("inet_ntoa", {0x04030201});
   REQUIRE(text != 0);
   CHECK(std::strcmp(g2h<char>(text), "1.2.3.4") == 0);
+  // bionic has no /etc/protocols or /etc/networks: these fail, never the ABI trap.
+  std::strcpy(memory.at<char>(768), "tcp");
+  CHECK(call("getprotobyname", {p + 768}) == 0);
+  CHECK(call("getprotobynumber", {6}) == 0);
+  CHECK(call("getnetbyname", {p + 768}) == 0);
+  CHECK(call("getnetbyaddr", {0x7f000000, 2}) == 0);
   CHECK(call("setlogmask", {0}) == 255);
   std::strcpy(memory.at<char>(832), "venture");
   std::strcpy(memory.at<char>(848), "a32 syslog %d %s");
