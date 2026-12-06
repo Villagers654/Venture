@@ -4476,6 +4476,10 @@ void xr32_xrDestroyTriangleMeshFB(Call32& c) {
   const auto a0 = c.u64();
   c.finish(guest::xrDestroyTriangleMeshFB(Value{a0}));
 }
+void xr32_xrDiscoverSpacesMETA(Call32& c) {
+  const auto a0 = c.u64(); const auto a1 = c.word(); const auto a2 = c.word();
+  c.finish(guest::xrDiscoverSpacesMETA(Value{a0}, c.in(a1, 530, 1u), c.identity(a2)));
+}
 void xr32_xrEndFrame(Call32& c) {
   const auto a0 = c.u64(); const auto a1 = c.word();
   c.finish(guest::xrEndFrame(Value{a0}, c.in(a1, 266, 1u)));
@@ -4620,6 +4624,10 @@ void xr32_xrGetSpaceComponentStatusFB(Call32& c) {
   const auto a0 = c.u64(); const auto a1 = c.word(); const auto a2 = c.word();
   c.finish(guest::xrGetSpaceComponentStatusFB(Value{a0}, Value{a1}, c.inout(a2, 527, 1u)));
 }
+void xr32_xrGetSpaceContainerFB(Call32& c) {
+  const auto a0 = c.u64(); const auto a1 = c.u64(); const auto a2 = c.word();
+  c.finish(guest::xrGetSpaceContainerFB(Value{a0}, Value{a1}, c.inout(a2, 529, 1u)));
+}
 void xr32_xrGetSpaceRoomLayoutFB(Call32& c) {
   const auto a0 = c.u64(); const auto a1 = c.u64(); const auto a2 = c.word();
   c.finish(guest::xrGetSpaceRoomLayoutFB(Value{a0}, Value{a1}, c.inout(a2, 440, 1u)));
@@ -4627,6 +4635,10 @@ void xr32_xrGetSpaceRoomLayoutFB(Call32& c) {
 void xr32_xrGetSpaceSemanticLabelsFB(Call32& c) {
   const auto a0 = c.u64(); const auto a1 = c.u64(); const auto a2 = c.word();
   c.finish(guest::xrGetSpaceSemanticLabelsFB(Value{a0}, Value{a1}, c.inout(a2, 489, 1u)));
+}
+void xr32_xrGetSpaceTriangleMeshMETA(Call32& c) {
+  const auto a0 = c.u64(); const auto a1 = c.word(); const auto a2 = c.word();
+  c.finish(guest::xrGetSpaceTriangleMeshMETA(Value{a0}, c.in(a1, 551, 1u), c.inout(a2, 552, 1u)));
 }
 void xr32_xrGetSpaceUuidFB(Call32& c) {
   const auto a0 = c.u64(); const auto a1 = c.word();
@@ -4751,6 +4763,10 @@ void xr32_xrRequestSceneCaptureFB(Call32& c) {
 void xr32_xrResultToString(Call32& c) {
   const auto a0 = c.u64(); const auto a1 = c.word(); const auto a2 = c.word();
   c.finish(guest::xrResultToString(Value{a0}, Value{a1}, Value{a2}));
+}
+void xr32_xrRetrieveSpaceDiscoveryResultsMETA(Call32& c) {
+  const auto a0 = c.u64(); const auto a1 = c.u64(); const auto a2 = c.word();
+  c.finish(guest::xrRetrieveSpaceDiscoveryResultsMETA(Value{a0}, Value{a1}, c.inout(a2, 532, 1u)));
 }
 void xr32_xrRetrieveSpaceQueryResultsFB(Call32& c) {
   const auto a0 = c.u64(); const auto a1 = c.u64(); const auto a2 = c.word();
@@ -4886,6 +4902,7 @@ VENTURE_XR32_COMMAND(xrDestroySession, xrDestroySession)
 VENTURE_XR32_COMMAND(xrDestroySpace, xrDestroySpace)
 VENTURE_XR32_COMMAND(xrDestroySwapchain, xrDestroySwapchain)
 VENTURE_XR32_COMMAND(xrDestroyTriangleMeshFB, xrDestroyTriangleMeshFB)
+VENTURE_XR32_COMMAND(xrDiscoverSpacesMETA, xrDiscoverSpacesMETA)
 VENTURE_XR32_COMMAND(xrEndFrame, xrEndFrame)
 VENTURE_XR32_COMMAND(xrEndSession, xrEndSession)
 VENTURE_XR32_COMMAND(xrEnumerateApiLayerProperties, xrEnumerateApiLayerProperties)
@@ -4922,8 +4939,10 @@ VENTURE_XR32_COMMAND(xrGetSpaceBoundary2DFB, xrGetSpaceBoundary2DFB)
 VENTURE_XR32_COMMAND(xrGetSpaceBoundingBox2DFB, xrGetSpaceBoundingBox2DFB)
 VENTURE_XR32_COMMAND(xrGetSpaceBoundingBox3DFB, xrGetSpaceBoundingBox3DFB)
 VENTURE_XR32_COMMAND(xrGetSpaceComponentStatusFB, xrGetSpaceComponentStatusFB)
+VENTURE_XR32_COMMAND(xrGetSpaceContainerFB, xrGetSpaceContainerFB)
 VENTURE_XR32_COMMAND(xrGetSpaceRoomLayoutFB, xrGetSpaceRoomLayoutFB)
 VENTURE_XR32_COMMAND(xrGetSpaceSemanticLabelsFB, xrGetSpaceSemanticLabelsFB)
+VENTURE_XR32_COMMAND(xrGetSpaceTriangleMeshMETA, xrGetSpaceTriangleMeshMETA)
 VENTURE_XR32_COMMAND(xrGetSpaceUuidFB, xrGetSpaceUuidFB)
 VENTURE_XR32_COMMAND(xrGetSwapchainStateFB, xrGetSwapchainStateFB)
 VENTURE_XR32_COMMAND(xrGetSystem, xrGetSystem)
@@ -4956,6 +4975,7 @@ VENTURE_XR32_COMMAND(xrRequestDisplayRefreshRateFB, xrRequestDisplayRefreshRateF
 VENTURE_XR32_COMMAND(xrRequestExitSession, xrRequestExitSession)
 VENTURE_XR32_COMMAND(xrRequestSceneCaptureFB, xrRequestSceneCaptureFB)
 VENTURE_XR32_COMMAND(xrResultToString, xrResultToString)
+VENTURE_XR32_COMMAND(xrRetrieveSpaceDiscoveryResultsMETA, xrRetrieveSpaceDiscoveryResultsMETA)
 VENTURE_XR32_COMMAND(xrRetrieveSpaceQueryResultsFB, xrRetrieveSpaceQueryResultsFB)
 VENTURE_XR32_COMMAND(xrSaveSpaceFB, xrSaveSpaceFB)
 VENTURE_XR32_COMMAND(xrSessionBeginDebugUtilsLabelRegionEXT, xrSessionBeginDebugUtilsLabelRegionEXT)

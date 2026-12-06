@@ -9,12 +9,25 @@ name: Windows
 on:
   workflow_call:
     inputs:
+      # The commit to build (a tag); empty builds the commit the run is on. release.yml runs on the release
+      # branch and passes the tag, so every build of that branch shares its caches (a tag's own are seen by no other tag).
+      ref:
+        type: string
+        default: ""
       test:
         type: boolean
         default: true
       package:
         type: boolean
         default: false
+      # A SignPath signing policy (release-signing, test-signing): the packages' own programs and the
+      # installer are Authenticode-signed (docs/WINDOWS_SIGNING.md). Empty leaves them unsigned.
+      signing-policy:
+        type: string
+        default: ""
+    secrets:
+      SIGNPATH_API_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -33,10 +46,12 @@ jobs:
       run: ${{ steps.earlier.outputs.run }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
       - id: earlier
         uses: ./.github/actions/earlier-result
         with:
-          name: windows-${{ inputs.package && 'release' || 'ci' }}-${{ inputs.test && 'test' || 'notest' }}
+          name: windows-${{ inputs.package && 'release' || 'ci' }}-${{ inputs.test && 'test' || 'notest' }}${{ inputs.signing-policy && format('-{0}', inputs.signing-policy) || '' }}
           workflow: windows.yml
           artifacts: ${{ inputs.package && 'windows' || '' }}
   reused:
@@ -66,6 +81,8 @@ jobs:
       - name: Long paths
         run: git config --global core.longpaths true
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
       # hashFiles only exists inside steps.
       - name: Cache keys
         shell: bash
@@ -73,7 +90,6 @@ jobs:
           {
             echo "TOOLCHAINS_KEY=win-toolchains-${{ hashFiles('tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**') }}"
             echo "ANGLE_KEY=win-angle-${{ hashFiles('tools/angle/**', 'third_party/angle-patches/**') }}"
-            echo "FETCH_KEY=win-fetch-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt', 'third_party/**/CMakeLists.txt') }}"
           } >> "$GITHUB_ENV"
       - uses: actions/setup-python@v6
         with:
@@ -91,15 +107,6 @@ jobs:
         with:
           path: D:\venture\dev-cache\angle\prebuilt
           key: ${{ env.ANGLE_KEY }}
-      - name: Restore FetchContent sources
-        id: fetch
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            .deps/fetch
-            !.deps/fetch/*-build
-          key: ${{ env.FETCH_KEY }}
-          restore-keys: win-fetch-
       - name: Restore compiler cache
         uses: actions/cache/restore@v4
         with:
@@ -135,15 +142,6 @@ jobs:
           "-DVENTURE_PROBE_CACHE_ROOT=${{ runner.temp }}/ccache/probes"
       - name: Build
         run: .deps/cmake/bin/cmake --build --preset windows-release ${{ inputs.package && '--target all package-release' || '' }}
-      - name: Save FetchContent sources
-        if: always() && steps.fetch.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        with:
-          path: |
-            .deps/fetch
-            !.deps/fetch/*-build
-          key: ${{ env.FETCH_KEY }}
       - name: Save compiler cache
         if: always()
         uses: actions/cache/save@v4
@@ -182,6 +180,16 @@ jobs:
           Set-ItemProperty $key ActiveRuntime "$pwd\build\windows-release\bin\mock_openxr_runtime.json"
           .deps/cmake/bin/ctest --preset windows-release -E '^xr_missing_runtime$' -j 4 --timeout 900 --output-on-failure
 
+      - name: Sign the programs
+        if: inputs.package && inputs.signing-policy != ''
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          python tools/packaging/windows/signing.py pack-layout dist/Venture-win64 dist/sign/programs.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/packaging/windows/signpath_submit.ps1 -InputZip dist/sign/programs.zip -OutputZip dist/sign/programs-signed.zip -Policy "${{ inputs.signing-policy }}"
+          python tools/packaging/windows/signing.py unpack-layout dist/Venture-win64 dist/sign/programs-signed.zip
       - name: Package (zip and installer)
         if: inputs.package
         run: |
@@ -192,6 +200,16 @@ jobs:
             if (-not (Test-Path $makensis)) { Start-Sleep -Seconds (30 * $i) }
           }
           python tools/packaging/windows/build_installer.py --makensis "C:\Program Files (x86)\NSIS\makensis.exe" --readobj .deps/llvm-mingw/bin/llvm-readobj.exe
+      - name: Sign the installer
+        if: inputs.package && inputs.signing-policy != ''
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          python tools/packaging/windows/signing.py pack-file dist/Venture-windows64-setup.exe dist/sign/setup.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/packaging/windows/signpath_submit.ps1 -InputZip dist/sign/setup.zip -OutputZip dist/sign/setup-signed.zip -Policy "${{ inputs.signing-policy }}"
+          python tools/packaging/windows/signing.py unpack-file dist/Venture-windows64-setup.exe dist/sign/setup-signed.zip
       - uses: actions/upload-artifact@v4
         if: inputs.package
         with:

@@ -9,7 +9,7 @@
 namespace venture::launcher::ui {
 // A `pixels` x `pixels` RGBA surface owned by the caller, or null.
 SDL_Surface* logo_surface(int pixels);
-// The application icon (ui/app_icon.h): the logo on its bordered tile, for the window icon.
+// The application icon (ui/app_icon.h): the logo alone, enlarged, for the window icon.
 SDL_Surface* icon_surface(int pixels);
 SDL_Surface* steam_logo_surface(int pixels);
 SDL_Surface* discord_logo_surface(int pixels);

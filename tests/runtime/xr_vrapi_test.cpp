@@ -234,7 +234,10 @@ TEST_CASE("VrApi legacy stereo producers copy a shared slot only once") {
   REQUIRE(mobile);
   vr::abi::LegacyFrame frame{};
   frame.type = 3;
-  frame.swap_interval = 1;
+  // VrApi 1.0 integrations leave MinimumVsyncs 0 (every vsync) and set compositor hints
+  // (INHIBIT_SRGB_FRAMEBUFFER here); neither refuses the frame.
+  frame.swap_interval = 0;
+  frame.flags = 1;
   frame.frame_index = 1;
   frame.layer_count = 1;
   auto& layer = frame.layers[0];
@@ -2606,6 +2609,12 @@ TEST_CASE("VrApi aliases and AAPCS64 aggregate returns are guest thunks") {
   CHECK(vr::integration::set_thread_performance(42, 2) == 0);
   CHECK(vr::integration::set_thread_performance(42, 3) == vr::abi::invalid);
   vr::integration::shutdown();
+  // OVRPlugin 1.13's loader (Relic Seeker) has the same ABI; another product does not.
+  vr::integration::Init older{1, 1, 13, 0, {1, 2, 3}};
+  CHECK(vr::integration::initialize(&older) == 0);
+  vr::integration::shutdown();
+  vr::integration::Init other{2, 1, 13, 0, {1, 2, 3}};
+  CHECK(vr::integration::initialize(&other) == vr::abi::invalid);
 }
 
 TEST_CASE("host XR identity uses game label and preserves UTF-8 boundaries") {
@@ -3190,97 +3199,6 @@ TEST_CASE("VrApi equirects, cubes and projective planes the host cannot compose 
   }
 }
 
-// A measurement, not a check: run with --no-skip, VENTURE_MOCK_VIEW_SIZE and
-// VENTURE_VULKAN_GPU_TIMING set. Prints SubmitFrame2 wall times of a native
-// projection frame and the GPU time of drawn frames (cylinder menu, full view
-// equirect) at the host's view size.
-TEST_CASE("VrApi drawn layer frame cost (measurement)" * doctest::skip()) {
-  DrawnLayerScene scene;
-  using Clock = std::chrono::steady_clock;
-  auto median = [](std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-  };
-  auto &gpu = venture::gfx::gpu_device();
-  const auto device_idle =
-      reinterpret_cast<PFN_vkDeviceWaitIdle>(gpu.get_instance_proc_addr(gpu.instance, "vkDeviceWaitIdle"));
-  REQUIRE(device_idle);
-  // Software Vulkan's timestamps do not wait for draws: also the wall time
-  // from SubmitFrame2 until the device is idle (all its GPU work done).
-  double completed = 0;
-  auto run = [&](const vr::abi::LayerHeader &header, int frames) {
-    std::vector<double> wall, done;
-    for (int i = 0; i < frames; ++i) {
-      const vr::abi::LayerHeader *layers[]{&header};
-      scene.frames.submit.layer_count = 1;
-      scene.frames.submit.layers = layers;
-      {
-        std::lock_guard lock(gpu.queue_lock);
-        REQUIRE(device_idle(gpu.device) == VK_SUCCESS);
-      }
-      const auto start = Clock::now();
-      REQUIRE(scene.frames.submit_frame(scene.index++) == 0);
-      wall.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
-      {
-        std::lock_guard lock(gpu.queue_lock);
-        REQUIRE(device_idle(gpu.device) == VK_SUCCESS);
-      }
-      done.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
-    }
-    completed = median(done);
-    return median(wall);
-  };
-  auto *small = scene.ring();
-  vr::abi::Projection projection{};
-  projection.header = {1, 4, {1, 1, 1, 1}, 1, 0, 0};
-  projection.head.pose.orientation.w = 1;
-  for (auto &eye : projection.textures) {
-    eye.chain = small;
-    eye.rect = {0, 0, 1, 1};
-    eye.tan_angles.m[0][0] = eye.tan_angles.m[1][1] = 0.5f;
-    eye.tan_angles.m[0][2] = eye.tan_angles.m[1][2] = -0.5f;
-    eye.tan_angles.m[2][2] = -1;
-  }
-  run(projection.header, 50);
-  const auto native_wall = run(projection.header, 300);
-  MESSAGE("native projection SubmitFrame2 median us: ", native_wall, " until idle: ", completed);
-  auto *menu = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 1024, 1024, 1, 1);
-  auto *panorama = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 2048, 1024, 1, 1);
-  REQUIRE(menu);
-  REQUIRE(panorama);
-  auto cylinder = head_locked_cylinder(menu);
-  vr::abi::Equirect sphere{};
-  sphere.header = {5, 4, {1, 1, 1, 1}, 1, 0, 0};
-  sphere.head.pose.orientation.w = 1;
-  for (int i = 0; i < 4; ++i) sphere.tan_angles.m[i][i] = 1;
-  for (auto &t : sphere.textures) {
-    t.chain = panorama;
-    t.rect = {0, 0, 1, 1};
-    for (int i = 0; i < 4; ++i) t.texture_matrix.m[i][i] = 1;
-  }
-  // The same layers as host layers, for their copies' share of the time.
-  for (const auto *header : {&cylinder.header, &sphere.header}) {
-    run(*header, 10);
-    const auto wall = run(*header, 60);
-    MESSAGE("native type ", header->type, " SubmitFrame2 median us: ", wall, " until idle: ", completed);
-  }
-  HostExtension cylinders("XR_KHR_composition_layer_cylinder");
-  HostExtension equirects("XR_KHR_composition_layer_equirect");
-  for (const auto *header : {&cylinder.header, &sphere.header}) {
-    run(*header, 10);
-    const auto wall = run(*header, 60);
-    std::array<XrSwapchainSubImage, 2> drawn{};
-    REQUIRE(ventureMockXrLastSubImages(drawn.data(), 2) == 2);
-    const auto extent = drawn[0].imageRect.extent;
-    const auto image = reinterpret_cast<VkImage>(ventureMockXrReleasedImage(drawn[0].swapchain));
-    CHECK(scene.frames.images.read_pixel(extent.width / 2, extent.height / 2, 0, image)[3] == 255);
-    MESSAGE("drawn type ", header->type, " at ", extent.width, "x", extent.height, " SubmitFrame2 median us: ", wall,
-            " until idle: ", completed,
-            " GPU timestamps us: ", double(venture::hle::vrapi::drawn_layers_gpu_ns()) / 1000);
-  }
-  vg::vrapi_DestroyTextureSwapChain(menu);
-  vg::vrapi_DestroyTextureSwapChain(panorama);
-}
 // A frame whose host End follows its GPU work may still be ending on the host
 // waiter when the game goes on to its next frame or tears its session down.
 TEST_CASE("VrApi frames ended after their GPU work keep the host's frame order and objects") {

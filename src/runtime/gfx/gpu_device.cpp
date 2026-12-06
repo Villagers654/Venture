@@ -1,6 +1,7 @@
 #include "common/injected_modules.h"
 #include "common/log.h"
 #include "gfx/foveation_vulkan.h"
+#include "gfx/multiview_resolve.h"
 #include "gfx/angle.h"
 #include "gfx/anisotropy.h"
 #include "gfx/angle_callbacks.h"
@@ -680,6 +681,9 @@ VkResult create_device(VkPhysicalDevice physical,
     foveation::register_device(*out, physical, loader(), gpu.instance,
                                vk<PFN_vkGetDeviceProcAddr>(gpu.instance, "vkGetDeviceProcAddr"), foveated.added,
                                foveated.density, foveated.host_copy, false, foveated.density);
+    multiview_resolve::register_device(*out, physical, loader(), gpu.instance,
+                                       vk<PFN_vkGetDeviceProcAddr>(gpu.instance, "vkGetDeviceProcAddr"),
+                                       std::span(ci.pQueueCreateInfos, ci.queueCreateInfoCount));
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceFeatures features{};
     vk<PFN_vkGetPhysicalDeviceProperties>(gpu.instance, "vkGetPhysicalDeviceProperties")(physical, &properties);
@@ -977,6 +981,7 @@ void discard_angle_device() {
   std::lock_guard lock(creation_lock);
   if (gpu.device) release_pipeline_device(gpu.device);
   if (gpu.device) foveation::release_device(gpu.device);
+  if (gpu.device) multiview_resolve::release_device(gpu.device);
   gpu.instance = nullptr;
   gpu.physical_device = nullptr;
   gpu.device = nullptr;

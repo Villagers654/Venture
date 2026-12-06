@@ -1,45 +1,68 @@
-# A version tag (v1.2.3, or v1.2.3-rc1 for a pre-release) builds every download from source, runs the
-# tests on those builds, and attaches them to a draft GitHub Release; the release text is reviewed before it is published.
+# A version tag (v1.2.3, or v1.2.3-rc1 for a pre-release) builds every download from source and attaches
+# them to a draft GitHub Release; the release text is reviewed before it is published.
 # The website (Villagers654/venture-site) picks up published releases.
+#
+# A stable tag builds on its own push. Pre-release and diagnostic tags are built from their release branch instead
+# (gh workflow run release.yml --ref release/0.3.0 -f tag=v0.3.0-alpha.19): a run's caches belong to its ref, a tag's
+# are seen by no other tag, and a cold build (ANGLE, toolchains, every object) takes over an hour where a warm one
+# takes minutes. CI tests every platform on each push of the release branch before a tag, so release builds
+# only build and package, and finish sooner.
 name: Release
 
 on:
   push:
-    tags: ["v*"]
-  # Run on a tag ("Use workflow from" > Tags) to rebuild that release's downloads.
+    tags: ["v*", "!v*-*"]
+  # On a branch with a tag, or on a tag ("Use workflow from" > Tags) to rebuild that release's downloads.
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build (empty when run on the tag itself)
+        type: string
+        default: ""
+      signing-policy:
+        description: SignPath policy for the Windows downloads (test-signing for a trial run)
+        type: choice
+        options: [release-signing, test-signing]
+        default: release-signing
 
 permissions:
   contents: read
   actions: read  # earlier runs' artifacts (.github/actions/earlier-result)
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}
 
 jobs:
   windows:
     if: github.repository == 'Villagers654/Venture'
     uses: ./.github/workflows/windows.yml
     with:
-      test: true
+      ref: ${{ inputs.tag }}
+      test: false
       package: true
+      signing-policy: ${{ inputs.signing-policy || 'release-signing' }}
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
   linux:
     if: github.repository == 'Villagers654/Venture'
     uses: ./.github/workflows/linux.yml
     with:
-      test: true
+      ref: ${{ inputs.tag }}
+      test: false
       package: true
   linux-arm64:
     # The Steam Frame and other arm64 Linux devices (docs/design/native-headsets.md).
     if: github.repository == 'Villagers654/Venture'
     uses: ./.github/workflows/linux-arm64.yml
     with:
-      test: true
+      ref: ${{ inputs.tag }}
+      test: false
       package: true
   android:
     if: github.repository == 'Villagers654/Venture'
     uses: ./.github/workflows/android.yml
     with:
+      ref: ${{ inputs.tag }}
       release: true
     secrets:
       VENTURE_APK_KEYSTORE_BASE64: ${{ secrets.VENTURE_APK_KEYSTORE_BASE64 }}
@@ -51,15 +74,19 @@ jobs:
     permissions:
       contents: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Tag only
-        run: '[[ "$GITHUB_REF" == refs/tags/v* ]] || { echo "Run this on a v* tag"; exit 1; }'
+        run: '[[ "$TAG" == v* ]] && git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" >/dev/null || { echo "Run this on a v* tag or pass one"; exit 1; }'
       - uses: actions/download-artifact@v4
         with:
           path: assets
           merge-multiple: true
+      # The arm64 Flatpak stays a build artifact of the run but is not released:
+      # it is broken on the Steam Frame, its target, where the arm64 AppImage works.
+      - name: Leave out the arm64 Flatpak
+        run: rm -fv assets/*-linux-aarch64*.flatpak
       - name: Checksums
         working-directory: assets
         run: |
@@ -76,3 +103,12 @@ jobs:
             [[ "$version" == *-* ]] && flags+=(--prerelease)
             gh release create "$TAG" assets/* "${flags[@]}" -R "$GITHUB_REPOSITORY"
           fi
+
+  # Last: drop superseded caches so the next run's toolchain and compiler caches are not evicted.
+  cache-cleanup:
+    needs: [publish]
+    if: always() && github.repository == 'Villagers654/Venture'
+    permissions:
+      actions: write
+      pull-requests: read
+    uses: ./.github/workflows/cache-cleanup.yml

@@ -151,6 +151,9 @@ class AngleImages final : public XrImages {
       query(face, 0, GL_TEXTURE_HEIGHT, &level.height);
       query(face, 0, GL_TEXTURE_DEPTH, &level.depth);
       query(face, 0, GL_TEXTURE_INTERNAL_FORMAT, &level.format);
+      // An unsized RGBA texture (glTexImage2D with GL_RGBA, GL_UNSIGNED_BYTE: Esper) is RGBA8,
+      // which copies to and from RGBA8 images.
+      if (level.format == GL_RGBA) level.format = GL_RGBA8;
     }
     bind(type, GLuint(previous));
     level.bound = own_gl_error() == GL_NO_ERROR && level.bound;
@@ -478,6 +481,66 @@ public:
     width = std::uint32_t(level.width);
     height = std::uint32_t(level.height);
     gl_format = level.format;
+    return true;
+  }
+  bool blit_format(std::int64_t format) const override {
+    return format == GL_RGB565 || format == GL_RGB8 || format == GL_RGBA4 || format == GL_RGB5_A1;
+  }
+  bool can_blit(std::uint32_t name, const ImageDesc &d) override {
+    if (!group() || !name || d.samples != 1 || d.face_count != 1 || d.mip_count != 1) return false;
+    gfx::preserve_gl_errors();
+    if (!gfx::angle_function<PFNGLISTEXTUREPROC>("glIsTexture")(name)) {
+      own_gl_error();
+      return false;
+    }
+    const auto level = base_level(name, d);
+    return level.bound && std::uint32_t(level.width) == d.width && std::uint32_t(level.height) == d.height &&
+           std::uint32_t(level.depth) == d.layers && blit_format(level.format);
+  }
+  bool blit_texture(std::uint32_t source, std::uint32_t target, const ImageDesc &d) override {
+    std::unique_lock queue(gfx::gpu_device().queue_lock);
+    if (!group() || !source || !target) return false;
+    gfx::preserve_gl_errors();
+    auto get = gfx::angle_function<PFNGLGETINTEGERVPROC>("glGetIntegerv");
+    auto bind = gfx::angle_function<PFNGLBINDFRAMEBUFFERPROC>("glBindFramebuffer");
+    auto layer_attach = gfx::angle_function<PFNGLFRAMEBUFFERTEXTURELAYERPROC>("glFramebufferTextureLayer");
+    auto attach = gfx::angle_function<PFNGLFRAMEBUFFERTEXTURE2DPROC>("glFramebufferTexture2D");
+    auto blit = gfx::angle_function<PFNGLBLITFRAMEBUFFERPROC>("glBlitFramebuffer");
+    auto enabled = gfx::angle_function<PFNGLISENABLEDPROC>("glIsEnabled");
+    auto enable = gfx::angle_function<PFNGLENABLEPROC>("glEnable");
+    auto disable = gfx::angle_function<PFNGLDISABLEPROC>("glDisable");
+    GLint read = 0, draw = 0;
+    get(GL_READ_FRAMEBUFFER_BINDING, &read);
+    get(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    // The scissor test and rasterizer discard apply to blits; the application's state stays.
+    const bool scissor = enabled(GL_SCISSOR_TEST), discard = enabled(GL_RASTERIZER_DISCARD);
+    if (scissor) disable(GL_SCISSOR_TEST);
+    if (discard) disable(GL_RASTERIZER_DISCARD);
+    GLuint framebuffers[2]{};
+    gfx::angle_function<PFNGLGENFRAMEBUFFERSPROC>("glGenFramebuffers")(2, framebuffers);
+    bind(GL_READ_FRAMEBUFFER, framebuffers[0]);
+    bind(GL_DRAW_FRAMEBUFFER, framebuffers[1]);
+    for (std::uint32_t layer = 0; layer < d.layers; ++layer) {
+      if (d.layers > 1) {
+        layer_attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, source, 0, GLint(layer));
+        layer_attach(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, 0, GLint(layer));
+      } else {
+        attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+        attach(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+      }
+      blit(0, 0, GLint(d.width), GLint(d.height), 0, 0, GLint(d.width), GLint(d.height), GL_COLOR_BUFFER_BIT,
+           GL_NEAREST);
+    }
+    bind(GL_READ_FRAMEBUFFER, GLuint(read));
+    bind(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+    gfx::angle_function<PFNGLDELETEFRAMEBUFFERSPROC>("glDeleteFramebuffers")(2, framebuffers);
+    if (scissor) enable(GL_SCISSOR_TEST);
+    if (discard) enable(GL_RASTERIZER_DISCARD);
+    if (const auto failed = own_gl_error()) {
+      static std::once_flag reported;
+      std::call_once(reported, [&] { log::warn("xr-angle", "Converting an application texture failed: GL error {:#x}", failed); });
+      return false;
+    }
     return true;
   }
   bool adopt_texture(std::uint32_t name, const ImageDesc &d) override {

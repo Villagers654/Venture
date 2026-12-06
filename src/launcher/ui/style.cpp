@@ -292,7 +292,7 @@ void apply_style() {
   c[ImGuiCol_ResizeGrip] = v(IM_COL32(0, 0, 0, 0));
   c[ImGuiCol_TextSelectedBg] = v(color::alpha(color::accent, 0.45f));
   c[ImGuiCol_NavCursor] = v(color::selected);
-  c[ImGuiCol_ModalWindowDimBg] = v(IM_COL32(12, 13, 15, 180));
+  c[ImGuiCol_ModalWindowDimBg] = v(IM_COL32(10, 11, 13, 205));
   c[ImGuiCol_PlotHistogram] = v(color::accent);
   // Lines are drawn as geometry: the baked line textures need linear
   // sampling, and the atlas is sampled nearest (see begin_frame).

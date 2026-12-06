@@ -555,7 +555,8 @@ void A64AddressSpace::GenerateIR(IR::Block& ir_block, IR::LocationDescriptor des
                     .wall_clock_cntpct = conf.wall_clock_cntpct,
                     .inline_outlined_atomics = conf.inline_outlined_atomics && !conf.diagnostic_entry.record,
                     .inlined_code = &inlined_code,
-                    .diagnostic_boundary = conf.diagnostic_entry.record ? conf.diagnostic_entry.selected : std::function<bool(u64)>{}});
+                    .diagnostic_boundary = conf.diagnostic_entry.record ? conf.diagnostic_entry.selected : std::function<bool(u64)>{},
+                    .dsb_raises_isb = conf.hook_isb && conf.hook_dsb});
     // Venture: without the SHA2 instructions the SHA256 opcodes become plain
     // IR, as on x64 without SHA-NI.
     Optimization::Optimize(ir_block, conf, {.sha256 = !HasHostFeature(HostFeatures(conf.disabled_host_features), HostFeature::SHA256)});

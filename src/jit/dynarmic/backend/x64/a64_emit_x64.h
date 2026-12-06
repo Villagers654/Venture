@@ -208,6 +208,11 @@ public:
     // Guest code [begin, end) the translator copied into the next block (outlined
     // atomic helpers), registered with its range.
     std::vector<std::pair<u64, u64>> inlined_code;
+    /// Venture: the guest words this compile read, by address. A capture hashes the block's
+    /// guest code again afterwards; another thread may have rewritten it meanwhile (a JIT
+    /// emitting code a background translation is reading), and a record whose hash names
+    /// the new code but whose machine code came from the old would pass every later check.
+    mutable std::vector<std::pair<u64, u32>> code_reads;
     // The current block's terminal sees its entry FPCR (no FPCR write or SVC).
     bool static_fpcr_terminal = false;
     // svc_return_link: the current block's pushed return location, when its

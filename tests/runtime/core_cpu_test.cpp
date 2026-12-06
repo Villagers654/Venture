@@ -359,6 +359,11 @@ TEST_CASE("core CPU executes .bss made executable by an mprotect running past th
   Code patch{0xb9000001, 0xd50b7b20, 0xd5033b9f, 0xd50b7520, 0xd5033b9f, 0xd5033fdf, 0xd65f03c0};
   thread.call(patch.address, {pool, 0xd2800100});  // mov x0,#8
   CHECK(thread.call(pool, {}) == 8);
+  // Invalidated lines are deferred to the DSB that completes them: patching,
+  // then branching into the patched code in the same run without an ISB, runs
+  // the new code. str w1,[x0]; dc cvau,x0; dsb ish; ic ivau,x0; dsb ish; br x0
+  Code patch_and_branch{0xb9000001, 0xd50b7b20, 0xd5033b9f, 0xd50b7520, 0xd5033b9f, 0xd61f0000};
+  CHECK(thread.call(patch_and_branch.address, {pool, 0xd2800120}) == 9);  // mov x0,#9
 }
 TEST_CASE("core CPU keeps exclusives working beyond 64 live guest CPUs") {
   // Unity titles keep more than 64 native threads alive; the monitor used to cap at 64.

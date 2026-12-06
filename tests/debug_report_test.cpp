@@ -195,6 +195,20 @@ TEST_CASE("debug report: a failed run, its times, cause and next steps come firs
   in.close();
   fs::remove(data / "logs" / "launcher.log");
 
+  // A guest crash with no exit code logged (the process ended in Unity's crash handler)
+  // is a failed run, not "did not fail" (Trombone Champ).
+  std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
+      << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n"
+                     "  3.000 2 E [signal] guest tid 1000 signal 11 code 1 at PC 0x1000, fault 0x14c\n"
+                     "  3.010 2 E [CRASH] signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr --------\n",
+                     start);
+  file = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+  in.open(file, std::ios::binary);
+  text.assign(std::istreambuf_iterator<char>(in), {});
+  CHECK(text.find("Result: The runtime stopped unexpectedly (exit code 139).") != std::string::npos);
+  CHECK(text.find("The last run did not fail.") == std::string::npos);
+  in.close();
+
   // A run stopped from Venture is not a failure.
   std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
       << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n  9.000 1 I [launch] Exit code: 0 (stop "
@@ -400,10 +414,16 @@ TEST_CASE("debug report: the session timeline comes from the whole runtime log")
     out << "  3.000 4 I [xr] Host session state=5\n"
            "  4.000 4 I [xr-layers] layers arrangement #1: 1 layer, blend mode 1; [0] projection flags=0x0 -> host: projection\n";
     for (int i = 0; i < 2000; ++i) out << std::format("  5.{:03} 3 I [game] filler line {}\n", i % 1000, i);
+    // The controllers the host reports, with their render models, also survive the cut.
+    out << "  6.000 4 I [xr] Controllers: /interaction_profiles/oculus/touch_controller | "
+           "/interaction_profiles/oculus/touch_controller; render models a_left | a_right\n";
+    for (int i = 0; i < 2000; ++i) out << std::format("  7.{:03} 3 I [game] filler line {}\n", i % 1000, i);
   }
   text = report();
-  CHECK(text.find("=== Frame layers and session states (2 lines) ===\n  3.000 4 I [xr] Host session state=5\n"
+  CHECK(text.find("=== Frame layers and session states (3 lines) ===\n  3.000 4 I [xr] Host session state=5\n"
                   "  4.000 4 I [xr-layers] layers arrangement #1") != std::string::npos);
+  CHECK(text.find("projection\n  6.000 4 I [xr] Controllers: /interaction_profiles/oculus/touch_controller") !=
+        std::string::npos);
   {
     std::ofstream out(log, std::ios::binary);
     for (int i = 0; i < 300; ++i) out << std::format("{:6}.000 4 I [xr-layers] layers back to arrangement #{}\n", i, i);

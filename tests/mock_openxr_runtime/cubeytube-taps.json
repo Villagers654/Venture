@@ -1,0 +1,227 @@
+{
+ "description": "Cubey Tube: tap the right trigger every 6 s from 40 s (Gear VR remote emulation).",
+ "events": [
+  {
+   "time": 0,
+   "head": {
+    "position": [
+     0,
+     1.6,
+     0
+    ],
+    "orientation": [
+     0,
+     0,
+     0,
+     1
+    ]
+   },
+   "left": {
+    "active": true,
+    "aim": {
+     "position": [
+      -0.25,
+      1.25,
+      -0.35
+     ],
+     "orientation": [
+      0,
+      0,
+      0,
+      1
+     ]
+    },
+    "grip": {
+     "position": [
+      -0.25,
+      1.25,
+      -0.35
+     ],
+     "orientation": [
+      0,
+      0,
+      0,
+      1
+     ]
+    },
+    "trigger": 0,
+    "squeeze": 0
+   },
+   "right": {
+    "active": true,
+    "aim": {
+     "position": [
+      0.25,
+      1.25,
+      -0.35
+     ],
+     "orientation": [
+      0,
+      0,
+      0,
+      1
+     ]
+    },
+    "grip": {
+     "position": [
+      0.25,
+      1.25,
+      -0.35
+     ],
+     "orientation": [
+      0,
+      0,
+      0,
+      1
+     ]
+    },
+    "trigger": 0,
+    "squeeze": 0
+   }
+  },
+  {
+   "time": 40,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 40.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 46,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 46.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 52,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 52.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 58,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 58.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 64,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 64.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 70,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 70.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 76,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 76.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 82,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 82.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 88,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 88.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 94,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 94.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 100,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 100.4,
+   "right": {
+    "trigger": 0
+   }
+  },
+  {
+   "time": 106,
+   "right": {
+    "trigger": 1
+   }
+  },
+  {
+   "time": 106.4,
+   "right": {
+    "trigger": 0
+   }
+  }
+ ]
+}

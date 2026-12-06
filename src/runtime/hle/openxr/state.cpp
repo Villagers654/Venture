@@ -252,6 +252,11 @@ static_assert(quest_xr::find("XR_FB_spatial_entity_query")->version == XR_FB_spa
 static_assert(quest_xr::find("XR_FB_spatial_entity_storage")->version == XR_FB_spatial_entity_storage_SPEC_VERSION);
 static_assert(quest_xr::find("XR_FB_scene")->version == XR_FB_scene_SPEC_VERSION);
 static_assert(quest_xr::find("XR_FB_scene_capture")->version == XR_FB_scene_capture_SPEC_VERSION);
+static_assert(quest_xr::find("XR_FB_spatial_entity_container")->version ==
+              XR_FB_spatial_entity_container_SPEC_VERSION);
+static_assert(quest_xr::find("XR_META_spatial_entity_discovery")->version ==
+              XR_META_spatial_entity_discovery_SPEC_VERSION);
+static_assert(quest_xr::find("XR_META_spatial_entity_mesh")->version == XR_META_spatial_entity_mesh_SPEC_VERSION);
 static_assert(quest_xr::find("XR_EXT_debug_utils")->version == XR_EXT_debug_utils_SPEC_VERSION);
 std::map<std::string, std::uint32_t> capabilities() {
   // What Venture answers itself (common/quest_xr_surface.h); host versions

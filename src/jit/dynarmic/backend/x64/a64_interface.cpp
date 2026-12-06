@@ -404,17 +404,24 @@ private:
         };
 
         // JIT Compile
-        const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
+        const auto get_code = [this](u64 vaddr) {
+            const auto word = conf.callbacks->MemoryReadCode(vaddr);
+            if (word)
+                emitter.code_reads.emplace_back(vaddr, *word);
+            return word;
+        };
         // LocationDescriptor ctor() does important ops (like tflags) do not skip
         auto const arch_descriptor = A64::LocationDescriptor{descriptor};
         SetCompilePhase(CompilePhase::Decode);
         ir_block.Reset(arch_descriptor);
         emitter.inlined_code.clear();
+        emitter.code_reads.clear();
         A64::Translate(ir_block, arch_descriptor, get_code,
             {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, true,
              conf.enable_bounded_halt_polling && !conf.enable_cycle_counting,
              conf.inline_outlined_atomics && !conf.diagnostic_entry.record, &emitter.inlined_code,
-             conf.diagnostic_entry.record ? conf.diagnostic_entry.selected : std::function<bool(u64)>{}});
+             conf.diagnostic_entry.record ? conf.diagnostic_entry.selected : std::function<bool(u64)>{},
+             conf.hook_isb && conf.hook_dsb});
         Optimization::Optimize(ir_block, conf, polyfill_options);
         const auto emitted = emitter.Emit(ir_block);
         SetCompilePhase(CompilePhase::Finalize);

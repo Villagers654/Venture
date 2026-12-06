@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,9 @@ struct SharedImage {
   // their import of it rather than keep its memory alive.
   std::weak_ptr<const void> allocation;
 };
+
+// SharedImage::id for every producer, so importers' caches never confuse two.
+inline std::atomic<std::uint64_t> next_shared_image_id{1};
 
 // The device extension that imports SharedImage handles.
 #ifdef _WIN32

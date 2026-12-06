@@ -272,9 +272,22 @@ void A64EmitX64::FinishCapture(const IR::LocationDescriptor& descriptor, CodePtr
     block.cold.assign(base + cold_begin, base + cold_end);
     block.ranges = ranges;
     {
+        // Hash the words as they are now, and keep the record only if they are the ones translated.
+        std::sort(code_reads.begin(), code_reads.end());
         PortableCodeHash hash;
-        for (const auto& [begin, end] : ranges)
-            HashGuestCode(hash, begin, end);
+        u32 words[256];
+        for (const auto& [begin, end] : ranges) {
+            for (u64 pc = begin & ~u64(3); pc <= end;) {
+                const size_t n = std::min<u64>(std::size(words), (end - pc) / 4 + 1);
+                conf.callbacks->MemoryReadCodeWords(pc, words, n);
+                for (size_t i = 0; i < n; ++i, pc += 4) {
+                    const auto read = std::lower_bound(code_reads.begin(), code_reads.end(), std::pair<u64, u32>{pc, 0});
+                    if (read != code_reads.end() && read->first == pc && read->second != words[i])
+                        return PortableStat("code changed during translation");
+                    hash.Add(words[i]);
+                }
+            }
+        }
         block.code_hash = hash.state;
     }
 

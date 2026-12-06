@@ -25,6 +25,8 @@ import java.util.List;
  *
  *   tap <text>        a shown view whose text or content description is <text>
  *   tap <x> <y>       panel pixels
+ *   tap? <text>       as tap <text>, but a view that never shows skips the step
+ *                     (a script shared by an app's panels, where only one has it)
  *   wait <text>       until a shown view has <text>
  *   sleep <ms>
  *   key <NAME>        a KeyEvent keycode name without KEYCODE_ (BACK, ENTER, TAB)
@@ -95,13 +97,19 @@ final class PanelScript {
     }
     if (delay < 0) {
       if (SystemClock.uptimeMillis() - stepStarted > timeout) {
-        android.util.Log.w(TAG, "Step " + (next + 1) + " \"" + step + "\" timed out");
+        if (!step.startsWith("tap? ")) {
+          android.util.Log.w(TAG, "Step " + (next + 1) + " \"" + step + "\" timed out");
+          return;
+        }
+        android.util.Log.i(TAG, "Step " + (next + 1) + " \"" + step + "\" skipped");
+        delay = 0;
+      } else {
+        main.postDelayed(this::poll, 100);
         return;
       }
-      main.postDelayed(this::poll, 100);
-      return;
+    } else {
+      android.util.Log.i(TAG, "Step " + (next + 1) + " \"" + step + "\" done");
     }
-    android.util.Log.i(TAG, "Step " + (next + 1) + " \"" + step + "\" done");
     ++next;
     stepStarted = SystemClock.uptimeMillis();
     main.postDelayed(this::poll, Math.max(delay, 50));
@@ -113,7 +121,7 @@ final class PanelScript {
     String verb = space < 0 ? step : step.substring(0, space);
     String argument = space < 0 ? "" : step.substring(space + 1).strip();
     switch (verb) {
-      case "tap" -> {
+      case "tap", "tap?" -> {
         String[] parts = argument.split(" ");
         float[] point;
         if (parts.length == 2 && parts[0].matches("-?\\d+(\\.\\d+)?") && parts[1].matches("-?\\d+(\\.\\d+)?")) {

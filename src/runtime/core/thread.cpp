@@ -242,7 +242,7 @@ void GuestThread::detach_from_current_host_thread() {
     current_thread = resources.at(this).previous;
     Dynarmic::SetCompileMarker(current_thread ? &current_thread->jit_compiling : nullptr);
     if (cpu_) retired_hints = cpu_->detach_jit_hints();
-    cpu_.reset();
+    cpu_backend().retire_cpu(std::move(cpu_));
     if (mutex_owner_index_) {
       mutex_owner_indices.reset(mutex_owner_index_);
       mutex_owner_index_ = 0;

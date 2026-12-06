@@ -3416,3 +3416,36 @@ msgstr "Essai gratuit terminé"
 #, python-brace-format
 msgid "Free trial · {0} min left"
 msgstr "Essai gratuit · {0} min restantes"
+
+msgid "Venture downloads and installs it, then restarts. Your games and saves stay."
+msgstr "Venture la télécharge, l'installe, puis redémarre. Vos jeux et sauvegardes restent."
+
+msgid "The update names a file outside Venture's folder."
+msgstr "La mise à jour désigne un fichier hors du dossier de Venture."
+
+msgid "Could not write {0}."
+msgstr "Impossible d'écrire {0}."
+
+msgid "Could not write {0}. Is the disk full?"
+msgstr "Impossible d'écrire {0}. Le disque est-il plein ?"
+
+msgid "The update is not a Venture release."
+msgstr "La mise à jour n'est pas une version de Venture."
+
+msgid "Downloading… {0}%"
+msgstr "Téléchargement… {0} %"
+
+msgid "Downloading…"
+msgstr "Téléchargement…"
+
+msgid "Updating to Venture {0}"
+msgstr "Mise à jour vers Venture {0}"
+
+msgid "Venture restarts when the update is installed. Your games and saves stay."
+msgstr "Venture redémarre une fois la mise à jour installée. Vos jeux et sauvegardes restent."
+
+msgid "Installing…"
+msgstr "Installation…"
+
+msgid "Uploading…"
+msgstr "Envoi…"

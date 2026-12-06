@@ -356,6 +356,9 @@ void submit(CallContext &ctx) {
       storage[i] = layer<abi32::Projection, abi::Projection>(p);
       break;
     case 3:
+    // OVRPlugin's quad (17) has the cylinder layout (layers.cpp): UE4's stereo
+    // layers, such as Relic Seeker's cursor and menus.
+    case 17:
       storage[i] = layer<abi32::Cylinder, abi::Cylinder>(p);
       break;
     case 4:
@@ -396,6 +399,21 @@ void legacy_submit(CallContext &ctx) {
     return;
   }
   auto w = load<abi32::LegacyFrame>(ctx.x(1));
+  // OVRPlugin's VrApi 1.13 path (Darknet, Land's End, Space Time) passes a type 0x10000001
+  // record whose second word points to the ovrFrameParms; it lies just before the record.
+  if ((w.layer_count < 0 || w.layer_count > 4) && std::uint32_t(w.type) == 0x10000001u) {
+    if (const auto inner = load<std::uint32_t>(ctx.x(1) + 4)) {
+      const auto frame = load<abi32::LegacyFrame>(inner);
+      if (frame.layer_count >= 0 && frame.layer_count <= 4) {
+        static std::once_flag followed;
+        std::call_once(followed, [&] {
+          log::info("vrapi", "SubmitFrame: A32 frame type {:#x} at {:#x} refers to its ovrFrameParms at {:#x}",
+                    std::uint32_t(w.type), std::uint32_t(ctx.x(1)), inner);
+        });
+        w = frame;
+      }
+    }
+  }
   abi::LegacyFrame n{};
   n.type = w.type;
   n.layer_count = w.layer_count;
@@ -407,7 +425,8 @@ void legacy_submit(CallContext &ctx) {
   n.reserved1 = w.reserved1;
   n.performance = w.performance;
   n.java = java(w.java);
-  if (w.layer_count < 0 || w.layer_count > 4) {
+  const bool bad_count = w.layer_count < 0 || w.layer_count > 4;
+  if (bad_count || w.type != 3) {
     // The words a report needs to place the game's ovrFrameParms layout (type, the count's slot, the tail).
     static std::once_flag described;
     std::call_once(described, [&] {
@@ -424,8 +443,10 @@ void legacy_submit(CallContext &ctx) {
                 std::uint64_t(lr - (caller ? caller->load_bias : 0)),
                 words(0, 0x80), words(0x6a0, 0x6f0), words(0x720, 0x760));
     });
-    log::warn("vrapi", "SubmitFrame: invalid A32 layer count");
-    return;
+    if (bad_count) {
+      log::warn("vrapi", "SubmitFrame: invalid A32 layer count");
+      return;
+    }
   }
   for (int i = 0; i < w.layer_count; ++i) {
     auto &d = n.layers[i];

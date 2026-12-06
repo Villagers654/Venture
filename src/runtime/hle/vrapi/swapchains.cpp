@@ -58,6 +58,7 @@ XrResult destroy_host_chains() {
   return XR_SUCCESS;
 }
 namespace {
+bool fit_ring_to_texture(Ring &ring, std::uint32_t handle);
 XrResult apply_gles_sampler(const Ring &ring, const TextureSamplerState &s) {
 #if defined(VENTURE_XR_HAS_ANGLE)
   // VrApi.h also updates the application's GLES textures. The Vulkan-only
@@ -84,9 +85,16 @@ XrResult apply_gles_sampler(const Ring &ring, const TextureSamplerState &s) {
     });
   }
   constexpr GLint wraps[]{GL_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER_EXT};
-  const GLenum target = ring.desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+  // A cube ring is a cube map (Unity's Gear VR integration makes a 1x1 one): binding it
+  // to GL_TEXTURE_2D fails, and the chain with it.
+  const GLenum target = ring.desc.face_count == 6 ? GL_TEXTURE_CUBE_MAP
+                        : ring.desc.layers > 1   ? GL_TEXTURE_2D_ARRAY
+                                                 : GL_TEXTURE_2D;
   GLint previous = 0;
-  get(target == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_2D_ARRAY, &previous);
+  get(target == GL_TEXTURE_2D         ? GL_TEXTURE_BINDING_2D
+      : target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_BINDING_CUBE_MAP
+                                      : GL_TEXTURE_BINDING_2D_ARRAY,
+      &previous);
   const bool anisotropy = gfx::has_extension(extensions, "GL_EXT_texture_filter_anisotropic");
   GLfloat max_anisotropy = 1;
   if (anisotropy)
@@ -271,6 +279,10 @@ struct Submission {
       copy_desc.host_height = h.height;
     }
     const auto fence_key = std::make_pair(token, slot);
+    if (ring.converted[slot] && !xr_images()->blit_texture(ring.converted[slot], ring.textures[slot], ring.desc)) {
+      copied = XR_ERROR_RUNTIME_FAILURE;
+      return XR_SUCCESS;
+    }
     if (fences && fences->contains(fence_key)) {
       // Consume all producers, then transfer this slot only once.
       for (auto completion : fences->at(fence_key)) {
@@ -339,7 +351,18 @@ struct Submission {
         !std::isfinite(rect.height) || rect.x < 0 || rect.y < 0 || rect.width <= 0 ||
         rect.height <= 0 || rect.x + rect.width > 1.00001f || rect.y + rect.height > 1.00001f)
       return XR_ERROR_SWAPCHAIN_RECT_INVALID;
-    if (!ring.present.width) ring.present = presentation_size(ring, rect, projection);
+    if (!ring.present.width) {
+      // A texture handed over before it had storage is sized only now (Cerevrum's 1024x1024 RGBA8
+      // eye textures in a 1x1 sRGB ring): the ring takes its size before reaching the host.
+      if (state().init.graphics_api != vulkan_api)
+        for (std::size_t i = 0; i < ring.textures.size(); ++i)
+          if (ring.adopted[i] && !xr_images()->owns_texture(ring.textures[i], ring.desc)) {
+            std::unique_lock queue(gfx::gpu_device().queue_lock);
+            fit_ring_to_texture(ring, ring.textures[i]);
+            break;
+          }
+      ring.present = presentation_size(ring, rect, projection);
+    }
     // A slot shown with both row orders needs one host chain for each.
     const auto chain = Ring::host_chain(slot, bottom_up);
     auto r = ensure_host_chain(ring, chain);
@@ -461,6 +484,56 @@ void forget_adopted(std::uint32_t texture, const Ring *ring, int slot) {
         return;
   xr_images()->forget_textures(std::span(&texture, 1));
 }
+// VrApi takes a texture of any size and format in SetTextureSwapChainHandle: Unity's Gear VR
+// integration (VrApi 1.0) creates 1x1 rings and hands over its eye textures, which Unity 5.4
+// makes RGBA8 for an sRGB ring (Cerevrum). Before the ring reaches the host, it takes the
+// texture's size and format: its own slots are made again, and the application's textures in
+// other slots are adopted again at the new size. The caller holds the GPU queue lock.
+bool fit_ring_to_texture(Ring &ring, std::uint32_t handle) {
+  if (ring.present.width ||
+      std::any_of(ring.host.begin(), ring.host.end(), [](const HostChain &h) { return h.handle != XR_NULL_HANDLE; }))
+    return false;
+  std::uint32_t width = 0, height = 0;
+  std::int64_t gl_format = 0;
+  if (!xr_images()->texture_size(handle, ring.desc, width, height, gl_format)) return false;
+  auto vk_format = hle::openxr::gl_to_vk(gl_format);
+  // A format no host image takes is converted into an RGBA8 ring by a blit each frame.
+  if (vk_format == VK_FORMAT_UNDEFINED && xr_images()->blit_format(gl_format)) {
+    gl_format = 0x8058;  // GL_RGBA8
+    vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+  }
+  if (vk_format == VK_FORMAT_UNDEFINED ||
+      (width == ring.desc.width && height == ring.desc.height && gl_format == ring.desc.gl_format))
+    return false;
+  auto desc = ring.desc;
+  desc.width = width;
+  desc.height = height;
+  desc.mip_count = 1;
+  desc.gl_format = gl_format;
+  desc.vk_format = vk_format;
+  std::vector<std::uint32_t> fresh(ring.textures.size());
+  if (XR_FAILED(xr_images()->create_ring(desc, fresh))) return false;
+  log::info("vrapi", "Swap chain {}x{} {:#x} takes the size and format of the application's texture: {}x{} {:#x}",
+            ring.desc.width, ring.desc.height, ring.desc.gl_format, width, height, gl_format);
+  for (std::size_t i = 0; i < ring.textures.size(); ++i) {
+    if (ring.owned[i]) {
+      xr_images()->destroy_ring(std::span(&ring.textures[i], 1));
+      ring.textures[i] = std::exchange(fresh[i], 0u);
+    } else if (ring.adopted[i]) {
+      forget_adopted(ring.textures[i], &ring, std::int32_t(i));
+      if (!xr_images()->adopt_texture(ring.textures[i], desc)) {
+        ring.textures[i] = std::exchange(fresh[i], 0u);
+        ring.owned[i] = true;
+        ring.adopted[i] = false;
+      }
+    }
+  }
+  std::erase(fresh, 0u);
+  xr_images()->destroy_ring(fresh);
+  ring.desc = desc;
+  apply_gles_sampler(ring, ring.sampler);
+  return true;
+}
 } // namespace
 namespace guest {
 TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
@@ -494,6 +567,7 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
   ring->textures.resize(ci->count);
   ring->owned.assign(ci->count, true);
   ring->adopted.assign(ci->count, false);
+  ring->converted.assign(ci->count, 0);
   ring->host.resize(4 * std::size_t(ci->count));  // Ring::host_chain
   std::unique_lock queue(gfx::gpu_device().queue_lock, std::defer_lock);
   if (state().init.graphics_api != vulkan_api) queue.lock();
@@ -588,7 +662,7 @@ void vrapi_SetTextureSwapChainHandle(TextureSwapChain *token, std::int32_t index
     return;
   }
   auto &ring = *it->second;
-  if (ring.textures[index] == handle)
+  if (ring.textures[index] == handle || ring.converted[index] == handle)
     return;
   // Texture 0 takes the slot's image away (Unity's Gear VR integration clears the slots it does not
   // draw): the slot keeps its own image, which nothing draws into.
@@ -601,50 +675,29 @@ void vrapi_SetTextureSwapChainHandle(TextureSwapChain *token, std::int32_t index
   for (const auto &[other_token, other] : state().rings)
     for (std::size_t i = 0; i < other->textures.size(); ++i)
       ring_texture = ring_texture || (other->owned[i] && other->textures[i] == handle);
-  // VrApi takes a texture of any size and format here: Unity's Gear VR integration (VrApi 1.0)
-  // creates 1x1 rings and hands over its 1024x1024 eye textures, which Unity 5.4 makes RGBA8 for
-  // an sRGB ring (Cerevrum). Before the ring reaches the host, it takes the texture's size and
-  // format; its own slots are made again to match.
-  if (!ring_texture && !xr_images()->owns_texture(handle, ring.desc) && !ring.present.width &&
-      std::none_of(ring.host.begin(), ring.host.end(), [](const HostChain &h) { return h.handle != XR_NULL_HANDLE; })) {
-    std::uint32_t width = 0, height = 0;
-    std::int64_t gl_format = 0;
-    const bool sized = xr_images()->texture_size(handle, ring.desc, width, height, gl_format);
-    const auto vk_format = sized ? hle::openxr::gl_to_vk(gl_format) : VK_FORMAT_UNDEFINED;
-    if (sized && vk_format != VK_FORMAT_UNDEFINED &&
-        (width != ring.desc.width || height != ring.desc.height || gl_format != ring.desc.gl_format)) {
-      auto desc = ring.desc;
-      desc.width = width;
-      desc.height = height;
-      desc.mip_count = 1;
-      desc.gl_format = gl_format;
-      desc.vk_format = vk_format;
-      std::vector<std::uint32_t> fresh(ring.textures.size());
-      if (XR_SUCCEEDED(xr_images()->create_ring(desc, fresh))) {
-        log::info("vrapi", "Swap chain {}x{} {:#x} takes the size and format of the application's texture: {}x{} {:#x}",
-                  ring.desc.width, ring.desc.height, ring.desc.gl_format, width, height, gl_format);
-        for (std::size_t i = 0; i < ring.textures.size(); ++i) {
-          if (ring.owned[i]) {
-            xr_images()->destroy_ring(std::span(&ring.textures[i], 1));
-            ring.textures[i] = fresh[i];
-            fresh[i] = 0;
-          } else if (ring.adopted[i]) {
-            forget_adopted(ring.textures[i], &ring, std::int32_t(i));
-            ring.textures[i] = fresh[i];
-            ring.owned[i] = true;
-            ring.adopted[i] = false;
-            fresh[i] = 0;
-          }
-        }
-        std::erase(fresh, 0u);
-        xr_images()->destroy_ring(fresh);
-        ring.desc = desc;
-        apply_gles_sampler(ring, ring.sampler);
-      }
-    }
-  }
+  if (!ring_texture && !xr_images()->owns_texture(handle, ring.desc))
+    fit_ring_to_texture(ring, handle);
   const bool adopted = !ring_texture && (xr_images()->owns_texture(handle, ring.desc) ||
                                          xr_images()->adopt_texture(handle, ring.desc));
+  if (!adopted && !ring_texture && xr_images()->can_blit(handle, ring.desc)) {
+    // The slot keeps (or gets back) a ring texture of its own, converted into each frame.
+    if (!ring.owned[index]) {
+      std::uint32_t own = 0;
+      if (XR_FAILED(xr_images()->create_ring(ring.desc, std::span(&own, 1)))) {
+        failure("SetTextureSwapChainHandle converted texture", invalid);
+        return;
+      }
+      if (ring.adopted[index]) forget_adopted(ring.textures[index], &ring, index);
+      ring.textures[index] = own;
+      ring.owned[index] = true;
+      ring.adopted[index] = false;
+      apply_gles_sampler(ring, ring.sampler);
+    }
+    ring.converted[index] = handle;
+    static std::once_flag logged;
+    std::call_once(logged, [] { log::info("vrapi", "Application textures in a format no host image takes are converted to RGBA8 each frame"); });
+    return;
+  }
   if (!adopted && !(ring_texture && xr_images()->owns_texture(handle, ring.desc))) {
     failure(ring_texture ? "SetTextureSwapChainHandle ring texture" : "SetTextureSwapChainHandle texture", invalid);
     return;
@@ -656,6 +709,7 @@ void vrapi_SetTextureSwapChainHandle(TextureSwapChain *token, std::int32_t index
   ring.textures[index] = handle;
   ring.owned[index] = false;
   ring.adopted[index] = adopted;
+  ring.converted[index] = 0;
 }
 std::int32_t vrapi_GetTextureSwapChainSamplerState(TextureSwapChain *token,
                                                  TextureSamplerState *out) {

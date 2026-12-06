@@ -953,6 +953,7 @@ bool A64EmitX64::NZCVDeadAt(u64 pc, size_t& budget, size_t depth, std::vector<bo
         const auto word = conf.callbacks->MemoryReadCode(pc);
         if (!word)
             return false;
+        code_reads.emplace_back(pc, *word);
         const u32 i = *word;
         switch (ClassifyNZCV(i)) {
         case NZCVUse::Overwrite:

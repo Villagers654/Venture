@@ -24,6 +24,10 @@ State &state() {
   return s;
 }
 bool valid(Mobile *m) { return m && m == state().mobile && session().owner == SessionOwner::vrapi; }
+bool gear_vr_era() {
+  const auto &init = state().init;
+  return state().initialized && (init.major == 0 || init.minor < 16);
+}
 void failure(const char *operation, std::int32_t error) {
   log::warn("vrapi", "{} failed: {}", operation, error);
 }

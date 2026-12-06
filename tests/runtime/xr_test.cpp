@@ -1348,13 +1348,6 @@ TEST_CASE("XR spatial entities work in process as a Quest without a room setup")
   query.filter = reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&by_uuid);
   CHECK(run_query().empty());
 
-  // Scene capture completes without a room.
-  XrSceneCaptureRequestInfoFB capture{XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB, nullptr, 0, nullptr};
-  REQUIRE(xg::xrRequestSceneCaptureFB(session, &capture, &request) == XR_SUCCESS);
-  auto captured = as_event<XrEventDataSceneCaptureCompleteFB>(next_event(instance));
-  CHECK(captured.type == XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB);
-  CHECK(captured.requestId == request);
-  CHECK(XR_FAILED(captured.result));
 
   // Destroying the anchor space ends it as an anchor; the extension gates its functions.
   REQUIRE(xg::xrDestroySpace(anchor) == XR_SUCCESS);
@@ -1368,6 +1361,254 @@ TEST_CASE("XR spatial entities work in process as a Quest without a room setup")
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
   ox::state().saved_anchors.clear();
+  venture::xr::install_xr_images(nullptr);
+}
+
+TEST_CASE("XR scene capture sets up a room around the play area that queries and discovery find") {
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char* const extensions[]{"XR_KHR_opengl_es_enable", "XR_FB_spatial_entity", "XR_FB_spatial_entity_query",
+                                 "XR_FB_spatial_entity_container", "XR_FB_scene", "XR_FB_scene_capture",
+                                 "XR_META_spatial_entity_discovery"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = extensions;
+  create.enabledExtensionCount = std::uint32_t(std::size(extensions));
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  XrSystemSpaceDiscoveryPropertiesMETA discovery{XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META};
+  XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES, &discovery};
+  REQUIRE(xg::xrGetSystemProperties(instance, venture::xr::host_xr().system, &properties) == XR_SUCCESS);
+  CHECK(discovery.supportsSpaceDiscovery == XR_TRUE);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrReferenceSpaceCreateInfo ri{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_STAGE,
+                                {{0, 0, 0, 1}, {0, 0, 0}}};
+  XrSpace stage{};
+  REQUIRE(xg::xrCreateReferenceSpace(session, &ri, &stage) == XR_SUCCESS);
+  const XrTime time = 1'000'000;
+  XrSpaceFilterComponentMETA by_room{XR_TYPE_SPACE_FILTER_COMPONENT_META, nullptr,
+                                     XR_SPACE_COMPONENT_TYPE_ROOM_LAYOUT_FB};
+  const XrSpaceFilterBaseHeaderMETA* room_filter[]{reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_room)};
+  const auto discover = [&](std::uint32_t count, const XrSpaceFilterBaseHeaderMETA* const* filters) {
+    XrSpaceDiscoveryInfoMETA info{XR_TYPE_SPACE_DISCOVERY_INFO_META, nullptr, count, filters};
+    XrAsyncRequestIdFB id{};
+    REQUIRE(xg::xrDiscoverSpacesMETA(session, &info, &id) == XR_SUCCESS);
+    auto available = as_event<XrEventDataSpaceDiscoveryResultsAvailableMETA>(next_event(instance));
+    CHECK(available.type == XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META);
+    CHECK(available.requestId == id);
+    auto complete = as_event<XrEventDataSpaceDiscoveryCompleteMETA>(next_event(instance));
+    CHECK(complete.type == XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META);
+    CHECK(complete.result == XR_SUCCESS);
+    XrSpaceDiscoveryResultsMETA results{XR_TYPE_SPACE_DISCOVERY_RESULTS_META};
+    REQUIRE(xg::xrRetrieveSpaceDiscoveryResultsMETA(session, id, &results) == XR_SUCCESS);
+    std::vector<XrSpaceDiscoveryResultMETA> list(results.resultCountOutput);
+    results.resultCapacityInput = std::uint32_t(list.size());
+    results.results = list.data();
+    if (!list.empty()) REQUIRE(xg::xrRetrieveSpaceDiscoveryResultsMETA(session, id, &results) == XR_SUCCESS);
+    return list;
+  };
+
+  // No room before a capture.
+  CHECK(discover(1, room_filter).empty());
+  XrSceneCaptureRequestInfoFB capture{XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB, nullptr, 0, nullptr};
+  XrAsyncRequestIdFB request{};
+  REQUIRE(xg::xrRequestSceneCaptureFB(session, &capture, &request) == XR_SUCCESS);
+  auto captured = as_event<XrEventDataSceneCaptureCompleteFB>(next_event(instance));
+  CHECK(captured.type == XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB);
+  CHECK(captured.requestId == request);
+  CHECK(captured.result == XR_SUCCESS);
+
+  // The room: a layout naming a floor, a ceiling and four walls, and a container holding all six.
+  const auto rooms = discover(1, room_filter);
+  REQUIRE(rooms.size() == 1);
+  const XrSpace room = rooms[0].space;
+  CHECK(discover(1, room_filter)[0].space == room);  // the same space each time
+  XrUuidEXT walls[4]{};
+  XrRoomLayoutFB layout{XR_TYPE_ROOM_LAYOUT_FB};
+  REQUIRE(xg::xrGetSpaceRoomLayoutFB(session, room, &layout) == XR_SUCCESS);
+  CHECK(layout.wallUuidCountOutput == 4);
+  layout.wallUuidCapacityInput = 4;
+  layout.wallUuids = walls;
+  REQUIRE(xg::xrGetSpaceRoomLayoutFB(session, room, &layout) == XR_SUCCESS);
+  XrUuidEXT children[6]{};
+  XrSpaceContainerFB container{XR_TYPE_SPACE_CONTAINER_FB, nullptr, 0, 0, nullptr};
+  REQUIRE(xg::xrGetSpaceContainerFB(session, room, &container) == XR_SUCCESS);
+  CHECK(container.uuidCountOutput == 6);
+  container.uuidCapacityInput = 6;
+  container.uuids = children;
+  REQUIRE(xg::xrGetSpaceContainerFB(session, room, &container) == XR_SUCCESS);
+  XrRect2Df rect{};
+  CHECK(xg::xrGetSpaceBoundingBox2DFB(session, room, &rect) == XR_ERROR_SPACE_COMPONENT_NOT_ENABLED_FB);
+
+  // The planes come back by UUID, through a query or discovery.
+  XrSpaceFilterUuidMETA by_uuid{XR_TYPE_SPACE_FILTER_UUID_META, nullptr, 6, children};
+  const XrSpaceFilterBaseHeaderMETA* uuid_filter[]{reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_uuid)};
+  CHECK(discover(1, uuid_filter).size() == 6);
+  CHECK(discover(0, nullptr).size() == 7);
+  XrSpaceUuidFilterInfoFB floor_filter{XR_TYPE_SPACE_UUID_FILTER_INFO_FB, nullptr, 1, &layout.floorUuid};
+  XrSpaceQueryInfoFB query{XR_TYPE_SPACE_QUERY_INFO_FB, nullptr, XR_SPACE_QUERY_ACTION_LOAD_FB, 8, 0,
+                           reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&floor_filter), nullptr};
+  REQUIRE(xg::xrQuerySpacesFB(session, reinterpret_cast<const XrSpaceQueryInfoBaseHeaderFB*>(&query), &request) ==
+          XR_SUCCESS);
+  CHECK(next_event(instance).type == XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB);
+  CHECK(next_event(instance).type == XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB);
+  XrSpaceQueryResultFB found[2]{};
+  XrSpaceQueryResultsFB results{XR_TYPE_SPACE_QUERY_RESULTS_FB, nullptr, 2, 0, found};
+  REQUIRE(xg::xrRetrieveSpaceQueryResultsFB(session, request, &results) == XR_SUCCESS);
+  REQUIRE(results.resultCountOutput == 1);
+  const XrSpace floor = found[0].space;
+
+  // The floor: on the stage floor, its +Z out of the room (down) as on a Quest, labeled, bounded by its outline.
+  XrSpaceLocation where{XR_TYPE_SPACE_LOCATION};
+  REQUIRE(xg::xrLocateSpace(floor, stage, time, &where) == XR_SUCCESS);
+  CHECK(where.pose.position.y == doctest::Approx(0));
+  const auto out = venture::xr::rotate(where.pose.orientation, {0, 0, 1});
+  CHECK(out.y == doctest::Approx(-1));
+  char label[16]{};
+  XrSemanticLabelsFB labels{XR_TYPE_SEMANTIC_LABELS_FB, nullptr, 0, 0, nullptr};
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, floor, &labels) == XR_SUCCESS);
+  // No counted null: OVRPlugin makes the string from the count (MRUK knows no "FLOOR ").
+  CHECK(labels.bufferCountOutput == 5);
+  labels.bufferCapacityInput = sizeof(label);
+  labels.buffer = label;
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, floor, &labels) == XR_SUCCESS);
+  CHECK(std::string(label, labels.bufferCountOutput) == "FLOOR");
+  CHECK(std::string(label) == "FLOOR");
+  char exact[5]{};
+  labels.bufferCapacityInput = sizeof(exact);
+  labels.buffer = exact;
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, floor, &labels) == XR_SUCCESS);
+  CHECK(std::string(exact, sizeof(exact)) == "FLOOR");
+  labels.buffer = label;
+  REQUIRE(xg::xrGetSpaceBoundingBox2DFB(session, floor, &rect) == XR_SUCCESS);
+  CHECK(rect.extent.width >= 1);
+  CHECK(rect.offset.x == doctest::Approx(-rect.extent.width / 2));
+  XrVector2f outline[4]{};
+  XrBoundary2DFB boundary{XR_TYPE_BOUNDARY_2D_FB, nullptr, 0, 0, nullptr};
+  REQUIRE(xg::xrGetSpaceBoundary2DFB(session, floor, &boundary) == XR_SUCCESS);
+  CHECK(boundary.vertexCountOutput == 4);
+  boundary.vertexCapacityInput = 4;
+  boundary.vertices = outline;
+  REQUIRE(xg::xrGetSpaceBoundary2DFB(session, floor, &boundary) == XR_SUCCESS);
+  CHECK(outline[2].x == doctest::Approx(rect.extent.width / 2));
+  std::uint32_t count = 0;
+  REQUIRE(xg::xrEnumerateSpaceSupportedComponentsFB(floor, 0, &count, nullptr) == XR_SUCCESS);
+  CHECK(count == 3);  // locatable, bounded 2D (with its outline), semantic labels
+  XrSpaceComponentStatusFB status{XR_TYPE_SPACE_COMPONENT_STATUS_FB};
+  REQUIRE(xg::xrGetSpaceComponentStatusFB(floor, XR_SPACE_COMPONENT_TYPE_BOUNDED_2D_FB, &status) == XR_SUCCESS);
+  CHECK(status.enabled == XR_TRUE);
+
+  // A wall stands on the floor at the room's edge, its +Z out of the room, labeled WALL_FACE.
+  XrSpaceFilterUuidMETA by_wall{XR_TYPE_SPACE_FILTER_UUID_META, nullptr, 1, &walls[0]};
+  const XrSpaceFilterBaseHeaderMETA* wall_filter[]{reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_wall)};
+  const auto wall_found = discover(1, wall_filter);
+  REQUIRE(wall_found.size() == 1);
+  const XrSpace wall = wall_found[0].space;
+  REQUIRE(xg::xrLocateSpace(wall, stage, time, &where) == XR_SUCCESS);
+  XrRect2Df wall_rect{};
+  REQUIRE(xg::xrGetSpaceBoundingBox2DFB(session, wall, &wall_rect) == XR_SUCCESS);
+  CHECK(wall_rect.extent.height == doctest::Approx(2.5f));
+  CHECK(where.pose.position.y == doctest::Approx(1.25f));
+  const auto outward = venture::xr::rotate(where.pose.orientation, {0, 0, 1});
+  CHECK(outward.x * where.pose.position.x + outward.z * where.pose.position.z > 0);
+  labels.bufferCapacityInput = sizeof(label);
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, wall, &labels) == XR_SUCCESS);
+  CHECK(std::string(label) == "WALL_FACE");
+  REQUIRE(xg::xrGetSpaceBoundary2DFB(session, wall, &boundary) == XR_SUCCESS);
+  CHECK(outline[2].y == doctest::Approx(1.25f));
+
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(ox::state().anchors.empty());
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  ox::state().room.clear();
+  venture::xr::install_xr_images(nullptr);
+}
+
+TEST_CASE("XR scene capture gives the room a global mesh: its box, facing in") {
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char* const extensions[]{"XR_KHR_opengl_es_enable", "XR_FB_spatial_entity", "XR_FB_spatial_entity_container",
+                                 "XR_FB_scene", "XR_FB_scene_capture", "XR_META_spatial_entity_discovery",
+                                 "XR_META_spatial_entity_mesh"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = extensions;
+  create.enabledExtensionCount = std::uint32_t(std::size(extensions));
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrSceneCaptureRequestInfoFB capture{XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB, nullptr, 0, nullptr};
+  XrAsyncRequestIdFB request{};
+  REQUIRE(xg::xrRequestSceneCaptureFB(session, &capture, &request) == XR_SUCCESS);
+  CHECK(as_event<XrEventDataSceneCaptureCompleteFB>(next_event(instance)).result == XR_SUCCESS);
+  // Discovery by the mesh component finds the one global mesh.
+  XrSpaceFilterComponentMETA by_mesh{XR_TYPE_SPACE_FILTER_COMPONENT_META, nullptr,
+                                     XR_SPACE_COMPONENT_TYPE_TRIANGLE_MESH_META};
+  const XrSpaceFilterBaseHeaderMETA* filters[]{reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_mesh)};
+  XrSpaceDiscoveryInfoMETA info{XR_TYPE_SPACE_DISCOVERY_INFO_META, nullptr, 1, filters};
+  REQUIRE(xg::xrDiscoverSpacesMETA(session, &info, &request) == XR_SUCCESS);
+  next_event(instance);
+  next_event(instance);
+  XrSpaceDiscoveryResultMETA found[2]{};
+  XrSpaceDiscoveryResultsMETA results{XR_TYPE_SPACE_DISCOVERY_RESULTS_META, nullptr, 2, 0, found};
+  REQUIRE(xg::xrRetrieveSpaceDiscoveryResultsMETA(session, request, &results) == XR_SUCCESS);
+  REQUIRE(results.resultCountOutput == 1);
+  const XrSpace mesh = found[0].space;
+  char label[16]{};
+  XrSemanticLabelsFB labels{XR_TYPE_SEMANTIC_LABELS_FB, nullptr, sizeof(label), 0, label};
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, mesh, &labels) == XR_SUCCESS);
+  CHECK(std::string(label, labels.bufferCountOutput) == "GLOBAL_MESH");
+  XrSpaceTriangleMeshGetInfoMETA get{XR_TYPE_SPACE_TRIANGLE_MESH_GET_INFO_META};
+  XrSpaceTriangleMeshMETA out{XR_TYPE_SPACE_TRIANGLE_MESH_META};
+  REQUIRE(xg::xrGetSpaceTriangleMeshMETA(mesh, &get, &out) == XR_SUCCESS);
+  REQUIRE(out.vertexCountOutput == 8);
+  REQUIRE(out.indexCountOutput == 36);
+  std::vector<XrVector3f> vertices(8);
+  std::vector<std::uint32_t> indices(36);
+  out.vertexCapacityInput = 8;
+  out.vertices = vertices.data();
+  out.indexCapacityInput = 35;
+  out.indices = indices.data();
+  CHECK(xg::xrGetSpaceTriangleMeshMETA(mesh, &get, &out) == XR_ERROR_SIZE_INSUFFICIENT);
+  out.indexCapacityInput = 36;
+  REQUIRE(xg::xrGetSpaceTriangleMeshMETA(mesh, &get, &out) == XR_SUCCESS);
+  // The mock's 2 x 2 m play area, 2.5 m high, from the floor up.
+  float top = 0;
+  for (const auto& v : vertices) {
+    CHECK(std::abs(v.x) == doctest::Approx(1));
+    CHECK(std::abs(v.z) == doctest::Approx(1));
+    top = std::max(top, v.y);
+  }
+  CHECK(top == doctest::Approx(2.5f));
+  // Every triangle counterclockwise seen from the room's centre.
+  for (std::size_t i = 0; i < indices.size(); i += 3) {
+    const auto &a = vertices[indices[i]], &b = vertices[indices[i + 1]], &c = vertices[indices[i + 2]];
+    const XrVector3f u{b.x - a.x, b.y - a.y, b.z - a.z}, v{c.x - a.x, c.y - a.y, c.z - a.z};
+    const XrVector3f n{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+    CHECK(n.x * -a.x + n.y * (1.25f - a.y) + n.z * -a.z > 0);
+  }
+  // The room's container holds the mesh beside the six planes; a plane has no mesh.
+  XrSpaceContainerFB container{XR_TYPE_SPACE_CONTAINER_FB, nullptr, 0, 0, nullptr};
+  XrSpaceFilterComponentMETA by_room{XR_TYPE_SPACE_FILTER_COMPONENT_META, nullptr,
+                                     XR_SPACE_COMPONENT_TYPE_ROOM_LAYOUT_FB};
+  filters[0] = reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_room);
+  REQUIRE(xg::xrDiscoverSpacesMETA(session, &info, &request) == XR_SUCCESS);
+  next_event(instance);
+  next_event(instance);
+  results.resultCapacityInput = 2;
+  REQUIRE(xg::xrRetrieveSpaceDiscoveryResultsMETA(session, request, &results) == XR_SUCCESS);
+  REQUIRE(results.resultCountOutput == 1);
+  REQUIRE(xg::xrGetSpaceContainerFB(session, found[0].space, &container) == XR_SUCCESS);
+  CHECK(container.uuidCountOutput == 7);
+  CHECK(xg::xrGetSpaceTriangleMeshMETA(found[0].space, &get, &out) == XR_ERROR_SPACE_COMPONENT_NOT_ENABLED_FB);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  ox::state().room.clear();
   venture::xr::install_xr_images(nullptr);
 }
 
@@ -2029,6 +2270,30 @@ TEST_CASE("XR GLES subimage rects reach the host in the bridged image's row orde
     CHECK(host[1].imageRect.extent.height == 23);
     CHECK(views[1].subImage.imageRect.extent.width == 30);
   }
+  // Unity's OVRPlugin with a swapchain narrower than its eye starts the right
+  // eye's rect left of the image (Hell Horde: x=-32): clipped on that side too.
+  views[1].subImage.imageRect = {{-3, 0}, {20, 24}};
+  {
+    XrFrameState timing{XR_TYPE_FRAME_STATE};
+    REQUIRE(xg::xrWaitFrame(session, nullptr, &timing) == XR_SUCCESS);
+    REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+    for (auto chain : {eyes, overlay}) {
+      std::uint32_t index{};
+      REQUIRE(xg::xrAcquireSwapchainImage(chain, nullptr, &index) == XR_SUCCESS);
+      XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+      REQUIRE(xg::xrWaitSwapchainImage(chain, &wait) == XR_SUCCESS);
+      REQUIRE(xg::xrReleaseSwapchainImage(chain, nullptr) == XR_SUCCESS);
+    }
+    XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, timing.predictedDisplayTime,
+                       XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 3, layers};
+    REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+    XrSwapchainSubImage host[5]{};
+    REQUIRE(ventureMockXrLastSubImages(host, 5) == 4);
+    CHECK(host[1].imageRect.offset.x == 0);
+    CHECK(host[1].imageRect.offset.y == 0);
+    CHECK(host[1].imageRect.extent.width == 17);
+    CHECK(host[1].imageRect.extent.height == 24);
+  }
   REQUIRE(xg::xrRequestExitSession(session) == XR_SUCCESS);
   poll();
   CHECK(xg::xrEndSession(session) == XR_SUCCESS);
@@ -2685,6 +2950,84 @@ TEST_CASE("XR leaves out the smallest layers when the host takes fewer than the 
   CHECK(xg::xrDestroySpace(space) == XR_SUCCESS);
   CHECK(xg::xrDestroySwapchain(overlay) == XR_SUCCESS);
   CHECK(xg::xrDestroySwapchain(eyes) == XR_SUCCESS);
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  venture::xr::install_xr_images(nullptr);
+}
+
+TEST_CASE("XR moves a later quad on an earlier quad's plane toward the viewer") {
+  // CitraVR puts its bottom screen on its panel's plane; SteamVR's overlays dithered them together.
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char* extensions[]{"XR_KHR_opengl_es_enable"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = extensions;
+  create.enabledExtensionCount = 1;
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrReferenceSpaceCreateInfo space_info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr,
+      XR_REFERENCE_SPACE_TYPE_LOCAL, {{0, 0, 0, 1}, {0, 0, 0}}};
+  XrSpace space{};
+  REQUIRE(xg::xrCreateReferenceSpace(session, &space_info, &space) == XR_SUCCESS);
+  XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  info.format = 0x8058;  // GL_RGBA8
+  info.width = 16;
+  info.height = 8;
+  info.arraySize = info.sampleCount = info.mipCount = info.faceCount = 1;
+  info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+  XrSwapchain chain{};
+  REQUIRE(xg::xrCreateSwapchain(session, &info, &chain) == XR_SUCCESS);
+  auto poll = [&] {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xg::xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  };
+  poll();
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  REQUIRE(xg::xrBeginSession(session, &begin) == XR_SUCCESS);
+  poll();
+  // Tilted back like CitraVR's panel; the screen on the same plane, the third quad elsewhere.
+  const XrPosef tilted{{-0.38268343f, 0, 0, 0.92387953f}, {0, -0.75f, -1.5f}};
+  XrCompositionLayerQuad panel{XR_TYPE_COMPOSITION_LAYER_QUAD, nullptr, 0, space, XR_EYE_VISIBILITY_BOTH,
+      {chain, {{0, 0}, {16, 8}}, 0}, tilted, {1.09f, 0.67f}};
+  XrCompositionLayerQuad screen = panel;
+  screen.size = {0.75f, 0.56f};
+  XrCompositionLayerQuad apart = panel;
+  apart.pose.position = {0, 0, -2};
+  const XrCompositionLayerBaseHeader* layers[]{reinterpret_cast<const XrCompositionLayerBaseHeader*>(&panel),
+                                               reinterpret_cast<const XrCompositionLayerBaseHeader*>(&screen),
+                                               reinterpret_cast<const XrCompositionLayerBaseHeader*>(&apart)};
+  XrFrameState timing{XR_TYPE_FRAME_STATE};
+  REQUIRE(xg::xrWaitFrame(session, nullptr, &timing) == XR_SUCCESS);
+  REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+  std::uint32_t index{};
+  REQUIRE(xg::xrAcquireSwapchainImage(chain, nullptr, &index) == XR_SUCCESS);
+  XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+  REQUIRE(xg::xrWaitSwapchainImage(chain, &wait) == XR_SUCCESS);
+  REQUIRE(xg::xrReleaseSwapchainImage(chain, nullptr) == XR_SUCCESS);
+  XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, timing.predictedDisplayTime,
+                     XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 3, layers};
+  CHECK(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+  XrCompositionLayerQuad host[3]{};
+  REQUIRE(ventureMockXrLastQuads(host, 3) == 3);
+  // The panel stays; the screen is 1 mm in front of it, along the panel's normal (0, 0.71, 0.71).
+  CHECK(host[0].pose.position.y == doctest::Approx(-0.75f));
+  CHECK(host[0].pose.position.z == doctest::Approx(-1.5f));
+  CHECK(host[1].pose.position.y == doctest::Approx(-0.75f + 0.000707f).epsilon(1e-5));
+  CHECK(host[1].pose.position.z == doctest::Approx(-1.5f + 0.000707f).epsilon(1e-5));
+  CHECK(host[1].size.width == doctest::Approx(0.75f));
+  CHECK(host[2].pose.position.z == doctest::Approx(-2.f));
+  // The game's own layer is left as it was.
+  CHECK(screen.pose.position.z == -1.5f);
+  REQUIRE(xg::xrRequestExitSession(session) == XR_SUCCESS);
+  poll();
+  CHECK(xg::xrEndSession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroySpace(space) == XR_SUCCESS);
+  CHECK(xg::xrDestroySwapchain(chain) == XR_SUCCESS);
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
   venture::xr::install_xr_images(nullptr);

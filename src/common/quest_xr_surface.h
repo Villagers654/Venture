@@ -59,13 +59,18 @@ inline constexpr std::array kExtensions{
     // Compositor filter hints: host copies omit the node (PresentationLayers drops
     // structures without metadata) and the host composites the full image.
     Extension{"XR_FB_composition_layer_settings", 1, Kind::emulated, Isa::a64},
-    // Answered as a Quest without a room setup (spatial.cpp): anchors work in
-    // process, saves last for the process, queries find no scene, capture fails.
+    // Answered as a Quest (spatial.cpp): anchors work in process, saves last for
+    // the process, and a scene capture sets up a room around the play area that
+    // queries and discovery then find.
     Extension{"XR_FB_spatial_entity", 3, Kind::emulated, Isa::a64},
     Extension{"XR_FB_spatial_entity_query", 1, Kind::emulated, Isa::a64},
     Extension{"XR_FB_spatial_entity_storage", 1, Kind::emulated, Isa::a64},
+    Extension{"XR_FB_spatial_entity_container", 2, Kind::emulated, Isa::a64},
     Extension{"XR_FB_scene", 4, Kind::emulated, Isa::a64},
     Extension{"XR_FB_scene_capture", 1, Kind::emulated, Isa::a64},
+    Extension{"XR_META_spatial_entity_discovery", 1, Kind::emulated, Isa::a64},
+    // The room's global mesh: its box, floor, walls and ceiling.
+    Extension{"XR_META_spatial_entity_mesh", 1, Kind::emulated, Isa::a64},
     // Messengers and labels are accepted; messages go to the log (debug_utils.cpp).
     Extension{"XR_EXT_debug_utils", 5, Kind::emulated, Isa::a64},
 };

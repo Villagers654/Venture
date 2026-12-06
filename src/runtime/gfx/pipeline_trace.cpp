@@ -2,6 +2,7 @@
 #include "platform/cpu_affinity.h"
 #include "gfx/anisotropy.h"
 #include "gfx/foveation_vulkan.h"
+#include "gfx/multiview_resolve.h"
 #include "core/thread_lifetime.h"
 #include "gfx/spirv_precision.h"
 #include "common/environment.h"
@@ -982,6 +983,7 @@ PFN_vkVoidFunction angle_proc(std::string_view name, PFN_vkVoidFunction fn) {
     return reinterpret_cast<PFN_vkVoidFunction>(angle_create_sampler);
   }
   if (auto traced = pipeline_proc(name)) return traced;
+  if (auto resolve = multiview_resolve::proc(name)) return resolve;
   return foveation::proc(name);
 }
 std::atomic<PFN_vkGetDeviceProcAddr> device_loader{nullptr};

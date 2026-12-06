@@ -272,7 +272,7 @@ Model enqueue_result(std::string pool) {
            {"RecentMatchPercentage", 0u}, {"RequestHash", random_hex(32)}}};
 }
 Handler enqueue() {
-  return [](Platform& p, Provider&, const RequestArgs& args, std::stop_token) {
+  return [](Platform&, Provider&, const RequestArgs& args, std::stop_token) {
     const auto* pool = args.values.empty() ? nullptr : std::get_if<std::string>(&args.values[0]);
     return answer(enqueue_result(pool ? *pool : std::string{}));
   };

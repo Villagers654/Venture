@@ -39,6 +39,7 @@
 #include "core/thread_runtime.h"
 #include "core/wait.h"
 #include "gfx/foveation_vulkan.h"
+#include "gfx/multiview_resolve.h"
 #include "gfx/gpu_device.h"
 #include "gfx/pipeline_trace.h"
 #include "gfx/queue_sync.h"
@@ -1972,6 +1973,9 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
                                     foveated.host_copy,
                                     foveated.added && !foveated.density && rates_read_next_layer(physical, *out, *info),
                                     foveated.density);
+    gfx::multiview_resolve::register_device(*out, physical, loader(), device_instance(*out), gdpa,
+                                            std::span(info->pQueueCreateInfos, info->queueCreateInfoCount));
+    invalidate_layer_procedures();
     if (trace) log::info("vulkan-device", "Guest device queue configured");
     prepare_texture_device(*out);
     if (trace) log::info("vulkan-device", "Guest device textures prepared");
@@ -2001,10 +2005,12 @@ void release_device_resources(VkDevice device) {
   release_fault_markers(device);
   gfx::release_pipeline_device(device);
   gfx::foveation::release_device(device);
+  gfx::multiview_resolve::release_device(device);
   release_sync_fd_device(device);
   release_hardware_buffer_device(device);
   release_external_device(device);
   release_wsi_device(device);
+  release_window_exports(device);
   release_deferred_free_device(device);
   release_descriptor_fill_device(device);
   forget_queue_facades(device);
@@ -2579,6 +2585,8 @@ constexpr std::pair<Layer, PFN_vkVoidFunction (*)(std::string_view)> layer_chain
     {Layer::pipeline, gfx::pipeline_proc},
     {Layer::deferred_free, deferred_free_proc},
     {Layer::descriptor_fill, descriptor_fill_proc},
+    // Explicit resolves of multiview passes on drivers that resolve only view 0.
+    {Layer::multiview_resolve, gfx::multiview_resolve::proc},
     // Lowest: adds foveation's attachment to the host's render passes, after
     // every layer above has translated them, and calls the driver.
     {Layer::foveation, gfx::foveation::proc},

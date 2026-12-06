@@ -204,6 +204,8 @@ private:
     bool downloading = false;
     // An older release Android would refuse over this APK: offered by its page.
     bool android_downgrade = false;
+    // The installer updates without its pages and restarts Venture (a later release's).
+    bool unattended = true;
     std::shared_ptr<std::atomic<uint64_t>> done = std::make_shared<std::atomic<uint64_t>>(0),
                                            total = std::make_shared<std::atomic<uint64_t>>(0);
     std::string error;

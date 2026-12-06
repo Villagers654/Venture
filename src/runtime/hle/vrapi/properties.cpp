@@ -26,6 +26,14 @@ XrViewConfigurationView view() {
     return {XR_TYPE_VIEW_CONFIGURATION_VIEW};
   // Suggested eye texture sizes follow the Display settings (display_override.h).
   xr::apply_display_override(out, count);
+  // A Gear VR era app assumes a square eye (gear_vr_era()): it is told the
+  // longer side for both, the same pixels or more along each axis. With a
+  // non-square eye, Annie Amber divided its vertical frustum by the aspect
+  // twice and saw a wrong eye separation and stretched scenes.
+  if (gear_vr_era()) {
+    const auto side = std::max(out[0].recommendedImageRectWidth, out[0].recommendedImageRectHeight);
+    out[0].recommendedImageRectWidth = out[0].recommendedImageRectHeight = side;
+  }
   return out[0];
 }
 std::vector<float> rates() {
@@ -127,9 +135,15 @@ float vrapi_GetSystemPropertyFloat(const Java *, std::int32_t property) {
       // The symmetric frustum covering the eye's projection: a Quest 3 reports
       // 108 x 110 degrees for its -54/+40 by +44/-55 eye. A side's tangent is
       // (offset -+ 1) / scale, so the wider side is (1 + |offset|) / scale.
-      const float scale = property == 7 ? p.m[0][0] : p.m[1][1];
-      const float offset = property == 7 ? p.m[0][2] : p.m[1][2];
-      if (scale > 0) return 2 * std::atan((1 + std::abs(offset)) / scale) * 57.2957795f;
+      const auto degrees = [&](int axis) {
+        const float scale = p.m[axis][axis], offset = p.m[axis][2];
+        return scale > 0 ? 2 * std::atan((1 + std::abs(offset)) / scale) * 57.2957795f : 0.f;
+      };
+      // Gear VR and Go had one field of view for both axes, and apps of that
+      // era (gear_vr_era()) use either for both: report the wider for each.
+      const float x = degrees(0), y = degrees(1);
+      const float fov = gear_vr_era() ? std::max(x, y) : property == 7 ? x : y;
+      if (fov > 0) return fov;
     }
     // SUGGESTED_EYE_FOV_DEGREES is queried to construct cameras before
     // EnterVrMode (CryEngine's mobile plugin keeps it for the game camera).
@@ -138,8 +152,9 @@ float vrapi_GetSystemPropertyFloat(const Java *, std::int32_t property) {
     // creates a degenerate camera.
     if (const auto fov = venture::xr::remembered_eye_fov()) {
       const auto &f = (*fov)[0];
-      const float half = property == 7 ? std::max(std::abs(f.angleLeft), std::abs(f.angleRight))
-                                       : std::max(std::abs(f.angleUp), std::abs(f.angleDown));
+      const float x = std::max(std::abs(f.angleLeft), std::abs(f.angleRight));
+      const float y = std::max(std::abs(f.angleUp), std::abs(f.angleDown));
+      const float half = gear_vr_era() ? std::max(x, y) : property == 7 ? x : y;
       return 2 * half * 57.2957795f;
     }
     return 90.f;

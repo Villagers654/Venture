@@ -23,7 +23,8 @@ public final class AppMain {
   private static final java.util.concurrent.ConcurrentHashMap<Activity, Integer> quitStages =
       new java.util.concurrent.ConcurrentHashMap<>();
   // Bits: pause/stop returned, preferences barrier passed, final callback
-  // invoked (onDestroy, or onStop when a menu quit removes the task).
+  // invoked (onDestroy, or onStop when a menu quit removes the task). 8:
+  // preference writes quiet for a second; 16: no preference write unfinished.
   public static void quitStage(Activity activity, int stage) {
     if (!MENU_QUIT) return;
     quitStages.computeIfPresent(activity, (key, previous) -> previous | stage);
@@ -32,7 +33,8 @@ public final class AppMain {
     if (!MENU_QUIT || quitStages.isEmpty()) return 0;
     int common = 7;
     for (int stage : quitStages.values()) common &= stage;
-    return common | (XmlPreferences.writesQuiet() ? 8 : 0);
+    return common | (XmlPreferences.writesQuiet() ? 8 : 0)
+        | (android.app.QueuedWork.writesIdle() ? 16 : 0);
   }
   private static final java.util.concurrent.atomic.AtomicReference<Intent> pendingRelaunch =
       new java.util.concurrent.atomic.AtomicReference<>();

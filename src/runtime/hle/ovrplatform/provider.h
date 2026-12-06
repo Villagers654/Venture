@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -127,7 +128,10 @@ Error http_response_error(const HttpResponse&);  // never carries server text
 // Production is locked to Meta HTTPS; the separately named loopback factory is
 // for integration tests and cannot receive the real session by default.
 std::shared_ptr<HttpTransport> meta_http_transport();
-std::shared_ptr<HttpTransport> loopback_http_transport(std::uint16_t port);
+// Retries back off 1, 2, 4 and 8 units (250 ms against Meta). Loopback tests use a
+// short unit unless the backoff timing is what they check.
+std::shared_ptr<HttpTransport> loopback_http_transport(
+    std::uint16_t port, std::chrono::milliseconds backoff_unit = std::chrono::milliseconds(5));
 
 struct RequestArgs;
 class Provider {

@@ -1,15 +1,15 @@
 # Keeps the Actions cache (10 GB per repository; past it GitHub evicts the least recently used, main's
-# toolchains included) to what later runs can use. After every CI or release run:
+# toolchains included) to what later runs can use. CI and Release call it as their last job (workflow_run
+# only reads main's workflows, and main has the stable release's), so after every run:
 # - each ref keeps only its newest cache per kind (a key minus its hash or run id), so superseded
 #   compiler caches and dependency sources go;
 # - a tag's caches go at the first run after a day unused (another tag cannot read them; only
-#   main's are shared), and a pull request's once it is closed.
+#   main's are shared), and a pull request's once it is closed;
+# - anything unused for a week goes (a kind no workflow saves any more).
 name: Cache cleanup
 
 on:
-  workflow_run:
-    workflows: [CI, Release]
-    types: [completed]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -54,6 +54,9 @@ jobs:
               ref = c["ref"]
               if "/tags/" in ref and age(c) > 86400:
                   doomed[c["id"]] = (c, "tag scope unused for a day")
+                  continue
+              if age(c) > 7 * 86400:
+                  doomed[c["id"]] = (c, "unused for a week")
                   continue
               pr = re.match(r"refs/pull/(\d+)/", ref)
               if pr:

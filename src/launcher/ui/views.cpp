@@ -251,29 +251,77 @@ constexpr const char* kDonate = "https://ko-fi.com/Villagers654";
 constexpr ImU32 kDonateHeart = IM_COL32(255, 94, 91, 255);
 
 // A modal dialog in the house style; returns true while open. Every dialog is
-// a title, a short message, optional settings-style rows, and dialog_footer().
+// an optional icon, a title, a short message, optional rows or a progress bar
+// (dialog_progress), and dialog_footer(). The card floats on the dimmed page
+// with a hairline edge; nothing inside it is boxed or ruled off.
 float g_dialog_w = 0;  // content width of the open dialog
+// Exactly `px` (unscaled) between the last item and the next, item spacing included.
+void dialog_space(float px) {
+  ImGui::SetCursorPosY(ImGui::GetCursorPosY() + s(px) - ImGui::GetStyle().ItemSpacing.y);
+}
 bool begin_dialog(const char* id, float width) {
   ImGui::SetNextWindowSize({s(width), 0}, ImGuiCond_Appearing);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(28), s(24)});
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, s(16));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(28), s(28)});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, s(20));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
   ImGui::PushStyleColor(ImGuiCol_PopupBg, color::surface);
+  ImGui::PushStyleColor(ImGuiCol_Border, color::stroke_hi);
   bool open = ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar);
   if (!open) {
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
   }
   g_dialog_w = s(width) - s(56);
   return open;
 }
-void dialog_text(std::string_view title, std::string_view message) {
-  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + g_dialog_w);
-  text(fonts().semibold, kTitle, color::text, title);
-  if (!message.empty()) {
-    gap(8);
-    text(fonts().regular, kBody, color::text2, message);
+// The glyph before a dialog's title, in its tint: what kind of question this
+// is at a glance (a zero glyph draws none).
+struct DialogIcon {
+  char32_t glyph = 0;
+  ImU32 tint = color::accent_text;
+};
+namespace dialog_icon {
+inline DialogIcon info(char32_t glyph = icons::info) { return {glyph, color::accent_text}; }
+inline DialogIcon warning() { return {icons::warning, color::warning}; }
+inline DialogIcon danger(char32_t glyph) { return {glyph, color::danger}; }
+inline DialogIcon success() { return {icons::check, color::positive}; }
+inline DialogIcon failure() { return {icons::error, color::danger}; }
+}  // namespace dialog_icon
+void dialog_text(std::string_view title, std::string_view message, DialogIcon icon = {}) {
+  // The glyph sits in front of the title's first line, centered on its capitals.
+  const float indent = icon.glyph ? s(32) : 0;
+  if (icon.glyph) {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    draw_glyph(ImGui::GetWindowDrawList(), icon.glyph, 20,
+               {p.x + s(10), std::round(cap_center(fonts().semibold, kTitle, p.y))}, icon.tint);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + indent);
   }
+  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + g_dialog_w - indent);
+  text(fonts().semibold, kTitle, color::text, title);
   ImGui::PopTextWrapPos();
+  if (!message.empty()) {
+    dialog_space(8);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + g_dialog_w);
+    text(fonts().regular, kBody, color::text2, message);
+    ImGui::PopTextWrapPos();
+  }
+}
+// A progress bar across the dialog with a caption under each end: what is
+// happening at the left (with the percentage), how much at the right.
+void dialog_progress(float fraction, bool indeterminate, std::string_view left, std::string_view right) {
+  dialog_space(22);
+  progress_bar(fraction, {g_dialog_w, s(6)}, indeterminate);
+  dialog_space(10);
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float h = s(18);
+  draw_text(dl, fonts().semibold, kSmall, {p.x, text_y(fonts().semibold, kSmall, p.y, h)}, color::text, left);
+  if (!right.empty()) {
+    const float w = measure(fonts().regular, kSmall, right).x;
+    draw_text(dl, fonts().regular, kSmall, {p.x + g_dialog_w - w, text_y(fonts().regular, kSmall, p.y, h)},
+              color::text3, right);
+  }
+  ImGui::Dummy({g_dialog_w, h});
 }
 struct DialogButton {
   std::string_view label;
@@ -281,14 +329,11 @@ struct DialogButton {
   bool enabled = true;
   char32_t glyph = 0;
 };
-// A rule across the dialog, then `extra` (a secondary action) at the left and
-// the buttons at the right, the main one last. Returns the button clicked, or -1.
+// `extra` (a secondary action) at the left and the buttons at the right, the
+// main one last, under the content. Returns the button clicked, or -1.
 int dialog_footer(std::initializer_list<DialogButton> buttons, const std::function<void(float)>& extra = {}) {
-  const float h = s(38);
-  if (ImGui::GetCursorPosY() != g_row_end) gap(22);  // a setting row brings its own padding
-  const float y = ImGui::GetCursorScreenPos().y, x = ImGui::GetWindowPos().x;
-  hline(ImGui::GetWindowDrawList(), x, x + ImGui::GetWindowWidth(), y);
-  ImGui::SetCursorScreenPos({ImGui::GetCursorScreenPos().x, y + s(20)});
+  const float h = s(40);
+  dialog_space(ImGui::GetCursorPosY() == g_row_end ? 12 : 28);  // a setting row brings its own padding
   const ImVec2 row = ImGui::GetCursorPos();
   if (extra) extra(h);
   float total = -s(10);
@@ -307,8 +352,8 @@ int dialog_footer(std::initializer_list<DialogButton> buttons, const std::functi
 }
 void end_dialog() {
   ImGui::EndPopup();
-  ImGui::PopStyleColor();
-  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor(2);
+  ImGui::PopStyleVar(3);
 }
 
 }  // namespace
@@ -3172,14 +3217,20 @@ void App::draw_game_advanced(const std::string& id, float width) {
       // i18n: Warning before a game's troubleshooting switches are shown.
       dialog_text(tr("Troubleshooting settings"),
                   tr("These change how Venture runs this game. A wrong choice can make it look broken or crash. "
-                     "Change them only when asked to in a bug report."));
+                     "Change them only when asked to in a bug report."),
+                  dialog_icon::warning());
       // Cancel is the default (the main button, last), and Enter and Escape choose it.
-      int clicked = dialog_footer({{tr("Show them")}, {tr("Cancel"), Tone::primary}});
+      // Show them sits at the left, away from Cancel.
+      bool show = false;
+      int clicked = dialog_footer({{tr("Cancel"), Tone::primary}}, [&](float h) {
+        show = button((std::string(tr("Show them")) + "##advanced").c_str(), 0, Tone::secondary,
+                      {std::max(s(96), button_width(tr("Show them"))), h});
+      });
       if (clicked < 0 && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter) ||
                           ImGui::IsKeyPressed(ImGuiKey_Escape)))
-        clicked = 1;
-      if (clicked == 0) advanced_confirmed_ = true;
-      if (clicked == 1) ImGui::CloseCurrentPopup();
+        clicked = 0;
+      if (show) advanced_confirmed_ = true;
+      else if (clicked == 0) ImGui::CloseCurrentPopup();
     } else {
       // i18n: Title of a game's troubleshooting switches.
       dialog_text(tr("Troubleshooting settings"), "");
@@ -3243,7 +3294,7 @@ void App::draw_game_advanced(const std::string& id, float width) {
       const bool any = !d.advanced.empty();
       // Reset to defaults sits at the left; Done closes (Escape too).
       int clicked = dialog_footer({{tr("Done"), Tone::primary}}, [&](float h) {
-        if (button(std::format("{}##reset", tr("Reset to defaults")).c_str(), 0, Tone::ghost,
+        if (button(std::format("{}##reset", tr("Reset to defaults")).c_str(), 0, Tone::secondary,
                    {button_width(tr("Reset to defaults")), h}, any)) {
           d.advanced.clear();
           changed = true;
@@ -3518,7 +3569,8 @@ void App::draw_remove_account() {
     const AccountView* a = remove_account_ ? account(*remove_account_) : nullptr;
     // i18n: Title of the dialog removing an account; {0} is its name.
     dialog_text(a ? trf("Remove {0}?", account_name(*a)) : std::string(tr("Remove this account?")),
-                tr("Venture forgets its sign-in. Installed games stay, and you can add the account again any time."));
+                tr("Venture forgets its sign-in. Installed games stay, and you can add the account again any time."),
+                dialog_icon::danger(icons::signout));
     gap(10);
     divider();
     setting_row(tr("Also delete its saves"), "Saves can't be recovered once deleted.", s(44), s(24),
@@ -4185,7 +4237,8 @@ void App::draw_uninstall() {
                          "library.")
                     // i18n: Uninstall dialog where each game is the headset's own app: Venture removes only its copy.
                     : tr("Venture's copy of its files is removed. The game stays installed on this headset, with its "
-                         "saves, until you uninstall it in the headset's app settings."));
+                         "saves, until you uninstall it in the headset's app settings."),
+                dialog_icon::danger(icons::trash));
     const int clicked = dialog_footer({{tr("Cancel")}, {tr("Uninstall"), Tone::danger}});
     if (clicked == 1 && uninstall_target_) {
       action([&] { uninstall(*uninstall_target_); });
@@ -4232,12 +4285,12 @@ void App::draw_android_2d() {
   if (transfer && !transfer->finished) {
     // i18n: The Android 2D component downloading, before a 2D app starts.
     dialog_text(tr("Downloading Android 2D support"),
-                trf("{0} starts when the download finishes.", ask.name));
-    gap(16);
+                trf("{0} starts when the download finishes.", ask.name), dialog_icon::info(icons::download));
     const auto done = transfer->done.load(), total = transfer->total.load();
-    progress_bar(total ? float(double(done) / double(total)) : 0.f, {g_dialog_w, s(6)}, !total);
-    gap(8);
-    text(fonts().regular, kSmall, color::text2, trf("{0} of {1}", bytes(done), bytes(total ? total : ask.size)));
+    dialog_progress(total ? float(double(done) / double(total)) : 0.f, !total,
+                    total ? trf("Downloading\xE2\x80\xA6 {0}%", done * 100 / total)
+                          : std::string(tr("Downloading\xE2\x80\xA6")),
+                    trf("{0} of {1}", bytes(done), bytes(total ? total : ask.size)));
     clicked = dialog_footer({{tr("Cancel")}});
     if (clicked == 0) clicked = 2;  // stop and close
   } else if (transfer && error.empty()) {
@@ -4254,7 +4307,8 @@ void App::draw_android_2d() {
                 error.empty()
                     ? trf("{0} uses Android's 2D interface. Venture needs to download its Android 2D support once to run "
                           "it ({1}). Download it now?", ask.name, bytes(ask.size))
-                    : error);
+                    : error,
+                error.empty() ? dialog_icon::info(icons::download) : dialog_icon::failure());
     clicked = dialog_footer({{tr("Cancel")}, {error.empty() ? tr("Download and play") : tr("Try again"), Tone::primary,
                                               true, icons::download}});
     if (clicked == 1) {
@@ -4295,14 +4349,21 @@ void App::draw_texture_warning() {
     // i18n: Warning when Compress textures changes from Always to Automatic or Off.
     dialog_text(tr("Disable texture compression?"),
                 tr("This can increase video memory use by up to 4 times. It isn't recommended on GPUs with less than "
-                   "20 GB of video memory."));
+                   "20 GB of video memory."),
+                dialog_icon::warning());
     // Cancel is the default (the main button, last), and Enter and Escape choose it.
-    int clicked = dialog_footer({{tr("Change anyway")}, {tr("Cancel"), Tone::primary}});
+    // Change anyway sits at the left, away from Cancel.
+    bool change = false;
+    int clicked = dialog_footer({{tr("Cancel"), Tone::primary}}, [&](float h) {
+      change = button((std::string(tr("Change anyway")) + "##texture").c_str(), 0, Tone::secondary,
+                      {std::max(s(96), button_width(tr("Change anyway"))), h});
+    });
     if (clicked < 0 && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter) ||
                         ImGui::IsKeyPressed(ImGuiKey_Escape)))
-      clicked = 1;
+      clicked = 0;
+    if (change) clicked = 1;
     // Change anyway: the change. The warning comes back with the next change down from Always.
-    if (clicked == 0 && texture_warning_) action(texture_warning_);
+    if (clicked == 1 && texture_warning_) action(texture_warning_);
     if (clicked >= 0) {
       texture_warning_ = nullptr;
       ImGui::CloseCurrentPopup();
@@ -4333,7 +4394,8 @@ void App::draw_flatpak_steamvr() {
                             "\n\n" + command
                       : tr("SteamVR is your OpenXR runtime, but its files are not visible in the Flatpak sandbox, so "
                            "games will not start. Use the Venture AppImage, tarball or your distribution's package "
-                           "with SteamVR."));
+                           "with SteamVR."),
+                dialog_icon::warning());
     // i18n: Button in the SteamVR and Flatpak dialog: copies the flatpak override command.
     int clicked = named ? dialog_footer({{tr("Copy command")}, {tr("OK"), Tone::primary}}) - 1
                         : dialog_footer({{tr("OK"), Tone::primary}});
@@ -4359,7 +4421,8 @@ void App::draw_save_import() {
     // i18n: Title of the save import dialog; {0} is the game's name.
     dialog_text(g ? trf("Import saves for {0}", g->name) : std::string(tr("Import saves")),
                 tr("From a Quest connected over USB (developer mode), or a copy of the game's Android/data folder. "
-                   "The saves they replace are kept in a backup."));
+                   "The saves they replace are kept in a backup."),
+                dialog_icon::info(icons::save));
     const int clicked = dialog_footer({{tr("Cancel")}, {tr("From a folder"), Tone::secondary, true, icons::folder},
                                        {tr("From headset"), Tone::primary, true, icons::download}});
     if (clicked == 1) choose_save_folder(save_import_target_);
@@ -4379,7 +4442,8 @@ void App::draw_save_export() {
     dialog_text(g ? trf("Send the saves of {0} to the headset?", g->name)
                   : std::string(tr("Send this game's saves to the headset?")),
                 tr("This closes the game on the headset and replaces its saves with Venture's copy. "
-                   "The headset's current saves are backed up on this computer first."));
+                   "The headset's current saves are backed up on this computer first."),
+                dialog_icon::info(icons::save));
     const int clicked = dialog_footer({{tr("Cancel")}, {tr("Send to headset"), Tone::primary, true, icons::save}});
     if (clicked == 1) action([id = save_export_target_, this] { export_saves_later(id); });
     if (clicked >= 0) {
@@ -4415,7 +4479,8 @@ void App::draw_store_link() {
                 // i18n: {0} is an Android package name such as com.studio.game.
                 trf("Paste the game's Meta store link or its ID. Its name, description and art then come from the "
                     "store. The store page must be for {0}.",
-                    package));
+                    package),
+                dialog_icon::info(icons::globe));
     gap(16);
     const bool checking = c.busy && c.target == store_link_target_;
     set_on_card(true);  // the dialog is a surface like a card: the field takes the card fill
@@ -4463,7 +4528,8 @@ void App::draw_cancel_download() {
     const auto& j = cancel_target_;
     // i18n: Title of the dialog cancelling a download; {0} is the game's name.
     dialog_text(j ? trf("Cancel {0}?", j->name) : std::string(tr("Cancel this download?")),
-                tr("Its downloaded files are deleted. An installed game is kept as it is."));
+                tr("Its downloaded files are deleted. An installed game is kept as it is."),
+                dialog_icon::danger(icons::cancel));
     const int clicked = dialog_footer({{tr("Keep downloading")}, {tr("Cancel download"), Tone::danger}});
     if (clicked == 1 && cancel_target_) action([&] { downloads_->remove(*cancel_target_, true); });
     if (clicked >= 0) {
@@ -4478,6 +4544,13 @@ void App::draw_cancel_download() {
 void App::check_update() {
   if (update_checked_ || !worker_) return;
   update_checked_ = true;
+  // The files a zip copy's last update replaced, once per start.
+  static bool cleaned = false;
+  if (!std::exchange(cleaned, true) && update::method() == update::Method::folder)
+    worker_->submit([](std::stop_token) -> Worker::Completion {
+      update::finish_folder_update(paths::executable().parent_path());
+      return [] {};
+    });
   if (!settings_.check_updates || options_.offline || options_.launch_requested ||
       venture::environment::getenv("FLATPAK_ID"))
     return;
@@ -4533,6 +4606,9 @@ void App::check_update() {
         update_->method = update::Method::page;
         update_->android_downgrade = true;
       }
+      // An older release's installer (Stable offered on a pre-release build) has no
+      // unattended update mode: it shows its own pages.
+      update_->unattended = update::newer_version(tag, version_);
     };
   });
 }
@@ -4572,7 +4648,7 @@ void App::start_update() {
   update_->done->store(0);
   update_->total->store(update_->file->size);
   update_worker_->submit([this, file = *update_->file, sums = *update_->sums, method = update_->method,
-                          done = update_->done, total = update_->total,
+                          unattended = update_->unattended, done = update_->done, total = update_->total,
                           folder = data_ / "updates"](std::stop_token stop) -> Worker::Completion {
     try {
       auto path = update::fetch(file, sums, folder, stop, [done, total](uint64_t d, uint64_t t) {
@@ -4586,9 +4662,18 @@ void App::start_update() {
           if (update_) update_->downloading = false;
         };
       }
-      return [this, method, path] {
+      if (method == update::Method::folder) {
+        // Extracts and swaps the files here, off the UI thread; then the new launcher starts.
+        update::apply(method, path);
+        return [this, path] {
+          log::info("launcher", "Updated Venture's files from {}; restarting", paths::utf8(path));
+          exit_reason_ = "update";
+          quit_ = true;
+        };
+      }
+      return [this, method, path, unattended] {
         try {
-          update::apply(method, path);
+          update::apply(method, path, unattended);
           log::info("launcher", "Started the update from {}", paths::utf8(path));
           exit_reason_ = "update";
           quit_ = true;
@@ -4623,10 +4708,27 @@ void App::draw_update() {
     const std::string version = update_ ? update_->version : "";
     const bool in_place = update_ && update_->method != update::Method::page;
     const bool downloading = update_ && update_->downloading;
+    if (downloading) {
+      // The progress variant: no buttons, Venture restarts by itself when done.
+      const auto done = update_->done->load(), total = update_->total->load();
+      // i18n: Title of the update dialog while the update downloads and installs; {0} is the new version.
+      dialog_text(trf("Updating to Venture {0}", version),
+                  // i18n: Message of the update dialog while the update downloads and installs.
+                  tr("Venture restarts when the update is installed. Your games and saves stay."),
+                  dialog_icon::info(icons::update));
+      if (total && done >= total)
+        // i18n: Update progress once the download is complete and the files are being replaced.
+        dialog_progress(1, true, tr("Installing\xE2\x80\xA6"), "");
+      else
+        // i18n: Update progress; {0} is the percentage downloaded.
+        dialog_progress(total ? float(double(done) / double(total)) : 0.f, !total,
+                        total ? trf("Downloading\xE2\x80\xA6 {0}%", done * 100 / total)
+                              : std::string(tr("Downloading\xE2\x80\xA6")),
+                        total ? trf("{0} of {1}", bytes(done), bytes(total)) : std::string());
+      end_dialog();
+      return;
+    }
     std::string detail;
-    if (update::prerelease(version))
-      // i18n: First line of the update dialog when the offered version is a pre-release (experimental channel).
-      detail = std::string(tr("An experimental pre-release: new features first, and it may have bugs.")) + "\n\n";
     // i18n: Update dialog: {0} is the installed version. More text follows on the same line.
     detail += trf("You're on {0}. ", version_);
     if (update_ && update_->android_downgrade)
@@ -4636,32 +4738,34 @@ void App::draw_update() {
                    "for Venture.");
     else if (!in_place)
       detail += tr("Download it from the release page.");
-    else if (downloading) {
-      const auto done = update_->done->load(), total = update_->total->load();
-      // i18n: {0} is the percentage downloaded.
-      detail += total ? trf("Downloading the update: {0}%", done * 100 / total)
-                      : std::string(tr("Downloading the update\xE2\x80\xA6"));
-    } else if (update_->method == update::Method::installer)
+    else if (update_->method == update::Method::installer && !update_->unattended)
       detail += tr("Venture closes to install it. Your games and saves stay.");
+    else if (update_->method == update::Method::installer || update_->method == update::Method::folder)
+      // i18n: Update dialog on Windows: Update now downloads, installs and starts the new version.
+      detail += tr("Venture downloads and installs it, then restarts. Your games and saves stay.");
     else if (update_->method == update::Method::apk)
       detail += tr("Android asks you to confirm the update, then Venture restarts. Your games and saves stay.");
     else
       detail += tr("Venture replaces this AppImage and restarts. Your games and saves stay.");
+    if (update::prerelease(version))
+      // i18n: Update dialog when the offered version is a pre-release (experimental channel).
+      detail += std::string("\n\n") + tr("An experimental pre-release: new features first, and it may have bugs.");
     // i18n: Title of the update dialog; {0} is the new version.
-    dialog_text(trf("Venture {0} is available", version), detail);
+    dialog_text(trf("Venture {0} is available", version), detail, dialog_icon::info(icons::update));
     if (update_ && !update_->error.empty()) {
-      gap(8);
+      dialog_space(12);
       ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + g_dialog_w);
       text(fonts().regular, kSmall, color::danger, update_->error);
       ImGui::PopTextWrapPos();
     }
     bool news = false;
     const int clicked = dialog_footer(
-        {{tr("Not now"), Tone::secondary, !downloading},
-         {in_place ? (downloading ? tr("Updating\xE2\x80\xA6") : tr("Update now")) : tr("Download"), Tone::primary, !downloading}},
+        {{tr("Not now")}, {in_place ? tr("Update now") : tr("Download"), Tone::primary, true,
+                           in_place ? icons::update : icons::download}},
         [&](float h) {
           if (in_place)
-            news = button((std::string(tr("What's new")) + "##update").c_str(), 0, Tone::ghost, {button_width(tr("What's new")), h});
+            news = button((std::string(tr("What's new")) + "##update").c_str(), 0, Tone::secondary,
+                          {button_width(tr("What's new")), h});
         });
     if (news) action([url = update_->url] { open_url(url); });
     if (clicked == 0) {
@@ -4703,7 +4807,7 @@ void App::draw_experimental_switch() {
     const char* body = tr("Pre-releases bring new features first and may have bugs. Venture will offer the newest "
                           "pre-release. You can switch back to Stable any time, and Venture then offers the latest "
                           "stable release.");
-    dialog_text(title, body);
+    dialog_text(title, body, dialog_icon::warning());
     // i18n: Main button of the Switch to experimental updates? dialog.
     const char* confirm = tr("Switch to experimental");
     int clicked = dialog_footer({{tr("Cancel")}, {confirm, Tone::primary}});
@@ -4766,53 +4870,62 @@ void App::draw_report() {
   if (begin_dialog("Debug report", 480)) {
     const bool uploading = report_ && report_->url.empty() && report_->error.empty();
     const bool failed = report_ && !report_->error.empty();
-    if (uploading)
+    if (uploading) {
       dialog_text(tr("Uploading debug report\xE2\x80\xA6"),
                   host_.runtime
                       ? tr("Logs and system details from this PC, without your name, folders or account details.")
-                      : tr("Logs and system details from this headset, without your name, folders or account details."));
-    else if (failed)
+                      : tr("Logs and system details from this headset, without your name, folders or account details."),
+                  dialog_icon::info(icons::cloud));
+      dialog_progress(0, true, tr("Uploading\xE2\x80\xA6"), "");
+    } else if (failed) {
       dialog_text(tr("Couldn't upload the debug report"),
                   // i18n: {0} is why the upload failed (a sentence), {1} the report's file name.
                   trf("{0} The report is saved as {1}: attach it to a GitHub issue or post it in our Discord "
-                      "instead.", report_->error, paths::utf8(report_->file.filename())));
-    else
+                      "instead.", report_->error, paths::utf8(report_->file.filename())),
+                  dialog_icon::failure());
+    } else {
       dialog_text(tr("Debug report uploaded"),
-                  tr("Put this link in a GitHub issue or our Discord with what happened. It stays readable for 90 days."));
-    // The link, or the upload in progress, in a field-like box.
-    if (!failed) {
-      gap(16);
+                  tr("Put this link in a GitHub issue or our Discord with what happened. It stays readable for 90 days."),
+                  dialog_icon::success());
+      // The link in a field, with its copy button at the end.
+      dialog_space(20);
       ImDrawList* dl = ImGui::GetWindowDrawList();
       const ImVec2 p = ImGui::GetCursorScreenPos();
-      const float h = s(40);
-      dl->AddRectFilled(p, {p.x + g_dialog_w, p.y + h}, color::surface_hi, s(10));
-      if (uploading) {
-        ImGui::SetCursorScreenPos({p.x + s(14), p.y + (h - s(18)) * 0.5f});
-        spinner(9, color::text2);
-      } else if (report_) {
-        draw_text(dl, fonts().semibold, kBody, {p.x + s(14), text_y(fonts().semibold, kBody, p.y, h)},
-                  color::accent_hi, ellipsize(fonts().semibold, kBody, report_->url, g_dialog_w - s(28)));
+      const float h = s(48), bh = s(36);
+      const bool copied = report_ && report_->copied;
+      const char* copy = copied ? tr("Copied") : tr("Copy link");
+      const float bw = button_width(copy, copied ? icons::check : 0);
+      dl->AddRectFilled(p, {p.x + g_dialog_w, p.y + h}, color::surface_hi, h * 0.5f);
+      if (report_)
+        draw_text(dl, fonts().semibold, kBody, {p.x + s(20), text_y(fonts().semibold, kBody, p.y, h)},
+                  color::accent_text, ellipsize(fonts().semibold, kBody, report_->url, g_dialog_w - s(40) - bw));
+      ImGui::SetCursorScreenPos({p.x + g_dialog_w - bw - (h - bh) * 0.5f, p.y + (h - bh) * 0.5f});
+      if (button((std::string(copy) + "##copy-report").c_str(), copied ? icons::check : 0, Tone::primary, {bw, bh}) &&
+          report_) {
+        ImGui::SetClipboardText(report_->url.c_str());
+        report_->copied = true;
       }
       ImGui::SetCursorScreenPos({p.x, p.y + h});
       ImGui::Dummy({g_dialog_w, 0});
     }
-    const char* main = failed ? tr("Try again") : report_ && report_->copied ? tr("Copied") : tr("Copy link");
     bool show = false;
-    const int clicked = dialog_footer({{tr("Done")}, {main, Tone::primary, !uploading}}, [&](float h) {
-      show = button((std::string(tr("Show file")) + "##report").c_str(), icons::folder, Tone::ghost,
+    const auto extra = [&](float h) {
+      show = button((std::string(tr("Show file")) + "##report").c_str(), icons::folder, Tone::secondary,
                     {button_width(tr("Show file"), icons::folder), h});
-    });
+    };
+    int clicked = -1;
+    if (uploading)
+      clicked = dialog_footer({{tr("Cancel")}});
+    else if (failed)
+      clicked = dialog_footer({{tr("Done")}, {tr("Try again"), Tone::primary, true, icons::refresh}}, extra);
+    else
+      clicked = dialog_footer({{tr("Done")}}, extra);
     if (show && report_) action([file = report_->file] { reveal_file(file); });
     if (clicked == 0) {
       report_.reset();
       ImGui::CloseCurrentPopup();
     } else if (clicked == 1 && report_) {
-      if (failed) {
-        upload_report();
-      } else {
-        ImGui::SetClipboardText(report_->url.c_str());
-        report_->copied = true;
-      }
+      upload_report();
     }
     end_dialog();
   }

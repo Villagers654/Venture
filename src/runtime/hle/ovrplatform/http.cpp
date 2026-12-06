@@ -115,7 +115,8 @@ bool graph_190(const Json& body) {
 }
 class CurlTransport final : public HttpTransport {
  public:
-  explicit CurlTransport(std::string base) : base_(std::move(base)) {
+  explicit CurlTransport(std::string base, std::chrono::milliseconds backoff_unit = std::chrono::milliseconds(250))
+      : base_(std::move(base)), backoff_unit_(backoff_unit) {
     register_endpoint({"presence.heartbeat", HttpMethod::post, "/user_heartbeat",
         {"current_status", "in_vr", "push_token", "rich_presence_options", "app_id_override"},
         HttpShape::unversioned_query});
@@ -249,7 +250,7 @@ class CurlTransport final : public HttpTransport {
         std::lock_guard lock(mutex_);
         auto& b = backoff_[key];
         b.failures = std::min(b.failures + 1, 5u);
-        b.until = Clock::now() + std::chrono::milliseconds(250 * (1u << (b.failures - 1)));
+        b.until = Clock::now() + backoff_unit_ * (1u << (b.failures - 1));
       }
       log::debug("ovrplatform", "HTTP backoff status={} attempt={}", response.status, attempt + 1);
     }
@@ -365,6 +366,7 @@ class CurlTransport final : public HttpTransport {
     Clock::time_point until{};
   };
   std::string base_;
+  std::chrono::milliseconds backoff_unit_;
   std::mutex mutex_;
   std::map<std::string, Endpoint, std::less<>> endpoints_;
   std::map<std::string, Backoff, std::less<>> backoff_;
@@ -412,7 +414,7 @@ std::shared_ptr<HttpTransport> meta_http_transport() {
   register_progression_endpoints(*http);
   return http;
 }
-std::shared_ptr<HttpTransport> loopback_http_transport(std::uint16_t port) {
-  return std::make_shared<CurlTransport>("http://127.0.0.1:" + std::to_string(port));
+std::shared_ptr<HttpTransport> loopback_http_transport(std::uint16_t port, std::chrono::milliseconds backoff_unit) {
+  return std::make_shared<CurlTransport>("http://127.0.0.1:" + std::to_string(port), backoff_unit);
 }
 }  // namespace venture::ovrplatform

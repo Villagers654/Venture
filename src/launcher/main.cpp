@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <shellapi.h>
+#include <cstdlib>
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   int argc = 0;
   auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -24,6 +25,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     DWORD written = 0;
     if (out && out != INVALID_HANDLE_VALUE) WriteFile(out, text.data(), DWORD(text.size()), &written, nullptr);
     return 0;
+  }
+  // Started by an update (updater.h): waits for the launcher that updated to quit.
+  if (args.size() == 3 && args[1] == "--after-update") {
+    const auto pid = DWORD(std::strtoul(args[2].c_str(), nullptr, 10));
+    if (HANDLE previous = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr) {
+      WaitForSingleObject(previous, 30000);
+      CloseHandle(previous);
+    }
+    args.resize(1);
   }
   return venture::launcher::run(venture::launcher::parse_options(args));
 }

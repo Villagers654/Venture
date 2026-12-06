@@ -2958,6 +2958,26 @@ public final class FrameworkTest {
     check(packageManager.resolveContentProvider("com.google.android.gms.chimera", 0) == null
         && packageManager.resolveContentProvider(null, 0) == null,
         "an authority no package provides resolves to null");
+    {
+      var dir = Files.createTempDirectory("os-rename");
+      var from = dir.resolve("probe.tmp"); var to = dir.resolve("probe.json");
+      Files.writeString(from, "new"); Files.writeString(to, "old");
+      android.system.Os.rename(from.toString(), to.toString());
+      check(!Files.exists(from) && Files.readString(to).equals("new"), "Os.rename replaces the target file");
+      try {
+        android.system.Os.rename(from.toString(), to.toString());
+        check(false, "Os.rename of a missing file fails");
+      } catch (android.system.ErrnoException e) {
+        check(e.errno == android.system.OsConstants.ENOENT, "Os.rename of a missing file reports ENOENT");
+      }
+    }
+    // AppGuard (This guy hates puppies) asks with API 28's hasSigningCertificate.
+    check(!packageManager.hasSigningCertificate("com.example.absent", new byte[32],
+        android.content.pm.PackageManager.CERT_INPUT_SHA256), "another package has no signing certificate here");
+    try {
+      packageManager.hasSigningCertificate("com.example.absent", new byte[32], 7);
+      check(false, "an unknown certificate input type is rejected");
+    } catch (IllegalArgumentException expected) {}
     // A game is installed by a Quest's store (Oculus Core Mobile Services), and Talsec asks for the
     // install source at start (Yeeps): the same installer as getInstallerPackageName.
     try {

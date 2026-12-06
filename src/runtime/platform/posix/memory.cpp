@@ -331,8 +331,16 @@ int protection(std::uint32_t p) {
 }
 void set_guest_code_executable(bool executable) { guest_code_executable.store(executable, std::memory_order_relaxed); }
 std::uint64_t reservation_granularity() { return 4096; }
+// MAP_NORESERVE: Linux charges a private range against the commit limit when
+// it becomes writable, and its default heuristic refuses one larger than RAM
+// plus swap (DOWNSHOT's Unreal makes 48 GiB writable at start, which a Quest
+// allows). Pages are then backed as they are touched, as on Android. Strict
+// accounting (overcommit_memory=2) ignores the flag and still enforces it.
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
 GuestAddr reserve(GuestAddr address, std::uint64_t size, bool exact) {
-  auto p = mmap(g2h(address), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS |
+  auto p = mmap(g2h(address), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
                 (exact ? MAP_FIXED_NOREPLACE : 0), -1, 0);
   return p == MAP_FAILED ? 0 : h2g(p);
 }

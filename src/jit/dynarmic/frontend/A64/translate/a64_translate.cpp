@@ -8,6 +8,7 @@
 
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
 
+#include "common/logging.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/A64/config.h"
 #include "dynarmic/frontend/A64/decoder/a64.h"
@@ -24,9 +25,13 @@ void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFu
     visitor.read_code = &memory_read_code;
 
     bool should_continue = true;
+    u64 last_pc = descriptor.PC();
+    u32 last_word = 0;
     do {
         const u64 pc = visitor.ir.current_location->PC();
+        last_pc = pc;
         if (const auto instruction = memory_read_code(pc)) {
+            last_word = *instruction;
             if (auto decoder = Decode<TranslatorVisitor, bool>(visitor, *instruction)) {
                 should_continue = *decoder;
             } else {
@@ -52,7 +57,14 @@ void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFu
     if (single_step && should_continue) {
         visitor.ir.SetTerm(IR::Term::LinkBlock{*visitor.ir.current_location});
     }
-    ASSERT(block.HasTerminal() && "Terminal has not been set");
+    if (!block.HasTerminal()) {
+        // Venture: a handler that ends the block sets its terminal. One that does not must
+        // not stop the process (Skybox #198): background translation reaches any code.
+        // The block continues at the next instruction, and the log names the instruction.
+        LOG_WARNING(Frontend, "A64 block {:#x} ended without a terminal after {:#010x} at {:#x}",
+                    descriptor.PC(), last_word, last_pc);
+        visitor.ir.SetTerm(IR::Term::LinkBlock{*visitor.ir.current_location});
+    }
     block.SetEndLocation(*visitor.ir.current_location);
 }
 

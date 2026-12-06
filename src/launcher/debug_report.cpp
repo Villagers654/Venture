@@ -717,7 +717,7 @@ void stalls_section(std::string &out, const fs::path &file) {
 }
 
 // The game's layer arrangements ("[xr-layers]": what it submits and what the host is
-// given) and the host session states, from the whole log, which log_section cuts in
+// given), the host session states and the controllers the host reports, from the whole log, which log_section cuts in
 // the middle: a menu that shows black has its frame here whenever it opened. More
 // than 120 lines keep the first and last 60.
 // The diagnostic build's session captures (src/runtime/core/capture.h): the
@@ -749,7 +749,8 @@ void layers_section(std::string &out, const fs::path &file) {
   std::deque<std::string> last;
   std::size_t total = 0;
   for (std::string line; std::getline(in, line);)
-    if (line.find(" [xr-layers] ") != std::string::npos || line.find(" [xr] Host session state=") != std::string::npos) {
+    if (line.find(" [xr-layers] ") != std::string::npos || line.find(" [xr] Host session state=") != std::string::npos ||
+        line.find(" [xr] Controllers: ") != std::string::npos || line.find(" [xr] Player controls of ") != std::string::npos) {
       ++total;
       if (first.size() < kKeep / 2) {
         first.push_back(line.substr(0, 2048));
@@ -878,6 +879,9 @@ Run read_run(const fs::path &log, const fs::path &console) {
   if (auto c = modified(console); c && (!run.ended || *c > *run.ended)) run.ended = c;
   std::optional<int> exit;
   bool stopped = false, runtime_error = false, host_quit = false;
+  // A guest's fatal signal (libc's line, or Unity's crash handler). The process can end
+  // in its crash handler before Venture logs an exit code (Trombone Champ).
+  std::optional<int> guest_signal;
   for (const auto &line : lines_of(text)) {
     // The supervisor's start comes first; its worker logs its own after it.
     constexpr std::string_view starting = "] Process started at ";
@@ -898,6 +902,9 @@ Run read_run(const fs::path &log, const fs::path &console) {
     if (auto at = line.find(terminal); at != std::string::npos && !exit)
       exit = std::atoi(line.c_str() + at + terminal.size());
     if (line.find(" E [runtime] ") != std::string::npos) runtime_error = true;
+    for (std::string_view fatal : {" E [libc] Fatal signal ", " E [CRASH] signal "})
+      if (auto at = line.find(fatal); at != std::string::npos)
+        if (const int n = std::atoi(line.c_str() + at + fatal.size()); n > 0 && n < 32) guest_signal = n;
   }
   if (auto obb = library::missing_expansion(log); !obb.empty()) {
     run.result = std::format("closed: its install lacks the expansion file {}", obb);
@@ -924,6 +931,9 @@ Run read_run(const fs::path &log, const fs::path &console) {
     // A runtime that failed before opening its log still wrote its console.
     const std::string tail = text.empty() ? tail_log(console) : text;
     run.result = (exit ? "" : "did not start: ") + library::runtime_failure(tail, exit.value_or(1));
+    run.failed = true;
+  } else if (guest_signal) {
+    run.result = library::runtime_failure(text, 128 + *guest_signal);
     run.failed = true;
   } else {
     run.result = "no exit recorded (still running, or Venture was closed while it ran)";
@@ -1218,6 +1228,20 @@ std::string evidence_section(std::string &out, const Window &window, [[maybe_unu
              return (n.ends_with(".txt") || n.ends_with(".log")) && std::regex_search(n, steam_log);
            }))
         add("SteamVR", file, log_errors(file, 5, false));
+    // Which app SteamVR took the game for, and its bindings: a game named like a Steam app
+    // can get that app's bindings (H3VR2's SteamVR bindings were the PC game's legacy ones).
+    static const std::regex app_line(R"((app.?key|SetApplicationPid|action manifest|bindings? (for|from|loaded))|interaction profile)",
+                                     std::regex::icase);
+    for (const auto &dir : dirs)
+      for (const auto &file : files_in_window(dir, window, 1, [](const fs::path &p) {
+             return lower_name(p).starts_with("vrserver") && lower_name(p).ends_with(".txt");
+           })) {
+        std::vector<std::string> lines;
+        for (const auto &line : lines_of(tail_log(file, 512 << 10)))
+          if (auto text = one_line(line); !text.empty() && std::regex_search(text, app_line)) lines.push_back(text);
+        if (lines.size() > 12) lines.erase(lines.begin(), lines.end() - 12);
+        if (!lines.empty()) evidence_from(out, "SteamVR app", file, lines);
+      }
   }
 #ifdef _WIN32
   windows_events(out, evidence, window);

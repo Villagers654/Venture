@@ -180,6 +180,21 @@ App::App(Options options) : Core(std::move(options)) {
   if (options_.smoke_view == "settings-updates-stable" || options_.smoke_view == "settings-updates-switch")
     settings_.experimental_updates = false;
   if (options_.smoke_view == "settings-updates-switch") experimental_switch_ = true;
+  // The update dialog for screenshots: update-dialog (Windows, installs and restarts),
+  // -downloading (40% in), -installing (downloaded, files being replaced), -page (a copy that
+  // updates from the release page). Nothing downloads.
+  if (options_.smoke_view.starts_with("update-dialog")) {
+    update_checked_ = true;
+    update_ = Update{"0.3.0-alpha.19", "https://github.com/Villagers654/Venture/releases/tag/v0.3.0-alpha.19"};
+    update_->method = options_.smoke_view == "update-dialog-page" ? update::Method::page : update::Method::folder;
+    update_->file = update::Asset{"Venture-windows64.zip", "", 100};
+    update_->sums = update::Asset{"SHA256SUMS", "", 1};
+    if (options_.smoke_view == "update-dialog-downloading" || options_.smoke_view == "update-dialog-installing") {
+      update_->downloading = true;
+      update_->done->store(options_.smoke_view == "update-dialog-installing" ? 96'000'000 : 38'400'000);
+      update_->total->store(96'000'000);
+    }
+  }
   if (options_.smoke_view == "settings" || options_.smoke_view.starts_with("settings-end") ||
       options_.smoke_view == "settings-runtime" || options_.smoke_view == "settings-runtime-xr")
     page_ = 2;
@@ -225,8 +240,12 @@ App::App(Options options) : Core(std::move(options)) {
   if (options_.smoke_view == "import" || options_.smoke_view == "import-end" || options_.smoke_view == "import-link")
     page_ = 4;
   // The dialog Report issue / Upload debug report shows; nothing is saved or uploaded.
+  // report: the uploaded link; report-uploading and report-failed: the other two states.
   if (options_.smoke_view == "report")
     report_ = SharedReport{{}, "https://dpaste.com/EXAMPLE00", {}};
+  if (options_.smoke_view == "report-uploading") report_ = SharedReport{"venture-report.txt", {}, {}};
+  if (options_.smoke_view == "report-failed")
+    report_ = SharedReport{"venture-report.txt", {}, "The upload service didn't answer."};
   // The update dialog an installed copy shows (nothing downloads until Update now).
   // update-experimental: the experimental channel's offer of a pre-release;
   // update-stable-older: Stable's offer of an older release to a pre-release build.

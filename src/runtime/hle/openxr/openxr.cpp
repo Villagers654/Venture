@@ -241,17 +241,23 @@ class PresentationLayers {
     // Unreal's Meta OpenXR plugin can round a view's crop a pixel or two past
     // the swapchain's right or bottom edge. Quest's compositor accepts that;
     // desktop runtimes reject the whole frame (XR_ERROR_SWAPCHAIN_RECT_INVALID),
-    // so the overshoot is clipped. A rect that starts outside the image stays as
-    // submitted for the host to reject.
-    if (auto& r = sub.imageRect; r.offset.x >= 0 && r.offset.y >= 0 &&
-        r.offset.x < std::int64_t(it->second.info.width) && r.offset.y < std::int64_t(it->second.info.height)) {
-      const auto width = std::min<std::int64_t>(r.extent.width, it->second.info.width - std::int64_t(r.offset.x));
-      const auto height = std::min<std::int64_t>(r.extent.height, it->second.info.height - std::int64_t(r.offset.y));
-      if (width != r.extent.width || height != r.extent.height) {
+    // so the overshoot is clipped. Unity's OVRPlugin with a swapchain narrower
+    // than its eye (Hell Horde: 480 wide, rects 512 wide and the right eye's at
+    // x=-32) overshoots the left edge too: the rect is clipped to the image on
+    // every side. A rect with nothing inside the image stays as submitted for
+    // the host to reject.
+    if (auto& r = sub.imageRect; r.extent.width > 0 && r.extent.height > 0) {
+      const std::int64_t image_w = it->second.info.width, image_h = it->second.info.height;
+      const auto x0 = std::max<std::int64_t>(r.offset.x, 0), y0 = std::max<std::int64_t>(r.offset.y, 0);
+      const auto x1 = std::min<std::int64_t>(std::int64_t(r.offset.x) + r.extent.width, image_w);
+      const auto y1 = std::min<std::int64_t>(std::int64_t(r.offset.y) + r.extent.height, image_h);
+      if (x1 > x0 && y1 > y0 && (x0 != r.offset.x || y0 != r.offset.y || x1 - x0 != r.extent.width ||
+                                 y1 - y0 != r.extent.height)) {
         if (!std::exchange(it->second.rect_clipped, true))
           log::warn("xr", "Clipping a layer rect {}x{}+{}+{} to its {}x{} swapchain", r.extent.width,
-                    r.extent.height, r.offset.x, r.offset.y, it->second.info.width, it->second.info.height);
-        r.extent = {std::int32_t(width), std::int32_t(height)};
+                    r.extent.height, r.offset.x, r.offset.y, image_w, image_h);
+        r.offset = {std::int32_t(x0), std::int32_t(y0)};
+        r.extent = {std::int32_t(x1 - x0), std::int32_t(y1 - y0)};
       }
     }
     // A zero-copy image is the game's own: no flip and no scaling.
@@ -652,6 +658,10 @@ XrResult xrGetSystemProperties(XrInstance instance, XrSystemId system, XrSystemP
     }
     if (p->type == XR_TYPE_SYSTEM_SPATIAL_ENTITY_PROPERTIES_FB && enabled("XR_FB_spatial_entity")) {
       reinterpret_cast<XrSystemSpatialEntityPropertiesFB *>(p)->supportsSpatialEntity = XR_TRUE;
+      continue;
+    }
+    if (p->type == XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META && enabled("XR_META_spatial_entity_discovery")) {
+      reinterpret_cast<XrSystemSpaceDiscoveryPropertiesMETA *>(p)->supportsSpaceDiscovery = XR_TRUE;
       continue;
     }
     if (p->type == XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB && enabled("XR_FB_color_space") &&
@@ -1216,6 +1226,53 @@ void fit_layer_limit(XrSession session, std::vector<const XrCompositionLayerBase
     if (!drop[i]) layers[out++] = layers[i];
   layers.resize(out);
 }
+// OpenXR composites layers in submission order, whatever their depth. A host that turns quads into
+// depth-sorted overlays (SteamVR) shows two quads on one plane dithered into each other: CitraVR's
+// bottom screen on its panel. A later quad on an earlier quad's plane in the same space moves 1 mm
+// toward its front face, past every quad it lies on, so depth agrees with the order.
+void separate_coplanar_quads(std::vector<const XrCompositionLayerBaseHeader*>& layers,
+                             std::deque<std::vector<std::byte>>& storage) {
+  struct Placed { const XrCompositionLayerQuad* quad; float lift; };
+  std::vector<Placed> placed;
+  for (auto& layer : layers) {
+    if (!layer || layer->type != XR_TYPE_COMPOSITION_LAYER_QUAD) continue;
+    const auto* quad = reinterpret_cast<const XrCompositionLayerQuad*>(layer);
+    const auto& q = quad->pose.orientation;
+    // The quad's front normal (+Z turned by its orientation).
+    const float nx = 2 * (q.x * q.z + q.w * q.y), ny = 2 * (q.y * q.z - q.w * q.x), nz = 1 - 2 * (q.x * q.x + q.y * q.y);
+    float lift = -1;
+    for (const auto& [other, other_lift] : placed) {
+      if (other->space != quad->space) continue;
+      if (other->eyeVisibility != XR_EYE_VISIBILITY_BOTH && quad->eyeVisibility != XR_EYE_VISIBILITY_BOTH &&
+          other->eyeVisibility != quad->eyeVisibility)
+        continue;
+      const auto& o = other->pose.orientation;
+      const float dot = q.x * o.x + q.y * o.y + q.z * o.z + q.w * o.w;
+      if (std::abs(dot) < 0.99999f) continue;
+      const auto& a = quad->pose.position;
+      const auto& b = other->pose.position;
+      // `other` already sits other_lift in front of its submitted plane.
+      const float along = (a.x - b.x) * nx + (a.y - b.y) * ny + (a.z - b.z) * nz;
+      if (std::abs(along) > 0.0005f) continue;
+      lift = std::max(lift, other_lift + 0.001f - along);
+    }
+    if (lift <= 0) {
+      placed.push_back({quad, 0});
+      continue;
+    }
+    auto& bytes = storage.emplace_back(sizeof(XrCompositionLayerQuad));
+    auto* moved = reinterpret_cast<XrCompositionLayerQuad*>(bytes.data());
+    *moved = *quad;
+    moved->pose.position.x += nx * lift;
+    moved->pose.position.y += ny * lift;
+    moved->pose.position.z += nz * lift;
+    layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(moved);
+    placed.push_back({quad, lift});
+    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    if (!reported.test_and_set(std::memory_order_relaxed))
+      log::info("xr", "Quads on one plane: later ones move {:.1f} mm toward the viewer to keep their order", lift * 1000);
+  }
+}
 // How each projection view reaches the host, logged when it changes (at most 8
 // times): the guest chain and slice the game submitted, the host chain, slice and
 // rect the host is given. A single-eye report then shows whether the second eye
@@ -1497,6 +1554,8 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   std::deque<std::vector<std::byte>> premultiplied;
   // Projection layers presented through the crop that covers the host's field of view.
   std::deque<std::vector<std::byte>> fitted_views;
+  // Quads moved off a plane an earlier quad lies on (separate_coplanar_quads).
+  std::deque<std::vector<std::byte>> separated_quads;
   UnderlayAlpha underlay{.opacity = passthrough.underlay_opacity, .key = passthrough.key};
   bool underlay_pending = passthrough.underlay_opacity < 1 || passthrough.key;
   // Takes one host layer: copies its chain, validates it and maps its swapchains.
@@ -1688,6 +1747,7 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
     if (auto result = append(layer, converted); XR_FAILED(result)) return result;
   }
   fit_layer_limit(handle, layers);
+  separate_coplanar_quads(layers, separated_quads);
   for (auto chain : rects.submitted) {
     auto& r = state().swapchains.at(chain);
     r.ever_submitted = true;

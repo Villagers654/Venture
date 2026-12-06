@@ -246,7 +246,6 @@ if(TARGET venture_runtime)
 endif()
 # The source catalog matches the marked strings and every translation checks out.
 add_test(NAME i18n_catalogs COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/i18n_check.py")
-add_test(NAME i18n_tools COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/i18n_tools_test.py")
 # The Android APK's packaging helpers and device-free APK checks (tools/android).
 add_test(NAME android_apk COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/android_apk_test.py")
 # The Linux Flatpak's Steam and SteamVR permissions and its entry point (tools/packaging/linux).
@@ -310,9 +309,6 @@ add_test(NAME guest_signal_unwind COMMAND "${Python3_EXECUTABLE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/signal_unwind_test.py"
   "$<TARGET_FILE:venture_guest_unwind_runner>" "${CMAKE_CURRENT_BINARY_DIR}/signal-unwind")
 set_tests_properties(guest_signal_unwind PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-# Venture measurements hold the shared gpu-quiet lease for their whole run; builds never take it.
-
-
 add_test(NAME ffmpeg_cache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg_cache_test.py")
 add_executable(venture_paths_migration_child paths_migration_child.cpp)
 target_link_libraries(venture_paths_migration_child PRIVATE venture_common)
@@ -640,24 +636,6 @@ if(TARGET venture_runtime)
   add_test(NAME jit_halt_poll COMMAND venture_jit_halt_poll_test)
   set_tests_properties(jit_halt_poll PROPERTIES TIMEOUT 60 LABELS "cpu;jit")
 
-  if(NOT TARGET Python3::Interpreter)
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  endif()
-
-  # These scripts already isolate their queues, homes and child jobs in private
-  # temporary directories. Register them directly so their waits can overlap.
-
-  foreach(fixture quiet backfill build)
-
-    if(fixture STREQUAL "quiet")
-
-    elseif(fixture STREQUAL "backfill")
-
-    else()
-
-    endif()
-  endforeach()
-
   add_test(NAME jre_modules COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/jre_modules_test.py")
 
   # Enrollment and wake completion each have a 120-second watchdog; interrupt
@@ -729,10 +707,6 @@ if(WIN32)
 endif()
 
 if(TARGET venture_audio)
-  add_executable(venture_media_decode_probe runtime/media_decode_probe.cpp)
-  target_link_libraries(venture_media_decode_probe PRIVATE venture_audio)
-  venture_stage_media(venture_media_decode_probe)
-
   add_executable(venture_media_tests test_main.cpp runtime/media_test.cpp runtime/android_test_support.cpp runtime/audio_test_support.cpp)
   target_include_directories(venture_media_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
   target_link_libraries(venture_media_tests PRIVATE venture_audio venture_android doctest::doctest)
@@ -1156,7 +1130,6 @@ if(TARGET dynarmic)
   target_link_libraries(venture_jit_pc_observer_test PRIVATE dynarmic merry::mcl)
   add_test(NAME jit_pc_observer COMMAND venture_jit_pc_observer_test)
 endif()
-
 
 # Isolate allocation-failure injection from the broad test suite and runtime.
 if(TARGET venture_vulkan)

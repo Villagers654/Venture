@@ -140,8 +140,19 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !insertmacro REMOVE_LISTED ""
 !insertmacro REMOVE_LISTED "un."
 
+; 1 when Venture started this installer to update itself (/S /UPDATE): it waits
+; for Venture to quit, then starts the new version.
+Var Update
+
 Function .onInit
   SetRegView 64
+  StrCpy $Update 0
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $Update 1
+  ${EndIf}
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
     MessageBox MB_ICONSTOP|MB_OK "Venture needs 64-bit Windows 10 or 11." /SD IDOK
@@ -319,6 +330,21 @@ FunctionEnd
 
 Section "Venture" SecMain
   SectionIn RO
+  ; An update from Venture: the launcher that started it quits right after.
+  ; Up to 60 s for its files to be free.
+  ${If} $Update == 1
+    StrCpy $1 0
+    ${Do}
+      Call InUseFiles
+      Pop $0
+      ${If} $0 == ""
+      ${OrIf} $1 >= 120
+        ${Break}
+      ${EndIf}
+      Sleep 500
+      IntOp $1 $1 + 1
+    ${Loop}
+  ${EndIf}
   ; Again for silent installs, which skip the folder page, and for anything
   ; started since.
   Call CheckInstallDir
@@ -352,6 +378,9 @@ Section "Venture" SecMain
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" ${SIZE_KB}
   Call WebView2Notice
+  ${If} $Update == 1
+    Exec '"$INSTDIR\venture.exe"'
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

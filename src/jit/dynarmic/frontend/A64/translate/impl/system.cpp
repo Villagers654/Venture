@@ -83,7 +83,13 @@ bool TranslatorVisitor::CLREX(Imm<4> /*CRm*/) {
 
 bool TranslatorVisitor::DSB(Imm<4> /*CRm*/) {
     ir.DataSynchronizationBarrier();
-    return true;
+    if (!options.dsb_raises_isb) {
+        return true;
+    }
+    ir.InstructionSynchronizationBarrier();
+    ir.SetPC(ir.Imm64(ir.current_location->PC() + 4));
+    ir.SetTerm(IR::Term::CheckHalt{IR::Term::ReturnToDispatch{}});
+    return false;
 }
 
 bool TranslatorVisitor::DMB(Imm<4> CRm) {

@@ -36,6 +36,7 @@ MANUAL_EXT = [
     'XR_FB_passthrough', 'XR_META_boundary_visibility',
     'XR_FB_spatial_entity', 'XR_FB_spatial_entity_query', 'XR_FB_spatial_entity_storage',
     'XR_FB_scene', 'XR_FB_scene_capture', 'XR_EXT_debug_utils', 'XR_META_passthrough_color_lut',
+    'XR_FB_spatial_entity_container', 'XR_META_spatial_entity_discovery', 'XR_META_spatial_entity_mesh',
 ]
 MANUAL = set('''xrGetInstanceProcAddr xrEnumerateApiLayerProperties
 xrEnumerateInstanceExtensionProperties xrCreateInstance xrDestroyInstance

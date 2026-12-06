@@ -263,9 +263,20 @@ void require_recorded_outcome(ExecutionFreeze& execution) {
     }
     // Read the framework acknowledgement before suspending application Java
     // threads. No Java code may be called after the suspension barrier.
-    const auto progress = quit_progress();
-    if (!progress.valid || (progress.stages & 15) != 15)
-      os_quit_failed("lifecycle acknowledgement changed before Java stop");
+    // Admission saw a quiet second of preference writes; a game that saves
+    // on a timer (4XVR) may have started another since. Writes replace the
+    // file atomically, so only an unfinished one matters here: wait for it
+    // on the still-running Java threads, as a Quest's kill would leave the
+    // last finished write.
+    auto progress = quit_progress();
+    for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+         progress.valid && (progress.stages & 7) == 7 && !(progress.stages & 16) &&
+         std::chrono::steady_clock::now() < end;
+         progress = quit_progress())
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (!progress.valid || (progress.stages & 7) != 7 || !(progress.stages & 16))
+      os_quit_failed(std::format("lifecycle acknowledgement changed before Java stop (stages {:#x} of 0x17{})",
+                                 progress.stages, progress.valid ? "" : ", progress unknown"));
     platform::notify_runtime_exit_wait(platform::RuntimeExitWait::java_execution_stop, 0);
     std::string error;
     if (!freeze.freeze(&error)) {

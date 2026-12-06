@@ -226,9 +226,11 @@ void report_controllers(XrInstance instance, XrPath left, XrPath right) {
                                          std::string(controls::evident_profile(host[1], models[1]))};
   {
     static std::string logged;
+    // The render models always: a controller SteamVR presents under another
+    // controller's profile is named only by its model.
     auto now = host[0] + " | " + host[1];
-    if (shown != host)
-      now += " (reported as " + shown[0] + " | " + shown[1] + " from render models " + models[0] + " | " + models[1] + ")";
+    if (shown != host) now += " (reported as " + shown[0] + " | " + shown[1] + ")";
+    if (!models[0].empty() || !models[1].empty()) now += "; render models " + models[0] + " | " + models[1];
     std::lock_guard lock(mutex);
     if (std::exchange(logged, now) != now) log::info("xr", "Controllers: {}", now);
   }

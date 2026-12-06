@@ -185,6 +185,40 @@ public class PackageManager {
         if (info.name.equals(cls)) return info;
     return null;
   }
+  public static final int CERT_INPUT_RAW_X509 = 0, CERT_INPUT_SHA256 = 1;
+  // API 28: whether the package was signed with a certificate, by its DER bytes
+  // or their SHA-256, answered from the APK's own signer and lineage.
+  public boolean hasSigningCertificate(String pkg, byte[] certificate, int type) {
+    if (certificate == null) throw new NullPointerException("certificate");
+    if (type != CERT_INPUT_RAW_X509 && type != CERT_INPUT_SHA256)
+      throw new IllegalArgumentException("Unknown certificate input type " + type);
+    if (pkg == null || !pkg.equals(model.info.packageName)) return false;
+    ApkSignatures.Details signing;
+    try {
+      signing = ApkSignatures.details(RuntimeEnvironment.get().apk);
+    } catch (java.io.IOException e) {
+      throw new IllegalStateException("Cannot read APK signer certificates", e);
+    }
+    for (Signature[] set : new Signature[][] {signing.signers(), signing.history()}) {
+      if (set == null) continue;
+      for (Signature s : set) {
+        byte[] bytes = s.toByteArray();
+        if (type == CERT_INPUT_SHA256) {
+          try {
+            bytes = java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+          } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+          }
+        }
+        if (java.security.MessageDigest.isEqual(bytes, certificate)) return true;
+      }
+    }
+    return false;
+  }
+  public boolean hasSigningCertificate(int uid, byte[] certificate, int type) {
+    String[] packages = getPackagesForUid(uid);
+    return packages != null && hasSigningCertificate(packages[0], certificate, type);
+  }
   public String[] getPackagesForUid(int uid) {
     return uid == android.os.Process.myUid() ? new String[] {model.info.packageName} : null;
   }

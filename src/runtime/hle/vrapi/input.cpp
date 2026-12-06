@@ -392,6 +392,7 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
   auto &i = state().input;
   if (id >= 1 && id <= 2 && out->type == 4) {
     int hand = int(id - 1);
+    if (!internal_input_read) state().app_reads_controllers = true;
     auto *remote = reinterpret_cast<RemoteState *>(out);
     *remote = {};
     remote->header.type = 4;

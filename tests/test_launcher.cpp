@@ -1946,6 +1946,51 @@ TEST_CASE("pre-release assets are picked for each update method and processor") 
   CHECK_FALSE(update::pick(x86_only, update::Method::appimage, "aarch64"));
 }
 
+TEST_CASE("a zip copy's update swaps in the new release's files and removes the old ones at the next start") {
+  using namespace venture::launcher;
+  const std::string base = "https://github.com/Villagers654/Venture/releases/download/v0.3.0-alpha.19/";
+  const Json release{{"assets", Json::array({Json{{"name", "Venture-windows64.zip"}, {"size", 5},
+                                                  {"browser_download_url", base + "Venture-windows64.zip"}}})}};
+  CHECK(update::pick(release, update::Method::folder)->name == "Venture-windows64.zip");
+  const auto dir = fs::temp_directory_path() / ("venture-folder-update-" + std::to_string(current_process_id()));
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const auto root = dir / "Venture", staged = dir / "staged";
+  auto write = [](const fs::path &file, std::string_view text) {
+    fs::create_directories(file.parent_path());
+    std::ofstream(file, std::ios::binary) << text;
+  };
+  auto read = [](const fs::path &file) { return venture::paths::read(file); };
+  write(root / "release-files.json", R"({"files":["venture.exe","lib/old.dll","lib/kept.dll"]})");
+  write(root / "venture.exe", "old exe");
+  write(root / "lib/old.dll", "dropped");
+  write(root / "lib/kept.dll", "old kept");
+  write(root / "settings-of-the-user.txt", "mine");
+  write(staged / "release-files.json", R"({"files":["venture.exe","lib/kept.dll","lib/new/added.dll"]})");
+  write(staged / "venture.exe", "new exe");
+  write(staged / "lib/kept.dll", "new kept");
+  write(staged / "lib/new/added.dll", "added");
+  update::swap_folder(staged, root);
+  CHECK(read(root / "venture.exe") == "new exe");
+  CHECK(read(root / "lib/kept.dll") == "new kept");
+  CHECK(read(root / "lib/new/added.dll") == "added");
+  CHECK(read(root / "release-files.json").find("added.dll") != std::string::npos);
+  CHECK_FALSE(fs::exists(root / "lib/old.dll"));
+  // The replaced files wait aside (a running one cannot be deleted) until the next start.
+  CHECK(read(root / "venture.exe.old-update") == "old exe");
+  CHECK(read(root / "lib/old.dll.old-update") == "dropped");
+  update::finish_folder_update(root);
+  CHECK_FALSE(fs::exists(root / "venture.exe.old-update"));
+  CHECK_FALSE(fs::exists(root / "lib/old.dll.old-update"));
+  CHECK_FALSE(fs::exists(root / "lib/kept.dll.old-update"));
+  CHECK(read(root / "settings-of-the-user.txt") == "mine");
+  // A layout naming a file outside its folder is refused, and nothing changes.
+  write(staged / "release-files.json", R"({"files":["../escape.dll"]})");
+  CHECK_THROWS(update::swap_folder(staged, root));
+  CHECK(read(root / "venture.exe") == "new exe");
+  fs::remove_all(dir, ec);
+}
+
 TEST_CASE("store catalogs keep Meta's asset type and name language packs by file") {
   auto b = binary();
   auto &nodes = b["asset_files"]["nodes"];

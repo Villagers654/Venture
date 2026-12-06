@@ -18,7 +18,8 @@ bool protect(GuestAddr address, std::uint64_t size, std::uint32_t prot);
 // as Linux backs an anonymous mapping, for a mapping the host's commit limit
 // refuses whole (Windows). commit/protect/decommit keep the range lazy;
 // forget_lazy drops it when the range is unmapped. POSIX hosts overcommit
-// already: commit_lazy is commit and forget_lazy does nothing.
+// already (reservations are MAP_NORESERVE): commit_lazy is commit and
+// forget_lazy does nothing.
 bool commit_lazy(GuestAddr address, std::uint64_t size, std::uint32_t prot);
 void forget_lazy(GuestAddr address, std::uint64_t size);
 // POSIX: guest PROT_EXEC maps to host PROT_EXEC from now on (an engine that runs

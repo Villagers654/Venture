@@ -25,6 +25,9 @@ struct Ring {
   std::vector<bool> owned;
   // The application's own texture in that slot (XrImages::adopt_texture).
   std::vector<bool> adopted;
+  // An application texture whose format no host image takes (RGB565: Easter Rising): its slot
+  // keeps the ring's own RGBA8 texture, which each frame takes a converting blit of it. 0: none.
+  std::vector<std::uint32_t> converted;
   // Four host chains per slot: one per displayed row order (XrImages
   // bottom_up), and the same again sampled by drawn layers (drawn_layers.h).
   // Each is created when first used.
@@ -89,6 +92,9 @@ struct State {
   // vrapi_SetRemoteEmulation: a Gear VR-era app's controller also acts as the
   // headset's touchpad and back button (on until the app turns it off).
   bool remote_emulation = true;
+  // The app read a controller's state itself (vrapi_GetCurrentInputState): it
+  // handles the controllers, and remote emulation then gives only the Back key.
+  bool app_reads_controllers = false;
   std::map<TextureSwapChain *, std::unique_ptr<Ring>> rings;
   std::map<std::int32_t, std::int32_t> properties;
   std::map<std::int32_t, float> float_properties;
@@ -98,6 +104,10 @@ struct State {
 };
 State &state();
 bool valid(Mobile *);
+// An app built for VrApi before 1.16, when Quest support came, knew only Gear VR
+// and Go: square eye buffers and one field of view for both axes. Such apps
+// derive their projection from that (Annie Amber, Smash Hit). State lock held.
+bool gear_vr_era();
 std::int32_t result(XrResult, const char *operation);
 void failure(const char *, std::int32_t);
 XrResult pump_events();
@@ -122,4 +132,6 @@ XrPosef pose(Pose);
 Tracking tracking_at(XrTime, XrSpace target);
 XrResult destroy_host_chains();
 XrResult set_app_space(XrPosef);
+// Set while Venture itself reads controller state, which is not the app's read.
+inline thread_local bool internal_input_read = false;
 } // namespace venture::hle::vrapi

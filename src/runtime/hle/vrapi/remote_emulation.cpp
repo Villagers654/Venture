@@ -37,14 +37,23 @@ Emulation &emulation() {
 
 bool wanted() {
   std::lock_guard lock(state().mutex);
-  const auto &init = state().init;
-  return state().initialized && state().remote_emulation && (init.major == 0 || init.minor < 16);
+  return state().remote_emulation && gear_vr_era();
+}
+// An app that reads the controllers itself (Dead and Buried, Elevator... to the
+// Moon!, VrApi 1.13) presses its buttons through them: a tap at the screen's
+// centre with every trigger or A press took its menu clicks.
+bool app_reads_controllers() {
+  std::lock_guard lock(state().mutex);
+  return state().app_reads_controllers;
 }
 
 bool read(Mobile *mobile, std::uint32_t id, RemoteState &out) {
   out = {};
   out.header.type = 4;
-  return guest::vrapi_GetCurrentInputState(mobile, id, &out.header) == success;
+  internal_input_read = true;
+  const bool read = guest::vrapi_GetCurrentInputState(mobile, id, &out.header) == success;
+  internal_input_read = false;
+  return read;
 }
 } // namespace
 
@@ -53,12 +62,13 @@ void frame(Mobile *mobile) {
   RemoteState left, right;
   const bool has_left = read(mobile, 1, left), has_right = read(mobile, 2, right);
   // Tap: the trigger, A or a stick click (the touchpad's click on a Gear VR controller).
-  const bool tap = has_right && (right.buttons & (0x20000000u | 1u | 0x80000000u));
+  const bool touchpad = !app_reads_controllers();
+  const bool tap = touchpad && has_right && (right.buttons & (0x20000000u | 1u | 0x80000000u));
   // Back: B, or the left controller's Y or menu button.
   const bool back = (has_right && (right.buttons & 2u)) || (has_left && (left.buttons & (0x200u | 0x100000u)));
   // Swipe: the right stick pushed most of the way.
   int swipe = -1;
-  if (has_right) {
+  if (touchpad && has_right) {
     const float x = right.joystick.x, y = right.joystick.y;
     if (std::fabs(x) > 0.7f || std::fabs(y) > 0.7f)
       swipe = std::fabs(x) >= std::fabs(y) ? (x > 0 ? 0 : 1) : (y > 0 ? 2 : 3);

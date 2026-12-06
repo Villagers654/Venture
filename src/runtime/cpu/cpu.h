@@ -173,6 +173,9 @@ class CpuBackend {
   virtual const CpuBackendInfo& info() const = 0;
   // Creates the CPU for a new guest thread. Must be called on that thread.
   virtual std::unique_ptr<Cpu> create_cpu() = 0;
+  // Takes the CPU of a guest thread that has finished; a backend may keep it
+  // for a later create_cpu(), which hands it back reset.
+  virtual void retire_cpu(std::unique_ptr<Cpu> cpu) { cpu.reset(); }
   // Discards translations overlapping [address, address + size) in every Cpu
   // (code modified, unmapped or made non-executable). Thread-safe.
   virtual void invalidate(GuestAddr address, std::uint64_t size,

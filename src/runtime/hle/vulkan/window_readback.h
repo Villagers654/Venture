@@ -10,4 +10,6 @@ bool window_readback_format(VkFormat);
 // its completed pixels have reached the window's single consumer.
 VkResult publish_window_image(VkDevice, VkQueue, std::uint32_t family, VkImage,
     VkFormat, VkExtent2D, android::NativeWindow*, std::span<const VkSemaphore> waits);
+// Frees the device's exported window images (before vkDestroyDevice).
+void release_window_exports(VkDevice);
 }

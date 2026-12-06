@@ -75,7 +75,7 @@ Core::Core(Options options)
     log::info("launcher", "Venture command line starting.");
   else
     log::info("launcher", "Venture native launcher starting.");
-    log::info("launcher", "Standalone headset: {}", standalone::detect().reason);
+  log::info("launcher", "Standalone headset: {}", standalone::detect().reason);
   // The runtimes it starts inherit them: modules from the program that started
   // Venture (Steam's overlay) are not named as a cause of a device loss.
   injected_modules::record_starters();
@@ -2632,7 +2632,6 @@ void Core::tick() {
         log::info("runtime", "Quest application {} exited with code {}.", id,
                   *r.exit);
         if (library::needed_android_2d(r.log)) {
-          auto entry = game(id);
           // i18n: Why a game closed, on its card in the library.
           r.failure = i18n::tr("It needs Android 2D support. Start it again.");
           log::info("runtime", "{} needs Android 2D support from its next launch on.", id);

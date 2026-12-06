@@ -115,6 +115,17 @@ public class MotionEvent extends InputEvent {
     }
     event.sample = new Sample(time, copy(coords, count)); return event;
   }
+  // API 9's form, with pointer ids instead of properties (Unity 5's touchpad
+  // events, Drift). AOSP leaves the tool type unknown.
+  public static MotionEvent obtain(long down, long time, int action, int count, int[] ids,
+      PointerCoords[] coords, int meta, float xp, float yp, int device, int edges, int source, int flags) {
+    if (count < 1 || count > 32 || ids == null || ids.length < count) throw new IllegalArgumentException("Pointer count");
+    PointerProperties[] properties = new PointerProperties[count];
+    for (int i = 0; i < count; ++i) {
+      properties[i] = new PointerProperties(); properties[i].id = ids[i]; properties[i].toolType = TOOL_TYPE_UNKNOWN;
+    }
+    return obtain(down, time, action, count, properties, coords, meta, 0, xp, yp, device, edges, source, flags);
+  }
   public static MotionEvent obtain(MotionEvent other) {
     if (other == null) throw new IllegalArgumentException("other motion event must not be null");
     MotionEvent event = obtain(other.downTime, other.sample.time(), other.action, other.properties.length,

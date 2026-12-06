@@ -34,3 +34,12 @@ jobs:
     # The Android headset APK: built, checked, and started in an emulator.
     if: github.repository == 'Villagers654/Venture'
     uses: ./.github/workflows/android.yml
+
+  # Last: drop superseded caches so the next run's toolchain and compiler caches are not evicted.
+  cache-cleanup:
+    needs: [windows, linux, linux-arm64, android]
+    if: always() && github.repository == 'Villagers654/Venture'
+    permissions:
+      actions: write
+      pull-requests: read
+    uses: ./.github/workflows/cache-cleanup.yml

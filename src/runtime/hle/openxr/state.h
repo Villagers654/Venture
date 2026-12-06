@@ -172,9 +172,22 @@ struct State {
   struct SpatialAnchor {
     XrSession session{};
     XrUuidEXT uuid{};
-    XrPosef pose{};  // in host LOCAL
+    XrPosef pose{};  // in host LOCAL (a room entity's: in host STAGE)
     bool locatable = true, storable = true;
+    int scene = -1;  // index in `room` for a room entity's anchor
   };
+  // XR_FB_scene without the host: the room a scene capture sets up, as a Quest's
+  // Space Setup leaves one. A room anchor contains a floor, a ceiling and four
+  // walls around the host's play area (spatial.cpp). Empty until a capture.
+  struct SceneEntity {
+    // mesh: the room's global mesh, at the floor's centre, Y up.
+    enum class Kind { room, floor, ceiling, wall, mesh } kind = Kind::room;
+    std::array<std::uint8_t, XR_UUID_SIZE_EXT> uuid{};
+    XrPosef pose{};       // in host STAGE: the plane is the XY plane, +Z its normal into the room
+    XrRect2Df bounds{};   // a plane's rectangle in its XY plane; the mesh's floor (X, Z)
+    std::vector<XrVector2f> boundary;  // a plane's outline, counterclockwise about +Z
+  };
+  std::vector<SceneEntity> room;
   // Spaces the guest destroyed while a session ran. A Quest compositor still accepts
   // them in the frame in flight (Unity's render thread submits on the app space its
   // main thread just replaced at a recenter); the host copy goes once no frame uses it.

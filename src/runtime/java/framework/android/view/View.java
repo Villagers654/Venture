@@ -460,6 +460,13 @@ public class View implements ViewParent {
   public boolean onGenericMotionEvent(MotionEvent e) {
     return false;
   }
+  // No trackball input reaches a game; AOSP's defaults for apps that forward one.
+  public boolean dispatchTrackballEvent(MotionEvent event) {
+    return onTrackballEvent(event);
+  }
+  public boolean onTrackballEvent(MotionEvent event) {
+    return false;
+  }
   private OnApplyWindowInsetsListener insetsListener;
   public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l) {
     insetsListener = l;

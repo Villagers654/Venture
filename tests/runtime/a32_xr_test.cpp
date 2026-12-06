@@ -222,6 +222,24 @@ TEST_CASE("A32 VrApi 1.21 wire layouts, sret, Token32 and frame submission") {
   ++frame.frame_index;
   REQUIRE(c.v("vrapi_SubmitFrame2", {mobile, c.put(2432, frame)}) == 0);
   CHECK(ventureMockXrStats().projection == projections + 2);
+  // OVRPlugin's quad (type 17, UE4 stereo layers) has the cylinder layout: one
+  // head-space quad per eye.
+  vr::abi32::Cylinder quad{};
+  quad.header = {17, 2, {1, 1, 1, 1}, 1, 0, 0};
+  quad.head = t.head;
+  for (auto &e : quad.textures) {
+    e.chain = ring;
+    e.index = 1;
+    e.rect = {0, 0, 1, 1};
+    e.tan_angles = layer.textures[0].tan_angles;
+    for (int k = 0; k < 4; ++k) e.texture_matrix.m[k][k] = 1;
+  }
+  const auto quads = ventureMockXrStats().quad;
+  c.put(2400, std::uint32_t(c.put(5120, quad)));
+  frame.layer_count = 1;
+  ++frame.frame_index;
+  REQUIRE(c.v("vrapi_SubmitFrame2", {mobile, c.put(2432, frame)}) == 0);
+  CHECK(ventureMockXrStats().quad == quads + 2);
   vr::abi32::LegacyFrame legacy{};
   legacy.type = 3;
   legacy.layer_count = 1;

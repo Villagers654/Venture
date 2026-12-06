@@ -13,9 +13,9 @@ std::map<std::uint32_t, std::int32_t> performance;
 std::int32_t initialize(const Init *i) {
   std::lock_guard lock(mutex);
   // First Contact's 1.21 loader compares minor=21 at Thumb VA 0x9f8;
-  // Vader uses 1.16. Both have the same four version words + ovrJava ABI.
-  if (!i || i->product != 1 || i->major != 1 || (i->minor != 16 && i->minor != 21) || i->patch != 0 || !i->java.vm ||
-      !i->java.env || !i->java.activity)
+  // Vader uses 1.16, Relic Seeker's OVRPlugin 1.13. All have the same four
+  // version words + ovrJava ABI, so any 1.x client is accepted.
+  if (!i || i->product != 1 || i->major != 1 || !i->java.vm || !i->java.env || !i->java.activity)
     return abi::invalid;
   initialized = true;
   return 0;

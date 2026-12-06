@@ -12,6 +12,11 @@ name: Android
 on:
   workflow_call:
     inputs:
+      # The commit to build (a tag); empty builds the commit the run is on. release.yml runs on the release
+      # branch and passes the tag, so every build of that branch shares its caches (a tag's own are seen by no other tag).
+      ref:
+        type: string
+        default: ""
       release:
         type: boolean
         default: false
@@ -34,6 +39,8 @@ jobs:
       run: ${{ steps.earlier.outputs.run }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
       - id: earlier
         uses: ./.github/actions/earlier-result
         with:
@@ -64,23 +71,14 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - name: Cache keys
-        run: echo "FETCH_KEY=android-fetch-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt', 'third_party/**/CMakeLists.txt') }}" >> "$GITHUB_ENV"
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
       - name: Toolchain
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build ccache
-      - name: Restore FetchContent sources
-        id: fetch
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            .deps/fetch
-            !.deps/fetch/*-build
-          key: ${{ env.FETCH_KEY }}
-          restore-keys: android-fetch-
       - name: Restore compiler cache
         uses: actions/cache/restore@v4
         with:
@@ -121,15 +119,6 @@ jobs:
           name: venture-android-arm64
           path: build/linux-android-arm64/apk/*.apk
           retention-days: 14
-      - name: Save FetchContent sources
-        if: always() && steps.fetch.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            .deps/fetch
-            !.deps/fetch/*-build
-          key: ${{ env.FETCH_KEY }}
       - name: Save compiler cache
         if: always()
         uses: actions/cache/save@v4
@@ -143,6 +132,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/download-artifact@v4
         with:
           name: venture-android-arm64

@@ -18,11 +18,13 @@
 //   XrResult completion(std::function<void()> &);
 //   std::shared_ptr<const void> retained();
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -53,19 +55,32 @@ struct FrameCleanup {
   }
 };
 
+// A submission refused for `why`: the reason is logged once per process, so a
+// debug report says which check a game's frames fail.
+inline std::int32_t rejected(std::int32_t code, const char *why) {
+  static std::mutex mutex;
+  static std::set<const char *> reported;
+  {
+    std::lock_guard lock(mutex);
+    if (reported.insert(why).second)
+      log::warn("vrapi", "SubmitFrame refused ({}): {}", code, why);
+  }
+  return code;
+}
+
 template <class Images>
 std::int32_t submit_frame(Mobile *mobile, const Submit *frame, const FenceMap *fences) {
-  if (!mobile || !frame) return invalid;
+  if (!mobile || !frame) return rejected(invalid, "no ovrMobile or frame");
   auto r = ensure_frame(frame->frame_index, mobile);
   if (XR_FAILED(r)) return result(r, "SubmitFrame2 wait");
   std::unique_lock lock(state().mutex);
   std::unique_lock sl(session().mutex);
   if (!valid(mobile))
-    return invalid;
+    return rejected(invalid, "the ovrMobile is not the one in VR mode");
   if (state().final_frame)
-    return invalid_operation;
+    return rejected(invalid_operation, "a FINAL frame closed submission");
   if (!state().token || state().frame_index != frame->frame_index)
-    return invalid_operation;
+    return rejected(invalid_operation, "the frame index is not the waited frame");
   if (session().phase == Session::Phase::waited) {
     XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
     r = session().begin(&bi);
@@ -74,14 +89,16 @@ std::int32_t submit_frame(Mobile *mobile, const Submit *frame, const FenceMap *f
     wake_frame_waiters();
   }
   FrameCleanup cleanup;
-  if ((frame->layer_count && !frame->layers) || frame->layer_count > 16 ||
-      frame->swap_interval < 1 || frame->swap_interval > 4 ||
-      !std::isfinite(frame->display_time) || frame->display_time < 0)
-    return invalid;
+  if ((frame->layer_count && !frame->layers) || frame->layer_count > 16)
+    return rejected(invalid, "layer count or layer list");
+  if (frame->swap_interval < 1 || frame->swap_interval > 4)
+    return rejected(invalid, "swap interval outside 1..4");
+  if (!std::isfinite(frame->display_time) || frame->display_time < 0)
+    return rejected(invalid, "display time");
   // FLUSH is satisfied by synchronous image copying/submission. FINAL closes
   // submission until Leave/Enter; no process-wide shutdown is implied.
   if (frame->flags & ~(2u | 4u | 64u))
-    return unsupported;
+    return rejected(unsupported, "frame flags");
   // The host runtime sets the frame rate, as it does for any PC OpenXR
   // application: a larger VrApi swap interval (a Quest half-rate budget) still
   // renders every host frame instead of repeating content.
@@ -106,7 +123,7 @@ std::int32_t submit_frame(Mobile *mobile, const Submit *frame, const FenceMap *f
   for (std::uint32_t i = 0; i < frame->layer_count && session().frame.shouldRender; ++i) {
     const auto *header = frame->layers[i];
     if (!header)
-      return invalid;
+      return rejected(invalid, "a null layer");
     auto image = [&](TextureSwapChain *token, int slot, Rect rect, int eye, bool bottom_up,
                      XrSwapchainSubImage &out) {
       return images.image(token, slot, rect, eye, bottom_up, out);
@@ -180,7 +197,14 @@ std::int32_t submit_frame(Mobile *mobile, const Submit *frame, const FenceMap *f
 template <class Images>
 void submit_legacy_frame(Mobile *mobile, const LegacyFrame *legacy) {
   if (!legacy || legacy->type != 3 || legacy->layer_count < 0 || legacy->layer_count > 4) {
-    failure("SubmitFrame", invalid);
+    if (legacy) {
+      static std::once_flag described;
+      std::call_once(described, [&] {
+        log::warn("vrapi", "SubmitFrame: legacy frame type={} layers={} flags={:#x} vsyncs={}",
+                  legacy->type, legacy->layer_count, legacy->flags, legacy->swap_interval);
+      });
+    }
+    failure("SubmitFrame", rejected(invalid, "legacy ovrFrameParms type or layer count"));
     return;
   }
   Projection storage[4]{};
@@ -197,13 +221,13 @@ void submit_legacy_frame(Mobile *mobile, const LegacyFrame *legacy) {
                 0};
     p.head = l.textures[0].head;
     if (std::memcmp(&l.textures[0].head.pose, &l.textures[1].head.pose, sizeof(Pose)) != 0) {
-      failure("SubmitFrame per-eye render pose", unsupported);
+      failure("SubmitFrame per-eye render pose", rejected(unsupported, "per-eye render poses"));
       return;
     }
     for (int eye = 0; eye < 2; ++eye) {
       auto &t = l.textures[eye];
       if (t.depth) {
-        failure("SubmitFrame depth", unsupported);
+        failure("SubmitFrame depth", rejected(unsupported, "a depth swap chain"));
         return;
       }
       p.textures[eye] = {t.color, t.index, t.tan_angles, t.rect};
@@ -212,8 +236,20 @@ void submit_legacy_frame(Mobile *mobile, const LegacyFrame *legacy) {
     }
     layers[i] = &p.header;
   }
-  Submit frame{std::uint32_t(legacy->flags),
-               std::uint32_t(legacy->swap_interval),
+  // VrApi 1.0's frame flags besides FLUSH, FINAL and INHIBIT_VOLUME_LAYER are
+  // compositor hints and debug overlays (INHIBIT_SRGB_FRAMEBUFFER, the timewarp
+  // graph, layer complexity, texture density): nothing a host shows, so they are
+  // dropped instead of refusing the frame. MinimumVsyncs 0 means every vsync.
+  constexpr std::uint32_t legacy_hints = 1u | 8u | 16u | 32u | 128u | 256u;
+  const auto flags = std::uint32_t(legacy->flags);
+  if (flags & legacy_hints) {
+    static std::once_flag hinted;
+    std::call_once(hinted, [&] {
+      log::info("vrapi", "SubmitFrame: legacy frame flags {:#x}; hints {:#x} ignored", flags, flags & legacy_hints);
+    });
+  }
+  Submit frame{flags & ~legacy_hints,
+               std::uint32_t(std::max(legacy->swap_interval, 1)),
                std::uint64_t(legacy->frame_index),
                0,
                0,

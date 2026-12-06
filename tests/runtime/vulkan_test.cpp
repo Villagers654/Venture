@@ -38,6 +38,7 @@
 #include "platform/profile.h"
 #include "vulkan_callbacks_test_support.h"
 #include "vulkan_test_support.h"
+#include "shared_image_test_support.h"
 #include "android_test_support.h"
 #include "hle/libc/vfs.h"
 
@@ -1643,7 +1644,8 @@ TEST_CASE("Vulkan Android surfaces retain windows and follow buffer geometry") {
 }
 
 TEST_CASE("Vulkan WSI publishes completed pixels to the window's shared consumer") {
-  test::VulkanDevice gpu(false, true);
+  // Vulkan 1.1: guest devices then enable shared-image export (the GPU frame path).
+  test::VulkanDevice gpu(false, true, false, false, VK_API_VERSION_1_1);
   auto* window = android::create_native_window(32, 24);
   REQUIRE(window);
   window->image_consumer = true;
@@ -1747,6 +1749,46 @@ TEST_CASE("Vulkan WSI publishes completed pixels to the window's shared consumer
   CHECK(window->frame->serial == gpu_frame->serial + 1);
   CHECK(window->frame->rgba[0] == 255); CHECK(window->frame->rgba[1] == 0); CHECK(window->frame->rgba[2] == 0);
   CHECK(gpu_frame->rgba[3] == 255);
+  // A consumer that imports GPU frames gets the presented image itself, copied
+  // on the GPU into an exported RGBA8 image: no pixels through system memory.
+  if (gfx::shared_image_device(gpu.device) && format.format != VK_FORMAT_B8G8R8A8_SRGB) {
+    { std::lock_guard lock(window->lock); window->shared_image_consumer = true; }
+    REQUIRE(android::set_window_geometry(window, std::int32_t(ci.imageExtent.width), std::int32_t(ci.imageExtent.height), 0) == 0);
+    REQUIRE(call("vkAcquireNextImageKHR", gpu.device, chain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index) == VK_SUCCESS);
+    REQUIRE(call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+    gpu.begin();
+    barrier.image = images[index];
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcAccessMask = 0; barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    call("vkCmdPipelineBarrier", gpu.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+    VkClearColorValue second{{1, .5f, 0, 1}};
+    call("vkCmdClearColorImage", gpu.command, images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &second, 1u, &barrier.subresourceRange);
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask = 0;
+    call("vkCmdPipelineBarrier", gpu.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+    REQUIRE(call("vkEndCommandBuffer", gpu.command) == VK_SUCCESS);
+    REQUIRE(call("vkQueueSubmit", gpu.queue, 1u, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    present.waitSemaphoreCount = 1;
+    REQUIRE(call("vkQueuePresentKHR", gpu.queue, &present) == VK_SUCCESS);
+    REQUIRE(window->frame);
+    auto shared_frame = window->frame;
+    REQUIRE(shared_frame->image);
+    CHECK(shared_frame->rgba.empty());
+    CHECK(shared_frame->image->width == ci.imageExtent.width);
+    CHECK(shared_frame->image->height == ci.imageExtent.height);
+    CHECK(shared_frame->image->format == VK_FORMAT_R8G8B8A8_UNORM);
+    const auto pixel = test::read_shared_pixel(gfx::gpu_device(), *shared_frame->image, 1, 1);
+    if (format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_UNORM) {
+      CHECK(test::unorm8_matches(pixel[0], 1));
+      CHECK(test::unorm8_matches(pixel[1], .5));
+      CHECK(test::unorm8_matches(pixel[2], 0));
+    }
+    CHECK(pixel[3] == 255);
+  } else {
+    MESSAGE("Shared-image export not available on this Vulkan device; GPU frame path not exercised");
+  }
   REQUIRE(call("vkDeviceWaitIdle", gpu.device) == VK_SUCCESS);
   call("vkDestroySemaphore", gpu.device, acquired, nullptr);
   call("vkDestroySemaphore", gpu.device, ready, nullptr);
