@@ -298,7 +298,16 @@ public:
     bool WantFallback(FallbackKind kind, const Key& key) const {
         return !fallback_request || (fallback_request->kind == kind && fallback_request->key == FallbackKey(key));
     }
+    struct BlockRange {
+        std::uintptr_t begin;
+        std::uintptr_t end;
+        std::uint64_t location;
+    };
     ::Common::unordered_map<IR::LocationDescriptor, BlockDescriptor> block_descriptors;
+    // Venture: host-address sorted index for O(log N) ResolveHostAddresses()
+    // instead of scanning every block on the guest thread every 250 ms.
+    mutable std::vector<BlockRange> block_ranges_by_addr;
+    mutable bool block_ranges_dirty = false;
     // Venture: nodes, not a flat table. A JIT's link targets reach hundreds of thousands
     // (one ~200-byte entry each), and growing a flat table moved them all within one
     // compile: tens of milliseconds on the guest thread.

@@ -490,7 +490,7 @@ std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const P
         case PortableRefKind::SiteSlot: {
             auto it = std::find_if(slots.begin(), slots.end(), [&](const auto& s) { return s.first == ref.value >> 8; });
             if (it == slots.end()) {
-                slots.emplace_back(ref.value >> 8, u64(next_dispatch_site++ & (dispatch_site_count - 1)));
+                slots.emplace_back(ref.value >> 8, u64(AllocDispatchSite()));
                 it = slots.end() - 1;
             }
             return reinterpret_cast<u64>(dispatch_sites->data() + it->second) + (ref.value & 0xff);
