@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cmath>
+#include <iterator>
 namespace venture::hle::openxr::guest {
 XrResult xrCreateHandTrackerEXT(XrSession handle, const XrHandTrackerCreateInfoEXT *info,
                                 XrHandTrackerEXT *out) {
@@ -61,26 +62,21 @@ XrResult xrCreateHandTrackerEXT(XrSession handle, const XrHandTrackerCreateInfoE
   }
   // Without a guest preference, keep Quest semantics: hands are reported only while free. Hosts
   // that derive skeletons from held controllers (SteamVR with Touch or Index) label those as the
-  // controller source, which a Quest app never sees as hand tracking.
+  // controller source, which a Quest app never sees as hand tracking. A hands-only app has no
+  // controller input to fall back on, so it takes those skeletons as its hands, held or not.
+  static constexpr XrHandTrackingDataSourceEXT any_hands[]{XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT,
+                                                           XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT};
+  const bool hands_only = !native.next && requested_sources.empty() && hand_tracking_required();
+  if (hands_only) requested_sources.assign(std::begin(any_hands), std::end(any_hands));
   XrHandTrackingDataSourceEXT free_hands = XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;
   if (!native.next && host_xr().enabled_extensions.contains("XR_EXT_hand_tracking_data_source")) {
-    source = {XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT, nullptr, 1, &free_hands};
+    source = hands_only ? XrHandTrackingDataSourceInfoEXT{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT, nullptr, 2,
+                                                          const_cast<XrHandTrackingDataSourceEXT*>(any_hands)}
+                        : XrHandTrackingDataSourceInfoEXT{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT, nullptr, 1, &free_hands};
     native.next = &source;
   }
   auto r = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(handle, &native, out);
-  if (r == XR_ERROR_FEATURE_UNSUPPORTED && native.next == &source && source.requestedDataSources == &free_hands &&
-      hand_tracking_required()) {
-    // A hands-only app on a host without free hands: its controller-derived skeleton is the only hand source.
-    static constexpr XrHandTrackingDataSourceEXT any_hands[]{XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT,
-                                                             XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT};
-    source.requestedDataSourceCount = 2;
-    source.requestedDataSources = const_cast<XrHandTrackingDataSourceEXT*>(any_hands);
-    r = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(handle, &native, out);
-  }
   if (XR_SUCCEEDED(r)) {
-    if (native.next == &source && source.requestedDataSources)
-      requested_sources.assign(source.requestedDataSources,
-                               source.requestedDataSources + source.requestedDataSourceCount);
     track_handle(*out, "XrHandTrackerEXT", handle);
     state().hands[*out] = {info->hand == XR_HAND_LEFT_EXT, {}, std::move(requested_sources)};
   }
