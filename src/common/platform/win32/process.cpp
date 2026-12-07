@@ -1,4 +1,5 @@
 #include "common/process.h"
+#include "common/log.h"
 #include <windows.h>
 
 #include <shellapi.h>
@@ -326,8 +327,11 @@ void start_detached(const fs::path &executable, const std::vector<std::string> &
     throw std::runtime_error("Could not start " + paths::utf8(executable.filename()) + ".");
 }
 void open_url(const std::string &url) {
-  if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", paths::from_utf8(url).c_str(), nullptr, nullptr,
-                                              SW_SHOWNORMAL)) <= 32)
-    throw std::runtime_error("Could not open the link.");
+  const auto result = reinterpret_cast<INT_PTR>(
+      ShellExecuteW(nullptr, L"open", paths::from_utf8(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+  const DWORD error = GetLastError();
+  log::info("open", "ShellExecute {}: {}{}", url_for_log(url), result,
+            result <= 32 ? " (failed, error " + std::to_string(error) + ")" : "");
+  if (result <= 32) throw std::runtime_error("Could not open the link.");
 }
 } // namespace venture

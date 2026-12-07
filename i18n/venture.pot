@@ -12,50 +12,50 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
 
-#: src/launcher/app.cpp:238
-#: src/launcher/core.cpp:2564
-msgid "Meta's sign-in window could not open. Sign in manually below."
+#: src/launcher/app.cpp:261
+#: src/launcher/core.cpp:1312
+msgid "Meta's sign-in opened in your browser. Sign in there; the steps are below."
 msgstr ""
 
 #. File type filter in the system's file picker for Import (.apk and .zip files).
-#: src/launcher/app.cpp:569
+#: src/launcher/app.cpp:592
 msgid "Android apps and archives"
 msgstr ""
 
 #. File type filter in the system's file picker for controls files (.json).
-#: src/launcher/app.cpp:612
+#: src/launcher/app.cpp:635
 msgid "Controls (Venture or SteamVR)"
 msgstr ""
 
-#: src/launcher/app.cpp:651
+#: src/launcher/app.cpp:674
 #, python-brace-format
 msgid "No mod of this game takes {0}."
 msgstr ""
 
 #. File type filters in the system's file picker for a game's mods (.qmod, .apk, .so) and expansion files (.obb).
-#: src/launcher/app.cpp:688
+#: src/launcher/app.cpp:711
 msgid "Mods and patched APKs"
 msgstr ""
 
-#: src/launcher/app.cpp:689
+#: src/launcher/app.cpp:712
 msgid "Expansion files"
 msgstr ""
 
-#: src/launcher/app.cpp:690
+#: src/launcher/app.cpp:713
 msgid "All files"
 msgstr ""
 
-#: src/launcher/app.cpp:831
+#: src/launcher/app.cpp:1000
 msgid "The requested package is not installed."
 msgstr ""
 
 #. {0} is the download's size in megabytes.
-#: src/launcher/app.cpp:839
+#: src/launcher/app.cpp:1008
 #, python-brace-format
 msgid "This game needs Venture's Android 2D support, a one-time {0} MB download. Play it once from Venture to download it."
 msgstr ""
 
-#: src/launcher/app.cpp:1021
+#: src/launcher/app.cpp:1205
 msgid "Venture could not start. Check graphics drivers and access to the application data folder."
 msgstr ""
 
@@ -112,9 +112,9 @@ msgid ""
 "\n"
 "Accounts\n"
 "  accounts                       Signed-in Meta accounts\n"
-"  accounts sign-in [--manual]    Add an account (opens Meta's sign-in window);\n"
-"                                 --manual prints Meta's link for any browser and\n"
-"                                 reads back the oculus:// address it ends on\n"
+"  accounts sign-in               Add an account: prints Meta's link for any\n"
+"                                 browser and reads back the oculus:// address\n"
+"                                 it ends on\n"
 "  accounts use ACCOUNT           Make an account active\n"
 "  accounts primary ACCOUNT       Mark the primary account\n"
 "  accounts sign-out ACCOUNT      Sign out; its games and saves stay\n"
@@ -150,23 +150,22 @@ msgstr ""
 msgid "Unknown option {0}."
 msgstr ""
 
-#: src/launcher/cli.cpp:1267
-#: src/launcher/core.cpp:2501
-#: src/launcher/core.cpp:2585
+#: src/launcher/cli.cpp:1264
+#: src/launcher/core.cpp:2545
 msgid "Sign-in cancelled."
 msgstr ""
 
-#: src/launcher/cli.cpp:1418
+#: src/launcher/cli.cpp:1421
 #, python-brace-format
 msgid "Unknown command \"{0}\"."
 msgstr ""
 
-#: src/launcher/cli.cpp:1448
-#: src/launcher/cli.cpp:1481
+#: src/launcher/cli.cpp:1451
+#: src/launcher/cli.cpp:1484
 msgid "error: "
 msgstr ""
 
-#: src/launcher/cli.cpp:1481
+#: src/launcher/cli.cpp:1484
 msgid "See: venture-cli --help"
 msgstr ""
 
@@ -198,406 +197,393 @@ msgstr ""
 msgid "Account and saves migrated. Older Venture builds will show signed out."
 msgstr ""
 
-#: src/launcher/core.cpp:254
+#: src/launcher/core.cpp:255
 msgid "Close this game before uninstalling it."
 msgstr ""
 
-#: src/launcher/core.cpp:335
+#: src/launcher/core.cpp:336
 msgid "Settings saved."
 msgstr ""
 
-#: src/launcher/core.cpp:725
+#: src/launcher/core.cpp:726
 msgid "Invalid store link."
 msgstr ""
 
-#: src/launcher/core.cpp:732
+#: src/launcher/core.cpp:733
 msgid "Wait for this game's download to finish."
 msgstr ""
 
-#: src/launcher/core.cpp:760
+#: src/launcher/core.cpp:761
 msgid "Only imported games can be linked to a store page."
 msgstr ""
 
-#: src/launcher/core.cpp:765
+#: src/launcher/core.cpp:766
 msgid "Paste the game's Meta store link, like meta.com/experiences/1234567890123456, or its ID."
 msgstr ""
 
-#: src/launcher/core.cpp:769
+#: src/launcher/core.cpp:770
 msgid "Store pages can't be checked in offline mode."
 msgstr ""
 
-#: src/launcher/core.cpp:871
+#: src/launcher/core.cpp:872
 msgid "Sign out an account before adding another (maximum four)."
 msgstr ""
 
-#: src/launcher/core.cpp:877
+#: src/launcher/core.cpp:878
 msgid "Reconnect this account before switching."
 msgstr ""
 
 #: src/launcher/core.cpp:899
-#: src/launcher/core.cpp:926
+#: src/launcher/core.cpp:925
 msgid "Invalid account key."
 msgstr ""
 
-#: src/launcher/core.cpp:921
+#: src/launcher/core.cpp:920
 msgid "Account signed out. Its installed games and saves remain on this device."
 msgstr ""
 
-#: src/launcher/core.cpp:930
+#: src/launcher/core.cpp:929
 msgid "Close running games before removing an account."
 msgstr ""
 
-#: src/launcher/core.cpp:1117
+#: src/launcher/core.cpp:1116
 msgid "Paste the game's Meta store link, like meta.com/experiences/1234567890123456."
 msgstr ""
 
-#: src/launcher/core.cpp:1132
+#: src/launcher/core.cpp:1131
 msgid "Meta says this account does not own that game."
 msgstr ""
 
-#: src/launcher/core.cpp:1134
-#: src/launcher/core.cpp:1182
+#: src/launcher/core.cpp:1133
+#: src/launcher/core.cpp:1181
 msgid "Meta returned a different account. Sign out and reconnect."
 msgstr ""
 
 #. {0} is the game's name, just added to the library from its store link.
-#: src/launcher/core.cpp:1140
+#: src/launcher/core.cpp:1139
 #, python-brace-format
 msgid "{0} is in your library."
 msgstr ""
 
-#: src/launcher/core.cpp:1157
+#: src/launcher/core.cpp:1156
 msgid "Offline mode. Restart without --offline to connect to Meta."
 msgstr ""
 
-#: src/launcher/core.cpp:1275
+#: src/launcher/core.cpp:1274
 msgid "Sign-in needs a connection. Restart without --offline."
 msgstr ""
 
-#: src/launcher/core.cpp:1282
+#: src/launcher/core.cpp:1281
 msgid "Opening secure Meta sign-in..."
 msgstr ""
 
-#: src/launcher/core.cpp:1308
-#: src/launcher/core.cpp:2568
-msgid "Meta's sign-in opened in your browser. Sign in there; the steps are below."
-msgstr ""
-
-#: src/launcher/core.cpp:1311
-msgid "Open the sign-in link below in a browser."
-msgstr ""
-
-#: src/launcher/core.cpp:1317
-msgid "Complete sign-in in the Meta window."
-msgstr ""
-
-#: src/launcher/core.cpp:1317
+#: src/launcher/core.cpp:1306
 msgid "Waiting for the sign-in address."
 msgstr ""
 
-#: src/launcher/core.cpp:1353
+#: src/launcher/core.cpp:1315
+msgid "Open the sign-in link below in a browser."
+msgstr ""
+
+#: src/launcher/core.cpp:1351
 msgid "Signed out. Installed games remain on this device."
 msgstr ""
 
-#: src/launcher/core.cpp:1357
-#: src/launcher/core.cpp:1417
+#: src/launcher/core.cpp:1355
+#: src/launcher/core.cpp:1415
 msgid "Downloads are unavailable in offline mode."
 msgstr ""
 
-#: src/launcher/core.cpp:1359
+#: src/launcher/core.cpp:1357
 msgid "Sign in to install or update this game."
 msgstr ""
 
-#: src/launcher/core.cpp:1363
-#: src/launcher/core.cpp:1432
+#: src/launcher/core.cpp:1361
+#: src/launcher/core.cpp:1430
 msgid "Choose an absolute folder to install to."
 msgstr ""
 
-#: src/launcher/core.cpp:1419
+#: src/launcher/core.cpp:1417
 msgid "Only games from the Meta store have other versions."
 msgstr ""
 
-#: src/launcher/core.cpp:1425
-#: src/launcher/core.cpp:1495
+#: src/launcher/core.cpp:1423
+#: src/launcher/core.cpp:1529
 msgid "Reconnect the owning account before installing."
 msgstr ""
 
-#: src/launcher/core.cpp:1429
+#: src/launcher/core.cpp:1427
 msgid "Sign in to install this game."
 msgstr ""
 
-#: src/launcher/core.cpp:1518
+#: src/launcher/core.cpp:1552
 msgid "Could not verify installed add-on files. Rescan to retry."
 msgstr ""
 
-#: src/launcher/core.cpp:1597
+#: src/launcher/core.cpp:1631
 msgid "Sign in to install add-ons."
 msgstr ""
 
-#: src/launcher/core.cpp:1600
+#: src/launcher/core.cpp:1634
 msgid "Install the base game before its add-ons."
 msgstr ""
 
-#: src/launcher/core.cpp:1605
-#: src/launcher/core.cpp:1749
+#: src/launcher/core.cpp:1639
+#: src/launcher/core.cpp:1783
 msgid "Refresh add-ons to confirm ownership before installing."
 msgstr ""
 
-#: src/launcher/core.cpp:1613
+#: src/launcher/core.cpp:1647
 msgid "Installed game was not found."
 msgstr ""
 
-#: src/launcher/core.cpp:1616
+#: src/launcher/core.cpp:1650
 msgid "Close this game before removing an add-on."
 msgstr ""
 
-#: src/launcher/core.cpp:1628
+#: src/launcher/core.cpp:1662
 msgid "This game's saves are in use: another save import or export is still running, or the game is open in another Venture window."
 msgstr ""
 
-#: src/launcher/core.cpp:1634
+#: src/launcher/core.cpp:1668
 msgid "Install this game before importing its save data."
 msgstr ""
 
-#: src/launcher/core.cpp:1635
+#: src/launcher/core.cpp:1669
 msgid "Save data imports go to the game's own install."
 msgstr ""
 
-#: src/launcher/core.cpp:1639
+#: src/launcher/core.cpp:1673
 msgid "Close this game before importing its save data."
 msgstr ""
 
 #. {0} is the game's Android package name (com.studio.game); Android/data/{0} is a folder on the headset.
-#: src/launcher/core.cpp:1649
+#: src/launcher/core.cpp:1683
 #, python-brace-format
 msgid "No save data for {0} was found there. Pick a copy of the game's Android/data/{0} folder, or of its files folder."
 msgstr ""
 
-#: src/launcher/core.cpp:1654
-#: src/launcher/core.cpp:1684
+#: src/launcher/core.cpp:1688
+#: src/launcher/core.cpp:1718
 msgid "adb was not found. Install Android platform-tools, or set adb's location in Settings."
 msgstr ""
 
-#: src/launcher/core.cpp:1664
+#: src/launcher/core.cpp:1698
 #: src/launcher/import.cpp:59
 msgid "No headset found. Connect it with a USB cable (or turn on Wi-Fi debugging) and enable developer mode in the Meta Horizon app."
 msgstr ""
 
-#: src/launcher/core.cpp:1673
+#: src/launcher/core.cpp:1707
 msgid "Install this game before sending its save data."
 msgstr ""
 
-#: src/launcher/core.cpp:1674
+#: src/launcher/core.cpp:1708
 msgid "Save data exports come from the game's own install."
 msgstr ""
 
-#: src/launcher/core.cpp:1678
+#: src/launcher/core.cpp:1712
 msgid "Close this game before sending its save data."
 msgstr ""
 
-#: src/launcher/core.cpp:1691
+#: src/launcher/core.cpp:1725
 msgid "Sending save data to the headset..."
 msgstr ""
 
 #. Notice after a game's saves were sent to the headset; the sentences below may follow it.
-#: src/launcher/core.cpp:1698
+#: src/launcher/core.cpp:1732
 #, python-brace-format
 msgid "Sent {0} save file to the headset."
 msgid_plural "Sent {0} save files to the headset."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1700
+#: src/launcher/core.cpp:1734
 #, python-brace-format
 msgid "{0} file the headset would not back up was left unchanged (see the log)."
 msgid_plural "{0} files the headset would not back up were left unchanged (see the log)."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1704
+#: src/launcher/core.cpp:1738
 #, python-brace-format
 msgid "Removed {0} file from the headset that Venture's copy doesn't have."
 msgid_plural "Removed {0} files from the headset that Venture's copy doesn't have."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1707
+#: src/launcher/core.cpp:1741
 msgid "The headset's previous saves are kept in a backup."
 msgstr ""
 
-#: src/launcher/core.cpp:1709
+#: src/launcher/core.cpp:1743
 msgid "Settings and saves the game keeps in private storage stay as they are on the headset."
 msgstr ""
 
-#: src/launcher/core.cpp:1723
+#: src/launcher/core.cpp:1757
 msgid "Importing save data..."
 msgstr ""
 
 #. Notice after a game's saves were imported; the sentences below may follow it.
-#: src/launcher/core.cpp:1730
+#: src/launcher/core.cpp:1764
 #, python-brace-format
 msgid "Imported {0} save file."
 msgid_plural "Imported {0} save files."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1732
+#: src/launcher/core.cpp:1766
 #, python-brace-format
 msgid "{0} file the headset would not send was skipped (see the log)."
 msgid_plural "{0} files the headset would not send were skipped (see the log)."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/core.cpp:1735
+#: src/launcher/core.cpp:1769
 msgid "The save data it replaced is kept in a backup."
 msgstr ""
 
-#: src/launcher/core.cpp:1848
+#: src/launcher/core.cpp:1882
 msgid "Reconnect that account before playing, or choose another."
 msgstr ""
 
 #. {0} is an expansion (OBB) file name, {1} the game's Android package name.
-#: src/launcher/core.cpp:1858
-#: src/launcher/core.cpp:2641
+#: src/launcher/core.cpp:1892
+#: src/launcher/core.cpp:2647
 #, python-brace-format
 msgid "Its install lacks the expansion file {0}. Import the game again together with that file (it is in Android/obb/{1} on the headset)."
 msgstr ""
 
 #. {0} is an expansion (OBB) file name.
-#: src/launcher/core.cpp:1863
+#: src/launcher/core.cpp:1897
 #, python-brace-format
 msgid "This game is not completely installed: its expansion file {0} is missing. Resume its download first."
 msgstr ""
 
-#: src/launcher/core.cpp:1868
+#: src/launcher/core.cpp:1902
 msgid "This game is not completely installed. Resume its download first."
 msgstr ""
 
-#: src/launcher/core.cpp:1879
+#: src/launcher/core.cpp:1913
 msgid "The free trial of this game has ended. Buy it on the Meta Horizon Store to keep playing; your progress is kept."
 msgstr ""
 
-#: src/launcher/core.cpp:1889
+#: src/launcher/core.cpp:1923
 msgid "This game is already starting."
 msgstr ""
 
-#: src/launcher/core.cpp:1891
+#: src/launcher/core.cpp:1925
 msgid "Preparing the game for this headset…"
 msgstr ""
 
-#: src/launcher/core.cpp:1943
+#: src/launcher/core.cpp:1977
 msgid "This game is already running or starting."
 msgstr ""
 
-#: src/launcher/core.cpp:1947
+#: src/launcher/core.cpp:1981
 msgid "Another version of this game is starting."
 msgstr ""
 
-#: src/launcher/core.cpp:1950
+#: src/launcher/core.cpp:1984
 msgid "Another version of this game is running. Quit it first."
 msgstr ""
 
-#: src/launcher/core.cpp:1958
+#: src/launcher/core.cpp:1992
 msgid "This game is already running in another Venture launcher."
 msgstr ""
 
-#: src/launcher/core.cpp:1970
+#: src/launcher/core.cpp:2004
 msgid "Preparing application credentials..."
 msgstr ""
 
-#: src/launcher/core.cpp:1971
+#: src/launcher/core.cpp:2005
 msgid "Updating the installation manifest from Meta..."
 msgstr ""
 
-#: src/launcher/core.cpp:2023
+#: src/launcher/core.cpp:2057
 msgid "Game launch cancelled."
 msgstr ""
 
-#: src/launcher/core.cpp:2036
+#: src/launcher/core.cpp:2070
 msgid "Account changed while the game was starting. Try again."
 msgstr ""
 
-#: src/launcher/core.cpp:2042
+#: src/launcher/core.cpp:2076
 msgid "The library folders changed while the game was starting. Try again."
 msgstr ""
 
-#: src/launcher/core.cpp:2046
+#: src/launcher/core.cpp:2080
 msgid "Wait for this game's downloads to finish, then play again."
 msgstr ""
 
-#: src/launcher/core.cpp:2408
+#: src/launcher/core.cpp:2453
 msgid "Steam started Venture and would close it on quitting, before Venture could add the games. Quit Steam yourself (or switch to Desktop Mode) and start Venture from the desktop to add them."
 msgstr ""
 
-#: src/launcher/core.cpp:2427
+#: src/launcher/core.cpp:2472
 msgid "Verifying your Quest account..."
 msgstr ""
 
-#: src/launcher/core.cpp:2455
+#: src/launcher/core.cpp:2500
 msgid "Meta did not return a numeric account identity. Sign-in was not saved."
 msgstr ""
 
-#: src/launcher/core.cpp:2468
+#: src/launcher/core.cpp:2513
 msgid "Existing local saves were attached to your first account."
 msgstr ""
 
-#: src/launcher/core.cpp:2508
+#: src/launcher/core.cpp:2552
 msgid "That has no oculus:// address. Copy the whole console message or the address itself."
 msgstr ""
 
-#: src/launcher/core.cpp:2510
+#: src/launcher/core.cpp:2554
 msgid "That address is from an earlier sign-in. Copy the one Meta gave for this sign-in."
 msgstr ""
 
-#: src/launcher/core.cpp:2555
-msgid "Meta sign-in is ready."
-msgstr ""
-
 #. Why a game closed, on its card in the library.
-#: src/launcher/core.cpp:2636
+#: src/launcher/core.cpp:2642
 msgid "It needs Android 2D support. Start it again."
 msgstr ""
 
 #. A game closed on its own; {0} is its name, {1} why (a sentence such as "It needs a Meta account...").
-#: src/launcher/core.cpp:2645
 #: src/launcher/core.cpp:2651
 #: src/launcher/core.cpp:2657
 #: src/launcher/core.cpp:2663
-#: src/launcher/core.cpp:2668
-#: src/launcher/core.cpp:2689
+#: src/launcher/core.cpp:2669
+#: src/launcher/core.cpp:2674
+#: src/launcher/core.cpp:2695
 #, python-brace-format
 msgid "{0} closed: {1}"
 msgstr ""
 
 #. Why a game closed, on its card in the library. "Sign in" is the sidebar's button.
-#: src/launcher/core.cpp:2649
+#: src/launcher/core.cpp:2655
 msgid "It needs a Meta account. Use Sign in at the bottom left with the account that owns it, then start it again."
 msgstr ""
 
 #. Why a game closed, on its card in the library.
-#: src/launcher/core.cpp:2655
+#: src/launcher/core.cpp:2661
 msgid "Meta says the signed-in account does not own it, and the game closed. Sign in with the account that bought it, then start it again."
 msgstr ""
 
 #. Why a game closed, on its card in the library.
-#: src/launcher/core.cpp:2661
+#: src/launcher/core.cpp:2667
 msgid "It requires Meta device attestation, which only a real Quest headset can provide, so it cannot run in Venture."
 msgstr ""
 
 #. Why a game closed, on its card in the library; {0} is the game's own message, as it wrote it.
-#: src/launcher/core.cpp:2667
+#: src/launcher/core.cpp:2673
 #, python-brace-format
 msgid "It showed the message \"{0}\" and then quit."
 msgstr ""
 
 #. Why a game closed, on its card in the library. {0} is an OpenXR layer's name (such as XR_APILAYER_FREDEMMOTT_d3d11_metrics), {1} the folder of its files, which names the program.
-#: src/launcher/core.cpp:2685
+#: src/launcher/core.cpp:2691
 #, python-brace-format
 msgid "It crashed inside the OpenXR layer {0}, which another program installed on this PC (its files are in {1}). Venture cannot fix a crash inside another program's layer: update or uninstall that program, then start the game again."
 msgstr ""
 
 #. {0} is the game's name. "Import save data" is the item in the game's menu.
-#: src/launcher/core.cpp:2709
+#: src/launcher/core.cpp:2715
 #, python-brace-format
 msgid "{0} is installed with the saves already on this PC. To use the headset's saves instead, choose Import save data in its menu."
 msgstr ""
@@ -636,12 +622,12 @@ msgstr ""
 
 #. Status badge of an app in the Import list: this version is already installed.
 #: src/launcher/import.cpp:168
-#: src/launcher/ui/views.cpp:78
-#: src/launcher/ui/views.cpp:1249
-#: src/launcher/ui/views.cpp:2059
-#: src/launcher/ui/views.cpp:2059
-#: src/launcher/ui/views.cpp:2077
-#: src/launcher/ui/views.cpp:2079
+#: src/launcher/ui/views.cpp:109
+#: src/launcher/ui/views.cpp:1665
+#: src/launcher/ui/views.cpp:2771
+#: src/launcher/ui/views.cpp:2771
+#: src/launcher/ui/views.cpp:2789
+#: src/launcher/ui/views.cpp:2791
 msgid "Installed"
 msgstr ""
 
@@ -797,189 +783,222 @@ msgid "The original APK is back. Saves and settings stay."
 msgstr ""
 
 #. File sizes; {0} is the number.
-#: src/launcher/ui/views.cpp:43
+#: src/launcher/ui/views.cpp:44
 #, python-brace-format
 msgid "{0:.1f} GB"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:44
+#: src/launcher/ui/views.cpp:45
 #, python-brace-format
 msgid "{0:.0f} MB"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:45
+#: src/launcher/ui/views.cpp:46
 #, python-brace-format
 msgid "{0} KB"
 msgstr ""
 
 #. Library status of a game the account holds only a free trial of, once its play time is used up.
-#: src/launcher/ui/views.cpp:51
+#: src/launcher/ui/views.cpp:52
 msgid "Free trial ended"
 msgstr ""
 
 #. Library status of a game the account holds only a free trial of; {0} is the minutes of play left.
-#: src/launcher/ui/views.cpp:53
+#: src/launcher/ui/views.cpp:54
 #, python-brace-format
 msgid "Free trial · {0} min left"
 msgstr ""
 
 #. Time left of a download.
-#: src/launcher/ui/views.cpp:59
+#: src/launcher/ui/views.cpp:60
 msgid "Less than a minute left"
 msgstr ""
 
 #. Time left of a download; {0} is minutes.
-#: src/launcher/ui/views.cpp:62
+#: src/launcher/ui/views.cpp:63
 #, python-brace-format
 msgid "{0} min left"
 msgstr ""
 
 #. Time left of a download; {0} is hours, {1} minutes.
-#: src/launcher/ui/views.cpp:64
+#: src/launcher/ui/views.cpp:65
 #, python-brace-format
 msgid "{0} hr {1} min left"
 msgstr ""
 
 #. Time left of a download; {0} is hours.
-#: src/launcher/ui/views.cpp:66
+#: src/launcher/ui/views.cpp:67
 #, python-brace-format
 msgid "{0} hr left"
 msgstr ""
 
+#: src/launcher/ui/views.cpp:90
+#: src/launcher/ui/views.cpp:92
+msgid "Today"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:93
+msgid "Yesterday"
+msgstr ""
+
+#. Relative last-played time on a game card; {0} is how many days ago.
+#: src/launcher/ui/views.cpp:96
+#, python-brace-format
+msgid "{0} days ago"
+msgstr ""
+
 #. An add-on's download progress: {0} done of {1} in all.
-#: src/launcher/ui/views.cpp:72
-#: src/launcher/ui/views.cpp:2057
+#: src/launcher/ui/views.cpp:103
+#: src/launcher/ui/views.cpp:2769
 msgid "Queued"
 msgstr ""
 
 #. Download state while Venture checks the account owns the game and picks its build.
-#: src/launcher/ui/views.cpp:74
+#: src/launcher/ui/views.cpp:105
 msgid "Checking ownership and build"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:75
-#: src/launcher/ui/views.cpp:1251
+#: src/launcher/ui/views.cpp:106
+#: src/launcher/ui/views.cpp:1667
 msgid "Downloading"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:76
-#: src/launcher/ui/views.cpp:1070
-#: src/launcher/ui/views.cpp:1255
+#: src/launcher/ui/views.cpp:107
+#: src/launcher/ui/views.cpp:1467
+#: src/launcher/ui/views.cpp:1671
 msgid "Paused"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:77
-#: src/launcher/ui/views.cpp:1072
-#: src/launcher/ui/views.cpp:1135
-#: src/launcher/ui/views.cpp:1253
+#: src/launcher/ui/views.cpp:108
+#: src/launcher/ui/views.cpp:1469
+#: src/launcher/ui/views.cpp:1545
+#: src/launcher/ui/views.cpp:1669
 msgid "Needs attention"
 msgstr ""
 
 #. Name shown for a Meta account that has no name or alias.
-#: src/launcher/ui/views.cpp:92
-#: src/launcher/ui/views.cpp:106
-#: src/launcher/ui/views.cpp:768
+#: src/launcher/ui/views.cpp:123
+#: src/launcher/ui/views.cpp:137
+#: src/launcher/ui/views.cpp:1009
 msgid "Meta account"
 msgstr ""
 
-#. {0} is how many games.
-#: src/launcher/ui/views.cpp:458
+#. Banner shown while Steam is running and Venture has shortcuts waiting to sync; {0} is how many games.
+#: src/launcher/ui/views.cpp:560
 #, python-brace-format
-msgid "{0} games will appear in Steam after it restarts."
+msgid "{0} game will appear in Steam after it restarts."
+msgid_plural "{0} games will appear in Steam after it restarts."
+msgstr[0] ""
+msgstr[1] ""
+
+#. Banner shown while Steam is running and removed shortcuts are waiting to clear.
+#: src/launcher/ui/views.cpp:563
+msgid "Steam shortcuts will update after Steam restarts."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:462
-#: src/launcher/ui/views.cpp:463
-#: src/launcher/ui/views.cpp:2331
-#: src/launcher/ui/views.cpp:2335
+#: src/launcher/ui/views.cpp:564
+#: src/launcher/ui/views.cpp:3048
+#: src/launcher/ui/views.cpp:3056
 msgid "Waiting for Steam to close"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:462
-#: src/launcher/ui/views.cpp:463
-#: src/launcher/ui/views.cpp:2331
-#: src/launcher/ui/views.cpp:2335
+#: src/launcher/ui/views.cpp:564
+#: src/launcher/ui/views.cpp:3048
+#: src/launcher/ui/views.cpp:3056
 msgid "Restart Steam"
 msgstr ""
 
-#. Tag under the Venture name in the sidebar on a pre-release (experimental) build. Short, in capitals.
-#: src/launcher/ui/views.cpp:634
+#. Tooltip on the close button that hides the Steam restart banner for this session.
+#: src/launcher/ui/views.cpp:577
+msgid "Dismiss"
+msgstr ""
+
+#. Tooltip of the titlebar button that expands or collapses the left sidebar.
+#: src/launcher/ui/views.cpp:657
+#: src/launcher/ui/views.cpp:861
+msgid "Expand sidebar"
+msgstr ""
+
+#. Tooltip of the titlebar button that expands or collapses the left sidebar.
+#: src/launcher/ui/views.cpp:657
+#: src/launcher/ui/views.cpp:861
+msgid "Collapse sidebar"
+msgstr ""
+
+#. Tag beside the Venture name in the titlebar on a pre-release (experimental) build. Short, in capitals.
+#: src/launcher/ui/views.cpp:690
 msgid "EXPERIMENTAL"
 msgstr ""
 
-#. Tooltip on the sidebar's EXPERIMENTAL tag. {0} is the version, such as 0.3.0-alpha.2.
-#: src/launcher/ui/views.cpp:654
+#. Tooltip on the titlebar's EXPERIMENTAL tag. {0} is the version, such as 0.3.0-alpha.2.
+#: src/launcher/ui/views.cpp:705
 #, python-brace-format
 msgid "Experimental build {0}. Pre-releases bring new features first and may have bugs. Settings > Updates chooses which releases Venture offers."
 msgstr ""
 
 #. Sidebar pages.
-#: src/launcher/ui/views.cpp:675
-#: src/launcher/ui/views.cpp:786
-#: src/launcher/ui/views.cpp:806
-#: src/launcher/ui/views.cpp:1204
-#: src/launcher/ui/views.cpp:1205
-#: src/launcher/ui/views.cpp:2258
+#: src/launcher/ui/views.cpp:884
+#: src/launcher/ui/views.cpp:1068
+#: src/launcher/ui/views.cpp:1091
+#: src/launcher/ui/views.cpp:1618
+#: src/launcher/ui/views.cpp:1619
+#: src/launcher/ui/views.cpp:2975
 msgid "Library"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:676
-#: src/launcher/ui/views.cpp:2132
+#: src/launcher/ui/views.cpp:885
+#: src/launcher/ui/views.cpp:2844
 msgid "Downloads"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:677
-#: src/launcher/ui/views.cpp:3679
-#: src/launcher/ui/views.cpp:3695
-#: src/launcher/ui/views.cpp:4008
+#: src/launcher/ui/views.cpp:886
+#: src/launcher/ui/views.cpp:4437
+#: src/launcher/ui/views.cpp:4453
+#: src/launcher/ui/views.cpp:4766
 msgid "Import"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:678
-#: src/launcher/ui/views.cpp:1552
-#: src/launcher/ui/views.cpp:1557
-#: src/launcher/ui/views.cpp:1579
-#: src/launcher/ui/views.cpp:5418
-#: src/launcher/ui/views.cpp:5421
+#: src/launcher/ui/views.cpp:887
+#: src/launcher/ui/views.cpp:2032
+#: src/launcher/ui/views.cpp:6190
+#: src/launcher/ui/views.cpp:6193
 msgid "Controls"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:679
-#: src/launcher/ui/views.cpp:1553
-#: src/launcher/ui/views.cpp:1558
-#: src/launcher/ui/views.cpp:1581
-#: src/launcher/ui/views.cpp:2224
+#: src/launcher/ui/views.cpp:888
+#: src/launcher/ui/views.cpp:2036
+#: src/launcher/ui/views.cpp:2939
 msgid "Settings"
 msgstr ""
 
 #. Tooltip of the Donate row at the bottom of the sidebar.
 #. Button in Settings > About that opens the Ko-fi donation page.
-#: src/launcher/ui/views.cpp:730
-#: src/launcher/ui/views.cpp:2681
+#: src/launcher/ui/views.cpp:977
+#: src/launcher/ui/views.cpp:3402
 msgid "Donate on Ko-fi"
 msgstr ""
 
 #. Row at the bottom of the sidebar that opens the Ko-fi donation page.
-#: src/launcher/ui/views.cpp:741
+#: src/launcher/ui/views.cpp:989
 msgid "Donate"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:761
-#: src/launcher/ui/views.cpp:3479
+#: src/launcher/ui/views.cpp:1004
+#: src/launcher/ui/views.cpp:4232
 msgid "Sign in"
 msgstr ""
 
 #. Under the account name at the bottom of the sidebar.
-#: src/launcher/ui/views.cpp:765
-#: src/launcher/ui/views.cpp:3437
+#: src/launcher/ui/views.cpp:1006
+#: src/launcher/ui/views.cpp:4190
 msgid "Connect your Meta account"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:766
+#: src/launcher/ui/views.cpp:1007
 msgid "Offline"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:767
+#: src/launcher/ui/views.cpp:1008
 #, python-brace-format
 msgid "{0} account"
 msgid_plural "{0} accounts"
@@ -987,666 +1006,824 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. Tooltip of the warning icon beside the Library title; the reason follows.
-#: src/launcher/ui/views.cpp:795
+#: src/launcher/ui/views.cpp:1077
 msgid "Meta didn't confirm your full library, so games confirmed earlier are kept. "
 msgstr ""
 
 #. Label in front of the library's sort order ("Sort by: Name").
-#: src/launcher/ui/views.cpp:799
-#: src/launcher/ui/views.cpp:824
+#: src/launcher/ui/views.cpp:1084
+#: src/launcher/ui/views.cpp:1109
 msgid "Sort by: "
 msgstr ""
 
 #. Library sort orders, after "Sort by: ".
-#: src/launcher/ui/views.cpp:799
-#: src/launcher/ui/views.cpp:804
+#: src/launcher/ui/views.cpp:1084
+#: src/launcher/ui/views.cpp:1089
 msgid "Recently played"
 msgstr ""
 
 #. Library sort orders, after "Sort by: ".
-#: src/launcher/ui/views.cpp:804
+#: src/launcher/ui/views.cpp:1089
 msgid "Name"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:821
+#: src/launcher/ui/views.cpp:1106
 msgid "Search"
 msgstr ""
 
 #. Library filter chips; {0} is how many games each shows.
-#: src/launcher/ui/views.cpp:843
+#: src/launcher/ui/views.cpp:1135
 #, python-brace-format
 msgid "All  {0}"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:844
+#: src/launcher/ui/views.cpp:1136
 #, python-brace-format
 msgid "Installed  {0}"
 msgstr ""
 
+#. Library filter chip showing installed games that have an update available; {0} is how many.
+#: src/launcher/ui/views.cpp:1150
+#, python-brace-format
+msgid "Updates  {0}"
+msgstr ""
+
 #. Library filter chip that lists the games the player hid; {0} is how many.
-#: src/launcher/ui/views.cpp:852
+#: src/launcher/ui/views.cpp:1156
 #, python-brace-format
 msgid "Show hidden  {0}"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:889
+#: src/launcher/ui/views.cpp:1189
 msgid "Finding your games…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:891
+#: src/launcher/ui/views.cpp:1191
 msgid "No results"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:893
+#: src/launcher/ui/views.cpp:1193
 msgid "Nothing installed yet"
 msgstr ""
 
 #. Library empty state when the player hid every game; "Show hidden" is the filter chip.
-#: src/launcher/ui/views.cpp:896
+#: src/launcher/ui/views.cpp:1196
 msgid "All your games are hidden"
 msgstr ""
 
 #. Library empty state when the player hid every game; "Show hidden" is the filter chip.
-#: src/launcher/ui/views.cpp:896
+#: src/launcher/ui/views.cpp:1196
 msgid "Select Show hidden to see them."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:898
-#: src/launcher/ui/views.cpp:900
+#: src/launcher/ui/views.cpp:1198
+#: src/launcher/ui/views.cpp:1200
 msgid "No games yet"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:898
+#: src/launcher/ui/views.cpp:1198
 msgid "Sign in, or import a game."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:905
-#: src/launcher/ui/views.cpp:3467
+#: src/launcher/ui/views.cpp:1205
+#: src/launcher/ui/views.cpp:4220
 msgid "Refresh library"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:911
-#: src/launcher/ui/views.cpp:3439
+#: src/launcher/ui/views.cpp:1211
+#: src/launcher/ui/views.cpp:4192
 msgid "Sign in with Meta"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:994
-#: src/launcher/ui/views.cpp:1093
-#: src/launcher/ui/views.cpp:1458
+#: src/launcher/ui/views.cpp:1354
+#: src/launcher/ui/views.cpp:1499
+#: src/launcher/ui/views.cpp:1916
 msgid "Unhide"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:994
-#: src/launcher/ui/views.cpp:1093
-#: src/launcher/ui/views.cpp:1458
+#: src/launcher/ui/views.cpp:1354
+#: src/launcher/ui/views.cpp:1499
+#: src/launcher/ui/views.cpp:1916
 msgid "Hide from library"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1022
-#: src/launcher/ui/views.cpp:1091
-#: src/launcher/ui/views.cpp:1337
+#: src/launcher/ui/views.cpp:1374
+#: src/launcher/ui/views.cpp:1494
+#: src/launcher/ui/views.cpp:1747
 msgid "Update"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1024
-#: src/launcher/ui/views.cpp:1076
-#: src/launcher/ui/views.cpp:1260
+#: src/launcher/ui/views.cpp:1397
+#: src/launcher/ui/views.cpp:5521
+msgid "Update now"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:1399
+#: src/launcher/ui/views.cpp:1676
 msgid "Update available"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1062
-#: src/launcher/ui/views.cpp:1247
+#: src/launcher/ui/views.cpp:1413
+msgid "Updates pinned (newer version available)"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:1413
+msgid "Updates pinned"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:1455
+#: src/launcher/ui/views.cpp:1663
 msgid "Playing now"
 msgstr ""
 
 #. Status under a library entry; {0} is the percentage done.
-#: src/launcher/ui/views.cpp:1067
+#: src/launcher/ui/views.cpp:1462
 #, python-brace-format
 msgid "Downloading  {0:.0f}%"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1074
+#: src/launcher/ui/views.cpp:1471
 msgid "Partly downloaded"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1074
-#: src/launcher/ui/views.cpp:1257
+#: src/launcher/ui/views.cpp:1471
+#: src/launcher/ui/views.cpp:1673
 msgid "Not installed"
 msgstr ""
 
 #. Status under a library entry the player hid, while hidden entries are shown.
-#: src/launcher/ui/views.cpp:1083
-#: src/launcher/ui/views.cpp:1271
+#: src/launcher/ui/views.cpp:1479
+#: src/launcher/ui/views.cpp:1691
 msgid "Hidden"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1126
-#: src/launcher/ui/views.cpp:2172
+#: src/launcher/ui/views.cpp:1497
+#: src/launcher/ui/views.cpp:1870
+msgid "Unpin updates"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:1497
+#: src/launcher/ui/views.cpp:1870
+#: src/launcher/ui/views.cpp:2433
+msgid "Pin current version"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:1536
+#: src/launcher/ui/views.cpp:2887
 msgid "Importing"
 msgstr ""
 
 #. Download progress: {0} done of {1} in all, both sizes such as 1.2 GB.
-#: src/launcher/ui/views.cpp:1156
-#: src/launcher/ui/views.cpp:2174
-#: src/launcher/ui/views.cpp:4293
-#: src/launcher/ui/views.cpp:4727
+#: src/launcher/ui/views.cpp:1566
+#: src/launcher/ui/views.cpp:2889
+#: src/launcher/ui/views.cpp:5051
+#: src/launcher/ui/views.cpp:5485
 #, python-brace-format
 msgid "{0} of {1}"
 msgstr ""
 
-#. The installed game's version, such as "Version 1.2.0".
-#. An import's version: {0} is the version name, {1} the version code (a number).
-#: src/launcher/ui/views.cpp:1277
-#: src/launcher/ui/views.cpp:2678
-#: src/launcher/ui/views.cpp:2687
-#: src/launcher/ui/views.cpp:3651
-#, python-brace-format
-msgid "Version {0}"
+#. Badge on a game whose current build is pinned against automatic update prompts.
+#: src/launcher/ui/views.cpp:1680
+msgid "Pinned"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1288
+#: src/launcher/ui/views.cpp:1697
 msgid "Meta's asset catalog was unavailable when this was installed; some downloadable content may be missing."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1323
-#: src/launcher/ui/views.cpp:1945
+#. Tooltip on the folder button beside Play on a game's page.
+#: src/launcher/ui/views.cpp:1715
+msgid "Open game folder"
+msgstr ""
+
+#. Tooltip on the overflow menu button beside Play on a game's page.
+#: src/launcher/ui/views.cpp:1724
+msgid "More options"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:1733
+#: src/launcher/ui/views.cpp:2657
 msgid "Reconnect to play"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1328
+#: src/launcher/ui/views.cpp:1738
 msgid "Quitting..."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1328
+#: src/launcher/ui/views.cpp:1738
 msgid "Quit game"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1331
+#: src/launcher/ui/views.cpp:1741
 msgid "Play"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1343
+#. Update button on a game's page when the new version name is known; {0} is the version.
+#: src/launcher/ui/views.cpp:1750
+#, python-brace-format
+msgid "Update to {0}"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:1761
 msgid "Pause download"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1368
+#: src/launcher/ui/views.cpp:1786
 msgid "Resume download"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1368
-#: src/launcher/ui/views.cpp:2085
-#: src/launcher/ui/views.cpp:2088
-#: src/launcher/ui/views.cpp:4177
+#: src/launcher/ui/views.cpp:1786
+#: src/launcher/ui/views.cpp:2797
+#: src/launcher/ui/views.cpp:2800
+#: src/launcher/ui/views.cpp:4935
 msgid "Install"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1374
+#: src/launcher/ui/views.cpp:1793
 msgid "Sign in to Meta to install this game."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1390
+#. Label and value in the game info card when updates are pinned and a newer build is available.
+#. Settings section: checking for new Venture versions and which kind it offers.
+#: src/launcher/ui/views.cpp:1807
+#: src/launcher/ui/views.cpp:3300
+msgid "Updates"
+msgstr ""
+
+#. Label and value in the game info card when updates are pinned and a newer build is available.
+#: src/launcher/ui/views.cpp:1807
+msgid "Update held"
+msgstr ""
+
+#. Label in the game info card for when the game was last played.
+#: src/launcher/ui/views.cpp:1810
+#: src/launcher/ui/views.cpp:1820
+msgid "Last played"
+msgstr ""
+
+#. Label and status values in the game info card for Steam shortcut status.
+#: src/launcher/ui/views.cpp:1813
+msgid "In Steam"
+msgstr ""
+
+#. Label and status values in the game info card for Steam shortcut status.
+#: src/launcher/ui/views.cpp:1813
+msgid "Not in Steam"
+msgstr ""
+
+#. Label and value in the game info card when modded/replaced files are present.
+#: src/launcher/ui/views.cpp:1817
+#: src/launcher/ui/views.cpp:2028
+#: src/launcher/ui/views.cpp:2395
+msgid "Mods"
+msgstr ""
+
+#. Label and value in the game info card when modded/replaced files are present.
+#: src/launcher/ui/views.cpp:1817
+#, python-brace-format
+msgid "{0} modified file"
+msgid_plural "{0} modified files"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/launcher/ui/views.cpp:1851
 msgid "Open folder"
 msgstr ""
 
 #. Settings row: Venture looks for a newer version when it starts.
-#: src/launcher/ui/views.cpp:1410
-#: src/launcher/ui/views.cpp:2582
+#: src/launcher/ui/views.cpp:1865
+#: src/launcher/ui/views.cpp:3303
 msgid "Check for updates"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1414
+#: src/launcher/ui/views.cpp:1872
 msgid "Install another version…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1414
+#: src/launcher/ui/views.cpp:1872
 msgid "Install a version…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1419
+#: src/launcher/ui/views.cpp:1877
 msgid "Remove from Steam"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1419
-#: src/launcher/ui/views.cpp:3995
-#: src/launcher/ui/views.cpp:4172
+#: src/launcher/ui/views.cpp:1877
+#: src/launcher/ui/views.cpp:4753
+#: src/launcher/ui/views.cpp:4930
 msgid "Add to Steam"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1438
+#: src/launcher/ui/views.cpp:1896
 msgid "Show save data"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1439
+#: src/launcher/ui/views.cpp:1897
 msgid "Show game data"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1442
+#: src/launcher/ui/views.cpp:1900
 msgid "Import save data"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1448
+#: src/launcher/ui/views.cpp:1906
 msgid "Link to store page…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1453
+#: src/launcher/ui/views.cpp:1911
 msgid "Remove store link"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1460
-#: src/launcher/ui/views.cpp:4242
+#: src/launcher/ui/views.cpp:1918
+#: src/launcher/ui/views.cpp:5000
 msgid "Uninstall"
 msgstr ""
 
 #. Heading of the card shown after a game stopped; {0} is the game's name.
-#: src/launcher/ui/views.cpp:1491
+#: src/launcher/ui/views.cpp:1949
 #, python-brace-format
 msgid "{0} stopped unexpectedly"
 msgstr ""
 
 #. Heading of the card shown after a game stopped; {0} is the game's name.
-#: src/launcher/ui/views.cpp:1491
+#: src/launcher/ui/views.cpp:1949
 #, python-brace-format
 msgid "{0} closed"
 msgstr ""
 
 #. {0} is the game process's exit code.
-#: src/launcher/ui/views.cpp:1495
+#: src/launcher/ui/views.cpp:1953
 #, python-brace-format
 msgid "Exit code {0}"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1502
-#: src/launcher/ui/views.cpp:1517
+#: src/launcher/ui/views.cpp:1960
+#: src/launcher/ui/views.cpp:1975
 msgid "Report issue"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1502
-#: src/launcher/ui/views.cpp:1514
+#: src/launcher/ui/views.cpp:1960
+#: src/launcher/ui/views.cpp:1972
 msgid "Copy log"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1502
-#: src/launcher/ui/views.cpp:1505
+#: src/launcher/ui/views.cpp:1960
+#: src/launcher/ui/views.cpp:1963
 msgid "Hide log"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1505
+#: src/launcher/ui/views.cpp:1963
 msgid "Show log"
 msgstr ""
 
 #. Game page tab; {0} is how many add-ons the game has.
-#: src/launcher/ui/views.cpp:1542
+#: src/launcher/ui/views.cpp:2006
 msgid "Add-ons"
 msgstr ""
 
 #. Game page tab; {0} is how many add-ons the game has.
-#: src/launcher/ui/views.cpp:1542
+#: src/launcher/ui/views.cpp:2006
 #, python-brace-format
 msgid "Add-ons  {0}"
 msgstr ""
 
 #. Game page tabs.
-#: src/launcher/ui/views.cpp:1547
-#: src/launcher/ui/views.cpp:1572
-#: src/launcher/ui/views.cpp:2666
+#: src/launcher/ui/views.cpp:2014
+#: src/launcher/ui/views.cpp:2079
+#: src/launcher/ui/views.cpp:3387
 msgid "About"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1551
-#: src/launcher/ui/views.cpp:1559
-#: src/launcher/ui/views.cpp:1577
-#: src/launcher/ui/views.cpp:1708
-msgid "Mods"
+#. Game page tab showing Meta Store developer posts and patch notes.
+#: src/launcher/ui/views.cpp:2018
+msgid "Changelog"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1704
+#. Summary line on a game's Changelog tab while fetching Meta Store developer posts.
+#: src/launcher/ui/views.cpp:2171
+msgid "Loading developer posts…"
+msgstr ""
+
+#. Summary line on a game's Changelog tab; {0} is how many developer posts were found.
+#: src/launcher/ui/views.cpp:2174
+#, python-brace-format
+msgid "{0} developer post"
+msgid_plural "{0} developer posts"
+msgstr[0] ""
+msgstr[1] ""
+
+#. Summary line on a game's Changelog tab in offline mode.
+#: src/launcher/ui/views.cpp:2177
+msgid "Unavailable in offline mode"
+msgstr ""
+
+#. Summary line on a game's Changelog tab when no posts were published.
+#: src/launcher/ui/views.cpp:2180
+msgid "No developer posts on Meta Store"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:2194
+msgid "Refresh"
+msgstr ""
+
+#. Button on a game's Changelog tab that opens the game's Meta Store page in a browser.
+#: src/launcher/ui/views.cpp:2197
+#: src/launcher/ui/views.cpp:2198
+msgid "Meta Store"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:2210
+#: src/launcher/ui/views.cpp:2587
+#: src/launcher/ui/views.cpp:5070
+#: src/launcher/ui/views.cpp:5685
+msgid "Try again"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:2221
+msgid "Connect to the internet to load developer posts and patch notes from Meta Store."
+msgstr ""
+
+#: src/launcher/ui/views.cpp:2222
+msgid "The developer has not published any update posts on the Meta Store for this title yet."
+msgstr ""
+
+#. Button on a changelog post card that opens the developer post on meta.com.
+#: src/launcher/ui/views.cpp:2233
+#: src/launcher/ui/views.cpp:2244
+msgid "Open post"
+msgstr ""
+
+#. Link collapsing a long developer post on the Changelog tab.
+#: src/launcher/ui/views.cpp:2259
+msgid "Show less"
+msgstr ""
+
+#. Link expanding a long developer post on the Changelog tab.
+#: src/launcher/ui/views.cpp:2269
+msgid "Read full post"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:2391
 msgid "Add mods"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1705
+#: src/launcher/ui/views.cpp:2392
 msgid "Restore original APK"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1713
+#: src/launcher/ui/views.cpp:2400
 msgid "Mod packages (.qmod), a patched APK of this version, or files your mods take. Dropping them on this window works too. Changes apply at the next launch."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1719
+#: src/launcher/ui/views.cpp:2406
 msgid "None: the APK is not patched"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1722
+#: src/launcher/ui/views.cpp:2409
 msgid "Scotland2: libsl2.so is missing"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1727
+#: src/launcher/ui/views.cpp:2415
 msgid "Mod loader"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1733
+#: src/launcher/ui/views.cpp:2421
 msgid "Puts back the APK this game had before a patched one replaced it. Saves and settings stay."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1734
+#: src/launcher/ui/views.cpp:2422
 msgid "Patch the APK with a mod patcher (QuestPatcher or ModsBeforeFriday), then drop the patched APK here: its saves and settings stay."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1740
+#: src/launcher/ui/views.cpp:2430
+msgid "Pinned · a newer version is available on Meta Store"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:2431
+msgid "Updates are held so installed mods stay compatible"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:2432
+msgid "Hold game updates to avoid breaking installed mods"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:2442
 msgid "Installed mods"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1750
+#: src/launcher/ui/views.cpp:2452
 #, python-brace-format
 msgid "Needs {0}"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1753
+#: src/launcher/ui/views.cpp:2455
 #, python-brace-format
 msgid "Made for game version {0}"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1759
-#: src/launcher/ui/views.cpp:1774
-#: src/launcher/ui/views.cpp:3578
-#: src/launcher/ui/views.cpp:6205
+#: src/launcher/ui/views.cpp:2461
+#: src/launcher/ui/views.cpp:2476
+#: src/launcher/ui/views.cpp:4336
+#: src/launcher/ui/views.cpp:6978
 msgid "Remove"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1769
+#: src/launcher/ui/views.cpp:2471
 msgid "Files for mods"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1785
+#: src/launcher/ui/views.cpp:2487
 msgid "Replace…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1785
+#: src/launcher/ui/views.cpp:2487
 msgid "Restore"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1787
+#: src/launcher/ui/views.cpp:2489
 msgid "Expansion files (OBB)"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1792
+#: src/launcher/ui/views.cpp:2494
 msgid "Replaced with your file"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1800
+#: src/launcher/ui/views.cpp:2502
 msgid "Writes the file you choose over this one. The original is not kept: Restore downloads it again from Meta."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1802
+#: src/launcher/ui/views.cpp:2504
 msgid "Writes the file you choose over this one. The original is not kept: install or import the game again to get it back."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1810
+#: src/launcher/ui/views.cpp:2512
 msgid "Removes your file and downloads the store's file again from Meta."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1825
+#: src/launcher/ui/views.cpp:2529
 msgid "A Quest game from your Meta library."
 msgstr ""
 
 #. Heading of the store details beside a game's description.
-#: src/launcher/ui/views.cpp:1831
+#: src/launcher/ui/views.cpp:2538
 msgid "Additional details"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1834
+#: src/launcher/ui/views.cpp:2541
 msgid "Publisher"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1836
+#: src/launcher/ui/views.cpp:2543
 msgid "Installed version"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1836
+#: src/launcher/ui/views.cpp:2543
 msgid "Unknown"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1837
+#: src/launcher/ui/views.cpp:2544
 msgid "Size on disk"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1840
+#: src/launcher/ui/views.cpp:2547
 msgid "Latest version"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1841
+#: src/launcher/ui/views.cpp:2548
 msgid "Download size"
 msgstr ""
 
 #. Row label before the account a game plays as, installs with or is owned by.
-#: src/launcher/ui/views.cpp:1848
-#: src/launcher/ui/views.cpp:1893
+#: src/launcher/ui/views.cpp:2555
+#: src/launcher/ui/views.cpp:2605
 msgid "Owned by"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1848
+#: src/launcher/ui/views.cpp:2555
 msgid "Owner"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1850
+#: src/launcher/ui/views.cpp:2557
 msgid "Platform"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1871
+#: src/launcher/ui/views.cpp:2579
 msgid "Checking the latest release…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1879
-#: src/launcher/ui/views.cpp:4312
-#: src/launcher/ui/views.cpp:4920
-msgid "Try again"
-msgstr ""
-
 #. Row label before the account a game plays as, installs with or is owned by.
-#: src/launcher/ui/views.cpp:1893
+#: src/launcher/ui/views.cpp:2605
 msgid "Playing as"
 msgstr ""
 
 #. Row label before the account a game plays as, installs with or is owned by.
-#: src/launcher/ui/views.cpp:1893
+#: src/launcher/ui/views.cpp:2605
 msgid "Installing with"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1945
+#: src/launcher/ui/views.cpp:2657
 msgid "Active account"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1945
-#: src/launcher/ui/views.cpp:3505
+#: src/launcher/ui/views.cpp:2657
+#: src/launcher/ui/views.cpp:4258
 msgid "Signed in"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:1982
+#: src/launcher/ui/views.cpp:2694
 msgid "Checking what's available…"
 msgstr ""
 
 #. Add-ons summary: {0} add-ons the account owns, {1} add-ons the game has.
-#: src/launcher/ui/views.cpp:1984
+#: src/launcher/ui/views.cpp:2696
 #, python-brace-format
 msgid "{0} owned  ·  {1} available"
 msgstr ""
 
 #. Add-ons summary; {0} is how many add-ons the game has.
-#: src/launcher/ui/views.cpp:1986
+#: src/launcher/ui/views.cpp:2698
 #, python-brace-format
 msgid "{0} available  ·  none owned by this account"
 msgstr ""
 
 #. Button installing every add-on the account owns; {0} is how many.
-#: src/launcher/ui/views.cpp:2008
+#: src/launcher/ui/views.cpp:2720
 #, python-brace-format
 msgid "Install all owned ({0})"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2020
+#: src/launcher/ui/views.cpp:2732
 msgid "Add-ons are checked against the account that owns this game."
 msgstr ""
 
 #. Button switching to another account; {0} is its name.
-#: src/launcher/ui/views.cpp:2024
+#: src/launcher/ui/views.cpp:2736
 #, python-brace-format
 msgid "Switch to {0}"
 msgstr ""
 
 #. An add-on's download progress: {0} done of {1} in all.
-#: src/launcher/ui/views.cpp:2057
+#: src/launcher/ui/views.cpp:2769
 #, python-brace-format
 msgid "Downloading  ·  {0} of {1}"
 msgstr ""
 
 #. An add-on the account owns but has not installed.
-#: src/launcher/ui/views.cpp:2062
-#: src/launcher/ui/views.cpp:2062
+#: src/launcher/ui/views.cpp:2774
+#: src/launcher/ui/views.cpp:2774
 msgid "Owned"
 msgstr ""
 
 #. An add-on the account does not own; "Meta store" follows its price.
-#: src/launcher/ui/views.cpp:2065
+#: src/launcher/ui/views.cpp:2777
 msgid "Available in the Meta store"
 msgstr ""
 
 #. An add-on the account does not own; "Meta store" follows its price.
-#: src/launcher/ui/views.cpp:2065
+#: src/launcher/ui/views.cpp:2777
 msgid "Meta store"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2074
+#: src/launcher/ui/views.cpp:2786
 msgid "Close the game to remove add-ons"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2090
+#: src/launcher/ui/views.cpp:2802
 msgid "Install the game first"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2092
-#: src/launcher/ui/views.cpp:2094
+#: src/launcher/ui/views.cpp:2804
+#: src/launcher/ui/views.cpp:2806
 msgid "Not owned"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2119
+#: src/launcher/ui/views.cpp:2831
 msgid "Show fewer"
 msgstr ""
 
 #. Expands the list of add-ons the account does not own; {0} is how many.
-#: src/launcher/ui/views.cpp:2121
+#: src/launcher/ui/views.cpp:2833
 #, python-brace-format
 msgid "Show {0} more add-on you don't own"
 msgid_plural "Show {0} more add-ons you don't own"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/ui/views.cpp:2142
+#: src/launcher/ui/views.cpp:2854
 msgid "No downloads"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2144
-#: src/launcher/ui/views.cpp:2146
+#: src/launcher/ui/views.cpp:2856
+#: src/launcher/ui/views.cpp:2858
 msgid "Go to library"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2234
+#: src/launcher/ui/views.cpp:2951
 msgid "Appearance"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2242
+#: src/launcher/ui/views.cpp:2959
 msgid "Interface size"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2262
+#: src/launcher/ui/views.cpp:2979
 msgid "Games folder"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2267
+#: src/launcher/ui/views.cpp:2984
 msgid "Android platform-tools (adb)"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2269
+#: src/launcher/ui/views.cpp:2986
 msgid "Found automatically"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2273
+#: src/launcher/ui/views.cpp:2990
 msgid "Add games to Steam"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2279
+#: src/launcher/ui/views.cpp:2996
 msgid "Add new games to Steam"
 msgstr ""
 
 #. Choices for "Downloads at once".
-#: src/launcher/ui/views.cpp:2288
+#: src/launcher/ui/views.cpp:3005
 msgid "One at a time"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2291
+#: src/launcher/ui/views.cpp:3008
 msgid "Downloads at once"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2304
+#: src/launcher/ui/views.cpp:3021
 msgid "Ask when installing"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2311
+#: src/launcher/ui/views.cpp:3028
 msgid "Look up imported games online"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2326
+#: src/launcher/ui/views.cpp:3043
 msgid "Finds an imported game's store page on OculusDB. Only its package name is sent."
 msgstr ""
 
-#. Settings row; {0} is how many games.
-#: src/launcher/ui/views.cpp:2333
+#. Settings row; {0} is how many games are waiting to sync to Steam.
+#: src/launcher/ui/views.cpp:3052
 #, python-brace-format
-msgid "{0} games are waiting for Steam"
+msgid "{0} game is waiting for Steam"
+msgid_plural "{0} games are waiting for Steam"
+msgstr[0] ""
+msgstr[1] ""
+
+#. Settings row when removed shortcuts are waiting for Steam to restart.
+#: src/launcher/ui/views.cpp:3054
+msgid "Steam shortcuts are waiting for Steam"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2347
-#: src/launcher/ui/views.cpp:3167
+#: src/launcher/ui/views.cpp:3068
+#: src/launcher/ui/views.cpp:3919
 msgid "Display"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2360
-#: src/launcher/ui/views.cpp:3172
+#: src/launcher/ui/views.cpp:3081
+#: src/launcher/ui/views.cpp:3925
 msgid "Runtime"
 msgstr ""
 
 #. Settings > VR runtime, the default choice: the system's active OpenXR runtime, its name after.
-#: src/launcher/ui/views.cpp:2380
+#: src/launcher/ui/views.cpp:3101
 msgid "Default"
 msgstr ""
 
 #. Settings > VR runtime: a chosen runtime that is no longer installed.
-#: src/launcher/ui/views.cpp:2396
+#: src/launcher/ui/views.cpp:3117
 msgid "not found"
 msgstr ""
 
 #. Settings row: which installed OpenXR runtime games run on.
-#: src/launcher/ui/views.cpp:2405
+#: src/launcher/ui/views.cpp:3126
 msgid "VR runtime"
 msgstr ""
 
 #. Settings > VR runtime, under the row's name.
-#: src/launcher/ui/views.cpp:2407
+#: src/launcher/ui/views.cpp:3128
 msgid "The OpenXR runtime games run on. Choose the one your headset uses when another is active, such as SteamVR for a Steam Frame while Virtual Desktop is the active runtime."
 msgstr ""
 
 #. Choices for "Passthrough (mixed reality)": Color key shows a chosen color as see-through.
 #. Choices for "Compress textures".
 #. Choices for "Match game resolution".
-#: src/launcher/ui/views.cpp:2429
-#: src/launcher/ui/views.cpp:2522
-#: src/launcher/ui/views.cpp:2714
-#: src/launcher/ui/views.cpp:2942
-#: src/launcher/ui/views.cpp:3047
-#: src/launcher/ui/views.cpp:3327
+#: src/launcher/ui/views.cpp:3150
+#: src/launcher/ui/views.cpp:3243
+#: src/launcher/ui/views.cpp:3435
+#: src/launcher/ui/views.cpp:3663
+#: src/launcher/ui/views.cpp:3799
+#: src/launcher/ui/views.cpp:4080
 msgid "Automatic"
 msgstr ""
 
 #. Choices for "Passthrough (mixed reality)": Color key shows a chosen color as see-through.
-#: src/launcher/ui/views.cpp:2429
+#: src/launcher/ui/views.cpp:3150
 msgid "Color key"
 msgstr ""
 
@@ -1659,659 +1836,683 @@ msgstr ""
 #. Choices for "Audio on PC too".
 #. Choices for "Performance overlay".
 #. Choices of a troubleshooting setting, after its default.
-#: src/launcher/ui/views.cpp:2429
-#: src/launcher/ui/views.cpp:2522
-#: src/launcher/ui/views.cpp:2942
-#: src/launcher/ui/views.cpp:2973
-#: src/launcher/ui/views.cpp:2999
-#: src/launcher/ui/views.cpp:3040
-#: src/launcher/ui/views.cpp:3110
-#: src/launcher/ui/views.cpp:3135
-#: src/launcher/ui/views.cpp:3282
-#: src/launcher/ui/views.cpp:3327
-#: src/launcher/ui/views.cpp:5159
-#: src/launcher/ui/views.cpp:6104
+#: src/launcher/ui/views.cpp:3150
+#: src/launcher/ui/views.cpp:3243
+#: src/launcher/ui/views.cpp:3663
+#: src/launcher/ui/views.cpp:3694
+#: src/launcher/ui/views.cpp:3720
+#: src/launcher/ui/views.cpp:3792
+#: src/launcher/ui/views.cpp:3862
+#: src/launcher/ui/views.cpp:3887
+#: src/launcher/ui/views.cpp:4035
+#: src/launcher/ui/views.cpp:4080
+#: src/launcher/ui/views.cpp:5924
+#: src/launcher/ui/views.cpp:6877
 msgid "Off"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2432
+#: src/launcher/ui/views.cpp:3153
 msgid "Passthrough (mixed reality)"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2440
+#: src/launcher/ui/views.cpp:3161
 msgid "Mixed reality setups (opens the Venture wiki)"
 msgstr ""
 
 #. Key colors for passthrough by color key.
-#: src/launcher/ui/views.cpp:2447
+#: src/launcher/ui/views.cpp:3168
 msgid "Magenta"
 msgstr ""
 
 #. Key colors for passthrough by color key.
-#: src/launcher/ui/views.cpp:2447
+#: src/launcher/ui/views.cpp:3168
 msgid "Green"
 msgstr ""
 
 #. Key colors for passthrough by color key.
-#: src/launcher/ui/views.cpp:2447
+#: src/launcher/ui/views.cpp:3168
 msgid "Blue"
 msgstr ""
 
 #. Key colors for passthrough by color key.
-#: src/launcher/ui/views.cpp:2447
+#: src/launcher/ui/views.cpp:3168
 msgid "Black"
 msgstr ""
 
 #. Key colors for passthrough by color key.
-#: src/launcher/ui/views.cpp:2447
-#: src/launcher/ui/views.cpp:2763
+#: src/launcher/ui/views.cpp:3168
+#: src/launcher/ui/views.cpp:3484
 msgid "Custom"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2460
+#: src/launcher/ui/views.cpp:3181
 msgid "Key color"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2491
+#: src/launcher/ui/views.cpp:3212
 msgid "Show runtime console"
 msgstr ""
 
 #. Choices for "Game language": the language games see.
-#: src/launcher/ui/views.cpp:2499
+#: src/launcher/ui/views.cpp:3220
 msgid "System language"
 msgstr ""
 
 #. Choices for "Game language": the language games see.
-#: src/launcher/ui/views.cpp:2499
+#: src/launcher/ui/views.cpp:3220
 msgid "English (US)"
 msgstr ""
 
 #. Choices for "Game language": the language games see.
-#: src/launcher/ui/views.cpp:2499
+#: src/launcher/ui/views.cpp:3220
 msgid "English (UK)"
 msgstr ""
 
 #. Choices for "Game language": the language games see.
-#: src/launcher/ui/views.cpp:2499
+#: src/launcher/ui/views.cpp:3220
 msgid "German"
 msgstr ""
 
 #. Choices for "Game language": the language games see.
-#: src/launcher/ui/views.cpp:2499
+#: src/launcher/ui/views.cpp:3220
 msgid "French"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2500
+#: src/launcher/ui/views.cpp:3221
 msgid "Spanish"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2500
+#: src/launcher/ui/views.cpp:3221
 msgid "Italian"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2500
+#: src/launcher/ui/views.cpp:3221
 msgid "Portuguese (Brazil)"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2500
+#: src/launcher/ui/views.cpp:3221
 msgid "Dutch"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2500
+#: src/launcher/ui/views.cpp:3221
 msgid "Polish"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2500
+#: src/launcher/ui/views.cpp:3221
 msgid "Russian"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2501
+#: src/launcher/ui/views.cpp:3222
 msgid "Swedish"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2501
+#: src/launcher/ui/views.cpp:3222
 msgid "Turkish"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2501
+#: src/launcher/ui/views.cpp:3222
 msgid "Japanese"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2501
+#: src/launcher/ui/views.cpp:3222
 msgid "Korean"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2501
+#: src/launcher/ui/views.cpp:3222
 msgid "Chinese (Simplified)"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2502
+#: src/launcher/ui/views.cpp:3223
 msgid "Chinese (Traditional)"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2509
+#: src/launcher/ui/views.cpp:3230
 msgid "Game language"
 msgstr ""
 
 #. Choices for "Compress textures".
-#: src/launcher/ui/views.cpp:2522
-#: src/launcher/ui/views.cpp:3327
+#: src/launcher/ui/views.cpp:3243
+#: src/launcher/ui/views.cpp:4080
 msgid "Always"
 msgstr ""
 
 #. Settings row: store game textures compressed, in less GPU memory.
-#: src/launcher/ui/views.cpp:2525
-#: src/launcher/ui/views.cpp:3328
+#: src/launcher/ui/views.cpp:3246
+#: src/launcher/ui/views.cpp:4081
 msgid "Compress textures"
 msgstr ""
 
 #. Settings row: GPU memory in use before new textures are compressed.
-#: src/launcher/ui/views.cpp:2551
-#: src/launcher/ui/views.cpp:3355
+#: src/launcher/ui/views.cpp:3272
+#: src/launcher/ui/views.cpp:4108
 msgid "Compression threshold"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2563
+#: src/launcher/ui/views.cpp:3284
 msgid "Keep translated code"
 msgstr ""
 
-#. Settings section: checking for new Venture versions and which kind it offers.
-#: src/launcher/ui/views.cpp:2579
-msgid "Updates"
-msgstr ""
-
 #. Update channels (Settings > Updates > Update channel): Stable offers full releases only, Experimental pre-releases too.
-#: src/launcher/ui/views.cpp:2588
+#: src/launcher/ui/views.cpp:3309
 msgid "Stable"
 msgstr ""
 
 #. Update channels (Settings > Updates > Update channel): Stable offers full releases only, Experimental pre-releases too.
-#: src/launcher/ui/views.cpp:2588
+#: src/launcher/ui/views.cpp:3309
 msgid "Experimental"
 msgstr ""
 
 #. Settings row: which kind of release Venture offers as an update.
-#: src/launcher/ui/views.cpp:2592
+#: src/launcher/ui/views.cpp:3313
 msgid "Update channel"
 msgstr ""
 
 #. Faint link under a game's settings that opens its troubleshooting switches.
-#: src/launcher/ui/views.cpp:2604
-#: src/launcher/ui/views.cpp:3205
+#: src/launcher/ui/views.cpp:3325
+#: src/launcher/ui/views.cpp:3958
 msgid "Troubleshooting"
 msgstr ""
 
 #. Choices for "Log detail", from the most detail to the least.
-#: src/launcher/ui/views.cpp:2608
+#: src/launcher/ui/views.cpp:3329
 msgid "Trace"
 msgstr ""
 
 #. Choices for "Log detail", from the most detail to the least.
-#: src/launcher/ui/views.cpp:2608
+#: src/launcher/ui/views.cpp:3329
 msgid "Debug"
 msgstr ""
 
 #. Choices for "Log detail", from the most detail to the least.
-#: src/launcher/ui/views.cpp:2608
+#: src/launcher/ui/views.cpp:3329
 msgid "Info"
 msgstr ""
 
 #. Choices for "Log detail", from the most detail to the least.
-#: src/launcher/ui/views.cpp:2608
+#: src/launcher/ui/views.cpp:3329
 msgid "Warnings"
 msgstr ""
 
 #. Choices for "Log detail", from the most detail to the least.
-#: src/launcher/ui/views.cpp:2608
+#: src/launcher/ui/views.cpp:3329
 msgid "Errors"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2610
+#: src/launcher/ui/views.cpp:3331
 msgid "Log detail"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2616
-#: src/launcher/ui/views.cpp:2618
+#: src/launcher/ui/views.cpp:3337
+#: src/launcher/ui/views.cpp:3339
 msgid "Open logs"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2617
+#: src/launcher/ui/views.cpp:3338
 msgid "Logs"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2624
-#: src/launcher/ui/views.cpp:2629
+#: src/launcher/ui/views.cpp:3345
+#: src/launcher/ui/views.cpp:3350
 msgid "Upload debug report"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2625
+#: src/launcher/ui/views.cpp:3346
 msgid "Debug report"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2635
-#: src/launcher/ui/views.cpp:2639
+#: src/launcher/ui/views.cpp:3356
+#: src/launcher/ui/views.cpp:3360
 msgid "Check this headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2636
-#: src/launcher/ui/views.cpp:4829
+#: src/launcher/ui/views.cpp:3357
+#: src/launcher/ui/views.cpp:5587
 msgid "Headset check"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2647
+#: src/launcher/ui/views.cpp:3368
 msgid "Checking..."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2679
-#: src/launcher/ui/views.cpp:2698
+#. An import's version: {0} is the version name, {1} the version code (a number).
+#: src/launcher/ui/views.cpp:3399
+#: src/launcher/ui/views.cpp:3408
+#: src/launcher/ui/views.cpp:4409
+#, python-brace-format
+msgid "Version {0}"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:3400
+#: src/launcher/ui/views.cpp:3419
 msgid "Join our Discord"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2722
+#: src/launcher/ui/views.cpp:3443
 msgid "Language"
 msgstr ""
 
 #. Choices for "Resolution per eye": the VR runtime's own size, headset sizes, a share of the runtime's size, or a typed size.
 #. Choices for "Frame rate": the VR runtime's own rate, fixed rates, or a typed rate.
-#: src/launcher/ui/views.cpp:2747
-#: src/launcher/ui/views.cpp:2761
+#: src/launcher/ui/views.cpp:3468
+#: src/launcher/ui/views.cpp:3482
 msgid "Runtime default"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2749
+#: src/launcher/ui/views.cpp:3470
 msgid "Percent of runtime"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2750
+#: src/launcher/ui/views.cpp:3471
 msgid "Custom size"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2842
-#: src/launcher/ui/views.cpp:2844
-#: src/launcher/ui/views.cpp:2945
-#: src/launcher/ui/views.cpp:2976
-#: src/launcher/ui/views.cpp:3002
-#: src/launcher/ui/views.cpp:3043
-#: src/launcher/ui/views.cpp:3071
-#: src/launcher/ui/views.cpp:3087
-#: src/launcher/ui/views.cpp:3113
-#: src/launcher/ui/views.cpp:3138
-#: src/launcher/ui/views.cpp:3327
-#: src/launcher/ui/views.cpp:3352
+#: src/launcher/ui/views.cpp:3563
+#: src/launcher/ui/views.cpp:3565
+#: src/launcher/ui/views.cpp:3666
+#: src/launcher/ui/views.cpp:3697
+#: src/launcher/ui/views.cpp:3723
+#: src/launcher/ui/views.cpp:3753
+#: src/launcher/ui/views.cpp:3795
+#: src/launcher/ui/views.cpp:3823
+#: src/launcher/ui/views.cpp:3839
+#: src/launcher/ui/views.cpp:3865
+#: src/launcher/ui/views.cpp:3890
+#: src/launcher/ui/views.cpp:4080
+#: src/launcher/ui/views.cpp:4105
 msgid "Use global setting"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2867
+#: src/launcher/ui/views.cpp:3588
 msgid "Resolution per eye"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2900
+#: src/launcher/ui/views.cpp:3621
 msgid "Percent of runtime size"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2915
+#: src/launcher/ui/views.cpp:3636
 msgid "Size per eye"
 msgstr ""
 
 #. Settings row: make games render at the resolution above although they scale it up themselves.
-#: src/launcher/ui/views.cpp:2934
+#: src/launcher/ui/views.cpp:3655
 msgid "Match game resolution"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:2956
+#: src/launcher/ui/views.cpp:3677
 msgid "Many Quest games render larger than the size they are asked for. Automatic learns how much and asks for less, so they render at the resolution above instead of wasting GPU time."
 msgstr ""
 
 #. Settings row: texture filtering that keeps textures sharp at a distance.
-#: src/launcher/ui/views.cpp:2965
+#: src/launcher/ui/views.cpp:3686
 msgid "Anisotropic filtering"
 msgstr ""
 
 #. Settings row: render the edges of the view at lower resolution.
-#: src/launcher/ui/views.cpp:2991
+#: src/launcher/ui/views.cpp:3712
 msgid "Foveated rendering"
 msgstr ""
 
 #. Choices for "Foveated rendering".
-#: src/launcher/ui/views.cpp:2999
+#: src/launcher/ui/views.cpp:3720
 msgid "Dynamic"
 msgstr ""
 
 #. Choices for "Foveated rendering".
-#: src/launcher/ui/views.cpp:2999
+#: src/launcher/ui/views.cpp:3720
 msgid "Fixed"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3012
+#. Settings row under "Foveated rendering": how much resolution the edges of the view lose.
+#: src/launcher/ui/views.cpp:3742
+msgid "Foveation strength"
+msgstr ""
+
+#. Choices for "Foveation strength".
+#: src/launcher/ui/views.cpp:3750
+msgid "Low"
+msgstr ""
+
+#. Choices for "Foveation strength".
+#: src/launcher/ui/views.cpp:3750
+msgid "Medium"
+msgstr ""
+
+#. Choices for "Foveation strength".
+#: src/launcher/ui/views.cpp:3750
+msgid "High"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:3764
 msgid "Frame rate"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3026
+#: src/launcher/ui/views.cpp:3778
 msgid "Custom frame rate"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3033
+#: src/launcher/ui/views.cpp:3785
 msgid "Desktop mirror"
 msgstr ""
 
 #. Choices for "Desktop mirror": the eye's picture cropped to the window, or the whole eye.
-#: src/launcher/ui/views.cpp:3040
+#: src/launcher/ui/views.cpp:3792
 msgid "Cropped"
 msgstr ""
 
 #. Choices for "Desktop mirror": the eye's picture cropped to the window, or the whole eye.
-#: src/launcher/ui/views.cpp:3040
+#: src/launcher/ui/views.cpp:3792
 msgid "Whole eye"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3061
+#: src/launcher/ui/views.cpp:3813
 msgid "Mirror eye"
 msgstr ""
 
 #. Choices for "Mirror eye".
-#: src/launcher/ui/views.cpp:3068
+#: src/launcher/ui/views.cpp:3820
 msgctxt "eye"
 msgid "Left"
 msgstr ""
 
 #. Choices for "Mirror eye".
-#: src/launcher/ui/views.cpp:3068
+#: src/launcher/ui/views.cpp:3820
 msgctxt "eye"
 msgid "Right"
 msgstr ""
 
 #. Settings row: the desktop mirror opens fullscreen (F11 switches while playing).
-#: src/launcher/ui/views.cpp:3082
+#: src/launcher/ui/views.cpp:3834
 msgid "Mirror fullscreen"
 msgstr ""
 
 #. Choices for "Mirror fullscreen".
-#: src/launcher/ui/views.cpp:3084
+#: src/launcher/ui/views.cpp:3836
 msgid "Off (F11 switches)"
 msgstr ""
 
 #. Choices for "Mirror fullscreen".
-#: src/launcher/ui/views.cpp:3084
+#: src/launcher/ui/views.cpp:3836
 msgid "On (F11 switches)"
 msgstr ""
 
 #. Settings row: also play the game's sound on the PC's speakers or headphones.
-#: src/launcher/ui/views.cpp:3102
+#: src/launcher/ui/views.cpp:3854
 msgid "Audio on PC too"
 msgstr ""
 
 #. Choices for "Audio on PC too".
 #. Choices for "Performance overlay".
 #. Choices of a troubleshooting setting, after its default.
-#: src/launcher/ui/views.cpp:3110
-#: src/launcher/ui/views.cpp:3135
-#: src/launcher/ui/views.cpp:3282
+#: src/launcher/ui/views.cpp:3862
+#: src/launcher/ui/views.cpp:3887
+#: src/launcher/ui/views.cpp:4035
 msgid "On"
 msgstr ""
 
 #. Settings row: show the frame rate, frame times and the game's CPU, GPU and memory use in the headset while playing.
-#: src/launcher/ui/views.cpp:3127
+#: src/launcher/ui/views.cpp:3879
 msgid "Performance overlay"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3156
+#: src/launcher/ui/views.cpp:3908
 msgid "Restart the game to apply these changes."
 msgstr ""
 
 #. Faint link under a game's settings that opens its troubleshooting switches.
-#: src/launcher/ui/views.cpp:3205
+#: src/launcher/ui/views.cpp:3958
 msgid "Troubleshooting settings changed"
 msgstr ""
 
 #. Warning before a game's troubleshooting switches are shown.
 #. Title of a game's troubleshooting switches.
-#: src/launcher/ui/views.cpp:3218
-#: src/launcher/ui/views.cpp:3236
+#: src/launcher/ui/views.cpp:3971
+#: src/launcher/ui/views.cpp:3989
 msgid "Troubleshooting settings"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3219
+#: src/launcher/ui/views.cpp:3972
 msgid "These change how Venture runs this game. A wrong choice can make it look broken or crash. Change them only when asked to in a bug report."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3225
-#: src/launcher/ui/views.cpp:3557
-#: src/launcher/ui/views.cpp:3578
-#: src/launcher/ui/views.cpp:4008
-#: src/launcher/ui/views.cpp:4177
-#: src/launcher/ui/views.cpp:4242
-#: src/launcher/ui/views.cpp:4294
-#: src/launcher/ui/views.cpp:4312
-#: src/launcher/ui/views.cpp:4357
-#: src/launcher/ui/views.cpp:4426
-#: src/launcher/ui/views.cpp:4447
-#: src/launcher/ui/views.cpp:4509
-#: src/launcher/ui/views.cpp:4510
-#: src/launcher/ui/views.cpp:4813
-#: src/launcher/ui/views.cpp:4918
+#: src/launcher/ui/views.cpp:3978
+#: src/launcher/ui/views.cpp:4315
+#: src/launcher/ui/views.cpp:4336
+#: src/launcher/ui/views.cpp:4766
+#: src/launcher/ui/views.cpp:4935
+#: src/launcher/ui/views.cpp:5000
+#: src/launcher/ui/views.cpp:5052
+#: src/launcher/ui/views.cpp:5070
+#: src/launcher/ui/views.cpp:5115
+#: src/launcher/ui/views.cpp:5184
+#: src/launcher/ui/views.cpp:5205
+#: src/launcher/ui/views.cpp:5267
+#: src/launcher/ui/views.cpp:5268
+#: src/launcher/ui/views.cpp:5571
+#: src/launcher/ui/views.cpp:5683
 msgid "Cancel"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3226
-#: src/launcher/ui/views.cpp:3227
+#: src/launcher/ui/views.cpp:3979
+#: src/launcher/ui/views.cpp:3980
 msgid "Show them"
 msgstr ""
 
 #. Advanced setting: the GPU checks that a game's reads stay inside its buffers and images.
-#: src/launcher/ui/views.cpp:3243
+#: src/launcher/ui/views.cpp:3996
 msgid "GPU bounds checks"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3244
+#: src/launcher/ui/views.cpp:3997
 msgid "Stops a game's out-of-range GPU reads, which crash PC graphics drivers. Off can fix effects that look wrong in some games, but the game may crash."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3246
-#: src/launcher/ui/views.cpp:3251
-#: src/launcher/ui/views.cpp:3256
-#: src/launcher/ui/views.cpp:3261
-#: src/launcher/ui/views.cpp:3271
+#: src/launcher/ui/views.cpp:3999
+#: src/launcher/ui/views.cpp:4004
+#: src/launcher/ui/views.cpp:4009
+#: src/launcher/ui/views.cpp:4014
+#: src/launcher/ui/views.cpp:4024
 msgid "Default (On)"
 msgstr ""
 
 #. Advanced setting: new descriptor sets start with empty descriptors.
-#: src/launcher/ui/views.cpp:3248
+#: src/launcher/ui/views.cpp:4001
 msgid "Start new resource slots empty"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3249
+#: src/launcher/ui/views.cpp:4002
 msgid "Fills the shader resource slots a game has not written yet with empty ones, as a Quest does. Prevents GPU crashes on AMD graphics cards."
 msgstr ""
 
 #. Advanced setting: games may bind empty (null) shader resources.
-#: src/launcher/ui/views.cpp:3253
+#: src/launcher/ui/views.cpp:4006
 msgid "Allow empty resources"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3254
+#: src/launcher/ui/views.cpp:4007
 msgid "Lets a game use empty shader resources, as a Quest does. Turn off only to test a graphics driver problem."
 msgstr ""
 
 #. Advanced setting: shader variables start at zero.
-#: src/launcher/ui/views.cpp:3258
+#: src/launcher/ui/views.cpp:4011
 msgid "Zero shader variables"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3259
+#: src/launcher/ui/views.cpp:4012
 msgid "Starts shader variables at zero, as a Quest's driver does. Prevents speckles or flicker in games that read a variable before setting it."
 msgstr ""
 
 #. Advanced setting: render pass inputs are read as ordinary images, one layer per eye.
-#: src/launcher/ui/views.cpp:3263
+#: src/launcher/ui/views.cpp:4016
 msgid "Read pass inputs as images"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3264
+#: src/launcher/ui/views.cpp:4017
 msgid "Reads render pass inputs as ordinary images, one layer per eye. Automatic turns it on for AMD graphics cards, whose driver otherwise shows the left eye's picture in the right eye."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3266
+#: src/launcher/ui/views.cpp:4019
 msgid "Default (Automatic)"
 msgstr ""
 
 #. Advanced setting: games are offered the Quest's foveated rendering interface.
-#: src/launcher/ui/views.cpp:3268
+#: src/launcher/ui/views.cpp:4021
 msgid "Foveation support"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3269
+#: src/launcher/ui/views.cpp:4022
 msgid "Offers games the Quest's foveated rendering interface: a game that asks for a level sets how strongly Venture foveates it. Off can help a game that shows nothing or flickers."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3296
-#: src/launcher/ui/views.cpp:4839
-#: src/launcher/ui/views.cpp:4920
-#: src/launcher/ui/views.cpp:4922
+#: src/launcher/ui/views.cpp:4049
+#: src/launcher/ui/views.cpp:5604
+#: src/launcher/ui/views.cpp:5685
+#: src/launcher/ui/views.cpp:5687
 msgid "Done"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3297
-#: src/launcher/ui/views.cpp:3298
-#: src/launcher/ui/views.cpp:5419
-#: src/launcher/ui/views.cpp:5428
+#: src/launcher/ui/views.cpp:4050
+#: src/launcher/ui/views.cpp:4051
+#: src/launcher/ui/views.cpp:6191
+#: src/launcher/ui/views.cpp:6200
 msgid "Reset to defaults"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3375
+#: src/launcher/ui/views.cpp:4128
 msgid "Sign in manually"
 msgstr ""
 
 #. Manual sign-in steps; step 2 pastes the address back into Venture.
-#: src/launcher/ui/views.cpp:3381
+#: src/launcher/ui/views.cpp:4134
 msgid "1. Open this link in any browser and sign in to Meta."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3382
+#: src/launcher/ui/views.cpp:4135
 msgid "Open this link in any browser and sign in to Meta. When it asks, let it open Venture."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3384
-#: src/launcher/ui/views.cpp:3402
-#: src/launcher/ui/views.cpp:4896
+#: src/launcher/ui/views.cpp:4137
+#: src/launcher/ui/views.cpp:4155
+#: src/launcher/ui/views.cpp:5661
 msgid "Copy link"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3384
-#: src/launcher/ui/views.cpp:3394
+#: src/launcher/ui/views.cpp:4137
+#: src/launcher/ui/views.cpp:4147
 msgid "Open"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3398
+#: src/launcher/ui/views.cpp:4151
 msgid "No browser opened. Copy the link instead."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3404
-#: src/launcher/ui/views.cpp:3423
+#: src/launcher/ui/views.cpp:4157
+#: src/launcher/ui/views.cpp:4176
 msgid "Link copied."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3409
+#: src/launcher/ui/views.cpp:4162
 msgid "Paste the address instead"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3412
+#: src/launcher/ui/views.cpp:4165
 msgid "2. Paste the oculus:// address that Meta's Continue button tries to open."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3414
+#: src/launcher/ui/views.cpp:4167
 msgid "In Firefox, press Ctrl+Shift+K before Continue, then copy the message it shows."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3430
+#: src/launcher/ui/views.cpp:4183
 msgid "Accounts"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3439
-#: src/launcher/ui/views.cpp:3534
+#: src/launcher/ui/views.cpp:4192
+#: src/launcher/ui/views.cpp:4292
 msgid "Waiting for Meta…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3468
+#: src/launcher/ui/views.cpp:4221
 msgid "Open at startup"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3470
+#: src/launcher/ui/views.cpp:4223
 msgid "Sign out"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3471
+#: src/launcher/ui/views.cpp:4224
 msgid "Remove from Venture"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3479
+#: src/launcher/ui/views.cpp:4232
 msgid "Reconnect"
 msgstr ""
 
 #. Button making another signed-in account the active one.
-#: src/launcher/ui/views.cpp:3481
+#: src/launcher/ui/views.cpp:4234
 msgid "Switch"
 msgstr ""
 
 #. State under an account's name on the Accounts page.
-#: src/launcher/ui/views.cpp:3503
+#: src/launcher/ui/views.cpp:4256
 msgid "Active  ·  offline"
 msgstr ""
 
 #. State under an account's name on the Accounts page.
-#: src/launcher/ui/views.cpp:3503
+#: src/launcher/ui/views.cpp:4256
 msgid "Active"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3504
+#: src/launcher/ui/views.cpp:4257
 msgid "Sign-in expired"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3506
+#: src/launcher/ui/views.cpp:4259
 msgid "Signed out  ·  games and saves are kept"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3507
+#: src/launcher/ui/views.cpp:4260
 msgid "Opens at startup"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3534
+#: src/launcher/ui/views.cpp:4292
 msgid "Add account"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3538
+#: src/launcher/ui/views.cpp:4296
 msgid "Up to four accounts can be signed in. Sign one out to add another."
 msgstr ""
 
 #. Title of the dialog removing an account; {0} is its name.
-#: src/launcher/ui/views.cpp:3571
+#: src/launcher/ui/views.cpp:4329
 #, python-brace-format
 msgid "Remove {0}?"
 msgstr ""
 
 #. Title of the dialog removing an account; {0} is its name.
-#: src/launcher/ui/views.cpp:3571
+#: src/launcher/ui/views.cpp:4329
 msgid "Remove this account?"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3572
+#: src/launcher/ui/views.cpp:4330
 msgid "Venture forgets its sign-in. Installed games stay, and you can add the account again any time."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3576
+#: src/launcher/ui/views.cpp:4334
 msgid "Also delete its saves"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3600
+#: src/launcher/ui/views.cpp:4358
 msgid "Search games"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3652
+#: src/launcher/ui/views.cpp:4410
 #, python-brace-format
 msgid "Version {0} ({1})"
 msgstr ""
 
 #. An import's size: {1} is the size, such as 1.2 GB, {0} how many files.
-#: src/launcher/ui/views.cpp:3654
+#: src/launcher/ui/views.cpp:4412
 #, python-brace-format
 msgid "{1} in {0} file"
 msgid_plural "{1} in {0} files"
@@ -2319,1030 +2520,1026 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. Size of an import's save data.
-#: src/launcher/ui/views.cpp:3657
+#: src/launcher/ui/views.cpp:4415
 #, python-brace-format
 msgid "saves {0}"
 msgstr ""
 
 #. How many of an import's files could not be read.
-#: src/launcher/ui/views.cpp:3659
+#: src/launcher/ui/views.cpp:4417
 #, python-brace-format
 msgid "{0} skipped"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3676
+#: src/launcher/ui/views.cpp:4434
 #, python-brace-format
 msgid "{0} game selected"
 msgid_plural "{0} games selected"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/ui/views.cpp:3679
+#: src/launcher/ui/views.cpp:4437
 #, python-brace-format
 msgid "Import {0} game"
 msgid_plural "Import {0} games"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/ui/views.cpp:3701
+#: src/launcher/ui/views.cpp:4459
 msgid "From a headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3708
+#: src/launcher/ui/views.cpp:4466
 msgid "No headset connected"
 msgstr ""
 
 #. A connected headset: {0} is its model, {1} how many games it has.
-#: src/launcher/ui/views.cpp:3712
+#: src/launcher/ui/views.cpp:4470
 #, python-brace-format
 msgid "{0}  ·  {1} games"
 msgstr ""
 
 #. A connected headset: {0} is its model, {1} how many games it has.
-#: src/launcher/ui/views.cpp:3712
+#: src/launcher/ui/views.cpp:4470
 msgid "Headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3715
+#: src/launcher/ui/views.cpp:4473
 msgid "Looking for a headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3722
+#: src/launcher/ui/views.cpp:4480
 msgid "Connect a Quest with USB and allow debugging on the headset, then scan."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3723
-#: src/launcher/ui/views.cpp:3730
+#: src/launcher/ui/views.cpp:4481
+#: src/launcher/ui/views.cpp:4488
 msgid "Scan headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3758
-#: src/launcher/ui/views.cpp:3767
+#: src/launcher/ui/views.cpp:4516
+#: src/launcher/ui/views.cpp:4525
 msgid "Connect"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3762
+#: src/launcher/ui/views.cpp:4520
 msgid "Over Wi-Fi"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3778
+#: src/launcher/ui/views.cpp:4536
 msgid "From this computer"
 msgstr ""
 
 #. Import page section where games run as the headset's own apps: files on the headset.
-#: src/launcher/ui/views.cpp:3780
+#: src/launcher/ui/views.cpp:4538
 msgid "From files on this headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3786
+#: src/launcher/ui/views.cpp:4544
 msgid "Choose APK or ZIP"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3786
+#: src/launcher/ui/views.cpp:4544
 msgid "Choose files"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3787
-#: src/launcher/ui/views.cpp:3797
+#: src/launcher/ui/views.cpp:4545
+#: src/launcher/ui/views.cpp:4555
 msgid "Choose folder"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3791
+#: src/launcher/ui/views.cpp:4549
 msgid "A game's APK with its data"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3809
+#: src/launcher/ui/views.cpp:4567
 msgid "Reading the game files..."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3827
+#: src/launcher/ui/views.cpp:4585
 msgid "From your Meta account"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3836
+#: src/launcher/ui/views.cpp:4594
 msgid "A game you own, by its store link"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3850
+#: src/launcher/ui/views.cpp:4608
 msgid "Save data"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3859
+#: src/launcher/ui/views.cpp:4617
 msgid "Install or import a game first."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3865
-#: src/launcher/ui/views.cpp:3875
-#: src/launcher/ui/views.cpp:4426
+#: src/launcher/ui/views.cpp:4623
+#: src/launcher/ui/views.cpp:4633
+#: src/launcher/ui/views.cpp:5184
 msgid "From a folder"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3865
-#: src/launcher/ui/views.cpp:3880
-#: src/launcher/ui/views.cpp:4427
+#: src/launcher/ui/views.cpp:4623
+#: src/launcher/ui/views.cpp:4638
+#: src/launcher/ui/views.cpp:5185
 msgid "From headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3866
-#: src/launcher/ui/views.cpp:3885
+#: src/launcher/ui/views.cpp:4624
+#: src/launcher/ui/views.cpp:4643
 msgid "To headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3874
+#: src/launcher/ui/views.cpp:4632
 msgid "Replaces the game's saves in Venture; the current ones are kept in a backup."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3888
+#: src/launcher/ui/views.cpp:4646
 msgid "Replaces the game's saves on the headset and closes it there; the headset's current saves are kept in a backup on this computer."
 msgstr ""
 
 #. Import dialog heading when several games are picked; {0} is how many.
-#: src/launcher/ui/views.cpp:3949
+#: src/launcher/ui/views.cpp:4707
 #, python-brace-format
 msgid "{0} games"
 msgstr ""
 
 #. A drive to install to: {0} is its name, {1} its free space.
-#: src/launcher/ui/views.cpp:3976
-#: src/launcher/ui/views.cpp:4155
+#: src/launcher/ui/views.cpp:4734
+#: src/launcher/ui/views.cpp:4913
 #, python-brace-format
 msgid "{0}  ·  {1} free"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3985
-#: src/launcher/ui/views.cpp:4164
+#: src/launcher/ui/views.cpp:4743
+#: src/launcher/ui/views.cpp:4922
 msgid "Install to"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:3990
+#: src/launcher/ui/views.cpp:4748
 #, python-brace-format
 msgid "Not enough space: the new games need {0}."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4001
+#: src/launcher/ui/views.cpp:4759
 msgid "The installed game updates where it is."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4002
+#: src/launcher/ui/views.cpp:4760
 msgid "The installed games update where they are."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4003
+#: src/launcher/ui/views.cpp:4761
 #, python-brace-format
 msgid "{0} installed game updates where it is."
 msgid_plural "{0} installed games update where they are."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/launcher/ui/views.cpp:4012
-#: src/launcher/ui/views.cpp:4182
+#: src/launcher/ui/views.cpp:4770
+#: src/launcher/ui/views.cpp:4940
 msgid "Don't ask again"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4043
-#: src/launcher/ui/views.cpp:4192
-#: src/launcher/ui/views.cpp:4204
+#: src/launcher/ui/views.cpp:4801
+#: src/launcher/ui/views.cpp:4950
+#: src/launcher/ui/views.cpp:4962
 msgid "This game is no longer in your library."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4079
+#: src/launcher/ui/views.cpp:4837
 msgid "This game"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4108
+#: src/launcher/ui/views.cpp:4866
 msgid "Version"
 msgstr ""
 
 #. After a version in the version list: the newest release.
-#: src/launcher/ui/views.cpp:4116
+#: src/launcher/ui/views.cpp:4874
 msgctxt "version"
 msgid "latest"
 msgstr ""
 
 #. After a version in the version list: this version is installed.
-#: src/launcher/ui/views.cpp:4119
+#: src/launcher/ui/views.cpp:4877
 msgctxt "version"
 msgid "installed"
 msgstr ""
 
 #. Last choice of the version list: install every version; {0} is how many.
-#: src/launcher/ui/views.cpp:4123
+#: src/launcher/ui/views.cpp:4881
 #, python-brace-format
 msgid "All versions ({0})"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4168
+#: src/launcher/ui/views.cpp:4926
 #, python-brace-format
 msgid "Not enough space: the game needs {0}."
 msgstr ""
 
 #. {0} is how many versions (more than one).
-#: src/launcher/ui/views.cpp:4196
+#: src/launcher/ui/views.cpp:4954
 #, python-brace-format
 msgid "{0} versions are downloading."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4197
+#: src/launcher/ui/views.cpp:4955
 msgid "The version is downloading."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4198
+#: src/launcher/ui/views.cpp:4956
 msgid "That version is installed already."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4198
+#: src/launcher/ui/views.cpp:4956
 msgid "Every version is installed already."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4234
+#: src/launcher/ui/views.cpp:4992
 #, python-brace-format
 msgid "Uninstall {0}?"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4234
+#: src/launcher/ui/views.cpp:4992
 msgid "Uninstall this game?"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4236
+#: src/launcher/ui/views.cpp:4994
 msgid "Its files are removed from this PC. Saves are kept, and you can install it again from your library."
 msgstr ""
 
 #. Uninstall dialog where each game is the headset's own app: Venture removes only its copy.
-#: src/launcher/ui/views.cpp:4239
+#: src/launcher/ui/views.cpp:4997
 msgid "Venture's copy of its files is removed. The game stays installed on this headset, with its saves, until you uninstall it in the headset's app settings."
 msgstr ""
 
 #. The Android 2D component downloading, before a 2D app starts.
-#: src/launcher/ui/views.cpp:4287
+#: src/launcher/ui/views.cpp:5045
 msgid "Downloading Android 2D support"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4288
+#: src/launcher/ui/views.cpp:5046
 #, python-brace-format
 msgid "{0} starts when the download finishes."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4291
-#: src/launcher/ui/views.cpp:4725
+#: src/launcher/ui/views.cpp:5049
+#: src/launcher/ui/views.cpp:5483
 #, python-brace-format
 msgid "Downloading… {0}%"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4292
-#: src/launcher/ui/views.cpp:4726
+#: src/launcher/ui/views.cpp:5050
+#: src/launcher/ui/views.cpp:5484
 msgid "Downloading…"
 msgstr ""
 
 #. Asked when Play is chosen on an app that uses Android's 2D interface (a flat window, or menus inside a VR app) before its support is downloaded.
-#: src/launcher/ui/views.cpp:4306
+#: src/launcher/ui/views.cpp:5064
 msgid "This game needs Android 2D support"
 msgstr ""
 
 #. Asked when Play is chosen on an app that uses Android's 2D interface (a flat window, or menus inside a VR app) before its support is downloaded.
-#: src/launcher/ui/views.cpp:4306
+#: src/launcher/ui/views.cpp:5064
 msgid "The download failed"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4308
+#: src/launcher/ui/views.cpp:5066
 #, python-brace-format
 msgid "{0} uses Android's 2D interface. Venture needs to download its Android 2D support once to run it ({1}). Download it now?"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4312
+#: src/launcher/ui/views.cpp:5070
 msgid "Download and play"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4328
+#: src/launcher/ui/views.cpp:5086
 msgid "The download failed."
 msgstr ""
 
 #. Warning when Compress textures changes from Always to Automatic or Off.
-#: src/launcher/ui/views.cpp:4350
+#: src/launcher/ui/views.cpp:5108
 msgid "Disable texture compression?"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4351
+#: src/launcher/ui/views.cpp:5109
 msgid "This can increase video memory use by up to 4 times. It isn't recommended on GPUs with less than 20 GB of video memory."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4358
-#: src/launcher/ui/views.cpp:4359
+#: src/launcher/ui/views.cpp:5116
+#: src/launcher/ui/views.cpp:5117
 msgid "Change anyway"
 msgstr ""
 
 #. Shown at start in the Linux Flatpak when SteamVR is the active OpenXR runtime but its folder (for example a Steam library on another drive) is outside the Flatpak's permissions.
-#: src/launcher/ui/views.cpp:4389
+#: src/launcher/ui/views.cpp:5147
 msgid "SteamVR is not visible to the Flatpak"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4390
+#: src/launcher/ui/views.cpp:5148
 #, python-brace-format
 msgid "SteamVR is your OpenXR runtime, but its folder {0} is not visible in the Flatpak sandbox, so games will not start. Give Venture read access with this command in a terminal, then start Venture again:"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4395
+#: src/launcher/ui/views.cpp:5153
 msgid "SteamVR is your OpenXR runtime, but its files are not visible in the Flatpak sandbox, so games will not start. Use the Venture AppImage, tarball or your distribution's package with SteamVR."
 msgstr ""
 
 #. Button in the SteamVR and Flatpak dialog: copies the flatpak override command.
-#: src/launcher/ui/views.cpp:4400
+#: src/launcher/ui/views.cpp:5158
 msgid "Copy command"
 msgstr ""
 
 #. Button in the SteamVR and Flatpak dialog: copies the flatpak override command.
-#: src/launcher/ui/views.cpp:4400
-#: src/launcher/ui/views.cpp:4401
+#: src/launcher/ui/views.cpp:5158
+#: src/launcher/ui/views.cpp:5159
 msgid "OK"
 msgstr ""
 
 #. Title of the save import dialog; {0} is the game's name.
-#: src/launcher/ui/views.cpp:4422
+#: src/launcher/ui/views.cpp:5180
 #, python-brace-format
 msgid "Import saves for {0}"
 msgstr ""
 
 #. Title of the save import dialog; {0} is the game's name.
-#: src/launcher/ui/views.cpp:4422
+#: src/launcher/ui/views.cpp:5180
 msgid "Import saves"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4423
+#: src/launcher/ui/views.cpp:5181
 msgid "From a Quest connected over USB (developer mode), or a copy of the game's Android/data folder. The saves they replace are kept in a backup."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4442
+#: src/launcher/ui/views.cpp:5200
 #, python-brace-format
 msgid "Send the saves of {0} to the headset?"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4443
+#: src/launcher/ui/views.cpp:5201
 msgid "Send this game's saves to the headset?"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4444
+#: src/launcher/ui/views.cpp:5202
 msgid "This closes the game on the headset and replaces its saves with Venture's copy. The headset's current saves are backed up on this computer first."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4447
+#: src/launcher/ui/views.cpp:5205
 msgid "Send to headset"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4478
+#: src/launcher/ui/views.cpp:5236
 msgid "Link to store page"
 msgstr ""
 
 #. {0} is an Android package name such as com.studio.game.
-#: src/launcher/ui/views.cpp:4480
+#: src/launcher/ui/views.cpp:5238
 #, python-brace-format
 msgid "Paste the game's Meta store link or its ID. Its name, description and art then come from the store. The store page must be for {0}."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4494
+#: src/launcher/ui/views.cpp:5252
 msgid "Checking the store page…"
 msgstr ""
 
 #. {0} is a game's store name, {1} and {2} Android package names.
-#: src/launcher/ui/views.cpp:4500
+#: src/launcher/ui/views.cpp:5258
 #, python-brace-format
 msgid "This store page is for {0} ({1}), not {2}. Link it anyway only for a modified build or another edition of the same game."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4509
+#: src/launcher/ui/views.cpp:5267
 msgid "Link anyway"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4510
+#: src/launcher/ui/views.cpp:5268
 msgid "Link"
 msgstr ""
 
 #. Title of the dialog cancelling a download; {0} is the game's name.
-#: src/launcher/ui/views.cpp:4530
+#: src/launcher/ui/views.cpp:5288
 #, python-brace-format
 msgid "Cancel {0}?"
 msgstr ""
 
 #. Title of the dialog cancelling a download; {0} is the game's name.
-#: src/launcher/ui/views.cpp:4530
+#: src/launcher/ui/views.cpp:5288
 msgid "Cancel this download?"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4531
+#: src/launcher/ui/views.cpp:5289
 msgid "Its downloaded files are deleted. An installed game is kept as it is."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4533
+#: src/launcher/ui/views.cpp:5291
 msgid "Keep downloading"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4533
+#: src/launcher/ui/views.cpp:5291
 msgid "Cancel download"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4642
+#: src/launcher/ui/views.cpp:5400
 msgid "Close your game first, then update."
 msgstr ""
 
 #. Title of the update dialog while the update downloads and installs; {0} is the new version.
-#: src/launcher/ui/views.cpp:4715
+#: src/launcher/ui/views.cpp:5473
 #, python-brace-format
 msgid "Updating to Venture {0}"
 msgstr ""
 
 #. Message of the update dialog while the update downloads and installs.
-#: src/launcher/ui/views.cpp:4717
+#: src/launcher/ui/views.cpp:5475
 msgid "Venture restarts when the update is installed. Your games and saves stay."
 msgstr ""
 
 #. Update progress once the download is complete and the files are being replaced.
-#: src/launcher/ui/views.cpp:4721
+#: src/launcher/ui/views.cpp:5479
 msgid "Installing…"
 msgstr ""
 
 #. Update dialog: {0} is the installed version. More text follows on the same line.
-#: src/launcher/ui/views.cpp:4733
+#: src/launcher/ui/views.cpp:5491
 #, python-brace-format
 msgid "You're on {0}. "
 msgstr ""
 
 #. Update dialog on a headset when Stable offers a release older than the installed pre-release.
-#: src/launcher/ui/views.cpp:4736
+#: src/launcher/ui/views.cpp:5494
 msgid "Android doesn't install an older version over a newer one. To go back, uninstall Venture, then install this version from the release page. Uninstalling removes the data Android keeps for Venture."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4740
+#: src/launcher/ui/views.cpp:5498
 msgid "Download it from the release page."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4742
+#: src/launcher/ui/views.cpp:5500
 msgid "Venture closes to install it. Your games and saves stay."
 msgstr ""
 
 #. Update dialog on Windows: Update now downloads, installs and starts the new version.
-#: src/launcher/ui/views.cpp:4745
+#: src/launcher/ui/views.cpp:5503
 msgid "Venture downloads and installs it, then restarts. Your games and saves stay."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4747
+#: src/launcher/ui/views.cpp:5505
 msgid "Android asks you to confirm the update, then Venture restarts. Your games and saves stay."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4749
+#: src/launcher/ui/views.cpp:5507
 msgid "Venture replaces this AppImage and restarts. Your games and saves stay."
 msgstr ""
 
 #. Update dialog when the offered version is a pre-release (experimental channel).
-#: src/launcher/ui/views.cpp:4752
+#: src/launcher/ui/views.cpp:5510
 msgid "An experimental pre-release: new features first, and it may have bugs."
 msgstr ""
 
 #. Title of the update dialog; {0} is the new version.
-#: src/launcher/ui/views.cpp:4754
+#: src/launcher/ui/views.cpp:5512
 #, python-brace-format
 msgid "Venture {0} is available"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4763
+#: src/launcher/ui/views.cpp:5521
 msgid "Not now"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4763
-msgid "Update now"
-msgstr ""
-
-#: src/launcher/ui/views.cpp:4763
+#: src/launcher/ui/views.cpp:5521
 msgid "Download"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4767
-#: src/launcher/ui/views.cpp:4768
+#: src/launcher/ui/views.cpp:5525
+#: src/launcher/ui/views.cpp:5526
 msgid "What's new"
 msgstr ""
 
 #. Title of the dialog shown when the update channel is set to Experimental.
-#: src/launcher/ui/views.cpp:4805
+#: src/launcher/ui/views.cpp:5563
 msgid "Switch to experimental updates?"
 msgstr ""
 
 #. Message of the Switch to experimental updates? dialog.
-#: src/launcher/ui/views.cpp:4807
+#: src/launcher/ui/views.cpp:5565
 msgid "Pre-releases bring new features first and may have bugs. Venture will offer the newest pre-release. You can switch back to Stable any time, and Venture then offers the latest stable release."
 msgstr ""
 
 #. Main button of the Switch to experimental updates? dialog.
-#: src/launcher/ui/views.cpp:4812
+#: src/launcher/ui/views.cpp:5570
 msgid "Switch to experimental"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4829
+#: src/launcher/ui/views.cpp:5587
 msgid "What this headset offers and how each installed game runs on it."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4839
-#: src/launcher/ui/views.cpp:4896
+#: src/launcher/ui/views.cpp:5604
+#: src/launcher/ui/views.cpp:5661
 msgid "Copied"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4839
+#: src/launcher/ui/views.cpp:5604
 msgid "Copy"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4874
+#: src/launcher/ui/views.cpp:5639
 msgid "Uploading debug report…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4876
+#: src/launcher/ui/views.cpp:5641
 msgid "Logs and system details from this PC, without your name, folders or account details."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4877
+#: src/launcher/ui/views.cpp:5642
 msgid "Logs and system details from this headset, without your name, folders or account details."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4879
+#: src/launcher/ui/views.cpp:5644
 msgid "Uploading…"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4881
+#: src/launcher/ui/views.cpp:5646
 msgid "Couldn't upload the debug report"
 msgstr ""
 
 #. {0} is why the upload failed (a sentence), {1} the report's file name.
-#: src/launcher/ui/views.cpp:4883
+#: src/launcher/ui/views.cpp:5648
 #, python-brace-format
 msgid "{0} The report is saved as {1}: attach it to a GitHub issue or post it in our Discord instead."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4887
+#: src/launcher/ui/views.cpp:5652
 msgid "Debug report uploaded"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4888
+#: src/launcher/ui/views.cpp:5653
 msgid "Put this link in a GitHub issue or our Discord with what happened. It stays readable for 90 days."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:4913
-#: src/launcher/ui/views.cpp:4914
+#: src/launcher/ui/views.cpp:5678
+#: src/launcher/ui/views.cpp:5679
 msgid "Show file"
 msgstr ""
 
 #. A controller input on one hand, such as "Left Thumbstick click"; {0} is the input's name.
-#: src/launcher/ui/views.cpp:5103
+#: src/launcher/ui/views.cpp:5868
 #, python-brace-format
 msgid "Right {0}"
 msgstr ""
 
 #. A controller input on one hand, such as "Left Thumbstick click"; {0} is the input's name.
-#: src/launcher/ui/views.cpp:5103
+#: src/launcher/ui/views.cpp:5868
 #, python-brace-format
 msgid "Left {0}"
 msgstr ""
 
 #. The game's menu button on the Controls page; {0} is the controller's own menu input.
-#: src/launcher/ui/views.cpp:5128
+#: src/launcher/ui/views.cpp:5893
 msgid "Both stick clicks"
 msgstr ""
 
 #. The game's menu button on the Controls page; {0} is the controller's own menu input.
-#: src/launcher/ui/views.cpp:5128
+#: src/launcher/ui/views.cpp:5893
 #, python-brace-format
 msgid "{0} or both stick clicks"
 msgstr ""
 
 #. The same input pressed on both hands opens the game's menu; {0} is the input, made plural ("stick clicks").
-#: src/launcher/ui/views.cpp:5153
+#: src/launcher/ui/views.cpp:5918
 #, python-brace-format
 msgid "Both {0}"
 msgstr ""
 
 #. Controls page icon button tooltip: read controls from a file.
-#: src/launcher/ui/views.cpp:5257
+#: src/launcher/ui/views.cpp:6022
 msgid "Import controls: a Venture controls file, or a SteamVR binding file for Venture"
 msgstr ""
 
 #. Controls page icon button tooltip: save these controls to a file.
-#: src/launcher/ui/views.cpp:5261
+#: src/launcher/ui/views.cpp:6026
 msgid "Export this controller's controls to share them"
 msgstr ""
 
 #. Tags beside a controller in the controller list.
-#: src/launcher/ui/views.cpp:5289
+#: src/launcher/ui/views.cpp:6059
 msgid "Connected"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:5290
+#: src/launcher/ui/views.cpp:6060
 msgid "Last used"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:5305
+#: src/launcher/ui/views.cpp:6076
 msgid "Search controllers"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:5331
+#: src/launcher/ui/views.cpp:6103
 msgid "No controller matches."
 msgstr ""
 
 #. notice after a controls file could not be read.
-#: src/launcher/ui/views.cpp:5487
+#: src/launcher/ui/views.cpp:6259
 msgid "Could not read controls file"
 msgstr ""
 
 #. notice; {} is why ("not a controls file").
-#: src/launcher/ui/views.cpp:5496
+#: src/launcher/ui/views.cpp:6268
 msgid "Controls not imported"
 msgstr ""
 
 #. notice after a SteamVR binding file was read; {0} controller, {1} bindings taken, {2} left out.
-#: src/launcher/ui/views.cpp:5515
+#: src/launcher/ui/views.cpp:6287
 #, python-brace-format
 msgid "Imported SteamVR bindings for {0}: {1} used, {2} Venture can't use"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:5517
+#: src/launcher/ui/views.cpp:6289
 #, python-brace-format
 msgid "Imported SteamVR bindings for {0}: {1} used"
 msgstr ""
 
 #. notice after a Venture controls file was read; {0} controller.
-#: src/launcher/ui/views.cpp:5520
+#: src/launcher/ui/views.cpp:6292
 #, python-brace-format
 msgid "Imported controls for {0}"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:5532
+#: src/launcher/ui/views.cpp:6304
 msgid "Could not save controls file"
 msgstr ""
 
 #. notice after controls were saved to a file; {0} controller, {1} file name.
-#: src/launcher/ui/views.cpp:5536
+#: src/launcher/ui/views.cpp:6308
 #, python-brace-format
 msgid "Saved {0} controls to {1}"
 msgstr ""
 
 #. Controls page row: the game's menu button.
-#: src/launcher/ui/views.cpp:5573
+#: src/launcher/ui/views.cpp:6345
 msgid "Menu"
 msgstr ""
 
 #. Controls page row: buttons that touch the game's thumbstick, as a thumb resting on it would.
-#: src/launcher/ui/views.cpp:5577
-#: src/launcher/ui/views.cpp:5577
+#: src/launcher/ui/views.cpp:6349
+#: src/launcher/ui/views.cpp:6349
 msgid "Stick touch"
 msgstr ""
 
 #. Controls page row: buttons that push the game's thumbstick all the way up (forward) while held.
-#: src/launcher/ui/views.cpp:5579
-#: src/launcher/ui/views.cpp:5579
+#: src/launcher/ui/views.cpp:6351
+#: src/launcher/ui/views.cpp:6351
 msgid "Stick up"
 msgstr ""
 
 #. Controls page row: buttons that push the game's thumbstick all the way down (back) while held.
-#: src/launcher/ui/views.cpp:5581
-#: src/launcher/ui/views.cpp:5581
+#: src/launcher/ui/views.cpp:6353
+#: src/launcher/ui/views.cpp:6353
 msgid "Stick down"
 msgstr ""
 
 #. Controls page row: buttons that push the game's thumbstick all the way left while held.
-#: src/launcher/ui/views.cpp:5583
-#: src/launcher/ui/views.cpp:5583
+#: src/launcher/ui/views.cpp:6355
+#: src/launcher/ui/views.cpp:6355
 msgid "Stick left"
 msgstr ""
 
 #. Controls page row: buttons that push the game's thumbstick all the way right while held.
-#: src/launcher/ui/views.cpp:5585
-#: src/launcher/ui/views.cpp:5585
+#: src/launcher/ui/views.cpp:6357
+#: src/launcher/ui/views.cpp:6357
 msgid "Stick right"
 msgstr ""
 
 #. Controls page rows: buttons that touch the game's X (left) or A (right) button, as a resting thumb would.
-#: src/launcher/ui/views.cpp:5587
+#: src/launcher/ui/views.cpp:6359
 msgid "X touch"
 msgstr ""
 
 #. Controls page rows: buttons that touch the game's X (left) or A (right) button, as a resting thumb would.
-#: src/launcher/ui/views.cpp:5587
+#: src/launcher/ui/views.cpp:6359
 msgid "A touch"
 msgstr ""
 
 #. Controls page rows: buttons that touch the game's Y (left) or B (right) button, as a resting thumb would.
-#: src/launcher/ui/views.cpp:5589
+#: src/launcher/ui/views.cpp:6361
 msgid "Y touch"
 msgstr ""
 
 #. Controls page rows: buttons that touch the game's Y (left) or B (right) button, as a resting thumb would.
-#: src/launcher/ui/views.cpp:5589
+#: src/launcher/ui/views.cpp:6361
 msgid "B touch"
 msgstr ""
 
 #. Controls page row: buttons that touch the game's trigger, as a resting finger would.
-#: src/launcher/ui/views.cpp:5591
-#: src/launcher/ui/views.cpp:5591
+#: src/launcher/ui/views.cpp:6363
+#: src/launcher/ui/views.cpp:6363
 msgid "Trigger touch"
 msgstr ""
 
 #. Controls page row (Touch Pro and Touch Plus sensor): the thumb is near the controller's face.
-#: src/launcher/ui/views.cpp:5593
-#: src/launcher/ui/views.cpp:5593
+#: src/launcher/ui/views.cpp:6365
+#: src/launcher/ui/views.cpp:6365
 msgid "Thumb proximity"
 msgstr ""
 
 #. Controls page row (Touch Pro and Touch Plus sensor): the index finger is near the trigger.
-#: src/launcher/ui/views.cpp:5595
-#: src/launcher/ui/views.cpp:5595
+#: src/launcher/ui/views.cpp:6367
+#: src/launcher/ui/views.cpp:6367
 msgid "Trigger proximity"
 msgstr ""
 
 #. Controls page row (Touch Pro and Touch Plus sensor): how far the index finger curls around the trigger.
-#: src/launcher/ui/views.cpp:5597
-#: src/launcher/ui/views.cpp:5597
+#: src/launcher/ui/views.cpp:6369
+#: src/launcher/ui/views.cpp:6369
 msgid "Trigger curl"
 msgstr ""
 
 #. Controls page row (Touch Pro and Touch Plus sensor): where the finger slides along the trigger.
-#: src/launcher/ui/views.cpp:5599
-#: src/launcher/ui/views.cpp:5599
+#: src/launcher/ui/views.cpp:6371
+#: src/launcher/ui/views.cpp:6371
 msgid "Trigger slide"
 msgstr ""
 
 #. Controls page row (Touch Plus sensor): how hard the trigger is pressed past its end.
-#: src/launcher/ui/views.cpp:5601
-#: src/launcher/ui/views.cpp:5601
+#: src/launcher/ui/views.cpp:6373
+#: src/launcher/ui/views.cpp:6373
 msgid "Trigger force"
 msgstr ""
 
 #. Controls page row (Touch Pro sensor): how hard the thumb presses the thumb rest.
-#: src/launcher/ui/views.cpp:5603
-#: src/launcher/ui/views.cpp:5603
+#: src/launcher/ui/views.cpp:6375
+#: src/launcher/ui/views.cpp:6375
 msgid "Thumbrest force"
 msgstr ""
 
 #. Controls page row (Touch Pro sensor): how hard the stylus tip on the controller's base is pressed.
-#: src/launcher/ui/views.cpp:5605
-#: src/launcher/ui/views.cpp:5605
+#: src/launcher/ui/views.cpp:6377
+#: src/launcher/ui/views.cpp:6377
 msgid "Stylus force"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:5703
-#: src/launcher/ui/views.cpp:5708
+#: src/launcher/ui/views.cpp:6475
+#: src/launcher/ui/views.cpp:6480
 msgid "Custom controls for this game"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:5704
-#: src/launcher/ui/views.cpp:5719
+#: src/launcher/ui/views.cpp:6476
+#: src/launcher/ui/views.cpp:6491
 msgid "Reset to my defaults"
 msgstr ""
 
 #. Headings over each hand's controls.
 #. Controls page "Position in hand" rows (millimetres, then degrees).
-#: src/launcher/ui/views.cpp:5868
-#: src/launcher/ui/views.cpp:5871
-#: src/launcher/ui/views.cpp:6385
-#: src/launcher/ui/views.cpp:6415
-#: src/launcher/ui/views.cpp:6434
-#: src/launcher/ui/views.cpp:6521
+#: src/launcher/ui/views.cpp:6640
+#: src/launcher/ui/views.cpp:6643
+#: src/launcher/ui/views.cpp:7158
+#: src/launcher/ui/views.cpp:7188
+#: src/launcher/ui/views.cpp:7207
+#: src/launcher/ui/views.cpp:7294
 msgid "Right"
 msgstr ""
 
 #. Headings over each hand's controls.
-#: src/launcher/ui/views.cpp:5871
-#: src/launcher/ui/views.cpp:6434
-#: src/launcher/ui/views.cpp:6521
+#: src/launcher/ui/views.cpp:6643
+#: src/launcher/ui/views.cpp:7207
+#: src/launcher/ui/views.cpp:7294
 msgid "Left"
 msgstr ""
 
 #. Under a Controls row whose button another row uses too; {0} is that row.
-#: src/launcher/ui/views.cpp:5984
+#: src/launcher/ui/views.cpp:6756
 #, python-brace-format
 msgid "Shared with {0}"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:5985
+#: src/launcher/ui/views.cpp:6757
 msgid "No button for it here"
 msgstr ""
 
 #. Menu button choice: what Automatic uses on this controller in parentheses.
-#: src/launcher/ui/views.cpp:6077
+#: src/launcher/ui/views.cpp:6849
 #, python-brace-format
 msgid "Automatic ({0})"
 msgstr ""
 
 #. Section of the menu button choices. In capitals.
-#: src/launcher/ui/views.cpp:6080
+#: src/launcher/ui/views.cpp:6852
 msgid "ONE BUTTON"
 msgstr ""
 
 #. Section of the menu button choices. In capitals.
-#: src/launcher/ui/views.cpp:6095
+#: src/launcher/ui/views.cpp:6868
 msgid "MORE"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6096
+#: src/launcher/ui/views.cpp:6869
 msgid "Hold a button..."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6100
+#: src/launcher/ui/views.cpp:6873
 msgid "Press two buttons together..."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6138
+#: src/launcher/ui/views.cpp:6911
 msgid "Press two buttons together"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6138
+#: src/launcher/ui/views.cpp:6911
 msgid "Hold a button"
 msgstr ""
 
 #. Before the hold times (None, 0.5 s, 1 s, 2 s).
-#: src/launcher/ui/views.cpp:6159
+#: src/launcher/ui/views.cpp:6932
 msgid "Hold both for"
 msgstr ""
 
 #. Before the hold times (None, 0.5 s, 1 s, 2 s).
-#: src/launcher/ui/views.cpp:6159
+#: src/launcher/ui/views.cpp:6932
 msgid "Hold for"
 msgstr ""
 
 #. Hold times for the menu button: no hold, half a second, one and two seconds.
-#: src/launcher/ui/views.cpp:6164
+#: src/launcher/ui/views.cpp:6937
 msgctxt "hold time"
 msgid "None"
 msgstr ""
 
 #. Hold times for the menu button: no hold, half a second, one and two seconds.
-#: src/launcher/ui/views.cpp:6164
+#: src/launcher/ui/views.cpp:6937
 msgid "0.5 s"
 msgstr ""
 
 #. {0} is the Controls row sharing the menu's button, {1} the game's name (or "the game").
-#: src/launcher/ui/views.cpp:6178
+#: src/launcher/ui/views.cpp:6951
 #, python-brace-format
 msgid "Menu and {0} share a button; {1} sees those presses too."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6180
+#: src/launcher/ui/views.cpp:6953
 msgid "the game"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6181
+#: src/launcher/ui/views.cpp:6954
 msgid "Games get no menu button."
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6205
+#: src/launcher/ui/views.cpp:6978
 msgid "Not assigned"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6210
+#: src/launcher/ui/views.cpp:6983
 msgid "System (kept by the runtime)"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6214
-#: src/launcher/ui/views.cpp:6287
+#: src/launcher/ui/views.cpp:6987
+#: src/launcher/ui/views.cpp:7060
 msgid "Add another input"
 msgstr ""
 
 #. Controls page, the last item of the Grip input's list. The grip is the controller's side button held to grab.
-#: src/launcher/ui/views.cpp:6231
+#: src/launcher/ui/views.cpp:7004
 msgid "Grip toggle"
 msgstr ""
 
 #. Controls page, under "Grip toggle" in the Grip input's list.
 #. Controls page, the last item of a button's input list (A/X, B/Y, stick click, trigger).
-#: src/launcher/ui/views.cpp:6233
-#: src/launcher/ui/views.cpp:6236
+#: src/launcher/ui/views.cpp:7006
+#: src/launcher/ui/views.cpp:7009
 msgid "Press once to hold, again to let go"
 msgstr ""
 
 #. Controls page, the last item of a button's input list (A/X, B/Y, stick click, trigger).
-#: src/launcher/ui/views.cpp:6236
+#: src/launcher/ui/views.cpp:7009
 msgid "Toggle"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6276
-#: src/launcher/ui/views.cpp:6283
+#: src/launcher/ui/views.cpp:7049
+#: src/launcher/ui/views.cpp:7056
 msgid "Remove this input"
 msgstr ""
 
 #. Controls page, under each controller's rows: adds a row such as Stick touch or Stick up.
-#: src/launcher/ui/views.cpp:6313
+#: src/launcher/ui/views.cpp:7086
 msgid "Add input"
 msgstr ""
 
 #. Controls page, a section of the Add input menu: rows for the thumbstick. Shown in capitals.
-#: src/launcher/ui/views.cpp:6334
+#: src/launcher/ui/views.cpp:7107
 msgid "STICK"
 msgstr ""
 
 #. Controls page, a section of the Add input menu: rows that touch a button or the trigger. Shown in capitals.
-#: src/launcher/ui/views.cpp:6336
+#: src/launcher/ui/views.cpp:7109
 msgid "BUTTON TOUCHES"
 msgstr ""
 
 #. Controls page, a section of the Add input menu: sensors only Touch Pro and Touch Plus controllers have, which only OpenXR games read. Shown in capitals.
-#: src/launcher/ui/views.cpp:6338
+#: src/launcher/ui/views.cpp:7111
 msgid "TOUCH PRO AND PLUS"
 msgstr ""
 
 #. Controls page "Position in hand" rows (millimetres, then degrees).
-#: src/launcher/ui/views.cpp:6385
-#: src/launcher/ui/views.cpp:6415
+#: src/launcher/ui/views.cpp:7158
+#: src/launcher/ui/views.cpp:7188
 msgid "Forward"
 msgstr ""
 
 #. Controls page "Position in hand" rows (millimetres, then degrees).
-#: src/launcher/ui/views.cpp:6385
-#: src/launcher/ui/views.cpp:6415
+#: src/launcher/ui/views.cpp:7158
+#: src/launcher/ui/views.cpp:7188
 msgid "Up"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6385
-#: src/launcher/ui/views.cpp:6416
+#: src/launcher/ui/views.cpp:7158
+#: src/launcher/ui/views.cpp:7189
 msgid "Tilt up"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6385
-#: src/launcher/ui/views.cpp:6416
+#: src/launcher/ui/views.cpp:7158
+#: src/launcher/ui/views.cpp:7189
 msgid "Turn left"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6385
-#: src/launcher/ui/views.cpp:6416
+#: src/launcher/ui/views.cpp:7158
+#: src/launcher/ui/views.cpp:7189
 msgid "Roll left"
 msgstr ""
 
 #. Controls page "Sticks, triggers and vibration" rows. Stick dead zone: how far the stick moves before the game sees it.
-#: src/launcher/ui/views.cpp:6386
-#: src/launcher/ui/views.cpp:6502
+#: src/launcher/ui/views.cpp:7159
+#: src/launcher/ui/views.cpp:7275
 msgid "Stick dead zone"
 msgstr ""
 
 #. Controls page "Sticks, triggers and vibration" rows. Stick dead zone: how far the stick moves before the game sees it.
-#: src/launcher/ui/views.cpp:6386
-#: src/launcher/ui/views.cpp:6502
+#: src/launcher/ui/views.cpp:7159
+#: src/launcher/ui/views.cpp:7275
 msgid "Invert stick left/right"
 msgstr ""
 
-#: src/launcher/ui/views.cpp:6386
-#: src/launcher/ui/views.cpp:6503
+#: src/launcher/ui/views.cpp:7159
+#: src/launcher/ui/views.cpp:7276
 msgid "Invert stick up/down"
 msgstr ""
 
 #. Controls page rows: how far the trigger or grip is pulled before it counts as pressed.
-#: src/launcher/ui/views.cpp:6387
-#: src/launcher/ui/views.cpp:6505
+#: src/launcher/ui/views.cpp:7160
+#: src/launcher/ui/views.cpp:7278
 msgid "Trigger press at"
 msgstr ""
 
 #. Controls page rows: how far the trigger or grip is pulled before it counts as pressed.
-#: src/launcher/ui/views.cpp:6387
-#: src/launcher/ui/views.cpp:6505
+#: src/launcher/ui/views.cpp:7160
+#: src/launcher/ui/views.cpp:7278
 msgid "Grip press at"
 msgstr ""
 
 #. Controls page rows: how far the trigger or grip is pulled before it counts as pressed.
-#: src/launcher/ui/views.cpp:6387
-#: src/launcher/ui/views.cpp:6505
+#: src/launcher/ui/views.cpp:7160
+#: src/launcher/ui/views.cpp:7278
 msgid "Vibration"
 msgstr ""
 
 #. Controls page card heading: moving and turning where the game sees the controllers.
-#: src/launcher/ui/views.cpp:6404
+#: src/launcher/ui/views.cpp:7177
 msgid "Position in hand"
 msgstr ""
 
 #. Controls page checkbox under "Position in hand".
-#: src/launcher/ui/views.cpp:6463
+#: src/launcher/ui/views.cpp:7236
 msgid "Mirror for both hands"
 msgstr ""
 
 #. Controls page button: clears both hands' position offsets.
-#: src/launcher/ui/views.cpp:6465
-#: src/launcher/ui/views.cpp:6469
+#: src/launcher/ui/views.cpp:7238
+#: src/launcher/ui/views.cpp:7242
 msgid "Reset position"
 msgstr ""
 
 #. Controls page card heading: stick dead zone and inversion, trigger and grip press points, vibration.
-#: src/launcher/ui/views.cpp:6493
+#: src/launcher/ui/views.cpp:7266
 msgid "Sticks, triggers and vibration"
 msgstr ""
 
 #. Controls page: a trigger or grip press point left to the runtime.
-#: src/launcher/ui/views.cpp:6548
+#: src/launcher/ui/views.cpp:7321
 msgid "Auto"
 msgstr ""
 
 #. A vibration strength of zero, beside the Vibration row ("Vibrations" in French, feminine plural).
-#: src/launcher/ui/views.cpp:6559
+#: src/launcher/ui/views.cpp:7332
 msgctxt "vibration"
 msgid "Off"
 msgstr ""
 
 #. Controls page checkbox under "Sticks, triggers and vibration".
-#: src/launcher/ui/views.cpp:6575
+#: src/launcher/ui/views.cpp:7348
 msgid "Same for both hands"
 msgstr ""
 
 #. Controls page button: puts the sticks, press points and vibration back to their defaults.
-#: src/launcher/ui/views.cpp:6578
-#: src/launcher/ui/views.cpp:6581
+#: src/launcher/ui/views.cpp:7351
+#: src/launcher/ui/views.cpp:7354
 msgid "Reset"
 msgstr ""
 

@@ -1,7 +1,8 @@
-# Windows build from source: pinned toolchain, JDK and ANGLE (tools/bootstrap.py), then the
-# windows-release preset. Called by ci.yml (build + tests) and release.yml (tests, zip + installer).
+# Windows build from source: pinned toolchain, JDK and ANGLE (tools/bootstrap.py; ANGLE is
+# venture-angle's prebuilt release), then the windows-release preset. Called by ci.yml (build +
+# tests) and release.yml (tests, zip + installer).
 #
-# Only changed work runs: the toolchains (with FFmpeg) and ANGLE are cached by their recipe and
+# Only changed work runs: the toolchains (with FFmpeg) are cached by their recipe and
 # saved as soon as they are built, FetchContent sources by the CMake files, and compiles go
 # through ccache (compiler_check=content), restored from the newest earlier run.
 name: Windows
@@ -34,7 +35,7 @@ permissions:
   actions: read  # earlier runs' artifacts (.github/actions/earlier-result)
 
 env:
-  # Toolchains and the ANGLE build live under the data root; D: has the space for them.
+  # Toolchains and ANGLE live under the data root; D: has the space for them.
   VENTURE_DATA_DIR: D:\venture
 
 jobs:
@@ -89,7 +90,6 @@ jobs:
         run: |
           {
             echo "TOOLCHAINS_KEY=win-toolchains-${{ hashFiles('tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**') }}"
-            echo "ANGLE_KEY=win-angle-${{ hashFiles('tools/angle/**', 'third_party/angle-patches/**') }}"
           } >> "$GITHUB_ENV"
       - uses: actions/setup-python@v6
         with:
@@ -101,12 +101,6 @@ jobs:
         with:
           path: D:\venture\dev-cache\toolchains
           key: ${{ env.TOOLCHAINS_KEY }}
-      - name: Restore ANGLE
-        id: angle
-        uses: actions/cache/restore@v4
-        with:
-          path: D:\venture\dev-cache\angle\prebuilt
-          key: ${{ env.ANGLE_KEY }}
       - name: Restore compiler cache
         uses: actions/cache/restore@v4
         with:
@@ -119,20 +113,13 @@ jobs:
 
       - name: Bootstrap (toolchain, JDK, FFmpeg, ANGLE, ccache)
         run: python tools/bootstrap.py --jdk --angle --ccache
-      # Saved right away, so a later failure never throws away a long ANGLE build. ANGLE is saved even when a later
-      # bootstrap step fails (its prebuilt folder only appears once the build is complete).
+      # Saved right away, so a later failure never throws away the toolchain downloads.
       - name: Save toolchains
         if: steps.toolchains.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: D:\venture\dev-cache\toolchains
           key: ${{ env.TOOLCHAINS_KEY }}
-      - name: Save ANGLE
-        if: always() && steps.angle.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: D:\venture\dev-cache\angle\prebuilt
-          key: ${{ env.ANGLE_KEY }}
 
       # CMake's check results ride along in the compiler cache (ccache only manages its 0-f subdirectories).
       - name: Configure

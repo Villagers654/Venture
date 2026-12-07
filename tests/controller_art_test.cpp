@@ -16,12 +16,28 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 
 using namespace venture::launcher::art;
 namespace fs = venture::fs;
 
 namespace {
-constexpr const char* kTurnable[] = {"index", "touch", "vive", "wmr", "pico4", "cosmos", "focus3"};
+constexpr const char* kTurnable[] = {"index", "touch", "quest2", "touchpro", "vive", "wmr", "mixedreality",
+                                     "pico4", "neo3", "cosmos", "focus3", "generic"};
+
+// The models configure downloaded (tests/CMakeLists.txt), else downloaded now;
+// pictures drawn fresh each run.
+const Store kStore{VENTURE_TEST_CONTROLLER_MODELS, {}};
+
+// The controller's WebXR picture, waiting for it to be drawn.
+const Image* controller(std::string_view name, std::string_view hand) {
+  for (;;) {
+    bool pending = false;
+    const Image* image = venture::launcher::art::controller(name, hand, kStore, {}, &pending);
+    if (!pending) return image;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
 
 const Anchor* find(const Shot& shot, std::string_view input) {
   for (const auto& a : shot.anchors)
@@ -30,7 +46,7 @@ const Anchor* find(const Shot& shot, std::string_view input) {
 }
 }  // namespace
 
-TEST_CASE("bundled models drawn unturned match their pictures") {
+TEST_CASE("WebXR models drawn unturned match their views") {
   for (const char* name : kTurnable)
     for (const char* hand : {"left", "right"}) {
       const std::string which = std::string(name) + "-" + hand;
@@ -70,12 +86,11 @@ TEST_CASE("bundled models drawn unturned match their pictures") {
       for (size_t i = 3; i < shot.rgba.size(); i += 4) covered += shot.rgba[i] > 0;
       CHECK(covered > shot.rgba.size() / 4 / 8);
     }
-  CHECK_FALSE(turnable(*controller("generic", "left")));  // the neutral picture stays still
 }
 
 TEST_CASE("the neutral picture for controllers without their own carries no logo") {
   // The generic model's face plate prints the WebXR logo in light grey on dark;
-  // build_controller_art.py paints it out (its UNBRAND boxes), leaving the plate.
+  // the launcher paints it out of the texture (models.txt marks the Plate), leaving the plate.
   const struct {
     const char* hand;
     int x0, y0, x1, y1;
@@ -84,16 +99,15 @@ TEST_CASE("the neutral picture for controllers without their own carries no logo
     CAPTURE(plate.hand);
     const Image* image = controller("generic", plate.hand);
     REQUIRE(image);
-    int w = 0, h = 0, n = 0;
-    unsigned char* px = stbi_load_from_memory(image->png.data(), int(image->png.size()), &w, &h, &n, 4);
-    REQUIRE(px);
+    const int w = image->width;
+    REQUIRE(image->rgba.size() == size_t(w) * image->height * 4);
+    const unsigned char* px = image->rgba.data();
     double brightest = 0;
     for (int y = plate.y0; y < plate.y1; ++y)
       for (int x = plate.x0; x < plate.x1; ++x) {
         const unsigned char* p = px + (size_t(y) * w + x) * 4;
         if (p[3] == 255) brightest = std::max(brightest, 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]);
       }
-    stbi_image_free(px);
     CHECK(brightest < 100);  // the logo's letters were above 200
   }
 }
@@ -312,7 +326,7 @@ TEST_CASE("render models a Steam app's driver ships are found in a library Steam
 }
 
 TEST_CASE("an input a model lacks is carried over from another model of the same controller") {
-  // SteamVR's Touch model has no thumbrest part; the bundled model does. Carried from the
+  // SteamVR's Touch model has no thumbrest part; the WebXR model does. Carried from the
   // complete model onto one without it, the thumbrest lands where it was.
   const Image* image = controller("touch", "left");
   REQUIRE(image);

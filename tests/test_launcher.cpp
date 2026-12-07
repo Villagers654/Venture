@@ -99,18 +99,6 @@ TEST_CASE("auth navigation accepts only HTTPS Meta domain boundaries") {
     CHECK_FALSE(meta::auth_navigation_allowed(url));
   CHECK(meta::auth_navigation_allowed("https://www.fbsbx.com/captcha/recaptcha/iframe/"));
 }
-TEST_CASE("auth frames accept any plain HTTPS origin, the page stays on Meta") {
-  for (auto url : {"https://www.google.com/recaptcha/api2/anchor",
-                   "https://client-api.arkoselabs.com/fc/gc/", "about:blank",
-                   "https://facebook.com/"})
-    CHECK(meta::auth_frame_allowed(url));
-  for (auto url : {"http://example.com/", "https://user@example.com/",
-                   "https://example.com:8443/", "file:///test",
-                   "javascript:alert(1)", "oculus://success?token=x",
-                   "data:text/html,x"})
-    CHECK_FALSE(meta::auth_frame_allowed(url));
-  CHECK_FALSE(meta::auth_navigation_allowed("https://www.google.com/recaptcha/"));
-}
 TEST_CASE("entitlements support nodes and edges while retaining completeness") {
   auto j = library_response(Json::array({Json{{"item", title()}}}));
   auto s = meta::parse_library(j);
@@ -899,6 +887,42 @@ TEST_CASE("anisotropic filtering is 16x by default on a PC and off on a standalo
   loaded = library::Settings::load(d.root);
   CHECK(loaded.display.anisotropy == "16");
   CHECK(loaded.game_display["1"].anisotropy.empty());
+}
+TEST_CASE("the sidebar starts expanded") {
+  Directory d;
+  CHECK_FALSE(library::Settings::defaults(d.root).sidebar_collapsed);
+  // Settings saved without the key (older versions) load it expanded too.
+  paths::atomic_write(d.root / "settings.json", "{}");
+  CHECK_FALSE(library::Settings::load(d.root).sidebar_collapsed);
+}
+TEST_CASE("foveation strength is kept for fixed and dynamic apart, globally or per game") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  CHECK(library::foveation_fixed_level_environment(settings.display) == "medium");
+  CHECK(library::foveation_dynamic_level_environment(settings.display) == "high");
+  CHECK(library::game_display_defaults().foveation_fixed_level.empty());
+  CHECK(library::game_display_defaults().foveation_dynamic_level.empty());
+  settings.display.foveation_fixed_level = "low";
+  auto game = library::game_display_defaults();
+  game.foveation_dynamic_level = "medium";
+  settings.game_display["1"] = game;
+  settings.save(d.root);
+  auto json = paths::read_json(d.root / "settings.json");
+  CHECK(json["display"]["foveationFixedLevel"] == "low");
+  CHECK(json["display"]["foveationDynamicLevel"] == "high");
+  CHECK(json["gameDisplay"]["1"]["foveationDynamicLevel"] == "medium");
+  auto loaded = library::Settings::load(d.root);
+  const auto own = library::effective_display(loaded.display, &loaded.game_display["1"]);
+  CHECK(library::foveation_fixed_level_environment(own) == "low");
+  CHECK(library::foveation_dynamic_level_environment(own) == "medium");
+  // Unknown values load as the default: the mode's own globally, the global choice per game.
+  json["display"]["foveationFixedLevel"] = "max";
+  json["gameDisplay"]["1"]["foveationDynamicLevel"] = "auto";
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  loaded = library::Settings::load(d.root);
+  CHECK(loaded.display.foveation_fixed_level == "medium");
+  // Nothing valid left for the game, so it keeps no entry of its own.
+  CHECK(!loaded.game_display.contains("1"));
 }
 TEST_CASE("foveated rendering is dynamic by default, fixed or off globally or per game") {
   Directory d;

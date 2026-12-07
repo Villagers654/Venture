@@ -937,6 +937,134 @@ std::string Store::cover(std::string_view id) const {
   return cover_from_page(http::get_public(
       "https://www.meta.com/experiences/" + std::string(id) + "/", stop_));
 }
+namespace {
+// Extracts a balanced JSON object starting at `open` (which points at '{'),
+// respecting string literals and backslash escapes.
+std::string_view json_object_slice(std::string_view text, size_t open, size_t max_bytes = 512 * 1024) {
+  if (open >= text.size() || text[open] != '{')
+    return {};
+  int depth = 0;
+  bool in_string = false;
+  const size_t limit = std::min(text.size(), open + max_bytes);
+  for (size_t i = open; i < limit; ++i) {
+    const char ch = text[i];
+    if (in_string) {
+      if (ch == '\\') {
+        ++i;
+      } else if (ch == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (ch == '"') {
+      in_string = true;
+    } else if (ch == '{') {
+      ++depth;
+    } else if (ch == '}') {
+      if (--depth == 0)
+        return text.substr(open, i - open + 1);
+    }
+  }
+  return {};
+}
+std::string extract_lsd_token(std::string_view html) {
+  constexpr std::string_view marker = R"venture(["LSD",[],{"token":")venture";
+  const auto at = html.find(marker);
+  if (at == html.npos)
+    return {};
+  const size_t start = at + marker.size();
+  const auto end = html.find('"', start);
+  if (end == html.npos || end == start || end - start > 200)
+    return {};
+  const std::string_view token = html.substr(start, end - start);
+  const bool valid = std::ranges::all_of(token, [](unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '-';
+  });
+  return valid ? std::string(token) : std::string{};
+}
+}  // namespace
+std::vector<DeveloperPost> parse_developer_posts_from_page(std::string_view html) {
+  std::vector<DeveloperPost> posts;
+  std::set<std::string> seen;
+  constexpr std::string_view marker = R"("grouping":{"posts":)";
+  for (size_t pos = 0; (pos = html.find(marker, pos)) != html.npos; pos += marker.size()) {
+    const size_t open = pos + marker.size();
+    const std::string_view slice = json_object_slice(html, open);
+    if (slice.empty())
+      continue;
+    try {
+      const Json obj = Json::parse(slice);
+      const Json list = field(obj, "nodes").is_array() ? obj["nodes"] : nodes(obj);
+      for (const auto &n : list) {
+        DeveloperPost p;
+        p.id = str(n, "id");
+        p.title = str(n, "title");
+        p.publish_time = number(n, "publish_time");
+        if (auto uri = str(field(n, "tile_landscape_image"), "uri"); http::allowed_delivery(uri))
+          p.image_url = std::move(uri);
+        if (!digits(p.id, 5) || p.title.empty() || !seen.insert(p.id).second)
+          continue;
+        posts.push_back(std::move(p));
+      }
+    } catch (...) {
+    }
+  }
+  std::ranges::stable_sort(posts, std::greater<>{}, &DeveloperPost::publish_time);
+  return posts;
+}
+DeveloperPost parse_developer_post_response(const Json &response) {
+  const auto &post = field(field(response, "data"), "post");
+  if (!post.is_object())
+    throw std::runtime_error("Meta did not return developer post details.");
+  DeveloperPost out;
+  out.id = str(post, "id");
+  out.title = str(post, "title");
+  out.body_markdown = str(post, "body_text_with_markdown");
+  out.publish_time = number(post, "publish_time");
+  out.author = str(field(field(post, "organization"), "builder_profile"), "name");
+  if (auto uri = str(field(post, "tile_landscape_image"), "uri"); http::allowed_delivery(uri))
+    out.image_url = std::move(uri);
+  return out;
+}
+std::vector<DeveloperPost> Store::developer_posts(std::string_view id) const {
+  require_id(id);
+  const std::string html =
+      http::get_public("https://www.meta.com/experiences/" + std::string(id) + "/", stop_);
+  auto posts = parse_developer_posts_from_page(html);
+  if (posts.empty())
+    return posts;
+  const std::string lsd = extract_lsd_token(html);
+  if (lsd.empty())
+    return posts;
+  const size_t fetch_limit = std::min<size_t>(posts.size(), 8);
+  for (size_t i = 0; i < fetch_limit && !stop_.stop_requested(); ++i) {
+    try {
+      const Json vars{
+          {"postId", posts[i].id},
+          {"__relay_internal__pv__MDCAppStorFortheMetadataLineEnablerelayprovider", false},
+      };
+      const Json reply = post("https://www.meta.com/ocapi/graphql",
+                              {{"doc_id", "27645821745081915"},
+                               {"lsd", lsd},
+                               {"variables", vars.dump()}},
+                              stop_, {{"X-FB-LSD", lsd}});
+      DeveloperPost full = parse_developer_post_response(reply);
+      if (!full.body_markdown.empty())
+        posts[i].body_markdown = std::move(full.body_markdown);
+      if (!full.author.empty())
+        posts[i].author = std::move(full.author);
+      if (!full.title.empty())
+        posts[i].title = std::move(full.title);
+      if (full.publish_time)
+        posts[i].publish_time = full.publish_time;
+    } catch (const std::exception &e) {
+      if (stop_.stop_requested())
+        throw;
+      log::warn("meta", "Could not load body of developer post {}: {}", posts[i].id, e.what());
+    }
+  }
+  return posts;
+}
 Json Store::builds(std::string_view id) const {
   require_id(id);
   const auto response = query("2885322071572384", {{"applicationID", id}});

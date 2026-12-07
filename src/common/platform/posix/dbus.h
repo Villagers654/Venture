@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -27,6 +28,10 @@ std::optional<std::uint32_t> portal_connectivity();
 // True once a portal accepted the request.
 bool portal_open_uri(const std::string& uri);
 bool portal_open_file(int fd);
+// OpenURI.OpenURI on its own connection, reporting what the portal did: the
+// call's error, or its request and, from a background thread, the request's
+// Response (0 opened, 1 cancelled, 2 failed) or none within 3 minutes.
+bool portal_open_uri_traced(const std::string& uri, std::function<void(const std::string&)> report);
 bool portal_open_directory(int fd);
 // Realtime.MakeThreadHighPriorityWithPID and its MinNiceLevel property.
 std::optional<std::int32_t> portal_min_nice();

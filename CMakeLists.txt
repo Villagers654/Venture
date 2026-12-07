@@ -9,7 +9,7 @@ endif()
 project(Venture VERSION 0.3.0 LANGUAGES C CXX)
 # A pre-release label ("alpha.1" makes 0.3.0-alpha.1). It shows in the launcher and
 # its update check; packages keep the plain numbers, which their formats need.
-set(VENTURE_VERSION_SUFFIX "alpha.19")
+set(VENTURE_VERSION_SUFFIX "alpha.19.signin")
 if(VENTURE_VERSION_SUFFIX)
   set(VENTURE_VERSION_FULL "${PROJECT_VERSION}-${VENTURE_VERSION_SUFFIX}")
 else()
@@ -25,6 +25,11 @@ option(VENTURE_BUILD_TESTS "Build tests" ON)
 option(VENTURE_DIAG_BUILD "Build the diagnostic build" OFF)
 if(VENTURE_DIAG_BUILD)
   add_compile_definitions(VENTURE_DIAG_BUILD=1)
+endif()
+# The sign-in diagnostic build: sign_in_diag.h's logging and self-tests on.
+option(VENTURE_SIGN_IN_DIAG_BUILD "Build the sign-in diagnostic build"  ON)
+if(VENTURE_SIGN_IN_DIAG_BUILD)
+  add_compile_definitions(VENTURE_SIGN_IN_DIAG_BUILD=1)
 endif()
 option(VENTURE_INSTALLED_GAME_TESTS "Register optional tests that scan installed games" OFF)
 option(VENTURE_BUILD_ANGLE_SMOKE "Build the native ANGLE Vulkan callback/render smoke test" OFF)
@@ -57,6 +62,23 @@ else()
   # CMP0083: executables link as PIE only after this check (tests included).
   include(CheckPIESupported)
   check_pie_supported(LANGUAGES C CXX)
+endif()
+
+# Smaller binaries at no cost to speed: each function and object in its own
+# section, unreferenced ones dropped at link time, and identical functions whose
+# address is never taken folded into one (safe ICF keeps address identity).
+# Set before dependency targets so they get it as well.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections>" "$<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>")
+  include(CheckLinkerFlag)
+  check_linker_flag(CXX "-Wl,--gc-sections" VENTURE_LINK_GC_SECTIONS)
+  if(VENTURE_LINK_GC_SECTIONS)
+    add_link_options("-Wl,--gc-sections")
+  endif()
+  check_linker_flag(CXX "-Wl,--icf=safe" VENTURE_LINK_ICF_SAFE)
+  if(VENTURE_LINK_ICF_SAFE)
+    add_link_options("-Wl,--icf=safe")
+  endif()
 endif()
 
 # Keep compiler-generated file names relocatable, including linked dependencies.

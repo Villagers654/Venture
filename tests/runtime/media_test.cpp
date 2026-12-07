@@ -379,10 +379,10 @@ std::pair<std::size_t,float> decode_tone(const char* name,const char* mime,int r
   return {samples,peak};
 }
 }
-TEST_CASE("Opus, AC-3 and surround E-AC-3 extract with Android's types and decode the authored tone") {
+TEST_CASE("Opus, AC-3, surround E-AC-3 and FLAC extract with Android's types and decode the authored tone") {
   // 0.25 s of a 1 kHz sine at 1/8 full scale, 48 kHz (fixtures/media/README.md).
   for(auto [name,mime,channels]:{std::tuple{"tone-opus.webm","audio/opus",2},std::tuple{"tone-ac3.mp4","audio/ac3",2},
-                                 std::tuple{"tone-eac3-51.mkv","audio/eac3",6}}) {
+                                 std::tuple{"tone-eac3-51.mkv","audio/eac3",6},std::tuple{"tone-flac.mkv","audio/flac",2}}) {
     CAPTURE(name);
     auto [frames,peak]=decode_tone(name,mime,48000,channels);
     CHECK(frames>=11000);CHECK(frames<=16000);

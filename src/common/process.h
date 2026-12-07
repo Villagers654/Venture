@@ -56,7 +56,11 @@ void open_folder(const fs::path &directory);
 // manager cannot select one).
 void reveal_file(const fs::path &file);
 // Opens a web link with the desktop's handler; throws if none accepted it.
+// Logs (tag "open") the route it took and, where it can tell, the outcome.
 void open_url(const std::string &url);
+// A link as the log may show it: scheme, host and path, and the query's
+// names without their values (sign-in links carry one-time tokens).
+std::string url_for_log(std::string_view url);
 // Starts a program that outlives this process (an update's installer or new
 // AppImage); throws if it could not be started.
 void start_detached(const fs::path &executable, const std::vector<std::string> &args);

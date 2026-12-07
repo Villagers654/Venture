@@ -416,6 +416,12 @@ void settings_section(std::string &out, const fs::path &data, const std::string 
                      source(game && !game->anisotropy.empty(), s.display.anisotropy == global.anisotropy));
   out += std::format("  foveated rendering: {} ({})\n", library::foveation_environment(display),
                      source(game && !game->foveation.empty(), s.display.foveation == global.foveation));
+  out += std::format("  foveation strength, fixed: {} ({})\n", library::foveation_fixed_level_environment(display),
+                     source(game && !game->foveation_fixed_level.empty(),
+                            s.display.foveation_fixed_level == global.foveation_fixed_level));
+  out += std::format("  foveation strength, dynamic: {} ({})\n", library::foveation_dynamic_level_environment(display),
+                     source(game && !game->foveation_dynamic_level.empty(),
+                            s.display.foveation_dynamic_level == global.foveation_dynamic_level));
   out += std::format("  performance overlay: {} ({})\n", library::overlay_environment(display),
                      source(game && !game->overlay.empty(), s.display.overlay == global.overlay));
   {
@@ -497,6 +503,31 @@ void log_section(std::string &out, const fs::path &file, size_t limit) {
   }
   out += text;
   if (!text.empty() && text.back() != '\n') out += '\n';
+}
+
+// Sign-in: launcher.log's [auth], [open] and [sign-in-diag] lines from the
+// whole file (a plain tail loses a long sign-in's start), newest 256 KiB, and
+// the standalone self-test's log (sign_in_diag.h).
+void sign_in_section(std::string &out, const fs::path &logs) {
+  std::ifstream in(logs / "launcher.log", std::ios::binary);
+  std::deque<std::string> kept;
+  size_t bytes = 0;
+  for (std::string line; std::getline(in, line);) {
+    if (line.find("I [auth]") == line.npos && line.find("W [auth]") == line.npos &&
+        line.find("[open]") == line.npos && line.find("[sign-in-diag]") == line.npos)
+      continue;
+    bytes += line.size() + 1;
+    kept.push_back(std::move(line));
+    while (bytes > (256u << 10) && !kept.empty()) {
+      bytes -= kept.front().size() + 1;
+      kept.pop_front();
+    }
+  }
+  if (!kept.empty() && out.size() + bytes + 256 < kReportBudget) {
+    out += std::format("\n=== Sign-in lines from launcher.log ({} lines) ===\n", kept.size());
+    for (auto &line : kept) out += line + '\n';
+  }
+  log_section(out, logs / "sign-in-selftest.log", 256u << 10);
 }
 
 // The runtime's [facts] lines (headset, FOV, audio endpoint, clock rate),
@@ -1286,6 +1317,41 @@ std::string evidence_section(std::string &out, const Window &window, [[maybe_unu
     out += "Crashed programs (coredumpctl):\n";
     for (const auto &d : dumps) out += "  " + d + "\n", evidence += "coredump " + d + "\n";
   }
+  // Why each crashed: systemd-coredump's message and stack (kept even when the core
+  // itself is not), and for a SteamVR process the end of its own log, which says what
+  // it gave up on (a compositor abort leaves no error line to find).
+  static const std::regex pid_exe(R"(\s(\d+)\s+\d+\s+\d+\s+SIG\w+\s+\S+\s+(\S+))");
+  std::vector<fs::path> steam_logs;
+  if (auto steam = steam_library::discover_root(); !steam.empty()) steam_logs.push_back(steam / "logs");
+  if (const char *log = std::getenv("VR_LOG_PATH"); log && *log) steam_logs.push_back(paths::from_utf8(log));
+  for (const auto &d : dumps) {
+    std::smatch m;
+    if (!std::regex_search(d, m, pid_exe)) continue;
+    const auto pid = m[1].str(), exe = paths::utf8(fs::path(m[2].str()).filename());
+    std::vector<std::string> info;
+    bool body = false;
+    for (const auto &line : lines_of(capture(which("coredumpctl"), {"info", "--no-pager", pid}))) {
+      auto text = one_line(line);
+      body = body || text.starts_with("Message:");
+      if (body && !text.empty() && info.size() < 24) info.push_back(text);
+    }
+    if (!info.empty()) {
+      out += std::format("Crash of {} (pid {}):\n", exe, pid);
+      for (const auto &i : info) out += "  " + i + "\n", evidence += i + "\n";
+    }
+    if (!exe.starts_with("vr")) continue;
+    for (const auto &dir : steam_logs)
+      for (const auto &file : files_in_window(dir, window, 2, [&](const fs::path &p) {
+             const auto n = lower_name(p);
+             return n == exe + ".txt" || n == exe + ".previous.txt";
+           })) {
+        std::vector<std::string> last;
+        for (const auto &line : lines_of(tail_log(file, 64 << 10)))
+          if (auto text = one_line(line); !text.empty()) last.push_back(text);
+        if (last.size() > 20) last.erase(last.begin(), last.end() - 20);
+        evidence_from(out, "SteamVR log end", file, last);
+      }
+  }
 #endif
   return evidence;
 }
@@ -1734,6 +1800,7 @@ fs::path write_debug_report(const DebugReport &request) {
     log_section(out, logs / (base + ".console.prev.log"), kSideLog);
   }
   for (const auto &file : request.headset_logs) log_section(out, file, kSideLog);
+  sign_in_section(out, logs);
   log_section(out, logs / "launcher.log", kLauncherLog);
   // A game started from Steam or a shortcut logs its launcher separately.
   fs::path direct;

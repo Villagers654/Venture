@@ -23,6 +23,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cmath>
+#include <ctime>
 #include <charconv>
 #include <format>
 #include <fstream>
@@ -64,6 +65,36 @@ std::string time_left(uint64_t seconds) {
   return minutes % 60 ? trf("{0} hr {1} min left", minutes / 60, minutes % 60)
                       // i18n: Time left of a download; {0} is hours.
                       : trf("{0} hr left", minutes / 60);
+}
+
+std::string format_date(uint64_t unix_sec) {
+  if (!unix_sec) return {};
+  const std::time_t tt = static_cast<std::time_t>(unix_sec);
+  std::tm tm{};
+#ifdef _WIN32
+  if (localtime_s(&tm, &tt) != 0) return {};
+#else
+  if (!localtime_r(&tt, &tm)) return {};
+#endif
+  char buf[48]{};
+  if (std::strftime(buf, sizeof(buf), "%b %d, %Y", &tm) == 0) return {};
+  // Trim leading zero from single-digit day ("Dec 04, 2026" -> "Dec 4, 2026").
+  std::string out(buf);
+  if (out.size() >= 6 && out[4] == '0') out.erase(4, 1);
+  return out;
+}
+
+std::string format_recent(uint64_t unix_sec) {
+  if (!unix_sec) return {};
+  const auto now = static_cast<uint64_t>(std::time(nullptr));
+  if (now <= unix_sec) return tr("Today");
+  const uint64_t age = now - unix_sec;
+  if (age < 86400ULL) return tr("Today");
+  if (age < 2ULL * 86400ULL) return tr("Yesterday");
+  if (age < 14ULL * 86400ULL)
+    // i18n: Relative last-played time on a game card; {0} is how many days ago.
+    return trf("{0} days ago", age / 86400ULL);
+  return format_date(unix_sec);
 }
 
 // The UI's words for a download's state (download::label stays English for the CLI and logs).
@@ -117,10 +148,10 @@ void avatar(ImDrawList* dl, ImVec2 c, float r, const AccountView* a, bool ring, 
 
 // Every page opens with a header row of this height; the title and any
 // controls beside it share its center line.
-constexpr float kHeaderHeight = 40, kAfterHeader = 22, kChipHeight = 34;  // filter_chip's height
-// How far controls beside a page title stay from the content's right edge:
-// clear of the window buttons the launcher draws itself (46 px each, three).
-float header_right_inset() { return client_side_decorations() ? 3 * 46 - 36 + 12 : 0; }
+constexpr float kTitlebarHeight = 40, kHeaderHeight = 40, kAfterHeader = 20, kChipHeight = 34;  // filter_chip's height
+// The integrated titlebar lives in its own top strip above the page content,
+// so page headers never collide with window controls.
+float header_right_inset() { return 0; }
 // List pages (downloads, settings, accounts) share one column width.
 constexpr float kPageWidth = 860;
 // Buttons and dropdowns in rows share one size: as wide as a settings
@@ -136,7 +167,7 @@ void page_title(std::string_view title) {
   ImGui::Dummy({measure(fonts().semibold, kDisplay, title).x, s(kHeaderHeight)});
 }
 
-// A rounded surface with its own padding that grows with its content.
+// A rounded surface that grows with its content.
 void begin_card(const char* id, float width, ImVec2 padding = {24, 22}, ImU32 bg = color::surface) {
   ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(padding.x), s(padding.y)});
@@ -263,7 +294,7 @@ bool begin_dialog(const char* id, float width) {
   ImGui::SetNextWindowSize({s(width), 0}, ImGuiCond_Appearing);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(28), s(28)});
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, s(20));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, std::max(1.f, std::round(s(1))));
   ImGui::PushStyleColor(ImGuiCol_PopupBg, color::surface);
   ImGui::PushStyleColor(ImGuiCol_Border, color::stroke_hi);
   bool open = ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar);
@@ -367,8 +398,7 @@ void App::theme() {
 void App::art(std::string_view id, ImVec2 size, float rounding, float zoom, ImDrawFlags corners) {
   id = meta::base_app(id);  // a pinned version shows its game's artwork
   ImVec2 p = ImGui::GetCursorScreenPos();
-  p = {std::round(p.x), std::round(p.y)};
-  ImVec2 q{std::round(p.x + size.x), std::round(p.y + size.y)};
+  ImVec2 q{p.x + size.x, p.y + size.y};
   ImDrawList* dl = ImGui::GetWindowDrawList();
   float want = (q.x - p.x) * (1 + zoom);
   if (SDL_Texture* texture = textures_->get(id, want)) {
@@ -440,31 +470,113 @@ void App::draw() {
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                    ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PopStyleVar();
+  // Keep zero spacing between the integrated titlebar, sidebar, and content panes.
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 0});
+
+  const float top_h = client_side_decorations() ? s(kTitlebarHeight) : 0.f;
+  const float body_h = std::max(1.f, vp->WorkSize.y - top_h);
+  if (client_side_decorations()) draw_titlebar();
 
   draw_sidebar();
   ImGui::SameLine(0, 0);
 
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(36), s(24)});
-  ImGui::BeginChild("Content", {0, 0}, ImGuiChildFlags_AlwaysUseWindowPadding,
-                    (page_ == 0 && selected_.empty()) ? ImGuiWindowFlags_NoScrollWithMouse
-                                                      : ImGuiWindowFlags_None);
+  const float content_w = std::max(1.f, vp->WorkSize.x - sidebar_width_);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(32), s(22)});
+  ImGui::BeginChild("Content", {content_w, body_h}, ImGuiChildFlags_AlwaysUseWindowPadding,
+                    ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PopStyleVar();
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {s(10), s(10)});
+  if (!(page_ == 0 && selected_.empty())) smooth_scroll();
 
-  if (steam_pending_ && settings_.add_games_to_steam && page_ != 2) {
-    begin_card("steam-pending", ImGui::GetContentRegionAvail().x, {20, 14});
+  // Detect view transitions (top-level page switches and Library <-> Game drill-in).
+  const bool in_game = (page_ == 0 && !selected_.empty());
+  const bool had_view = (last_view_page_ >= 0);
+  if (had_view && (last_view_page_ != page_ || (page_ == 0 && last_view_selected_ != selected_))) {
+    const bool was_library = (last_view_page_ == 0 && last_view_selected_.empty());
+    const bool was_game = (last_view_page_ == 0 && !last_view_selected_.empty());
+    if (was_library && in_game) {
+      view_transition_ = ViewTransition::forward;
+      game_tab_ = GameTab::about;
+      game_tab_floor_h_ = 0.f;
+      ImGui::SetScrollY(0.f);
+    } else if (was_game && page_ == 0 && selected_.empty()) {
+      view_transition_ = ViewTransition::back;
+      game_tab_floor_h_ = 0.f;
+    } else {
+      view_transition_ = ViewTransition::page;
+      if (in_game) {
+        game_tab_ = GameTab::about;
+        game_tab_floor_h_ = 0.f;
+      }
+      if (!(page_ == 0 && selected_.empty())) ImGui::SetScrollY(0.f);
+    }
+    view_transition_start_ = options_.screenshot.empty() ? wall_time() : -10.0;
+  }
+  last_view_page_ = page_;
+  last_view_selected_ = selected_;
+
+  float view_eased = 1.f;
+  if (view_transition_ != ViewTransition::none && view_transition_start_ >= 0.0) {
+    const double dur = view_transition_ == ViewTransition::back ? 0.13 : 0.155;
+    const float raw = float((wall_time() - view_transition_start_) / dur);
+    if (raw < 1.f) {
+      view_eased = ease_out(raw);
+      request_motion();
+    } else {
+      view_transition_ = ViewTransition::none;
+    }
+  }
+  if (view_eased < 0.999f && view_transition_ != ViewTransition::back) {
+    const float rise = (view_transition_ == ViewTransition::forward ? s(10) : s(7)) * (1.f - view_eased);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + rise);
+  }
+  const ImVec2 content_rect_min = ImGui::GetWindowPos();
+  const ImVec2 content_rect_max{content_rect_min.x + ImGui::GetWindowWidth(),
+                                content_rect_min.y + ImGui::GetWindowHeight()};
+
+  // Reset banner dismissal if Steam synced or the pending reason changed.
+  if (!steam_pending_ || steam_pending_reason_ != steam_banner_reason_) {
+    steam_banner_dismissed_ = false;
+    steam_banner_reason_ = steam_pending_reason_;
+  }
+  if (steam_pending_ && settings_.add_games_to_steam && page_ != 2 && !steam_banner_dismissed_) {
+    begin_card("steam-pending", ImGui::GetContentRegionAvail().x, {16, 10});
     float y = ImGui::GetCursorPosY();
     float right = ImGui::GetWindowContentRegionMax().x;
-    // i18n: {0} is how many games.
-    auto pending = trf("{0} games will appear in Steam after it restarts.", steam_games_);
+    const float row_h = s(34);
     ImVec2 bp = ImGui::GetCursorScreenPos();
-    draw_text(ImGui::GetWindowDrawList(), fonts().regular, kBody, {std::round(bp.x), text_y(fonts().regular, kBody, bp.y, s(38))},
-              color::text, pending);
-    const std::string label = std::string(steam_restart_ ? tr("Waiting for Steam to close") : tr("Restart Steam")) + "##pending";
-    float bw = row_button_w(steam_restart_ ? tr("Waiting for Steam to close") : tr("Restart Steam"));
-    ImGui::SetCursorPos({right - bw, y});
-    if (button(label.c_str(), 0, Tone::secondary, {bw, s(38)}, !steam_restart_)) restart_steam();
+    ImDrawList* bdl = ImGui::GetWindowDrawList();
+    float tx = bp.x;
+    const float icon_sz = std::round(s(16));
+    if (SDL_Texture* mark = steam_logo(int(icon_sz))) {
+      const float cy = std::round(bp.y + row_h * 0.5f);
+      draw_image(bdl, ImTextureID(reinterpret_cast<uintptr_t>(mark)), {std::round(tx), cy - icon_sz * 0.5f},
+                 {std::round(tx) + icon_sz, cy + icon_sz * 0.5f}, {0, 0}, {1, 1}, color::text2);
+      tx += icon_sz + s(12);
+    }
+    const std::string pending =
+        steam_pending_games_ > 0
+            // i18n: Banner shown while Steam is running and Venture has shortcuts waiting to sync; {0} is how many games.
+            ? trn("{0} game will appear in Steam after it restarts.",
+                  "{0} games will appear in Steam after it restarts.", steam_pending_games_)
+            // i18n: Banner shown while Steam is running and removed shortcuts are waiting to clear.
+            : std::string(tr("Steam shortcuts will update after Steam restarts."));
+    const char* btn_text = steam_restart_ ? tr("Waiting for Steam to close") : tr("Restart Steam");
+    const std::string label = std::string(btn_text) + "##pending";
+    const float bw = std::max(s(144), button_width(btn_text));
+    const float dismiss_w = s(30);
+    const float right_screen = ImGui::GetWindowPos().x + right;
+    const float text_max = std::max(s(100), right_screen - tx - bw - dismiss_w - s(24));
+    draw_text(bdl, fonts().regular, kSmall + 0.5f,
+              {std::round(tx), text_y(fonts().regular, kSmall + 0.5f, bp.y, row_h)}, color::text,
+              ellipsize(fonts().regular, kSmall + 0.5f, pending, text_max));
+    ImGui::SetCursorPos({right - bw - dismiss_w - s(8), y});
+    if (button(label.c_str(), 0, Tone::secondary, {bw, row_h}, !steam_restart_)) restart_steam();
+    ImGui::SetCursorPos({right - dismiss_w, y + (row_h - dismiss_w) * 0.5f});
+    // i18n: Tooltip on the close button that hides the Steam restart banner for this session.
+    if (icon_button("dismiss-steam-banner", icons::cancel, tr("Dismiss"), 30)) steam_banner_dismissed_ = true;
     end_card();
-    gap(20);
+    gap(16);
   }
 
   if (page_ == 0 && !selected_.empty())
@@ -478,6 +590,13 @@ void App::draw() {
       case 4: draw_import(); break;
       case 5: draw_controls(); break;
     }
+  if (!(page_ == 0 && selected_.empty())) {
+    const float sy = ImGui::GetScrollY();
+    if (sy > 1.f) {
+      const ImVec2 wp = ImGui::GetWindowPos();
+      scroll_edge_fade(ImGui::GetWindowDrawList(), wp, ImGui::GetWindowWidth(), sy, color::bg);
+    }
+  }
   draw_uninstall();
   draw_texture_warning();
   draw_android_2d();
@@ -493,92 +612,183 @@ void App::draw() {
   draw_remove_account();
   draw_install_ask();
   draw_import_ask();
+  ImGui::PopStyleVar();  // Content ItemSpacing
   ImGui::EndChild();
+  if (view_eased < 0.995f && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+    ImDrawList* fdl = ImGui::GetForegroundDrawList();
+    fdl->PushClipRect(content_rect_min, content_rect_max, true);
+    fdl->AddRectFilled(content_rect_min, content_rect_max, color::alpha(color::bg, (1.f - view_eased) * 0.88f));
+    fdl->PopClipRect();
+  }
+  ImGui::PopStyleVar();  // Venture shell ItemSpacing
   ImGui::End();
   draw_toast();
   draw_chrome();
 }
 
-// Minimize, maximize/restore and close at the top right, and the title strip
-// and borders the hit test turns into moves and resizes.
-void App::draw_chrome() {
-  if (!client_side_decorations()) return;
+// Integrated desktop titlebar: sidebar collapse toggle, compact brand mark,
+// subtle experimental tag on pre-releases, draggable caption, and window buttons.
+void App::draw_titlebar() {
   ImGuiViewport* vp = ImGui::GetMainViewport();
-  const bool maximized = SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED;
-  const ImVec2 button{s(46), s(32)};
-  const ImVec2 origin{vp->WorkPos.x + vp->WorkSize.x - 3 * button.x, vp->WorkPos.y};
-  ImGui::SetNextWindowPos(origin);
-  ImGui::SetNextWindowSize({3 * button.x, button.y});
+  const float bar_h = s(kTitlebarHeight);
+  const float bar_w = vp->WorkSize.x;
+  const bool maximized = (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) != 0;
+
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, color::bg);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
-  ImGui::Begin("##chrome", nullptr,
-               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
-                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
-  ImGui::PopStyleVar();
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 0});
+  ImGui::BeginChild("Titlebar", {bar_w, bar_h}, ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+  ImGui::PopStyleVar(2);
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  const float t = std::max(1.f, std::round(s(1)));
-  const float g = std::round(s(5));  // glyph half-size
-  auto control = [&](const char* id, ImU32 hover) {
+  const ImVec2 origin = ImGui::GetWindowPos();
+
+  // Left cluster: sidebar collapse button centered cleanly over the sidebar icon rail,
+  // followed by compact Venture logo + wordmark (+ amber EXPERIMENTAL pill on pre-releases).
+  const float toggle_w = s(32), toggle_h = s(28);
+  const ImVec2 toggle_pos{origin.x + s(15), origin.y + std::round((bar_h - toggle_h) * 0.5f)};
+  ImGui::SetCursorScreenPos(toggle_pos);
+  if (ImGui::InvisibleButton("##sidebar-toggle", {toggle_w, toggle_h})) toggle_sidebar();
+  const bool tog_hov = ImGui::IsItemHovered();
+  const bool tog_held = ImGui::IsItemActive();
+  if (tog_hov) {
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    // i18n: Tooltip of the titlebar button that expands or collapses the left sidebar.
+    tooltip(settings_.sidebar_collapsed ? tr("Expand sidebar") : tr("Collapse sidebar"), TooltipSide::bottom, "Ctrl+B");
+  }
+  const float tog_t = anim("tb-toggle-hov", tog_hov ? 1.f : 0.f, 22);
+  const float tog_p = anim("tb-toggle-press", tog_held ? 1.f : 0.f, 34);
+  if (tog_t > 0.01f || tog_p > 0.01f) {
+    const float ins = s(0.6f) * tog_p;
+    dl->AddRectFilled({toggle_pos.x + ins, toggle_pos.y + ins},
+                      {toggle_pos.x + toggle_w - ins, toggle_pos.y + toggle_h - ins},
+                      color::alpha(color::surface_hi, std::max(tog_t, tog_p)), toggle_h * 0.5f);
+  }
+  draw_sidebar_icon(dl, {toggle_pos.x + toggle_w * 0.5f, toggle_pos.y + toggle_h * 0.5f}, 15.f,
+                    settings_.sidebar_collapsed, color::mix(color::text2, color::text, tog_t));
+
+  // Track interactive bounds on the left so SDL_SetWindowHitTest never drags on them.
+  float left_ctrl_end = (toggle_pos.x - origin.x) + toggle_w + s(4);
+
+  // Subtle vertical separator aligned with the collapsed sidebar edge.
+  const float sep_x = origin.x + std::round(s(62)) - std::max(1.f, std::round(s(1)));
+  vline(dl, sep_x, origin.y + s(11), origin.y + bar_h - s(11), color::stroke);
+
+  // Compact Venture logo + wordmark.
+  const float mark_sz = std::round(s(18));
+  const ImVec2 mark_pos{std::round(sep_x + s(12)), std::round(origin.y + (bar_h - mark_sz) * 0.5f)};
+  if (SDL_Texture* mark = logo(int(mark_sz)))
+    draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(mark)), mark_pos,
+               {mark_pos.x + mark_sz, mark_pos.y + mark_sz});
+  const float title_x = std::round(mark_pos.x + mark_sz + s(8));
+  const float title_size = kSmall + 1.f;
+  draw_text(dl, fonts().semibold, title_size, {title_x, text_y(fonts().semibold, title_size, origin.y, bar_h)},
+            color::text, "Venture");
+
+  if (update::prerelease(version_)) {
+    // i18n: Tag beside the Venture name in the titlebar on a pre-release (experimental) build. Short, in capitals.
+    const char* tag = tr("EXPERIMENTAL");
+    const float tag_size = 10.5f;
+    const ImVec2 title_sz = measure(fonts().semibold, title_size, "Venture");
+    const ImVec2 tag_sz = measure(fonts().semibold, tag_size, tag);
+    const float bh = std::round(s(18));
+    const float bw = std::round(tag_sz.x + s(14));
+    const ImVec2 b0{std::round(title_x + title_sz.x + s(9)), std::round(origin.y + (bar_h - bh) * 0.5f)};
+    const ImVec2 b1{b0.x + bw, b0.y + bh};
+    dl->AddRectFilled(b0, b1, color::warning, bh * 0.5f);
+    draw_text(dl, fonts().semibold, tag_size,
+              {std::round(b0.x + (bw - tag_sz.x) * 0.5f), caps_y(fonts().semibold, tag_size, b0.y, bh)},
+              color::on_selected, tag);
+    if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(b0, b1))
+      tooltip_for(b0, b1,
+                  // i18n: Tooltip on the titlebar's EXPERIMENTAL tag. {0} is the version, such as 0.3.0-alpha.2.
+                  trf("Experimental build {0}. Pre-releases bring new features first and may have bugs. Settings > "
+                      "Updates chooses which releases Venture offers.",
+                      version_),
+                  TooltipSide::bottom);
+  }
+
+  // Right cluster: smooth native-feeling window controls (minimize, maximize/restore, close).
+  const ImVec2 btn{s(46), bar_h};
+  const float controls_x = origin.x + bar_w - 3 * btn.x;
+  ImGui::SetCursorScreenPos({controls_x, origin.y});
+  const float stroke_w = std::max(1.f, std::round(s(1.1f)));
+  const float g = std::round(s(4.5f));
+  auto window_button = [&](const char* id, ImU32 hover_bg, ImU32 hover_fg) {
     ImVec2 a = ImGui::GetCursorScreenPos();
-    bool pressed = ImGui::InvisibleButton(id, button);
-    if (ImGui::IsItemHovered()) {
-      dl->AddRectFilled(a, {a.x + button.x, a.y + button.y}, hover);
-      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    }
+    bool clicked = ImGui::InvisibleButton(id, btn);
+    bool hov = ImGui::IsItemHovered();
+    bool held = ImGui::IsItemActive();
+    float t = anim(ImGui::GetItemID(), hov ? 1.f : 0.f, 26);
+    float p = anim(ImGui::GetItemID() ^ 0x2F6E2B1u, held ? 1.f : 0.f, 36);
+    if (t > 0.01f || p > 0.01f)
+      dl->AddRectFilled(a, {a.x + btn.x, a.y + btn.y},
+                        color::alpha(color::mix(hover_bg, IM_COL32(0, 0, 0, 255), 0.14f * p), std::max(t, p)));
     ImGui::SameLine(0, 0);
-    return std::pair{pressed, ImVec2{std::round(a.x + button.x * 0.5f), std::round(a.y + button.y * 0.5f)}};
+    ImU32 fg = color::mix(color::text2, hover_fg, t);
+    return std::tuple{clicked, ImVec2{std::round(a.x + btn.x * 0.5f), std::round(a.y + btn.y * 0.5f)}, fg};
   };
   {
-    auto [pressed, c] = control("##minimize", color::surface_hi);
-    dl->AddLine({c.x - g, c.y}, {c.x + g, c.y}, color::text, t);
-    if (pressed) SDL_MinimizeWindow(window_);
+    auto [clicked, c, fg] = window_button("##minimize", color::surface_hi, color::text);
+    dl->AddLine({c.x - g, c.y}, {c.x + g, c.y}, fg, stroke_w);
+    if (clicked) SDL_MinimizeWindow(window_);
   }
   {
-    auto [pressed, c] = control("##maximize", color::surface_hi);
+    auto [clicked, c, fg] = window_button("##maximize", color::surface_hi, color::text);
     if (maximized) {
-      dl->AddRect({c.x - g + s(2), c.y - g}, {c.x + g, c.y + g - s(2)}, color::text, 0, 0, t);
-      dl->AddRectFilled({c.x - g, c.y - g + s(2)}, {c.x + g - s(2), c.y + g}, color::bg);
-      dl->AddRect({c.x - g, c.y - g + s(2)}, {c.x + g - s(2), c.y + g}, color::text, 0, 0, t);
+      const float off = std::round(s(2));
+      dl->AddRect({c.x - g + off, c.y - g}, {c.x + g, c.y + g - off}, fg, s(1), 0, stroke_w);
+      dl->AddRectFilled({c.x - g, c.y - g + off}, {c.x + g - off, c.y + g}, color::bg, s(1));
+      dl->AddRect({c.x - g, c.y - g + off}, {c.x + g - off, c.y + g}, fg, s(1), 0, stroke_w);
     } else {
-      dl->AddRect({c.x - g, c.y - g}, {c.x + g, c.y + g}, color::text, 0, 0, t);
+      dl->AddRect({c.x - g, c.y - g}, {c.x + g, c.y + g}, fg, s(1.5f), 0, stroke_w);
     }
-    if (pressed) maximized ? SDL_RestoreWindow(window_) : SDL_MaximizeWindow(window_);
+    if (clicked) maximized ? SDL_RestoreWindow(window_) : SDL_MaximizeWindow(window_);
   }
   {
-    auto [pressed, c] = control("##close", IM_COL32(196, 43, 28, 255));
-    dl->AddLine({c.x - g, c.y - g}, {c.x + g, c.y + g}, color::text, t);
-    dl->AddLine({c.x - g, c.y + g}, {c.x + g, c.y - g}, color::text, t);
-    if (pressed) {
+    auto [clicked, c, fg] = window_button("##close", IM_COL32(196, 43, 28, 255), IM_COL32_WHITE);
+    dl->AddLine({c.x - g, c.y - g}, {c.x + g, c.y + g}, fg, stroke_w);
+    dl->AddLine({c.x - g, c.y + g}, {c.x + g, c.y - g}, fg, stroke_w);
+    if (clicked) {
       SDL_Event close{};
       close.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
       close.window.windowID = SDL_GetWindowID(window_);
       SDL_PushEvent(&close);
     }
   }
-  ImGui::End();
+
+  hline(dl, origin.x, origin.x + bar_w, origin.y + bar_h - std::max(1.f, std::round(s(1))), color::stroke);
+  ImGui::EndChild();
+  ImGui::PopStyleColor();
+
   const ImVec2 size = ImGui::GetIO().DisplaySize;  // pixels, like the hit test's points
-  chrome_ = {int(size.x), int(size.y), maximized, s(40), s(6),
-             {origin.x - vp->Pos.x, origin.y - vp->Pos.y, 3 * button.x, button.y}, ImGui::IsAnyItemHovered()};
+  const bool any_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+  titlebar_controls_ = {0.f, 0.f, left_ctrl_end, bar_h};
+  chrome_ = {int(size.x), int(size.y), maximized, bar_h, s(6),
+             {controls_x - vp->Pos.x, origin.y - vp->Pos.y, 3 * btn.x, btn.y}, any_popup};
 }
+
+// Chrome hit-test data is updated by draw_titlebar() directly inside the shell.
+void App::draw_chrome() {}
 
 // Notices appear as a toast at the bottom of the window and fade out after a
 // few seconds unless the pointer rests on them.
 void App::draw_toast() {
-  double now = ImGui::GetTime();
+  double now = wall_time();
   if (notice_ != toast_) {
     toast_ = notice_;
     toast_since_ = now;
   }
   ImGuiViewport* vp = ImGui::GetMainViewport();
-  float shown = anim("toast-visible", toast_.empty() ? 0.f : 1.f, 14);
+  float shown = spring("toast-visible", toast_.empty() ? 0.f : 1.f, 0.16f);
   if (shown < 0.01f && toast_.empty()) return;
   static std::string last;  // keeps the text while it fades out
   if (!toast_.empty()) last = toast_;
-  float max_w = std::min(s(620), vp->WorkSize.x - s(80));
+  float max_w = std::min(s(620), vp->WorkSize.x - sidebar_width_ - s(64));
   ImVec2 ts = measure(fonts().regular, kBody, last, max_w - s(84));
   ImVec2 size{std::min(max_w, ts.x + s(84)), ts.y + s(30)};
-  float sidebar = s(248);
-  ImVec2 pos{vp->WorkPos.x + sidebar + (vp->WorkSize.x - sidebar - size.x) * 0.5f,
-             vp->WorkPos.y + vp->WorkSize.y - size.y - s(28) + (1 - shown) * s(16)};
+  ImVec2 pos{vp->WorkPos.x + sidebar_width_ + (vp->WorkSize.x - sidebar_width_ - size.x) * 0.5f,
+             vp->WorkPos.y + vp->WorkSize.y - size.y - s(24) + (1 - shown) * s(18)};
   // The window also holds the shadow around the toast: drawn past a window
   // the size of the toast, the shadow was cut off at its edges and only showed
   // as dark square corners behind the rounded ones.
@@ -595,12 +805,13 @@ void App::draw_toast() {
   ImDrawList* dl = ImGui::GetWindowDrawList();
   ImVec2 p{ImGui::GetWindowPos().x + lo.x, ImGui::GetWindowPos().y + lo.y};
   ImVec2 q{p.x + size.x, p.y + size.y};
-  soft_shadow(dl, p, q, s(12), s(16), 0.6f * shown);
+  soft_shadow(dl, p, q, s(12), s(18), 0.65f * shown);
   dl->AddRectFilled(p, q, color::alpha(color::surface_top, shown), s(12));
+  dl->AddRect(p, q, color::alpha(color::stroke, shown), s(12), 0, std::max(1.f, std::round(s(1))));
   draw_text(dl, fonts().regular, kBody, {std::round(p.x + s(20)), std::round(p.y + s(15))}, color::alpha(color::text, shown),
             last, max_w - s(84));
-  ImGui::SetCursorScreenPos({q.x - s(46), p.y + (size.y - s(32)) * 0.5f});
-  if (icon_button("dismiss-toast", icons::cancel, nullptr, 32)) notice_.clear();
+  ImGui::SetCursorScreenPos({q.x - s(44), p.y + (size.y - s(30)) * 0.5f});
+  if (icon_button("dismiss-toast", icons::cancel, nullptr, 30)) notice_.clear();
   bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseHoveringRect(p, q);
   ImGui::End();
   if (hovered) toast_since_ = now;
@@ -608,57 +819,55 @@ void App::draw_toast() {
 }
 
 void App::draw_sidebar() {
+  constexpr float kExpandedW = 212.f, kCollapsedW = 62.f;
+  const float w_unscaled = spring("sidebar-width", settings_.sidebar_collapsed ? kCollapsedW : kExpandedW, 0.14f);
+  const float expand = std::clamp((w_unscaled - kCollapsedW) / (kExpandedW - kCollapsedW), 0.f, 1.f);
+  const float text_alpha = std::clamp((expand - 0.18f) / 0.65f, 0.f, 1.f);
+  const bool collapsed = settings_.sidebar_collapsed;
+  sidebar_width_ = std::round(s(w_unscaled));
+
+  const float top_h = client_side_decorations() ? s(kTitlebarHeight) : 0.f;
+  const float body_h = std::max(1.f, ImGui::GetMainViewport()->WorkSize.y - top_h);
   ImGui::PushStyleColor(ImGuiCol_ChildBg, color::bg);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(16), s(24)});
-  ImGui::BeginChild("Sidebar", {s(248), 0}, ImGuiChildFlags_AlwaysUseWindowPadding,
+  // With the in-app titlebar the first row's label shares the page titles'
+  // baseline (page_title in the content pane, whose top padding is 22),
+  // worked out with the same rounding so they stay level at every scale.
+  float rail_pad = s(10);
+  if (client_side_decorations()) {
+    const float title_base = baseline(fonts().semibold, kDisplay, text_y(fonts().semibold, kDisplay, s(22), s(kHeaderHeight)));
+    const float label_base = baseline(fonts().semibold, kBody, text_y(fonts().semibold, kBody, 0, s(40)));
+    // A few pixels lower than the shared baseline reads as level beside the
+    // titles' much larger type.
+    rail_pad = std::round(title_base - label_base + s(3));
+  }
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(10), rail_pad});
+  ImGui::BeginChild("Sidebar", {sidebar_width_, body_h}, ImGuiChildFlags_AlwaysUseWindowPadding,
                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PopStyleVar();
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, s(4)});
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  float win_h = ImGui::GetWindowHeight();
+  const ImVec2 win_pos = ImGui::GetWindowPos();
+  const float win_h = ImGui::GetWindowHeight();
 
-  // Brand: the Venture logo and wordmark, on the page header's center line.
-  {
-    ImVec2 row = ImGui::GetCursorScreenPos();
-    float m = std::round(s(52));
-    ImVec2 p{std::round(row.x + s(10)), std::round(row.y + (s(kHeaderHeight) - m) * 0.5f)};
-    if (SDL_Texture* mark = logo(int(m)))
-      draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(mark)), p, {p.x + m, p.y + m});
-    const float tx = std::round(p.x + m + s(14));
-    if (!update::prerelease(version_)) {
-      draw_text(dl, fonts().semibold, 22, {tx, text_y(fonts().semibold, 22, row.y, s(kHeaderHeight))}, color::text,
-                "Venture");
-    } else {
-      // A pre-release build: an amber tag under the wordmark, the pair centred
-      // on the header line. Dark text on amber reads on any background.
-      // i18n: Tag under the Venture name in the sidebar on a pre-release (experimental) build. Short, in capitals.
-      const char* tag = tr("EXPERIMENTAL");
-      const float cap = s(15), between = s(7), bh = std::round(s(18));
-      const float top = std::round(row.y + (s(kHeaderHeight) - (cap + between + bh)) * 0.5f);
-      draw_text(dl, fonts().semibold, 22, {tx, text_y(fonts().semibold, 22, top, cap)}, color::text, "Venture");
-      // The pill spans the wordmark exactly; a tag too long for it (a
-      // translation) gets a smaller font rather than a wider pill.
-      // Edges and centring by drawn ink, not advance boxes.
-      const ImVec2 word = ink_span(fonts().semibold, 22, "Venture");
-      const float word_w = word.y - word.x;
-      float size = 12;
-      ImVec2 ts = ink_span(fonts().semibold, size, tag);
-      while (size > 8 && ts.y - ts.x > word_w - s(10)) ts = ink_span(fonts().semibold, size -= 0.5f, tag);
-      // Whole pixels covering the ink, so the pill's anti-aliased ends reach the letters' edges.
-      const ImVec2 b0{std::floor(tx + word.x), top + cap + between}, b1{std::ceil(tx + word.y), top + cap + between + bh};
-      dl->AddRectFilled(b0, b1, color::warning, bh * 0.5f);
-      draw_text(dl, fonts().semibold, size,
-                {b0.x + (b1.x - b0.x - (ts.y - ts.x)) * 0.5f - ts.x, caps_y(fonts().semibold, size, b0.y, bh)},
-                color::on_selected, tag);
-      if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(b0, b1))
-        // i18n: Tooltip on the sidebar's EXPERIMENTAL tag. {0} is the version, such as 0.3.0-alpha.2.
-        tooltip(trf("Experimental build {0}. Pre-releases bring new features first and may have bugs. Settings > "
-                    "Updates chooses which releases Venture offers.",
-                    version_));
+  // When the OS frames the window (e.g. Android headset panel without an in-app titlebar),
+  // keep the sidebar collapse toggle tucked cleanly at the top of the rail.
+  if (!client_side_decorations()) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    const float w = ImGui::GetContentRegionAvail().x, h = s(38);
+    if (ImGui::InvisibleButton("##sidebar-toggle-rail", {w, h})) toggle_sidebar();
+    const bool hov = ImGui::IsItemHovered();
+    if (hov) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      tooltip(collapsed ? tr("Expand sidebar") : tr("Collapse sidebar"), TooltipSide::right, "Ctrl+B");
     }
-    ImGui::Dummy({0, s(kHeaderHeight)});
+    const float t = anim("rail-toggle-hov", hov ? 1.f : 0.f, 22);
+    if (t > 0.01f) dl->AddRectFilled(p, {p.x + w, p.y + h}, color::alpha(color::surface, t), h * 0.5f);
+    draw_sidebar_icon(dl, {p.x + s(21), p.y + h * 0.5f}, 15.f, collapsed, color::mix(color::text2, color::text, t));
+    if (text_alpha > 0.02f)
+      draw_text(dl, fonts().semibold, kBody, {std::round(p.x + s(44)), text_y(fonts().semibold, kBody, p.y, h)},
+                color::alpha(color::text, text_alpha), "Venture");
+    gap(6);
   }
-  gap(kAfterHeader + 4);
-
 
   auto jobs = downloads_->snapshot();
   auto active = std::ranges::count_if(jobs, [](auto& j) {
@@ -677,6 +886,7 @@ void App::draw_sidebar() {
                      {tr("Import"), icons::package, 4},
                      {tr("Controls"), icons::game, 5},
                      {tr("Settings"), icons::settings, 2}};
+  const float icon_offset = s(21);  // fixed center x so icons stay dead-still while collapsing
   for (const auto& item : nav) {
     // Venture's controls map controllers for its runtime; a device's own apps use the device's.
     if (item.page == 5 && !shows(Feature::controls)) continue;
@@ -688,38 +898,75 @@ void App::draw_sidebar() {
       if (item.page == 0) selected_.clear();
     }
     bool hovered = ImGui::IsItemHovered();
-    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    bool current = page_ == item.page;
-    float t = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 20);
-    float sel = anim(ImGui::GetID("selected"), current ? 1.f : 0.f, 18);
-    ImU32 rest = color::alpha(color::surface, t);
-    dl->AddRectFilled(p, {p.x + w, p.y + h}, color::mix(rest, color::selected, sel), h * 0.5f);
-    ImU32 fg = color::mix(color::mix(color::text2, color::text, t), color::on_selected, sel);
-    draw_glyph(dl, item.glyph, kBody + 1, {p.x + s(26), p.y + h * 0.5f}, fg);
-    draw_text(dl, fonts().semibold, kBody, {std::round(p.x + s(fonts().icons ? 50 : 18)), text_y(fonts().semibold, kBody, p.y, h)},
-              fg, item.label);
-    if (item.page == 1 && active) {
-      std::string count = std::to_string(active);
-      ImVec2 cs = measure(fonts().semibold, kLabel, count);
-      float bw = std::max(s(22), cs.x + s(12)), bh = s(22);
-      ImVec2 b0{std::round(p.x + w - bw - s(12)), std::round(p.y + (h - bh) * 0.5f)};
-      dl->AddRectFilled(b0, {b0.x + bw, b0.y + bh}, color::accent, bh * 0.5f);
-      draw_text(dl, fonts().semibold, kLabel, {std::round(b0.x + (bw - cs.x) * 0.5f), text_y(fonts().semibold, kLabel, b0.y, bh)},
-                IM_COL32_WHITE, count);
+    bool held = ImGui::IsItemActive();
+    // Only Downloads counts: the Library's Updates filter already says how many games have one.
+    const size_t badge_count = item.page == 1 ? size_t(active) : 0;
+    if (hovered) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      if (collapsed) {
+        if (badge_count)
+          tooltip(std::string(item.label) + "  \xC2\xB7  " + std::to_string(badge_count), TooltipSide::right);
+        else
+          tooltip(item.label, TooltipSide::right);
+      }
+    } else if (collapsed && options_.smoke_view == "library-collapsed-tip" && item.page == 0) {
+      tooltip(item.label, TooltipSide::right);
     }
-    gap(4);
+    bool current = page_ == item.page;
+    float t = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 22);
+    float sel = anim(ImGui::GetID("selected"), current ? 1.f : 0.f, 20);
+    float press = anim(ImGui::GetID("press"), held ? 1.f : 0.f, 34);
+    const float ins = s(0.6f) * press;
+    ImVec2 dp{p.x + ins, p.y + ins}, dq{p.x + w - ins, p.y + h - ins};
+    const float pill_r = (dq.y - dp.y) * 0.5f;
+    ImU32 rest = color::alpha(color::surface, t);
+    if (t > 0.01f || sel > 0.01f)
+      dl->AddRectFilled(dp, dq, color::mix(rest, color::selected, sel), pill_r);
+    ImU32 fg = color::mix(color::mix(color::text2, color::text, t), color::on_selected, sel);
+    draw_glyph(dl, item.glyph, kBody + 1, {p.x + icon_offset, p.y + h * 0.5f}, fg);
+    if (text_alpha > 0.02f) {
+      const float tx = std::round(p.x + s(fonts().icons ? 46 : 16));
+      const float avail_text = std::max(0.f, p.x + w - tx - (badge_count ? s(38) : s(12)));
+      if (avail_text > s(8)) {
+        dl->PushClipRect({tx, p.y}, {p.x + w - s(8), p.y + h}, true);
+        draw_text(dl, fonts().semibold, kBody, {tx, text_y(fonts().semibold, kBody, p.y, h)},
+                  color::alpha(fg, text_alpha), ellipsize(fonts().semibold, kBody, item.label, avail_text));
+        dl->PopClipRect();
+      }
+    }
+    if (badge_count) {
+      std::string count = std::to_string(badge_count);
+      if (text_alpha > 0.2f) {
+        ImVec2 cs = measure(fonts().semibold, kLabel, count);
+        float bw = std::max(s(22), cs.x + s(12)), bh = s(22);
+        ImVec2 b0{std::round(p.x + w - bw - s(10)), std::round(p.y + (h - bh) * 0.5f)};
+        dl->AddRectFilled(b0, {b0.x + bw, b0.y + bh}, color::alpha(color::accent, text_alpha), bh * 0.5f);
+        draw_text(dl, fonts().semibold, kLabel,
+                  {std::round(b0.x + (bw - cs.x) * 0.5f), text_y(fonts().semibold, kLabel, b0.y, bh)},
+                  color::alpha(IM_COL32_WHITE, text_alpha), count);
+      }
+      if (text_alpha < 0.8f) {
+        const float mini_a = 1.f - text_alpha;
+        const ImU32 ring = color::mix(color::bg, color::selected, sel);
+        ImVec2 bc{p.x + icon_offset + s(9), p.y + s(10)};
+        dl->AddCircleFilled(bc, s(4.5f), color::alpha(color::accent_hi, mini_a), 16);
+        dl->AddCircle(bc, s(4.5f), color::alpha(ring, mini_a), 16, std::max(1.f, std::round(s(1.2f))));
+      }
+    }
     ImGui::PopID();
   }
 
-  // Account pinned to the bottom; above it, past a rule, Donate: a row like
-  // the pages' that opens Ko-fi in the browser.
-  float block_h = s(60), row_h = s(40);
-  float bottom_y = std::max(ImGui::GetCursorPosY() + s(20), win_h - block_h - s(18) - row_h - s(18));
+  // Account pinned to the bottom; above it, past a hairline rule, Donate.
+  const float block_h = s(56), row_h = s(40);
+  // The account row ends at the window's bottom edge: nothing below it.
+  const float block_bottom = win_h;
+  const float bottom_y =
+      std::max(ImGui::GetCursorPosY() + s(16), std::round(block_bottom - block_h - s(4) - row_h - s(10)));
   {
     ImGui::SetCursorPosY(bottom_y);
     ImVec2 r = ImGui::GetCursorScreenPos();
-    hline(dl, std::round(r.x + s(14)), std::round(r.x + ImGui::GetContentRegionAvail().x - s(14)), std::round(r.y));
-    ImGui::SetCursorPosY(bottom_y + s(12));
+    hline(dl, std::round(r.x + s(6)), std::round(r.x + ImGui::GetContentRegionAvail().x - s(6)), std::round(r.y));
+    ImGui::SetCursorPosY(bottom_y + s(10));
     ImVec2 p = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x, h = row_h;
     if (ImGui::InvisibleButton("##donate", {w, h})) action([] { open_url(kDonate); });
@@ -727,48 +974,85 @@ void App::draw_sidebar() {
     if (hovered) {
       ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
       // i18n: Tooltip of the Donate row at the bottom of the sidebar.
-      tooltip(tr("Donate on Ko-fi"));
+      tooltip(tr("Donate on Ko-fi"), TooltipSide::right);
     }
-    float t = anim(ImGui::GetID("donate-hover"), hovered ? 1.f : 0.f, 20);
-    dl->AddRectFilled(p, {p.x + w, p.y + h}, color::alpha(color::surface, t), h * 0.5f);
+    float t = anim(ImGui::GetID("donate-hover"), hovered ? 1.f : 0.f, 22);
+    if (t > 0.01f) dl->AddRectFilled(p, {p.x + w, p.y + h}, color::alpha(color::surface, t), h * 0.5f);
     ImU32 fg = color::mix(color::text2, color::text, t);
     float m = std::round(s(17));
-    ImVec2 c{std::round(p.x + s(26)), std::round(p.y + h * 0.5f)};
+    // On the avatar's centre below, a pixel left of it at 100%: the outlined
+    // heart reads right of centre beside the filled avatar at its true centre.
+    ImVec2 c{p.x + icon_offset - s(1), std::round(p.y + h * 0.5f)};
     if (SDL_Texture* mark = heart(int(m), true))
       draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(mark)), {c.x - m * 0.5f, c.y - m * 0.5f},
                  {c.x + m * 0.5f, c.y + m * 0.5f}, {0, 0}, {1, 1}, color::mix(fg, kDonateHeart, t));
-    // i18n: Row at the bottom of the sidebar that opens the Ko-fi donation page.
-    const char* label = tr("Donate");
-    draw_text(dl, fonts().semibold, kBody, {std::round(p.x + s(50)), text_y(fonts().semibold, kBody, p.y, h)}, fg,
-              ellipsize(fonts().semibold, kBody, label, w - s(58)));
+    if (text_alpha > 0.02f) {
+      // i18n: Row at the bottom of the sidebar that opens the Ko-fi donation page.
+      const char* label = tr("Donate");
+      const float tx = std::round(p.x + s(46));
+      const float avail_text = std::max(0.f, p.x + w - tx - s(10));
+      if (avail_text > s(8))
+        draw_text(dl, fonts().semibold, kBody, {tx, text_y(fonts().semibold, kBody, p.y, h)},
+                  color::alpha(fg, text_alpha), ellipsize(fonts().semibold, kBody, label, avail_text));
+    }
   }
-  ImGui::SetCursorPosY(bottom_y + s(12) + row_h + s(6));
+  ImGui::SetCursorPosY(bottom_y + s(10) + row_h + s(4));
   {
     ImVec2 p = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x, h = block_h;
-    const float name_w = w - s(64);
-    if (ImGui::InvisibleButton("##account", {w, h})) page_ = 3;
-    bool hovered = ImGui::IsItemHovered();
-    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    float t = anim(ImGui::GetID("account-hover"), hovered || page_ == 3 ? 1.f : 0.f, 20);
-    dl->AddRectFilled(p, {p.x + w, p.y + h}, color::alpha(color::surface, t), s(14));
-    ImVec2 c{p.x + s(28), p.y + h * 0.5f};
     const AccountView* current = session_ ? account(account_key_) : nullptr;
     AccountView fallback{account_key_, session_ ? session_->alias : "", session_ ? session_->display_name : ""};
     const AccountView* shown = current ? current : session_ ? &fallback : nullptr;
-    avatar(dl, c, s(17), shown, false, kSmall);
-    float tx = p.x + s(56);
     std::string name = shown ? account_name(*shown) : tr("Sign in");
-    draw_text(dl, fonts().semibold, kSmall + 1, {std::round(tx), text_y(fonts().semibold, kSmall + 1, c.y - s(9))},
-              color::text, ellipsize(fonts().semibold, kSmall + 1, name, name_w));
     // i18n: Under the account name at the bottom of the sidebar.
     std::string state = !session_          ? tr("Connect your Meta account")
                         : options_.offline ? tr("Offline")
                         : accounts_.size() > 1 ? trn("{0} account", "{0} accounts", accounts_.size())
                                                : tr("Meta account");
-    draw_text(dl, fonts().regular, kSmall - 0.5f, {std::round(tx), text_y(fonts().regular, kSmall - 0.5f, c.y + s(9))},
-              color::text2, ellipsize(fonts().regular, kSmall - 0.5f, state, name_w));
+    if (ImGui::InvisibleButton("##account", {w, h})) page_ = 3;
+    bool hovered = ImGui::IsItemHovered();
+    if (hovered) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      if (collapsed) tooltip(name + "\n" + state, TooltipSide::right);
+    }
+    const bool active_page = page_ == 3;
+    float hov_t = anim(ImGui::GetID("account-hover"), hovered ? 1.f : 0.f, 22);
+    float sel_t = anim(ImGui::GetID("account-sel"), active_page ? 1.f : 0.f, 20);
+    // Expanded: subtle rounded surface row; collapsed: crisp white circular outline around the avatar.
+    const float bg_a = std::max(hov_t, sel_t) * expand;
+    if (bg_a > 0.01f) dl->AddRectFilled(p, {p.x + w, p.y + h}, color::alpha(color::surface, bg_a), s(14));
+    ImVec2 c{p.x + icon_offset, p.y + h * 0.5f};
+    const float av_r = s(16);
+    avatar(dl, c, av_r, shown, false, kSmall);
+    const float ring_a = std::max(sel_t, hov_t * 0.65f * (1.f - expand));
+    if (ring_a > 0.01f)
+      dl->AddCircle(c, av_r + s(3), color::alpha(color::selected, ring_a), 48, s(2));
+    if (session_) {
+      const ImU32 dot_col = (current && current->needs_reauth) ? color::warning
+                            : options_.offline                 ? color::text3
+                                                               : color::positive;
+      const ImU32 halo = color::mix(color::bg, color::surface, bg_a);
+      const ImVec2 dc{c.x + s(11.5f), c.y + s(11.5f)};
+      dl->AddCircleFilled(dc, s(4.5f), halo, 16);
+      status_dot(dl, dc, 3.0f, dot_col);
+    }
+    if (text_alpha > 0.02f) {
+      const float tx = std::round(p.x + s(46));
+      const float name_w = std::max(0.f, p.x + w - tx - s(10));
+      if (name_w > s(8)) {
+        dl->PushClipRect({tx, p.y}, {p.x + w - s(8), p.y + h}, true);
+        draw_text(dl, fonts().semibold, kSmall + 1.f,
+                  {tx, text_y(fonts().semibold, kSmall + 1.f, c.y - s(9))}, color::alpha(color::text, text_alpha),
+                  ellipsize(fonts().semibold, kSmall + 1.f, name, name_w));
+        draw_text(dl, fonts().regular, kLabel, {tx, text_y(fonts().regular, kLabel, c.y + s(9))},
+                  color::alpha(color::text2, text_alpha), ellipsize(fonts().regular, kLabel, state, name_w));
+        dl->PopClipRect();
+      }
+    }
   }
+  // Crisp vertical hairline dividing the sidebar from the content canvas.
+  vline(dl, win_pos.x + sidebar_width_ - std::max(1.f, std::round(s(1))), win_pos.y, win_pos.y + win_h, color::stroke);
+  ImGui::PopStyleVar();
   ImGui::EndChild();
   ImGui::PopStyleColor();
 }
@@ -795,14 +1079,17 @@ void App::draw_library() {
       tooltip(tr("Meta didn't confirm your full library, so games confirmed earlier are kept. ") + warning_);
   }
   float after_title = top + s(kHeaderHeight);
+  const float pad_x = ImGui::GetStyle().WindowPadding.x;
+  const float stable_content_w = std::max(s(200), ImGui::GetWindowWidth() - pad_x * 2);
+  const float stable_grid_w = std::max(s(200), stable_content_w - ImGui::GetStyle().ScrollbarSize);
   const float sort_w =
       measure(fonts().semibold, kSmall + 1, std::string(tr("Sort by: ")) + tr("Recently played")).x + s(52);
   if (!all.empty() || !search_.empty() || hidden_count) {
-    // At the end of the filter chips' row, centred on them and clear of the
-    // window buttons; on its own row under the title when the window is narrow.
+    // At the end of the filter chips' row, aligned dead-flush with the rightmost
+    // card edge (using explicit current-frame width to prevent resize lag).
     // i18n: Library sort orders, after "Sort by: ".
     const char* sorts[] = {tr("Name"), tr("Recently played")};
-    float content_w = ImGui::GetContentRegionAvail().x;
+    float content_w = stable_grid_w;
     float title_w = measure(fonts().semibold, kDisplay, tr("Library")).x + s(warning_.empty() ? 24 : 54);
     const bool can_refresh = refreshing_ || (session_ && !options_.offline);
     float fixed = s(10) + sort_w + (can_refresh ? s(10) + s(38) : 0);
@@ -812,12 +1099,12 @@ void App::draw_library() {
     float search_w = std::min(s(260), (beside ? content_w - chips_w : content_w) - fixed);
     float toolbar_w = search_w + fixed;
     if (beside && !chips) search_w = std::max(s(120), search_w - s(header_right_inset())), toolbar_w = search_w + fixed;
-    float x = ImGui::GetWindowContentRegionMax().x - toolbar_w - (beside && !chips ? s(header_right_inset()) : 0);
+    float x = pad_x + stable_grid_w - toolbar_w - (beside && !chips ? s(header_right_inset()) : 0);
     float y = !beside ? after_title + s(10)
               : chips ? after_title + s(kAfterHeader - 6) + (s(kChipHeight) - s(38)) * 0.5f
                       : top + s(kHeaderHeight - 38) * 0.5f;
     if (!beside) after_title = y + s(38);
-    ImGui::SetCursorPos({beside ? x : ImGui::GetWindowContentRegionMin().x, y});
+    ImGui::SetCursorPos({beside ? x : pad_x, y});
     search_field("search", tr("Search"), &search_, search_w);
     ImGui::SameLine(0, s(10));
     // i18n: Label in front of the library's sort order ("Sort by: Name").
@@ -836,16 +1123,35 @@ void App::draw_library() {
   }
   ImGui::SetCursorPosY(after_title + s(kAfterHeader) - s(6));
 
-  // Filter chips; "Hidden" shows or hides the entries the player hid.
+  // Filter chips; "Updates" appears when installed unpinned games have newer builds.
+  const auto updates_count = std::ranges::count_if(all, [&](auto& g) {
+    auto job = download::base_job(jobs, g.id);
+    const bool dl_active = job && (job->state == download::State::downloading ||
+                                   job->state == download::State::queued || job->state == download::State::checking);
+    return installed(g.id) != nullptr && !dl_active && update_available(g.id);
+  });
+  if (!updates_count) updates_only_ = false;
   if (!all.empty() || hidden_count) {
     auto installed_count = std::ranges::count_if(all, [&](auto& g) { return installed(g.id) != nullptr; });
     // i18n: Library filter chips; {0} is how many games each shows.
     std::string all_label = trf("All  {0}", all.size()) + "##all";
     std::string installed_label = trf("Installed  {0}", installed_count) + "##installed";
     // The choice is remembered (settings.json libraryInstalledOnly).
-    if (filter_chip(all_label.c_str(), !settings_.installed_only)) action([&] { set_installed_only(false); });
+    if (filter_chip(all_label.c_str(), !settings_.installed_only && !updates_only_)) {
+      updates_only_ = false;
+      action([&] { set_installed_only(false); });
+    }
     ImGui::SameLine(0, s(8));
-    if (filter_chip(installed_label.c_str(), settings_.installed_only)) action([&] { set_installed_only(true); });
+    if (filter_chip(installed_label.c_str(), settings_.installed_only && !updates_only_)) {
+      updates_only_ = false;
+      action([&] { set_installed_only(true); });
+    }
+    if (updates_count) {
+      ImGui::SameLine(0, s(8));
+      // i18n: Library filter chip showing installed games that have an update available; {0} is how many.
+      std::string updates_label = trf("Updates  {0}", updates_count) + "##updates";
+      if (filter_chip(updates_label.c_str(), updates_only_)) updates_only_ = !updates_only_;
+    }
     if (hidden_count) {
       ImGui::SameLine(0, s(8));
       // i18n: Library filter chip that lists the games the player hid; {0} is how many.
@@ -857,7 +1163,9 @@ void App::draw_library() {
   }
 
   std::erase_if(all, [&](auto& g) {
-    return !search::matches(search_, g.name) || (settings_.installed_only && !installed(g.id));
+    if (!search::matches(search_, g.name)) return true;
+    if (updates_only_) return !update_available(g.id);
+    return settings_.installed_only && !installed(g.id);
   });
   std::sort(all.begin(), all.end(), [&](auto& a, auto& b) {
     if (sort_ && a.recent != b.recent) return a.recent > b.recent;
@@ -868,20 +1176,14 @@ void App::draw_library() {
 
   // The grid's padding only makes room for the hover ring and lift, so the
   // child starts that much further out and the tiles line up with the title.
-  float ring = s(6);
-  ImGui::SetCursorPos({ImGui::GetCursorPosX() - ring, ImGui::GetCursorPosY() - ring});
+  const float ring = s(8);
+  const float grid_avail_h = std::max(1.f, ImGui::GetContentRegionAvail().y + ring);
+  ImGui::SetCursorPos({pad_x - ring, ImGui::GetCursorPosY() - ring});
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {ring, ring});
-  ImGui::BeginChild("Game grid", {ImGui::GetContentRegionAvail().x + ring * 2, 0}, ImGuiChildFlags_AlwaysUseWindowPadding,
+  ImGui::BeginChild("Game grid", {stable_content_w + ring * 2, grid_avail_h}, ImGuiChildFlags_AlwaysUseWindowPadding,
                     ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PopStyleVar();
-  // Smooth wheel scrolling.
-  static float scroll_target = 0;
-  scroll_target = std::clamp(scroll_target, 0.f, ImGui::GetScrollMaxY());
-  if (ImGui::IsWindowHovered())
-    scroll_target = std::clamp(scroll_target - ImGui::GetIO().MouseWheel * s(140), 0.f, ImGui::GetScrollMaxY());
-  if (std::abs(scroll_target - ImGui::GetScrollY()) > 0.5f)
-    ImGui::SetScrollY(ImGui::GetScrollY() +
-                      (scroll_target - ImGui::GetScrollY()) * (1 - std::exp(-16 * ImGui::GetIO().DeltaTime)));
+  smooth_scroll();
 
   if (all.empty()) {
     gap(80);
@@ -915,25 +1217,69 @@ void App::draw_library() {
     }
   }
 
-  float grid_w = ImGui::GetContentRegionAvail().x;
-  float gap_x = std::round(s(20)), gap_y = std::round(s(22));
-  int columns = std::max(1, int((grid_w + gap_x) / (s(236) + gap_x)));
-  float card_w = std::floor((grid_w - gap_x * (columns - 1)) / columns);
-  float art_h = std::round(card_w * 9 / 16);
-  float card_h = art_h + std::round(s(58));
+  const float grid_w = stable_grid_w;
+  const float gap_x = std::round(s(20)), gap_y = std::round(s(22));
+  const float min_card = s(236);
+  int columns = std::max(1, int((grid_w + gap_x) / (min_card + gap_x)));
+  if (library_columns_ > 0 && std::abs(columns - library_columns_) == 1) {
+    // Hysteresis prevents column-count oscillation right on a breakpoint during resize.
+    const float boundary = std::max(columns, library_columns_) * (min_card + gap_x) - gap_x;
+    if (std::abs(grid_w - boundary) < s(14)) columns = library_columns_;
+  }
+  const bool cols_changed = library_columns_ > 0 && library_columns_ != columns;
+  library_columns_ = columns;
+  const float step_x = (grid_w + gap_x) / float(columns);
+  const float avg_card_w = (grid_w - gap_x * (columns - 1)) / float(columns);
+  const float art_h = std::round(avg_card_w * 9.f / 16.f);
+  const float card_h = art_h + std::round(s(58));
   ImVec2 start = ImGui::GetCursorScreenPos();
-  // Room above the first row for a hovered card's lift and focus ring (3 + 3 px
+  // Room above the first row for a hovered card's lift and focus ring (3.5 + 3 px
   // plus the 2 px stroke), which the scroll region would otherwise clip.
   start = {std::round(start.x), std::round(start.y + s(8))};
   ImDrawList* gdl = ImGui::GetWindowDrawList();
+  const int cur_frame = ImGui::GetFrameCount();
+  const float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.f / 1000.f, 1.f / 20.f);
   for (size_t i = 0; i < all.size(); ++i) {
     auto& g = all[i];
-    int col = int(i % columns), row = int(i / columns);
-    ImVec2 p{std::round(start.x + col * (card_w + gap_x)), std::round(start.y + row * (card_h + gap_y))};
+    const int col = int(i % size_t(columns)), row = int(i / size_t(columns));
+    const float x0 = std::round(col * step_x);
+    const float x1 = col == columns - 1 ? std::round(grid_w) : std::round((col + 1) * step_x - gap_x);
+    const float card_w = std::max(s(80), x1 - x0);
+    const float target_x = x0;
+    const float target_y = float(row) * (card_h + gap_y);
+    auto& cp = library_card_pos_[g.id];
+    const bool continuous = (cur_frame - cp.last_frame <= 2);
+    if (continuous && options_.screenshot.empty() && (cols_changed || cp.last_index != i)) {
+      // Smoothly spring-glide cards into their new slots on column reflow, sort, or filter.
+      cp.ox = cp.x - target_x;
+      cp.oy = cp.y - target_y;
+    } else if (!continuous || !options_.screenshot.empty()) {
+      cp.ox = cp.oy = cp.vx = cp.vy = 0.f;
+    }
+    if (std::abs(cp.ox) > 0.2f || std::abs(cp.oy) > 0.2f || std::abs(cp.vx) > 2.f || std::abs(cp.vy) > 2.f) {
+      constexpr float kReflowResponse = 0.135f;
+      const float omega = 2.0f / kReflowResponse;
+      const float e = std::exp(-omega * dt);
+      const float nx = (cp.ox + (cp.vx + omega * cp.ox) * dt) * e;
+      const float ny = (cp.oy + (cp.vy + omega * cp.oy) * dt) * e;
+      cp.vx = (cp.vx - (cp.vx + omega * cp.ox) * omega * dt) * e;
+      cp.vy = (cp.vy - (cp.vy + omega * cp.oy) * omega * dt) * e;
+      cp.ox = nx;
+      cp.oy = ny;
+      request_motion();
+    } else {
+      cp.ox = cp.oy = cp.vx = cp.vy = 0.f;
+    }
+    cp.x = target_x + cp.ox;
+    cp.y = target_y + cp.oy;
+    cp.last_frame = cur_frame;
+    cp.last_index = i;
+    ImVec2 p{start.x + cp.x, start.y + cp.y};
     ImGui::SetCursorScreenPos(p);
     ImGui::PushID(g.id.c_str());
     bool clicked = ImGui::InvisibleButton("card", {card_w, card_h});
     bool hovered = ImGui::IsItemHovered();
+    bool held = ImGui::IsItemActive();
     // Right-click: hide the entry from the library, or bring a hidden one back.
     // --smoke-view library-menu opens it on the first card for screenshots,
     // library-menu-hidden on the first hidden one.
@@ -956,27 +1302,39 @@ void App::draw_library() {
                           : ImVec2{p.x + card_w * 0.5f, p.y + card_h * 0.4f};
     }
     if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    float t = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 16);
+    float t = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 18);
+    float press = anim(ImGui::GetID("press"), held ? 1.f : 0.f, 34);
     const auto* local = installed(g.id);
     bool running = running_.contains(g.id) && running_[g.id].process.active();
     auto job = download::base_job(jobs, g.id);
     bool downloading = job && (job->state == download::State::downloading ||
                                job->state == download::State::queued || job->state == download::State::checking);
-    // An installed game with a newer build: a badge across from the hide button
-    // that updates it, the status line, and Update in the right-click menu.
-    const bool update = local && !downloading && update_available(g.id);
+    // An installed game with a newer build: a prominent pill badge in the top-right
+    // corner that updates it, plus Update in the right-click menu. Pinned games show
+    // a quiet lock mark instead of nagging with update prompts.
+    const bool pinned_upd = local && update_pinned(g.id);
+    const bool newer_build = local && !downloading && newer_build_available(g.id);
+    const bool update = newer_build && !pinned_upd;
     const bool can_update = update && !running && session_ && !options_.offline;
 
-    // Art tile: lifts on hover with the white focus ring Horizon uses.
-    float lift = std::round(s(3) * t);
+    // Art tile: smooth sub-pixel hover lift with subtle press settle, ambient
+    // shadow, crisp resting hairline border, and Horizon-style focus ring.
+    float lift = s(3.5f) * t - s(1.2f) * press;
     ImVec2 a0{p.x, p.y - lift}, a1{p.x + card_w, p.y + art_h - lift};
     float r = s(12);
-    if (t > 0.01f) soft_shadow(gdl, a0, a1, r, s(18), 0.7f * t);
+    if (t > 0.01f) soft_shadow(gdl, a0, a1, r, s(20), 0.72f * t);
     ImGui::SetCursorScreenPos(a0);
-    art(g.id, {card_w, art_h}, r, 0.03f * t);
-    if (!local && !downloading) gdl->AddRectFilled(a0, a1, color::alpha(color::bg, 0.42f * (1 - t * 0.6f)), r);
+    art(g.id, {card_w, art_h}, r, 0.035f * t);
+    // Subtle hairline border keeps dark artwork crisply separated from the canvas.
+    gdl->AddRect(a0, a1, color::alpha(IM_COL32_WHITE, 0.07f + 0.05f * t), r, 0, std::max(1.f, std::round(s(1))));
+    if (!local && !downloading) gdl->AddRectFilled(a0, a1, color::alpha(color::bg, 0.40f * (1 - t * 0.6f)), r);
     if (is_hidden)  // shown with "Show hidden": dimmed, with the hidden mark (below)
       gdl->AddRectFilled(a0, a1, color::alpha(color::bg, 0.5f * (1 - t * 0.6f)), r);
+    if (t > 0.01f && !downloading) {
+      // Gentle bottom scrim on hover so quick-action buttons read cleanly over bright art.
+      vertical_fade(gdl, {a0.x, a1.y - s(54)}, a1, IM_COL32(0, 0, 0, 0),
+                    color::alpha(IM_COL32(8, 9, 12, 130), t));
+    }
     // Top-left, across from the cloud badge: a hidden entry's mark, and on hover
     // the button that hides the entry, or on a hidden one brings it back.
     if (is_hidden || t > 0.01f) {
@@ -984,14 +1342,18 @@ void App::draw_library() {
       float cr = s(14);
       ImVec2 m = ImGui::GetIO().MousePos;
       bool over = t > 0.01f && (m.x - c.x) * (m.x - c.x) + (m.y - c.y) * (m.y - c.y) <= (cr + s(2)) * (cr + s(2));
+      float ov = anim(ImGui::GetID("hide-over"), over ? 1.f : 0.f, 24);
       float shown = is_hidden ? 1.f : t;
-      gdl->AddCircleFilled(c, cr + (over ? s(1.5f) : 0),
-                           over ? IM_COL32_WHITE : color::alpha(IM_COL32(20, 21, 24, 190), shown), 32);
+      const float rad = cr + s(1.5f) * ov;
+      gdl->AddCircleFilled(c, rad,
+                           color::mix(color::alpha(IM_COL32(18, 19, 24, 200), shown), IM_COL32_WHITE, ov), 32);
+      gdl->AddCircle(c, rad, color::alpha(color::stroke_hi, shown * (1.f - ov)), 32, std::max(1.f, std::round(s(1))));
       draw_glyph(gdl, is_hidden && t > 0.5f ? icons::view : icons::hide, kSmall, c,
-                 over ? color::on_selected : color::alpha(color::text, shown));
+                 color::mix(color::alpha(color::text, shown), color::on_selected, ov));
       if (over) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        tooltip(is_hidden ? tr("Unhide") : tr("Hide from library"));
+        tooltip_for({c.x - rad, c.y - rad}, {c.x + rad, c.y + rad},
+                    is_hidden ? tr("Unhide") : tr("Hide from library"));
       }
       if (clicked && over) {
         clicked = false;
@@ -999,49 +1361,80 @@ void App::draw_library() {
       }
     }
     if (downloading) {
-      vertical_fade(gdl, {a0.x, a1.y - s(44)}, a1, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 150));
+      vertical_fade(gdl, {a0.x, a1.y - s(44)}, a1, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 165));
       float frac = job->total ? float(double(job->done) / double(job->total)) : 0.f;
       ImGui::SetCursorScreenPos({a0.x + s(12), a1.y - s(14)});
       progress_bar(frac, {card_w - s(24), s(4)}, !job->total);
     }
     if (!local && !downloading) {  // cloud badge: available to install
       ImVec2 c{a1.x - s(22), a0.y + s(22)};
-      gdl->AddCircleFilled(c, s(14), IM_COL32(20, 21, 24, 190), 32);
+      gdl->AddCircleFilled(c, s(14), IM_COL32(18, 19, 24, 200), 32);
+      gdl->AddCircle(c, s(14), color::stroke_hi, 32, std::max(1.f, std::round(s(1))));
       draw_glyph(gdl, icons::cloud, kSmall, c, color::text);
     }
     if (update) {
-      ImVec2 c{a1.x - s(22), a0.y + s(22)};
-      float cr = s(14);
+      const char* ulabel = tr("Update");
+      const ImVec2 uls = measure(fonts().semibold, kLabel, ulabel);
+      const float pill_h = s(26);
+      const float icon_room = fonts().icons ? s(18) : 0.f;
+      const float pill_w = std::round(uls.x + icon_room + s(18));
+      const ImVec2 p0{a1.x - s(10) - pill_w, a0.y + s(10)};
+      const ImVec2 p1{p0.x + pill_w, p0.y + pill_h};
       ImVec2 m = ImGui::GetIO().MousePos;
-      bool over = can_update && t > 0.01f &&
-                  (m.x - c.x) * (m.x - c.x) + (m.y - c.y) * (m.y - c.y) <= (cr + s(2)) * (cr + s(2));
-      gdl->AddCircleFilled(c, cr + (over ? s(1.5f) : 0), over ? IM_COL32_WHITE : color::accent, 32);
-      draw_glyph(gdl, icons::update, kSmall, c, over ? color::accent : color::on_accent);
+      bool over = can_update && t > 0.01f && m.x >= p0.x - s(2) && m.x <= p1.x + s(2) && m.y >= p0.y - s(2) &&
+                  m.y <= p1.y + s(2);
+      float ov = anim(ImGui::GetID("upd-over"), over ? 1.f : 0.f, 24);
+      gdl->AddRectFilled({p0.x, p0.y + s(1.5f)}, {p1.x, p1.y + s(1.5f)}, IM_COL32(0, 0, 0, 95), pill_h * 0.5f);
+      gdl->AddRectFilled(p0, p1, color::mix(color::accent, color::selected, ov), pill_h * 0.5f);
+      const ImU32 ufg = color::mix(color::on_accent, color::on_selected, ov);
+      float ux = p0.x + s(9);
+      if (fonts().icons) {
+        draw_glyph(gdl, icons::update, kLabel, {ux + s(6), (p0.y + p1.y) * 0.5f}, ufg);
+        ux += s(17);
+      }
+      draw_text(gdl, fonts().semibold, kLabel, {std::round(ux), text_y(fonts().semibold, kLabel, p0.y, pill_h)}, ufg,
+                ulabel);
       if (over) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        tooltip(tr("Update"));
-      } else if (t > 0.01f && (m.x - c.x) * (m.x - c.x) + (m.y - c.y) * (m.y - c.y) <= cr * cr) {
-        tooltip(tr("Update available"));
+        tooltip_for(p0, p1, tr("Update now"));
+      } else if (t > 0.01f && m.x >= p0.x && m.x <= p1.x && m.y >= p0.y && m.y <= p1.y) {
+        tooltip_for(p0, p1, tr("Update available"));
       }
       if (clicked && over) {
         clicked = false;
         action([&] { install_for_owner(g); });
       }
+    } else if (pinned_upd && !downloading) {
+      ImVec2 c{a1.x - s(22), a0.y + s(22)};
+      gdl->AddCircleFilled(c, s(14), IM_COL32(18, 19, 24, 200), 32);
+      gdl->AddCircle(c, s(14), color::stroke_hi, 32, std::max(1.f, std::round(s(1))));
+      draw_glyph(gdl, icons::lock, kSmall, c, newer_build ? color::accent_text : color::text2);
+      ImVec2 m = ImGui::GetIO().MousePos;
+      if (t > 0.01f && (m.x - c.x) * (m.x - c.x) + (m.y - c.y) * (m.y - c.y) <= s(14) * s(14))
+        tooltip_for({c.x - s(14), c.y - s(14)}, {c.x + s(14), c.y + s(14)},
+                    newer_build ? tr("Updates pinned (newer version available)") : tr("Updates pinned"));
     }
     if (t > 0.01f) {
-      gdl->AddRect({a0.x - s(3), a0.y - s(3)}, {a1.x + s(3), a1.y + s(3)}, color::alpha(color::selected, t), r + s(3), 0,
-                   s(2));
+      gdl->AddRect({a0.x - s(3), a0.y - s(3)}, {a1.x + s(3), a1.y + s(3)}, color::alpha(color::selected, 0.92f * t),
+                   r + s(3), 0, s(2));
       // Quick action: play an installed game, or install one.
       bool can_play = local && !running;
       bool can_install = !local && !downloading && session_ && !options_.offline;
       if (can_play || can_install) {
-        ImVec2 c{a1.x - s(30), a1.y - s(30)};
-        float cr = s(20);
+        ImVec2 c{a1.x - s(28), a1.y - s(28)};
+        float cr = s(19);
         ImVec2 m = ImGui::GetIO().MousePos;
-        bool over = (m.x - c.x) * (m.x - c.x) + (m.y - c.y) * (m.y - c.y) <= cr * cr;
-        gdl->AddCircleFilled(c, cr + (over ? s(1.5f) : 0), color::alpha(over ? IM_COL32_WHITE : color::selected, t), 40);
+        bool over = (m.x - c.x) * (m.x - c.x) + (m.y - c.y) * (m.y - c.y) <= (cr + s(2)) * (cr + s(2));
+        float ov = anim(ImGui::GetID("cta-over"), over ? 1.f : 0.f, 24);
+        const float rad = cr + s(1.6f) * ov;
+        gdl->AddCircleFilled({c.x, c.y + s(2)}, rad, color::alpha(IM_COL32(0, 0, 0, 90), t), 40);
+        gdl->AddCircleFilled(c, rad,
+                             color::alpha(color::mix(can_play ? color::accent : color::selected,
+                                                     can_play ? color::accent_hi : IM_COL32_WHITE, ov),
+                                          t),
+                             40);
         draw_glyph(gdl, can_play ? icons::play : icons::download, kBody, {c.x + (can_play ? s(1) : 0), c.y},
-                   color::alpha(color::on_selected, t));
+                   color::alpha(can_play ? IM_COL32_WHITE : color::on_selected, t));
         if (clicked && over) {
           clicked = false;
           if (can_play)
@@ -1052,44 +1445,59 @@ void App::draw_library() {
       }
     }
 
-    // Caption: name, then one quiet status line.
-    float ty = p.y + art_h + std::round(s(12));
-    draw_text(gdl, fonts().semibold, kBody, {p.x, ty}, color::text, ellipsize(fonts().semibold, kBody, g.name, card_w));
+    // Caption: name, then one quiet status line (with live indicator dot for active states).
+    float ty = std::round(p.y + art_h + std::round(s(12)));
+    draw_text(gdl, fonts().semibold, kBody, {std::round(p.x), ty}, color::text,
+              ellipsize(fonts().semibold, kBody, g.name, card_w));
     float sy = ty + std::round(s(22));
     std::string status;
     ImU32 status_col = color::text2;
+    ImU32 dot_col = 0;
     if (running) {
-      draw_text(gdl, fonts().regular, kSmall, {p.x, sy}, color::text2, tr("Playing now"));
+      status = tr("Playing now");
+      status_col = color::positive;
+      dot_col = color::positive;
     } else {
-      if (downloading)
+      if (downloading) {
         status = job->state == download::State::downloading && job->total
                      // i18n: Status under a library entry; {0} is the percentage done.
                      ? trf("Downloading  {0:.0f}%", 100.0 * double(job->done) / double(job->total))
                      : std::string(state_label(job->state));
-      else if (job && job->state == download::State::paused && !local)
+        status_col = color::accent_text;
+        dot_col = color::accent_text;
+      } else if (job && job->state == download::State::paused && !local)
         status = tr("Paused");
       else if (job && job->state == download::State::failed)
-        status = tr("Needs attention"), status_col = color::warning;
+        status = tr("Needs attention"), status_col = color::warning, dot_col = color::warning;
       else if (!local)
         status = installed(g.id, false) ? tr("Partly downloaded") : tr("Not installed");
-      else if (update)
-        status = tr("Update available"), status_col = color::accent_text;
-      else if (const auto t = g.trial_seconds ? trial(g.id) : library::TrialStatus{}; t.trial)
-        status = trial_label(t), status_col = t.ended ? color::warning : color::accent_text;
+      // An update shows as the pill on the cover, not in this line.
+      else if (const auto tr_s = g.trial_seconds ? trial(g.id) : library::TrialStatus{}; tr_s.trial)
+        status = trial_label(tr_s), status_col = tr_s.ended ? color::warning : color::accent_text;
       else
         status = g.publisher;
       if (is_hidden) {
         // i18n: Status under a library entry the player hid, while hidden entries are shown.
         status = (status.empty() ? std::string() : status + "  \xC2\xB7  ") + tr("Hidden");
         status_col = color::text3;
+        dot_col = 0;
       }
-      draw_text(gdl, fonts().regular, kSmall, {p.x, sy}, status_col, ellipsize(fonts().regular, kSmall, status, card_w));
     }
+    float sx = p.x;
+    if (dot_col) {
+      status_dot(gdl, {sx + s(4), cap_center(fonts().regular, kSmall, sy)}, 3.0f, dot_col);
+      sx += s(12);
+    }
+    draw_text(gdl, fonts().regular, kSmall, {std::round(sx), sy}, status_col,
+              ellipsize(fonts().regular, kSmall, status, card_w - (sx - p.x)));
     if (clicked) select(g.id);
     ImGui::SetNextWindowPos(card_menu_at_, ImGuiCond_Appearing);
     if (begin_menu("card-menu")) {
       if (update && menu_item(tr("Update"), icons::update, false, can_update))
         action([&] { install_for_owner(g); });
+      if (local && meta::version_binary(g.id).empty() &&
+          menu_item(pinned_upd ? tr("Unpin updates") : tr("Pin current version"), icons::lock))
+        action([&] { set_update_pinned(g.id, !pinned_upd); });
       if (is_hidden ? menu_item(tr("Unhide"), icons::view) : menu_item(tr("Hide from library"), icons::hide))
         action([&] { set_hidden(g.id, !is_hidden); });
       end_menu();
@@ -1099,7 +1507,11 @@ void App::draw_library() {
   if (!all.empty()) {
     int rows = int((all.size() + columns - 1) / columns);
     ImGui::SetCursorScreenPos({start.x, start.y + rows * (card_h + gap_y)});
-    ImGui::Dummy({grid_w, s(10)});
+    ImGui::Dummy({grid_w, s(12)});
+  }
+  if (const float sy = ImGui::GetScrollY(); sy > 1.f) {
+    const ImVec2 wp = ImGui::GetWindowPos();
+    scroll_edge_fade(gdl, wp, ImGui::GetWindowWidth(), sy, color::bg);
   }
   ImGui::EndChild();
 }
@@ -1200,7 +1612,11 @@ void App::draw_game_page() {
 
   {
     ImVec2 header = ImGui::GetCursorPos();
-    ImGui::SetCursorPos({header.x - s(12), header.y + s(kHeaderHeight - 34) * 0.5f});
+    // Its label shares the page titles' baseline, as the sidebar's rows do.
+    const float title_base =
+        baseline(fonts().semibold, kDisplay, text_y(fonts().semibold, kDisplay, 0, s(kHeaderHeight)));
+    const float label_base = baseline(fonts().semibold, kBody, text_y(fonts().semibold, kBody, 0, s(34)));
+    ImGui::SetCursorPos({header.x - s(12), header.y + std::round(title_base - label_base)});
     float bw = button_width(tr("Library"), icons::chevron_left) - s(16);
     if (button((std::string(tr("Library")) + "##back").c_str(), icons::chevron_left, Tone::ghost, {bw, s(34)})) {
       selected_.clear();
@@ -1211,29 +1627,29 @@ void App::draw_game_page() {
   }
 
   // Media left, info card right (stacked on narrow windows). Wide windows center the page at a store-like width
-  // instead of growing the art without limit.
-  float full = ImGui::GetContentRegionAvail().x, avail = std::min(full, s(1360));
-  float pad = std::floor((full - avail) * 0.5f);
+  // instead of growing the art without limit. Reserve the scrollbar gutter consistently so switching between
+  // short and tall tabs never shifts the hero art, card, or tab bar horizontally or vertically.
+  const float stable_full =
+      std::max(s(240), ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x * 2 - ImGui::GetStyle().ScrollbarSize);
+  const float full = stable_full, avail = std::min(full, s(1360));
+  const float pad = std::floor((full - avail) * 0.5f);
   if (pad > 0) ImGui::Indent(pad);
   bool stacked = avail < s(900);
   float card_w = stacked ? avail : std::clamp(avail * 0.38f, s(340), s(440));
   float media_w = stacked ? avail : avail - card_w - s(24);
   float media_h = std::round(media_w * 9 / 16);
-  float slide = (1 - appear) * s(14);
   ImVec2 mp = ImGui::GetCursorScreenPos();
-  mp.y += slide;
-  soft_shadow(dl, mp, {mp.x + media_w, mp.y + media_h}, s(12), s(24), 0.7f);
+  soft_shadow(dl, mp, {mp.x + media_w, mp.y + media_h}, s(14), s(26), 0.72f);
   ImGui::SetCursorScreenPos(mp);
-  art(g.id, {media_w, media_h}, s(12));
+  art(g.id, {media_w, media_h}, s(14));
+  dl->AddRect(mp, {mp.x + media_w, mp.y + media_h}, color::stroke_hi, s(14), 0, std::max(1.f, std::round(s(1))));
   float after_media = ImGui::GetCursorPosY();
   if (!stacked) {
     ImGui::SameLine(0, s(24));
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + slide);
   } else {
     gap(18);
   }
 
-  const float card_top = ImGui::GetCursorScreenPos().y;
   begin_card("info", card_w, {24, 24});
   {
     float inner = ImGui::GetContentRegionAvail().x;
@@ -1243,6 +1659,8 @@ void App::draw_game_page() {
     if (!g.publisher.empty()) text(fonts().regular, kBody, color::text2, g.publisher, false);
     gap(10);
     // State badges and the installed build.
+    const bool pinned_upd = local && update_pinned(g.id);
+    const bool newer_build = local && !downloading && newer_build_available(g.id);
     if (running)
       badge(tr("Playing now"), color::positive, color::alpha(color::positive, 0.16f));
     else if (local)
@@ -1258,6 +1676,10 @@ void App::draw_game_page() {
     if (update) {
       ImGui::SameLine(0, s(6));
       badge(tr("Update available"), color::accent_text, color::accent_wash, icons::update);
+    } else if (pinned_upd) {
+      ImGui::SameLine(0, s(6));
+      // i18n: Badge on a game whose current build is pinned against automatic update prompts.
+      badge(tr("Pinned"), color::text2, color::surface_hi, icons::lock);
     }
     if (const auto t = g.trial_seconds ? trial(g.id) : library::TrialStatus{}; t.trial) {
       ImGui::SameLine(0, s(6));
@@ -1270,17 +1692,6 @@ void App::draw_game_page() {
       ImGui::SameLine(0, s(6));
       badge(tr("Hidden"), color::text2, color::surface_hi, icons::hide);
     }
-    if (local) {
-      ImGui::SameLine(0, s(10));
-      ImVec2 b = ImGui::GetCursorScreenPos();
-      // i18n: The installed game's version, such as "Version 1.2.0".
-      std::string build = (local->plan.version.empty() ? std::string() : trf("Version {0}", local->plan.version) + "  \xC2\xB7  ") +
-                          bytes(local->bytes);
-      std::string shown = ellipsize(fonts().regular, kSmall, build, ImGui::GetContentRegionAvail().x);
-      draw_text(ImGui::GetWindowDrawList(), fonts().regular, kSmall, {std::round(b.x), text_y(fonts().regular, kSmall, b.y, s(22))},
-                color::text3, shown);
-      ImGui::Dummy({measure(fonts().regular, kSmall, shown).x, s(22)});
-    }
     if (local && !local->plan.assets_complete) {
       gap(10);
       ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
@@ -1290,35 +1701,36 @@ void App::draw_game_page() {
     }
     gap(14);
 
-    // Primary action, full width like the store's price button. Play and
-    // Install act for the owning account (see draw_owner).
+    // Primary action row: [Play / Install] [Open folder] [More menu].
     auto owners = game_owners(g.id);
     std::string owner = owner_for(g.id);
-    bool active_owns = std::ranges::find(owners, account_key_) != owners.end();
-    // Files and the overflow menu sit beside the primary button (not mid-download);
-    // the menu is there for every game, as it can hide the game from the library.
     bool tools = partial && !downloading;
     // A version pinned beside the game's own install keeps its build.
     const bool pinned = !meta::version_binary(g.id).empty();
     // Any version of a store game can be installed beside the others.
     const bool versions = digits(g.id, 5) && !owners.empty() && !downloading;
     ImVec2 cta{inner - (tools ? s(52) * 2 : s(52)), s(46)}, more{};
-    auto draw_tools = [&] {
-      if (tools) {
-        ImGui::SameLine(0, s(6));
-        if (icon_button("folder", icons::folder, nullptr, 46, true, true))
-          action([&] { open_folder(partial->directory); });
-      }
+    auto draw_folder = [&] {
+      if (!tools) return;
+      ImGui::SameLine(0, s(6));
+      // i18n: Tooltip on the folder button beside Play on a game's page.
+      if (icon_button("folder", icons::folder, tr("Open game folder"), 46, true, true))
+        action([&] { open_folder(partial->directory); });
+    };
+    auto draw_more = [&] {
       ImGui::SameLine(0, s(6));
       more = ImGui::GetCursorScreenPos();
       // --smoke-view menu opens it once for screenshots.
       static bool smoke_menu = options_.smoke_view == "menu";
-      if (icon_button("more", icons::more, nullptr, 46, true, true) || std::exchange(smoke_menu, false))
+      // i18n: Tooltip on the overflow menu button beside Play on a game's page.
+      if (icon_button("more", icons::more, tr("More options"), 46, true, true) || std::exchange(smoke_menu, false))
         ImGui::OpenPopup("game-menu");
     };
     // A running game always offers Quit, even when its install no longer counts as
     // complete (files changed or a catalog refresh listed new ones).
     if (local || running) {
+      // An update halves the main button and sits beside it.
+      if (update) cta.x = std::floor((cta.x - s(6)) / 2);
       if (launch_choice(g.id, play_key(g.id)).status == library::LaunchStatus::reconnect) {
         if (button((std::string(tr("Reconnect to play")) + "##play").c_str(), 0, Tone::primary, cta)) page_ = 3;
       } else if (running) {
@@ -1331,12 +1743,20 @@ void App::draw_game_page() {
       } else if (button((std::string(tr("Play")) + "##play").c_str(), icons::play, Tone::primary, cta)) {
         action([&] { request_play(g); });
       }
-      draw_tools();
       if (update) {
-        gap(8);
-        if (button(tr("Update"), icons::update, Tone::secondary, {inner, s(42)}, session_ && !options_.offline && !downloading))
+        ImGui::SameLine(0, s(6));
+        const bool can_upd = session_ && !options_.offline && !downloading;
+        std::string upd_label = std::string(tr("Update")) + "##update";
+        if (detail != details_.end() && !detail->second.version.empty() && detail->second.version != local->plan.version) {
+          // i18n: Update button on a game's page when the new version name is known; {0} is the version.
+          std::string named = trf("Update to {0}", detail->second.version);
+          if (button_width(named.c_str(), icons::update) <= cta.x) upd_label = named + "##update";
+        }
+        if (button(upd_label.c_str(), icons::update, Tone::secondary, cta, can_upd))
           action([&] { install(g); });
       }
+      draw_folder();
+      draw_more();
     } else if (downloading) {
       download_progress(*job, inner);
       gap(4);
@@ -1368,42 +1788,79 @@ void App::draw_game_page() {
       std::string label = (resumable || partial ? tr("Resume download") : tr("Install")) + size_note + "##install";
       if (button(label.c_str(), icons::download, Tone::primary, cta, usable && !options_.offline))
         action([&] { request_install(g); });
-      draw_tools();
+      draw_folder();
+      draw_more();
       if (!session_ && owners.empty()) {
         gap(8);
         text(fonts().regular, kSmall, color::text3, tr("Sign in to Meta to install this game."), false);
       }
     }
-    // The owning account (when it is not simply the active one), at the bottom
-    // of a card as tall as the cover beside it.
-    bool owner_row = owners.size() > 1 || (!owners.empty() && !active_owns);
-    const float bottom = card_top + media_h - s(24);
+
+    // Concise at-a-glance details filling out the lower half of the info card.
+    struct InfoRow {
+      std::string label, value;
+      ImU32 color = color::text2;
+    };
+    std::vector<InfoRow> info_rows;
+    // Version and size live in the About tab's details, not here.
+    if (local) {
+      if (pinned_upd && newer_build)
+        // i18n: Label and value in the game info card when updates are pinned and a newer build is available.
+        info_rows.push_back({tr("Updates"), tr("Update held"), color::accent_text});
+      if (const std::string played = format_recent(g.recent); !played.empty())
+        // i18n: Label in the game info card for when the game was last played.
+        info_rows.push_back({tr("Last played"), played, color::text2});
+      if (shows(Feature::steam) && steam_sync_allowed_ && settings_.add_games_to_steam)
+        // i18n: Label and status values in the game info card for Steam shortcut status.
+        info_rows.push_back({"Steam", in_steam(g.id) ? tr("In Steam") : tr("Not in Steam"),
+                             in_steam(g.id) ? color::text2 : color::text3});
+      if (!local->replaced.empty())
+        // i18n: Label and value in the game info card when modded/replaced files are present.
+        info_rows.push_back({tr("Mods"), trn("{0} modified file", "{0} modified files", local->replaced.size()),
+                             color::text2});
+    } else if (const std::string played = format_recent(g.recent); !played.empty()) {
+      info_rows.push_back({tr("Last played"), played, color::text2});
+    }
+    if (!info_rows.empty()) {
+      gap(8);
+      divider();
+      gap(2);
+      ImDrawList* cdl = ImGui::GetWindowDrawList();
+      ImVec2 rp = ImGui::GetCursorScreenPos();
+      const float row_h = s(24);
+      for (size_t i = 0; i < info_rows.size(); ++i) {
+        const float y = rp.y + float(i) * row_h;
+        const ImVec2 ls = measure(fonts().regular, kSmall, info_rows[i].label);
+        const float val_max = std::max(s(60), inner - ls.x - s(16));
+        const std::string val = ellipsize(fonts().regular, kSmall, info_rows[i].value, val_max);
+        const ImVec2 vs = measure(fonts().regular, kSmall, val);
+        draw_text(cdl, fonts().regular, kSmall, {std::round(rp.x), text_y(fonts().regular, kSmall, y, row_h)},
+                  color::text3, info_rows[i].label);
+        draw_text(cdl, fonts().regular, kSmall,
+                  {std::round(rp.x + inner - vs.x), text_y(fonts().regular, kSmall, y, row_h)}, info_rows[i].color,
+                  val);
+      }
+      ImGui::Dummy({inner, float(info_rows.size()) * row_h});
+    }
+    // The account the game plays as (or installs with), under the rest; the
+    // card ends with it, so the row has the same room above and below.
+    bool owner_row = !owners.empty();
     if (owner_row) {
-      auto* storage = ImGui::GetStateStorage();
-      const ImGuiID rows_id = ImGui::GetID("info-rows");
-      const float rows_h = storage->GetFloat(rows_id, 0);
       ImVec2 at = ImGui::GetCursorScreenPos();
       at.y += s(6);
-      if (!stacked && rows_h > 0) at.y = std::max(at.y, std::round(bottom - rows_h));
       ImGui::SetCursorScreenPos(at);
       // The account picker and Open folder share one width and height.
       float control_w = button_width(tr("Open folder"), icons::folder);
-      if (const AccountView* a = owner_row ? account(owner_for(g.id)) : nullptr)
+      if (const AccountView* a = account(owner_for(g.id)))
         control_w = std::max(control_w, std::min(s(220), s(70) + measure(fonts().semibold, kSmall, account_name(*a)).x));
       ImGui::BeginGroup();
-      if (owner_row) {
-        divider();
-        draw_owner(g, local != nullptr, control_w);
-      }
+      divider();
+      // As much room between the rule and the row as between the row and the
+      // card's bottom edge (the card's padding less the item spacing it drops).
+      ImGui::Dummy({0, std::max(0.f, s(24) - 2 * ImGui::GetStyle().ItemSpacing.y)});
+      draw_owner(g, local != nullptr, control_w);
       ImGui::EndGroup();
-      // The rows round their own positions, so their height can differ by a pixel
-      // with where they sit; following that pixel moved them back and forth every
-      // frame. Only a real change of height moves them.
-      const float height = ImGui::GetItemRectSize().y;
-      if (std::abs(height - rows_h) >= 2) storage->SetFloat(rows_id, height);
     }
-    if (!stacked && ImGui::GetCursorScreenPos().y < bottom)
-      ImGui::Dummy({0, bottom - ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y});
     {
       ImGui::SetNextWindowPos({more.x + s(46), more.y + s(52)}, ImGuiCond_Appearing, {1, 0});
       if (begin_menu("game-menu")) {
@@ -1411,6 +1868,9 @@ void App::draw_game_page() {
           details_.erase(g.id);
           select(g.id);
         }
+        if (local && !pinned &&
+            menu_item(pinned_upd ? tr("Unpin updates") : tr("Pin current version"), icons::lock))
+          action([&] { set_update_pinned(g.id, !pinned_upd); });
         if (versions && menu_item(partial ? tr("Install another version\xE2\x80\xA6") : tr("Install a version\xE2\x80\xA6"),
                                   icons::download, false, session_ && !options_.offline))
           action([&] { request_versions(g); });
@@ -1464,7 +1924,7 @@ void App::draw_game_page() {
     }
   }
   end_card();
-  ImGui::SetCursorPosY(std::max(after_media + slide, ImGui::GetCursorPosY()) + s(26));
+  ImGui::SetCursorPosY(std::max(after_media, ImGui::GetCursorPosY()) + s(26));
   ImGui::Dummy({0, 0});
 
   // A runtime that stopped with an error explains itself; the log stays one
@@ -1484,7 +1944,7 @@ void App::draw_game_page() {
   }
   if (auto r = running_.find(g.id);
       r != running_.end() && r->second.exit && (*r->second.exit != 0 || !r->second.failure.empty())) {
-    begin_card("stopped", ImGui::GetContentRegionAvail().x, {22, 18}, color::alpha(color::danger, 0.12f));
+    begin_card("stopped", avail, {22, 18}, color::alpha(color::danger, 0.12f));
     float right = ImGui::GetWindowContentRegionMax().x;
     float y = ImGui::GetCursorPosY();
     // i18n: Heading of the card shown after a game stopped; {0} is the game's name.
@@ -1520,72 +1980,301 @@ void App::draw_game_page() {
     if (open) {
       gap(10);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, color::alpha(color::bg, 0.85f));
+      ImGui::PushStyleColor(ImGuiCol_Border, color::stroke);
       ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(14), s(10)});
-      ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, s(8));
-      ImGui::BeginChild("Log", {0, s(220)}, ImGuiChildFlags_AlwaysUseWindowPadding);
+      ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, s(10));
+      ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, std::max(1.f, std::round(s(1))));
+      ImGui::BeginChild("Log", {0, s(220)}, ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders,
+                        ImGuiWindowFlags_NoScrollWithMouse);
+      smooth_scroll();
       text(fonts().regular, kSmall, color::text2, r->second.tail);
       if (ImGui::IsWindowAppearing()) ImGui::SetScrollHereY(1.0f);
       ImGui::EndChild();
-      ImGui::PopStyleVar(2);
-      ImGui::PopStyleColor();
+      ImGui::PopStyleVar(3);
+      ImGui::PopStyleColor(2);
     }
     end_card();
     gap(22);
   }
 
-  // Tabs: About, and Add-ons when the game has any.
+  // Tabs: About, and Add-ons when the game has any. They and their content span
+  // the cover's width, under it.
+  const float section_w = stacked ? avail : media_w;
   bool checking_addons = addons_pending_.contains(g.id) || details_pending_.contains(g.id);
   // Add-ons belong to the game's own install, not a pinned version.
   auto addon_list = meta::version_binary(g.id).empty() ? addons(g.id) : std::vector<meta::Addon>{};
   bool has_addons = !addon_list.empty() || checking_addons;
   // i18n: Game page tab; {0} is how many add-ons the game has.
   std::string addon_tab = addon_list.empty() ? std::string(tr("Add-ons")) : trf("Add-ons  {0}", addon_list.size());
-  // About, Add-ons when the game has any, and once it is installed Controls and
-  // its own Settings, which override Settings for it.
+  // About, Add-ons when the game has any, and once it is installed Mods, Controls,
+  // and its own Settings, which override global Settings for it.
+  // Track the selected tab by semantic identity so async Add-ons arrival/removal
+  // never shifts the user onto a different tab.
   const bool has_settings = partial != nullptr;
+  const bool has_changelog = digits(store_id_of(g.id), 5);
   // i18n: Game page tabs.
   std::vector<const char*> tab_items{tr("About")};
-  if (has_addons) tab_items.push_back(addon_tab.c_str());
+  std::vector<GameTab> tab_kinds{GameTab::about};
+  if (has_changelog) {
+    // i18n: Game page tab showing Meta Store developer posts and patch notes.
+    tab_items.push_back(tr("Changelog"));
+    tab_kinds.push_back(GameTab::changelog);
+  }
+  if (has_addons) {
+    tab_items.push_back(addon_tab.c_str());
+    tab_kinds.push_back(GameTab::addons);
+  }
   if (has_settings) {
     // Each applies to Venture's runtime (host_features.h).
-    if (shows(Feature::game_mods)) tab_items.push_back(tr("Mods"));
-    if (shows(Feature::controls)) tab_items.push_back(tr("Controls"));
-    if (shows(Feature::game_settings)) tab_items.push_back(tr("Settings"));
+    if (shows(Feature::game_mods)) {
+      tab_items.push_back(tr("Mods"));
+      tab_kinds.push_back(GameTab::mods);
+    }
+    if (shows(Feature::controls)) {
+      tab_items.push_back(tr("Controls"));
+      tab_kinds.push_back(GameTab::controls);
+    }
+    if (shows(Feature::game_settings)) {
+      tab_items.push_back(tr("Settings"));
+      tab_kinds.push_back(GameTab::settings);
+    }
   }
-  // --smoke-view game-controls* and game-settings* keep those tabs open for
-  // screenshots (by name: the Add-ons tab can come and go while it is checked).
-  const char* smoke_tab = options_.smoke_view.starts_with("game-controls")   ? tr("Controls")
-                          : options_.smoke_view.starts_with("game-settings") ? tr("Settings")
-                          : options_.smoke_view.starts_with("game-mods")     ? tr("Mods")
-                                                                             : nullptr;
-  if (smoke_tab && has_settings) {
-    static bool scrolled = false;
-    if (!std::exchange(scrolled, true)) ImGui::SetScrollHereY(0.0f);
-    for (int i = 0; i < int(tab_items.size()); ++i)
-      if (std::string_view(tab_items[size_t(i)]) == smoke_tab) game_tab_ = i;
+  if (last_tab_game_ != g.id) {
+    last_tab_game_ = g.id;
+    last_game_tab_ = game_tab_;
+    tab_transition_start_ = -10.0;
+    game_tab_floor_h_ = 0.f;
   }
-  if (game_tab_ >= int(tab_items.size())) game_tab_ = 0;
+  // --smoke-view game-controls*, game-settings*, game-mods*, and game-changelog
+  // keep those tabs open for screenshots (by name: Add-ons can come and go).
+  {
+    std::optional<GameTab> smoke_tab;
+    if (options_.smoke_view.starts_with("game-controls")) smoke_tab = GameTab::controls;
+    else if (options_.smoke_view.starts_with("game-settings")) smoke_tab = GameTab::settings;
+    else if (options_.smoke_view.starts_with("game-mods")) smoke_tab = GameTab::mods;
+    else if (options_.smoke_view.starts_with("game-changelog")) smoke_tab = GameTab::changelog;
+    if (smoke_tab && std::ranges::contains(tab_kinds, *smoke_tab)) {
+      // The first frames have no page height to scroll in yet, so this repeats
+      // for a while; an -end view scrolls to the bottom instead.
+      static int scroll_frames = 0;
+      if (*smoke_tab != GameTab::changelog && scroll_frames++ < 60) {
+        if (options_.smoke_view.ends_with("-end")) ImGui::SetScrollY(ImGui::GetScrollMaxY());
+        else ImGui::SetScrollHereY(0.0f);
+      }
+      game_tab_ = *smoke_tab;
+    }
+  }
+  int tab_index = 0;
+  if (auto found = std::ranges::find(tab_kinds, game_tab_); found != tab_kinds.end())
+    tab_index = int(found - tab_kinds.begin());
+  else
+    game_tab_ = GameTab::about;
+
+  const int prev_index = tab_index;
+  const float tabs_y = ImGui::GetCursorPosY();
   if (tab_items.size() > 1) {
-    tabs("game-tabs", tab_items.data(), int(tab_items.size()), &game_tab_, avail);
+    // A full-width tab (Controls) takes the bar's rule across with it.
+    tabs("game-tabs", tab_items.data(), int(tab_items.size()), &tab_index,
+         game_tab_ == GameTab::controls ? avail : section_w);
     gap(20);
   } else {
     text(fonts().semibold, kTitle, color::text, tr("About"), false);
     gap(8);
   }
-  float body_w = std::min(ImGui::GetContentRegionAvail().x, avail);
-  const std::string_view tab = tab_items[game_tab_];
-  if (tab == tr("Mods"))
-    draw_game_mods(g, std::min(body_w, s(kPageWidth)));
-  else if (tab == tr("Controls"))
-    draw_game_controls(g, std::min(body_w, s(1180)));
-  else if (tab == tr("Settings"))
-    draw_game_settings(g, std::min(body_w, s(kPageWidth)));
-  else if (game_tab_ == 1 && has_addons)
-    draw_addons(g, std::min(body_w, s(980)));
-  else
-    draw_about(g, body_w);
+  const float tab_body_top = ImGui::GetCursorPosY();
+  const float tab_body_screen_y = ImGui::GetCursorScreenPos().y;
+  const float keep_scroll_h =
+      std::max(0.f, ImGui::GetScrollY() + ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - tab_body_top);
+  if (tab_index != prev_index && tab_index >= 0 && tab_index < int(tab_kinds.size())) {
+    tab_transition_dir_ = tab_index > prev_index ? 1.f : -1.f;
+    tab_transition_start_ = options_.screenshot.empty() ? wall_time() : -10.0;
+    game_tab_ = tab_kinds[size_t(tab_index)];
+    last_game_tab_ = game_tab_;
+    // Preserve scroll position across tab switches while scrolled down so the
+    // tab bar stays pinned directly under the user's cursor.
+    if (ImGui::GetScrollY() > 1.f) game_tab_floor_h_ = std::max(game_tab_floor_h_, keep_scroll_h);
+  } else {
+    // Release any temporary scroll floor cleanly as soon as the user scrolls up.
+    game_tab_floor_h_ = std::min(game_tab_floor_h_, ImGui::GetScrollY() > 1.f ? keep_scroll_h : 0.f);
+  }
+
+  float tab_eased = 1.f;
+  if (tab_transition_start_ >= 0.0) {
+    const float raw = float((wall_time() - tab_transition_start_) / 0.135);
+    if (raw < 1.f) {
+      tab_eased = ease_out(raw);
+      request_motion();
+    } else {
+      tab_transition_start_ = -10.0;
+    }
+  }
+  const float tab_shift = tab_eased < 0.999f ? std::round((1.f - tab_eased) * tab_transition_dir_ * s(10)) : 0.f;
+  if (tab_shift != 0.f) ImGui::Indent(tab_shift);
+
+  const float body_w = section_w;
+  switch (game_tab_) {
+    case GameTab::changelog: draw_game_changelog(g, std::min(body_w, s(980))); break;
+    case GameTab::mods: draw_game_mods(g, std::min(body_w, s(kPageWidth))); break;
+    // Controls keep the page's full width: the bindings and the controller picture need it.
+    case GameTab::controls: draw_game_controls(g, std::min(avail, s(1180))); break;
+    case GameTab::settings: draw_game_settings(g, body_w); break;
+    case GameTab::addons: draw_addons(g, std::min(body_w, s(980))); break;
+    // About's details sit in the right column, under the info card.
+    case GameTab::about: {
+      // The details' heading shares the tab labels' baseline (tabs(): 44 high,
+      // labels centred above the 3 px selection bar).
+      float side_y = -1;
+      if (tab_items.size() > 1) {
+        ImFont* f = fonts().semibold;
+        const float label_base = baseline(f, kBody, text_y(f, kBody, 0, s(44) - s(3)));
+        side_y = tabs_y + label_base - baseline(f, kHeading, 0);
+      }
+      draw_about(g, body_w, stacked ? 0.f : media_w + s(24), card_w, side_y);
+      break;
+    }
+  }
+  if (tab_shift != 0.f) ImGui::Unindent(tab_shift);
+  const float body_drawn_h = ImGui::GetCursorPosY() - tab_body_top;
+  if (body_drawn_h < game_tab_floor_h_) ImGui::Dummy({0, game_tab_floor_h_ - body_drawn_h});
   gap(30);
   if (pad > 0) ImGui::Unindent(pad);
+
+  if (tab_eased < 0.995f && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+    const float top_clip = std::max(origin.y, tab_body_screen_y);
+    const ImVec2 veil_min{origin.x, top_clip};
+    const ImVec2 veil_max{origin.x + win_w, origin.y + ImGui::GetWindowHeight()};
+    if (veil_max.y > veil_min.y) {
+      ImDrawList* fdl = ImGui::GetForegroundDrawList();
+      fdl->PushClipRect(veil_min, veil_max, true);
+      fdl->AddRectFilled(veil_min, veil_max, color::alpha(color::bg, (1.f - tab_eased) * 0.85f));
+      fdl->PopClipRect();
+    }
+  }
+}
+
+// Public Meta Store developer posts (changelogs & update announcements) for a game.
+void App::draw_game_changelog(const meta::Game& g, float width) {
+  const std::string store_id = store_id_of(g.id);
+  if (!digits(store_id, 5)) return;
+  if (!options_.offline && !dev_posts_.contains(store_id) && !dev_posts_error_.contains(store_id))
+    request_developer_posts(g.id);
+
+  const bool loading = dev_posts_pending_.contains(store_id);
+  const auto it = dev_posts_.find(store_id);
+  const auto err = dev_posts_error_.find(store_id);
+  ImFont* rf = fonts().regular;
+  ImFont* sf = fonts().semibold;
+
+  const float top = ImGui::GetCursorPosY();
+  const float left_x = ImGui::GetCursorPosX();
+  std::string summary;
+  if (loading)
+    // i18n: Summary line on a game's Changelog tab while fetching Meta Store developer posts.
+    summary = tr("Loading developer posts\xE2\x80\xA6");
+  else if (it != dev_posts_.end() && !it->second.empty())
+    // i18n: Summary line on a game's Changelog tab; {0} is how many developer posts were found.
+    summary = trn("{0} developer post", "{0} developer posts", it->second.size());
+  else if (options_.offline)
+    // i18n: Summary line on a game's Changelog tab in offline mode.
+    summary = tr("Unavailable in offline mode");
+  else
+    // i18n: Summary line on a game's Changelog tab when no posts were published.
+    summary = tr("No developer posts on Meta Store");
+
+  {
+    ImVec2 sp = ImGui::GetCursorScreenPos();
+    draw_text(ImGui::GetWindowDrawList(), rf, kBody, {std::round(sp.x), text_y(rf, kBody, sp.y, s(36))}, color::text2,
+              summary);
+  }
+  const float right = left_x + width;
+  const std::string store_url = "https://www.meta.com/experiences/" + store_id + "/";
+  if (loading) {
+    ImGui::SetCursorPos({right - s(26), top + s(10)});
+    spinner(8, color::text3);
+  } else {
+    ImGui::SetCursorPos({right - s(36), top});
+    if (icon_button("refresh-changelog", icons::refresh, tr("Refresh"), 36, !options_.offline, true))
+      request_developer_posts(g.id, true);
+    // i18n: Button on a game's Changelog tab that opens the game's Meta Store page in a browser.
+    const std::string store_btn = std::string(tr("Meta Store")) + "##changelog-store";
+    const float bw = button_width(tr("Meta Store"), icons::globe);
+    ImGui::SetCursorPos({right - s(36) - s(10) - bw, top});
+    if (button(store_btn.c_str(), icons::globe, Tone::secondary, {bw, s(36)}))
+      action([store_url] { open_url(store_url); });
+  }
+  ImGui::SetCursorPos({left_x, top + s(48)});
+
+  if (loading && (it == dev_posts_.end() || it->second.empty())) return;
+  if (err != dev_posts_error_.end() && (it == dev_posts_.end() || it->second.empty())) {
+    begin_card("changelog-error", width);
+    text(rf, kBody, color::warning, err->second);
+    gap(12);
+    if (button((std::string(tr("Try again")) + "##changelog-retry").c_str(), icons::refresh, Tone::secondary,
+               {0, s(36)}, !options_.offline))
+      request_developer_posts(g.id, true);
+    end_card();
+    return;
+  }
+  if (it == dev_posts_.end() || it->second.empty()) {
+    begin_card("changelog-empty", width);
+    // i18n: Shown on a game's Changelog tab when Meta Store lists no developer posts.
+    text(rf, kBody, color::text2,
+         options_.offline
+             ? tr("Connect to the internet to load developer posts and patch notes from Meta Store.")
+             : tr("The developer has not published any update posts on the Meta Store for this title yet."));
+    end_card();
+    return;
+  }
+
+  for (size_t i = 0; i < it->second.size(); ++i) {
+    const auto& post = it->second[i];
+    ImGui::PushID(post.id.c_str());
+    begin_card("post", width, {24, 20});
+    const float inner = ImGui::GetContentRegionAvail().x;
+    const float header_y = ImGui::GetCursorPosY();
+    const float open_w = button_width(tr("Open post"), icons::globe);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(s(140), inner - open_w - s(16)));
+    text(sf, kHeading, color::text, post.title);
+    ImGui::PopTextWrapPos();
+    const float after_title_y = ImGui::GetCursorPosY();
+    std::string meta_line = format_date(post.publish_time);
+    if (!post.author.empty()) meta_line = meta_line.empty() ? post.author : post.author + "  \xC2\xB7  " + meta_line;
+    if (!meta_line.empty()) text(rf, kSmall, color::text3, meta_line, false);
+    const float after_meta_y = ImGui::GetCursorPosY();
+    ImGui::SetCursorPos({ImGui::GetWindowContentRegionMax().x - open_w, header_y});
+    // i18n: Button on a changelog post card that opens the developer post on meta.com.
+    if (button((std::string(tr("Open post")) + "##open").c_str(), icons::globe, Tone::ghost, {open_w, s(34)}))
+      action([url = post.url()] { open_url(url); });
+    ImGui::SetCursorPosY(std::max(after_meta_y, std::max(after_title_y, header_y + s(38))));
+    if (!post.body_markdown.empty()) {
+      gap(10);
+      divider();
+      gap(14);
+      constexpr size_t kPreviewLimit = 1400;
+      const bool long_post = post.body_markdown.size() > kPreviewLimit;
+      const bool expanded = i == 0 || !long_post || expanded_posts_.contains(post.id);
+      if (expanded) {
+        description(post.body_markdown, inner);
+        if (long_post && i > 0) {
+          gap(8);
+          // i18n: Link collapsing a long developer post on the Changelog tab.
+          if (link((std::string(tr("Show less")) + "##post").c_str(), color::accent_text)) expanded_posts_.erase(post.id);
+        }
+      } else {
+        size_t cut = post.body_markdown.rfind('\n', kPreviewLimit);
+        if (cut == std::string::npos || cut < 400) cut = post.body_markdown.rfind(' ', kPreviewLimit);
+        if (cut == std::string::npos || cut < 400) cut = kPreviewLimit;
+        while (cut > 0 && (static_cast<unsigned char>(post.body_markdown[cut]) & 0xC0) == 0x80) --cut;
+        description(post.body_markdown.substr(0, cut) + "\xE2\x80\xA6", inner);
+        gap(8);
+        // i18n: Link expanding a long developer post on the Changelog tab.
+        if (link((std::string(tr("Read full post")) + "##post").c_str(), color::accent_text)) expanded_posts_.insert(post.id);
+      }
+    }
+    end_card();
+    if (i + 1 < it->second.size()) gap(14);
+    ImGui::PopID();
+  }
 }
 
 // A game's Mods tab (common/library/mods.h): its mod loader, its installed mods
@@ -1598,7 +2287,7 @@ void App::draw_game_mods(const meta::Game& g, float width) {
   const auto package = install->plan.package;
   const auto folder = mods_folder(*install);
   auto& v = mods_view_;
-  const double now = ImGui::GetTime();
+  const double now = wall_time();
   if (v.game != g.id || v.generation != mods_generation_ || now - v.read_at > 3) {
     v = {.game = g.id, .generation = mods_generation_, .read_at = now};
     try {
@@ -1724,6 +2413,7 @@ void App::draw_game_mods(const meta::Game& g, float width) {
     } else {
       status = mods::loader_name(*v.apk_loader);
     }
+    const bool can_pin = meta::version_binary(g.id).empty();
     row("loader", tr("Mod loader"), status, tone, restore_w, [&](Right& r) {
       if (!v.original_apk) return;
       ImGui::SetCursorScreenPos(r.next(restore_w, s(kControlH)));
@@ -1731,9 +2421,23 @@ void App::draw_game_mods(const meta::Game& g, float width) {
         action([&] { restore_original_apk(g.id); });
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         tooltip(tr("Puts back the APK this game had before a patched one replaced it. Saves and settings stay."));
-    }, true, v.apk_loader ? std::string_view() : std::string_view(tr("Patch the APK with a mod patcher (QuestPatcher or "
-                                                                     "ModsBeforeFriday), then drop the patched APK here: "
-                                                                     "its saves and settings stay.")));
+    }, !can_pin, v.apk_loader ? std::string_view() : std::string_view(tr("Patch the APK with a mod patcher (QuestPatcher or "
+                                                                         "ModsBeforeFriday), then drop the patched APK here: "
+                                                                         "its saves and settings stay.")));
+    if (can_pin) {
+      bool pin_on = update_pinned(g.id);
+      const bool newer = newer_build_available(g.id);
+      // i18n: Subtitle under "Pin current version" on a game's Mods tab.
+      const std::string pin_sub =
+          pin_on && newer ? tr("Pinned \xC2\xB7 a newer version is available on Meta Store")
+          : pin_on        ? tr("Updates are held so installed mods stay compatible")
+                          : tr("Hold game updates to avoid breaking installed mods");
+      row("pin-updates", tr("Pin current version"), pin_sub, pin_on && newer ? color::accent_text : color::text3,
+          toggle_w, [&](Right& r) {
+            ImGui::SetCursorScreenPos(r.next(toggle_w, toggle_h));
+            if (toggle("pin-updates-toggle", &pin_on)) action([&, pin_on] { set_update_pinned(g.id, pin_on); });
+          }, true);
+    }
   });
 
   if (!v.mods.empty())
@@ -1815,18 +2519,23 @@ void App::draw_game_mods(const meta::Game& g, float width) {
 }
 
 // Description plus the store's "Additional details" list.
-void App::draw_about(const meta::Game& g, float width) {
+void App::draw_about(const meta::Game& g, float width, float side_x, float side_column_w, float side_y) {
   const auto* local = installed(g.id);
   auto detail = details_.find(g.id);
-  bool two = width >= s(960);
-  float side_w = two ? std::min(s(380), width * 0.36f) : width;
-  float main_w = two ? width - side_w - s(40) : width;
+  // With a right column (side_x from the description's left), the details
+  // go there; otherwise under the description.
+  const bool two = side_x > 0;
+  const float side_w = two ? side_column_w : width;
+  const ImVec2 start = ImGui::GetCursorPos();
   ImGui::BeginGroup();
-  description(g.description.empty() ? std::string(tr("A Quest game from your Meta library.")) : g.description, std::min(main_w, s(760)));
+  description(g.description.empty() ? std::string(tr("A Quest game from your Meta library.")) : g.description, width);
   ImGui::EndGroup();
-  if (two) ImGui::SameLine(0, s(40));
+  const float description_end = ImGui::GetCursorPosY();
+  if (two) ImGui::SetCursorPos({start.x + side_x, side_y >= 0 ? side_y : start.y});
   else gap(26);
   ImGui::BeginGroup();
+  // --smoke-view game-about-details scrolls the list into view for screenshots.
+  if (static int frames = 0; options_.smoke_view == "game-about-details" && frames++ < 60) ImGui::SetScrollHereY(0.3f);
   // i18n: Heading of the store details beside a game's description.
   heading(tr("Additional details"));
   gap(10);
@@ -1857,8 +2566,9 @@ void App::draw_about(const meta::Game& g, float width) {
     ImVec2 vs = measure(fonts().regular, kBody, rows[i].second, wrap);
     float h = std::round(vs.y + s(24));
     draw_text(dl, fonts().regular, kBody, {std::round(p.x), std::round(y + s(12))}, color::text2, rows[i].first);
-    draw_text(dl, fonts().regular, kBody, {std::round(p.x + key_w), std::round(y + s(12))}, color::text, rows[i].second,
-              wrap);
+    // Values sit flush right, as in the info card beside the cover.
+    draw_text(dl, fonts().regular, kBody, {std::round(p.x + side_w - vs.x), std::round(y + s(12))}, color::text,
+              rows[i].second, wrap);
     y += h;
     if (i + 1 < rows.size()) hline(dl, p.x, p.x + side_w, y);
   }
@@ -1879,6 +2589,10 @@ void App::draw_about(const meta::Game& g, float width) {
     if (button((std::string(tr("Try again")) + "##details").c_str(), icons::refresh, Tone::secondary, {0, s(34)})) select(g.id);
   }
   ImGui::EndGroup();
+  if (two) {
+    ImGui::SetCursorPos({start.x, std::max(description_end, ImGui::GetCursorPosY())});
+    ImGui::Dummy({0, 0});
+  }
 }
 
 // "Playing as" / "Owned by" pill. With several owning accounts it opens a
@@ -2157,8 +2871,11 @@ void App::draw_downloads() {
     float h = s(j.error.empty() ? 96 : 116);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float thumb_h = std::round(s(63)), thumb_w = std::round(s(112));
-    ImGui::SetCursorScreenPos({p.x, std::round(p.y + (h - thumb_h) * 0.5f)});
+    const ImVec2 thumb_p{p.x, std::round(p.y + (h - thumb_h) * 0.5f)};
+    ImGui::SetCursorScreenPos(thumb_p);
     art(j.app_id, {thumb_w, thumb_h}, s(8));
+    dl->AddRect(thumb_p, {thumb_p.x + thumb_w, thumb_p.y + thumb_h}, color::stroke, s(8), 0,
+                std::max(1.f, std::round(s(1))));
     float x = std::round(p.x + thumb_w + s(18));
     // Title, state and progress stack centered on the thumbnail.
     float mid = std::round(p.y + h * 0.5f) - (j.error.empty() ? 0 : s(10));
@@ -2222,8 +2939,10 @@ void App::draw_downloads() {
 // Changes apply as they are made; text fields save when editing ends.
 void App::draw_settings() {
   page_title(tr("Settings"));
-  gap(kAfterHeader);
-  float w = std::min(ImGui::GetContentRegionAvail().x, s(kPageWidth));
+  // Less than other pages: the first section's heading brings space of its own.
+  gap(kAfterHeader * 0.5f);
+  // Settings use the page's full width.
+  float w = ImGui::GetContentRegionAvail().x;
   auto input = [&](const char* id, std::string* value, const char* hint) {
     return [=, this] {
       if (text_field(id, hint, value, std::min(s(380), w * 0.48f)).committed) action([&] { save_settings(); });
@@ -2329,13 +3048,17 @@ void App::draw_settings() {
   if (shows(Feature::steam) && steam_pending_ && settings_.add_games_to_steam) {
     divider();
     float bw = row_button_w(steam_restart_ ? tr("Waiting for Steam to close") : tr("Restart Steam"));
-    // i18n: Settings row; {0} is how many games.
-    setting_row(trf("{0} games are waiting for Steam", steam_games_), "Steam adds them the next time it starts.", bw,
-                s(38), [&] {
-                  if (button(steam_restart_ ? tr("Waiting for Steam to close") : tr("Restart Steam"), 0, Tone::secondary,
-                             {bw, s(38)}, !steam_restart_))
-                    restart_steam();
-                });
+    const std::string steam_row_label =
+        steam_pending_games_ > 0
+            // i18n: Settings row; {0} is how many games are waiting to sync to Steam.
+            ? trn("{0} game is waiting for Steam", "{0} games are waiting for Steam", steam_pending_games_)
+            // i18n: Settings row when removed shortcuts are waiting for Steam to restart.
+            : std::string(tr("Steam shortcuts are waiting for Steam"));
+    setting_row(steam_row_label, "Steam adds them the next time it starts.", bw, s(38), [&] {
+      if (button(steam_restart_ ? tr("Waiting for Steam to close") : tr("Restart Steam"), 0, Tone::secondary,
+                 {bw, s(38)}, !steam_restart_))
+        restart_steam();
+    });
   }
   ImGui::Dummy({0, 0});  // the last row keeps its bottom padding
   end_card();
@@ -2365,7 +3088,7 @@ void App::draw_settings() {
   if (shows(Feature::vr_runtime)) {
     // The OpenXR runtime games run on: the system's active one, or one the player
     // picks (a headset on SteamVR while another runtime is active, #161).
-    if (const double now = ImGui::GetTime(); now - xr_runtimes_checked_ >= 3) {
+    if (const double now = wall_time(); now - xr_runtimes_checked_ >= 3) {
       xr_runtimes_checked_ = now;
       xr_runtimes_ = openxr_layers::installed_runtimes();
       // --smoke-view settings-runtime-xr: two runtimes for screenshots, the list open.
@@ -2818,7 +3541,7 @@ bool number_field(const char* id, int* value, int low, int high, float width, st
 
 const library::HostDisplay* App::host_display() {
   // The runtime rewrites the file while a game starts; a glance every 2 s is plenty.
-  const double now = ImGui::GetTime();
+  const double now = wall_time();
   if (now - host_display_checked_ >= 2) {
     host_display_checked_ = now;
     std::error_code ec;
@@ -3009,6 +3732,37 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
     }
   });
   divider();
+  // How strongly the chosen mode foveates (runtime VENTURE_FOVEATION_FIXED_LEVEL
+  // and _DYNAMIC_LEVEL): Fixed and Dynamic keep their own strength, so the row
+  // edits the one the mode in effect uses (a game following the global mode
+  // edits that mode's). --smoke-view display-foveation-strength opens its list once.
+  const std::string& fov_mode = per_game && d.foveation.empty() ? settings_.display.foveation : d.foveation;
+  if (fov_mode != "off") {
+    std::string& level = fov_mode == "fixed" ? d.foveation_fixed_level : d.foveation_dynamic_level;
+    static bool smoke_strength = options_.smoke_view == "display-foveation-strength";
+    // i18n: Settings row under "Foveated rendering": how much resolution the edges of the view lose.
+    setting_row(tr("Foveation strength"), "", dw, s(38), [&] {
+      if (std::exchange(smoke_strength, false)) {
+        ImGui::PushID("foveation-level");
+        ImGui::OpenPopup("##menu");
+        ImGui::PopID();
+      }
+      std::vector<std::string> ids{"low", "medium", "high"};
+      // i18n: Choices for "Foveation strength".
+      std::vector<std::string> names{tr("Low"), tr("Medium"), tr("High")};
+      if (per_game) {
+        ids.insert(ids.begin(), "");
+        names.insert(names.begin(), tr("Use global setting"));
+      }
+      const auto items = pointers(names);
+      int choice = index(ids, level);
+      if (dropdown("foveation-level", "", items.data(), int(items.size()), &choice, dw)) {
+        level = ids[choice];
+        changed = true;
+      }
+    });
+    divider();
+  }
   setting_row(tr("Frame rate"), "", dw, s(38), [&] {
     if (std::exchange(smoke_rates, false)) {
       ImGui::PushID("rate");
@@ -3169,6 +3923,7 @@ void App::draw_game_settings(const meta::Game& g, float width) {
   draw_display_rows(it->second, true, "game");
   ImGui::Dummy({0, 0});  // the last row keeps its bottom padding
   end_card();
+  gap(20);
   heading(tr("Runtime"));
   begin_card("game-runtime", width, {22, 2});
   draw_game_runtime_rows(g.id);
@@ -3526,10 +4281,15 @@ void App::draw_account() {
       ImGui::EndDisabled();
       bool hov = enabled && ImGui::IsItemHovered();
       if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      float t = anim("add-account-hov", hov ? 1.f : 0.f, 22);
       ImDrawList* dl = ImGui::GetWindowDrawList();
+      if (t > 0.01f)
+        dl->AddRectFilled({p.x - s(8), p.y + s(6)}, {p.x + row_w + s(8), p.y + row_h - s(6)},
+                          color::alpha(color::surface_hi, 0.7f * t), s(10));
       float r = s(22);
       ImVec2 c{p.x + r + s(3), p.y + row_h * 0.5f};
-      dl->AddCircleFilled(c, r, hov ? color::surface_top : color::surface_hi, 48);
+      dl->AddCircleFilled(c, r, color::mix(color::surface_hi, color::surface_top, t), 48);
+      dl->AddCircle(c, r, color::mix(color::stroke, color::stroke_hi, t), 48, std::max(1.f, std::round(s(1))));
       draw_glyph(dl, icons::add, kBody, c, enabled ? color::text : color::text3);
       std::string label = signing_in_ ? tr("Waiting for Meta\xE2\x80\xA6") : tr("Add account");
       draw_text(dl, sf, kBody, {std::round(p.x + r * 2 + s(22)), text_y(sf, kBody, p.y, row_h)},
@@ -4829,12 +5589,19 @@ void App::draw_headset_check() {
     dialog_text(tr("Headset check"), tr("What this headset offers and how each installed game runs on it."));
     gap(16);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, color::surface_hi);
-    ImGui::BeginChild("headset-check-text", {g_dialog_w, s(360)}, ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PushStyleColor(ImGuiCol_Border, color::stroke);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, s(10));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, std::max(1.f, std::round(s(1))));
+    ImGui::BeginChild("headset-check-text", {g_dialog_w, s(360)},
+                      ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_NoScrollWithMouse);
+    smooth_scroll();
     ImGui::PushTextWrapPos(0);
     if (headset_check_) text(fonts().regular, kBody, color::text, *headset_check_);
     ImGui::PopTextWrapPos();
     ImGui::EndChild();
-    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
     const int clicked =
         dialog_footer({{tr("Done")}, {headset_check_copied_ ? tr("Copied") : tr("Copy"), Tone::primary, bool(headset_check_)}});
     if (clicked == 0) {
@@ -5270,6 +6037,7 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
   const ImVec2 size{width, s(38)};
   ImGui::InvisibleButton("##pill", size);
   const bool hovered = ImGui::IsItemHovered(), open = ImGui::IsPopupOpen("##list");
+  if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
   if (ImGui::IsItemClicked()) {
     controls_search_.clear();
     ImGui::OpenPopup("##list");
@@ -5281,9 +6049,13 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
       ImGui::OpenPopup("##list");
     }
   }
+  const float ht = anim("##picker-hov", hovered ? 1.f : 0.f, 22);
+  const float ot = anim("##picker-open", open ? 1.f : 0.f, 20);
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  dl->AddRectFilled(p, {p.x + size.x, p.y + size.y}, hovered || open ? color::surface_top : color::surface_hi,
-                    size.y * 0.5f);
+  dl->AddRectFilled(p, {p.x + size.x, p.y + size.y},
+                    color::mix(color::surface_hi, color::surface_top, std::max(ht, ot)), size.y * 0.5f);
+  if (ot > 0.01f)
+    dl->AddRect(p, {p.x + size.x, p.y + size.y}, color::alpha(color::selected, 0.55f * ot), size.y * 0.5f, 0, s(1.5f));
   auto tag_of = [&](int i) -> std::pair<std::string_view, ImU32> {
     // i18n: Tags beside a controller in the controller list.
     if (i == controls_connected_) return {tr("Connected"), color::positive};
@@ -5294,7 +6066,8 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
   const auto name = ellipsize(fonts().semibold, kSmall + 1, kProfiles[e.profile].name, width - s(56));
   draw_text(dl, fonts().semibold, kSmall + 1, {std::round(p.x + s(16)), text_y(fonts().semibold, kSmall + 1, p.y, size.y)},
             color::text, name);
-  draw_glyph(dl, icons::chevron_down, kLabel, {p.x + size.x - s(20), p.y + size.y * 0.5f}, color::text2);
+  draw_glyph(dl, open ? icons::chevron_up : icons::chevron_down, kLabel, {p.x + size.x - s(20), p.y + size.y * 0.5f},
+             color::mix(color::text2, color::text, std::max(ht, ot)));
 
   const float list_w = std::max(width, s(320));
   ImGui::SetNextWindowPos({p.x + width - list_w, p.y + size.y + s(6)});
@@ -5308,7 +6081,8 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
     int shown = 0, matches = 0;
     for (const auto& profile : kProfiles) matches += profile_matches(profile, controls_search_);
     ImGui::BeginChild("##rows", {0, std::min(s(40) * float(std::max(matches, 1)), s(360))}, 0,
-                      ImGuiWindowFlags_NoBackground);
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+    smooth_scroll();
     for (int i = 0; i < int(std::size(kProfiles)); ++i) {
       if (!profile_matches(kProfiles[i], controls_search_)) continue;
       ++shown;
@@ -5341,7 +6115,7 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
 // The controller the runtime reported (the runtime writes <data>/controllers.json
 // when a game's controller changes): Connected while that game runs, else Last used.
 void App::read_controller_report() {
-  const double now = ImGui::GetTime();
+  const double now = wall_time();
   if (now < controls_report_check_) return;
   controls_report_check_ = now + 1.0;
   if (options_.smoke_view.starts_with("controls") || options_.smoke_view.starts_with("game-controls")) {
@@ -5388,6 +6162,9 @@ void App::draw_controls() {
           (v == "controls-psvr2" && kProfiles[i].name == "PlayStation VR2 Sense") ||
           (v == "controls-vive" && kProfiles[i].name == "HTC Vive wand") ||
           (v == "controls-wmr" && kProfiles[i].name == "Windows Mixed Reality") ||
+          (v == "controls-neo3" && kProfiles[i].name == "Pico Neo 3") ||
+          (v == "controls-touchpro" && kProfiles[i].name == "Meta Quest Touch Pro") ||
+          (v == "controls-quest2" && kProfiles[i].name == "Meta Quest Touch") ||
           (v.starts_with("controls-pico") && kProfiles[i].name == "Pico 4") ||
           (v == "controls-turned-cosmos" && kProfiles[i].name == "HTC Vive Cosmos") ||
           (v.starts_with("controls-turned-index") && kProfiles[i].name == "Valve Index") ||
@@ -5537,17 +6314,20 @@ void App::export_controls(const fs::path& chosen, const std::string& game) {
 }
 
 // The picture of profile `p` for one hand: the user's installed render model,
-// else Venture's bundled picture of that controller, else the unbranded generic
-// controller (also while an installed model is still being drawn), never another
-// controller's picture.
+// else the WebXR model of that controller (downloaded when first shown), else the
+// unbranded generic controller, never another controller's picture. nullptr
+// while the one it shows is still being drawn (or downloaded).
 const art::Image* App::controller_image(const controls::Profile& p, int hand) {
   const char* side = hand ? "right" : "left";
+  const art::Store store{data_ / "components/controllers", data_ / "cache/controllers"};
+  const auto woken = [this] { wake(); };
   bool pending = false;
-  if (const art::Image* image =
-          art::installed_controller(p.render_model, p.art, side, data_ / "cache/controllers", [this] { wake(); }, &pending))
+  if (const art::Image* image = art::installed_controller(p.render_model, p.art, side, store, woken, &pending))
     return image;
-  if (const art::Image* image = p.art.empty() ? nullptr : art::controller(p.art, side)) return image;
-  return art::controller("generic", side);
+  if (pending) return nullptr;
+  if (!p.art.empty())
+    if (const art::Image* image = art::controller(p.art, side, store, woken, &pending); image || pending) return image;
+  return art::controller("generic", side, store, woken);
 }
 
 void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float w, const meta::Game* game) {
@@ -6079,7 +6859,8 @@ void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float 
             // i18n: Section of the menu button choices. In capitals.
             menu_section(tr("ONE BUTTON"));
             ImGui::BeginChild("##buttons", {0, std::min(s(40) * float(2 * n_inputs), s(240))}, 0,
-                              ImGuiWindowFlags_NoBackground);
+                              ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+            smooth_scroll();
             for (int c = 1; c <= 2 * n_inputs; ++c) {
               const auto choice = menu_choice(p, c);
               if (!is_button(choice)) continue;

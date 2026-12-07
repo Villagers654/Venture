@@ -45,10 +45,7 @@ public final class Native {
     private static native void nativeInit(Context context, String dataDir, String cacheDir, String apk, int sdk,
                                           String locales);
 
-    // Meta sign-in (SignInActivity and the oculus:// callback).
-    static native void signInEvent(int kind, String value);
-    static native boolean navigationAllowed(String url);
-    static native boolean frameAllowed(String url);
+    // Meta sign-in: the oculus:// address from the device's browser.
     static native boolean isCallback(String url);
     /** An oculus:// address from the device's browser, for a waiting manual sign-in. */
     static native void signInLink(String url);

@@ -25,10 +25,6 @@ SetCompressorDictSize 64
 !define APP "Venture"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Venture"
 !define APP_KEY "Software\Venture"
-; Microsoft Edge WebView2 Runtime (Evergreen) client id, used only to tell
-; the user that Meta sign-in needs it. Nothing is downloaded or installed.
-!define WEBVIEW2_CLIENT "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-!define WEBVIEW2_URL "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 
 Name "${APP}"
 OutFile "${OUTFILE}"
@@ -314,20 +310,6 @@ Function DesktopShortcut
   CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\venture.exe"
 FunctionEnd
 
-Function WebView2Notice
-  ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2_CLIENT}" "pv"
-  ${If} $0 == ""
-  ${OrIf} $0 == "0.0.0.0"
-    ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\${WEBVIEW2_CLIENT}" "pv"
-  ${EndIf}
-  ${If} $0 == ""
-  ${OrIf} $0 == "0.0.0.0"
-    MessageBox MB_ICONINFORMATION|MB_YESNO "Sign in with Meta needs the Microsoft Edge WebView2 Runtime, which this PC does not have yet. Everything else in Venture works without it.$\r$\n$\r$\nOpen Microsoft's download page now?" /SD IDNO IDNO done
-    ExecShell "open" "${WEBVIEW2_URL}"
-  done:
-  ${EndIf}
-FunctionEnd
-
 Section "Venture" SecMain
   SectionIn RO
   ; An update from Venture: the launcher that started it quits right after.
@@ -377,7 +359,6 @@ Section "Venture" SecMain
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" ${SIZE_KB}
-  Call WebView2Notice
   ${If} $Update == 1
     Exec '"$INSTDIR\venture.exe"'
   ${EndIf}

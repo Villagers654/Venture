@@ -1,3 +1,4 @@
+#include "xr/mirror_process.h"
 #include "xr/trial_timer.h"
 #include "xr/eye_scale.h"
 #include "xr/panel_window.h"
@@ -401,6 +402,9 @@ int main(int argc, char** argv) {
   // Venture foveates the game's own passes; the host's layer would foveate only
   // its copy (common/environment.h). Before any thread or loader (setenv).
   venture::environment::disable_host_foveation_layer();
+  // The desktop mirror's window process (xr/mirror_process.h): nothing else
+  // of the runtime starts in it.
+  if (argc == 3 && std::string_view(argv[1]) == "--desktop-mirror") return venture::xr::run_mirror_window(argv[2]);
   venture::platform::pre_reserve_low_memory();
   struct ProfileExit { ~ProfileExit() { venture::profile::stop(); } } profile_exit;
   try {

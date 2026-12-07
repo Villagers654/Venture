@@ -424,8 +424,34 @@ TEST_CASE("Steam sync while Steam runs asks for a restart only when its shortcut
   CHECK(renamed.reason == "Renamed: its shortcut is named Two");
   auto moved = sync(f.root, f.root / "moved/venture.exe", {}, games, [] { return true; });
   CHECK(moved.pending);
+  CHECK(moved.pending_games == 2);
   CHECK(moved.reason.starts_with("One: its shortcut starts \""));
   CHECK(moved.reason.find("moved") != std::string::npos);
+  // Steam rewrites shortcut keys in PascalCase ("AppName", "Exe", "Tags") and
+  // may alter path formatting (trailing slash on StartDir, unquoted paths).
+  // Already-registered games must not trigger a restart banner.
+  auto doc = read_vdf(paths::read(f.target));
+  for (auto &entry : doc.children[0].children) {
+    for (auto &field : entry.children) {
+      if (field.key == "appname") field.key = "AppName";
+      else if (field.key == "exe") field.key = "Exe";
+      else if (field.key == "tags") field.key = "Tags";
+      else if (field.key == "StartDir" && field.value.size() >= 3) {
+        // Insert a trailing separator inside the quotes (Steam client quirk).
+        field.value.insert(field.value.size() - 2, "/");
+      }
+    }
+  }
+  paths::atomic_write(f.target, write_vdf(doc));
+  auto rewritten = sync(f.root, exe, {}, games, [] { return true; });
+  CHECK_FALSE(rewritten.pending);
+  CHECK(rewritten.pending_games == 0);
+  CHECK(rewritten.reason.empty());
+  // Adding one new game beside two registered ones reports only 1 pending game.
+  auto one_new = sync(f.root, exe, {}, {games[0], games[1], {"com.example.three", "Three", ""}}, [] { return true; });
+  CHECK(one_new.pending);
+  CHECK(one_new.pending_games == 1);
+  CHECK(one_new.games == 3);
 }
 #ifndef _WIN32
 TEST_CASE("Steam shortcuts of an AppImage start the image file, not its mount") {

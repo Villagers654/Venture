@@ -115,7 +115,7 @@ assert report["venture.exe"][0] == os_imports + ["dwmapi.dll"], report
 
 # Dev-box-only DLLs are rejected even when present on the build machine.
 for name in ["VCRUNTIME140.dll", "MSVCP140.dll", "d3dcompiler_47.dll", "ucrtbased.dll",
-             "libc++.dll", "libunwind.dll", "mfplat.dll", "WebView2Loader.dll", "openxr_loader.dll"]:
+             "libc++.dll", "libunwind.dll", "mfplat.dll", "openxr_loader.dll"]:
     check({"venture.exe": pe(["kernel32.dll", name])}, {("venture.exe", name)})
 
 # Delay-loaded imports are audited too.

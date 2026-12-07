@@ -115,7 +115,12 @@ std::string_view evident_profile(std::string_view host_profile, std::string_view
     std::string_view model = render_model;
     if (model.ends_with("_left")) model.remove_suffix(5);
     else if (model.ends_with("_right")) model.remove_suffix(6);
-    if (model == p.render_model || render_model == p.render_model) return p.path;
+    for (std::string_view rest = p.render_model; !rest.empty();) {
+      const size_t end = std::min(rest.find(' '), rest.size());
+      const std::string_view candidate = rest.substr(0, end);
+      rest.remove_prefix(std::min(end + 1, rest.size()));
+      if (!candidate.empty() && (model == candidate || render_model == candidate)) return p.path;
+    }
   }
   return host_profile;
 }

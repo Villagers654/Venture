@@ -82,6 +82,21 @@ set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 set(SDL_TESTS OFF CACHE BOOL "" FORCE)
 set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+# Only what Venture calls: no SDL GPU API (nor the renderer built on it), camera,
+# haptic devices (gamepad rumble is the joystick's), power status, OpenVR
+# overlay or offscreen video, or disk audio. Virtual joysticks stay (the
+# runtime's gamepads use them); KMS video is for consoles without a desktop. On
+# Windows the launcher's renderer is Direct3D 11, then Direct3D 12, then
+# software; Direct3D 9, OpenGL and the Vulkan renderer never come first there
+# (SDL's Vulkan window support stays for the mirror).
+foreach(option GPU RENDER_GPU CAMERA DUMMYCAMERA HAPTIC POWER OPENVR OFFSCREEN DISKAUDIO KMSDRM)
+  set(SDL_${option} OFF CACHE BOOL "" FORCE)
+endforeach()
+if(WIN32)
+  foreach(option RENDER_D3D OPENGL OPENGLES RENDER_VULKAN)
+    set(SDL_${option} OFF CACHE BOOL "" FORCE)
+  endforeach()
+endif()
 # Wayland on Linux, with one exception: inside gamescope (SteamOS's game mode,
 # the Steam Frame) the launcher's window goes on gamescope's Xwayland, because
 # gamescope closes an app's windows (SteamVR's close on its panel) only by
@@ -163,13 +178,6 @@ if(VENTURE_BUILD_LAUNCHER)
     URL_HASH SHA256=e3a6189054f81e06a5fbadb0d5c5a4678018c6df6d37e17bd99a86f66c650a97
     SYSTEM EXCLUDE_FROM_ALL)
   FetchContent_MakeAvailable(webp)
-  if(WIN32)
-    FetchContent_Declare(webview2
-      URL https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3537.50/microsoft.web.webview2.1.0.3537.50.nupkg
-      URL_HASH SHA256=5ea526bbd728adda0da4d31219267e96460494a427e4894c4e09d9f320f4b9aa
-      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-    FetchContent_MakeAvailable(webview2)
-  endif()
 endif()
 
 # Shared by package assets and the libz HLE. Static, pinned upstream release.

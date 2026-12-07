@@ -37,6 +37,8 @@ DisplaySettings game_display_defaults() {
   d.match_resolution.clear();
   d.anisotropy.clear();
   d.foveation.clear();
+  d.foveation_fixed_level.clear();
+  d.foveation_dynamic_level.clear();
   d.overlay.clear();
   return d;
 }
@@ -64,6 +66,8 @@ DisplaySettings display_from_json(const Json &j, bool per_game) {
   // player chose it.
   if (!per_game && d.anisotropy == "16" && !j.contains("anisotropyChosen")) d.anisotropy = automatic_anisotropy();
   if (const auto f = str(j, "foveation"); f == "dynamic" || f == "fixed" || f == "off") d.foveation = f;
+  if (const auto l = str(j, "foveationFixedLevel"); valid_foveation_level(l)) d.foveation_fixed_level = l;
+  if (const auto l = str(j, "foveationDynamicLevel"); valid_foveation_level(l)) d.foveation_dynamic_level = l;
   if (const auto o = str(j, "overlay"); o == "on" || o == "off") d.overlay = o;
   // A game's texture compression; the global one is a top-level setting.
   if (const auto mode = str(j, "textureCompression");
@@ -95,6 +99,7 @@ Json display_to_json(const DisplaySettings &d) {
   Json j{{"resolution", d.resolution}, {"percent", d.percent}, {"frameRate", d.rate}, {"customFrameRate", d.custom_rate},
          {"mirror", d.mirror}, {"mirrorEye", d.mirror_eye}, {"mirrorFullscreen", d.mirror_fullscreen}, {"pcAudio", d.pc_audio},
          {"matchResolution", d.match_resolution}, {"anisotropy", d.anisotropy}, {"foveation", d.foveation},
+         {"foveationFixedLevel", d.foveation_fixed_level}, {"foveationDynamicLevel", d.foveation_dynamic_level},
          {"overlay", d.overlay}, {"mirrorChosen", true}, {"anisotropyChosen", true}};
   // Only a game's own choice; the global settings keep none here.
   if (!d.texture_compression.empty()) j["textureCompression"] = d.texture_compression;
@@ -132,6 +137,8 @@ DisplaySettings effective_display(const DisplaySettings &global, const DisplaySe
   if (!game->match_resolution.empty()) d.match_resolution = game->match_resolution;
   if (!game->anisotropy.empty()) d.anisotropy = game->anisotropy;
   if (!game->foveation.empty()) d.foveation = game->foveation;
+  if (!game->foveation_fixed_level.empty()) d.foveation_fixed_level = game->foveation_fixed_level;
+  if (!game->foveation_dynamic_level.empty()) d.foveation_dynamic_level = game->foveation_dynamic_level;
   if (!game->overlay.empty()) d.overlay = game->overlay;
   return d;
 }
@@ -173,6 +180,16 @@ std::string anisotropy_environment(const DisplaySettings &d) {
 std::string foveation_environment(const DisplaySettings &d) {
   return d.foveation == "fixed" || d.foveation == "off" ? d.foveation : "dynamic";
 }
+
+std::string foveation_fixed_level_environment(const DisplaySettings &d) {
+  return valid_foveation_level(d.foveation_fixed_level) ? d.foveation_fixed_level : "medium";
+}
+
+std::string foveation_dynamic_level_environment(const DisplaySettings &d) {
+  return valid_foveation_level(d.foveation_dynamic_level) ? d.foveation_dynamic_level : "high";
+}
+
+bool valid_foveation_level(std::string_view value) { return value == "low" || value == "medium" || value == "high"; }
 
 bool valid_anisotropy(std::string_view value) {
   return value == "off" || value == "2" || value == "4" || value == "8" || value == "16";

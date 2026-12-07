@@ -77,14 +77,14 @@ add_custom_command(OUTPUT "${venture_processed}" "${venture_work}/delegates.txt"
   VERBATIM)
 
 set(venture_classes "${venture_work}/classes-2d")
-set(venture_resources "${PROJECT_SOURCE_DIR}/.deps/framework-res/root")
 add_custom_command(OUTPUT "${VENTURE_FRAMEWORK_2D_JAR}" "${VENTURE_LAYOUTLIB_JAR}"
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${venture_classes}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${venture_classes}" "${venture_out}"
   COMMAND "${VENTURE_JAVAC}" -encoding UTF-8 --release 21 -nowarn -d "${venture_classes}"
     -cp "${venture_processed}" "@${venture_work}/sources.txt"
+  # The framework resources stay in venture-framework.jar alone (SystemAssets reads them there).
   COMMAND "${VENTURE_JAR}" --create --file "${VENTURE_FRAMEWORK_2D_JAR}" -C "${venture_classes}" .
-    -C "${venture_resources}" venture -C "${venture_framework}" NOTICE -C "${venture_framework}" APACHE-2.0.txt
+    -C "${venture_framework}" NOTICE -C "${venture_framework}" APACHE-2.0.txt
   COMMAND "${venture_java}" -cp "${venture_asm}" "${venture_tools}/ProcessLayoutlib.java" --prune
     "${venture_processed}" "${VENTURE_FRAMEWORK_2D_JAR}" "${VENTURE_LAYOUTLIB_JAR}"
   # Every member either side names on the other must exist (NoSuchMethodError
@@ -118,7 +118,7 @@ add_custom_command(OUTPUT "${venture_out}/framework-res.apk"
 
 # The native runtime and its data. The source directories are named by their
 # archive's hash and never change, so a stamp per version copies them once.
-set(venture_stamp "${venture_work}/runtime-${VENTURE_LAYOUTLIB_VERSION}-2.stamp")
+set(venture_stamp "${venture_work}/runtime-${VENTURE_LAYOUTLIB_VERSION}-3.stamp")
 set(venture_copy_natives)
 foreach(native IN LISTS VENTURE_LAYOUTLIB_NATIVES)
   list(APPEND venture_copy_natives COMMAND ${CMAKE_COMMAND} -E copy "${VENTURE_LAYOUTLIB_NATIVE_DIR}/${native}" "${venture_out}/lib/${native}")
@@ -128,6 +128,7 @@ add_custom_command(OUTPUT "${venture_stamp}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${venture_out}/lib" "${venture_out}/data"
   ${venture_copy_natives}
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${VENTURE_LAYOUTLIB_RUNTIME}/data/fonts" "${venture_out}/data/fonts"
+  COMMAND Python3::Interpreter "${venture_tools}/trim_fonts.py" "${venture_out}/data/fonts"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${VENTURE_LAYOUTLIB_RUNTIME}/data/icu" "${venture_out}/data/icu"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${VENTURE_LAYOUTLIB_RUNTIME}/data/keyboards" "${venture_out}/data/keyboards"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${VENTURE_LAYOUTLIB_RUNTIME}/data/hyphen-data" "${venture_out}/data/hyphen-data"
@@ -135,7 +136,7 @@ add_custom_command(OUTPUT "${venture_stamp}"
   COMMAND ${CMAKE_COMMAND} -E copy "${VENTURE_LAYOUTLIB_RUNTIME}/build.prop" "${venture_out}/build.prop"
   COMMAND ${CMAKE_COMMAND} -E copy "${PROJECT_SOURCE_DIR}/LICENSES/Apache-2.0.txt" "${venture_out}/LICENSE"
   COMMAND ${CMAKE_COMMAND} -E touch "${venture_stamp}"
-  DEPENDS "${PROJECT_SOURCE_DIR}/LICENSES/Apache-2.0.txt"
+  DEPENDS "${PROJECT_SOURCE_DIR}/LICENSES/Apache-2.0.txt" "${venture_tools}/trim_fonts.py"
   VERBATIM)
 
 # What the 2D class path has that Venture's own framework lacks. It ships beside

@@ -98,6 +98,14 @@ struct DisplaySettings {
   // headset with eye tracking, else off), "fixed" or "off"; "" follows the
   // global setting.
   std::string foveation = "dynamic";
+  // How strongly each mode foveates (runtime gfx/foveation.h Level): "low",
+  // "medium" or "high", kept for Fixed and Dynamic apart; "" follows the
+  // global setting. Dynamic's pattern follows the gaze, so it defaults to
+  // High (Meta's eye-tracked level); Fixed's sits around the lens centre,
+  // which the eye moves across, so Medium. Dynamic without a known gaze uses
+  // the fixed pattern, at Fixed's strength.
+  std::string foveation_fixed_level = "medium";
+  std::string foveation_dynamic_level = "high";
   // The in-headset performance overlay (frame rates and times, the game's CPU,
   // GPU and memory use): "on" or "off"; "" follows the global setting.
   std::string overlay = "off";
@@ -145,6 +153,11 @@ std::string automatic_anisotropy();
 bool valid_anisotropy(std::string_view value);
 // VENTURE_FOVEATION for effective settings: "dynamic", "fixed" or "off".
 std::string foveation_environment(const DisplaySettings &d);
+// VENTURE_FOVEATION_FIXED_LEVEL and VENTURE_FOVEATION_DYNAMIC_LEVEL for
+// effective settings: "low", "medium" or "high".
+std::string foveation_fixed_level_environment(const DisplaySettings &d);
+std::string foveation_dynamic_level_environment(const DisplaySettings &d);
+bool valid_foveation_level(std::string_view value);
 // VENTURE_STATS_OVERLAY for effective settings: "on" or "off".
 std::string overlay_environment(const DisplaySettings &d);
 // VENTURE_TEXTURE_COMPRESSION for a game, its own choice over the global one

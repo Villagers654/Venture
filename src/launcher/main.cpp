@@ -1,4 +1,5 @@
 #include "launcher/app.h"
+#include "launcher/sign_in_diag.h"
 #include "launcher/sign_in_link.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -15,6 +16,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   // A browser handing back Meta's sign-in address (sign_in_link.h).
   if (args.size() == 4 && args[1] == "--sign-in-callback")
     return venture::launcher::sign_in_link::deliver(venture::paths::from_utf8(args[2]), args[3]);
+  // The sign-in diagnostics' self-tests on their own (sign_in_diag.h).
+  if (args.size() == 2 && args[1] == "--sign-in-selftest")
+    return venture::launcher::sign_in_diag::run_standalone(venture::paths::data_dir());
   // Package checks call the installed binary headlessly. A GUI-subsystem
   // program has no console: write to redirected stdout, else the parent's.
   if (args.size() == 2 && args[1] == "--version") {
@@ -47,7 +51,6 @@ int main(int argc, char **argv) {
 #else
 #include "common/environment.h"
 #include "common/steam_library.h"
-#include "launcher/auth_browser.h"
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -71,15 +74,16 @@ int main(int argc, char **argv) {
     } catch (...) {
       return 1;
     }
+  // The sign-in diagnostics' self-tests on their own (sign_in_diag.h).
+  if (argc == 2 && std::strcmp(argv[1], "--sign-in-selftest") == 0)
+    return venture::launcher::sign_in_diag::run_standalone(venture::paths::data_dir());
   // A sync after a Steam restart that outlives Steam (steam_library.h).
   if (argc == 3 && std::strcmp(argv[1], "--steam-sync-after-exit") == 0)
     return venture::steam_library::run_handoff(argv[2]);
   // gamescope (SteamOS's game mode) names its Wayland display only in
-  // GAMESCOPE_WAYLAND_DISPLAY: the launcher, its sign-in window, file dialogs
+  // GAMESCOPE_WAYLAND_DISPLAY: the launcher, file dialogs
   // and the games it starts open their windows there. Before any thread.
   venture::environment::use_gamescope_wayland();
-  if (int helper = venture::launcher::auth_browser_helper(argc, argv); helper >= 0)
-    return helper;
   std::vector<std::string> args(argv, argv + argc);
   // Started by an update (updater.h): waits up to 30 s for the launcher that updated to quit.
   if (args.size() == 3 && args[1] == "--after-update") {

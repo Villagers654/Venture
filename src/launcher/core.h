@@ -16,7 +16,6 @@
 #include "common/process.h"
 #include "common/steam_library.h"
 #include "common/android/adb.h"
-#include "launcher/auth_browser.h"
 #include "launcher/host_features.h"
 #include "launcher/options.h"
 #include "launcher/worker.h"
@@ -179,7 +178,6 @@ protected:
   library::Settings settings_;
   std::unique_ptr<Worker> worker_;
   std::unique_ptr<download::Manager> downloads_;
-  AuthBrowser browser_;
   std::shared_ptr<meta::Auth> auth_;
   std::optional<Session> session_;
   std::string account_scope_;
@@ -192,6 +190,10 @@ protected:
   std::map<std::string, std::vector<meta::Addon>> addons_;
   std::map<std::string, std::string> addon_errors_;
   std::set<std::string> addons_pending_;
+  std::map<std::string, std::vector<meta::DeveloperPost>> dev_posts_;
+  std::map<std::string, std::string> dev_posts_error_;
+  std::set<std::string> dev_posts_pending_;
+  void request_developer_posts(std::string_view app_id, bool force = false);
   std::map<std::string, std::string> owner_pick_; // app id -> account key
   struct Running {
     Process process;
@@ -228,6 +230,8 @@ protected:
   bool steam_pending_ = false, steam_busy_ = false, steam_restart_ = false;
   bool steam_sync_allowed_ = false, steam_scan_reliable_ = false, steam_unreliable_reported_ = false;
   size_t steam_games_ = 0;
+  size_t steam_pending_games_ = 0;
+  std::string steam_pending_reason_;
   // The games the last sync wanted in Steam, for a helper's sync after a
   // restart (steam_library::Handoff); set when the helper took the restart
   // over, so Venture does not start Steam itself as well.
@@ -250,6 +254,11 @@ protected:
   // changes: installs, launches and Steam shortcuts stay as they are.
   void set_hidden(std::string_view app_id, bool hidden);
   bool hidden(std::string_view app_id) const { return settings_.hidden.contains(std::string(app_id)); }
+  void set_update_pinned(std::string_view app_id, bool pinned);
+  bool update_pinned(std::string_view app_id) const {
+    return !meta::version_binary(app_id).empty() || settings_.pinned_updates.contains(std::string(app_id));
+  }
+  bool newer_build_available(std::string_view id) const;
   void set_show_hidden(bool show);
   void set_installed_only(bool installed_only);
   struct LaunchRequest {
@@ -282,12 +291,10 @@ protected:
   std::set<fs::path> superseded_tried_;  // replaced versions remove_superseded tried
   bool refreshing_ = false, scanning_ = false, signing_in_ = false,
        verifying_ = false;
-  bool auth_page_loaded_ = false; // the Meta sign-in page finished loading
   // Manual sign-in: Meta's sign-in link to open in any browser, and whether that
-  // section is open (by itself when the sign-in window could not open).
+  // section is open.
   std::string auth_url_, auth_paste_, auth_paste_error_;
   bool auth_manual_ = false;
-  bool auth_window_ = true;  // open Meta's sign-in window (the CLI's --manual doesn't)
   // Venture as the oculus:// handler while a manual sign-in waits (sign_in_link.h):
   // 1 while it is, -1 when it could not be, so the address is pasted instead.
   int link_handler_ = 0;

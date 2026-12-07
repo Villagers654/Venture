@@ -104,8 +104,8 @@ enum class MenuMode : int { automatic, button, hold, chord, off };
 struct Profile {
   std::string_view path, name;
   std::string_view aliases;      // extra search words
-  std::string_view art;          // bundled fallback picture (launcher/assets/controllers/<art>-<hand>.png), or ""
-  std::string_view render_model; // installed SteamVR render model: "<name>_left/_right", or "<name>" for both hands
+  std::string_view art;          // WebXR model (launcher/assets/controllers/models.txt) when none is installed, or ""
+  std::string_view render_model; // installed SteamVR render models, first found wins: "<name>_left/_right", or "<name>" for both hands
   std::span<const HostInput> inputs;
   // Default host input per Quest input and hand ("" = not assigned).
   std::array<std::array<std::string_view, kQuestCount>, 2> defaults;
@@ -371,20 +371,21 @@ inline constexpr HostInput kGenericInputs[]{
 };
 
 inline constexpr Profile kProfiles[]{
-    {"/interaction_profiles/valve/index_controller", "Valve Index", "knuckles bigscreen beyond", "index", "valve_controller_knu_1_0",
+    {"/interaction_profiles/valve/index_controller", "Valve Index", "knuckles bigscreen beyond", "index", "valve_controller_knu_1_0 valve_controller_knu_ev2_0",
      kIndexInputs,
      {{{"/input/a/click", "/input/b/click", "", "/input/thumbstick", "/input/thumbstick/click", "/input/trigger/value",
         "/input/squeeze/value", "/input/trackpad/touch"},
        {"/input/a/click", "/input/b/click", "", "/input/thumbstick", "/input/thumbstick/click", "/input/trigger/value",
         "/input/squeeze/value", "/input/trackpad/touch"}}},
      "/input/trackpad/force", "Left trackpad press", "a b trigger thumbstick trackpad"},
-    {"/interaction_profiles/oculus/touch_controller", "Meta Quest Touch", "quest 2 oculus rift", "touch", "oculus_quest2_controller",
+    {"/interaction_profiles/oculus/touch_controller", "Meta Quest Touch", "quest 2 oculus rift", "quest2",
+     "oculus_quest2_controller oculus_quest_controller oculus_rifts_controller oculus_cv1_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", ""},
     {"/interaction_profiles/meta/touch_controller_plus", "Meta Quest Touch Plus", "quest 3 3s oculus", "touch", "oculus_quest_plus_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", "XR_META_touch_controller_plus"},
-    {"/interaction_profiles/facebook/touch_controller_pro", "Meta Quest Touch Pro", "quest pro oculus", "touch", "oculus_quest_pro_controller",
+    {"/interaction_profiles/facebook/touch_controller_pro", "Meta Quest Touch Pro", "quest pro oculus", "touchpro", "oculus_quest_pro_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", "XR_FB_touch_controller_pro"},
-    {"/interaction_profiles/htc/vive_controller", "HTC Vive wand", "vive pro wands", "vive", "vr_controller_vive_1_5", kViveInputs,
+    {"/interaction_profiles/htc/vive_controller", "HTC Vive wand", "vive pro wands", "vive", "vr_controller_vive_1_5 vr_controller_05_wireless_b", kViveInputs,
      {{{"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "/input/menu/click", "/input/trackpad",
         "/input/trackpad/dpad_center", "/input/trigger/value", "/input/squeeze/click", ""},
        {"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "", "/input/trackpad", "/input/trackpad/dpad_center",
@@ -397,16 +398,16 @@ inline constexpr Profile kProfiles[]{
     {"/interaction_profiles/hp/mixed_reality_controller", "HP Reverb G2", "wmr windows mixed reality", "wmr", "",
      kHpInputs, {{detail::hp_left, detail::face_right}}, "/input/menu/click", "Left menu button", "", "XR_EXT_hp_mixed_reality_controller"},
     {"/interaction_profiles/microsoft/motion_controller", "Windows Mixed Reality", "wmr samsung odyssey acer dell lenovo",
-     "", "", kWmrInputs,
+     "mixedreality", "", kWmrInputs,
      {{{"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "/input/menu/click", "/input/thumbstick",
         "/input/thumbstick/click", "/input/trigger/value", "/input/squeeze/click", ""},
        {"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "", "/input/thumbstick", "/input/thumbstick/click",
         "/input/trigger/value", "/input/squeeze/click", ""}}},
      "/input/menu/click", "Left menu button", "trackpad"},
-    {"/interaction_profiles/bytedance/pico4_controller", "Pico 4", "pico 4 ultra", "pico4", "pico_4_controller", kPico4Inputs,
+    {"/interaction_profiles/bytedance/pico4_controller", "Pico 4", "pico 4 ultra", "pico4", "pico_4_controller pico_4_ultra_controller", kPico4Inputs,
      {{detail::face_left, detail::face_right}}, "/input/menu/click", "Left menu button",
      "x y a b trigger thumbstick", "XR_BD_controller_interaction"},
-    {"/interaction_profiles/bytedance/pico_neo3_controller", "Pico Neo 3", "pico neo 3 link pro eye", "", "", kPicoNeo3Inputs,
+    {"/interaction_profiles/bytedance/pico_neo3_controller", "Pico Neo 3", "pico neo 3 link pro eye", "neo3", "", kPicoNeo3Inputs,
      {{detail::face_left, detail::face_right}}, "/input/menu/click", "Left menu button",
      "x y a b trigger thumbstick", "XR_BD_controller_interaction"},
     {"/interaction_profiles/mndx/pssense_controller_mndx", "PlayStation VR2 Sense", "psvr2 ps5 sony", "",

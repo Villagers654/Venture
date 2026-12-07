@@ -4,19 +4,22 @@
 // Unity's left-eye mirror). VENTURE_MIRROR selects it (xr/display_override.h);
 // off creates nothing.
 //
+// The window lives in a process of its own (xr/mirror_process.h), with its own
+// Vulkan device on the same GPU: programs that inject into processes to hook
+// window presentation (GPU Tweak III's and other overlays, capture tools)
+// then hook only that process. In the game's process they crashed the game
+// inside the driver; in the window's they can at most end the mirror. The
+// game's process creates no window, surface or swapchain.
+//
 // The render thread records one GPU blit from the host swapchain image it just
 // filled (after the copy and color conversion, before xrReleaseSwapchainImage,
-// on the binding queue) straight into a desktop swapchain image the mirror
-// thread acquired beforehand and whose acquire already completed. Nothing is
-// read back to the CPU and no image is allocated besides the window's own
-// swapchain. The mirror thread owns the window, acquires, paces to the
-// desktop refresh rate and presents with MAILBOX or IMMEDIATE on a private
-// low-priority queue, so the XR loop never waits for the desktop: a present
-// that blocks (a locked or hidden desktop) holds no queue the game uses, and
-// without an acquired image ready a frame is simply not mirrored. A device
-// whose game took every queue has no private one: the mirror then presents on
-// the game's graphics queue under that queue's lock (xr/display_override.h),
-// and stops if a present ever holds it for more than 100 ms.
+// on the binding queue) into one of two images exported to the window process
+// at the window's size, and releases it there. The mirror thread hands the
+// finished image over; the window process copies it to its swapchain,
+// presents and returns it. Nothing is read back to the CPU. Frames are paced
+// to the desktop refresh rate, the XR loop never waits for the window, and
+// with no image returned a frame is simply not mirrored. If the window
+// process ends, the mirror stops and the game keeps running.
 //
 // Closing the window hides the mirror for the rest of the run; the game keeps
 // running. A minimized window costs nothing.
@@ -36,9 +39,9 @@ struct MirrorSource {
 };
 // The optical axis of a view with this field of view.
 void mirror_axis(const XrFovf& fov, float& x, float& y);
-// True while the mirror takes a frame now: an acquired window image waits, or
-// the window has yet to open. Cheap; false whenever the mirror is off, closed
-// or blocked.
+// True while the mirror takes a frame now: a shared image is free and a frame
+// is due, or the mirror has yet to start. Cheap; false whenever the mirror is
+// off, closed, minimized or waiting for the window process.
 bool mirror_ready();
 // Render thread, with `source.image` in COLOR_ATTACHMENT_OPTIMAL (an acquired
 // and filled color swapchain image, single sample) and no Vulkan work of its

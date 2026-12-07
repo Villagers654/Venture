@@ -90,9 +90,9 @@ Import
 
 Accounts
   accounts                       Signed-in Meta accounts
-  accounts sign-in [--manual]    Add an account (opens Meta's sign-in window);
-                                 --manual prints Meta's link for any browser and
-                                 reads back the oculus:// address it ends on
+  accounts sign-in               Add an account: prints Meta's link for any
+                                 browser and reads back the oculus:// address
+                                 it ends on
   accounts use ACCOUNT           Make an account active
   accounts primary ACCOUNT       Mark the primary account
   accounts sign-out ACCOUNT      Sign out; its games and saves stay
@@ -1232,8 +1232,7 @@ int Cli::accounts_cmd(const Args &args) {
     if (options_.offline)
       throw std::runtime_error("Sign-in needs a connection. Run without --offline.");
     notice_.clear();
-    const bool manual = args.flag("--manual");
-    auth_window_ = !manual;
+    (void)args.flag("--manual");  // the only way now; still accepted
     add_account();
     std::string shown;
     auto status = [&] {
@@ -1241,10 +1240,8 @@ int Cli::accounts_cmd(const Args &args) {
         std::cout << auth_status_ << "\n" << std::flush;
       shown = auth_status_;
     };
-    if (!json_ && !manual)
-      std::cout << "Complete sign-in in the Meta window.\n" << std::flush;
-    // Manually, or when the window could not open: the link out, the address back.
-    wait([&] { return !signing_in_ || (!auth_url_.empty() && (manual || auth_manual_)); }, status);
+    // The link out, the address back.
+    wait([&] { return !signing_in_ || (!auth_url_.empty() && auth_manual_); }, status);
     if (signing_in_ && !verifying_) {
       std::cerr << "1. Open this link in any browser and sign in to Meta:\n\n" << auth_url_ << "\n\n"
                 << "2. Paste the oculus:// address that Meta's Continue button tries to open\n"
@@ -1358,6 +1355,10 @@ int Cli::settings_cmd(const Args &args) {
       if (value != "dynamic" && value != "fixed" && value != "off")
         throw UsageError("foveation takes dynamic, fixed or off.");
       next.display.foveation = value;
+    } else if (key == "foveation-fixed-level" || key == "foveation-dynamic-level") {
+      if (!library::valid_foveation_level(value))
+        throw UsageError(std::format("{} takes low, medium or high.", key));
+      (key == "foveation-fixed-level" ? next.display.foveation_fixed_level : next.display.foveation_dynamic_level) = value;
     } else if (key == "overlay") {
       next.display.overlay = on_off(value) ? "on" : "off";
     }
@@ -1385,6 +1386,8 @@ int Cli::settings_cmd(const Args &args) {
            {"match-resolution", library::eye_scale_environment(settings_.display)},
            {"anisotropy", library::anisotropy_environment(settings_.display)},
            {"foveation", library::foveation_environment(settings_.display)},
+           {"foveation-fixed-level", library::foveation_fixed_level_environment(settings_.display)},
+           {"foveation-dynamic-level", library::foveation_dynamic_level_environment(settings_.display)},
            {"overlay", library::overlay_environment(settings_.display)}};
   Json folders = Json::array();
   for (const auto &folder : settings_.libraries)
@@ -1500,9 +1503,6 @@ int wmain(int argc, wchar_t **argv) {
 }
 #else
 int main(int argc, char **argv) {
-  // Sign-in runs Meta's page in a helper process started from this executable.
-  if (int helper = venture::launcher::auth_browser_helper(argc, argv); helper >= 0)
-    return helper;
   return venture::launcher::run_cli({argv, argv + argc});
 }
 #endif

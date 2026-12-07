@@ -4,6 +4,7 @@
 #endif
 #include "launcher/debug_report.h"
 #include "launcher/i18n/i18n.h"
+#include "launcher/sign_in_diag.h"
 #include "launcher/sign_in_link.h"
 #include "launcher/store_link.h"
 #include "launcher/updater.h"
@@ -144,9 +145,10 @@ Core::Core(Options options)
     }
     if (session_)
       account_scope_ = session_->account_id;
-    // The old persistent WebView cookie store is never reused by InPrivate
-    // sign-in.
+    // The embedded sign-in window's WebView2 profiles (sign-in now uses the
+    // default browser).
     remove_tree(data_, data_ / "auth-webview");
+    remove_tree(data_, data_ / "auth-private-webview");
   });
   action([&] {
     games_ = library::load(data_ / "library.json");
@@ -166,6 +168,7 @@ void Core::start(bool refresh_library) {
     } catch (const std::exception &e) {
       log::warn("auth", "The previous oculus:// handler could not be put back: {}", e.what());
     }
+  if (!options_.cli && !options_.automation) sign_in_diag::survey(data_, "start");
   worker_ = std::make_unique<Worker>([this] { wake(); });
   import_worker_ = std::make_unique<Worker>([this] { wake(); });
   headset_worker_ = std::make_unique<Worker>([this] { wake(); });
@@ -196,14 +199,13 @@ void Core::start(bool refresh_library) {
   if (refresh_library && session_ && !options_.offline && !options_.launch_requested)
     refresh();
 }
-bool Core::update_available(std::string_view id) const {
+bool Core::newer_build_available(std::string_view id) const {
   const auto *local = installed(id);
-  if (!local)
+  if (!local || !meta::version_binary(id).empty())
     return false;
   auto detail = details_.find(std::string(id));
   if (detail == details_.end()) {
     // Until the details are read: a newer version code in the library listing.
-    // Pinned versions have their own id, so they never match a listing here.
     const auto current = number(Json(local->plan.version_code));
     uint64_t live = 0;
     for (const auto &g : games_)
@@ -214,6 +216,9 @@ bool Core::update_available(std::string_view id) const {
   auto live = number(Json(detail->second.version_code)), current = number(Json(local->plan.version_code));
   return live && current ? live > current
                          : (!detail->second.live_id.empty() && detail->second.live_id != local->plan.binary_id);
+}
+bool Core::update_available(std::string_view id) const {
+  return !update_pinned(id) && newer_build_available(id);
 }
 void Core::shutdown() {
   if (stopped_)
@@ -227,7 +232,6 @@ void Core::shutdown() {
     launch_queue_->pending.clear();
   }
   ++epoch_;
-  browser_.close();
   if (link_handler_ == 1)
     try {
       sign_in_link::restore(data_);
@@ -877,7 +881,6 @@ void Core::switch_account(std::string_view key) {
     throw std::runtime_error(i18n::tr("Reconnect this account before switching."));
   vault_.set_active(key);
   ++epoch_;
-  browser_.close();
   auth_.reset();
   signing_in_ = verifying_ = refreshing_ = false;
   details_.clear();
@@ -902,8 +905,7 @@ void Core::sign_out_account(std::string_view key) {
   vault_.sign_out(key);
   if (active) {
     ++epoch_;
-    browser_.close();
-    auth_.reset();
+      auth_.reset();
     session_.reset();
     account_key_.clear();
     account_scope_.clear();
@@ -1280,6 +1282,8 @@ void Core::sign_in() {
   signing_in_ = true;
   verifying_ = false;
   auth_status_ = i18n::tr("Opening secure Meta sign-in...");
+  log::info("auth", "Sign-in started.");
+  sign_in_diag::begin(data_);
   notice_.clear();
   auto epoch = ++epoch_;
   refreshing_ = false;
@@ -1295,31 +1299,34 @@ void Core::sign_in() {
       return [this, epoch, auth, url] {
         if (epoch != epoch_)
           return;
+        log::info("auth", "Meta's sign-in link: {}", url_for_log(url));
         auth_ = auth;
         auth_url_ = url;
-        auth_manual_ = false;
         auth_paste_error_.clear();
-        // A sandboxed package hands the address back from the user's own
-        // browser (sign_in_link.h): open it there through the portal, no window.
-        if (auth_window_ && !options_.cli && !options_.automation && sign_in_link::system_browser()) {
-          auth_manual_ = true;
-          try {
-            open_url(url);
-            auth_status_ = i18n::tr("Meta's sign-in opened in your browser. Sign in there; the steps are below.");
-          } catch (const std::exception &e) {
-            log::warn("auth", "The sign-in link could not open in a browser: {}", e.what());
-            auth_status_ = i18n::tr("Open the sign-in link below in a browser.");
-          }
+        // Sign-in happens in the user's own browser, which has their saved
+        // passwords and passkeys; Meta's Continue button hands the oculus://
+        // address back through sign_in_link (or the user pastes it). The command
+        // line prints the link and reads the address.
+        auth_manual_ = true;
+        if (options_.cli || options_.automation) {
+          auth_status_ = i18n::tr("Waiting for the sign-in address.");
           return;
         }
-        if (auth_window_)
-          action([&] { browser_.open(url, data_); });
-        auth_status_ = auth_window_ ? i18n::tr("Complete sign-in in the Meta window.") : i18n::tr("Waiting for the sign-in address.");
+        try {
+          if (!meta::auth_navigation_allowed(url)) throw std::runtime_error("the address is outside Meta's domains");
+          open_url(url);
+          auth_status_ = i18n::tr("Meta's sign-in opened in your browser. Sign in there; the steps are below.");
+        } catch (const std::exception &e) {
+          log::warn("auth", "The sign-in link could not open in a browser: {}", e.what());
+          auth_status_ = i18n::tr("Open the sign-in link below in a browser.");
+        }
       };
     } catch (...) {
       auto e = exception_text();
       return [this, epoch, e] {
         if (epoch == epoch_) {
+          log::warn("auth", "Sign-in could not start: {}", e);
+          sign_in_diag::end("could not start");
           signing_in_ = false;
           auth_status_.clear();
           error(e);
@@ -1334,7 +1341,6 @@ void Core::sign_out() {
     return;
   }
   ++epoch_;
-  browser_.close();
   auth_.reset();
   downloads_->cancel_all();
   session_.reset();
@@ -1462,6 +1468,42 @@ void Core::set_in_steam(std::string_view app_id, bool in) {
   else settings_.steam_skip.insert(id);
   settings_.save(data_);
   sync_steam();
+}
+void Core::set_update_pinned(std::string_view app_id, bool pinned) {
+  if (!meta::version_binary(app_id).empty()) return;
+  const std::string id(app_id);
+  if (pinned == settings_.pinned_updates.contains(id)) return;
+  if (pinned) settings_.pinned_updates.insert(id);
+  else settings_.pinned_updates.erase(id);
+  settings_.save(data_);
+}
+void Core::request_developer_posts(std::string_view app_id, bool force) {
+  const std::string store_id = store_id_of(app_id);
+  if (options_.offline || !digits(store_id, 5)) return;
+  if (!force && (dev_posts_.contains(store_id) || dev_posts_error_.contains(store_id))) return;
+  if (!dev_posts_pending_.insert(store_id).second) return;
+  dev_posts_error_.erase(store_id);
+  const auto epoch = epoch_;
+  worker_->submit([this, epoch, store_id](std::stop_token stop) -> Worker::Completion {
+    std::vector<meta::DeveloperPost> posts;
+    std::string failure;
+    try {
+      // Anonymous public storefront request: never sends account credentials.
+      posts = meta::Store({}, stop).developer_posts(store_id);
+    } catch (...) {
+      failure = exception_text();
+    }
+    return [this, epoch, store_id, posts = std::move(posts), failure = std::move(failure)] {
+      dev_posts_pending_.erase(store_id);
+      if (epoch != epoch_) return;
+      if (failure.empty()) {
+        dev_posts_[store_id] = std::move(posts);
+        dev_posts_error_.erase(store_id);
+      } else {
+        dev_posts_error_[store_id] = failure;
+      }
+    };
+  });
 }
 void Core::set_hidden(std::string_view app_id, bool hidden) {
   const std::string id(app_id);
@@ -2292,6 +2334,8 @@ void Core::sync_steam() {
   if (scanning_) return;  // the scan in flight syncs when it finishes
   if (!steam_scan_reliable_) {
     steam_pending_ = false;
+    steam_pending_games_ = 0;
+    steam_pending_reason_.clear();
     if (!steam_unreliable_reported_)
       log::warn("steam", "Steam sync waits for a complete installation scan; shortcuts stay as they are.");
     steam_unreliable_reported_ = true;
@@ -2303,7 +2347,12 @@ void Core::sync_steam() {
   }
   steam_unreliable_reported_ = false;
   if (options_.launch_requested || steam_busy_) return;
-  if (!settings_.add_games_to_steam) { steam_pending_ = false; return; }
+  if (!settings_.add_games_to_steam) {
+    steam_pending_ = false;
+    steam_pending_games_ = 0;
+    steam_pending_reason_.clear();
+    return;
+  }
   steam_busy_ = true;
   const auto generation = steam_generation_.load();
   std::vector<steam_library::Game> titles;
@@ -2361,9 +2410,11 @@ void Core::sync_steam() {
         steam_busy_ = false;
         steam_pending_ = result.pending;
         steam_games_ = result.games;
+        steam_pending_games_ = result.pending_games;
+        steam_pending_reason_ = result.reason;
         steam_titles_ = titles;
         if (result.pending)
-          log::info("steam", "{} games wait for Steam to close ({}).", result.games, result.reason);
+          log::info("steam", "{} games wait for Steam to close ({}).", result.pending_games, result.reason);
         else
           log::info("steam", "Steam has {} Venture games.", result.games);
         if (generation != steam_generation_) { sync_steam(); return; }
@@ -2379,6 +2430,8 @@ void Core::sync_steam() {
         // Retrying every poll cannot fix it (an ambiguous Steam profile, an
         // unreadable root); the next scan or install tries again.
         steam_pending_ = false;
+        steam_pending_games_ = 0;
+        steam_pending_reason_.clear();
         log::warn("steam", "Steam sync skipped: {}", message);
         if (steam_restart_) {
           steam_restart_ = false;
@@ -2479,11 +2532,15 @@ void Core::complete_sign_in(std::string callback) {
         signing_in_ = verifying_ = false;
         auth_.reset();
         auth_status_.clear();
+        log::info("auth", "Signed in.");
+        sign_in_diag::end("signed in");
       };
     } catch (...) {
       auto e = exception_text();
       return [this, epoch, e] {
         if (epoch == epoch_) {
+          log::warn("auth", "Sign-in failed: {}", e);
+          sign_in_diag::end("failed");
           signing_in_ = verifying_ = false;
           auth_.reset();
           auth_status_.clear();
@@ -2494,8 +2551,9 @@ void Core::complete_sign_in(std::string callback) {
   });
 }
 void Core::cancel_sign_in() {
+  log::info("auth", "Sign-in cancelled.");
+  sign_in_diag::end("cancelled");
   ++epoch_;
-  browser_.close();
   auth_.reset();
   signing_in_ = verifying_ = false;
   auth_status_ = i18n::tr("Sign-in cancelled.");
@@ -2504,11 +2562,15 @@ void Core::paste_sign_in(std::string_view text) {
   if (!auth_ || !signing_in_ || verifying_)
     return;
   auto callback = meta::find_callback(text);
+  log::info("auth", "Sign-in address offered ({} characters): {}", text.size(),
+            callback.empty() ? "no oculus:// address in it" : url_for_log(callback));
   if (callback.empty())
     auth_paste_error_ = i18n::tr("That has no oculus:// address. Copy the whole console message or the address itself.");
-  else if (!auth_->accepts(callback))
+  else if (!auth_->accepts(callback)) {
+    log::info("auth", "The address belongs to another sign-in.");
     auth_paste_error_ = i18n::tr("That address is from an earlier sign-in. Copy the one Meta gave for this sign-in.");
-  else {
+  } else {
+    log::info("auth", "The address matches this sign-in; verifying.");
     auth_paste_error_.clear();
     complete_sign_in(std::move(callback));
   }
@@ -2549,53 +2611,19 @@ void Core::tick() {
       launch_game(request->target, request->account, request->details, request);
     } catch (...) { request->finish(false); }
   }
-  while (auto event = browser_.poll()) {
-    if (event->kind == AuthBrowser::Kind::ready) {
-      auth_page_loaded_ = true;
-      auth_status_ = i18n::tr("Meta sign-in is ready.");
-      log::info("auth", "Meta sign-in page loaded.");
-    }
-    if (event->kind == AuthBrowser::Kind::error) {
-      log::warn("auth", "Meta's sign-in window could not open: {}", event->value);
-      if (signing_in_ && auth_ && !verifying_) {
-        // The sign-in still works in any browser: open it in the default one
-        // (no WebKitGTK or WebView2 here) and keep waiting for its address.
-        auth_manual_ = true;
-        auth_status_ = i18n::tr("Meta's sign-in window could not open. Sign in manually below.");
-        if (!options_.cli && !options_.automation)
-          try {
-            open_url(auth_url_);
-            auth_status_ = i18n::tr("Meta's sign-in opened in your browser. Sign in there; the steps are below.");
-          } catch (const std::exception &e) {
-            log::warn("auth", "The sign-in link could not open in a browser: {}", e.what());
-          }
-      } else {
-        signing_in_ = false;
-        auth_status_.clear();
-        error(event->value);
-      }
-    }
-    // The window a failed WebView2 start closes is not a cancel once the sign-in
-    // moved to the browser (Windows sends closed right after the error).
-    if (event->kind == AuthBrowser::Kind::closed && signing_in_ &&
-        !verifying_ && !auth_manual_) {
-      ++epoch_;
-      signing_in_ = false;
-      auth_.reset();
-      auth_status_ = i18n::tr("Sign-in cancelled.");
-    }
-    if (event->kind == AuthBrowser::Kind::callback)
-      complete_sign_in(std::move(event->value));
-  }
   // Only for a window: the command line keeps asking for the address.
   if (!options_.cli && !options_.automation) {
     const bool wanted = signing_in_ && auth_manual_;
     if (wanted && link_handler_ == 0) {
       link_handler_ = -1;
+      sign_in_diag::survey(data_, "sign-in");
       try {
-        if (sign_in_link::take_over(data_)) {
+        if (!sign_in_link::take_over(data_)) {
+          log::info("auth", "Venture cannot open oculus:// links here; the address is pasted back.");
+        } else {
           link_handler_ = 1;
           log::info("auth", "Venture opens oculus:// links until this sign-in ends.");
+          sign_in_diag::self_test(data_);
         }
       } catch (const std::exception &e) {
         log::warn("auth", "Venture could not open oculus:// links: {}", e.what());

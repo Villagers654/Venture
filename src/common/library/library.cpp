@@ -913,8 +913,13 @@ Settings Settings::load(const fs::path &data) {
     for (const auto &id : hidden)
       if (id.is_string() && !id.get<std::string>().empty() && id.get<std::string>().size() <= 64)
         s.hidden.insert(id.get<std::string>());
+  if (const auto &pinned = field(j, "pinnedUpdates"); pinned.is_array())
+    for (const auto &id : pinned)
+      if (id.is_string() && !id.get<std::string>().empty() && id.get<std::string>().size() <= 64)
+        s.pinned_updates.insert(id.get<std::string>());
   s.show_hidden = field(j, "showHiddenGames") == true;
   s.installed_only = field(j, "libraryInstalledOnly") == true;
+  s.sidebar_collapsed = field(j, "sidebarCollapsed") == true;
   return s;
 }
 void Settings::save(const fs::path &data) const {
@@ -947,8 +952,10 @@ void Settings::save(const fs::path &data) const {
          {"lookupImportsOnline", lookup_imports_online},
          {"steamSkip", steam_skip},
          {"hiddenGames", hidden},
+         {"pinnedUpdates", pinned_updates},
          {"showHiddenGames", show_hidden},
-         {"libraryInstalledOnly", installed_only}};
+         {"libraryInstalledOnly", installed_only},
+         {"sidebarCollapsed", sidebar_collapsed}};
   {
     Json games = Json::object();
     for (const auto& [id, config] : game_controls) games[id] = Json::parse(controls::encode(config));
@@ -1041,6 +1048,8 @@ std::vector<std::pair<std::string, std::string>> launch_environment(const Settin
   // Anisotropic filtering of the game's textures: 16x unless the player chose otherwise.
   environment.push_back({"VENTURE_ANISOTROPY", anisotropy_environment(display)});
   environment.push_back({"VENTURE_FOVEATION", foveation_environment(display)});
+  environment.push_back({"VENTURE_FOVEATION_FIXED_LEVEL", foveation_fixed_level_environment(display)});
+  environment.push_back({"VENTURE_FOVEATION_DYNAMIC_LEVEL", foveation_dynamic_level_environment(display)});
   // A game's advanced switches, only those it changed.
   for (auto &variable : advanced_environment(display)) environment.push_back(std::move(variable));
   // The in-headset performance overlay; off by default.

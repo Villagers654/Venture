@@ -38,7 +38,13 @@ enum class Level : std::uint8_t { none, low, medium, high };
 // across. Foveation is Venture's own setting: a game's fixed foveation (often
 // a Quest tuning) neither replaces Venture's eye-tracked or fixed pattern nor
 // turns it off, and with the setting off nothing is foveated.
-Level effective_level(Level requested, bool eye_tracked);
+// VENTURE_FOVEATION_FIXED_LEVEL and VENTURE_FOVEATION_DYNAMIC_LEVEL = low |
+// medium | high (the launcher's "Foveation strength" for each mode) replace
+// those: the dynamic level while the gaze drives the pattern, the fixed level
+// otherwise (Fixed, and Dynamic without a known gaze). none keeps the default.
+Level effective_level(Level requested, bool eye_tracked, Level fixed = Level::none, Level dynamic = Level::none);
+// none for anything else.
+Level parse_level(std::string_view value);
 
 // Fragment sizes the pattern uses: 1x1, 2x1 and 1x2 (radial), 2x2, 4x2 and
 // 2x4 (radial), 4x4. Every GPU with shading-rate attachments takes up to 2x2

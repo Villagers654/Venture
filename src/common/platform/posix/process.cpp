@@ -1,10 +1,15 @@
 #include "common/process.h"
 #include "common/platform/posix/dbus.h"
 #include "common/environment.h"
+#include "common/log.h"
 #ifdef __ANDROID__
 #include "common/platform/android/jni.h"
 #endif
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <optional>
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
@@ -212,14 +217,66 @@ int run_tool(const fs::path &exe, const std::vector<std::string> &args,
   return WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
 }
 namespace {
-// xdg-open, for desktops without the OpenURI portal.
-bool xdg_open(const char *target) {
+// xdg-open, for desktops without the OpenURI portal. Its exit code and what
+// it printed (its own errors, or the handler's while it waits on one) are
+// logged once it ends, under `what`.
+bool xdg_open(const char *target, std::string what) {
   const char *argv[] = {"xdg-open", target, nullptr};
+  int out[2] = {-1, -1};
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  const bool piped = pipe2(out, O_CLOEXEC) == 0;
+  if (piped) {
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 2);
+  }
   pid_t pid = -1;
-  if (posix_spawnp(&pid, "xdg-open", nullptr, nullptr, const_cast<char **>(argv), environ) != 0)
+  const int error = posix_spawnp(&pid, "xdg-open", &actions, nullptr, const_cast<char **>(argv), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (piped) close(out[1]);
+  if (error != 0) {
+    if (piped) close(out[0]);
+    log::info("open", "xdg-open for {} could not start: {}", what, std::strerror(error));
     return false;
-  // Reap it in the background; xdg-open returns once the handler started.
-  std::thread([pid] { waitpid(pid, nullptr, 0); }).detach();
+  }
+  // Reap it in the background; xdg-open returns once the handler started. A
+  // handler it started (the browser) inherits the pipe, so the pipe is drained
+  // until that ends too, and never closed under it.
+  std::thread([pid, fd = piped ? out[0] : -1, what = std::move(what)] {
+    const auto start = std::chrono::steady_clock::now();
+    std::string text;
+    std::optional<int> status;
+    std::optional<std::chrono::steady_clock::time_point> exited;
+    char buffer[1024];
+    for (bool open = fd >= 0;;) {
+      if (!status) {
+        int raw = 0;
+        if (waitpid(pid, &raw, open ? WNOHANG : 0) == pid) {
+          status = raw;
+          exited = std::chrono::steady_clock::now();
+        }
+      }
+      // What came within half a second of its exit is xdg-open's.
+      if (exited && (!open || std::chrono::steady_clock::now() - *exited > std::chrono::milliseconds(500))) break;
+      pollfd p{fd, POLLIN, 0};
+      if (open && poll(&p, 1, 100) > 0) {
+        const ssize_t n = read(fd, buffer, sizeof buffer);
+        if (n > 0 && text.size() < 4096) text.append(buffer, std::size_t(n));
+        if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) open = false;
+      }
+    }
+    const int raw = status.value_or(0);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(*exited - start);
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    log::info("open", "xdg-open for {} {} {} after {} ms{}{}", what, WIFEXITED(raw) ? "exited with" : "died of signal",
+              WIFEXITED(raw) ? WEXITSTATUS(raw) : WTERMSIG(raw), ms.count(), text.empty() ? "" : ": ", text);
+    if (fd < 0) return;
+    while (true) {
+      const ssize_t n = read(fd, buffer, sizeof buffer);
+      if (n == 0 || (n < 0 && errno != EINTR)) break;
+    }
+    close(fd);
+  }).detach();
   return true;
 }
 // The desktop portal opens files and folders in the user's apps, also from
@@ -249,7 +306,7 @@ void open_url(const std::string &url) {
 #else
 void open_folder(const fs::path &p) {
   if (portal_open(p, O_DIRECTORY, dbus::portal_open_file)) return;
-  if (!fs::is_directory(p) || !xdg_open(p.c_str()))
+  if (!fs::is_directory(p) || !xdg_open(p.c_str(), "a folder"))
     throw std::runtime_error("Could not open the game folder.");
 }
 // OpenDirectory shows the file selected in its folder.
@@ -262,9 +319,17 @@ void open_url(const std::string &url) {
   // from it: a browser the portal starts is the portal's and stays hidden.
   // Started here it shows. A sandbox can only ask the portal.
   const char *sandbox = std::getenv("FLATPAK_ID");
-  if (environment::inside_gamescope() && !(sandbox && *sandbox) && xdg_open(url.c_str())) return;
-  if (!dbus::portal_open_uri(url) && !xdg_open(url.c_str()))
+  const auto what = url_for_log(url);
+  const bool gamescope = environment::inside_gamescope();
+  log::info("open", "Opening {} (gamescope {}, Flatpak {})", what, gamescope ? "yes" : "no",
+            sandbox && *sandbox ? sandbox : "no");
+  if (gamescope && !(sandbox && *sandbox) && xdg_open(url.c_str(), what)) return;
+  if (dbus::portal_open_uri_traced(url, [what](const std::string &event) { log::info("open", "Portal, {}: {}", what, event); }))
+    return;
+  if (!xdg_open(url.c_str(), what)) {
+    log::warn("open", "Nothing opened {}", what);
     throw std::runtime_error("Could not open the link.");
+  }
 }
 #endif
 void start_detached(const fs::path &executable, const std::vector<std::string> &args) {

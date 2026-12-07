@@ -1,8 +1,12 @@
 #include "launcher/sign_in_link.h"
 #include "common/environment.h"
+#include "common/log.h"
 #include "common/process.h"
+#include "launcher/sign_in_diag.h"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <fstream>
 #include <sstream>
 #ifdef _WIN32
 #include <windows.h>
@@ -16,6 +20,17 @@ namespace {
 // The address a browser handed over, and the handler to put back.
 fs::path inbox(const fs::path &data) { return data / "sign-in-link"; }
 fs::path previous_file(const fs::path &data) { return data / "sign-in-link.previous"; }
+// Each browser launch's line (deliver() runs in its own short process), for
+// the waiting launcher's log.
+fs::path trace_file(const fs::path &data) { return data / "sign-in-link.trace"; }
+void trace(const fs::path &data, const std::string &line) {
+  try {
+    std::ofstream out(trace_file(data), std::ios::binary | std::ios::app);
+    out << std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1) << " pid "
+        << current_process_id() << ": " << line << '\n';
+  } catch (...) {
+  }
+}
 
 #ifdef _WIN32
 std::wstring g_classes = L"Software\\Classes";
@@ -143,8 +158,11 @@ bool take_over(const fs::path &data) {
     paths::atomic_write(previous_file(data), ours ? std::string() : paths::utf8(fs::path(before)));
   const std::wstring command =
       L"\"" + paths::executable().wstring() + L"\" --sign-in-callback \"" + data.wstring() + L"\" \"%1\"";
-  return set(scheme_key(), nullptr, L"URL:oculus") && set(scheme_key(), L"URL Protocol", L"") &&
-         set(command_key(), nullptr, command);
+  const bool done = set(scheme_key(), nullptr, L"URL:oculus") && set(scheme_key(), L"URL Protocol", L"") &&
+                    set(command_key(), nullptr, command);
+  log::info("auth", "oculus:// handler before: {}; set: {}", before.empty() ? "(none)" : paths::utf8(fs::path(before)),
+            done ? "yes" : "no");
+  return done;
 #elif defined(__ANDROID__)
   // The APK's own intent filter hands oculus:// addresses to Venture
   // (Native.signInLink delivers them here).
@@ -164,18 +182,17 @@ bool take_over(const fs::path &data) {
                       "Exec=" + exec_arg(paths::utf8(program)) + " --sign-in-callback " +
                           exec_arg(paths::utf8(data)) + " %u\n"
                       "MimeType=" + kScheme + ";\n");
-  return xdg_mime({"default", kEntry, kScheme});
-#endif
-}
-
-bool system_browser() {
-#if defined(_WIN32) || defined(__ANDROID__)
-  return false;
-#else
-  // A browser the portal starts stays hidden inside gamescope
-  // (environment::inside_gamescope); the embedded window is Venture's own.
-  if (environment::inside_gamescope()) return false;
-  return !packaged_handler().empty();
+  const bool done = xdg_mime({"default", kEntry, kScheme});
+  std::string now;
+  try {
+    if (auto tool = which("xdg-mime"); !tool.empty())
+      run_tool(tool, {"query", "default", kScheme}, [&](std::string_view s) { now += s; });
+  } catch (...) {
+  }
+  while (!now.empty() && (now.back() == '\n' || now.back() == ' ')) now.pop_back();
+  log::info("auth", "oculus:// handler before: {}; xdg-mime default {}; now {}; runs {}", before.empty() ? "(none)" : before,
+            done ? "set" : "failed", now.empty() ? "(none)" : now, paths::utf8(program));
+  return done;
 #endif
 }
 
@@ -210,18 +227,37 @@ int deliver(const fs::path &data, std::string_view address) {
   constexpr std::string_view scheme = "oculus://";
   auto lower = [](char c) { return char(std::tolower(static_cast<unsigned char>(c))); };
   if (!data.is_absolute() || !fs::is_directory(data) || address.size() > 16 * 1024 ||
-      address.size() < scheme.size() || !std::ranges::equal(address.substr(0, scheme.size()), scheme, {}, lower))
+      address.size() < scheme.size() || !std::ranges::equal(address.substr(0, scheme.size()), scheme, {}, lower)) {
+    if (data.is_absolute() && fs::is_directory(data))
+      trace(data, "refused " + url_for_log(address.substr(0, 512)) + " (" + std::to_string(address.size()) + " bytes)");
     return 2;
+  }
+  if (sign_in_diag::deliver_self_test(data, address)) {
+    trace(data, "self-test " + url_for_log(address));
+    return 0;
+  }
   try {
     paths::atomic_write(inbox(data), address);
+    trace(data, "kept " + url_for_log(address) + " (" + std::to_string(address.size()) + " bytes)");
     return 0;
   } catch (...) {
+    trace(data, "could not keep " + url_for_log(address));
     return 1;
   }
 }
 
 std::string receive(const fs::path &data) {
   std::error_code ec;
+  if (fs::exists(trace_file(data), ec)) {
+    std::string lines;
+    try {
+      lines = paths::read(trace_file(data), 64 * 1024);
+    } catch (...) {
+    }
+    fs::remove(trace_file(data), ec);
+    std::istringstream in(lines);
+    for (std::string line; std::getline(in, line);) log::info("auth", "Browser launch at {}", line);
+  }
   if (!fs::exists(inbox(data), ec)) return {};
   auto address = paths::read(inbox(data), 16 * 1024);
   fs::remove(inbox(data), ec);

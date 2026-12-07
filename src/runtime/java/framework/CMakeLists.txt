@@ -2,6 +2,18 @@ include(${PROJECT_SOURCE_DIR}/cmake/JavaHome.cmake)
 find_program(VENTURE_JAVAC javac HINTS "${VENTURE_HOST_JAVA_HOME}/bin" NO_DEFAULT_PATH REQUIRED)
 find_program(VENTURE_JAR jar HINTS "${VENTURE_HOST_JAVA_HOME}/bin" NO_DEFAULT_PATH REQUIRED)
 set(VENTURE_ANDROID_RESOURCES "${PROJECT_SOURCE_DIR}/.deps/framework-res/root")
+# aapt2 reduces the framework resources to the display's density
+# (finish_framework_jar.py). Google builds aapt2 for x86-64 hosts only; an arm64
+# host keeps every density.
+set(VENTURE_FRAMEWORK_DENSITY_ARGS "")
+if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  include(${PROJECT_SOURCE_DIR}/cmake/AndroidSdk.cmake)
+  if(CMAKE_HOST_WIN32)
+    set(VENTURE_FRAMEWORK_DENSITY_ARGS --aapt2 "${VENTURE_ANDROID_BUILD_TOOLS}/aapt2.exe")
+  else()
+    set(VENTURE_FRAMEWORK_DENSITY_ARGS --aapt2 "${VENTURE_ANDROID_BUILD_TOOLS}/aapt2")
+  endif()
+endif()
 if(NOT EXISTS "${VENTURE_ANDROID_RESOURCES}/venture/android-32/resources.arsc")
   message(FATAL_ERROR "Missing Android resources: python tools/bootstrap.py --jdk")
 endif()
@@ -29,7 +41,8 @@ add_custom_command(OUTPUT "${VENTURE_FRAMEWORK_JAR}"
   COMMAND "${VENTURE_JAR}" --create --file "${VENTURE_FRAMEWORK_JAR}" -C "${VENTURE_FRAMEWORK_CLASSES}" . -C "${VENTURE_ANDROID_RESOURCES}" venture
     -C "${CMAKE_CURRENT_SOURCE_DIR}" NOTICE -C "${CMAKE_CURRENT_SOURCE_DIR}" APACHE-2.0.txt
     -C "${CMAKE_CURRENT_SOURCE_DIR}" org/xmlpull/v1/LICENSE.txt
-  DEPENDS ${VENTURE_FRAMEWORK_JAVA} "${CMAKE_CURRENT_BINARY_DIR}/sources.txt" NOTICE APACHE-2.0.txt org/xmlpull/v1/LICENSE.txt
+  COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/dex/finish_framework_jar.py" "${VENTURE_FRAMEWORK_JAR}" ${VENTURE_FRAMEWORK_DENSITY_ARGS}
+  DEPENDS ${VENTURE_FRAMEWORK_JAVA} "${PROJECT_SOURCE_DIR}/tools/dex/finish_framework_jar.py" "${CMAKE_CURRENT_BINARY_DIR}/sources.txt" NOTICE APACHE-2.0.txt org/xmlpull/v1/LICENSE.txt
     "${VENTURE_ANDROID_RESOURCES}/venture/android-32/resources.arsc" "${VENTURE_ANDROID_RESOURCES}/venture/android-32/NOTICE.txt"
   VERBATIM)
 add_custom_target(venture-framework ALL DEPENDS "${VENTURE_FRAMEWORK_JAR}")

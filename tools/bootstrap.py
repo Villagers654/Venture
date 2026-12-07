@@ -390,7 +390,7 @@ def main() -> None:
     parser.add_argument("--print-env", action="store_true")
     parser.add_argument("--ndk", action="store_true", help="also provision the pinned Android NDK")
     parser.add_argument("--platform-sdk", action="store_true", help="provision pinned Platform ABI generator inputs")
-    parser.add_argument("--angle", action="store_true", help="build/reuse pinned ANGLE")
+    parser.add_argument("--angle", action="store_true", help="install the pinned ANGLE build (venture-angle release)")
     parser.add_argument("--ffmpeg", action="store_true", help="explicitly rebuild pinned shared LGPL audio-only FFmpeg")
     parser.add_argument("--jdk", action="store_true", help="provision pinned JDK 21, dex2jar and ASM (Windows/Linux x64 and arm64)")
     parser.add_argument("--linux-arm64", action="store_true",
@@ -414,7 +414,7 @@ def main() -> None:
     if args.linux_arm64:
         subprocess.run([sys.executable, str(ROOT / "tools/linux_arm64/sysroot.py")], check=True)
     if args.angle:
-        subprocess.run([sys.executable, str(ROOT / "tools/angle/build_angle.py")], check=True)
+        subprocess.run([sys.executable, str(ROOT / "tools/angle/fetch_angle.py")], check=True)
     subprocess.run([sys.executable, str(ROOT / "tools/ffmpeg/build_ffmpeg.py"),
                     *(["--rebuild"] if args.ffmpeg else [])], check=True)
     if args.jdk:

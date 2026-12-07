@@ -1,0 +1,130 @@
+{
+ "width": 547,
+ "height": 720,
+ "nodes": {
+  "root": [
+   298.9,
+   334.1
+  ],
+  "controller": [
+   298.9,
+   334.1
+  ],
+  "thumbrest_pressed_max": [
+   367.1,
+   326.3
+  ],
+  "thumbrest_pressed_min": [
+   367.1,
+   326.3
+  ],
+  "thumbrest_pressed_value": [
+   367.1,
+   326.3
+  ],
+  "x_button_pressed_max": [
+   283.8,
+   282.8
+  ],
+  "x_button_pressed_min": [
+   282.4,
+   281.3
+  ],
+  "x_button_pressed_value": [
+   283.1,
+   282.1
+  ],
+  "x_button": [
+   283.1,
+   282.1
+  ],
+  "xr_standard_squeeze_pressed_max": [
+   323.0,
+   185.6
+  ],
+  "xr_standard_squeeze_pressed_min": [
+   323.0,
+   185.6
+  ],
+  "xr_standard_squeeze_pressed_value": [
+   306.8,
+   377.4
+  ],
+  "squeeze": [
+   306.8,
+   377.4
+  ],
+  "xr_standard_thumbstick_pressed_max": [
+   229.8,
+   197.9
+  ],
+  "xr_standard_thumbstick_pressed_min": [
+   229.1,
+   197.3
+  ],
+  "xr_standard_thumbstick_pressed_value": [
+   216.6,
+   188.4
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_max": [
+   229.1,
+   197.3
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_min": [
+   229.1,
+   197.3
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_value": [
+   216.6,
+   188.4
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_max": [
+   229.1,
+   197.3
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_min": [
+   229.1,
+   197.3
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_value": [
+   216.6,
+   188.4
+  ],
+  "thumbstick": [
+   216.6,
+   188.4
+  ],
+  "xr_standard_trigger_pressed_max": [
+   333.7,
+   91.4
+  ],
+  "xr_standard_trigger_pressed_min": [
+   333.7,
+   91.4
+  ],
+  "xr_standard_trigger_pressed_value": [
+   332.8,
+   135.9
+  ],
+  "trigger": [
+   332.8,
+   135.9
+  ],
+  "y_button_pressed_max": [
+   335.7,
+   213.1
+  ],
+  "y_button_pressed_min": [
+   334.2,
+   211.7
+  ],
+  "y_button_pressed_value": [
+   334.3,
+   212.2
+  ],
+  "y_button": [
+   334.3,
+   212.2
+  ]
+ }
+}

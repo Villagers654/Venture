@@ -1,0 +1,29 @@
+# The WebXR Input Profiles models (npm @webxr-input-profiles/assets 1.0.20, MIT,
+# Copyright (c) 2019 Amazon) the Controls page draws: name hand path sha256 [paint-out node].
+# Downloaded when first shown (controller_art.cpp); tests fetch them at configure time.
+# The generic controller stands in for any without its own, so its face plate's
+# WebXR logo is painted out.
+index left valve-index/left.glb 845de49bdd4511ddf72e10846c7290dc2d48d0c30218e700017f486a5dcfece2
+index right valve-index/right.glb 9b0d2606ea6856958fcef98d8d119a550cb061fc31cde4c17fb1fa2251b6db81
+touch left meta-quest-touch-plus/left.glb 41a35b80221398d37029cbfaa9e39084ccd43e0206be72a5e8460f52e7882cb4
+touch right meta-quest-touch-plus/right.glb 5126d638fb1d03e05d16d8eec3b31b9588df88eaa8b42cc21b857fac3bd44916
+vive left htc-vive/none.glb bd201855c8114b9b0e9cdd465d6f08413d18604894c839fb78d54d890c2adc94
+vive right htc-vive/none.glb bd201855c8114b9b0e9cdd465d6f08413d18604894c839fb78d54d890c2adc94
+wmr left hp-mixed-reality/left.glb 7c0c1f6576e51d977e1874b8a772657341d2a145f383f2f5407bd72bdff8112f
+wmr right hp-mixed-reality/right.glb a3b2796735429497039f0313ed22e8c2f52f78000eff8a4e3e382cae0c68a7e0
+pico4 left pico-4/left.glb 0a0cc5101dcc192e30007db6fdcf7bd1a04b2c08bd7c05add8608138f30adb53
+pico4 right pico-4/right.glb 5b5e334bd9b4ea764e88ddf9ed37183e7d56d01d8493bd50273d9dfae8cc5460
+cosmos left htc-vive-cosmos/left.glb 4abe995b91ee69ef1abdc2703db18a14fe1d77c09d845fe9357ef6d3c5aa299f
+cosmos right htc-vive-cosmos/right.glb 515920e3d9ae5670e4454e64df183cb754c0bced92a0b380f6cb1d23e16e8229
+focus3 left htc-vive-focus-3/left.glb b026be4c96b373990868e469f6c6295125242799558e6e09905115778c046b15
+focus3 right htc-vive-focus-3/right.glb ffbd65554cac1325019e77030f84b02a9a64d0b3aa5120fee7400411b29b7d08
+generic left generic-trigger-squeeze-thumbstick/left.glb 22a6f7824467aa2fe52fec8ae5eaa665f4af89ca711810bbed04f3dbe3940a32 Plate
+generic right generic-trigger-squeeze-thumbstick/right.glb 9f86b08bee52ca869298fd2c0f155697efe81df35c9f6b58c7caf343b185623d Plate
+quest2 left oculus-touch-v3/left.glb 5a3015792dac074b31607e63eeb75743eac479540a36739e5f94b65335a7f88a
+quest2 right oculus-touch-v3/right.glb 18a2e651328b684d3aeeef9f16c083af1eea9c1f98f78f9da94960432c8a021b
+touchpro left meta-quest-touch-pro/left.glb 5f64ff585815292bd7e35ac0db67e269cd10dd9f215f8a5f14b29de4c83819f9
+touchpro right meta-quest-touch-pro/right.glb de508862ac1460814b9236441982dfe2611ac5b1002d48503186e35a09d38272
+mixedreality left microsoft-mixed-reality/left.glb 57a587a1d6dc3f91368f141ebf2f60d334875aaa04d899357bfcb4f55e08217c
+mixedreality right microsoft-mixed-reality/right.glb e001df0d261dfe103d41d7d29e27bfd55f2d07ec4309add00a2f85c857a09b05
+neo3 left pico-neo3/left.glb 68443598d99f3b7273d4f5c4eeeaa7fa47491d7406b8cb3a98ffb1db9b254022
+neo3 right pico-neo3/right.glb 42191f7075c61d7b338b4c9c4618c3e765519798fee12c29b8e79db4b6bab0a7

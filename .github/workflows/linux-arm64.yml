@@ -7,8 +7,8 @@
 #
 # With package (release.yml), the package job instead builds the release as
 # linux.yml does for x64: in the glibc 2.35 baseline container (the same
-# Containerfile, built for aarch64), with ANGLE built natively against
-# Chromium's arm64 sysroot, then the package-release layout
+# Containerfile, built for aarch64), with venture-angle's prebuilt arm64 ANGLE,
+# then the package-release layout
 # (dist/Venture-linux-arm64) and its packages, Venture-<ver>-linux-aarch64.*
 # (tools/packaging/linux/build_packages.sh). Tests run there too but, as on
 # x64, do not block the packages.
@@ -160,7 +160,7 @@ jobs:
       APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-aarch64.AppImage
       APPIMAGETOOL_SHA256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
       CCACHE_KEY: linux-arm64-ccache-release
-      # ANGLE is built on the runner itself, into the baseline's data root, where
+      # ANGLE is fetched on the runner itself, into the baseline's data root, where
       # the container build finds it (.deps/angle/<pin>-linux-arm64 links there).
       VENTURE_DATA_DIR: ${{ github.workspace }}/.deps/baseline-data
     steps:
@@ -175,7 +175,6 @@ jobs:
           {
             echo "IMAGE_KEY=linux-arm64-image-${{ hashFiles('tools/linux-baseline/Containerfile') }}"
             echo "DEPS_KEY=linux-arm64-baseline-deps-${{ hashFiles('tools/linux-baseline/Containerfile', 'tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**') }}"
-            echo "ANGLE_KEY=linux-arm64-angle-${{ hashFiles('tools/angle/**', 'third_party/angle-patches/**') }}"
             echo "CACHE_ARGS=-DVENTURE_AGENT_CACHE=ON -DVENTURE_AGENT_CACHE_ROOT=$RUNNER_TEMP -DVENTURE_CCACHE_MAX_SIZE=3GiB -DVENTURE_PROBE_CACHE_ROOT=$RUNNER_TEMP/ccache/probes"
           } >> "$GITHUB_ENV"
 
@@ -209,12 +208,6 @@ jobs:
         with:
           path: .deps/baseline-data/dev-cache/toolchains
           key: ${{ env.DEPS_KEY }}
-      - name: Restore ANGLE
-        id: angle
-        uses: actions/cache/restore@v4
-        with:
-          path: .deps/baseline-data/dev-cache/angle/prebuilt
-          key: ${{ env.ANGLE_KEY }}
       - name: Restore compiler cache
         uses: actions/cache/restore@v4
         with:
@@ -231,38 +224,10 @@ jobs:
           path: .deps/baseline-data/dev-cache/toolchains
           key: ${{ env.DEPS_KEY }}
 
-      # Chromium ships no arm64-hosted clang: a build uses apt.llvm.org's LLVM of
-      # the clang major the pinned ANGLE expects (--host-llvm). The libraries link
-      # against Chromium's arm64 sysroot, so they load on any glibc the release
-      # supports. A cached artifact is only verified and linked.
-      - name: ANGLE (native arm64)
-        run: |
-          if [ "${{ steps.angle.outputs.cache-hit }}" = true ]; then
-            python3 tools/angle/build_angle.py --target linux-arm64
-            exit 0
-          fi
-          python3 tools/angle/build_angle.py --target linux-arm64 --prepare-only
-          major=$(sed -n 's/^ *clang_version = "\([0-9]*\)".*/\1/p' \
-            "$VENTURE_DATA_DIR/dev-cache/angle/source/build/toolchain/toolchain.gni")
-          [ -n "$major" ] || { echo "No clang_version in ANGLE's toolchain.gni"; exit 1; }
-          # A released major has its own suite; the newest one is trunk's.
-          suite=llvm-toolchain-noble-$major
-          curl -fsI "https://apt.llvm.org/noble/dists/$suite/Release" >/dev/null || suite=llvm-toolchain-noble
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ $suite main" |
-            sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends "clang-$major" "lld-$major" "llvm-$major" "libclang-rt-$major-dev"
-          python3 tools/angle/build_angle.py --target linux-arm64 --host-llvm "/usr/lib/llvm-$major" --jobs 4
-          # The artifact is a copy; the Chromium checkout only takes disk from here on.
-          rm -rf "$VENTURE_DATA_DIR/dev-cache/angle/source"
-      # Saved right away, so a later failure never throws away an ANGLE build.
-      - name: Save ANGLE
-        if: steps.angle.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .deps/baseline-data/dev-cache/angle/prebuilt
-          key: ${{ env.ANGLE_KEY }}
+      # ANGLE: venture-angle's prebuilt arm64 release (tools/angle/fetch_angle.py),
+      # into the baseline's data root, where the container build finds it.
+      - name: ANGLE
+        run: python3 tools/angle/fetch_angle.py --target linux-arm64
 
       # The shipped configuration, as on x64: the linux-baseline preset in the
       # baseline container, then the release layout (dist/Venture-linux-arm64).

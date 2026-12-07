@@ -95,7 +95,7 @@ def tree(source, target):
 
 # Third-party files shipped as received: never modified, and only checked for
 # this machine's paths and identity (their upstream build paths are not ours).
-THIRD_PARTY = ("licenses/*", "WebView2Loader.dll", "java/asm/*", "java/dex2jar/*", "layoutlib/lib/*", "layoutlib/data/*",
+THIRD_PARTY = ("licenses/*", "java/asm/*", "java/dex2jar/*", "layoutlib/lib/*", "layoutlib/data/*",
                "layoutlib/licenses/*")
 
 
@@ -288,8 +288,8 @@ def remap_pe_source_names(path):
 # DLLs that every supported Windows 10/11 x64 installation provides (Home,
 # Pro, Enterprise, Education, LTSC and the N editions). Deliberately absent:
 # MSVC runtimes (vcruntime*, msvcp*, concrt*, vccorlib*), debug CRTs, D3DX and
-# d3dcompiler_*, Media Foundation / Windows Media (missing on N editions) and
-# the WebView2 runtime. Those must ship in the release layout or be loaded
+# d3dcompiler_* and Media Foundation / Windows Media (missing on N editions).
+# Those must ship in the release layout or be loaded
 # dynamically with a fallback.
 WINDOWS_SYSTEM_DLLS = frozenset("""
 advapi32 authz avrt bcrypt bcryptprimitives cabinet cfgmgr32 combase comctl32
@@ -460,7 +460,7 @@ def package(build, output, angle, strip, readobj):
     names = ["venture" + suffix, "venture-runtime" + suffix, "venture-framework.jar",
              "venture-java-bridge.jar"]
     if windows:
-        names += ["WebView2Loader.dll", "libEGL.dll", "libGLESv2.dll"]
+        names += ["libEGL.dll", "libGLESv2.dll"]
     elif angle:
         names += ["libEGL.so", "libGLESv2.so"]
     names += ["avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dll"] if windows else [
@@ -480,9 +480,19 @@ def package(build, output, angle, strip, readobj):
         # main download so it works before the component is downloaded.
         copy(bin_dir / "android-2d-index.txt", output / "android-2d-index.txt")
         tree(bin_dir / "layoutlib", output / "layoutlib")
-    for name in ("LGPL-2.1.txt", "ffmpeg-8.1.3.tar.xz", "ffmpeg-8.1.3.tar.xz.asc"):
-        copy(bin_dir / "LICENSES" / name, output / "licenses/ffmpeg" / name)
+    copy(bin_dir / "LICENSES/LGPL-2.1.txt", output / "licenses/ffmpeg/LGPL-2.1.txt")
     copy(bin_dir / "venture-ffmpeg.json", output / "licenses/ffmpeg/venture-ffmpeg.json")
+    # FFmpeg's source is offered from the same place as the downloads (LGPL-2.1
+    # section 6(d)): each release carries the pinned upstream archive and its
+    # signature as assets, instead of an 11 MB copy in every package.
+    recipe = json.loads((bin_dir / "venture-ffmpeg.json").read_text())["recipe"]
+    (output / "licenses/ffmpeg/SOURCE.txt").write_text(
+        f"FFmpeg {recipe['version']}, built with the configuration in venture-ffmpeg.json.\n\n"
+        "Its complete source is the upstream release archive, attached to every Venture release\n"
+        f"as Venture-source-ffmpeg-{recipe['version']}.tar.xz with FFmpeg's signature (.asc):\n"
+        "https://github.com/Villagers654/Venture/releases\n\n"
+        f"SHA-256 {recipe['sha256']}\n"
+        f"Upstream: https://ffmpeg.org/releases/ffmpeg-{recipe['version']}.tar.xz\n", encoding="utf-8")
     if windows:
         copy(bin_dir / "java/venture-java.exe", output / "java/venture-java.exe")
     agent = "java/agent/venture-jvmti-agent" + (".dll" if windows else ".so")
@@ -531,6 +541,14 @@ def package(build, output, angle, strip, readobj):
     for path in (output / "java/jdk").rglob("*"):
         if path.is_file() and path.suffix.lower() in (".lib", ".a", ".pdb"):
             path.unlink()
+    if windows:
+        # Windows 10 and later always load their own Universal CRT, never an
+        # application's copy (ucrtbase.dll and its api-ms-win-crt-* forwarders,
+        # 2 MB); the JVM never shows a splash screen (splashscreen.dll).
+        for path in (output / "java/jdk/bin").iterdir():
+            name = path.name.lower()
+            if name in ("ucrtbase.dll", "splashscreen.dll") or name.startswith("api-ms-win-"):
+                path.unlink()
     # Native binaries are copied, then stripped; the build retains its symbols.
     # layoutlib's natives are Google's release builds, shipped as published.
     def strip_one(path):
@@ -575,9 +593,6 @@ def package(build, output, angle, strip, readobj):
             if source.startswith(ANGLE_NOTICES):
                 copy(angle / "licenses" / name, output / "licenses/angle" / source)
     if windows:
-        webview2 = dependency_sources.get("webview2", dependency_sources.get(None, ROOT / ".deps/fetch") / "webview2-src")
-        copy(webview2 / "LICENSE.txt", output / "licenses/webview2/LICENSE.txt")
-        copy(webview2 / "NOTICE.txt", output / "licenses/webview2/NOTICE.txt")
         check_imports(output, readobj)
     scan(output, *identity(build))
     if (output / "layoutlib").is_dir():

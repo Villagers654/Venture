@@ -1,0 +1,266 @@
+{
+ "width": 479,
+ "height": 720,
+ "nodes": {
+  "microsoft_mixed_reality_right": [
+   292.5,
+   385.8
+  ],
+  "Node_0": [
+   292.5,
+   385.8
+  ],
+  "Node_2": [
+   200.6,
+   211.8
+  ],
+  "Node_3": [
+   200.6,
+   211.8
+  ],
+  "Node_5": [
+   200.6,
+   211.8
+  ],
+  "Mesh_0": [
+   200.6,
+   211.8
+  ],
+  "HOME": [
+   405.9,
+   358.2
+  ],
+  "PRESSED": [
+   414.2,
+   358.5
+  ],
+  "UNPRESSED": [
+   415.6,
+   358.4
+  ],
+  "VALUE": [
+   405.9,
+   358.2
+  ],
+  "Mesh_1": [
+   405.9,
+   358.2
+  ],
+  "MENU": [
+   375.1,
+   334.8
+  ],
+  "PRESSED.001": [
+   376.2,
+   333.9
+  ],
+  "UNPRESSED.001": [
+   376.7,
+   333.5
+  ],
+  "VALUE.001": [
+   375.1,
+   334.8
+  ],
+  "Mesh_2": [
+   375.1,
+   334.8
+  ],
+  "xr_standard_squeeze": [
+   355.2,
+   442.9
+  ],
+  "xr_standard_squeeze_pressed_min": [
+   351.7,
+   435.4
+  ],
+  "xr_standard_squeeze_pressed_max": [
+   351.7,
+   435.4
+  ],
+  "xr_standard_squeeze_pressed_value": [
+   355.2,
+   442.9
+  ],
+  "Mesh_3": [
+   355.2,
+   442.9
+  ],
+  "xr_standard_thumbstick": [
+   341.3,
+   320.2
+  ],
+  "xr_standard_thumbstick_pressed_min": [
+   310.9,
+   345.0
+  ],
+  "xr_standard_thumbstick_pressed_max": [
+   309.5,
+   346.3
+  ],
+  "xr_standard_thumbstick_pressed_value": [
+   341.3,
+   320.2
+  ],
+  "THUMBSTICK_X": [
+   341.3,
+   320.2
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_min": [
+   310.9,
+   345.0
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_max": [
+   310.9,
+   345.0
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_value": [
+   341.3,
+   320.2
+  ],
+  "THUMBSTICK_Y": [
+   341.3,
+   320.2
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_min": [
+   310.9,
+   345.0
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_max": [
+   310.9,
+   345.0
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_value": [
+   341.3,
+   320.2
+  ],
+  "Mesh_4": [
+   341.3,
+   320.2
+  ],
+  "xr_standard_trigger": [
+   270.6,
+   274.2
+  ],
+  "xr_standard_trigger_pressed_min": [
+   303.1,
+   266.4
+  ],
+  "xr_standard_trigger_pressed_max": [
+   303.1,
+   266.4
+  ],
+  "xr_standard_trigger_pressed_value": [
+   270.6,
+   274.2
+  ],
+  "Mesh_5": [
+   270.6,
+   274.2
+  ],
+  "xr_standard_touchpad": [
+   361.5,
+   271.7
+  ],
+  "xr_standard_touchpad_pressed_min": [
+   362.7,
+   270.7
+  ],
+  "xr_standard_touchpad_pressed_max": [
+   361.2,
+   271.9
+  ],
+  "xr_standard_touchpad_pressed_value": [
+   361.5,
+   271.7
+  ],
+  "TOUCHPAD_PRESS_X": [
+   361.5,
+   271.7
+  ],
+  "xr_standard_touchpad_xaxis_pressed_value": [
+   361.5,
+   271.7
+  ],
+  "TOUCHPAD_PRESS_Y": [
+   361.5,
+   271.7
+  ],
+  "xr_standard_touchpad_yaxis_pressed_value": [
+   361.5,
+   271.7
+  ],
+  "TOUCHPAD_TOUCH_X": [
+   361.5,
+   271.7
+  ],
+  "Mesh_6": [
+   361.5,
+   271.7
+  ],
+  "xr_standard_touchpad_xaxis_touched_min": [
+   344.0,
+   286.8
+  ],
+  "xr_standard_touchpad_xaxis_touched_max": [
+   381.4,
+   254.6
+  ],
+  "xr_standard_touchpad_xaxis_touched_value": [
+   362.7,
+   270.7
+  ],
+  "TOUCHPAD_TOUCH_Y": [
+   362.7,
+   270.7
+  ],
+  "xr_standard_touchpad_yaxis_touched_min": [
+   332.7,
+   234.5
+  ],
+  "xr_standard_touchpad_yaxis_touched_max": [
+   392.7,
+   306.9
+  ],
+  "xr_standard_touchpad_yaxis_touched_value": [
+   362.7,
+   270.7
+  ],
+  "xr_standard_touchpad_axes_touched_value": [
+   365.2,
+   268.7
+  ],
+  "xr_standard_touchpad_yaxis_pressed_min": [
+   362.7,
+   270.7
+  ],
+  "xr_standard_touchpad_yaxis_pressed_max": [
+   362.7,
+   270.7
+  ],
+  "xr_standard_touchpad_xaxis_pressed_min": [
+   362.7,
+   270.7
+  ],
+  "xr_standard_touchpad_xaxis_pressed_max": [
+   362.7,
+   270.7
+  ],
+  "Mesh_7": [
+   362.9,
+   471.6
+  ],
+  "Node_50": [
+   349.7,
+   296.6
+  ],
+  "Node_49": [
+   384.4,
+   427.7
+  ],
+  "POINTING_POSE": [
+   260.7,
+   146.7
+  ]
+ }
+}

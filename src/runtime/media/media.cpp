@@ -270,9 +270,10 @@ int Extractor::open(Input input) {
   auto& a=s.api();
   // The source's identity for logs and the AV harness: SHA-256 of the whole source, or for one over
   // 512 MiB (a long movie inside an OBB: Bulletstorm VR) of its size and first and last 4 MiB, so
-  // opening it does not read it all. Android plays sources of any size.
+  // opening it does not read it all. Android plays sources of any size. An app's streamed source
+  // (4XVR's network shares) is always sampled: Android reads only what the extractor needs.
   constexpr std::int64_t whole_limit=512LL*1024*1024, sample=4LL*1024*1024;
-  const bool sampled=s.input.length>whole_limit;
+  const bool sampled=s.input.length>whole_limit || s.input.streamed;
   auto sha=a.av_sha_alloc();if(!sha)return unsupported;
   a.av_sha_init(sha,256);
   if(sampled) {
@@ -291,7 +292,7 @@ int Extractor::open(Input input) {
     }
     return true;
   };
-  if(!(sampled ? hash_range(0,sample) && hash_range(s.input.length-sample,s.input.length)
+  if(!(sampled ? hash_range(0,std::min(sample,s.input.length)) && hash_range(std::max<std::int64_t>(0,s.input.length-sample),s.input.length)
                : hash_range(0,s.input.length))) {a.av_free(sha);return unsupported;}
   std::array<std::uint8_t,32> digest{};a.av_sha_final(sha,digest.data());a.av_free(sha);
   const char* hex="0123456789abcdef";
@@ -329,6 +330,7 @@ int Extractor::open(Input input) {
     else if(p->codec_id==AV_CODEC_ID_OPUS) track.mime="audio/opus";
     else if(p->codec_id==AV_CODEC_ID_AC3) track.mime="audio/ac3";
     else if(p->codec_id==AV_CODEC_ID_EAC3) track.mime="audio/eac3";
+    else if(p->codec_id==AV_CODEC_ID_FLAC) track.mime="audio/flac";
     else track.mime="application/octet-stream";
     track.rate=p->sample_rate;track.channels=p->ch_layout.nb_channels;
     if(p->width<0 || p->height<0 || p->width>16384 || p->height>16384){s.close();return unsupported;}
@@ -429,6 +431,7 @@ AVCodecID codec_id(std::string_view mime) {
   if(mime=="audio/opus")return AV_CODEC_ID_OPUS;
   if(mime=="audio/ac3")return AV_CODEC_ID_AC3;
   if(mime=="audio/eac3")return AV_CODEC_ID_EAC3;
+  if(mime=="audio/flac")return AV_CODEC_ID_FLAC;
   return AV_CODEC_ID_NONE;
 }
 }

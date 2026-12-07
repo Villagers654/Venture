@@ -35,6 +35,7 @@ add_executable(venture_tests
   ${PROJECT_SOURCE_DIR}/src/launcher/drives.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/headset_check.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/host_features.cpp
+  ${PROJECT_SOURCE_DIR}/src/launcher/sign_in_diag.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/sign_in_link.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/updater.cpp
   broker_test.cpp
@@ -110,6 +111,35 @@ if(VENTURE_BUILD_LAUNCHER)
   target_include_directories(venture_controller_art_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_include_directories(venture_controller_art_tests SYSTEM PRIVATE ${stb_SOURCE_DIR})
   target_link_libraries(venture_controller_art_tests PRIVATE venture_common doctest::doctest)
+  # The WebXR models the launcher downloads, fetched once per machine into the
+  # shared cache (or this tree) so the test runs offline after configure.
+  if(VENTURE_FETCH_CACHE_DIR)
+    set(_venture_controller_models "${VENTURE_FETCH_CACHE_DIR}/webxr-input-profiles-1.0.20")
+  else()
+    set(_venture_controller_models "${CMAKE_BINARY_DIR}/webxr-input-profiles-1.0.20")
+  endif()
+  file(TO_CMAKE_PATH "${_venture_controller_models}" _venture_controller_models)
+  file(STRINGS "${PROJECT_SOURCE_DIR}/src/launcher/assets/controllers/models.txt" _venture_model_rows REGEX "^[a-z0-9]")
+  foreach(_row IN LISTS _venture_model_rows)
+    string(REGEX REPLACE "[ \t]+" ";" _row "${_row}")
+    list(GET _row 2 _path)
+    list(GET _row 3 _sha)
+    string(SUBSTRING "${_sha}" 0 16 _short)
+    set(_file "${_venture_controller_models}/${_short}.glb")
+    if(NOT EXISTS "${_file}")
+      file(DOWNLOAD "https://cdn.jsdelivr.net/npm/@webxr-input-profiles/assets@1.0.20/dist/profiles/${_path}"
+        "${_file}.part" EXPECTED_HASH SHA256=${_sha} STATUS _status)
+      list(GET _status 0 _code)
+      if(_code EQUAL 0)
+        file(RENAME "${_file}.part" "${_file}")
+      else()
+        file(REMOVE "${_file}.part")
+        message(STATUS "Controller model ${_path} not downloaded; the art test downloads it")
+      endif()
+    endif()
+  endforeach()
+  target_compile_definitions(venture_controller_art_tests PRIVATE
+    VENTURE_TEST_CONTROLLER_MODELS="${_venture_controller_models}")
   add_test(NAME controller_art COMMAND venture_controller_art_tests)
   # The real settings command and the play command's child environment, with a
   # probe standing in for the runtime. No account, game runtime or headset.

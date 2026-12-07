@@ -3,7 +3,8 @@
 # Called by ci.yml and release.yml.
 #
 # Only changed work runs: the container image is cached by its Containerfile, the toolchains (with
-# FFmpeg) and ANGLE by their recipe and saved as soon as they are built, FetchContent sources by
+# FFmpeg) by their recipe and saved as soon as they are built (ANGLE is venture-angle's prebuilt
+# release, tools/angle/fetch_angle.py), FetchContent sources by
 # the CMake files, and compiles go through ccache (compiler_check=content).
 name: Linux
 
@@ -86,7 +87,7 @@ jobs:
         run: |
           {
             echo "IMAGE_KEY=linux-image-${{ hashFiles('tools/linux-baseline/Containerfile') }}"
-            echo "DEPS_KEY=linux-deps-${{ hashFiles('tools/linux-baseline/Containerfile', 'tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**', 'tools/angle/**', 'third_party/angle-patches/**') }}"
+            echo "DEPS_KEY=linux-deps-${{ hashFiles('tools/linux-baseline/Containerfile', 'tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**') }}"
             echo "CACHE_ARGS=-DVENTURE_AGENT_CACHE=ON -DVENTURE_AGENT_CACHE_ROOT=$RUNNER_TEMP -DVENTURE_CCACHE_MAX_SIZE=3GiB -DVENTURE_PROBE_CACHE_ROOT=$RUNNER_TEMP/ccache/probes"
           } >> "$GITHUB_ENV"
 
@@ -117,7 +118,6 @@ jobs:
         with:
           path: |
             .deps/baseline-data/dev-cache/toolchains
-            .deps/baseline-data/dev-cache/angle/prebuilt
           key: ${{ env.DEPS_KEY }}
       - name: Restore compiler cache
         uses: actions/cache/restore@v4
@@ -129,18 +129,17 @@ jobs:
             linux-ccache-ci-
             linux-ccache-release-
 
-      - name: Bootstrap (toolchain, JDK, FFmpeg, ccache) and ANGLE in the baseline
+      - name: Bootstrap (toolchain, JDK, FFmpeg, ccache, ANGLE) in the baseline
         run: |
           tools/linux-baseline/baseline.sh run python3 tools/bootstrap.py --jdk --ccache
-          tools/linux-baseline/baseline.sh run python3 tools/angle/build_angle.py --jobs 4
-      # Saved right away, so a later failure never throws away a multi-hour ANGLE build.
+          tools/linux-baseline/baseline.sh run python3 tools/angle/fetch_angle.py
+      # Saved right away, so a later failure never throws away the toolchain downloads.
       - name: Save baseline dependencies
         if: steps.deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
             .deps/baseline-data/dev-cache/toolchains
-            .deps/baseline-data/dev-cache/angle/prebuilt
           key: ${{ env.DEPS_KEY }}
 
       # Always the shipped configuration: the linux-baseline preset (its toolchain file selects libc++). Test
@@ -214,6 +213,10 @@ jobs:
         run: |
           tools/packaging/linux/build_packages.sh --out dist/packages
           mv dist/Venture-layoutlib-*.zip dist/packages/
+          # FFmpeg's source, which the packages point to (licenses/ffmpeg/SOURCE.txt) rather
+          # than carry: the pinned upstream release and its signature, once per release.
+          cp .deps/ffmpeg/archive/ffmpeg-8.1.3.tar.xz dist/packages/Venture-source-ffmpeg-8.1.3.tar.xz
+          cp .deps/ffmpeg/signature/release.asc dist/packages/Venture-source-ffmpeg-8.1.3.tar.xz.asc
       - uses: actions/upload-artifact@v4
         if: inputs.package
         with:
