@@ -39,9 +39,8 @@ bool wanted() {
   std::lock_guard lock(state().mutex);
   return state().remote_emulation && gear_vr_era();
 }
-// An app that reads the controllers itself (Dead and Buried, Elevator... to the
-// Moon!, VrApi 1.13) presses its buttons through them: a tap at the screen's
-// centre with every trigger or A press took its menu clicks.
+// An app that reads the controllers itself has their trigger: only the
+// touchpad's stand-ins tap for it.
 bool app_reads_controllers() {
   std::lock_guard lock(state().mutex);
   return state().app_reads_controllers;
@@ -61,15 +60,20 @@ void frame(Mobile *mobile) {
   if (!wanted()) return;
   RemoteState left, right;
   const bool has_left = read(mobile, 1, left), has_right = read(mobile, 2, right);
-  // Tap: the trigger, A or a stick click (the touchpad's click on a Gear VR controller).
-  const bool touchpad = !app_reads_controllers();
-  const bool tap = touchpad && has_right && (right.buttons & (0x20000000u | 1u | 0x80000000u));
-  // Back: B, or the left controller's Y or menu button.
+  // Either hand. Tap: A, X or a stick click, the stand-ins for the Gear VR
+  // controller's touchpad click, which reached the app as a tap even when it also
+  // read the controller (Easter Rising starts on one). The trigger taps too for an
+  // app that never reads the controllers (Cubey Tube), as the only press it can see.
+  const std::uint32_t trigger = app_reads_controllers() ? 0u : 0x20000000u;
+  const bool tap = (has_right && (right.buttons & (1u | 0x80000000u | trigger))) ||
+                   (has_left && (left.buttons & (0x100u | 0x80000000u | trigger)));
+  // Back: B, Y or the menu button.
   const bool back = (has_right && (right.buttons & 2u)) || (has_left && (left.buttons & (0x200u | 0x100000u)));
-  // Swipe: the right stick pushed most of the way.
+  // Swipe: a stick pushed most of the way, the right one first.
   int swipe = -1;
-  if (touchpad && has_right) {
-    const float x = right.joystick.x, y = right.joystick.y;
+  for (const auto *stick : {has_right ? &right.joystick : nullptr, has_left ? &left.joystick : nullptr}) {
+    if (!stick || swipe >= 0) continue;
+    const float x = stick->x, y = stick->y;
     if (std::fabs(x) > 0.7f || std::fabs(y) > 0.7f)
       swipe = std::fabs(x) >= std::fabs(y) ? (x > 0 ? 0 : 1) : (y > 0 ? 2 : 3);
   }

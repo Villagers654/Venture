@@ -1,4 +1,5 @@
 #include "hle/openxr/controller_layer.h"
+#include "common/environment.h"
 #include "common/log.h"
 #include "core/wait.h"
 #include "core/xr_call_trace.h"
@@ -101,16 +102,25 @@ constexpr std::string_view kPro = "/interaction_profiles/facebook/touch_controll
 constexpr std::string_view kSimple = "/interaction_profiles/khr/simple_controller";
 constexpr const char* kHandRoots[2]{"/user/hand/left", "/user/hand/right"};
 
+// The Touch controller the player chose for the game (VENTURE_CONTROLLER), or
+// empty for a Quest 3's Touch Plus.
+std::string_view chosen_controller() {
+  static const std::string_view chosen = [] {
+    const char* name = venture::environment::getenv("VENTURE_CONTROLLER");
+    const std::string_view n = name ? name : "";
+    return n == "touch" ? kTouch : n == "touch_pro" ? kPro : n == "touch_plus" ? kPlus : std::string_view{};
+  }();
+  return chosen;
+}
 // The order a Quest 3 answers in for its Touch Plus controllers: Touch Plus where
 // the game binds it, else Touch, which every Touch controller also answers to;
 // Pro, which a Quest 3's controllers never report, and the simple controller
-// last. -1: not a Quest controller profile.
+// last. The player's chosen controller goes first. -1: not a Quest controller profile.
 int quest_rank(std::string_view profile) {
-  if (profile == kPlus) return 0;
-  if (profile == kTouch) return 1;
-  if (profile == kPro) return 2;
-  if (profile == kSimple) return 3;
-  return -1;
+  const int rank = profile == kPlus ? 0 : profile == kTouch ? 1 : profile == kPro ? 2 : profile == kSimple ? 3 : -1;
+  const auto chosen = chosen_controller();
+  if (rank < 0 || chosen.empty()) return rank;
+  return profile == chosen ? 0 : rank + 1;
 }
 
 // ---- Guest objects ------------------------------------------------------------

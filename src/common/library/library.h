@@ -200,6 +200,26 @@ struct Settings {
   std::map<std::string, controls::Config> game_controls;
   // The choices a game launches with: its own, else the player's.
   const controls::Config& controls_for(std::string_view app_id) const;
+  // Gear VR controls, for Gear VR and Go apps of VrApi before 1.16
+  // (controls::gear_vr): the player's, by controller, where they are not their
+  // Quest controls as the Gear VR controller; and the games that have their own.
+  // A controller without an entry takes its Quest controls as that controller.
+  controls::Config gear_controls;
+  std::map<std::string, controls::Config> game_gear_controls;
+  const controls::Config& gear_controls_for(std::string_view app_id) const;
+  // The headset and controllers games are told they run on (the Controls page,
+  // and a game's own over it): a DeviceIdentity name ("quest2") and a Touch
+  // controller ("touch", "touch_pro", "touch_plus"); empty is automatic.
+  struct Emulated {
+    std::string headset, controller;
+    bool operator==(const Emulated &) const = default;
+  };
+  Emulated emulated;
+  std::map<std::string, Emulated> game_emulated;
+  Emulated emulated_for(std::string_view app_id) const;
+  // The headset Venture tells the Meta store it is (meta::kStoreHeadsets);
+  // empty is Quest 3. Loading settings applies it (meta::set_store_headset).
+  std::string store_headset;
   // Whether a texture compression change, from one effective mode to another
   // (texture_compression_modes ids), warns first: from Always to Automatic or
   // Off, until the warning has been acknowledged.

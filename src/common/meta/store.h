@@ -150,6 +150,21 @@ Snapshot parse_library(const Json &response);
 std::string cover_from_page(std::string_view html);
 Plan build_plan(std::string_view app_id, const Json &binary);
 Plan parse_plan(const Json &json);
+// The headset Venture tells the Meta store it is, by Meta's hmdType name:
+// Meta offers the build made for that headset. Quest 3 unless set.
+struct StoreHeadset {
+  std::string_view hmd, label;
+};
+inline constexpr StoreHeadset kStoreHeadsets[] = {{"MONTEREY", "Meta Quest"},
+                                                  {"HOLLYWOOD", "Meta Quest 2"},
+                                                  {"SEACLIFF", "Meta Quest Pro"},
+                                                  {"EUREKA", "Meta Quest 3"},
+                                                  {"PANTHER", "Meta Quest 3S"}};
+inline constexpr std::string_view kDefaultStoreHeadset = "EUREKA";
+bool store_headset_known(std::string_view hmd);
+// Process-wide, for every Store; an unknown or empty name is Quest 3.
+void set_store_headset(std::string_view hmd);
+std::string store_headset();
 class Store {
 public:
   using Transport = std::function<Json(std::string_view, const http::Fields &)>;

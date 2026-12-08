@@ -553,6 +553,9 @@ void apply_style() {
   // Lines are drawn as geometry: the baked line textures need linear
   // sampling, and the atlas is sampled nearest (see begin_frame).
   st.AntiAliasedLinesUseTex = false;
+  // Circles and rounded corners within a tenth of a pixel of round (ImGui's
+  // default allows 0.3, which shows facets on rings and large pills).
+  st.CircleTessellationMaxError = 0.1f;
   st.ScaleAllSizes(g_scale);
   st.FontScaleDpi = g_scale;
 }
@@ -649,7 +652,7 @@ void draw_sidebar_icon(ImDrawList* dl, ImVec2 center, float size, bool collapsed
 }
 
 void status_dot(ImDrawList* dl, ImVec2 center, float radius, ImU32 col) {
-  dl->AddCircleFilled(center, s(radius), col, 16);
+  dl->AddCircleFilled(center, s(radius), col, 0);
 }
 
 namespace {
@@ -894,7 +897,7 @@ bool icon_button(const char* id, char32_t glyph, const char* tip, float size, bo
   float radius = dim.x * 0.5f - s(0.9f) * in.press;
   ImU32 bg = color::alpha(filled ? color::mix(color::surface_hi, color::surface_top, in.hover) : color::surface_hi,
                           std::max(rest, std::max(in.press, in.hover)));
-  dl->AddCircleFilled(c, radius, bg, 40);
+  dl->AddCircleFilled(c, radius, bg, 0);
   ImU32 fg = enabled ? color::mix(color::text2, color::text, std::max(in.hover, rest * 0.6f))
                      : color::alpha(color::text3, 0.6f);
   if (*icon(glyph))
@@ -920,7 +923,7 @@ bool filter_chip(const char* id_label, bool selected) {
   const float count_gap = count.empty() ? 0.f : std::round(s(5));
   const float label_w = measure(font, kSmall + 1, label).x;
   const float count_w = count.empty() ? 0.f : measure(font, kSmall + 1, count).x;
-  ImVec2 size{std::round(label_w + count_gap + count_w + s(28)), s(34)};
+  ImVec2 size{std::round(label_w + count_gap + count_w + s(32)), s(38)};  // the search field's height
   ImGui::PushID(id_label);
   ImVec2 p = ImGui::GetCursorScreenPos();
   auto in = interact("##chip", size);
@@ -1335,7 +1338,7 @@ void spinner(float radius, ImU32 col) {
   ImVec2 c{p.x + r, p.y + r};
   float t = float(wall_time()) * 6.2f;
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  dl->AddCircle(c, r - s(1.5f), color::alpha(col, 0.18f), 32, s(2.25f));
+  dl->AddCircle(c, r - s(1.5f), color::alpha(col, 0.18f), 0, s(2.25f));
   dl->PathClear();
   dl->PathArcTo(c, r - s(1.5f), t, t + IM_PI * 1.35f, 32);
   dl->PathStroke(col, 0, s(2.25f));

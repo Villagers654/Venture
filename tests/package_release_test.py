@@ -42,7 +42,7 @@ if layoutlib:
     # layoutlib is its own release file, downloaded the first time a 2D app needs it.
     component = json.loads((layout / "layoutlib.json").read_text())
     archive = layout.parent / component["url"].rsplit("/", 1)[1]
-    assert component["url"] == f"{release.RELEASES}/v{release.venture_version()}/{archive.name}"
+    assert component["url"] == f"{release.RELEASES}/{release.release_tag()}/{archive.name}"
     assert component["size"] == archive.stat().st_size
     assert component["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
     with zipfile.ZipFile(archive) as packed:

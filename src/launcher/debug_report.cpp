@@ -25,7 +25,9 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -36,7 +38,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 #else
+#include <sys/statfs.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 extern char **environ;
@@ -148,8 +152,40 @@ void system_section(std::string &out) {
                      std::thread::hardware_concurrency());
   MEMORYSTATUSEX memory{.dwLength = sizeof(MEMORYSTATUSEX)};
   if (GlobalMemoryStatusEx(&memory))
+  {
     out += std::format("RAM: {:.1f} GiB, {:.1f} GiB available\n", memory.ullTotalPhys / 1073741824.0,
                        memory.ullAvailPhys / 1073741824.0);
+    // The commit limit (RAM plus page file): GPU drivers charge video memory
+    // to it, and a small page file fails allocations with RAM still free.
+    out += std::format("Commit limit: {:.1f} GiB, {:.1f} GiB available\n", memory.ullTotalPageFile / 1073741824.0,
+                       memory.ullAvailPageFile / 1073741824.0);
+  }
+  {
+    // Power: a laptop on battery or a power saver plan runs the CPU and GPU slowly.
+    std::string power;
+    SYSTEM_POWER_STATUS status{};
+    if (GetSystemPowerStatus(&status) && status.BatteryFlag != 128 && status.BatteryFlag != 255)
+      power = std::format("{}, battery {}%", status.ACLineStatus == 1 ? "plugged in" : "on battery",
+                          status.BatteryLifePercent <= 100 ? int(status.BatteryLifePercent) : -1);
+    const auto scheme = narrow(reg_string(HKEY_LOCAL_MACHINE,
+                                          L"SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes",
+                                          L"ActivePowerScheme"));
+    struct Plan {
+      const char *guid, *name;
+    };
+    static constexpr Plan plans[] = {{"381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"},
+                                     {"8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "High performance"},
+                                     {"a1841308-3541-4fab-bc81-f71556f20b4a", "Power saver"},
+                                     {"e9a42b02-d5df-448d-aa00-03f14749eb61", "Ultimate Performance"}};
+    std::string plan = scheme.empty() ? "unknown" : scheme;
+    for (const auto &p : plans)
+      if (scheme == p.guid) plan = p.name;
+    out += std::format("Power: plan {}{}\n", plan, power.empty() ? "" : ", " + power);
+    // Hardware-accelerated GPU scheduling (HAGS): 2 on, 1 off.
+    if (const auto hags = reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+                                    L"HwSchMode"))
+      out += std::format("Hardware-accelerated GPU scheduling: {}\n", *hags == 2 ? "on" : *hags == 1 ? "off" : "?");
+  }
   const std::wstring display = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
   for (const auto &sub : reg_subkeys(HKEY_LOCAL_MACHINE, display.c_str())) {
     std::wstring key = display + L"\\" + sub;
@@ -210,17 +246,36 @@ void system_section(std::string &out) {
   // and reclaimable memory it can give back). _SC_AVPHYS_PAGES is MemFree, which
   // a busy Linux system keeps near zero: a 16 GB Steam Frame showed "0.4 GiB free".
   long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGE_SIZE);
-  double available = double(sysconf(_SC_AVPHYS_PAGES)) * size;
+  double available = double(sysconf(_SC_AVPHYS_PAGES)) * size, swap_total = -1, swap_free = 0;
   {
     std::ifstream meminfo("/proc/meminfo");
     for (std::string line; std::getline(meminfo, line);)
-      if (line.starts_with("MemAvailable:")) {
-        available = std::strtod(line.c_str() + 13, nullptr) * 1024.0;
-        break;
-      }
+      if (line.starts_with("MemAvailable:")) available = std::strtod(line.c_str() + 13, nullptr) * 1024.0;
+      else if (line.starts_with("SwapTotal:")) swap_total = std::strtod(line.c_str() + 10, nullptr) * 1024.0;
+      else if (line.starts_with("SwapFree:")) swap_free = std::strtod(line.c_str() + 9, nullptr) * 1024.0;
   }
   out += std::format("RAM: {:.1f} GiB, {:.1f} GiB available\n", double(pages) * size / 1073741824.0,
                      available / 1073741824.0);
+  // Little or no swap makes the kernel's OOM killer end the game where Windows would page.
+  if (swap_total >= 0)
+    out += std::format("Swap: {:.1f} GiB, {:.1f} GiB free\n", swap_total / 1073741824.0, swap_free / 1073741824.0);
+  {
+    // Power: a laptop on battery or a power-saver profile runs the CPU and GPU slowly.
+    std::string power = read_file("/sys/firmware/acpi/platform_profile", 64);
+    if (!power.empty()) power = "profile " + power;
+    std::erase(power, '\n');
+    std::error_code ec;
+    for (const auto &supply : fs::directory_iterator("/sys/class/power_supply", ec)) {
+      std::string type = read_file(supply.path() / "type", 32), status = read_file(supply.path() / "status", 32),
+                  capacity = read_file(supply.path() / "capacity", 8);
+      if (!type.starts_with("Battery") || capacity.empty()) continue;
+      std::erase(status, '\n');
+      std::erase(capacity, '\n');
+      power += std::format("{}battery {}% ({})", power.empty() ? "" : ", ", capacity, status);
+      break;
+    }
+    if (!power.empty()) out += std::format("Power: {}\n", power);
+  }
   // Names and kernel drivers from lspci, else the PCI ids sysfs gives.
   if (auto gpus = gpu_names(); !gpus.empty()) {
     out += gpus;
@@ -538,11 +593,30 @@ std::string session_facts(const fs::path &file) {
   std::ifstream in(file, std::ios::binary);
   std::string facts;
   if (!in) return facts;
-  for (std::string line; std::getline(in, line) && facts.size() < 16 * 1024;)
+  // What the game is and what it ran on, from lines logged anyway: the native
+  // slice (ARM32 or ARM64), the guest graphics API, the GPU, the controllers.
+  static constexpr std::pair<std::string_view, size_t> identity[] = {
+      {" [launch] Selected APK native slice ", 200}, {" [launch] Guest device identity: ", 200},
+      {" [launch] Android display ", 200},          {" [gfx] Host GPU: ", 300},
+      {" [gfx] ANGLE Vulkan EGL ", 200},            {" [gles] Guest GLES ", 260},
+      {" [vulkan] Guest device: ", 300},            {" [xr] Controllers: ", 300},
+      {" [xr] Bindings for ", 200}};
+  size_t controller_lines = 0;
+  for (std::string line; std::getline(in, line) && facts.size() < 16 * 1024;) {
     if (line.find(" [facts] ") != std::string::npos || line.find(" [eye-scale] ") != std::string::npos ||
         line.find("OpenXR API layer broken: ") != std::string::npos ||
-        line.find("without the broken OpenXR API layers") != std::string::npos)
+        line.find("without the broken OpenXR API layers") != std::string::npos) {
       facts += line.substr(0, 1024) + "\n";
+      continue;
+    }
+    for (const auto &[marker, limit] : identity)
+      if (line.find(marker) != std::string::npos) {
+        // Controllers change during a session: the first few changes are enough.
+        if (marker.starts_with(" [xr] ") && ++controller_lines > 12) break;
+        facts += line.substr(0, limit) + "\n";
+        break;
+      }
+  }
   return facts;
 }
 void facts_section(std::string &out, const fs::path &file) {
@@ -902,6 +976,9 @@ struct Run {
   std::optional<Clock::time_point> started, ended;
   std::string result;
   bool failed = false;
+  // The Venture that ran, and the VENTURE_ variables it got (the settings it
+  // ran with); logs of runs before alpha 21 have neither.
+  std::string version, settings;
 };
 Run read_run(const fs::path &log, const fs::path &console) {
   Run run;
@@ -923,8 +1000,13 @@ Run read_run(const fs::path &log, const fs::path &console) {
         run.started = std::chrono::sys_days(std::chrono::year(y) / mo / d) + std::chrono::hours(h) +
                       std::chrono::minutes(mi) + std::chrono::seconds(sec);
     }
+    constexpr std::string_view version = " [launch] Venture ", settings = " [launch] Run settings: ";
+    if (auto at = line.find(version); at != std::string::npos && run.version.empty())
+      run.version = one_line(std::string_view(line).substr(at + version.size()), 80);
+    if (auto at = line.find(settings); at != std::string::npos && run.settings.empty())
+      run.settings = one_line(std::string_view(line).substr(at + settings.size()), 16000);
     if (auto at = line.find("] Exit code: "); at != std::string::npos) {
-      exit = std::atoi(line.c_str() + at + 13);
+      exit =std::atoi(line.c_str() + at + 13);
       stopped = line.find("(stop requested)") != std::string::npos;
       host_quit = line.find("(quit from the VR runtime)") != std::string::npos;
     }
@@ -970,6 +1052,221 @@ Run read_run(const fs::path &log, const fs::path &console) {
     run.result = "no exit recorded (still running, or Venture was closed while it ran)";
   }
   return run;
+}
+
+// The settings the last run got, from its log, and those a launch now would
+// change: a player often changes settings after a failure, before the report.
+void run_settings_section(std::string &out, const std::string &logged, const fs::path &data,
+                          const std::string &app_id) {
+  out += "Settings the last run used: ";
+  if (logged.empty()) {
+    out += "not recorded (runs before alpha 21 do not log them)\n";
+    return;
+  }
+  out += logged + "\n";
+  std::map<std::string, std::string> then;
+  for (size_t at = 0; at < logged.size();) {
+    // Values hold no spaces except paths; a token without '=' continues the value before it.
+    auto end = logged.find(" VENTURE_", at);
+    if (end == std::string::npos) end = logged.size();
+    const auto token = logged.substr(at, end - at);
+    if (const auto eq = token.find('='); eq != std::string::npos) then[token.substr(0, eq)] = token.substr(eq + 1);
+    at = end + 1;
+  }
+  library::Settings s;
+  try {
+    s = library::Settings::load(data);
+  } catch (const std::exception &) {
+    s = library::Settings::defaults(data);
+  }
+  std::string changed;
+  for (const auto &[key, value] : library::launch_environment(s, app_id)) {
+    const auto it = then.find(key);
+    if (it == then.end()) changed += std::format("  {}: unset then, {} now\n", key, value);
+    else if (it->second != value) changed += std::format("  {}: {} then, {} now\n", key, it->second, value);
+  }
+  out += changed.empty() ? "Changed since: nothing a launch sets\n" : "Changed since (a new launch would use these):\n" + changed;
+}
+
+// The game's earlier runs (runs.tsv, which the runtime's supervisor writes at
+// each exit) and the run before the last (its .prev.log): whether the game
+// worked before, and on which Venture.
+void earlier_runs_section(std::string &out, const fs::path &logs, const std::string &package) {
+  std::vector<std::string> rows;
+  {
+    const std::string text = tail_log(logs / "runs.tsv", 128 << 10);
+    for (const auto &line : lines_of(text)) {
+      std::vector<std::string> f;
+      for (size_t at = 0;;) {
+        const auto tab = line.find('\t', at);
+        f.push_back(line.substr(at, tab == std::string::npos ? std::string::npos : tab - at));
+        if (tab == std::string::npos) break;
+        at = tab + 1;
+      }
+      if (f.size() < 5 || f[2] != package) continue;
+      const int code = std::atoi(f[4].c_str());
+      std::string what = code == 0 ? "exited normally" : library::runtime_failure("", code);
+      if (f.size() > 5 && !f[5].empty() && f[5] != "\r") what += " (" + one_line(f[5], 80) + ")";
+      rows.push_back(std::format("  {} to {}  Venture {}  exit {}: {}", f[0], f[1].size() > 11 ? f[1].substr(11) : f[1],
+                                 f[3], code, one_line(what, 200)));
+    }
+  }
+  std::string previous;
+  const auto prev_log = logs / ("runtime-" + package + ".prev.log");
+  std::error_code ec;
+  if (fs::exists(prev_log, ec)) {
+    const auto prev = read_run(prev_log, logs / ("runtime-" + package + ".console.prev.log"));
+    previous = std::format("The run before the last{}{}: {}\n",
+                           prev.started ? " (started " + local_time(*prev.started) + ")" : std::string(),
+                           prev.version.empty() ? std::string() : ", Venture " + prev.version, prev.result);
+  }
+  if (rows.empty() && previous.empty()) return;
+  out += "\n=== Earlier runs of this game ===\n" + previous;
+  if (!rows.empty()) {
+    constexpr size_t kShown = 20;
+    out += std::format("Runs recorded on this PC ({}{}, UTC, newest last):\n", rows.size(),
+                       rows.size() > kShown ? std::format(", the last {} shown", kShown) : std::string());
+    for (size_t i = rows.size() > kShown ? rows.size() - kShown : 0; i < rows.size(); ++i) out += rows[i] + "\n";
+  }
+}
+
+// After a device loss: the one-switch tests that tell whether something
+// Venture adds to the game's GPU work caused it, from the settings the run
+// used and what its log shows was on.
+std::vector<std::string> device_loss_tests(const std::string &log) {
+  std::vector<std::string> steps;
+  // gfx/foveation_vulkan.cpp logs the first pass it foveates: the setting
+  // alone does not say (a GPU without shading-rate attachments renders at full rate).
+  if (log.find(" [gfx] Foveation: first ") != std::string::npos)
+    steps.push_back("If it happens again, set Foveated rendering to Off for this game (its Settings > Display), play "
+                    "until it would have failed, and send a report from that run: it shows whether foveation is the "
+                    "cause.");
+  // The game's own Vulkan device: the troubleshooting switches apply to it.
+  if (log.find(" [vulkan] Guest device: ") != std::string::npos)
+    steps.push_back("If it still happens, turn GPU bounds checks the other way in the game's Settings > Advanced and "
+                    "send a report from that run too.");
+  return steps;
+}
+
+// The log's most repeated lines, numbers and addresses folded: one message
+// written thousands of times (a 6 GB log in four minutes once) slows the game
+// and pushes everything else out of the log, and its text names the source.
+void repeated_lines_section(std::string &out, const fs::path &file) {
+  const std::string text = tail_log(file, 24u << 20);
+  if (text.empty()) return;
+  struct Seen {
+    size_t count = 0;
+    std::string example;
+  };
+  std::unordered_map<std::string, Seen> seen;
+  size_t lines = 0;
+  for (size_t at = 0; at < text.size();) {
+    auto end = text.find('\n', at);
+    if (end == std::string::npos) end = text.size();
+    std::string_view line(text.data() + at, end - at);
+    at = end + 1;
+    // "   12.345  6789 I [tag] message": the time and thread go.
+    const auto tag = line.find(" [");
+    if (tag == std::string_view::npos || tag > 24) continue;
+    ++lines;
+    const auto body = line.substr(tag - 1);
+    std::string key;
+    key.reserve(body.size());
+    for (size_t i = 0; i < body.size() && key.size() < 160; ++i) {
+      const char c = body[i];
+      if (std::isdigit(static_cast<unsigned char>(c))) {
+        // A number, a hex run ("7f3a") or a 0x address all fold to one '#'.
+        if (c == '0' && i + 2 < body.size() && body[i + 1] == 'x' && std::isxdigit(static_cast<unsigned char>(body[i + 2])))
+          ++i;
+        while (i + 1 < body.size() && std::isxdigit(static_cast<unsigned char>(body[i + 1]))) ++i;
+        key += '#';
+      } else key += c;
+    }
+    auto &entry = seen[key];
+    if (!entry.count++) entry.example = one_line(body, 240);
+  }
+  std::vector<std::pair<size_t, const Seen *>> top;
+  for (const auto &[key, entry] : seen)
+    if (entry.count >= 2000) top.emplace_back(entry.count, &entry);
+  if (top.empty()) return;
+  std::ranges::sort(top, std::greater{}, &std::pair<size_t, const Seen *>::first);
+  if (top.size() > 8) top.resize(8);
+  std::error_code ec;
+  const auto size = fs::file_size(file, ec);
+  out += std::format("\n=== Most repeated log lines ({} lines read{}) ===\n", lines,
+                     ec ? std::string() : std::format(" of a {} KiB log", (size + 1023) / 1024));
+  for (const auto &[count, entry] : top)
+    out += std::format("{:>8}x {}\n", count, entry->example);
+}
+
+// The host XR trace (runtime xr/host_trace.h, the compositor diagnostic build):
+// the session's milestones, every runtime event, failed call and BAD layer,
+// the frames around the last session state changes, the last two minutes of
+// once-a-second lines and the trace's end, within 160 KiB.
+void xr_trace_section(std::string &out, const fs::path &log) {
+  const auto trace = fs::path(log).concat(".xrtrace");
+  std::error_code ec;
+  if (!fs::exists(trace, ec)) return;
+  constexpr size_t kKeys = 300, kSeconds = 120, kEnd = 250, kBefore = 40, kAfter = 80, kEvents = 6;
+  constexpr size_t kCap = 160 << 10;
+  std::deque<std::string> keys, seconds, end, recent;
+  std::deque<std::vector<std::string>> windows;  // around each state change, newest last
+  size_t after = 0, lines = 0;
+  static constexpr std::string_view milestones[] = {
+      " EVENT ",          "BAD(",           " FAIL",           " STALL ",          " NOTE ",
+      " xrCreateSession", " xrBeginSession", " xrEndSession",   " xrDestroySession", " xrRequestExitSession",
+      " xrCreateSwapchain", " xrDestroySwapchain", " xrCreateInstance", " xrDestroyInstance", "# "};
+  for (const auto &file : {fs::path(trace).concat(".1"), trace}) {
+    std::ifstream in(file, std::ios::binary);
+    for (std::string line; std::getline(in, line);) {
+      ++lines;
+      if (line.size() > 1500) line = line.substr(0, 1500) + " ...";
+      const bool second = line.find(" SECOND ") != std::string::npos;
+      if (second) {
+        seconds.push_back(line);
+        if (seconds.size() > kSeconds) seconds.pop_front();
+      }
+      if (!second && std::ranges::any_of(milestones, [&](auto m) { return line.find(m) != std::string::npos; })) {
+        keys.push_back(line);
+        if (keys.size() > kKeys) keys.pop_front();
+      }
+      if (after) {
+        windows.back().push_back(line);
+        --after;
+      }
+      if (line.find(" EVENT session_state=") != std::string::npos) {
+        windows.emplace_back(recent.begin(), recent.end());
+        windows.back().push_back(line);
+        if (windows.size() > kEvents) windows.pop_front();
+        after = kAfter;
+      }
+      recent.push_back(line);
+      if (recent.size() > kBefore) recent.pop_front();
+      end.push_back(line);
+      if (end.size() > kEnd) end.pop_front();
+    }
+  }
+  if (!lines) return;
+  std::string text = std::format("\n=== Host XR trace ({} lines, {} KiB{}) ===\n", lines,
+                                 (fs::file_size(trace, ec) + 1023) / 1024,
+                                 fs::exists(fs::path(trace).concat(".1"), ec) ? " plus an earlier part" : "");
+  text += "Milestones, events, failures and BAD layers:\n";
+  for (const auto &k : keys) text += k + "\n";
+  for (const auto &w : windows) {
+    text += "Around a session state change:\n";
+    for (const auto &l : w) text += l + "\n";
+  }
+  text += "Once a second, the last two minutes:\n";
+  for (const auto &s : seconds) text += s + "\n";
+  text += "End of the trace:\n";
+  for (const auto &e : end) text += e + "\n";
+  if (text.size() > kCap) {
+    // Keep the start (milestones) and the end, which hold the failure.
+    const auto head = text.substr(0, kCap / 3);
+    const auto tail = text.substr(text.size() - (kCap - head.size()));
+    text = head.substr(0, head.rfind('\n') + 1) + "... left out ...\n" + tail.substr(tail.find('\n') + 1);
+  }
+  out += text;
 }
 
 // The span system logs are matched against: the run, with a little margin.
@@ -1068,6 +1365,7 @@ bool relevant_process(std::string name) {
   return false;
 }
 #ifdef _WIN32
+void busiest_processes_section(std::string &out);
 void processes_section(std::string &out) {
   std::vector<std::string> found;
   if (HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); snapshot != INVALID_HANDLE_VALUE) {
@@ -1082,6 +1380,51 @@ void processes_section(std::string &out) {
   out += "\n=== VR processes running now ===\n";
   for (const auto &p : found) out += p + "\n";
   if (found.empty()) out += "(none)\n";
+  busiest_processes_section(out);
+}
+// The programs using the most CPU over half a second as the report is made:
+// a background capture, sync or update job competes with the game for the
+// CPU (and its overlay or capture for the GPU).
+void busiest_processes_section(std::string &out) {
+  struct Sample {
+    std::string name;
+    std::uint64_t cpu = 0, memory = 0;
+  };
+  auto sample = [] {
+    std::unordered_map<DWORD, Sample> samples;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return samples;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof entry;
+    for (bool more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+      HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+      if (!process) continue;
+      FILETIME created, exited, kernel, user;
+      if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+        auto value = [](FILETIME t) { return (std::uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        PROCESS_MEMORY_COUNTERS memory{};
+        GetProcessMemoryInfo(process, &memory, sizeof memory);
+        samples[entry.th32ProcessID] = {narrow(entry.szExeFile), value(kernel) + value(user), memory.WorkingSetSize};
+      }
+      CloseHandle(process);
+    }
+    CloseHandle(snapshot);
+    return samples;
+  };
+  const auto before = sample();
+  const auto started = std::chrono::steady_clock::now();
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const auto after = sample();
+  const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() * 1e7;
+  std::vector<std::pair<double, const Sample *>> busy;
+  for (const auto &[pid, s] : after)
+    if (auto it = before.find(pid); it != before.end() && pid != GetCurrentProcessId() && s.cpu >= it->second.cpu)
+      if (const double share = double(s.cpu - it->second.cpu) / wall * 100; share >= 3) busy.emplace_back(share, &s);
+  std::ranges::sort(busy, std::greater{}, &std::pair<double, const Sample *>::first);
+  if (busy.size() > 8) busy.resize(8);
+  out += "\n=== Busiest programs now (CPU over 0.5 s; 100% is one thread) ===\n";
+  for (const auto &[share, s] : busy) out += std::format("{:.0f}% {} ({} MiB)\n", share, s->name, s->memory >> 20);
+  if (busy.empty()) out += "(none above 3%)\n";
 }
 // Windows' own record of the run: application crashes (Application Error,
 // Windows Error Reporting) of Venture and the VR runtime, and display driver
@@ -1096,8 +1439,23 @@ void windows_events(std::string &out, std::string &evidence, const Window &windo
     std::string filter;
     bool all;  // every event of the filter, not only those naming a relevant program
   };
+  // A PC that reset or powered off during the run logs it at the next boot,
+  // after the run's window: Kernel-Power 41 (rebooted without a clean
+  // shutdown), EventLog 6008 (unexpected shutdown), WHEA hardware errors (CPU,
+  // memory, PCIe), and BugCheck 1001 (a blue screen and its code).
+  const auto since_run = std::format("TimeCreated[@SystemTime>='{}' and @SystemTime<='{}']", utc(window.from),
+                                     utc(window.to + std::chrono::minutes(30)));
   const Query queries[] = {
       {"Application", std::format("*[System[(Level=1 or Level=2) and {}]]", when), false},
+      {"System",
+       std::format("*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or "
+                   "(Provider[@Name='EventLog'] and EventID=6008) or Provider[@Name='Microsoft-Windows-WHEA-Logger'] "
+                   "or (Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001)) and {}]]",
+                   since_run),
+       true},
+      // Application Hang (1002): Windows saw Venture's window stop responding.
+      {"Application",
+       std::format("*[System[Provider[@Name='Application Hang'] and {}]]", when), false},
       {"System",
        std::format("*[System[Provider[@Name='Display' or @Name='nvlddmkm' or @Name='amdkmdag' or @Name='amdwddmg' "
                    "or @Name='igfx'] and (Level=1 or Level=2 or Level=3) and {}]]",
@@ -1153,7 +1511,7 @@ void windows_events(std::string &out, std::string &evidence, const Window &windo
       std::string entry = std::format("{} {}{}: {}", date, source, id.empty() ? "" : " event " + id, description);
       std::erase_if(entry, [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
       found.push_back(std::move(entry));
-      if (found.size() >= 12) break;
+      if (found.size() >= 20) break;
     }
   }
   if (found.empty()) return;
@@ -1177,6 +1535,44 @@ void processes_section(std::string &out) {
   if (std::getenv("FLATPAK_ID")) out += "(inside the Flatpak sandbox: host processes are not visible)\n";
   for (const auto &p : found) out += p + "\n";
   if (found.empty()) out += "(none)\n";
+  // The programs using the most CPU over half a second, as on Windows.
+  struct Sample {
+    std::string name;
+    std::uint64_t ticks = 0, rss = 0;
+  };
+  auto sample = [] {
+    std::unordered_map<std::string, Sample> samples;
+    std::error_code ec;
+    for (const auto &e : fs::directory_iterator("/proc", ec)) {
+      auto pid = e.path().filename().string();
+      if (pid.empty() || !std::ranges::all_of(pid, [](unsigned char c) { return std::isdigit(c); })) continue;
+      // "pid (comm) state ppid ... utime(14) stime(15) ... rss(24)": comm may hold spaces, so split after the last ')'.
+      const auto stat = read_file(e.path() / "stat", 1024);
+      const auto close = stat.rfind(')');
+      if (close == std::string::npos) continue;
+      std::istringstream fields(stat.substr(close + 2));
+      std::vector<std::string> f{std::istream_iterator<std::string>(fields), {}};
+      if (f.size() < 22) continue;
+      const auto open = stat.find('(');
+      samples[pid] = {stat.substr(open + 1, close - open - 1), std::stoull(f[11]) + std::stoull(f[12]),
+                      std::stoull(f[21]) * std::uint64_t(sysconf(_SC_PAGESIZE))};
+    }
+    return samples;
+  };
+  const auto before = sample();
+  const auto started = std::chrono::steady_clock::now();
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const auto after = sample();
+  const double ticks = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() * sysconf(_SC_CLK_TCK);
+  std::vector<std::pair<double, const Sample *>> busy;
+  for (const auto &[pid, s] : after)
+    if (auto it = before.find(pid); it != before.end() && pid != std::to_string(getpid()) && s.ticks >= it->second.ticks)
+      if (const double share = double(s.ticks - it->second.ticks) / ticks * 100; share >= 3) busy.emplace_back(share, &s);
+  std::ranges::sort(busy, std::greater{}, &std::pair<double, const Sample *>::first);
+  if (busy.size() > 8) busy.resize(8);
+  out += "\n=== Busiest programs now (CPU over 0.5 s; 100% is one thread) ===\n";
+  for (const auto &[share, s] : busy) out += std::format("{:.0f}% {} ({} MiB)\n", share, s->name, s->rss >> 20);
+  if (busy.empty()) out += "(none above 3%)\n";
 }
 // GPU names and their kernel drivers, from lspci when it is installed.
 std::string gpu_names() {
@@ -1229,6 +1625,60 @@ void xr_services(std::string &out) {
 }
 #endif
 
+// Free space, file system and placement of a folder Venture writes to. A full
+// drive fails imports and cache writes; cloud-synced, network and FAT drives
+// and non-ASCII paths have each broken launches before. No path is printed.
+std::string storage_line(std::string_view label, const fs::path &path) {
+  std::error_code ec;
+  auto existing = path;
+  while (existing.has_relative_path() && !fs::exists(existing, ec)) existing = existing.parent_path();
+  const auto space = fs::space(existing, ec);
+  if (ec || path.empty()) return std::format("{}: unknown\n", label);
+  const double free_gib = double(space.available) / 1073741824.0;
+  std::string line = std::format("{}: {:.1f} GiB free of {:.1f} GiB{}", label, free_gib,
+                                 double(space.capacity) / 1073741824.0, free_gib < 5 ? " (low)" : "");
+  const auto text = paths::utf8(path);
+  if (std::ranges::any_of(text, [](unsigned char c) { return c >= 0x80; })) line += ", non-ASCII path";
+#ifdef _WIN32
+  const auto root = existing.root_path().wstring();
+  wchar_t file_system[MAX_PATH + 1]{};
+  if (GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, file_system, MAX_PATH + 1))
+    line += ", " + narrow(file_system);
+  switch (GetDriveTypeW(root.c_str())) {
+  case DRIVE_REMOTE: line += ", network drive"; break;
+  case DRIVE_REMOVABLE: line += ", removable drive"; break;
+  default: break;
+  }
+  for (auto name : {L"OneDrive", L"OneDriveConsumer", L"OneDriveCommercial"})
+    if (const wchar_t *value = _wgetenv(name); value && *value) {
+      const auto synced = fs::path(value).lexically_normal().wstring();
+      const auto here = existing.lexically_normal().wstring();
+      if (here.size() >= synced.size() && _wcsnicmp(here.c_str(), synced.c_str(), synced.size()) == 0) {
+        line += ", inside OneDrive";
+        break;
+      }
+    }
+#else
+  struct statfs info {};
+  if (statfs(existing.c_str(), &info) == 0) {
+    struct Kind {
+      unsigned long magic;
+      const char *name;
+    };
+    static constexpr Kind kinds[] = {{0xEF53, "ext4"},       {0x9123683E, "btrfs"}, {0x58465342, "xfs"},
+                                     {0x01021994, "tmpfs"},  {0x6969, "nfs"},       {0xFF534D42, "cifs"},
+                                     {0x65735546, "fuse"},   {0x7366746E, "ntfs3"}, {0x4D44, "vfat"},
+                                     {0x2011BAB0, "exfat"},  {0x794C7630, "overlay"}, {0x2FC12FC1, "zfs"},
+                                     {0xF2F52010, "f2fs"},   {0xCA451A4E, "bcachefs"}};
+    std::string name = std::format("fs 0x{:x}", static_cast<unsigned long>(info.f_type));
+    for (const auto &k : kinds)
+      if (static_cast<unsigned long>(info.f_type) == k.magic) name = k.name;
+    line += ", " + name;
+  }
+#endif
+  return line + "\n";
+}
+
 void evidence_from(std::string &out, std::string_view label, const fs::path &file,
                    const std::vector<std::string> &lines) {
   if (lines.empty()) return;
@@ -1239,7 +1689,9 @@ void evidence_from(std::string &out, std::string_view label, const fs::path &fil
 // The errors in every other log written during the run: SteamVR's, the Linux
 // VR runtimes', the system journal and crash records, Windows' event log.
 // Returns the evidence text for the likely-cause rules.
-std::string evidence_section(std::string &out, const Window &window, [[maybe_unused]] bool failed) {
+// `traced`: the run has a host XR trace (the compositor diagnostic build), which
+// also wants the VR runtime's own log ends and every program that crashed.
+std::string evidence_section(std::string &out, const Window &window, [[maybe_unused]] bool failed, bool traced) {
   std::string evidence;
   auto add = [&](std::string_view label, const fs::path &file, std::vector<std::string> lines) {
     for (const auto &l : lines) evidence += l + "\n";
@@ -1273,6 +1725,21 @@ std::string evidence_section(std::string &out, const Window &window, [[maybe_unu
         if (lines.size() > 12) lines.erase(lines.begin(), lines.end() - 12);
         if (!lines.empty()) evidence_from(out, "SteamVR app", file, lines);
       }
+    // With a host XR trace: the end of the compositor's and the server's logs, and
+    // their previous ones (SteamVR moves a log to .previous when it restarts).
+    if (traced)
+      for (const auto &dir : dirs)
+        for (const auto &file : files_in_window(dir, window, 4, [](const fs::path &p) {
+               const auto n = lower_name(p);
+               return n == "vrcompositor.txt" || n == "vrcompositor.previous.txt" || n == "vrserver.txt" ||
+                      n == "vrserver.previous.txt";
+             })) {
+          std::vector<std::string> last;
+          for (const auto &line : lines_of(tail_log(file, 128 << 10)))
+            if (auto text = one_line(line, 400); !text.empty()) last.push_back(text);
+          if (last.size() > 80) last.erase(last.begin(), last.end() - 80);
+          evidence_from(out, "SteamVR log end", file, last);
+        }
   }
 #ifdef _WIN32
   windows_events(out, evidence, window);
@@ -1301,16 +1768,16 @@ std::string evidence_section(std::string &out, const Window &window, [[maybe_unu
     for (const auto &f : found) out += "  " + f + "\n", evidence += f + "\n";
   };
   journal("User journal", {"--user", "--since=" + since, "--until=" + until, "--no-pager", "-o", "short-iso", "-n",
-                           "300", "--grep=(venture|openxr|wivrn|monado|envision|steamvr|vrserver|vrcompositor|"
+                           "300", "--grep=(venture|openxr|wivrn|monado|envision|steamvr|vrserver|vrcompositor|gamescope|"
                            "vulkan|pipewire|xdg-desktop-portal|secret|keyring)"});
   journal("Kernel", {"-k", "--since=" + since, "--until=" + until, "--no-pager", "-o", "short-iso", "-n", "400",
-                     "--grep=(amdgpu|nouveau|nvidia|nvrm|i915|xe |drm|gpu|vulkan|xid|oom)"});
+                     "--grep=(amdgpu|nouveau|nvidia|nvrm|i915|xe |msm|kgsl|adreno|freedreno|drm|gpu|vulkan|xid|oom)"});
   std::vector<std::string> dumps;
-  static const std::regex relevant(R"((venture|steam|openxr|wivrn|monado|envision|vrserver|vrcompositor))",
+  static const std::regex relevant(R"((venture|steam|openxr|wivrn|monado|envision|vrserver|vrcompositor|gamescope))",
                                    std::regex::icase);
   for (const auto &line : lines_of(capture(which("coredumpctl"), {"--since=" + since, "--until=" + until,
                                                                   "--no-pager", "--no-legend", "list"})))
-    if (line.find("steamwebhelper") == std::string::npos && std::regex_search(line, relevant))
+    if (line.find("steamwebhelper") == std::string::npos && (traced || std::regex_search(line, relevant)))
       dumps.push_back(one_line(line));
   if (dumps.size() > 6) dumps.erase(dumps.begin(), dumps.end() - 6);
   if (!dumps.empty()) {
@@ -1533,10 +2000,15 @@ fs::path write_debug_report(const DebugReport &request) {
     out += std::format("Last run: {} to {} ({}{})\n", local_time(*start), local_time(end),
                        run->started ? "" : "start estimated, ", duration_text(end - *start));
     out += std::format("Result: {}\n", run->result);
+    if (!run->version.empty() && run->version != request.version)
+      out += std::format("Ran on: Venture {}, not this Venture ({}); it may behave differently here.\n", run->version,
+                         request.version);
   }
   // Gathered before the summary is written, which they inform.
   std::string evidence_text, evidence;
-  if (window) evidence = evidence_section(evidence_text, *window, run->failed);
+  std::error_code trace_ec;
+  const bool traced = fs::exists(fs::path(runtime_log).concat(".xrtrace"), trace_ec);
+  if (window) evidence = evidence_section(evidence_text, *window, run->failed, traced);
   std::string layer_lines, broken_layers;
   openxr_layer_section(layer_lines, broken_layers);
   std::vector<std::string> steps;
@@ -1632,6 +2104,11 @@ fs::path write_debug_report(const DebugReport &request) {
     if (const auto programs = injected_modules::last_programs(modules); d->device_lost && !programs.empty())
       steps.push_back(injected_modules::device_loss_advice(programs));
     steps.push_back(d->advice);
+    // The test a developer would ask for next: one run with what Venture adds
+    // to the game's GPU work turned off. A report from that run says whether
+    // it was the cause.
+    if (d->device_lost)
+      for (auto &step : device_loss_tests(tail_log(runtime_log, 4 << 20))) steps.push_back(step);
   } else {
     out += "No known failure signature: the errors below are the closest leads.\n";
     steps.push_back("Send this report with an issue.");
@@ -1647,6 +2124,8 @@ fs::path write_debug_report(const DebugReport &request) {
   out += "\n=== System ===\n";
   system_section(out);
   out += std::format("Standalone headset: {}\n", standalone::detect().reason);
+  out += storage_line("Venture data drive", request.data);
+  if (!request.plan.empty()) out += storage_line("Game install drive", request.plan.parent_path());
   if (!request.headset.empty()) out += "\n=== Headset ===\n" + request.headset;
   // The PC's VR runtime and Venture's runtime settings, where games run in it.
   if (request.runtime) {
@@ -1678,7 +2157,9 @@ fs::path write_debug_report(const DebugReport &request) {
     environment_section(out);
     out += "\n=== Settings for this game ===\n";
     settings_section(out, request.data, request.app_id);
+    if (run) run_settings_section(out, run->settings, request.data, request.app_id);
   }
+  if (!package.empty()) earlier_runs_section(out, logs, package);
   for (const char *name : {"settings.json", "host-displays.json", "passthrough.json"}) {
     if (!request.runtime && std::string_view(name) != "settings.json") continue;
     std::string text = read_file(request.data / name);
@@ -1789,6 +2270,8 @@ fs::path write_debug_report(const DebugReport &request) {
     capture_section(out, logs, base);
     layers_section(out, logs / (base + ".log"));
     missing_classes_section(out, logs / (base + ".log"));
+    repeated_lines_section(out, logs / (base + ".log"));
+    xr_trace_section(out, logs / (base + ".log"));
     if (window) {
       out += std::format("\n=== Errors logged during the last run ({} to {}) ===\n", local_time(window->from),
                          local_time(window->to));

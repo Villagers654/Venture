@@ -112,7 +112,7 @@ std::int32_t vrapi_SetHapticVibrationBuffer(Mobile *mobile, std::uint32_t id,
   std::lock_guard lock(state().mutex);
   auto rejected = [&](std::int32_t value) {
     XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
-        id >= 1 && id <= 2 ? state().input.hands[id - 1] : XR_NULL_PATH};
+        id >= 1 && id <= 2 ? state().input.hands[controller_hand(id)] : XR_NULL_PATH};
     venture::xr::haptic_event("vrapi_buffer", session().handle, ai, 0, 0, 0,
         "validate_guest_buffer", XR_ERROR_VALIDATION_FAILURE,
         {{"stage", "guest_request"}, {"host_query_safe", false}, {"device_id", id}, {"guest_result", value},
@@ -129,7 +129,7 @@ std::int32_t vrapi_SetHapticVibrationBuffer(Mobile *mobile, std::uint32_t id,
   auto start = buffer->time ? std::int64_t(buffer->time * 1e9) : now;
   auto &h = haptics();
   std::lock_guard queue_lock(h.mutex);
-  auto &queue = h.buffers[id - 1];
+  auto &queue = h.buffers[controller_hand(id)];
   if (queue.size() >= 8)
     return rejected(invalid_operation);
   // A new stream at or before the old tail replaces that tail. Explicit end
@@ -146,7 +146,7 @@ std::int32_t vrapi_SetHapticVibrationBuffer(Mobile *mobile, std::uint32_t id,
   if (buffer->count) {
     Buffer b{
         session().handle,
-        {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic, state().input.hands[id - 1]},
+        {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic, state().input.hands[controller_hand(id)]},
         start,
         std::vector<std::uint8_t>(buffer->samples, buffer->samples + buffer->count)};
     b.submitted = now;
@@ -154,13 +154,13 @@ std::int32_t vrapi_SetHapticVibrationBuffer(Mobile *mobile, std::uint32_t id,
   } else if (buffer->terminated) {
     queue.clear();
     XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
-                          state().input.hands[id - 1]};
+                          state().input.hands[controller_hand(id)]};
     venture::xr::queue_stop("vrapi_buffer", session().handle, ai);
     return result(XR_SUCCESS, "EndHapticBuffer");
   }
   float amplitude = 0;
   for (uint32_t i = 0; i < buffer->count; ++i) amplitude = std::max(amplitude, float(buffer->samples[i]) / 255);
-  XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic, state().input.hands[id - 1]};
+  XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic, state().input.hands[controller_hand(id)]};
   venture::xr::haptic_event("vrapi_buffer", session().handle, info, amplitude,
       int64_t(buffer->count) * sample_ns, 0, "enqueue_core_sequence", XR_SUCCESS,
       {{"stage", "guest_request"}, {"submit_ns", now}, {"scheduled_start_ns", start}, {"buffer_size", buffer->count}});

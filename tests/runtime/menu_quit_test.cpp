@@ -99,6 +99,58 @@ TEST_CASE("OS menu quit stops native and Java execution and preserves unclosed g
     release = true;
     env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "joinParked", "()V"));
     REQUIRE_FALSE(env->ExceptionCheck());
+    {
+      // An application thread polling with Thread.sleep(0) is quiet while it
+      // enters or leaves the sleep, where JVMTI reports it runnable (181 of
+      // 500 samples busy before); only a sample caught in its loop test is not.
+      env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "startSleeper", "()V"));
+      REQUIRE_FALSE(env->ExceptionCheck());
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      int busy = 0;
+      for (int sample = 0; sample < 500; ++sample)
+        if (!census.application_quiet(&error)) ++busy;
+      CHECK_MESSAGE(busy <= 5, error);
+      env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "stopSleeper", "()V"));
+      REQUIRE_FALSE(env->ExceptionCheck());
+    }
+    {
+      // A poller that works briefly between 1 ms sleeps is caught outside its
+      // sleep now and then; once a CPU window shows it nearly
+      // idle, the census is quiet. A thread that works without pause stays
+      // runnable in every window.
+      java::ExecutionFreeze windows(std::chrono::milliseconds(400));
+      env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "startPoller", "()V"));
+      REQUIRE_FALSE(env->ExceptionCheck());
+      const auto judged = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
+      while (std::chrono::steady_clock::now() < judged) {
+        windows.application_quiet(&error);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      int busy = 0;
+      for (int sample = 0; sample < 200; ++sample) {
+        if (!windows.application_quiet(&error)) ++busy;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      CHECK_MESSAGE(busy == 0, error);
+      env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "stopPoller", "()V"));
+      REQUIRE_FALSE(env->ExceptionCheck());
+      env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "startSpinner", "()V"));
+      REQUIRE_FALSE(env->ExceptionCheck());
+      const auto polls = env->GetStaticFieldID(app, "polls", "J");
+      const auto before = env->GetStaticLongField(app, polls);
+      const auto await_spin = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+      while (env->GetStaticLongField(app, polls) == before && std::chrono::steady_clock::now() < await_spin)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      const auto spun = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
+      int quiet = 0;
+      while (std::chrono::steady_clock::now() < spun) {
+        if (windows.application_quiet(&error)) ++quiet;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      CHECK(quiet == 0);
+      env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "stopSpinner", "()V"));
+      REQUIRE_FALSE(env->ExceptionCheck());
+    }
     // NativeHost's NativeActivity bridge runs the game's callbacks the same way.
     parked = false; release = false;
     auto host = env->FindClass("com/venture/runtime/NativeHost");

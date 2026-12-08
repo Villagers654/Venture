@@ -31,6 +31,10 @@ public final class Environment {
     File root = RuntimeEnvironment.directory(new File(environment.data, "external"));
     return root;
   }
+  /** @hide AOSP's Uri resolves file:// paths under shared storage with it. */
+  public static File getLegacyExternalStorageDirectory() {
+    return getExternalStorageDirectory();
+  }
   public static File getExternalStoragePublicDirectory(String type) {
     if (type == null || type.contains("/") || type.contains("\\") || type.equals(".."))
       throw new IllegalArgumentException("Invalid public directory");

@@ -60,6 +60,10 @@ bool shutdown_for_os_quit();
 // The device was created through the host XR runtime (XR_KHR_vulkan_enable2),
 // so a host session may use it; false for a device made without a runtime.
 bool gpu_device_through_xr();
+// After a device loss on the shared device (ANGLE's GL_CONTEXT_LOST): logs the
+// GPU and driver, GPU memory in use, Venture's foveation on it, and the
+// driver's fault records (VK_EXT_device_fault) where it keeps them. Once.
+void log_device_loss();
 // Whether optimal-tiling images of `format` (a VkFormat; this header keeps
 // vulkan.h out) blit both ways with linear filtering on this device: what a
 // scaled presentation copy needs. False before the device exists.

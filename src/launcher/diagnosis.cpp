@@ -113,6 +113,15 @@ constexpr Rule kRules[] = {
      "do this to the games they run when they shut down or hand the headset to another runtime.",
      "Keep your VR runtime running while the game plays, and do not start or close another VR runtime meanwhile. "
      "If nothing like that happened, send this report with an issue."},
+    // debug_report.cpp windows_events(): the PC itself reset during the game
+    // (Vader Immortal at hyperspace on an RTX 5070): power, hardware or a
+    // driver, which no game or Venture can cause alone.
+    {{"microsoft-windows-kernel-power event 41", "eventlog event 6008",
+      "microsoft-windows-wer-systemerrorreporting event 1001", "microsoft-windows-whea-logger event"},
+     "The PC itself reset, shut down or reported a hardware error during the game (Windows' event log: a reboot "
+     "without a clean shutdown, a blue screen, or a WHEA hardware error).",
+     "Check the PC's power supply and temperatures, undo any CPU, GPU or memory overclock or undervolt, update the "
+     "graphics driver and BIOS, then try again. A full PC reset is not a game crash."},
     // hle/vulkan/fault_markers.cpp: GPU breadcrumbs put the loss inside a pass
     // Venture recorded into the game's commands. Before the GPU reset rule:
     // Windows logs that reset (event 4101) for every device loss.
@@ -121,10 +130,12 @@ constexpr Rule kRules[] = {
      {"gpu fault verdict: "}, {}, true},
     // The kernel's own reports of a GPU reset (amdgpu, i915/xe, NVIDIA Xid).
     {{"gpu reset", "ring timeout", "nvrm: xid", "gpu hang",
-      "stopped responding and has successfully recovered"},  // Windows: Display event 4101
+      "stopped responding and has successfully recovered",  // Windows: Display event 4101
+      "nvlddmkm event 153"},  // Windows: NVIDIA's driver reset its GPU (TDR)
      "The graphics driver reset the GPU during the game.", kGpuAdvice, {}, {"gpu fault verdict: "}, {}, true},
-    // hle/vulkan/vulkan.cpp, and the host's own device loss.
-    {{"native vulkan device lost", "vk_error_device_lost"},
+    // hle/vulkan/vulkan.cpp, and the host's own device loss; gfx/angle.cpp for
+    // GLES games, whose device is ANGLE's (Tales from the Galaxy's Edge).
+    {{"native vulkan device lost", "vk_error_device_lost", "gl_context_lost"},
      "The game lost the graphics device.", kGpuAdvice, {}, {"gpu fault verdict: "}, {}, true},
     // core/alloc_failure.cpp: a refused allocation and the limit it likely hit.
     {{"likely limit: system commit limit"},

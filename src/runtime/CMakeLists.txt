@@ -10,6 +10,7 @@ add_library(venture_runtime STATIC
   core/generated/a32_libc.cpp
   core/thread.cpp core/thread_lifetime.cpp core/tls.cpp
   core/dev_game_control.cpp core/dev_il2cpp.cpp core/engine_policy.cpp core/engine_defaults.cpp
+  xr/host_trace.cpp
   core/profile.cpp core/memory_pressure.cpp core/session_timeline.cpp core/frame_path.cpp core/capture.cpp core/gpu_frames.cpp core/hot_spots.cpp core/stall_finder.cpp core/stall_watch.cpp core/frame_cpu.cpp core/startup_diagnostics.cpp
   core/pipeline_stats.cpp core/invalidation_stats.cpp core/av_telemetry.cpp
   core/wait.cpp core/readiness.cpp core/sync_census.cpp core/diagnostic_trace.cpp core/signals.cpp core/syscall.cpp core/a32_unwind.cpp core/shutdown_trace.cpp
@@ -71,6 +72,7 @@ add_subdirectory(hle)
 add_subdirectory(hle/steam)
 target_link_libraries(venture_runtime PRIVATE mimalloc-static)
 add_executable(venture-runtime main.cpp host_check.cpp)
+set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "VENTURE_VERSION=\"${VENTURE_VERSION_FULL}\"")
 if(TARGET venture_sqlite3)
   add_dependencies(venture-runtime venture_sqlite3)  # loaded at run time
 endif()
@@ -130,6 +132,14 @@ add_custom_command(TARGET venture-runtime POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VENTURE_FFMPEG_BASE}/signature/release.asc"
     "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/ffmpeg-8.1.3.tar.xz.asc" VERBATIM)
 target_link_libraries(venture-runtime PRIVATE venture_common OpenXR::openxr_loader)
+if(VENTURE_XR_TRACE_BUILD AND NOT WIN32)
+  # Every call to these loader functions, from any call site, goes through
+  # xr/host_trace_wrap.cpp's __wrap_ functions (the host XR trace).
+  target_sources(venture-runtime PRIVATE xr/host_trace_wrap.cpp)
+  foreach(function IN LISTS VENTURE_XR_TRACE_FUNCTIONS)
+    target_link_options(venture-runtime PRIVATE "LINKER:--wrap=${function}")
+  endforeach()
+endif()
 target_link_libraries(venture-runtime PRIVATE venture_steam)
 target_link_libraries(venture-runtime PRIVATE venture_ovrplatform)
 

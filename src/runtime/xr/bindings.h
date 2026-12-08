@@ -23,6 +23,9 @@ std::vector<std::string> touch_targets();
 // the host runtime's render model names another controller with the same
 // inputs (controls::evident_profile), that controller's controls.
 std::optional<controls::Resolved> resolved_controls(std::string_view profile);
+// A Gear VR era VrApi app (VrApi before 1.16): its controls are the Gear VR
+// controller's (controls::gear_vr). Set before its bindings are suggested.
+void set_gear_vr_controls(bool on);
 // The host binds trackpad and stick halves (XR_EXT_dpad_binding).
 bool host_dpad();
 // Without XR_EXT_dpad_binding: the host paths of the pads one hand's rows use

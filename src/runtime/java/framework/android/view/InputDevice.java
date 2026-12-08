@@ -3,9 +3,11 @@ package android.view;
 /**
  * Android input devices are distinct from controllers supplied by OpenXR. As on any Android device
  * (a Quest included), EventHub's virtual keyboard always exists: id -1, named "Virtual", an
- * alphabetic keyboard source with the virtual key character map and no physical keys. The PC's
- * gamepads are the other devices (com.venture.runtime.Gamepads), as a paired Bluetooth gamepad is
- * on a Quest.
+ * alphabetic keyboard source with the virtual key character map and no physical keys. A Quest also
+ * lists a mouse device (its pointer for 2D panels): Unity's Input System makes Mouse.current from
+ * it, and games read Mouse.current unchecked (Hyper Bullet's trigger check reads its left button
+ * every frame). Here it is an internal mouse that never reports events. The PC's gamepads are the
+ * other devices (com.venture.runtime.Gamepads), as a paired Bluetooth gamepad is on a Quest.
  */
 public final class InputDevice {
   public static final int SOURCE_KEYBOARD = 0x101, SOURCE_DPAD = 0x201,
@@ -16,6 +18,10 @@ public final class InputDevice {
   // product; the descriptor is the SHA-1 of ":0000:0000:uniqueId:<virtual>name:Virtual".
   private static final InputDevice VIRTUAL = new InputDevice(KeyCharacterMap.VIRTUAL_KEYBOARD, "Virtual",
       "a718a782d34bc767f4689c232d64d527998ea7fd", SOURCE_KEYBOARD, KEYBOARD_TYPE_ALPHABETIC);
+  /** The mouse device's id: the first evdev device id, internal, below the gamepads' (10 and up). */
+  public static final int MOUSE_ID = 1;
+  private static final InputDevice MOUSE = new InputDevice(MOUSE_ID, "Mouse",
+      "8b6f0f1d2b5c3a7e4d9c1f0a6e2b7d3c5a9f4e1b", SOURCE_MOUSE, KEYBOARD_TYPE_NONE);
   private static final android.os.Vibrator NO_VIBRATOR = new android.os.Vibrator();
 
   /** One axis a device reports (AOSP InputDevice.MotionRange). */
@@ -91,26 +97,27 @@ public final class InputDevice {
   public int getKeyboardType() { return keyboardType; }
   public KeyCharacterMap getKeyCharacterMap() { return KeyCharacterMap.load(id); }
   public boolean isVirtual() { return id < 0; }
-  public boolean isExternal() { return id >= 0; }
+  public boolean isExternal() { return id >= 0 && id != MOUSE_ID; }
   public boolean isEnabled() { return true; }
   public boolean hasMicrophone() { return false; }
   /** A gamepad has its BUTTON_* keys; no key layout backs the virtual keyboard, so it has none (InputManager.deviceHasKeys). */
   public boolean[] hasKeys(int... keys) {
     boolean[] result = new boolean[keys.length];
-    if (id >= 0) for (int i = 0; i < keys.length; ++i) result[i] = com.venture.runtime.Gamepads.hasKey(keys[i]);
+    if (isPad()) for (int i = 0; i < keys.length; ++i) result[i] = com.venture.runtime.Gamepads.hasKey(keys[i]);
     return result;
   }
+  private boolean isPad() { return id >= 0 && id != MOUSE_ID; }
   // Devices without a vibrator return a NullVibrator and an empty vibrator manager, never null.
   // A gamepad has its two motors (Gamepads.LOW_MOTOR, HIGH_MOTOR), as an Xbox pad on Android.
   private android.os.Vibrator vibrator;
   public synchronized android.os.Vibrator getVibrator() {
-    if (id < 0) return NO_VIBRATOR;
+    if (!isPad()) return NO_VIBRATOR;
     if (vibrator == null) vibrator = new com.venture.runtime.Gamepads.PadVibrator(id, -1);
     return vibrator;
   }
   public synchronized android.os.VibratorManager getVibratorManager() {
     if (vibratorManager != null) return vibratorManager;
-    if (id < 0) {
+    if (!isPad()) {
       vibratorManager = new android.os.VibratorManager(new android.content.Context()) {
         @Override public android.os.Vibrator getDefaultVibrator() { return NO_VIBRATOR; }
       };
@@ -140,13 +147,15 @@ public final class InputDevice {
   }
   public static int[] getDeviceIds() {
     var pads = com.venture.runtime.Gamepads.devices();
-    int[] ids = new int[pads.length + 1];
+    int[] ids = new int[pads.length + 2];
     ids[0] = KeyCharacterMap.VIRTUAL_KEYBOARD;
-    for (int i = 0; i < pads.length; ++i) ids[i + 1] = pads[i].id;
+    ids[1] = MOUSE_ID;
+    for (int i = 0; i < pads.length; ++i) ids[i + 2] = pads[i].id;
     return ids;
   }
   public static InputDevice getDevice(int id) {
     if (id == KeyCharacterMap.VIRTUAL_KEYBOARD) return VIRTUAL;
+    if (id == MOUSE_ID) return MOUSE;
     var pad = com.venture.runtime.Gamepads.device(id);
     return pad == null ? null : of(pad);
   }

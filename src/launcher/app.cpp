@@ -1,3 +1,6 @@
+#define STB_IMAGE_RESIZE_IMPLEMENTATION
+#define STB_IMAGE_RESIZE_STATIC
+#include <stb_image_resize2.h>
 #include "launcher/exit_report.h"
 #include "launcher/app.h"
 #include "launcher/document_picker.h"
@@ -19,6 +22,7 @@
 #include "launcher/ui/style.h"
 #include "launcher/window_style.h"
 #include <imgui_impl_sdl3.h>
+#include <imgui_internal.h>
 #include <imgui_impl_sdlrenderer3.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STBIW_WINDOWS_UTF8
@@ -229,7 +233,7 @@ App::App(Options options) : Core(std::move(options)) {
   // display-rates, display-mirror, display-mirror-eye, display-pc-audio and display-overlay (open lists),
   // display-scale and display-custom (their extra rows); game-settings-override
   // shows a game's own choices, game-settings-override-end down to its Runtime card.
-  if (options_.smoke_view.starts_with("display")) page_ = 2;
+  if (options_.smoke_view.starts_with("display") || options_.smoke_view.starts_with("settings-device")) page_ = 2;
   // In memory only: smoke views never save settings.
   if (options_.smoke_view == "display-scale") {
     settings_.display.resolution = "percent";
@@ -466,18 +470,31 @@ SDL_Texture *App::logo(int pixels) {
     }
   return it->second;
 }
-SDL_Texture *App::controller_texture(const art::Image *image) {
-  if (!image) return nullptr;
-  auto [it, inserted] = controller_textures_.try_emplace(image, nullptr);
-  if (inserted && !image->rgba.empty()) {
-    if (SDL_Surface *surface = SDL_CreateSurfaceFrom(image->width, image->height, SDL_PIXELFORMAT_ABGR8888,
-                                                     const_cast<unsigned char *>(image->rgba.data()), image->width * 4)) {
-      it->second = SDL_CreateTextureFromSurface(renderer_, surface);
-      if (it->second) SDL_SetTextureScaleMode(it->second, SDL_SCALEMODE_LINEAR);
-      SDL_DestroySurface(surface);
-    }
+SDL_Texture *App::controller_texture(const art::Image *image, int width, int height) {
+  if (!image || image->rgba.empty() || width <= 0 || height <= 0) return nullptr;
+  // Never larger than drawn: a bigger window shows the picture itself.
+  if (width >= image->width || height >= image->height) width = image->width, height = image->height;
+  auto &slot = controller_textures_[image];
+  if (slot.texture && slot.width == width && slot.height == height) return slot.texture;
+  if (slot.texture) SDL_DestroyTexture(slot.texture);
+  slot = {nullptr, width, height};
+  std::vector<unsigned char> scaled;
+  const unsigned char *pixels = image->rgba.data();
+  if (width != image->width || height != image->height) {
+    scaled.resize(size_t(width) * height * 4);
+    // Straight alpha in, straight alpha out; stb weights by alpha, so edges keep no dark fringe.
+    if (!stbir_resize_uint8_srgb(image->rgba.data(), image->width, image->height, image->width * 4, scaled.data(),
+                                 width, height, width * 4, STBIR_RGBA))
+      return nullptr;
+    pixels = scaled.data();
   }
-  return it->second;
+  if (SDL_Surface *surface = SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_ABGR8888,
+                                                   const_cast<unsigned char *>(pixels), width * 4)) {
+    slot.texture = SDL_CreateTextureFromSurface(renderer_, surface);
+    if (slot.texture) SDL_SetTextureScaleMode(slot.texture, SDL_SCALEMODE_LINEAR);
+    SDL_DestroySurface(surface);
+  }
+  return slot.texture;
 }
 SDL_Texture *App::turned_texture(const art::Image *image, const std::shared_ptr<const art::Shot> &shot) {
   if (!image || !shot || shot->rgba.empty()) return nullptr;
@@ -694,10 +711,10 @@ void App::choose_mod_file(const std::string &app_id, const std::string &obb) {
     }
     pick->app->wake();
   };
-  static SDL_DialogFileFilter filters[] = {{nullptr, "qmod;apk;so"}, {nullptr, "*"}};
+  static SDL_DialogFileFilter filters[] = {{nullptr, "qmod;apk;zip;dll;so"}, {nullptr, "*"}};
   static SDL_DialogFileFilter obb_filters[] = {{nullptr, "obb"}, {nullptr, "*"}};
-  // i18n: File type filters in the system's file picker for a game's mods (.qmod, .apk, .so) and expansion files (.obb).
-  filters[0].name = i18n::tr("Mods and patched APKs");
+  // i18n: File type filters in the system's file picker for a game's mods (.qmod, .apk, .zip, .dll, .so) and expansion files (.obb).
+  filters[0].name = i18n::tr("Mods");
   obb_filters[0].name = i18n::tr("Expansion files");
   filters[1].name = obb_filters[1].name = i18n::tr("All files");
   SDL_ShowOpenFileDialog(picked, new Pick{this, app_id, obb}, window_, obb.empty() ? filters : obb_filters, 2, nullptr,
@@ -805,6 +822,9 @@ void App::render_frame(bool clamp_dt, float refresh_hz) {
     last_frame_ns_ = now_ns;
   }
   ImGui::NewFrame();
+  // Anti-aliased edges a little wider than ImGui's one pixel: curves (pills,
+  // rings, toggles) step less. Set after NewFrame, which resets it.
+  ImGui::GetDrawListSharedData()->InitialFringeScale = 1.5f;
   draw();
   ui::draw_tooltip();
   ImGui::Render();

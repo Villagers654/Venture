@@ -60,6 +60,22 @@ def venture_version():
 RELEASES = "https://github.com/Villagers654/Venture/releases/download"
 
 
+def release_tag():
+    """The release the layout's files are attached to. Release builds check out their tag,
+    which is v<version> except for diagnostic builds (vdiag-signin-1 carries
+    0.3.0-alpha.19.signin); VENTURE_RELEASE_TAG overrides."""
+    if os.environ.get("VENTURE_RELEASE_TAG"):
+        return os.environ["VENTURE_RELEASE_TAG"]
+    expected = "v" + venture_version()
+    try:
+        tags = subprocess.run(["git", "-C", str(ROOT), "tag", "--points-at", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.split()
+    except (OSError, subprocess.CalledProcessError):
+        return expected
+    tags = [t for t in tags if t.startswith("v")]
+    return expected if expected in tags or len(tags) != 1 else tags[0]
+
+
 def layoutlib_component(output, windows):
     """Moves layoutlib/ out of the layout into its own release file, downloaded the first
     time a 2D app needs it (src/common/layoutlib_component.h), and records it in
@@ -81,7 +97,7 @@ def layoutlib_component(output, windows):
     source.rmdir()
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     (output / "layoutlib.json").write_text(json.dumps({
-        "url": f"{RELEASES}/v{venture_version()}/{name}", "sha256": digest,
+        "url": f"{RELEASES}/{release_tag()}/{name}", "sha256": digest,
         "size": archive.stat().st_size}, indent=2) + "\n")
     print(f"2D component: {archive} ({archive.stat().st_size / 1048576:.1f} MiB)")
     return archive

@@ -1526,6 +1526,10 @@ bool Backend::ensure_device(Direction direction, std::unique_lock<std::mutex>& l
   };
   if (direction == Direction::output) fact("output", device.playback);
   else fact("capture", device.capture);
+  // A muted or zeroed endpoint or mixer slider is a silent game with no error anywhere else.
+  if (direction == Direction::output)
+    if (const auto volume = platform::output_volume_state(device); !volume.empty())
+      log::info("facts", "Audio output volume: {}", volume);
   if (direction == Direction::output) update_pc_output();
   return true;
 }

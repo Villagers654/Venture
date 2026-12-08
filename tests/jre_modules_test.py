@@ -44,5 +44,11 @@ class JreModulesTest(unittest.TestCase):
         self.assertIn("jdk.crypto.ec", modules())
 
 
+    def test_android_charsets_are_in_the_jre(self):
+        # Android encodes and decodes GB2312, GBK, Big5, Shift_JIS, EUC-KR and the other extended
+        # charsets; java.base has only the standard ones and jdk.charsets the rest. Skybox VR's
+        # String.getBytes("GB2312") threw UnsupportedEncodingException in release builds (issue 198).
+        self.assertIn("jdk.charsets", modules())
+
 if __name__ == "__main__":
     sys.exit(unittest.main())

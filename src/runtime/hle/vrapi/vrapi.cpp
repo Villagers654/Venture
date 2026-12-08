@@ -1,6 +1,8 @@
 #include "common/first_frame_progress.h"
 #include "xr/panel_window.h"
+#include "common/environment.h"
 #include "common/log.h"
+#include "common/paths.h"
 #include "core/av_telemetry.h"
 #include "core/wait.h"
 #include "hle/vrapi/host.h"
@@ -27,6 +29,9 @@ bool valid(Mobile *m) { return m && m == state().mobile && session().owner == Se
 bool gear_vr_era() {
   const auto &init = state().init;
   return state().initialized && (init.major == 0 || init.minor < 16);
+}
+int controller_hand(std::uint32_t id) {
+  return gear_vr_era() && !internal_input_read ? state().gear_hand : int(id) - 1;
 }
 void failure(const char *operation, std::int32_t error) {
   log::warn("vrapi", "{} failed: {}", operation, error);
@@ -402,6 +407,15 @@ std::int32_t vrapi_Initialize(const Init *info) {
   state().init = *info;
   if (!state().initialized) invalidate_host_procedures();
   state().initialized = true;
+  // Which controller the app knows, for the launcher's Controls tab (VENTURE_APP_FACTS).
+  if (const auto *facts = venture::environment::getenv("VENTURE_APP_FACTS"); facts && *facts) {
+    try {
+      paths::atomic_write(paths::from_utf8(facts),
+                          gear_vr_era() ? R"({"controller":"gear_vr"})" : R"({"controller":"touch"})");
+    } catch (const std::exception &e) {
+      log::debug("vrapi", "App facts not written: {}", e.what());
+    }
+  }
   return success;
 }
 void vrapi_Shutdown() {

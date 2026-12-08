@@ -221,6 +221,44 @@ Resolved resolve(const Profile& p, const Choice* choice) {
   return r;
 }
 
+Resolved gear_vr(Resolved r) {
+  auto add = [](Inputs& row, const Inputs& more) {
+    for (const auto& path : more)
+      if (std::ranges::find(row, path) == row.end()) row.push_back(path);
+  };
+  for (int hand = 0; hand < 2; ++hand) {
+    auto& rows = r.rows[size_t(hand)];
+    add(rows[size_t(Quest::primary)], rows[size_t(Quest::stick_click)]);
+    // The menu's own input: the left one the game's menu is bound to, or one button.
+    if (r.menu.kind == Menu::Kind::direct && hand == 0 && !r.menu.direct.empty())
+      add(rows[size_t(Quest::secondary)], {r.menu.direct});
+    if (r.menu.kind == Menu::Kind::synthesized && !r.menu.automatic && r.menu.sources.size() == 1 &&
+        r.menu.hold_ns == 0)
+      for (const auto& source : r.menu.sources[0])
+        if (const auto parts = split(source); parts && parts->first == hand) add(rows[size_t(Quest::secondary)], Inputs{std::string(parts->second)});
+    for (int q = 0; q < kQuestCount; ++q)
+      if (!gear_vr_row(Quest(q))) rows[size_t(q)].clear();
+  }
+  r.menu = {};
+  r.grip_toggle = false;
+  for (int q = 0; q < kQuestCount; ++q)
+    if (!gear_vr_row(Quest(q))) r.toggles[size_t(q)] = false;
+  return r;
+}
+Choice gear_vr_choice(const Profile& p, const Choice* choice) {
+  const auto r = gear_vr(resolve(p, choice));
+  Choice c;
+  for (int hand = 0; hand < 2; ++hand) {
+    for (int q = 0; q < kQuestCount; ++q)
+      if (q != int(Quest::menu)) c.rows[size_t(hand)][size_t(q)] = r.rows[size_t(hand)][size_t(q)];
+    c.offsets[size_t(hand)] = r.offsets[size_t(hand)];
+    c.tuning[size_t(hand)] = r.tuning[size_t(hand)];
+  }
+  c.toggles = r.toggles;
+  c.menu.mode = MenuMode::off;
+  c.grip_toggle = false;
+  return c;
+}
 std::string bindable(std::string_view path, const Profile& p, bool dpad) {
   const auto parts = split(path);
   if (!parts) return {};

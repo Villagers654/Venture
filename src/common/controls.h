@@ -45,6 +45,23 @@ inline constexpr Quest touch_row(Quest q) {
                                : Quest::count;
 }
 
+// The headsets and controllers a game can be told it runs on (VENTURE_HEADSET,
+// VENTURE_CONTROLLER): the runtime's DeviceIdentity names and the Touch
+// controller profiles, with their product names.
+struct Emulated {
+  std::string_view name, label;
+};
+inline constexpr std::array<Emulated, 4> kHeadsets{{
+    {"quest", "Meta Quest"}, {"quest2", "Meta Quest 2"}, {"questpro", "Meta Quest Pro"}, {"quest3", "Meta Quest 3"}}};
+inline constexpr std::array<Emulated, 3> kControllers{{{"touch", "Meta Quest Touch"},
+                                                       {"touch_pro", "Meta Quest Touch Pro"},
+                                                       {"touch_plus", "Meta Quest Touch Plus"}}};
+inline bool emulated_known(std::span<const Emulated> list, std::string_view name) {
+  for (const auto& e : list)
+    if (e.name == name) return true;
+  return false;
+}
+
 struct QuestInput {
   Quest id;
   std::string_view left, right;            // label per hand ("" = none on that hand)
@@ -561,6 +578,20 @@ struct Resolved {
 // a stick on a button) and repeats are dropped from a row; a row left with none
 // of the player's inputs falls back to the default.
 Resolved resolve(const Profile& profile, const Choice* choice);
+// Gear VR and Go apps of VrApi before 1.16 know one controller, the Gear VR
+// controller: a trigger, a touchpad whose click is their Select, and Back. Their
+// controls come from the player's Quest ones: the trigger stays, the stick is the
+// touchpad (with its touch and direction rows), X/A and the stick click are the
+// touchpad's click, Y/B and the menu input are Back. The other rows and the menu
+// get no input. Applying it again changes nothing, so a game's own Gear VR
+// controls, saved as gear_vr_choice gives them, pass through as they are.
+inline constexpr bool gear_vr_row(Quest q) {
+  return q == Quest::trigger || q == Quest::stick || q == Quest::primary || q == Quest::secondary ||
+         q == Quest::stick_touch || is_direction(q);
+}
+Resolved gear_vr(Resolved quest);
+// gear_vr of `choice` (may be null) on `profile`, as a choice with every row set.
+Choice gear_vr_choice(const Profile& profile, const Choice* choice);
 // The host paths a game's Touch path reaches ("/user/hand/left/input/x/click" ->
 // "/user/hand/left/input/trackpad/dpad_down"), one per host input of its row, or
 // none. Touch sensors follow their button where the host has a sensor there;

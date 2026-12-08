@@ -43,7 +43,7 @@ public class Presentation extends Dialog {
   }
 
   public Presentation(Context outerContext, Display display, int theme, int type) {
-    super(displayContext(outerContext, display), theme(outerContext, theme), false);
+    super(displayContext(outerContext, display, theme), theme(outerContext, theme), false);
     mDisplay = display;
     mDisplayManager = outerContext.getSystemService(DisplayManager.class);
     Window w = getWindow();
@@ -59,11 +59,14 @@ public class Presentation extends Dialog {
     return value.resourceId;
   }
 
-  // Dialog(Context, int, false) keeps this context; wrap the theme here instead.
-  private static Context displayContext(Context outer, Display display) {
+  // Dialog(Context, int, false) keeps this context and ignores the theme, so
+  // the caller's theme is wrapped here, as AOSP's createPresentationContext
+  // does: Spatial SDK panels pass a theme with a transparent window background,
+  // and the default presentation theme's opaque one hid the scene behind them.
+  private static Context displayContext(Context outer, Display display, int theme) {
     if (outer == null) throw new IllegalArgumentException("outerContext must not be null");
     if (display == null) throw new IllegalArgumentException("display must not be null");
-    return new android.view.ContextThemeWrapper(new DisplayContext(outer, display), theme(outer, 0));
+    return new android.view.ContextThemeWrapper(new DisplayContext(outer, display), theme(outer, theme));
   }
 
   public Display getDisplay() { return mDisplay; }

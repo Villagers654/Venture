@@ -580,6 +580,8 @@ TEST_CASE("resume checks restart on 200 and validate range and total on 206") {
   CHECK(http::refusal(404).find("came with the headset") != std::string::npos);
   CHECK(http::refusal(404).find("Sign in again") == std::string::npos);
   CHECK(http::refusal(401).find("Sign in again") != std::string::npos);
+  // A 404 from Venture's releases (the 2D component of a diagnostic build) is not Meta's refusal.
+  CHECK(http::refusal(404, false).find("Meta") == std::string::npos);
 }
 TEST_CASE("cross platform filenames and path containment") {
   for (auto name : {"../escape", "a/b", "a\\b", "C:drive", "CON", "aux.txt",

@@ -42,8 +42,15 @@
 #include <mutex>
 #include <thread>
 #include <algorithm>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+extern char** environ;
+#endif
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include "hle/registry.h"
 #include "hle/libandroid/libandroid.h"
@@ -393,6 +400,64 @@ __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
 #endif
+// The VENTURE_ variables this run received (the launcher's settings among
+// them), sorted, without any whose name says it holds a secret.
+// One line per run in runs.tsv beside the runtime logs, kept by the supervisor,
+// which outlives a crashed worker: start, end (UTC), package, Venture version,
+// exit code, note. A debug report lists a game's earlier runs from it, so
+// "did it work before, and on which version" needs no question.
+static void record_run(const std::string& logfile, const std::string& package,
+                       std::chrono::system_clock::time_point started, int status, std::string_view note) {
+  if (logfile.empty() || package.empty()) return;
+  try {
+    const auto path = venture::paths::from_utf8(logfile).parent_path() / "runs.tsv";
+    std::error_code ec;
+    // Bounded: past 256 KiB the older half goes.
+    if (std::filesystem::file_size(path, ec) > (256u << 10)) {
+      std::ifstream in(path, std::ios::binary);
+      std::string text((std::istreambuf_iterator<char>(in)), {});
+      in.close();
+      const auto cut = text.find('\n', text.size() / 2);
+      std::ofstream(path, std::ios::binary | std::ios::trunc) << (cut == std::string::npos ? "" : text.substr(cut + 1));
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    auto second = [](auto t) { return std::chrono::floor<std::chrono::seconds>(t); };
+    out << std::format("{:%FT%TZ}\t{:%FT%TZ}\t{}\t{}\t{}\t{}\n", second(started),
+                       second(std::chrono::system_clock::now()), package, VENTURE_VERSION, status, note);
+  } catch (const std::exception& e) {
+    venture::log::warn("launch", "Cannot record the run: {}", e.what());
+  }
+}
+
+static std::string run_settings() {
+  std::vector<std::string> lines;
+#ifdef _WIN32
+  if (wchar_t* block = GetEnvironmentStringsW()) {
+    for (wchar_t* p = block; *p; p += wcslen(p) + 1) {
+      std::wstring_view entry(p);
+      if (!entry.starts_with(L"VENTURE_")) continue;
+      std::string narrow;
+      for (wchar_t c : entry) narrow += c < 0x80 ? char(c) : '?';
+      lines.push_back(std::move(narrow));
+    }
+    FreeEnvironmentStringsW(block);
+  }
+#else
+  for (char** p = environ; *p; ++p)
+    if (std::string_view(*p).starts_with("VENTURE_")) lines.emplace_back(*p);
+#endif
+  std::erase_if(lines, [](const std::string& line) {
+    const auto name = line.substr(0, line.find('='));
+    for (const char* secret : {"TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "NONCE", "AUTH"})
+      if (name.find(secret) != std::string::npos) return true;
+    return name.ends_with("_KEY") && !name.ends_with("COLOR_KEY");
+  });
+  std::ranges::sort(lines);
+  std::string out;
+  for (const auto& line : lines) out += (out.empty() ? "" : " ") + line;
+  return out.empty() ? "none" : out;
+}
+
 int main(int argc, char** argv) {
   if (auto status = venture::platform::run_runtime_dump_helper(argc, argv))
     venture::platform::terminate_runtime_process(*status);
@@ -513,8 +578,15 @@ int main(int argc, char** argv) {
         venture::log::warn("runtime", "Ignoring VENTURE_LOG_LEVEL={} (expected 0 to 4)", level);
     }
     // The wall-clock start lets a debug report match system logs to this run.
+    const auto wall_started = std::chrono::system_clock::now();
     venture::log::info("launch", "Process started at {:%FT%TZ}",
-                       std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
+                       std::chrono::floor<std::chrono::seconds>(wall_started));
+    if (!runtime_worker) {
+      // Which Venture ran, and the settings it ran with: a debug report made
+      // later may come from another version, after the player changed settings.
+      venture::log::info("launch", "Venture {}", VENTURE_VERSION);
+      venture::log::info("launch", "Run settings: {}", run_settings());
+    }
     if (bool(credential_read) != bool(credential_write))
       throw std::runtime_error("Both credential channel handles are required");
     if (prepare) {
@@ -552,6 +624,7 @@ int main(int argc, char** argv) {
       for (;;) {
         if (stop.requested() || expired()) {
           venture::log::info("launch", "Exit code: 0{}", stop.requested() ? " (stop requested)" : "");
+          record_run(logfile, package, wall_started, 0, stop.requested() ? "stop requested" : "time limit");
           return 0;
         }
         auto attempt = arguments;
@@ -584,11 +657,13 @@ int main(int argc, char** argv) {
           venture::log::warn("launch", "The VR runtime ended the game's session and killed it before its quit "
                              "finished (worker exit code {})", result.status);
           venture::log::info("launch", "Exit code: 0 (quit from the VR runtime)");
+          record_run(logfile, package, wall_started, 0, "quit from the VR runtime");
           return 0;
         }
         if (const auto status = result.completion_status(stop.requested() || expired())) {
           // A debug report reads the run's result from this line.
           venture::log::info("launch", "Exit code: {}{}", *status, stop.requested() ? " (stop requested)" : "");
+          record_run(logfile, package, wall_started, *status, stop.requested() ? "stop requested" : "");
           return *status;
         }
         launch_payload = std::move(result.launch_payload);

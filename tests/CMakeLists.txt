@@ -974,6 +974,18 @@ if(TARGET venture_java_framework)
   add_dependencies(venture_framework_sqlite_tests venture_framework_tests)
   add_test(NAME framework_sqlite COMMAND venture_framework_sqlite_tests)
 endif()
+if(VENTURE_XR_TRACE_BUILD AND NOT WIN32 AND TARGET venture_runtime)
+  # The host XR trace through the linker, as venture-runtime links it.
+  add_executable(venture_xr_host_trace_tests runtime/xr_host_trace_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime/xr/host_trace_wrap.cpp)
+  target_include_directories(venture_xr_host_trace_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
+  target_link_libraries(venture_xr_host_trace_tests PRIVATE venture_runtime venture_common OpenXR::openxr_loader
+    doctest::doctest)
+  foreach(function IN LISTS VENTURE_XR_TRACE_FUNCTIONS)
+    target_link_options(venture_xr_host_trace_tests PRIVATE "LINKER:--wrap=${function}")
+  endforeach()
+  add_test(NAME xr_host_trace COMMAND venture_xr_host_trace_tests)
+endif()
 if(TARGET venture_xr)
   add_executable(venture_a32_xr_tests runtime/a32_memory_main.cpp runtime/a32_xr_test.cpp)
   target_link_libraries(venture_a32_xr_tests PRIVATE venture_xr venture_audio venture_ovrplatform venture_mock_openxr_runtime doctest::doctest)
@@ -989,7 +1001,7 @@ add_executable(venture_xr_tests test_main.cpp  runtime/xr_test.cpp runtime/xr_vr
      runtime/xr_color_space_test.cpp runtime/xr_call_trace_test.cpp runtime/xr_passthrough_test.cpp
      runtime/xr_vulkan_layers_test.cpp runtime/xr_api_layers_test.cpp runtime/xr_keyboard_test.cpp
      runtime/xr_zero_copy_test.cpp runtime/xr_panel_window_test.cpp runtime/xr_stats_overlay_test.cpp
-     runtime/xr_gamepads_test.cpp)
+     runtime/xr_gamepads_test.cpp runtime/xr_clock_offset_test.cpp)
   target_link_libraries(venture_xr_tests PRIVATE venture_java_framework SDL3::SDL3-static)
   target_compile_definitions(venture_xr_tests PRIVATE
     VENTURE_TEST_JAVA_HOME="${VENTURE_JAVA_HOME}" VENTURE_TEST_FRAMEWORK_JAR="${VENTURE_FRAMEWORK_JAR}")

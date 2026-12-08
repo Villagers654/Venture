@@ -2,6 +2,12 @@
 #include "platform/audio_endpoints.h"
 #include "platform/win32/audio_endpoints.h"
 
+#include <audioclient.h>
+#include <endpointvolume.h>
+
+#include <cmath>
+#include <format>
+
 namespace venture::platform {
 namespace {
 // MMDevice API endpoint notifications (IMMNotificationClient). The client and
@@ -62,4 +68,45 @@ bool watch_audio_endpoints(void (*changed)(void*), void* context) {
 }
 // miniaudio's built-in WASAPI backend serves Windows.
 void configure_audio_context(ma_context_config&) {}
+
+std::string output_volume_state(ma_device& device) {
+  if (device.pContext->backend != ma_backend_wasapi) return {};
+  std::string out;
+  // Venture's own session: the per-app slider in Windows' volume mixer.
+  if (auto* client = static_cast<IAudioClient*>(device.wasapi.pAudioClientPlayback)) {
+    ISimpleAudioVolume* session = nullptr;
+    if (SUCCEEDED(client->GetService(__uuidof(ISimpleAudioVolume), reinterpret_cast<void**>(&session)))) {
+      float level = 0;
+      BOOL muted = FALSE;
+      if (SUCCEEDED(session->GetMasterVolume(&level)) && SUCCEEDED(session->GetMute(&muted)))
+        out = std::format("Venture's mixer slider {}%{}", std::lround(level * 100), muted ? ", muted" : "");
+      session->Release();
+    }
+  }
+  // The endpoint's master volume, on a COM apartment of this call's own.
+  const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  IMMDeviceEnumerator* enumerator = nullptr;
+  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                 reinterpret_cast<void**>(&enumerator)))) {
+    IMMDevice* endpoint = nullptr;
+    const bool chosen = device.playback.id.wasapi[0] != 0;
+    if (SUCCEEDED(chosen ? enumerator->GetDevice(device.playback.id.wasapi, &endpoint)
+                         : enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &endpoint))) {
+      IAudioEndpointVolume* volume = nullptr;
+      if (SUCCEEDED(endpoint->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                       reinterpret_cast<void**>(&volume)))) {
+        float level = 0;
+        BOOL muted = FALSE;
+        if (SUCCEEDED(volume->GetMasterVolumeLevelScalar(&level)) && SUCCEEDED(volume->GetMute(&muted)))
+          out = std::format("output {}%{}{}{}", std::lround(level * 100), muted ? ", muted" : "", out.empty() ? "" : "; ",
+                            out);
+        volume->Release();
+      }
+      endpoint->Release();
+    }
+    enumerator->Release();
+  }
+  if (SUCCEEDED(initialized)) CoUninitialize();
+  return out;
+}
 } // namespace venture::platform

@@ -633,6 +633,19 @@ void remember_path_constructor(JNIEnv* env, jmethodID mid, jclass cls) {
     if (matches) { std::lock_guard lock(method_mutex); path_constructors.insert(mid); break; }
   }
 }
+// File and Context getters that return host paths. Their results are mapped
+// to the Android path the game would see on a device.
+void remember_path_method(JNIEnv* env, jmethodID mid, jclass cls, std::string_view n, std::string_view sig) {
+  if (sig != "()Ljava/lang/String;") return;
+  const char* owner = (n == "getPath" || n == "toString" || n == "getAbsolutePath" || n == "getCanonicalPath" ||
+                       n == "getParent") ? "java/io/File"
+      : (n == "getPackageCodePath" || n == "getPackageResourcePath") ? "android/content/Context" : nullptr;
+  if (!owner) return;
+  auto type = env->FindClass(owner);
+  if (type && env->IsAssignableFrom(cls, type)) { std::lock_guard lock(method_mutex); path_methods.insert(mid); }
+  if (type) env->DeleteLocalRef(type);
+  else env->ExceptionClear();
+}
 void get_method(JNIEnv* env, hle::CallContext& ctx, bool is_static) {
   auto cls = reference_arg<jclass>(ctx, ctx.x(1));
   auto* name = g2h<const char>(ctx.x(2));
@@ -643,17 +656,7 @@ void get_method(JNIEnv* env, hle::CallContext& ctx, bool is_static) {
   if (mid && !is_static && std::string_view(name) == "<init>" &&
       std::string_view(sig).starts_with("(Ljava/lang/String;"))
     remember_path_constructor(env, mid, cls);
-  if (mid && !is_static && std::string_view(sig) == "()Ljava/lang/String;") {
-    const std::string_view n(name);
-    const char* owner = (n == "getPath" || n == "toString" || n == "getAbsolutePath" || n == "getCanonicalPath" ||
-                        n == "getParent") ? "java/io/File"
-        : (n == "getPackageCodePath" || n == "getPackageResourcePath") ? "android/content/Context" : nullptr;
-    if (owner) {
-      auto type = env->FindClass(owner);
-      if (type && env->IsAssignableFrom(cls, type)) { std::lock_guard lock(method_mutex); path_methods.insert(mid); }
-      if (type) env->DeleteLocalRef(type);
-    }
-  }
+  if (mid && !is_static) remember_path_method(env, mid, cls, name, sig);
   result(ctx, mid);
 }
 void special_GetFieldID(JNIEnv* env, hle::CallContext& ctx) {
@@ -703,6 +706,21 @@ void special_FromReflectedMethod(JNIEnv* env, hle::CallContext& ctx) {
         auto owner = constructor && declaring && env->IsInstanceOf(method, constructor)
                          ? static_cast<jclass>(env->CallObjectMethod(method, declaring)) : nullptr;
         if (owner && !env->ExceptionCheck()) remember_path_constructor(env, mid, owner);
+        env->ExceptionClear();
+      }
+      // Unity's AndroidJavaObject also finds methods by reflection, so path
+      // getters such as File.getAbsolutePath reach the guest through here.
+      if ((flags & 8) == 0 && sig == "()Ljava/lang/String;") {
+        auto declaring = env->GetMethodID(cls, "getDeclaringClass", "()Ljava/lang/Class;");
+        auto get_name = env->GetMethodID(cls, "getName", "()Ljava/lang/String;");
+        auto owner = declaring ? static_cast<jclass>(env->CallObjectMethod(method, declaring)) : nullptr;
+        auto name = owner && get_name && !env->ExceptionCheck()
+                        ? static_cast<jstring>(env->CallObjectMethod(method, get_name)) : nullptr;
+        const char* text = name && !env->ExceptionCheck() ? env->GetStringUTFChars(name, nullptr) : nullptr;
+        if (text) {
+          remember_path_method(env, mid, owner, text, sig);
+          env->ReleaseStringUTFChars(name, text);
+        }
         env->ExceptionClear();
       }
       if ((flags & 8) == 0 && sig == "()Ljava/lang/Process;") {

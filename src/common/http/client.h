@@ -72,7 +72,7 @@ struct RangeDecision {
   uint64_t offset, total;
 };
 // The message for a delivery or transfer the file server refused.
-std::string refusal(long status);
+std::string refusal(long status, bool meta = true);
 RangeDecision check_range(long status, uint64_t offset, uint64_t expected,
                           std::string_view content_range, uint64_t length);
 using Progress = std::function<void(uint64_t done, uint64_t total)>;

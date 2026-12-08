@@ -373,3 +373,47 @@ TEST_CASE("a patched APK names its mod loader in its patcher's tag") {
   CHECK(mods::apk_loader(d.root / "bmbf.apk") == mods::Loader::questloader);
   CHECK_FALSE(mods::apk_loader(d.root / "store.apk").has_value());
 }
+
+TEST_CASE("a game's own Mods folder lists, takes and removes mods") {
+  Directory d;
+  const auto storage = d.root / "external-data";
+  CHECK(mods::folder_mods_dir(storage).empty());
+  fs::create_directories(storage / "files" / "mods");  // QuestLoader's folder is not it
+  CHECK(mods::folder_mods_dir(storage).empty());
+  fs::remove(storage / "files" / "mods");
+  fs::create_directories(storage / "files" / "Mods");
+  const auto dir = mods::folder_mods_dir(storage);
+  REQUIRE(dir == storage / "files" / "Mods");
+  write(dir / "README.txt", "x");
+
+  // A zip with one top folder is that folder; loose files take the zip's name.
+  zip(d.root / "in" / "pack-v2.zip", {{"BetterCombat/manifest.json", "{}"}, {"BetterCombat/data/a.json", "a"}});
+  CHECK(mods::add_folder_mod(dir, d.root / "in" / "pack-v2.zip") == "BetterCombat");
+  CHECK(read(dir / "BetterCombat" / "data" / "a.json") == "a");
+  zip(d.root / "in" / "Katana.zip", {{"manifest.json", "{}"}, {"katana.bundle", "k"}});
+  CHECK(mods::add_folder_mod(dir, d.root / "in" / "Katana.zip") == "Katana");
+  CHECK(read(dir / "Katana" / "katana.bundle") == "k");
+  // Other files are copied as they are, replacing.
+  write(d.root / "in" / "Tweaks.dll", "1");
+  CHECK(mods::add_folder_mod(dir, d.root / "in" / "Tweaks.dll") == "Tweaks.dll");
+  write(d.root / "in" / "Tweaks.dll", "2");
+  mods::add_folder_mod(dir, d.root / "in" / "Tweaks.dll");
+  CHECK(read(dir / "Tweaks.dll") == "2");
+
+  const auto listed = mods::folder_mods(dir);
+  REQUIRE(listed.size() == 3);
+  CHECK(listed[0].name == "BetterCombat");
+  CHECK(listed[0].folder);
+  CHECK(listed[2].name == "Tweaks.dll");
+  CHECK_FALSE(listed[2].folder);
+
+  // A zip reaching outside its folder is refused and leaves nothing behind.
+  zip(d.root / "in" / "evil.zip", {{"../escape.txt", "x"}});
+  CHECK_THROWS(mods::add_folder_mod(dir, d.root / "in" / "evil.zip"));
+  CHECK_FALSE(fs::exists(dir.parent_path() / "escape.txt"));
+  CHECK(mods::folder_mods(dir).size() == 3);
+
+  mods::remove_folder_mod(dir, "BetterCombat");
+  mods::remove_folder_mod(dir, "Tweaks.dll");
+  CHECK(mods::folder_mods(dir).size() == 1);
+}

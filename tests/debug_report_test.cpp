@@ -66,6 +66,11 @@ TEST_CASE("debug report: known causes, most specific first") {
   auto lost = diagnose("E [vulkan-fault] Native Vulkan device lost on guest tid 7; ending the app\n");
   REQUIRE(lost);
   CHECK(lost->cause.find("graphics device") != std::string::npos);
+  // A GLES game's loss, through ANGLE (Tales from the Galaxy's Edge's report said "no known failure signature").
+  auto gles = diagnose("E [gfx] ANGLE: GL_CONTEXT_LOST (GL call); the GPU device was lost, ending the app as a fatal "
+                       "error\n");
+  REQUIRE(gles.has_value());
+  CHECK(gles->device_lost);
   auto reset = diagnose("kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n");
   REQUIRE(reset);
   CHECK(reset->cause.find("reset the GPU") != std::string::npos);
@@ -373,6 +378,101 @@ TEST_CASE("debug report: the game's overrides, effective settings and launch env
 
   text = report("");
   CHECK(text.find("Game overrides: (game not identified; the global settings apply)") != std::string::npos);
+  fs::remove_all(data);
+}
+
+TEST_CASE("debug report: the run's version and settings, earlier runs, log spam and device-loss tests") {
+  const auto data = fs::temp_directory_path() / ("venture-report-history-" + std::to_string(current_process_id()));
+  fs::remove_all(data);
+  fs::create_directories(data / "logs");
+  const auto start = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) - std::chrono::minutes(2);
+  std::string log = std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n"
+                                "  1.001 1 I [launch] Venture 0.0.1-old\n"
+                                "  1.002 1 I [launch] Run settings: VENTURE_FOVEATION=fixed VENTURE_JIT_PTC=1\n"
+                                "  2.000 2 I [gfx] Foveation: first eye pass foveated\n"
+                                "  2.100 2 I [vulkan] Guest device: Example GPU\n",
+                                start);
+  for (int i = 0; i < 2100; ++i) log += std::format("  3.{:04} 2 W [audio] Underrun at frame {} (0x{:x})\n", i, i * 7, i);
+  log += "  9.000 3 E [vulkan-fault] Native Vulkan device lost on guest tid 1024; ending the app as a fatal error\n"
+         "  9.100 1 I [launch] Exit code: 1\n";
+  std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary) << log;
+  std::ofstream(data / "logs" / "runtime-com.example.game.prev.log", std::ios::binary)
+      << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n  1.001 1 I [launch] Venture 0.0.0-older\n"
+                     "  5.000 1 I [launch] Exit code: 0 (stop requested)\n",
+                     start - std::chrono::hours(1));
+  std::ofstream(data / "logs" / "runs.tsv", std::ios::binary)
+      << "2026-12-01T10:00:00Z\t2026-12-01T10:20:00Z\tcom.example.game\t0.0.0-older\t0\tstop requested\n"
+         "2026-12-01T11:00:00Z\t2026-12-01T11:01:00Z\tcom.other.game\t0.0.0-older\t139\t\n"
+         "2026-12-02T10:00:00Z\t2026-12-02T10:05:00Z\tcom.example.game\t0.0.1-old\t1\t\n";
+  const auto file = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+  std::ifstream in(file, std::ios::binary);
+  const std::string text{std::istreambuf_iterator<char>(in), {}};
+  CHECK(text.find("Ran on: Venture 0.0.1-old, not this Venture (9.9.9)") != std::string::npos);
+  CHECK(text.find("Settings the last run used: VENTURE_FOVEATION=fixed VENTURE_JIT_PTC=1\n") != std::string::npos);
+  CHECK(text.find("=== Earlier runs of this game ===\nThe run before the last") != std::string::npos);
+  CHECK(text.find(", Venture 0.0.0-older: stopped from Venture") != std::string::npos);
+  CHECK(text.find("Runs recorded on this PC (2, UTC, newest last):\n") != std::string::npos);
+  CHECK(text.find("  2026-12-01T10:00:00Z to 10:20:00Z  Venture 0.0.0-older  exit 0: exited normally (stop requested)\n") !=
+        std::string::npos);
+  CHECK(text.find("com.other.game") == std::string::npos);
+  CHECK(text.find("=== Most repeated log lines (") != std::string::npos);
+  CHECK(text.find("    2100x W [audio] Underrun at frame 0 (0x0)\n") != std::string::npos);
+  CHECK(text.find("set Foveated rendering to Off for this game") != std::string::npos);
+  CHECK(text.find("turn GPU bounds checks the other way") != std::string::npos);
+  CHECK(text.find("=== Busiest programs now") != std::string::npos);
+  CHECK(text.find("\nVenture data drive: ") != std::string::npos);
+  CHECK(text.find("=== Session facts ===\n  2.100 2 I [vulkan] Guest device: Example GPU\n") != std::string::npos);
+  CHECK(text.find(" GiB free of ") != std::string::npos);
+  in.close();
+
+  // A run from before the version and settings were logged says so, and a run on this version says nothing.
+  std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
+      << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n  1.001 1 I [launch] Venture 9.9.9\n"
+                     "  3.100 1 I [launch] Exit code: 139\n",
+                     start);
+  const auto again = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+  in.open(again, std::ios::binary);
+  const std::string second{std::istreambuf_iterator<char>(in), {}};
+  CHECK(second.find("Ran on:") == std::string::npos);
+  CHECK(second.find("Settings the last run used: not recorded") != std::string::npos);
+  CHECK(second.find("=== Most repeated log lines") == std::string::npos);
+  CHECK(second.find("set Foveated rendering to Off") == std::string::npos);
+  in.close();
+  fs::remove_all(data);
+}
+
+TEST_CASE("debug report: the host XR trace's milestones, state changes and end") {
+  const auto data = fs::temp_directory_path() / ("venture-report-xrtrace-" + std::to_string(current_process_id()));
+  fs::remove_all(data);
+  fs::create_directories(data / "logs");
+  const auto start = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) - std::chrono::minutes(2);
+  std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
+      << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n  9.000 1 I [launch] Exit code: 0\n", start);
+  std::string trace = "# Venture host XR trace, pid 1, started now\n"
+                      "    1.0000 5 xrCreateSession 0 30us session=0x1\n";
+  for (int i = 0; i < 500; ++i)
+    trace += std::format("    {:.4f} 5 xrEndFrame 0 200us session=0x1 display={} blend=1 layers=1 | L0 projection\n",
+                         2.0 + i * 0.011, i);
+  trace += "    7.5000 5 xrPollEvent 0 3us EVENT session_state=VISIBLE session=0x1 time=5\n"
+           "    7.5100 5 xrEndFrame 0 180us BAD(destroyed swapchain 0x9) session=0x1 display=600 blend=1 layers=1\n"
+           "    8.0000 7 SECOND 2026-12-08T10:00:00.000Z ram_avail=900M swap_free=0M psi_memory=41.00 frames=12\n"
+           "    8.5000 5 xrWaitFrame -2 1200000us FAIL session=0x1\n";
+  std::ofstream(data / "logs" / "runtime-com.example.game.log.xrtrace", std::ios::binary) << trace;
+  const auto file = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+  std::ifstream in(file, std::ios::binary);
+  const std::string text{std::istreambuf_iterator<char>(in), {}};
+  const auto section = text.find("=== Host XR trace (506 lines, ");
+  REQUIRE(section != std::string::npos);
+  const auto body = text.substr(section);
+  CHECK(body.find("Milestones, events, failures and BAD layers:\n# Venture host XR trace") != std::string::npos);
+  CHECK(body.find("xrCreateSession 0 30us") != std::string::npos);
+  CHECK(body.find("Around a session state change:\n") != std::string::npos);
+  CHECK(body.find("EVENT session_state=VISIBLE") != std::string::npos);
+  CHECK(body.find("BAD(destroyed swapchain 0x9)") != std::string::npos);
+  CHECK(body.find("Once a second, the last two minutes:\n    8.0000 7 SECOND") != std::string::npos);
+  CHECK(body.find("End of the trace:\n") != std::string::npos);
+  CHECK(body.find("xrWaitFrame -2 1200000us FAIL") != std::string::npos);
+  in.close();
   fs::remove_all(data);
 }
 

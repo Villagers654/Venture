@@ -1652,6 +1652,69 @@ TEST_CASE(
   remote.header.type = 4;
   CHECK(vg::vrapi_GetCurrentInputState(mobile, 1, &remote.header) == 0);
   CHECK(remote.trigger == doctest::Approx(0.25));
+  {
+    // A Gear VR era app (VrApi before 1.16) sees one controller, the right one,
+    // as the Gear VR controller: its trigger sets ovrButton_A.
+    const auto minor = vr::state().init.minor;
+    vr::state().init.minor = 13;
+    vr::abi::InputHeader only{};
+    CHECK(vg::vrapi_EnumerateInputDevices(mobile, 0, &only) == 0);
+    CHECK(only.id == 2);
+    CHECK(vg::vrapi_EnumerateInputDevices(mobile, 1, &only) != 0);
+    vr::abi::RemoteCapabilities caps{};
+    caps.header = {4, 2};
+    REQUIRE(vg::vrapi_GetInputDeviceCapabilities(mobile, &caps.header) == 0);
+    CHECK(caps.buttons == (1u | 0x100000u | 0x200000u));
+    CHECK(caps.capabilities == (1u | 2u | 8u));
+    MockXrScript pulled{};
+    pulled.trigger = 0.9f;
+    ventureMockXrSetScript(&pulled);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    vr::abi::RemoteState go{};
+    go.header.type = 4;
+    REQUIRE(vg::vrapi_GetCurrentInputState(mobile, 2, &go.header) == 0);
+    CHECK((go.buttons & 1u) != 0);
+    // X on the left controller moves the one controller there: Enter (the
+    // touchpad's click), the left pose and hand, and the right's A no longer
+    // reads as the trigger (both are bit 0x1).
+    MockXrScript left_hand{};
+    left_hand.trigger = 0;
+    left_hand.left.primary = true;
+    ventureMockXrSetScript(&left_hand);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    CHECK(vr::state().gear_hand == 0);
+    REQUIRE(vg::vrapi_GetInputDeviceCapabilities(mobile, &caps.header) == 0);
+    CHECK(caps.capabilities == (1u | 2u | 4u));
+    go = {};
+    go.header.type = 4;
+    REQUIRE(vg::vrapi_GetCurrentInputState(mobile, 2, &go.header) == 0);
+    CHECK(go.buttons == 0x100000u);
+    vr::abi::TrackingHead held{};
+    REQUIRE(vg::vrapi_GetInputTrackingState(mobile, 2, time, &held) == 0);
+    CHECK(held.head.pose.position.x == doctest::Approx(-0.25f));
+    // A stick without a touch sensor puts the thumb on the touchpad while pushed.
+    left_hand.left.primary = false;
+    left_hand.left.thumbstick = {0.5f, 0};
+    ventureMockXrSetScript(&left_hand);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    CHECK(vr::state().gear_hand == 0);
+    go = {};
+    go.header.type = 4;
+    REQUIRE(vg::vrapi_GetCurrentInputState(mobile, 2, &go.header) == 0);
+    CHECK(go.pad_status == 1);
+    CHECK(go.pad.x == doctest::Approx(225.f));
+    // A press on the right moves the controller back.
+    MockXrScript right_hand{};
+    right_hand.trigger = 0;
+    right_hand.right.primary = true;
+    ventureMockXrSetScript(&right_hand);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    CHECK(vr::state().gear_hand == 1);
+    vr::state().init.minor = minor;
+    MockXrScript defaults{};
+    ventureMockXrSetScript(&defaults);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+  }
   // ovrTracking is 104 bytes; nothing after it may be written (ovrTracking2 is 360).
   struct {
     vr::abi::TrackingHead tracking;
@@ -2326,6 +2389,45 @@ TEST_CASE("VrApi cylinder sub-rects sit where the full layer shows their rows") 
       }
     }
   }
+  api = saved;
+}
+TEST_CASE("VrApi mirrored cylinders show as their upright form") {
+  // Tales from the Galaxy's Edge's menus: a negative height scale. Shown as
+  // given, their text stood upside down; a Quest shows it upright.
+  VrApiFrames vr_frames; // Host cylinder extension.
+  auto &api = vr::state().init.graphics_api;
+  const auto saved = api;
+  api = 0x10300;
+  XrView eyes[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+  for (auto &eye : eyes) eye.pose.orientation.w = 1;
+  auto image = [](vr::abi::TextureSwapChain *, int, vr::abi::Rect, int, bool, XrSwapchainSubImage &) {
+    return XR_SUCCESS;
+  };
+  auto place = [&](float height) {
+    vr::abi::Cylinder cylinder{};
+    cylinder.header = {3, 0, {1, 1, 1, 1}, 1, 0, 0};
+    cylinder.head.pose.orientation.w = 1;
+    for (auto &t : cylinder.textures) {
+      for (int i = 0; i < 4; ++i) t.tan_angles.m[i][i] = t.texture_matrix.m[i][i] = 1;
+      t.tan_angles.m[0][0] = t.tan_angles.m[2][2] = 0.25f; // radius 4
+      t.tan_angles.m[1][1] = height;
+      t.tan_angles.m[1][3] = -0.2f;
+      t.rect = {0, 0, 1, 0.5f};
+    }
+    vr::LayerStorage storage;
+    std::vector<const XrCompositionLayerBaseHeader *> layers;
+    REQUIRE(vr::translate_layer(cylinder.header, eyes, image, storage, layers) == XR_SUCCESS);
+    REQUIRE(layers.size() == 2);
+    return storage.cylinder[0];
+  };
+  const auto upright = place(0.5f), mirrored = place(-0.5f);
+  CHECK(mirrored.radius == doctest::Approx(upright.radius));
+  CHECK(mirrored.aspectRatio == doctest::Approx(upright.aspectRatio));
+  CHECK(mirrored.pose.orientation.w == doctest::Approx(upright.pose.orientation.w));
+  CHECK(mirrored.pose.orientation.x == doctest::Approx(upright.pose.orientation.x));
+  // Each centre is where its matrix's height row is zero (0.4 upright, -0.4
+  // mirrored); the texture's lower half sits below it in both.
+  CHECK(mirrored.pose.position.y == doctest::Approx(upright.pose.position.y - 0.8f));
   api = saved;
 }
 TEST_CASE("VrApi flipped texture rects stay inside odd-height images") {

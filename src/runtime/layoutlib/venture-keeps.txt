@@ -35,5 +35,22 @@
 ^android/content/(ContentResolver|ContentProvider|BroadcastReceiver)$
 ^android/app/(Service|IntentService|QueuedWork)$
 
+# Plain data and exception classes in the kept packages come from layoutlib:
+# AOSP's versions are complete and need no host service.
+layoutlib ^android/accounts/(Account|AccountsException|AuthenticatorException|OperationCanceledException)$
+layoutlib ^android/database/(SQLException|Observable|DataSetObserver|CursorIndexOutOfBoundsException|StaleDataException)$
+layoutlib ^android/database/sqlite/SQLite\w*Exception$
+layoutlib ^android/location/Location$
+layoutlib ^android/net/Uri$
+layoutlib ^android/net/wifi/SupplicantState$
+layoutlib ^android/net/http/SslError$
+layoutlib ^android/system/ErrnoException$
+layoutlib ^android/security/keystore/(KeyExpiredException|KeyNotYetValidException|KeyPermanentlyInvalidatedException|StrongBoxUnavailableException|UserNotAuthenticatedException|KeyProperties)$
+layoutlib ^android/hardware/usb/(UsbAccessory|UsbConfiguration|UsbDevice|UsbEndpoint|UsbInterface)$
+layoutlib ^android/hardware/camera2/CameraAccessException$
+layoutlib ^android/media/(MediaCryptoException|MediaDrmException|NotProvisionedException)$
+layoutlib ^android/media/midi/(MidiDeviceInfo|MidiDeviceStatus)$
+layoutlib ^android/telephony/TelephonyDisplayInfo$
+
 # Venture-only classes the classic framework's own views use.
 omit ^android/view/QuestWindowInsetsController$

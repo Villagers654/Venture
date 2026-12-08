@@ -9,7 +9,7 @@ endif()
 project(Venture VERSION 0.3.0 LANGUAGES C CXX)
 # A pre-release label ("alpha.1" makes 0.3.0-alpha.1). It shows in the launcher and
 # its update check; packages keep the plain numbers, which their formats need.
-set(VENTURE_VERSION_SUFFIX "alpha.19.signin")
+set(VENTURE_VERSION_SUFFIX "alpha.19.compositor")
 if(VENTURE_VERSION_SUFFIX)
   set(VENTURE_VERSION_FULL "${PROJECT_VERSION}-${VENTURE_VERSION_SUFFIX}")
 else()
@@ -27,10 +27,23 @@ if(VENTURE_DIAG_BUILD)
   add_compile_definitions(VENTURE_DIAG_BUILD=1)
 endif()
 # The sign-in diagnostic build: sign_in_diag.h's logging and self-tests on.
-option(VENTURE_SIGN_IN_DIAG_BUILD "Build the sign-in diagnostic build"  ON)
+option(VENTURE_SIGN_IN_DIAG_BUILD "Build the sign-in diagnostic build" OFF)
 if(VENTURE_SIGN_IN_DIAG_BUILD)
   add_compile_definitions(VENTURE_SIGN_IN_DIAG_BUILD=1)
 endif()
+# The compositor diagnostic build: the host XR trace (src/runtime/xr/host_trace.h) on.
+option(VENTURE_XR_TRACE_BUILD "Build the host XR trace diagnostic build" ON)
+if(VENTURE_XR_TRACE_BUILD)
+  add_compile_definitions(VENTURE_XR_TRACE_BUILD=1)
+endif()
+# The loader functions src/runtime/xr/host_trace_wrap.cpp wraps (Linux, --wrap).
+set(VENTURE_XR_TRACE_FUNCTIONS xrCreateInstance xrDestroyInstance xrCreateSession xrDestroySession xrBeginSession
+    xrEndSession xrRequestExitSession xrPollEvent xrWaitFrame xrBeginFrame xrEndFrame xrCreateSwapchain
+    xrDestroySwapchain xrEnumerateSwapchainImages xrAcquireSwapchainImage xrWaitSwapchainImage xrReleaseSwapchainImage
+    xrCreateReferenceSpace xrCreateActionSpace xrDestroySpace xrAttachSessionActionSets
+    xrSuggestInteractionProfileBindings xrLocateViews xrLocateSpace xrSyncActions xrGetActionStateBoolean
+    xrGetActionStateFloat xrGetActionStateVector2f xrGetActionStatePose xrApplyHapticFeedback
+    xrGetCurrentInteractionProfile)
 option(VENTURE_INSTALLED_GAME_TESTS "Register optional tests that scan installed games" OFF)
 option(VENTURE_BUILD_ANGLE_SMOKE "Build the native ANGLE Vulkan callback/render smoke test" OFF)
 # Android only: just the libraries installed games get (src/android_game), for

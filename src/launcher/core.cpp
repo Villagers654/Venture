@@ -2125,6 +2125,8 @@ void Core::launch_game(std::string_view id, std::string_view requested,
           // page. Smoke and automation runs open no mirror window.
           Environment environment = library::launch_environment(settings_, app_id, options_.automation);
           environment.push_back({"VENTURE_CONTROLLER_REPORT", paths::utf8(data_ / "controllers.json")});
+          // Which controller the game knows (Touch, or a Gear VR era app's Gear VR controller).
+          environment.push_back({"VENTURE_APP_FACTS", paths::utf8(app_facts_file(app_id))});
           // The newest Meta VR OS SDK seen; the runtime's own floor without one.
           if (const int sdk = library::cached_metavr_os_sdk(data_))
             environment.push_back({"VENTURE_METAVR_OS_SDK", std::to_string(sdk)});
@@ -2458,8 +2460,8 @@ void Core::restart_steam() {
         std::error_code ec;
         fs::remove(file, ec);
         throw std::runtime_error(
-            i18n::tr("Steam started Venture and would close it on quitting, before Venture could add the games. Quit "
-                     "Steam yourself (or switch to Desktop Mode) and start Venture from the desktop to add them."));
+            i18n::tr("Steam started Venture and would close it before the games were added. Quit Steam (or switch to "
+                     "Desktop Mode), then start Venture from the desktop."));
       }
       log::info("steam", "A helper adds the games once Steam closes, then starts Steam again.");
       steam_handed_off_ = true;
@@ -2710,9 +2712,8 @@ void Core::tick() {
                       paths::utf8(layer->manifest), r.failure);
             // i18n: Why a game closed, on its card in the library. {0} is an OpenXR layer's name (such as
             // XR_APILAYER_FREDEMMOTT_d3d11_metrics), {1} the folder of its files, which names the program.
-            r.failure = i18n::trf("It crashed inside the OpenXR layer {0}, which another program installed on this "
-                                  "PC (its files are in {1}). Venture cannot fix a crash inside another program's "
-                                  "layer: update or uninstall that program, then start the game again.",
+            r.failure = i18n::trf("It crashed inside the OpenXR layer {0}, installed by another program (files in "
+                                  "{1}). Update or uninstall that program, then try again.",
                                   name, folder);
             error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
           } else {

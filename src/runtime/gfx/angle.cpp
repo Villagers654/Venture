@@ -18,6 +18,7 @@
 #include "core/thread_runtime.h"
 #include "gfx/angle_callbacks.h"
 #include "gfx/blob_cache.h"
+#include "gfx/gpu_device.h"
 #include "gfx/gpu_device_internal.h"
 #include "platform/gfx_library.h"
 #include "xr/host_xr.h"
@@ -253,6 +254,8 @@ void note_angle_gl_failure(GLenum error, std::string_view where) {
     return;
   }
   if (error != GL_CONTEXT_LOST || context_lost.exchange(true)) return;
+  // What the GPU hit, and what was on it, before anything ends.
+  log_device_loss();
   // As vulkan::end_app_after_device_loss for the guest's own Vulkan devices.
   // ANGLE loses every context with the Vulkan device and never recovers it:
   // Bait! with 8x MSAA at PCVR sizes submitted no frame after the loss and

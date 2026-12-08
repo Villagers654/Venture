@@ -52,18 +52,22 @@ std::string one_line(std::string text, std::size_t limit = 600) {
   if (text.size() > limit) text = text.substr(0, limit) + "...";
   return text;
 }
-// Every link in a command line keeps its scheme, host and path only.
-std::string redact(const std::string &text) {
-  std::istringstream in(text);
-  std::string out, word;
-  while (in >> word) {
-    if (!out.empty()) out += ' ';
+// Every link in a text keeps its scheme, host and path only; lines stay lines.
+[[maybe_unused]] std::string redact(const std::string &text) {
+  std::string out;
+  std::size_t at = 0;
+  while (at < text.size()) {
+    const auto end = text.find_first_of(" \t\r\n'\"", at);
+    const auto word = text.substr(at, end == text.npos ? text.npos : end - at);
     out += word.find("://") != word.npos ? url_for_log(word) : word;
+    if (end == text.npos) break;
+    out += text[end];
+    at = end + 1;
   }
   return out;
 }
 // The start of a file (kernel files, which report no size, included).
-std::string read_head(const fs::path &file, std::size_t bytes = 4096) {
+[[maybe_unused]] std::string read_head(const fs::path &file, std::size_t bytes = 4096) {
   std::ifstream in(file, std::ios::binary);
   std::string text(bytes, '\0');
   in.read(text.data(), std::streamsize(bytes));
@@ -71,7 +75,7 @@ std::string read_head(const fs::path &file, std::size_t bytes = 4096) {
   return text;
 }
 // Logs a text line by line under one heading.
-void log_lines(const std::string &heading, const std::string &text, int limit = 200) {
+[[maybe_unused]] void log_lines(const std::string &heading, const std::string &text, int limit = 200) {
   std::istringstream in(text);
   std::string line;
   int n = 0;

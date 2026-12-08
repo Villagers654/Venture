@@ -23,6 +23,9 @@ struct DeviceIdentity {
 };
 const DeviceIdentity& native_device_identity();
 const DeviceIdentity& select_device_identity(std::string_view supported_devices);
+// The headset the player chose for the game (VENTURE_HEADSET: a manifest name
+// such as "quest2", controls::kHeadsets), or null for another name.
+const DeviceIdentity* named_device_identity(std::string_view name);
 // Original APK binary XML, not Store build targeting or translated metadata.
 std::string manifest_supported_devices(std::span<const std::byte> xml);
 // Each element of an APK's binary manifest, with its ancestors' tags and its

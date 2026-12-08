@@ -125,6 +125,8 @@ protected:
   // for screenshots, such as a pre-release's.
   std::string version_;
   fs::path data_;
+  // What the runtime saw of a game when it last ran (VENTURE_APP_FACTS).
+  fs::path app_facts_file(std::string_view id) const { return data_ / "facts" / (std::string(id) + ".json"); }
   SecretStore secrets_;
   meta::AccountVault vault_;
   meta::AccountIndex account_index_;
@@ -423,6 +425,8 @@ protected:
   void set_mod_enabled(std::string_view app_id, const std::string &id, bool enabled);
   void remove_mod(std::string_view app_id, const std::string &id);
   void remove_mod_item(std::string_view app_id, const std::string &extension, const std::string &name);
+  // A mod in the Mods folder the game made (mods::folder_mods_dir).
+  void remove_folder_mod(std::string_view app_id, const std::string &name);
   void restore_original_apk(std::string_view app_id);
   // Writes `file` over the installed expansion file `name` (an OBB of its
   // plan), on the import worker. The store's file is not kept: restore_obb
@@ -436,6 +440,9 @@ protected:
                                                     std::string_view version) const;
   // An install's mods (mods_dir): a pinned version keeps its own.
   fs::path mods_folder(const library::Install &install) const;
+  // The game's Android/data/<package> folder (external-data) and its shared
+  // storage (/sdcard, external) for the account it plays as.
+  fs::path game_storage(const library::Install &install, bool shared = false) const;
   std::set<std::string> mods_busy_;  // packages with a mod change running
   std::uint64_t mods_generation_ = 0;  // counts mod changes, so views read the mods again
   // Saves settings and rescans the library folders they name.

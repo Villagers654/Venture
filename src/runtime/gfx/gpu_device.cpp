@@ -1,5 +1,6 @@
 #include "common/injected_modules.h"
 #include "common/log.h"
+#include "core/memory_pressure.h"
 #include "gfx/foveation_vulkan.h"
 #include "gfx/multiview_resolve.h"
 #include "gfx/angle.h"
@@ -21,6 +22,7 @@
 #include <openxr/openxr_platform.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <format>
 #include <stdexcept>
@@ -41,6 +43,9 @@ bool instance_through_xr = false;
 bool device_through_xr = false;
 PFN_vkGetInstanceProcAddr angle_loader = nullptr;
 bool unified_image_layouts = false;
+// The shared device has VK_EXT_device_fault on: a loss can name what the GPU hit.
+bool device_fault_enabled = false;
+bool memory_budget_enabled = false;
 PFN_vkGetInstanceProcAddr loader() {
   if (angle_loader) return angle_loader;
   static auto fn =
@@ -580,6 +585,21 @@ VkResult select_device(VkInstance instance, VkPhysicalDevice* out) {
   }
   return VK_SUCCESS;
 }
+// Device-local memory this process uses and the budget the driver gives it.
+bool device_memory(VkInstance instance, VkPhysicalDevice physical, std::uint64_t& usage, std::uint64_t& budget) {
+  usage = budget = 0;
+  auto query = vk<PFN_vkGetPhysicalDeviceMemoryProperties2>(instance, "vkGetPhysicalDeviceMemoryProperties2");
+  if (!query) return false;
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT heaps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+  VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &heaps};
+  query(physical, &memory);
+  for (std::uint32_t i = 0; i < memory.memoryProperties.memoryHeapCount; ++i)
+    if (memory.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+      usage += heaps.heapUsage[i];
+      budget += heaps.heapBudget[i];
+    }
+  return budget != 0;
+}
 VkResult create_device(VkPhysicalDevice physical,
                        const VkDeviceCreateInfo* requested,
                        const VkAllocationCallbacks* alloc, VkDevice* out) {
@@ -608,6 +628,42 @@ VkResult create_device(VkPhysicalDevice physical,
   }
   std::vector<std::string> legacy;
   if (xr::host_xr().available) add_legacy_xr_requirements(true, names, legacy, extensions);
+  // A device loss in a GLES game names what the GPU hit (log_device_loss): the
+  // driver's fault description, addresses and vendor codes. No vendor binary
+  // dump is asked for, and enabling it costs nothing until a loss. Memory
+  // budgets give the session timeline GPU memory for GLES games too.
+  VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+  device_fault_enabled = memory_budget_enabled = false;
+  {
+    auto offered = [&](const char* name) {
+      return std::ranges::any_of(extensions, [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
+    };
+    auto add = [&](const char* name) {
+      if (std::ranges::none_of(names, [&](const char* n) { return std::strcmp(n, name) == 0; })) names.push_back(name);
+    };
+    bool chained = false;
+    for (auto* node = static_cast<const VkBaseInStructure*>(ci.pNext); node; node = node->pNext)
+      chained |= node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+    auto features2 = vk<PFN_vkGetPhysicalDeviceFeatures2>(gpu.instance, "vkGetPhysicalDeviceFeatures2");
+    if (offered(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && features2) {
+      VkPhysicalDeviceFaultFeaturesEXT supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+      VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &supported};
+      features2(physical, &query);
+      if (supported.deviceFault) {
+        add(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        if (!chained) {
+          fault.deviceFault = VK_TRUE;
+          fault.pNext = const_cast<void*>(ci.pNext);
+          ci.pNext = &fault;
+        }
+        device_fault_enabled = true;
+      }
+    }
+    if (offered(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+      add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+      memory_budget_enabled = true;
+    }
+  }
   ci.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   ci.ppEnabledExtensionNames = names.data();
   // Foveated rendering's shading-rate attachments (gfx/foveation_vulkan.h).
@@ -666,6 +722,14 @@ VkResult create_device(VkPhysicalDevice physical,
     vk<PFN_vkGetPhysicalDeviceProperties>(gpu.instance, "vkGetPhysicalDeviceProperties")(physical, &properties);
     features.samplerAnisotropy = anisotropy;
     set_angle_anisotropy(anisotropy_level(properties, features));
+    // GPU memory for the session timeline and memory pressure, for every game;
+    // a guest Vulkan device later answers for the same GPU.
+    if (memory_budget_enabled) {
+      const VkInstance instance = gpu.instance;
+      memory_pressure::set_gpu_probe([instance, physical](std::uint64_t& usage, std::uint64_t& budget) {
+        return device_memory(instance, physical, usage, budget);
+      });
+    }
   }
   return result;
 }
@@ -877,6 +941,83 @@ bool gpu_unified_image_layouts_enabled() { return unified_image_layouts; }
 bool gpu_device_through_xr() {
   std::lock_guard lock(creation_lock);
   return device_through_xr;
+}
+void log_device_loss() {
+  static std::atomic<bool> logged{false};
+  if (logged.exchange(true)) return;
+  VkDevice device;
+  VkPhysicalDevice physical;
+  VkInstance instance;
+  {
+    std::lock_guard lock(creation_lock);
+    device = gpu.device;
+    physical = gpu.physical_device;
+    instance = gpu.instance;
+  }
+  if (!device || !instance) return;
+  try {
+    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+    if (auto query = vk<PFN_vkGetPhysicalDeviceProperties2>(instance, "vkGetPhysicalDeviceProperties2"))
+      query(physical, &properties);
+    std::uint64_t usage = 0, budget = 0;
+    const bool memory = memory_budget_enabled && device_memory(instance, physical, usage, budget);
+    // What Venture itself added to the game's GPU work, each a switch to try.
+    log::warn("gpu-loss", "Lost device: {} (vendor=0x{:04x}, device=0x{:04x}), driver {} {}; GPU memory {}; "
+              "foveation {}{}",
+              properties.properties.deviceName, properties.properties.vendorID, properties.properties.deviceID,
+              driver.driverName, driver.driverInfo,
+              memory ? std::format("{} of {} MiB", usage >> 20, budget >> 20) : std::string("unknown"),
+              !foveation::wanted() ? "off" : foveation::eye_tracked() ? "eye-tracked" : "fixed",
+              foveation::wanted() ? (foveation::device_active(device) ? ", on this device" : ", not on this device")
+                                  : "");
+    if (!device_fault_enabled) {
+      log::warn("gpu-loss", "The driver offers no fault records (VK_EXT_device_fault)");
+      return;
+    }
+    auto get = vk<PFN_vkGetDeviceProcAddr>(instance, "vkGetDeviceProcAddr");
+    auto fault = get ? reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(get(device, "vkGetDeviceFaultInfoEXT")) : nullptr;
+    if (!fault) return;
+    VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    if (const auto r = fault(device, &counts, nullptr); r != VK_SUCCESS) {
+      log::warn("gpu-loss", "vkGetDeviceFaultInfoEXT counts returned {}", int(r));
+      return;
+    }
+    std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
+    VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    info.pAddressInfos = addresses.data();
+    info.pVendorInfos = vendors.data();
+    counts.vendorBinarySize = 0;  // no vendor binary dump
+    const auto r = fault(device, &counts, &info);
+    log::warn("gpu-loss", "GPU fault record ({}): {}; {} addresses, {} vendor records", int(r),
+              info.description[0] ? info.description : "no description", counts.addressInfoCount,
+              counts.vendorInfoCount);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return;
+    std::string waves;
+    for (std::size_t i = 0; i < std::min<std::size_t>(counts.addressInfoCount, addresses.size()); ++i) {
+      const auto& a = addresses[i];
+      if (a.addressType == VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT) {
+        if (waves.size() < 600) waves += std::format(" {:#x}", a.reportedAddress);
+        continue;
+      }
+      static constexpr const char* kinds[] = {"none", "invalid read", "invalid write", "invalid execute",
+                                              "shader instruction", "invalid shader instruction",
+                                              "faulting shader instruction"};
+      const auto kind = std::size_t(a.addressType) < std::size(kinds) ? kinds[a.addressType] : "unknown kind";
+      log::warn("gpu-loss", "GPU fault: {} at {:#x} (precision {:#x}){}", kind, a.reportedAddress, a.addressPrecision,
+                a.reportedAddress < 0x10000 && (a.addressType == VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT ||
+                                                a.addressType == VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT)
+                    ? ": in the null page, an address of 0 plus an offset"
+                    : "");
+    }
+    if (!waves.empty()) log::warn("gpu-loss", "Shader waves in flight:{}", waves);
+    for (std::size_t i = 0; i < std::min<std::size_t>(counts.vendorInfoCount, vendors.size()); ++i)
+      log::warn("gpu-loss", "Vendor record: {} code={:#x} data={:#x}", vendors[i].description,
+                vendors[i].vendorFaultCode, vendors[i].vendorFaultData);
+  } catch (const std::exception& e) {
+    log::warn("gpu-loss", "Device loss details failed: {}", e.what());
+  }
 }
 bool host_vulkan_instance_extension(std::string_view name) {
   if (!loader()) return false;

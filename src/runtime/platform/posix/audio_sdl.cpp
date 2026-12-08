@@ -201,4 +201,5 @@ ma_result context_init(ma_context*, const ma_context_config*, ma_backend_callbac
 }  // namespace
 
 void configure_audio_context(ma_context_config& config) { config.custom.onContextInit = context_init; }
+std::string output_volume_state(ma_device&) { return {}; }
 }  // namespace venture::platform

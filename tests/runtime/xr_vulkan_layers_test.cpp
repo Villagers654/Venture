@@ -110,6 +110,24 @@ TEST_CASE("Third-party implicit Vulkan layers stay out of the process unless the
     CHECK(plan.loader_disable.find("VK_LAYER_RTSS") == std::string::npos);
   }
 }
+TEST_CASE("Mesa's VRAM report limit stays out though SteamOS asks for it, unless the player keeps it") {
+  // SteamOS's manifest and variables (Steam Frame report): the layer runs while its heap size is set.
+  std::vector<ImplicitVulkanLayer> layers{{"VK_LAYER_MESA_vram_report_limit",
+                                           "/usr/share/vulkan/implicit_layer.d/VkLayer_MESA_vram_report_limit.json",
+                                           "libVkLayer_MESA_vram_report_limit.so",
+                                           {}, {{"VK_VRAM_REPORT_LIMIT_HEAP_SIZE", "4096"}}}};
+  std::map<std::string, std::string> env{{"VK_VRAM_REPORT_LIMIT_HEAP_SIZE", "4096"}};
+  auto getenv = [&](const char* name) -> const char* {
+    auto it = env.find(name);
+    return it == env.end() ? nullptr : it->second.c_str();
+  };
+  auto plan = plan_vulkan_layers(layers, getenv);
+  CHECK(names(plan.disabled) == std::vector<std::string>{"VK_LAYER_MESA_vram_report_limit"});
+  CHECK(plan.loader_disable == "VK_LAYER_MESA_vram_report_limit");
+  env["VENTURE_VULKAN_LAYERS"] = "VK_LAYER_MESA_vram_report_limit";
+  plan = plan_vulkan_layers(layers, getenv);
+  CHECK(names(plan.kept) == std::vector<std::string>{"VK_LAYER_MESA_vram_report_limit"});
+}
 TEST_CASE("Driver and system implicit Vulkan layers and FoveaBridge stay by default") {
   // Names from real manifests: bazzite (implicit_layer.d), NVIDIA/AMD hybrid drivers, this owner's PC.
   std::vector<ImplicitVulkanLayer> layers;
