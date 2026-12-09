@@ -140,6 +140,16 @@ bool disable_host_foveation_layer() {
   refresh();
   return true;
 }
+bool host_compositor_preemption() {
+#if defined(_WIN32) || defined(__ANDROID__)
+  return false;
+#else
+  constexpr const char* name = "TU_AUTOTUNE_FLAGS";
+  if (std::getenv(name) || setenv(name, "preempt_optimize", 0) != 0) return false;
+  refresh();
+  return true;
+#endif
+}
 bool inside_gamescope() {
   const auto* gamescope = getenv("GAMESCOPE_WAYLAND_DISPLAY");
   const auto* wayland = getenv("WAYLAND_DISPLAY");

@@ -16,6 +16,8 @@
 #include <imgui_freetype.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #ifdef _WIN32
@@ -696,6 +698,15 @@ bool painted_ink(ImFont* font, float size, ImWchar cp, ImVec4* out) {
   ImTextureData* tex = atlas ? atlas->TexData : nullptr;
   ImFontAtlasRect r;
   if (!tex || !tex->Pixels || g->PackId < 0 || !atlas->GetCustomRect(g->PackId, &r) || !r.w || !r.h) return true;
+  // text_y runs for nearly every label each frame; scan each glyph once per
+  // atlas texture.
+  using Key = std::tuple<const ImFont*, float, ImWchar, int>;
+  static std::map<Key, ImVec4> painted;
+  const Key key{font, font_px(size), cp, tex->UniqueID};
+  if (auto it = painted.find(key); it != painted.end()) {
+    *out = it->second;
+    return true;
+  }
   const int alpha = tex->Format == ImTextureFormat_Alpha8 ? 0 : 3;
   int x0 = r.w, y0 = r.h, x1 = -1, y1 = -1;
   for (int y = 0; y < r.h; ++y)
@@ -703,9 +714,11 @@ bool painted_ink(ImFont* font, float size, ImWchar cp, ImVec4* out) {
       if (static_cast<const unsigned char*>(tex->GetPixelsAt(r.x + x, r.y + y))[alpha] >= 64) {
         x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
       }
-  if (x1 < 0) return true;
-  const float sx = (out->z - out->x) / r.w, sy = (out->w - out->y) / r.h;
-  *out = {out->x + x0 * sx, out->y + y0 * sy, out->x + (x1 + 1) * sx, out->y + (y1 + 1) * sy};
+  if (x1 >= 0) {
+    const float sx = (out->z - out->x) / r.w, sy = (out->w - out->y) / r.h;
+    *out = {out->x + x0 * sx, out->y + y0 * sy, out->x + (x1 + 1) * sx, out->y + (y1 + 1) * sy};
+  }
+  painted.emplace(key, *out);
   return true;
 }
 }  // namespace
@@ -736,21 +749,23 @@ float caps_y(ImFont* font, float size, float top, float height) {
 float text_y(ImFont* font, float size, float top, float height) {
   // Center the cap height (the "H"), not the line box: Segoe UI's box has
   // more room above the caps than below the baseline, so box centering sits
-  // text visibly low next to icons and inside pills.
+  // text visibly low next to icons and inside pills. The glyph's bitmap box
+  // keeps empty rows that differ by size, so measure the painted pixels.
   ImVec4 h;
-  if (!ink(font, size, 'H', &h)) return std::round(top + (height - s(size)) * 0.5f);
-  return std::round(top + (height - (h.w - h.y)) * 0.5f - h.y);
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top + (height - s(size)) * 0.5f);
+  // An odd leftover pixel goes below: text a hair high reads as centred.
+  return std::ceil(top + (height - (h.w - h.y)) * 0.5f - h.y - 0.5f);
 }
 
 float baseline(ImFont* font, float size, float top) {
   ImVec4 h;
-  if (!ink(font, size, 'H', &h)) return std::round(top) + s(size);
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top) + s(size);
   return std::round(top) + h.w;
 }
 
 float cap_center(ImFont* font, float size, float top) {
   ImVec4 h;
-  if (!ink(font, size, 'H', &h)) return std::round(top) + s(size) * 0.5f;
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top) + s(size) * 0.5f;
   return std::round(top) + (h.y + h.w) * 0.5f;
 }
 

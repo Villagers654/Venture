@@ -2082,8 +2082,10 @@ static VkResult VKAPI_CALL dispatch_submit2(VkQueue queue, std::uint32_t count, 
 }
 VkResult VKAPI_CALL queue_submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
   if (!facade_dispatch) guest_submitting_layouts(count, submits);
+  // The dispatcher's issue of facade work was filtered when the game submitted
+  // it; filtering again would see that signal as a repeat and drop it.
   BinarySignalStorage filtered;
-  submits = filter_binary_signals(queue, count, submits, filtered);
+  if (!facade_dispatch) submits = filter_binary_signals(queue, count, submits, filtered);
   if (auto facade = queue_facade(queue)) {
     stall_watch::guest_submit(sync_trace::handle(queue), sync_trace::handle(fence), true);
     return facade->deferred->submit(facade->deferred_index, count, submits, fence);
@@ -2101,8 +2103,10 @@ VkResult VKAPI_CALL queue_submit(VkQueue queue, std::uint32_t count, const VkSub
 }
 VkResult VKAPI_CALL queue_submit2(VkQueue queue, std::uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
   if (!facade_dispatch) guest_submitting_layouts(count, submits);
+  // The dispatcher's issue of facade work was filtered when the game submitted
+  // it; filtering again would see that signal as a repeat and drop it.
   BinarySignalStorage filtered;
-  submits = filter_binary_signals(queue, count, submits, filtered);
+  if (!facade_dispatch) submits = filter_binary_signals(queue, count, submits, filtered);
   if (auto facade = queue_facade(queue)) {
     stall_watch::guest_submit(sync_trace::handle(queue), sync_trace::handle(fence), true);
     return facade->deferred->submit2(facade->deferred_index, count, submits, fence);

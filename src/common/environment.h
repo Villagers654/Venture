@@ -33,6 +33,16 @@ bool use_gamescope_wayland();
 // out. Call before other threads start and before any loader (setenv). True
 // when it set it.
 bool disable_host_foveation_layer();
+// Lets the host VR compositor preempt the game's GPU work in time, as Steam
+// does for every game it starts: Steam's launch wrapper sets
+// TU_AUTOTUNE_FLAGS=preempt_optimize, so Turnip (the Steam Frame's Vulkan
+// driver) splits a render pass's tiles until the compositor's preemption fits
+// between them. Venture starts games itself, outside that wrapper; without the
+// flag a long pass held off the compositor until the GPU hang check reset the
+// GPU, which stopped the compositor. Linux only, where Turnip reads it. Sets
+// it unless the user set the variable. Call before other threads start and
+// before any loader (setenv). True when it set it.
+bool host_compositor_preemption();
 // The display use_gamescope_wayland() would set from these variables (the
 // socket must exist), or empty.
 std::string gamescope_wayland_display(const char* wayland, const char* gamescope, const char* runtime_dir);

@@ -2261,6 +2261,45 @@ TEST_CASE("Vulkan repeated signals of a never-waited binary semaphore are droppe
   call("vkDestroyDevice", device, nullptr);
 }
 
+TEST_CASE("Vulkan shared guest queues pass a binary semaphore's first signal to the driver") {
+  test::VulkanDevice gpu;
+  std::uint32_t count = 0;
+  call("vkGetPhysicalDeviceQueueFamilyProperties", gpu.physical, &count, nullptr);
+  std::vector<VkQueueFamilyProperties> families(count);
+  call("vkGetPhysicalDeviceQueueFamilyProperties", gpu.physical, &count, families.data());
+  std::uint32_t family = 0;
+  while (!(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) ++family;
+  // More guest queues than the host family has, so the shared-queue
+  // dispatcher issues the work (Quest titles ask for three; RADV has one).
+  const float priorities[]{1, 1, 1, 1};
+  VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+  qi.queueFamilyIndex = family; qi.queueCount = 4; qi.pQueuePriorities = priorities;
+  VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
+  VkDevice device{};
+  REQUIRE(call("vkCreateDevice", gpu.physical, &di, nullptr, &device) == VK_SUCCESS);
+  VkQueue queue{};
+  call("vkGetDeviceQueue", device, family, 0u, &queue);
+  VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+  VkSemaphore semaphore{};
+  REQUIRE(call("vkCreateSemaphore", device, &si, nullptr, &semaphore) == VK_SUCCESS);
+  VkSubmitInfo signal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  signal.signalSemaphoreCount = 1; signal.pSignalSemaphores = &semaphore;
+  VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  VkSubmitInfo wait{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  wait.waitSemaphoreCount = 1; wait.pWaitSemaphores = &semaphore; wait.pWaitDstStageMask = &stage;
+  VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VkFence fence{};
+  REQUIRE(call("vkCreateFence", device, &fi, nullptr, &fence) == VK_SUCCESS);
+  REQUIRE(call("vkQueueSubmit", queue, 1u, &signal, VK_NULL_HANDLE) == VK_SUCCESS);
+  REQUIRE(call("vkQueueSubmit", queue, 1u, &wait, fence) == VK_SUCCESS);
+  // A dropped signal leaves the wait, and the fence after it, pending forever.
+  REQUIRE(call("vkWaitForFences", device, 1u, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+  call("vkDestroyFence", device, fence, nullptr);
+  call("vkDestroySemaphore", device, semaphore, nullptr);
+  call("vkDestroyDevice", device, nullptr);
+}
+
 TEST_CASE("New descriptor sets get null descriptors for the bindings that can hold one") {
   using venture::vulkan::null_fill_plan;
   const VkSampler immutable = reinterpret_cast<VkSampler>(std::uintptr_t(0x1234));

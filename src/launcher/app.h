@@ -55,6 +55,17 @@ private:
   void tick() override;
   SDL_Window *window_ = nullptr;
   SDL_Renderer *renderer_ = nullptr;
+  // GPU resets: a robust GL context reports them (gl_reset_status_), other
+  // renderers send SDL_EVENT_RENDER_DEVICE_RESET/LOST (renderer_lost_); the
+  // renderer is then rebuilt with every texture.
+  using ResetStatus = unsigned (*)();
+  ResetStatus gl_reset_status_ = nullptr;
+  bool renderer_lost_ = false;
+  SDL_Renderer *create_renderer();
+  bool gpu_was_reset();
+  void release_textures();
+  void rebuild_renderer();
+  void init_imgui_backends();
   uint32_t wake_event_ = 0;
   std::unique_ptr<TextureCache> textures_;
   std::set<std::string> addons_expanded_;      // games showing unowned add-ons

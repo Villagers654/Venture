@@ -135,15 +135,22 @@ ImU32 account_tint(std::string_view key) {
 void avatar(ImDrawList* dl, ImVec2 c, float r, const AccountView* a, bool ring, float font_size) {
   std::string ini = a ? initials(account_name(*a)) : std::string();
   if (a && account_name(*a) == tr("Meta account")) ini.clear();
+  ImFont* f = fonts().semibold;
+  ImVec2 at{};
+  if (!ini.empty()) {
+    // Text sits on whole pixels, so its painted letters rarely centre exactly
+    // on the circle; snap the text, then centre the (antialiased) circle on
+    // the letters' painted box instead.
+    const ImVec2 span = ink_span(f, font_size, ini);
+    at = {std::round(c.x - (span.x + span.y) * 0.5f), text_y(f, font_size, c.y)};
+    c = {at.x + (span.x + span.y) * 0.5f, cap_center(f, font_size, at.y)};
+  }
   dl->AddCircleFilled(c, r, a ? account_tint(a->key) : color::surface_top, 0);
   if (ring) dl->AddCircle(c, r + s(3), color::selected, 0, s(2));
-  if (!ini.empty()) {
-    ImVec2 is = measure(fonts().semibold, font_size, ini);
-    draw_text(dl, fonts().semibold, font_size, {std::round(c.x - is.x * 0.5f), text_y(fonts().semibold, font_size, c.y)},
-              IM_COL32_WHITE, ini);
-  } else {
+  if (!ini.empty())
+    draw_text(dl, f, font_size, at, IM_COL32_WHITE, ini);
+  else
     draw_glyph(dl, icons::account, font_size, c, color::text);
-  }
 }
 
 // Every page opens with a header row of this height; the title and any
@@ -2682,16 +2689,16 @@ void App::draw_owner(const meta::Game& g, bool installed, float w) {
     float t = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 18);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, {p.x + w, p.y + h}, color::mix(color::surface_hi, color::surface_top, t), h * 0.5f);
-    // Avatar and name centred together, like a button's glyph and label.
+    // Avatar at the left end, inset as far from the edge as from the top;
+    // the name follows it and the picker's chevron sits at the right end.
+    const float inset = std::round(h * 0.5f - r);
     const float chev_w = chev ? s(18) : 0;
-    const auto shown = ellipsize(sf, kSmall, name, w - r * 2 - s(8) - chev_w - s(24));
-    const float content = r * 2 + s(8) + measure(sf, kSmall, shown).x + chev_w;
-    float x = std::round(p.x + (w - content) * 0.5f);
+    float x = p.x + inset;
     avatar(dl, {x + r, p.y + h * 0.5f}, r, a, false, kLabel);
     x += r * 2 + s(8);
+    const auto shown = ellipsize(sf, kSmall, name, p.x + w - x - chev_w - s(14));
     draw_text(dl, sf, kSmall, {x, text_y(sf, kSmall, p.y, h)}, color::text, shown);
-    if (chev)
-      draw_glyph(dl, icons::chevron_down, kLabel, {p.x + (w + content) * 0.5f - s(6), p.y + h * 0.5f}, color::text2);
+    if (chev) draw_glyph(dl, icons::chevron_down, kLabel, {p.x + w - s(18), p.y + h * 0.5f}, color::text2);
   });
   if (clicked) ImGui::OpenPopup("owner-picker");
   place_menu(p, h, int(owners.size()) * s(52) + s(12));

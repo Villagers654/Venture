@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <stdexcept>
@@ -580,6 +581,10 @@ VkResult select_device(VkInstance instance, VkPhysicalDevice* out) {
                 driver.driverName, driver.driverInfo, int(driver.driverID), VK_API_VERSION_MAJOR(prop.apiVersion),
                 VK_API_VERSION_MINOR(prop.apiVersion), VK_API_VERSION_PATCH(prop.apiVersion), prop.deviceName,
                 prop.vendorID, prop.deviceID);
+      // Turnip's tiling for the host compositor's preemption (common/environment.h).
+      if (driver.driverID == VK_DRIVER_ID_MESA_TURNIP)
+        if (const char* flags = std::getenv("TU_AUTOTUNE_FLAGS"))
+          log::info("facts", "Turnip autotune flags: {}", flags);
     }
   } catch (const std::exception&) {
   }

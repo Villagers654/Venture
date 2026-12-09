@@ -149,10 +149,24 @@ do_appimage() {
   cp "$appdir/usr/share/applications/$id.desktop" "$appdir/$id.desktop"
   cp "$appdir/usr/share/icons/hicolor/scalable/apps/$id.svg" "$appdir/$id.svg"
   ln -s "$id.svg" "$appdir/.DirIcon"
+  # The image's files stay mounted only while AppRun runs. A game the launcher
+  # started runs from them too and outlives a launcher that is closed or
+  # crashes, so AppRun waits until no process runs a program from the image
+  # (a game losing its own executable's pages died with SIGBUS).
   cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 here=$(dirname "$(readlink -f "$0")")
-exec "$here/usr/venture/venture" "$@"
+"$here/usr/venture/venture" "$@"
+status=$?
+while :; do
+  busy=
+  for exe in /proc/[0-9]*/exe; do
+    case $(readlink "$exe" 2>/dev/null) in "$here"/*) busy=1; break ;; esac
+  done
+  [ -n "$busy" ] || break
+  sleep 1
+done
+exit "$status"
 EOF
   chmod +x "$appdir/AppRun"
   ARCH=$arch VERSION=$version "$tool" --no-appstream "$appdir" "$out/$base.AppImage" >/dev/null

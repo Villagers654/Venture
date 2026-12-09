@@ -4,10 +4,12 @@
 #include "common/log.h"
 #include "core/memory_pressure.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -171,12 +173,118 @@ std::string memory_line() {
   return out;
 }
 
+#if !defined(_WIN32) && !defined(__ANDROID__)
+// GPU time per process from DRM fdinfo (drm-engine-* nanoseconds, kept by the
+// kernel for every open GPU file), so a GPU hang shows who held the GPU in the
+// seconds before it: the kernel names only the process whose work was running
+// when its hang check fired. The clients are found by a /proc scan every 10 s,
+// their counters read each second.
+struct GpuClient {
+  int pid = 0;
+  std::string path;     // /proc/<pid>/fdinfo/<fd>
+  std::string name;     // the process's comm
+  std::uint64_t busy = 0;
+  bool seen = false;
+};
+std::unordered_map<std::string, GpuClient> gpu_clients;  // by drm-client-id (and pdev)
+int gpu_scan_countdown = 0;
+
+std::uint64_t engine_ns(std::ifstream& in, std::string& id) {
+  std::uint64_t total = 0;
+  std::string client, device;
+  for (std::string line; std::getline(in, line);) {
+    if (line.starts_with("drm-client-id:")) client = line.substr(14);
+    else if (line.starts_with("drm-pdev:")) device = line.substr(9);
+    else if (line.starts_with("drm-engine-") && line.find("capacity") == std::string::npos)
+      if (const auto colon = line.find(':'); colon != std::string::npos)
+        total += std::strtoull(line.c_str() + colon + 1, nullptr, 10);
+  }
+  id = client.empty() ? std::string() : client + "@" + device;
+  return total;
+}
+
+void scan_gpu_clients() {
+  std::error_code ec;
+  for (const auto& process : fs::directory_iterator("/proc", ec)) {
+    const auto pid_text = process.path().filename().string();
+    if (pid_text.empty() || pid_text.find_first_not_of("0123456789") != std::string::npos) continue;
+    std::error_code fd_ec;
+    for (const auto& fd : fs::directory_iterator(process.path() / "fd", fd_ec)) {
+      std::error_code link_ec;
+      const auto target = fs::read_symlink(fd.path(), link_ec);
+      if (link_ec || !target.native().starts_with("/dev/dri/")) continue;
+      const auto info = (process.path() / "fdinfo" / fd.path().filename()).string();
+      std::ifstream in(info);
+      std::string id;
+      const auto busy = engine_ns(in, id);
+      if (id.empty()) continue;
+      auto& client = gpu_clients[id];
+      if (client.path.empty()) {
+        client.pid = std::atoi(pid_text.c_str());
+        client.path = info;
+        client.busy = busy;
+        std::ifstream comm(process.path() / "comm");
+        std::getline(comm, client.name);
+      }
+    }
+  }
+}
+
+// " gpu_busy=<total>ms top=name(pid):ms,..." for the last second; the clients
+// that used the GPU most first.
+std::string gpu_line() {
+  if (gpu_scan_countdown-- <= 0) {
+    scan_gpu_clients();
+    gpu_scan_countdown = 9;
+  }
+  std::vector<std::pair<std::uint64_t, const GpuClient*>> used;
+  std::uint64_t total = 0;
+  for (auto it = gpu_clients.begin(); it != gpu_clients.end();) {
+    std::ifstream in(it->second.path);
+    std::string id;
+    const auto busy = in ? engine_ns(in, id) : 0;
+    if (!in || id.empty() || it->first != id) {
+      it = gpu_clients.erase(it);  // closed, or the fd now names another file
+      continue;
+    }
+    const auto delta = busy >= it->second.busy ? busy - it->second.busy : 0;
+    it->second.busy = busy;
+    if (delta >= 1'000'000) used.emplace_back(delta, &it->second);
+    total += delta;
+    ++it;
+  }
+  std::string out;
+  if (gpu_clients.empty()) return out;
+  std::sort(used.begin(), used.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  out = std::format(" gpu_busy={}ms", total / 1'000'000);
+  for (std::size_t i = 0; i < used.size() && i < 6; ++i)
+    out += std::format("{}{}({}):{}", i ? "," : " top=", used[i].second->name, used[i].second->pid,
+                       used[i].first / 1'000'000);
+  // The GPU clock (devfreq): a GPU held at a low clock or pinned at its top while frames stop.
+  static const std::string freq = [] {
+    std::error_code ec;
+    for (const auto& device : fs::directory_iterator("/sys/class/devfreq", ec))
+      if (device.path().filename().string().find("gpu") != std::string::npos) return (device.path() / "cur_freq").string();
+    return std::string();
+  }();
+  if (!freq.empty()) {
+    std::ifstream in(freq);
+    std::uint64_t hz = 0;
+    if (in >> hz) out += std::format(" gpu_mhz={}", hz / 1'000'000);
+  }
+  return out;
+}
+#endif
+
 void sampler_loop() {
   auto& s = state();
   for (;;) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
     const auto t = now();
     std::string line = stamp(t) + " SECOND " + wall_time() + memory_line();
+#if !defined(_WIN32) && !defined(__ANDROID__)
+    line += gpu_line();
+#endif
     {
       std::lock_guard lock(s.mutex);
       line += std::format(" frames={} worst_wait={:.1f}ms worst_end={:.1f}ms", s.frames, s.worst_wait_ns / 1e6,

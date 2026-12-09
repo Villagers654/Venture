@@ -21,10 +21,10 @@ namespace venture::xr {
 namespace {
 struct Controls {
   std::uint64_t generation = ~0ull;
-  std::map<std::string, controls::Resolved, std::less<>> resolved;
+  std::map<std::string, std::shared_ptr<const controls::Resolved>, std::less<>> resolved;
   // A Gear VR era app's (controls::gear_vr): its Gear VR controls by controller,
   // else its Quest ones as the Gear VR controller (VENTURE_GEAR_VR_CONTROLS).
-  std::map<std::string, controls::Resolved, std::less<>> gear_vr;
+  std::map<std::string, std::shared_ptr<const controls::Resolved>, std::less<>> gear_vr;
   // By host profile, the controller whose player controls apply there: the host
   // profile, or the controller the host's evidence names (evident_profile).
   // Kept once known, so every binding of an instance follows one controller.
@@ -46,9 +46,9 @@ Controls& current() {
     for (const auto& p : controls::kProfiles) {
       const auto it = config.find(p.path);
       const auto* quest = it == config.end() ? nullptr : &it->second;
-      controls.resolved.emplace(std::string(p.path), controls::resolve(p, quest));
+      controls.resolved.emplace(std::string(p.path), std::make_shared<const controls::Resolved>(controls::resolve(p, quest)));
       const auto own = gear.find(p.path);
-      controls.gear_vr.emplace(std::string(p.path), controls::gear_vr(controls::resolve(p, own == gear.end() ? quest : &own->second)));
+      controls.gear_vr.emplace(std::string(p.path), std::make_shared<const controls::Resolved>(controls::gear_vr(controls::resolve(p, own == gear.end() ? quest : &own->second))));
     }
     if (!config.empty()) log::info("xr", "Player controls for {} controller(s)", config.size());
   }
@@ -100,7 +100,7 @@ bool host_dpad() {
 }
 std::atomic<bool> gear_vr_controls{false};
 void set_gear_vr_controls(bool on) { gear_vr_controls = on; }
-std::optional<controls::Resolved> resolved_controls(std::string_view profile) {
+std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view profile) {
   std::lock_guard lock(controls_mutex);
   auto& c = current();
   std::string_view key = profile;
@@ -116,7 +116,7 @@ std::optional<controls::Resolved> resolved_controls(std::string_view profile) {
   }
   const auto& map = gear_vr_controls ? c.gear_vr : c.resolved;
   const auto it = map.find(key);
-  if (it == map.end()) return std::nullopt;
+  if (it == map.end()) return nullptr;
   return it->second;
 }
 std::vector<std::string> touch_bindings(std::string_view path, std::string_view profile) {

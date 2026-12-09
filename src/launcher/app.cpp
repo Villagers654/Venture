@@ -92,7 +92,123 @@ void set_ime_data(ImGuiContext *context, ImGuiViewport *viewport, ImGuiPlatformI
   window.InputLineHeight = bottom;
   g_backend_ime(context, viewport, &window);
 }
+#if defined(__linux__) && !defined(__ANDROID__)
+// A GL context that loses itself on a GPU reset: its calls turn into no-ops and
+// glGetGraphicsResetStatus reports the reset, where a context without a reset
+// strategy kept submitting into the reset GPU and crashed inside the driver.
+// SDL passes the robust-access flag to EGL but not the reset strategy, so the
+// context attributes add it (GLX takes SDL_GL_CONTEXT_RESET_NOTIFICATION).
+SDL_EGLint *robust_egl_context(void *, SDL_EGLDisplay display, SDL_EGLConfig) {
+  static SDL_EGLint none[] = {0x3038 /* EGL_NONE */};
+  static SDL_EGLint lose[] = {0, 0x31BF /* EGL_LOSE_CONTEXT_ON_RESET */, 0x3038};
+  using QueryString = const char *(*)(SDL_EGLDisplay, SDL_EGLint);
+  const auto query = reinterpret_cast<QueryString>(SDL_EGL_GetProcAddress("eglQueryString"));
+  const char *extensions = query ? query(display, 0x3055 /* EGL_EXTENSIONS */) : nullptr;
+  const std::string_view list = extensions ? extensions : "";
+  const auto has = [&](std::string_view name) {
+    for (size_t at = list.find(name); at != std::string_view::npos; at = list.find(name, at + 1))
+      if ((at == 0 || list[at - 1] == ' ') && (at + name.size() == list.size() || list[at + name.size()] == ' '))
+        return true;
+    return false;
+  };
+  int profile = 0;
+  SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &profile);
+  if (profile == SDL_GL_CONTEXT_PROFILE_ES) {
+    if (!has("EGL_EXT_create_context_robustness")) return none;
+    lose[0] = 0x3138;  // EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT
+  } else {
+    if (!has("EGL_KHR_create_context")) return none;
+    lose[0] = 0x31BD;  // EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_KHR
+  }
+  return lose;
+}
+#endif
 } // namespace
+SDL_Renderer *App::create_renderer() {
+  gl_reset_status_ = nullptr;
+#if defined(__linux__) && !defined(__ANDROID__)
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_ROBUST_ACCESS_FLAG);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_RESET_NOTIFICATION, SDL_GL_CONTEXT_RESET_LOSE_CONTEXT);
+  SDL_EGL_SetAttributeCallbacks(nullptr, nullptr, robust_egl_context, nullptr);
+  SDL_Renderer *renderer = SDL_CreateRenderer(window_, "opengl,opengles2");
+  SDL_EGL_SetAttributeCallbacks(nullptr, nullptr, nullptr, nullptr);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_RESET_NOTIFICATION, SDL_GL_CONTEXT_RESET_NO_NOTIFICATION);
+  if (renderer) {
+    for (const char *name : {"glGetGraphicsResetStatus", "glGetGraphicsResetStatusKHR", "glGetGraphicsResetStatusARB",
+                             "glGetGraphicsResetStatusEXT"})
+      if ((gl_reset_status_ = reinterpret_cast<ResetStatus>(SDL_GL_GetProcAddress(name)))) break;
+    int strategy = 0;
+    using GetIntegerv = void (*)(unsigned, int *);
+    if (const auto get = reinterpret_cast<GetIntegerv>(SDL_GL_GetProcAddress("glGetIntegerv")))
+      get(0x8256 /* GL_RESET_NOTIFICATION_STRATEGY */, &strategy);
+    const bool lose = strategy == 0x8252;  // GL_LOSE_CONTEXT_ON_RESET
+    if (!lose) gl_reset_status_ = nullptr;
+    log::info("launcher", "Renderer: {}, {}", SDL_GetRendererName(renderer),
+              lose ? "recovers from GPU resets" : "the GL driver reports no GPU resets");
+    return renderer;
+  }
+  log::warn("launcher", "No GL renderer with GPU reset recovery ({}); SDL picks the renderer.", SDL_GetError());
+#endif
+  return SDL_CreateRenderer(window_, nullptr);
+}
+bool App::gpu_was_reset() {
+  if (renderer_lost_) return true;
+#if defined(__linux__) && !defined(__ANDROID__)
+  if (gl_reset_status_) {
+    if (const unsigned status = gl_reset_status_()) {
+      log::warn("launcher", "The GPU was reset (GL status {:#x}).", status);
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+// Every texture the launcher holds belongs to the renderer.
+void App::release_textures() {
+  textures_.reset();
+  for (auto *cache : {&logos_, &steam_logos_, &discord_logos_, &hearts_}) {
+    for (auto &[pixels, texture] : *cache)
+      if (texture) SDL_DestroyTexture(texture);
+    cache->clear();
+  }
+  for (auto &[image, slot] : controller_textures_)
+    if (slot.texture) SDL_DestroyTexture(slot.texture);
+  controller_textures_.clear();
+  for (auto &[image, slot] : turned_textures_)
+    if (slot.texture) SDL_DestroyTexture(slot.texture);
+  turned_textures_.clear();
+}
+// After a GPU reset (or a renderer reporting its device reset or lost) the
+// launcher draws on with a new renderer: the textures, ImGui's included, are
+// made again from their pixels as they are drawn.
+void App::rebuild_renderer() {
+  renderer_lost_ = false;
+  log::warn("launcher", "The launcher's renderer is rebuilt after a GPU reset.");
+  release_textures();
+  ImGui_ImplSDLRenderer3_Shutdown();
+  ImGui_ImplSDL3_Shutdown();
+  SDL_DestroyRenderer(renderer_);
+  renderer_ = nullptr;
+  for (int attempt = 0; !renderer_; ++attempt) {
+    if (attempt) SDL_Delay(500);
+    renderer_ = create_renderer();
+    if (!renderer_ && attempt == 20)
+      throw std::runtime_error("Could not create an SDL renderer after a GPU reset.");
+  }
+  SDL_SetRenderVSync(renderer_, 1);
+  init_imgui_backends();
+  textures_ = std::make_unique<TextureCache>(renderer_, data_, [this] { wake(); });
+}
+void App::init_imgui_backends() {
+  ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
+  ImGui_ImplSDLRenderer3_Init(renderer_);
+  g_ime_renderer = renderer_;
+  auto &platform = ImGui::GetPlatformIO();
+  g_backend_ime = platform.Platform_SetImeDataFn;
+  if (g_backend_ime)
+    platform.Platform_SetImeDataFn = set_ime_data;
+}
 void App::fit_window() {
   scale_ = ui_scale(window_) * float(settings_.interface_size) / 100;
   // The window's size is in window coordinates.
@@ -160,7 +276,7 @@ App::App(Options options) : Core(std::move(options)) {
         this);
   SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED,
                         SDL_WINDOWPOS_CENTERED);
-  renderer_ = SDL_CreateRenderer(window_, nullptr);
+  renderer_ = create_renderer();
   if (!renderer_)
     throw std::runtime_error("Could not create an SDL renderer.");
   SDL_SetRenderVSync(renderer_, 1);
@@ -178,13 +294,7 @@ App::App(Options options) : Core(std::move(options)) {
   io.IniFilename = nullptr;
   ui::load_fonts();
   theme();
-  ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
-  ImGui_ImplSDLRenderer3_Init(renderer_);
-  g_ime_renderer = renderer_;
-  auto &platform = ImGui::GetPlatformIO();
-  g_backend_ime = platform.Platform_SetImeDataFn;
-  if (g_backend_ime)
-    platform.Platform_SetImeDataFn = set_ime_data;
+  init_imgui_backends();
   textures_ =
       std::make_unique<TextureCache>(renderer_, data_, [this] { wake(); });
   start();
@@ -294,15 +404,7 @@ App::App(Options options) : Core(std::move(options)) {
 }
 App::~App() {
   shutdown();
-  textures_.reset();
-  for (auto &[pixels, texture] : logos_)
-    SDL_DestroyTexture(texture);
-  for (auto &[pixels, texture] : steam_logos_)
-    SDL_DestroyTexture(texture);
-  for (auto &[pixels, texture] : discord_logos_)
-    SDL_DestroyTexture(texture);
-  for (auto &[pixels, texture] : hearts_)
-    SDL_DestroyTexture(texture);
+  release_textures();
   if (ImGui::GetCurrentContext()) {
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
@@ -866,6 +968,8 @@ int App::run() {
     ui::begin_input_frame();
     app->render_frame(false, window_refresh_hz(app->window_));
     SDL_RenderPresent(app->renderer_);
+    // Inside an event watch: the main loop rebuilds the renderer.
+    if (app->gpu_was_reset()) app->renderer_lost_ = true;
     app->last_present_ns_ = SDL_GetTicksNS();
     app->last_input_ = SDL_GetTicks();
     return true;
@@ -889,6 +993,11 @@ int App::run() {
       // Pointer positions from window coordinates to pixels, ImGui's coordinates.
       SDL_ConvertEventToRenderCoordinates(renderer_, &e);
       ImGui_ImplSDL3_ProcessEvent(&e);
+      if (e.type == SDL_EVENT_RENDER_DEVICE_RESET || e.type == SDL_EVENT_RENDER_DEVICE_LOST) {
+        log::warn("launcher", "The renderer reports its GPU device {}.",
+                  e.type == SDL_EVENT_RENDER_DEVICE_LOST ? "lost" : "reset");
+        renderer_lost_ = true;
+      }
       if (e.type == SDL_EVENT_QUIT ||
           (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
            e.window.windowID == SDL_GetWindowID(window_))) {
@@ -1159,6 +1268,7 @@ int App::run() {
       quit_ = true;
     }
     SDL_RenderPresent(renderer_);
+    if (gpu_was_reset()) rebuild_renderer();
     last_render_ms = SDL_GetTicks();
     last_present_ns_ = SDL_GetTicksNS();
     // Present paces directly to the host display's vblank when VSync is active.

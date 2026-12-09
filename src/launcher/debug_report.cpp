@@ -366,7 +366,7 @@ void environment_section(std::string &out) {
   // selections known to break VR games ("NAME=" matches one variable).
   static constexpr std::string_view wanted[] = {
       "VENTURE_", "XR_", "VK_", "OXR_", "STEAMVR_", "PRESSURE_VESSEL_", "VR_OVERRIDE=", "VR_PATHREG_OVERRIDE=",
-      "LD_PRELOAD=", "DRI_PRIME=", "MESA_", "TU_DEBUG=", "ANGLE_", "__NV_PRIME_RENDER_OFFLOAD=",
+      "LD_PRELOAD=", "DRI_PRIME=", "MESA_", "TU_DEBUG=", "TU_AUTOTUNE_FLAGS=", "ANGLE_", "__NV_PRIME_RENDER_OFFLOAD=",
       "__GLX_VENDOR_LIBRARY_NAME=", "AMD_VULKAN_ICD=", "MANGOHUD", "DISABLE_MANGOHUD=", "ENABLE_VKBASALT=",
       "OBS_VKCAPTURE=", "XDG_CURRENT_DESKTOP=", "XDG_SESSION_TYPE=", "WAYLAND_DISPLAY=", "DISPLAY="};
   bool any = false;

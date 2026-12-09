@@ -80,7 +80,7 @@ void grip_toggle_sync(XrSession session, std::uint64_t sync, const std::array<Xr
     unsigned enabled = 0;
     for (int hand = 0; hand < 2; ++hand) {
       const auto profile = path_string(instance, profiles[hand]);
-      const auto resolved = profile.empty() ? std::nullopt : resolved_controls(profile);
+      const auto resolved = profile.empty() ? nullptr : resolved_controls(profile);
       if (resolved && resolved->grip_toggle) enabled |= 1u << hand;
     }
     if (enabled != state.enabled) {
