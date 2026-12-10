@@ -12,6 +12,7 @@
 #include "hle/ovrplatform/broker.h"
 #include "common/log.h"
 #include <algorithm>
+#include <initializer_list>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -98,9 +99,15 @@ void set_ime_data(ImGuiContext *context, ImGuiViewport *viewport, ImGuiPlatformI
 // strategy kept submitting into the reset GPU and crashed inside the driver.
 // SDL passes the robust-access flag to EGL but not the reset strategy, so the
 // context attributes add it (GLX takes SDL_GL_CONTEXT_RESET_NOTIFICATION).
+// SDL frees the returned array with SDL_free, so it is always SDL_malloc'd
+// (a static array aborted the launcher in free() wherever SDL uses EGL).
+SDL_EGLint *egl_attributes(std::initializer_list<SDL_EGLint> values) {
+  auto *array = static_cast<SDL_EGLint *>(SDL_malloc(values.size() * sizeof(SDL_EGLint)));
+  if (array) std::copy(values.begin(), values.end(), array);
+  return array;
+}
 SDL_EGLint *robust_egl_context(void *, SDL_EGLDisplay display, SDL_EGLConfig) {
-  static SDL_EGLint none[] = {0x3038 /* EGL_NONE */};
-  static SDL_EGLint lose[] = {0, 0x31BF /* EGL_LOSE_CONTEXT_ON_RESET */, 0x3038};
+  constexpr SDL_EGLint none = 0x3038, lose_on_reset = 0x31BF;  // EGL_NONE, EGL_LOSE_CONTEXT_ON_RESET
   using QueryString = const char *(*)(SDL_EGLDisplay, SDL_EGLint);
   const auto query = reinterpret_cast<QueryString>(SDL_EGL_GetProcAddress("eglQueryString"));
   const char *extensions = query ? query(display, 0x3055 /* EGL_EXTENSIONS */) : nullptr;
@@ -114,13 +121,13 @@ SDL_EGLint *robust_egl_context(void *, SDL_EGLDisplay display, SDL_EGLConfig) {
   int profile = 0;
   SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &profile);
   if (profile == SDL_GL_CONTEXT_PROFILE_ES) {
-    if (!has("EGL_EXT_create_context_robustness")) return none;
-    lose[0] = 0x3138;  // EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT
-  } else {
-    if (!has("EGL_KHR_create_context")) return none;
-    lose[0] = 0x31BD;  // EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_KHR
+    if (!has("EGL_EXT_create_context_robustness")) return egl_attributes({none});
+    // EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT
+    return egl_attributes({0x3138, lose_on_reset, none});
   }
-  return lose;
+  if (!has("EGL_KHR_create_context")) return egl_attributes({none});
+  // EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_KHR
+  return egl_attributes({0x31BD, lose_on_reset, none});
 }
 #endif
 } // namespace
