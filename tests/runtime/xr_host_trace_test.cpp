@@ -73,6 +73,8 @@ TEST_CASE("host XR trace: frames, their layers, failures and a stalled call") {
   CHECK(text.find(" xrPollEvent ") != std::string::npos);
   CHECK(text.find(" SECOND ") != std::string::npos);
   CHECK(text.find(" STALL xrWaitFrame running ") != std::string::npos);
+  // The first GPU scan says what it saw, whether or not it found a GPU client.
+  CHECK(text.find(" gpu_scan=procs:") != std::string::npos);
   in.close();
   log::set_file("");
   fs::remove_all(dir);

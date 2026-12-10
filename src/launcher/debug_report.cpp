@@ -932,9 +932,13 @@ void missing_classes_section(std::string &out, const fs::path &log) {
 // Keeps the newest few reports.
 void prune(const fs::path &dir) {
   std::error_code ec;
-  std::vector<fs::directory_entry> reports;
+  std::vector<fs::directory_entry> reports, bundles;
   for (const auto &e : fs::directory_iterator(dir, ec))
     if (e.path().extension() == ".txt") reports.push_back(e);
+    else if (paths::utf8(e.path().filename()).ends_with(".logs.tar.gz")) bundles.push_back(e);
+  // Full log bundles are large: the newest two.
+  std::ranges::sort(bundles, std::greater{}, [](const auto &e) { return e.last_write_time(); });
+  for (size_t i = 2; i < bundles.size(); ++i) fs::remove(bundles[i].path(), ec);
   if (reports.size() <= kKeptReports) return;
   std::ranges::sort(reports, std::greater{}, [](const auto &e) { return e.last_write_time(); });
   for (size_t i = kKeptReports; i < reports.size(); ++i) fs::remove(reports[i].path(), ec);
@@ -1758,18 +1762,28 @@ std::string evidence_section(std::string &out, const Window &window, [[maybe_unu
   // resets, out of memory) and crashed programs.
   const auto journalctl = which("journalctl");
   const auto since = local_time(window.from), until = local_time(window.to);
+  // With a host XR trace (the compositor diagnostic build) every matching line of
+  // the run, not only the last errors: a GPU hang's first fault, the process the
+  // kernel blamed for each, and the desktop compositor's own restarts.
   auto journal = [&](std::string_view title, std::vector<std::string> args) {
     std::vector<std::string> found;
     for (const auto &line : lines_of(capture(journalctl, args)))
-      if (auto text = one_line(line); error_line(text) && !noisy_line(text)) found.push_back(text);
-    if (found.size() > 10) found.erase(found.begin(), found.end() - 10);
+      if (auto text = one_line(line); traced ? !text.empty() : error_line(text) && !noisy_line(text))
+        found.push_back(text);
+    const size_t keep = traced ? 300 : 10;
+    if (found.size() > keep) found.erase(found.begin(), found.end() - keep);
     if (found.empty()) return;
     out += std::format("{}:\n", title);
     for (const auto &f : found) out += "  " + f + "\n", evidence += f + "\n";
   };
   journal("User journal", {"--user", "--since=" + since, "--until=" + until, "--no-pager", "-o", "short-iso", "-n",
-                           "300", "--grep=(venture|openxr|wivrn|monado|envision|steamvr|vrserver|vrcompositor|gamescope|"
-                           "vulkan|pipewire|xdg-desktop-portal|secret|keyring)"});
+                           "600", "--grep=(venture|openxr|wivrn|monado|envision|steamvr|vrserver|vrcompositor|gamescope|"
+                           "vulkan|pipewire|xdg-desktop-portal|secret|keyring|kwin|xwayland|plasma|wayland|"
+                           "gpu|drm|hang|crash|segfault|abort)"});
+  if (traced)
+    journal("System journal (desktop and display)",
+            {"--since=" + since, "--until=" + until, "--no-pager", "-o", "short-iso", "-n", "600",
+             "--grep=(kwin|xwayland|plasma|gamescope|sddm|steamos|wayland|drm|gpu|hang|coredump|vrcompositor|vrserver)"});
   journal("Kernel", {"-k", "--since=" + since, "--until=" + until, "--no-pager", "-o", "short-iso", "-n", "400",
                      "--grep=(amdgpu|nouveau|nvidia|nvrm|i915|xe |msm|kgsl|adreno|freedreno|drm|gpu|vulkan|xid|oom)"});
   std::vector<std::string> dumps;
@@ -2040,6 +2054,11 @@ fs::path write_debug_report(const DebugReport &request) {
     } else if (const auto freezes = stall::freeze_cause(records)) {
       out += freezes->cause + "\n";
       steps.push_back(freezes->advice);
+    } else if (const auto hang = evidence.find("hangcheck recover"); hang != std::string::npos ||
+               evidence.find("gpu fault") != std::string::npos || evidence.find("GPU reset") != std::string::npos) {
+      // The kernel's own words: the GPU hung during the run (a frozen picture, then the VR compositor gone).
+      out += "The GPU hung during the run and the kernel reset it. The Kernel lines below name the process "
+             "whose work was running each time.\n";
     } else {
       out += "The last run did not fail. If the problem happened in an earlier run, start the game again, "
              "reproduce it, then send a new report.\n";
@@ -2310,6 +2329,45 @@ fs::path write_debug_report(const DebugReport &request) {
     text += cut;
   }
   std::ofstream(file, std::ios::binary) << text;
+#ifndef _WIN32
+  // The compositor diagnostic build: every log the report quotes from, whole,
+  // in a .tar.gz beside it, for what a 1 MB paste cannot hold (the full host
+  // XR trace, the run's whole journal and kernel log, SteamVR's logs).
+  if (traced && window) {
+    const auto bundle = fs::path(file).replace_extension(".logs.tar.gz");
+    const auto staging = dir / (paths::utf8(file.stem()) + "-logs");
+    fs::create_directories(staging, ec);
+    auto copy = [&](const fs::path &from) {
+      if (fs::exists(from, ec)) fs::copy_file(from, staging / from.filename(), fs::copy_options::overwrite_existing, ec);
+    };
+    for (const auto *suffix : {".log", ".prev.log", ".console.log", ".console.prev.log", ".log.xrtrace", ".log.xrtrace.1"})
+      copy(logs / (base + suffix));
+    copy(logs / "launcher.log");
+    const auto journalctl = which("journalctl");
+    const auto since = local_time(window->from - std::chrono::minutes(2)), until = local_time(window->to);
+    auto dump = [&](const char *name, std::vector<std::string> args) {
+      args.insert(args.end(), {"--since=" + since, "--until=" + until, "--no-pager", "-o", "short-precise"});
+      std::ofstream(staging / name, std::ios::binary) << capture(journalctl, args, std::chrono::seconds(20));
+    };
+    dump("journal-user.txt", {"--user"});
+    dump("journal-system.txt", {});
+    dump("journal-kernel.txt", {"-k"});
+    std::ofstream(staging / "coredumps.txt", std::ios::binary)
+        << capture(which("coredumpctl"), {"--since=" + since, "--until=" + until, "--no-pager", "info"},
+                   std::chrono::seconds(20));
+    if (const char *home = std::getenv("HOME"))
+      for (const auto &steamvr : {fs::path(home) / ".steam/steam/logs", fs::path(home) / ".local/share/Steam/logs"})
+        for (const auto *name : {"vrcompositor.txt", "vrcompositor.previous.txt", "vrserver.txt", "vrserver.previous.txt",
+                                 "vrcompositor-linux.txt", "vrmonitor.txt"})
+          if (!fs::exists(staging / name, ec)) copy(steamvr / name);
+    capture(which("tar"), {"-czf", paths::utf8(bundle), "-C", paths::utf8(dir), paths::utf8(staging.filename())},
+            std::chrono::seconds(120));
+    fs::remove_all(staging, ec);  // a directory of copies this function made
+    if (fs::exists(bundle, ec))
+      std::ofstream(file, std::ios::binary | std::ios::app)
+          << std::format("\n=== Full logs ===\nSaved beside this report: {}\n", paths::utf8(bundle));
+  }
+#endif
   prune(dir);
   return file;
 }

@@ -20,6 +20,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -203,21 +206,51 @@ std::uint64_t engine_ns(std::ifstream& in, std::string& id) {
   return total;
 }
 
+// What the last scan saw, written into the trace while it finds no client (the
+// diagnostic build 3 found none on a Steam Frame): processes, readable fd
+// directories, GPU files, and one GPU file's fdinfo as the kernel wrote it.
+struct GpuScan {
+  int processes = 0, readable = 0, gpu_files = 0, clients = 0;
+  std::string sample, sample_path;
+} gpu_scan;
+int gpu_scan_reports = 0;
+
 void scan_gpu_clients() {
+  gpu_scan = {};
   std::error_code ec;
-  for (const auto& process : fs::directory_iterator("/proc", ec)) {
+  // Increments with an error code: a process that exits mid-scan ends its own
+  // directory, never the scan (the range-for increment throws).
+  for (fs::directory_iterator processes("/proc", ec), done; !ec && processes != done; processes.increment(ec)) {
+    const auto& process = *processes;
     const auto pid_text = process.path().filename().string();
     if (pid_text.empty() || pid_text.find_first_not_of("0123456789") != std::string::npos) continue;
+    ++gpu_scan.processes;
     std::error_code fd_ec;
-    for (const auto& fd : fs::directory_iterator(process.path() / "fd", fd_ec)) {
+    fs::directory_iterator fds(process.path() / "fd", fd_ec), fds_done;
+    if (!fd_ec) ++gpu_scan.readable;
+    for (; !fd_ec && fds != fds_done; fds.increment(fd_ec)) {
+      const auto& fd = *fds;
       std::error_code link_ec;
       const auto target = fs::read_symlink(fd.path(), link_ec);
-      if (link_ec || !target.native().starts_with("/dev/dri/")) continue;
+      // Render and primary nodes; a mount namespace may show them under another directory.
+      if (link_ec || (!target.native().starts_with("/dev/dri/") &&
+                      target.filename().native().find("renderD") == std::string::npos))
+        continue;
+      ++gpu_scan.gpu_files;
       const auto info = (process.path() / "fdinfo" / fd.path().filename()).string();
       std::ifstream in(info);
       std::string id;
       const auto busy = engine_ns(in, id);
-      if (id.empty()) continue;
+      if (gpu_scan.sample.empty() || (id.empty() && gpu_scan.clients == 0 && pid_text == std::to_string(getpid()))) {
+        std::ifstream again(info);
+        std::string text, line;
+        for (int n = 0; n < 24 && std::getline(again, line); ++n) text += (n ? "|" : "") + line;
+        gpu_scan.sample = text.empty() ? std::string("(empty)") : text;
+        gpu_scan.sample_path = target.string() + " " + info;
+      }
+      // A kernel without drm-client-id still counts the file's engine time.
+      if (id.empty()) id = info;
+      ++gpu_scan.clients;
       auto& client = gpu_clients[id];
       if (client.path.empty()) {
         client.pid = std::atoi(pid_text.c_str());
@@ -254,9 +287,18 @@ std::string gpu_line() {
     ++it;
   }
   std::string out;
-  if (gpu_clients.empty()) return out;
+  if (gpu_clients.empty() || (gpu_scan_countdown == 9 && gpu_scan_reports < 3)) {
+    // The first scan, and the first scans that find nothing, say what they saw.
+    if (gpu_scan_reports < 3 && gpu_scan_countdown == 9) {
+      ++gpu_scan_reports;
+      out = std::format(" gpu_scan=procs:{},readable:{},gpu_files:{},clients:{} gpu_sample=[{}] {}",
+                        gpu_scan.processes, gpu_scan.readable, gpu_scan.gpu_files, gpu_scan.clients,
+                        gpu_scan.sample_path, gpu_scan.sample);
+    }
+    if (gpu_clients.empty()) return out;
+  }
   std::sort(used.begin(), used.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-  out = std::format(" gpu_busy={}ms", total / 1'000'000);
+  out += std::format(" gpu_busy={}ms", total / 1'000'000);
   for (std::size_t i = 0; i < used.size() && i < 6; ++i)
     out += std::format("{}{}({}):{}", i ? "," : " top=", used[i].second->name, used[i].second->pid,
                        used[i].first / 1'000'000);
@@ -272,6 +314,39 @@ std::string gpu_line() {
     std::uint64_t hz = 0;
     if (in >> hz) out += std::format(" gpu_mhz={}", hz / 1'000'000);
   }
+  return out;
+}
+#endif
+
+#if !defined(_WIN32) && !defined(__ANDROID__)
+// The desktop and VR compositors' processes: a line when one starts or ends,
+// so a restart (KDE's compositor, gamescope's Xwayland, SteamVR's compositor)
+// is placed against the frames. The first scan lists those already running.
+std::string watch_processes(const std::string& prefix) {
+  static constexpr std::string_view watched[] = {"kwin_wayland", "kwin_x11", "Xwayland", "gamescope", "gamescope-wl",
+                                                 "gamescopereaper", "vrcompositor", "vrserver", "vrmonitor",
+                                                 "vrstartup", "plasmashell", "steam", "steamwebhelper"};
+  static std::unordered_map<int, std::string> known;
+  static bool first = true;
+  std::unordered_map<int, std::string> now;
+  std::error_code ec;
+  for (fs::directory_iterator it("/proc", ec), done; !ec && it != done; it.increment(ec)) {
+    const auto pid_text = it->path().filename().string();
+    if (pid_text.empty() || pid_text.find_first_not_of("0123456789") != std::string::npos) continue;
+    std::ifstream comm(it->path() / "comm");
+    std::string name;
+    if (!std::getline(comm, name)) continue;
+    // comm keeps 15 characters.
+    if (std::ranges::any_of(watched, [&](std::string_view w) { return w.substr(0, 15) == name; }))
+      now.emplace(std::atoi(pid_text.c_str()), name);
+  }
+  std::string out;
+  for (const auto& [pid, name] : now)
+    if (!known.contains(pid)) out += std::format("{} NOTE process {} {}({})\n", prefix, first ? "running" : "started", name, pid);
+  for (const auto& [pid, name] : known)
+    if (!now.contains(pid)) out += std::format("{} NOTE process ended {}({})\n", prefix, name, pid);
+  known = std::move(now);
+  first = false;
   return out;
 }
 #endif
@@ -302,6 +377,9 @@ void sampler_loop() {
         line += std::format(" STALL {} running {:.1f}s", name, double(t - begin) / 1e9);
     }
     line += '\n';
+#if !defined(_WIN32) && !defined(__ANDROID__)
+    line += watch_processes(stamp(t));
+#endif
     std::lock_guard lock(s.mutex);
     write_locked(s, line, true);
   }
