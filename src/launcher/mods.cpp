@@ -57,6 +57,13 @@ fs::path Core::mods_folder(const library::Install &install) const {
   return mods_dir(data_, install.plan.package, install.plan.pinned ? paths::utf8(install.directory.filename()) : "");
 }
 
+fs::path Core::game_storage(const library::Install &install, bool shared) const {
+  const auto key = launch_choice(install.id(), play_key(install.id())).account_key;
+  return account_data_dir(data_, key.empty() ? "local" : key, install.plan.package,
+                          install.plan.pinned ? install.plan.folder() : std::string()) /
+         (shared ? "external" : "external-data");
+}
+
 std::vector<const library::Install *> Core::mod_targets(std::string_view package, std::string_view shown_id,
                                                         std::string_view version) const {
   std::vector<std::pair<int, const library::Install *>> ranked;
@@ -194,7 +201,25 @@ bool Core::add_mod_file(const fs::path &file, std::string_view shown_id) {
   }
   const auto folder = mods_folder(*shown);
   const bool loader = lower_extension(file) == ".so" && file.filename() == "libsl2.so";
-  if (!loader && !mods::takes_item(folder, file)) return false;
+  if (!loader && !mods::takes_item(folder, file)) {
+    // Anything else goes in the Mods folder the game made, if it made one.
+    const auto dir = mods::folder_mods_dir(game_storage(*shown));
+    if (dir.empty()) return false;
+    import_worker_->submit([this, file, dir](std::stop_token stop) -> Worker::Completion {
+      std::string message, problem;
+      try {
+        message = trf("Added {0}.", mods::add_folder_mod(dir, file, stop));
+      } catch (...) {
+        problem = exception_text();
+      }
+      return [this, message, problem] {
+        ++mods_generation_;
+        if (!problem.empty()) error(problem);
+        else notice_ = message;
+      };
+    });
+    return true;
+  }
   import_worker_->submit([this, file, folder, loader](std::stop_token) -> Worker::Completion {
     std::string message, problem;
     try {
@@ -235,6 +260,14 @@ void Core::remove_mod_item(std::string_view app_id, const std::string &extension
   const auto *install = installed(app_id);
   if (!install) throw std::runtime_error(tr("Install this game first."));
   mods::remove_item(mods_folder(*install), extension, name);
+  ++mods_generation_;
+}
+
+void Core::remove_folder_mod(std::string_view app_id, const std::string &name) {
+  const auto *install = installed(app_id);
+  if (!install) throw std::runtime_error(tr("Install this game first."));
+  const auto dir = mods::folder_mods_dir(game_storage(*install));
+  if (!dir.empty()) mods::remove_folder_mod(dir, name);
   ++mods_generation_;
 }
 

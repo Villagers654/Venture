@@ -294,8 +294,40 @@ public final class Layoutlib {
 
   public static void virtualDisplayReleased(int id) { virtualInfo.remove(id); }
 
+  // Software canvases of Surfaces holding a Venture window (Surface.lockCanvas, window-handle):
+  // the app draws into a bitmap of the window's size, which unlockCanvasAndPost publishes, as
+  // a BufferQueue producer's CPU buffer reaches its consumer (a SurfaceTexture apps sample in GL).
+  private static final java.util.Map<android.graphics.Canvas, long[]> lockedWindows =
+      java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+  private static final java.util.Map<Long, android.graphics.Bitmap> windowBitmaps = new java.util.concurrent.ConcurrentHashMap<>();
+
+  public static android.graphics.Canvas lockWindowCanvas(long window) {
+    int[] size = com.venture.runtime.NativeHost.surfaceSize(window);
+    if (size == null || size[0] <= 0 || size[1] <= 0) throw new IllegalArgumentException("Surface has no buffer size");
+    android.graphics.Bitmap bitmap = windowBitmaps.get(window);
+    if (bitmap == null || bitmap.getWidth() != size[0] || bitmap.getHeight() != size[1]) {
+      bitmap = android.graphics.Bitmap.createBitmap(size[0], size[1], android.graphics.Bitmap.Config.ARGB_8888);
+      windowBitmaps.put(window, bitmap);
+    }
+    android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap);
+    lockedWindows.put(canvas, new long[] {window});
+    return canvas;
+  }
+
+  public static void postWindowCanvas(long window, android.graphics.Canvas canvas) {
+    if (lockedWindows.remove(canvas) == null) throw new IllegalArgumentException("canvas object must be the same instance that was previously returned by lockCanvas");
+    android.graphics.Bitmap bitmap = windowBitmaps.get(window);
+    if (bitmap == null) return;
+    int width = bitmap.getWidth(), height = bitmap.getHeight();
+    int[] pixels = new int[width * height];
+    bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+    com.venture.runtime.NativeHost.publishSurfacePixels(window, width, height, pixels);
+  }
+
   /** Surface.release of a Surface holding a Venture window (tools/layoutlib/ProcessLayoutlib window-handle). */
   public static void releaseWindow(long handle) {
-    if (handle != 0) RuntimeEnvironment.host().releaseSurface(handle);
+    if (handle == 0) return;
+    windowBitmaps.remove(handle);
+    RuntimeEnvironment.host().releaseSurface(handle);
   }
 }

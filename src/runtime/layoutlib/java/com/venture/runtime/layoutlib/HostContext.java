@@ -276,7 +276,17 @@ public class HostContext extends ContextStubs {
       case LAYOUT_INFLATER_SERVICE: return new com.android.internal.policy.PhoneLayoutInflater(this);
       default: break;
     }
-    return services.computeIfAbsent(name, n -> switch (n) {
+    // Not computeIfAbsent: a manager whose constructor asks this context for
+    // another service (CaptioningManager, from media3's SubtitleView) would
+    // modify the map inside its own computation. getSystemService is synchronized.
+    Object cached = services.get(name);
+    if (cached != null) return cached;
+    Object made = createService(name);
+    if (made != null) services.putIfAbsent(name, made);
+    return made != null ? services.get(name) : null;
+  }
+  private Object createService(String n) {
+    return switch (n) {
       case ACTIVITY_SERVICE -> new android.app.ActivityManager();
       case LOCATION_SERVICE -> new android.location.LocationManager();
       case BLUETOOTH_SERVICE -> new android.bluetooth.BluetoothManager(this);
@@ -290,6 +300,7 @@ public class HostContext extends ContextStubs {
       case POWER_SERVICE -> new PowerManager();
       case INPUT_METHOD_SERVICE -> android.view.inputmethod.InputMethodManager.forContext(this);
       case ACCESSIBILITY_SERVICE -> android.view.accessibility.AccessibilityManager.getInstance(this);
+      case CAPTIONING_SERVICE -> new android.view.accessibility.CaptioningManager(this);
       case TEXT_SERVICES_MANAGER_SERVICE -> android.view.textservice.TextServicesManager.getInstance();
       case VIBRATOR_SERVICE -> new Vibrator();
       case VIBRATOR_MANAGER_SERVICE -> new VibratorManager(this);
@@ -313,15 +324,19 @@ public class HostContext extends ContextStubs {
       case BIOMETRIC_SERVICE -> new android.hardware.biometrics.BiometricManager();
       case USB_SERVICE -> new android.hardware.usb.UsbManager(this);
       case MIDI_SERVICE -> new android.media.midi.MidiManager();
+      case ACCOUNT_SERVICE -> new android.accounts.AccountManager(this);
+      case APP_OPS_SERVICE -> android.app.VentureAppOps.create(this);
       // AOSP's SystemServiceRegistry gives a device without an autofill service an
       // AutofillManager with no binder, which reports autofill disabled (Compose
       // requires the manager and threw 'Autofill service could not be located').
       case "autofill" -> new android.view.autofill.AutofillManager(this, null);
       default -> null;
-    });
+    };
   }
   private static final Map<Class<?>, String> SERVICE_NAMES = Map.ofEntries(
       Map.entry(android.app.ActivityManager.class, ACTIVITY_SERVICE),
+      Map.entry(android.app.AppOpsManager.class, APP_OPS_SERVICE),
+      Map.entry(android.accounts.AccountManager.class, ACCOUNT_SERVICE),
       Map.entry(android.app.LocaleManager.class, LOCALE_SERVICE),
       Map.entry(android.app.GameManager.class, GAME_SERVICE),
       Map.entry(android.location.LocationManager.class, LOCATION_SERVICE),
@@ -336,6 +351,7 @@ public class HostContext extends ContextStubs {
       Map.entry(PowerManager.class, POWER_SERVICE),
       Map.entry(android.view.inputmethod.InputMethodManager.class, INPUT_METHOD_SERVICE),
       Map.entry(android.view.accessibility.AccessibilityManager.class, ACCESSIBILITY_SERVICE),
+      Map.entry(android.view.accessibility.CaptioningManager.class, CAPTIONING_SERVICE),
       Map.entry(android.view.textservice.TextServicesManager.class, TEXT_SERVICES_MANAGER_SERVICE),
       Map.entry(Vibrator.class, VIBRATOR_SERVICE),
       Map.entry(VibratorManager.class, VIBRATOR_MANAGER_SERVICE),

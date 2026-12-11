@@ -1,0 +1,122 @@
+{
+ "width": 622,
+ "height": 720,
+ "nodes": {
+  "pico_neo3_left": [
+   395.5,
+   441.5
+  ],
+  "body": [
+   395.5,
+   441.5
+  ],
+  "mcu": [
+   432.0,
+   402.1
+  ],
+  "x_button_pressed_max": [
+   394.2,
+   326.9
+  ],
+  "x_button_pressed_min": [
+   391.1,
+   332.4
+  ],
+  "x_button_pressed_value": [
+   393.7,
+   327.3
+  ],
+  "x_button": [
+   393.7,
+   327.3
+  ],
+  "xr_standard_squeeze_pressed_max": [
+   463.3,
+   363.9
+  ],
+  "xr_standard_squeeze_pressed_min": [
+   463.3,
+   363.9
+  ],
+  "xr_standard_squeeze_pressed_value": [
+   479.3,
+   438.0
+  ],
+  "grip": [
+   479.3,
+   438.0
+  ],
+  "xr_standard_thumbstick_pressed_max": [
+   277.2,
+   299.5
+  ],
+  "xr_standard_thumbstick_pressed_min": [
+   276.2,
+   301.2
+  ],
+  "xr_standard_thumbstick_pressed_value": [
+   261.3,
+   331.3
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_max": [
+   276.2,
+   301.2
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_min": [
+   276.2,
+   301.2
+  ],
+  "xr_standard_thumbstick_xaxis_pressed_value": [
+   261.3,
+   331.3
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_max": [
+   276.2,
+   301.2
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_min": [
+   276.2,
+   301.2
+  ],
+  "xr_standard_thumbstick_yaxis_pressed_value": [
+   261.3,
+   331.3
+  ],
+  "joystick": [
+   261.3,
+   331.3
+  ],
+  "xr_standard_trigger_pressed_max": [
+   355.7,
+   192.2
+  ],
+  "xr_standard_trigger_pressed_min": [
+   355.7,
+   192.2
+  ],
+  "xr_standard_trigger_pressed_value": [
+   393.0,
+   186.1
+  ],
+  "trigger": [
+   393.0,
+   186.1
+  ],
+  "y_button_pressed_max": [
+   366.2,
+   394.4
+  ],
+  "y_button_pressed_min": [
+   363.0,
+   399.9
+  ],
+  "y_button_pressed_value": [
+   365.9,
+   391.5
+  ],
+  "y_button": [
+   365.9,
+   391.5
+  ]
+ }
+}

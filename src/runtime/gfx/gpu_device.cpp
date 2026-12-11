@@ -1,4 +1,5 @@
 #include "common/injected_modules.h"
+#include "gfx/queue_priority.h"
 #include "common/log.h"
 #include "gfx/foveation_vulkan.h"
 #include "gfx/multiview_resolve.h"
@@ -366,11 +367,6 @@ VkResult create_instance(const VkInstanceCreateInfo* requested,
   auto ci = *requested;
   auto names = union_names(ci.enabledExtensionCount, ci.ppEnabledExtensionNames,
                            instance_requirements);
-  // The desktop mirror window presents from this device (xr/desktop_mirror.h).
-  if (const auto& mirror = xr::mirror_instance_extensions();
-      !mirror.empty() && std::ranges::all_of(mirror, [](const char* n) { return host_vulkan_instance_extension(n); }))
-    for (const char* name : mirror)
-      if (std::ranges::none_of(names, [&](const char* n) { return std::strcmp(n, name) == 0; })) names.push_back(name);
   std::vector<std::string> legacy;
   ci.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   ci.ppEnabledExtensionNames = names.data();
@@ -611,27 +607,16 @@ VkResult create_device(VkPhysicalDevice physical,
         std::ranges::none_of(names, [](const char* n) { return std::strcmp(n, shared_image_extension) == 0; }))
       names.push_back(shared_image_extension);
   }
-  if (const char* swapchain = xr::mirror_device_extension();
-      std::ranges::find(instance_enabled, "VK_KHR_surface") != instance_enabled.end() &&
-      std::ranges::any_of(extensions, [&](const auto& e) { return std::strcmp(e.extensionName, swapchain) == 0; }) &&
-      std::ranges::none_of(names, [&](const char* n) { return std::strcmp(n, swapchain) == 0; }))
-    names.push_back(swapchain);
   std::vector<std::string> legacy;
   if (xr::host_xr().available) add_legacy_xr_requirements(true, names, legacy, extensions);
+  // Global queue priority (gfx/queue_priority.h).
+  QueuePriority priority;
+  if (apply_queue_priority(ci, extensions, priority) &&
+      std::ranges::none_of(names, [&](const char* n) { return std::strcmp(n, priority.extension) == 0; }))
+    names.push_back(priority.extension);
   ci.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   ci.ppEnabledExtensionNames = names.data();
-  // The desktop mirror presents on a queue of its own (xr/desktop_mirror.h).
-  xr::MirrorQueueRequest mirror_queue;
-  if (xr::mirror_mode() != xr::MirrorMode::off &&
-      std::ranges::any_of(names, [](const char* n) { return std::strcmp(n, xr::mirror_device_extension()) == 0; })) {
-    auto get_families = vk<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(gpu.instance, "vkGetPhysicalDeviceQueueFamilyProperties");
-    std::uint32_t family_count = 0;
-    get_families(physical, &family_count, nullptr);
-    std::vector<VkQueueFamilyProperties> families(family_count);
-    get_families(physical, &family_count, families.data());
-    families.resize(family_count);
-    mirror_queue.add(families, ci);
-  }
+  const VkDeviceCreateInfo before_foveation = ci;
   // Foveated rendering's shading-rate attachments (gfx/foveation_vulkan.h).
   foveation::DeviceAdditions foveated;
   foveation::add_to_device(loader(), gpu.instance, physical, ci, foveated);
@@ -645,39 +630,52 @@ VkResult create_device(VkPhysicalDevice physical,
     if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
       anisotropy |= reinterpret_cast<const VkPhysicalDeviceFeatures2*>(next)->features.samplerAnisotropy == VK_TRUE;
   VkResult result = VK_ERROR_INITIALIZATION_FAILED;
-  try {
-    auto& host = xr::host_xr();
-    if (host.available) {
-      XrVulkanDeviceCreateInfoKHR info{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
-      info.systemId = host.system;
-      info.pfnGetInstanceProcAddr = recording_gipa;
-      info.vulkanPhysicalDevice = physical;
-      info.vulkanCreateInfo = &ci;
-      info.vulkanAllocator = alloc;
-      device_recorded = false;
-      auto xr_result = xr_proc<PFN_xrCreateVulkanDeviceKHR>(
-          "xrCreateVulkanDeviceKHR")(host.instance, &info, out, &result);
-      if (XR_FAILED(xr_result)) {
-        log::error("gfx", "xrCreateVulkanDeviceKHR failed: {}",
-                   static_cast<int>(xr_result));
-        return VK_ERROR_INITIALIZATION_FAILED;
-      }
-      device_through_xr = result == VK_SUCCESS;
-      if (result == VK_SUCCESS && !device_recorded) {
-        log::info("gfx", "The XR runtime created the Vulkan device itself; using the requested extensions");
-        std::vector<std::string> requested;
-        remember(requested, ci.enabledExtensionCount, ci.ppEnabledExtensionNames);
-        adopt_device(physical, *out, std::move(requested));
-      }
-    } else
-      result = record_device(physical, &ci, alloc, out);
-  } catch (const std::exception& e) {
-    log::error("gfx", "{}", e.what());
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  auto attempt = [&]() -> bool {
+    try {
+      auto& host = xr::host_xr();
+      if (host.available) {
+        XrVulkanDeviceCreateInfoKHR info{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
+        info.systemId = host.system;
+        info.pfnGetInstanceProcAddr = recording_gipa;
+        info.vulkanPhysicalDevice = physical;
+        info.vulkanCreateInfo = &ci;
+        info.vulkanAllocator = alloc;
+        device_recorded = false;
+        auto xr_result = xr_proc<PFN_xrCreateVulkanDeviceKHR>(
+            "xrCreateVulkanDeviceKHR")(host.instance, &info, out, &result);
+        if (XR_FAILED(xr_result)) {
+          log::error("gfx", "xrCreateVulkanDeviceKHR failed: {}",
+                     static_cast<int>(xr_result));
+          return false;
+        }
+        device_through_xr = result == VK_SUCCESS;
+        if (result == VK_SUCCESS && !device_recorded) {
+          log::info("gfx", "The XR runtime created the Vulkan device itself; using the requested extensions");
+          std::vector<std::string> requested;
+          remember(requested, ci.enabledExtensionCount, ci.ppEnabledExtensionNames);
+          adopt_device(physical, *out, std::move(requested));
+        }
+      } else
+        result = record_device(physical, &ci, alloc, out);
+    } catch (const std::exception& e) {
+      log::error("gfx", "{}", e.what());
+      return false;
+    }
+    return true;
+  };
+  if (!attempt()) return VK_ERROR_INITIALIZATION_FAILED;
+  if (priority.applied && result != VK_SUCCESS) {
+    log::warn("gfx", "Queue priority {}: device creation returned {}; creating it without the priority",
+              queue_priority_name(priority.level), int(result));
+    ci = before_foveation;
+    drop_queue_priority(ci, names, priority);
+    foveation::add_to_device(loader(), gpu.instance, physical, ci, foveated);
+    ci = foveated.info;
+    if (!attempt()) return VK_ERROR_INITIALIZATION_FAILED;
+  } else if (priority.applied && result == VK_SUCCESS)
+    log::info("gfx", "Queue priority {} granted ({})", queue_priority_name(priority.level), priority.extension);
   if (result == VK_SUCCESS) {
     gpu.device = *out;
-    mirror_queue.created(*out);
     foveation::register_device(*out, physical, loader(), gpu.instance,
                                vk<PFN_vkGetDeviceProcAddr>(gpu.instance, "vkGetDeviceProcAddr"), foveated.added,
                                foveated.density, foveated.host_copy, false, foveated.density);

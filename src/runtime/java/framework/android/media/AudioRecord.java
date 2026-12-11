@@ -4,7 +4,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /** Recording from the host's default input through the native mixer (the AudioTrack bridge). */
-public class AudioRecord {
+public class AudioRecord implements AudioRouting {
   public static final int STATE_UNINITIALIZED = 0, STATE_INITIALIZED = 1, RECORDSTATE_STOPPED = 1,
       RECORDSTATE_RECORDING = 3, READ_BLOCKING = 0, READ_NON_BLOCKING = 1, SUCCESS = 0, ERROR = -1,
       ERROR_BAD_VALUE = -2, ERROR_INVALID_OPERATION = -3, ERROR_DEAD_OBJECT = -6;
@@ -70,11 +70,19 @@ public class AudioRecord {
   public AudioFormat getFormat() {
     return new AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(channelMask).setEncoding(format).build();
   }
-  public AudioDeviceInfo getRoutedDevice() { return null; }
   public AudioRecordingConfiguration getActiveRecordingConfiguration() {
     return recordingState == RECORDSTATE_RECORDING ? new AudioRecordingConfiguration(this) : null;
   }
-  public boolean setPreferredDevice(AudioDeviceInfo device) { return device == null; }
+  private AudioDeviceInfo preferredDevice;
+  @Override public boolean setPreferredDevice(AudioDeviceInfo device) {
+    if (!(device == null)) return false;
+    preferredDevice = device;
+    return true;
+  }
+  @Override public AudioDeviceInfo getPreferredDevice() { return preferredDevice; }
+  @Override public AudioDeviceInfo getRoutedDevice() { return null; }
+  @Override public void addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener, android.os.Handler handler) {}
+  @Override public void removeOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener) {}
 
   public synchronized void startRecording() {
     long current = handle;

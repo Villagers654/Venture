@@ -135,6 +135,8 @@ ImVec2 ink_span(ImFont* font, float size, std::string_view text);
 float caps_y(ImFont* font, float size, float top, float height);
 // The cap-height center of text whose line box starts at `top`.
 float cap_center(ImFont* font, float size, float top);
+// The baseline (the bottom of an "H") of text whose line box starts at `top`.
+float baseline(ImFont* font, float size, float top);
 // A glyph whose ink is centered on `center`.
 void draw_glyph(ImDrawList* dl, char32_t glyph, float size, ImVec2 center, ImU32 col);
 // A one-pixel horizontal rule (filled, so every renderer draws it evenly).

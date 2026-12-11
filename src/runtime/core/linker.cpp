@@ -898,6 +898,15 @@ Library* Linker::library_at(GuestAddr p) {
     if (lib->mapped_image() && p >= lib->map_start && p - lib->map_start < lib->map_size) return lib.get();
   return nullptr;
 }
+Library* Linker::retain_thread_dtor(GuestAddr p) {
+  auto& s = state(); auto lock = guest_loader_lock();
+  for (auto& lib : s.libraries)
+    if (lib->mapped_image() && p >= lib->map_start && p - lib->map_start < lib->map_size) {
+      ++lib->references;
+      return lib.get();
+    }
+  return nullptr;
+}
 bool Linker::address_info(GuestAddr p, DlInfo* out) {
   auto& s = state(); auto lock = guest_loader_lock();
   for (auto& lib : s.libraries) if (lib->mapped_image() && p >= lib->map_start && p - lib->map_start < lib->map_size) {

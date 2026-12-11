@@ -93,8 +93,10 @@ struct State {
   // headset's touchpad and back button (on until the app turns it off).
   bool remote_emulation = true;
   // The app read a controller's state itself (vrapi_GetCurrentInputState): it
-  // handles the controllers, and remote emulation then gives only the Back key.
+  // has their trigger, and remote emulation taps only for A and stick clicks.
   bool app_reads_controllers = false;
+  // A Gear VR era app's one controller: the hand (0 left, 1 right) last pressed with.
+  int gear_hand = 1;
   std::map<TextureSwapChain *, std::unique_ptr<Ring>> rings;
   std::map<std::int32_t, std::int32_t> properties;
   std::map<std::int32_t, float> float_properties;
@@ -108,6 +110,10 @@ bool valid(Mobile *);
 // and Go: square eye buffers and one field of view for both axes. Such apps
 // derive their projection from that (Annie Amber, Smash Hit). State lock held.
 bool gear_vr_era();
+// The hand behind VrApi controller id 1 or 2: for a Gear VR era app, whose one
+// controller follows the hand last pressed with (state().gear_hand), always that
+// hand, except for remote emulation's own reads, which see both hands.
+int controller_hand(std::uint32_t id);
 std::int32_t result(XrResult, const char *operation);
 void failure(const char *, std::int32_t);
 XrResult pump_events();

@@ -33,6 +33,29 @@ public final class Os {
     }
   }
 
+  // sysconf(3) with the values Venture's guest libc answers (hle/libc/process.cpp): 100 Hz
+  // clock ticks, 4 KiB pages, at most eight CPUs and the device memory ActivityManager reports.
+  public static int getuid() { return android.os.Process.myUid(); }
+  public static int geteuid() { return android.os.Process.myUid(); }
+  public static int getgid() { return android.os.Process.myUid(); }
+  public static int getegid() { return android.os.Process.myUid(); }
+  public static int getpid() { return android.os.Process.myPid(); }
+  public static int gettid() { return android.os.Process.myTid(); }
+  public static long sysconf(int name) {
+    long memory = Long.getLong("venture.device.memory", 8L * 1024 * 1024 * 1024);
+    return switch (name) {
+      case OsConstants._SC_ARG_MAX -> 131072;
+      case OsConstants._SC_CHILD_MAX, OsConstants._SC_OPEN_MAX -> 32768;
+      case OsConstants._SC_CLK_TCK -> 100;
+      case OsConstants._SC_PAGESIZE, OsConstants._SC_PAGE_SIZE -> 4096;
+      case OsConstants._SC_NPROCESSORS_CONF, OsConstants._SC_NPROCESSORS_ONLN ->
+          Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
+      case OsConstants._SC_PHYS_PAGES -> memory / 4096;
+      case OsConstants._SC_AVPHYS_PAGES -> memory / 8192;
+      default -> -1;
+    };
+  }
+
   public static String strerror(int error) {
     return RuntimeEnvironment.host().guestErrorString(error);
   }

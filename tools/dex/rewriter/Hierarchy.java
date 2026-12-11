@@ -144,7 +144,89 @@ final class Hierarchy {
         };
         new ClassReader(bytes).accept(visitor, ClassReader.SKIP_FRAMES);
         if (failures.isEmpty()) return new FrameResult(writer.toByteArray(), failures);
-        return new FrameResult(stubbed(bytes, failures), failures);
+        byte[] narrowed = narrowed(bytes, failures);
+        return new FrameResult(narrowed != null ? narrowed : stubbed(bytes, failures), failures);
+    }
+    private static final java.util.regex.Pattern MISSING = java.util.regex.Pattern.compile("missing frame hierarchy: (\\S+)");
+    /** ART soft-fails a method that names a missing class: the method runs and only an
+     * instruction that resolves the class throws NoClassDefFoundError (Lumenoir's OkHttp
+     * touches android.net.ssl.EchConfigList only behind an SDK 37 check). In the methods
+     * whose frames failed on a missing class, each instruction naming one becomes that
+     * throw, and frames are computed again. Null when that does not frame every method;
+     * the failed methods then throw on entry (stubbed). */
+    byte[] narrowed(byte[] bytes, List<String> failures) {
+        Set<String> methods = new HashSet<>(), absent = new HashSet<>();
+        for (String f : failures) {
+            java.util.regex.Matcher m = MISSING.matcher(f);
+            if (!m.find()) return null;
+            methods.add(f.substring(0, f.indexOf('\t')));
+            absent.add(m.group(1));
+        }
+        for (int round = 0; round < 8; ++round) {
+            List<String> again = new ArrayList<>();
+            ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES) {
+                @Override protected String getCommonSuperClass(String a, String b) { return common(a,b); }
+            };
+            new ClassReader(bytes).accept(new ClassVisitor(Opcodes.ASM9, writer) {
+                @Override public MethodVisitor visitMethod(int access, String name, String descriptor, String sig, String[] exceptions) {
+                    MethodVisitor mv = super.visitMethod(access, name, descriptor, sig, exceptions);
+                    if (!methods.contains(name + descriptor)) return mv;
+                    return new MethodVisitor(Opcodes.ASM9, mv) {
+                        String named(Type... types) {
+                            for (Type type : types) {
+                                while (type.getSort() == Type.ARRAY) type = type.getElementType();
+                                if (type.getSort() == Type.OBJECT && absent.contains(type.getInternalName())) return type.getInternalName();
+                            }
+                            return null;
+                        }
+                        String inMethod(String owner, String desc) {
+                            String found = named(Type.getObjectType(owner), Type.getReturnType(desc));
+                            return found != null ? found : named(Type.getArgumentTypes(desc));
+                        }
+                        void fail(String missing) {
+                            super.visitTypeInsn(Opcodes.NEW, "java/lang/NoClassDefFoundError");
+                            super.visitInsn(Opcodes.DUP);
+                            super.visitLdcInsn(missing.replace('/', '.'));
+                            super.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/NoClassDefFoundError", "<init>", "(Ljava/lang/String;)V", false);
+                            super.visitInsn(Opcodes.ATHROW);
+                        }
+                        @Override public void visitTypeInsn(int opcode, String type) {
+                            String found = named(Type.getObjectType(type));
+                            if (found != null) fail(found); else super.visitTypeInsn(opcode, type);
+                        }
+                        @Override public void visitFieldInsn(int opcode, String owner, String fname, String desc) {
+                            String found = named(Type.getObjectType(owner), Type.getType(desc));
+                            if (found != null) fail(found); else super.visitFieldInsn(opcode, owner, fname, desc);
+                        }
+                        @Override public void visitMethodInsn(int opcode, String owner, String mname, String desc, boolean itf) {
+                            String found = inMethod(owner, desc);
+                            if (found != null) fail(found); else super.visitMethodInsn(opcode, owner, mname, desc, itf);
+                        }
+                        @Override public void visitLdcInsn(Object value) {
+                            String found = value instanceof Type type && type.getSort() != Type.METHOD ? named(type) : null;
+                            if (found != null) fail(found); else super.visitLdcInsn(value);
+                        }
+                        @Override public void visitMultiANewArrayInsn(String desc, int dims) {
+                            String found = named(Type.getType(desc));
+                            if (found != null) fail(found); else super.visitMultiANewArrayInsn(desc, dims);
+                        }
+                        @Override public void visitMaxs(int stack, int locals) {
+                            try { super.visitMaxs(stack, locals); }
+                            catch (RuntimeException e) { again.add(e.toString()); }
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_FRAMES);
+            if (again.isEmpty()) return writer.toByteArray();
+            boolean grew = false;
+            for (String f : again) {
+                java.util.regex.Matcher m = MISSING.matcher(f);
+                if (!m.find()) return null;
+                grew |= absent.add(m.group(1));
+            }
+            if (!grew) return null;
+        }
+        return null;
     }
     /** ART verifies a method that names a missing class softly: the class loads and
      * only that method throws NoClassDefFoundError when it runs. HotSpot rejects the

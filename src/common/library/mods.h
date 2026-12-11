@@ -151,6 +151,25 @@ fs::path original_apk(const fs::path &directory);
 // Puts the original APK back.
 void restore_apk(const fs::path &directory);
 
+// Mods a game reads from a folder of its own (official mod support such as
+// Blade & Sorcery Nomad's or BONELAB's, or MelonLoader): Android/data/<package>/files/Mods,
+// which the game makes. `storage` is the game's Android/data/<package> folder
+// (an account's external-data); empty when the game has made no such folder.
+// The name is matched exactly: QuestLoader's files/mods is Venture's to manage.
+fs::path folder_mods_dir(const fs::path &storage);
+struct FolderMod {
+  std::string name;  // a folder or file in it
+  bool folder = false;
+};
+// Its contents, by name, without read-me files.
+std::vector<FolderMod> folder_mods(const fs::path &dir);
+// Adds a mod to it: a ZIP is extracted (as its own folder when it holds one
+// top folder, else into a folder named after it), anything else copied.
+// Replaces a mod of the same name. Returns its name. Throws for a ZIP with
+// unsafe paths.
+std::string add_folder_mod(const fs::path &dir, const fs::path &file, std::stop_token stop = {});
+void remove_folder_mod(const fs::path &dir, std::string_view name);
+
 struct SyncResult {
   std::size_t published = 0, removed = 0, kept = 0;  // kept: changed by the game, left as it is
 };

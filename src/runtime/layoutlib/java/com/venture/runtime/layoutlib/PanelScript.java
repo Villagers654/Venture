@@ -28,6 +28,8 @@ import java.util.List;
  *   tap? <text>       as tap <text>, but a view that never shows skips the step
  *                     (a script shared by an app's panels, where only one has it)
  *   wait <text>       until a shown view has <text>
+ *   display <id>      later steps go to that display's panel (a virtual display
+ *                     an XR app shows as a quad), once it exists; 0 is the 2D panel
  *   sleep <ms>
  *   key <NAME>        a KeyEvent keycode name without KEYCODE_ (BACK, ENTER, TAB)
  *   type <text>       characters to the focused view, as typed text (Panel.text)
@@ -46,7 +48,7 @@ import java.util.List;
  */
 final class PanelScript {
   private static final String TAG = "PanelScript";
-  private final Panel panel;
+  private Panel panel;
   private final List<String> steps;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final long timeout;
@@ -135,6 +137,12 @@ final class PanelScript {
       }
       case "wait" -> { return find(argument) == null ? -1 : 0; }
       case "sleep" -> { return Long.parseLong(argument); }
+      case "display" -> {
+        Panel target = Panel.forDisplay(Integer.parseInt(argument));
+        if (target == null) return -1;
+        panel = target;
+        return 0;
+      }
       case "key" -> {
         int code = KeyEvent.keyCodeFromString("KEYCODE_" + argument);
         if (code == KeyEvent.KEYCODE_UNKNOWN) throw new IllegalArgumentException("unknown key " + argument);

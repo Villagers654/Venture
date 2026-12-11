@@ -18,7 +18,7 @@ struct App {
   int sdk = 0;                             // Build.VERSION.SDK_INT
 };
 struct Classes {
-  jclass http = nullptr, transfer = nullptr, keys = nullptr, sign_in = nullptr, device = nullptr,
+  jclass http = nullptr, transfer = nullptr, keys = nullptr, device = nullptr,
          installer = nullptr, documents = nullptr;
 };
 // Sets the process's JavaVM, Context and helper classes, once; called on a

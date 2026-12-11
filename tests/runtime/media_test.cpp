@@ -379,10 +379,10 @@ std::pair<std::size_t,float> decode_tone(const char* name,const char* mime,int r
   return {samples,peak};
 }
 }
-TEST_CASE("Opus, AC-3 and surround E-AC-3 extract with Android's types and decode the authored tone") {
+TEST_CASE("Opus, AC-3, surround E-AC-3 and FLAC extract with Android's types and decode the authored tone") {
   // 0.25 s of a 1 kHz sine at 1/8 full scale, 48 kHz (fixtures/media/README.md).
   for(auto [name,mime,channels]:{std::tuple{"tone-opus.webm","audio/opus",2},std::tuple{"tone-ac3.mp4","audio/ac3",2},
-                                 std::tuple{"tone-eac3-51.mkv","audio/eac3",6}}) {
+                                 std::tuple{"tone-eac3-51.mkv","audio/eac3",6},std::tuple{"tone-flac.mkv","audio/flac",2}}) {
     CAPTURE(name);
     auto [frames,peak]=decode_tone(name,mime,48000,channels);
     CHECK(frames>=11000);CHECK(frames<=16000);
@@ -858,6 +858,11 @@ TEST_CASE("ByteBuffer video codecs output NV12 as a Quest decoder does") {
     auto p=rgba.rgba.data()+(y*128+x)*4;
     auto luma=16+(66*p[0]+129*p[1]+25*p[2]+128)/256;
     CHECK(std::abs(int(std::to_integer<std::uint8_t>(nv12[y*128+x]))-luma)<=8);
+  }
+  // Every chroma row is written: an all-zero row shows as a green line (#197).
+  for(int row=0;row<36;++row) {
+    const auto begin=nv12.begin()+128*72+row*128;
+    CHECK_MESSAGE(std::any_of(begin,begin+128,[](std::byte b){return b!=std::byte{0};}),"chroma row ",row);
   }
   REQUIRE(codec.release(0,false)==0);
   // The EOS output carries no picture but still has a full-size buffer, as on

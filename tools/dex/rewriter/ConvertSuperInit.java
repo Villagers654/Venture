@@ -79,23 +79,27 @@ final class ConvertSuperInit {
         return plan;
     }
 
-    /** Cheap filter: a new-instance type with fewer <init> calls on it than allocations, or a
-     * constructor initializing "this" through a class that is neither it nor its parent. */
+    /** Cheap filter: a new-instance type with fewer <init> calls on it than allocations, or an
+     * <init> call on a type the method never allocates. The latter is a constructor's "this"
+     * call, or a superclass constructor on one branch while another branch calls the class's
+     * own (YouTube VR's LinearLayoutManager: new lj; lj.<init>(lj) or Object.<init>()). */
     private static boolean candidate(DexMethodNode m) {
         if (m.codeNode == null || m.codeNode.stmts == null) return false;
         Map<String, Integer> balance = new HashMap<>();
-        boolean foreign = false;
+        Set<String> initialized = new HashSet<>();
         for (DexStmtNode s : m.codeNode.stmts) {
             if (s instanceof TypeStmtNode t && t.op == Op.NEW_INSTANCE) balance.merge(t.type, 1, Integer::sum);
             else if (init(s) instanceof MethodStmtNode call) {
                 balance.merge(call.method.getOwner(), -1, Integer::sum);
-                foreign = true;
+                initialized.add(call.method.getOwner());
             }
         }
         if (balance.values().stream().anyMatch(v -> v > 0)) return true;
-        // Constructors: an <init> on a type never allocated here may be the "this" call.
-        return foreign && m.method.getName().equals("<init>") && (m.access & DexConstants.ACC_STATIC) == 0
-            && balance.values().stream().anyMatch(v -> v < 0);
+        Set<String> allocated = new HashSet<>();
+        for (DexStmtNode s : m.codeNode.stmts)
+            if (s instanceof TypeStmtNode t && t.op == Op.NEW_INSTANCE) allocated.add(t.type);
+        return !allocated.isEmpty() && !allocated.containsAll(initialized)
+            || m.method.getName().equals("<init>") && (m.access & DexConstants.ACC_STATIC) == 0 && !initialized.isEmpty();
     }
 
     private static MethodStmtNode init(DexStmtNode s) {

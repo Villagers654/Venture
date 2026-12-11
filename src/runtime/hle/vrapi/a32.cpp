@@ -401,7 +401,9 @@ void legacy_submit(CallContext &ctx) {
   auto w = load<abi32::LegacyFrame>(ctx.x(1));
   // OVRPlugin's VrApi 1.13 path (Darknet, Land's End, Space Time) passes a type 0x10000001
   // record whose second word points to the ovrFrameParms; it lies just before the record.
-  if ((w.layer_count < 0 || w.layer_count > 4) && std::uint32_t(w.type) == 0x10000001u) {
+  // What sits in the record's layer-count slot is not a count: it can read 0..4 (Art Plunge,
+  // Esper, Claro), so the record is followed whatever that slot holds.
+  if (std::uint32_t(w.type) == 0x10000001u) {
     if (const auto inner = load<std::uint32_t>(ctx.x(1) + 4)) {
       const auto frame = load<abi32::LegacyFrame>(inner);
       if (frame.layer_count >= 0 && frame.layer_count <= 4) {

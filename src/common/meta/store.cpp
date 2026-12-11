@@ -843,9 +843,24 @@ Json Store::fallback_assets(std::string_view id) const {
   return Json{{"nodes", out}};
 }
 
+namespace {
+std::mutex store_headset_lock;
+std::string store_headset_name{kDefaultStoreHeadset};
+}  // namespace
+bool store_headset_known(std::string_view hmd) {
+  return std::ranges::any_of(kStoreHeadsets, [&](const StoreHeadset &h) { return h.hmd == hmd; });
+}
+void set_store_headset(std::string_view hmd) {
+  std::lock_guard lock(store_headset_lock);
+  store_headset_name = store_headset_known(hmd) ? std::string(hmd) : std::string(kDefaultStoreHeadset);
+}
+std::string store_headset() {
+  std::lock_guard lock(store_headset_lock);
+  return store_headset_name;
+}
 Details Store::details(std::string_view id) const {
   require_id(id);
-  auto j = query("6549406941839522", {{"itemId", id}, {"hmdType", "EUREKA"}});
+  auto j = query("6549406941839522", {{"itemId", id}, {"hmdType", store_headset()}});
   auto &item = field(field(j, "data"), "item");
   if (str(item, "id") != id || !quest_app(item))
     throw std::runtime_error("Meta did not return a live Quest listing.");
@@ -1091,7 +1106,7 @@ std::vector<Build> Store::all_builds(std::string_view id) const {
   require_id(id);
   // The headset release marks the build a plain install gets; the history
   // lists every build ever uploaded.
-  const auto release = query("6549406941839522", {{"hmdType", "EUREKA"}, {"itemId", id}});
+  const auto release = query("6549406941839522", {{"hmdType", store_headset()}, {"itemId", id}});
   const auto &item = field(field(release, "data"), "item");
   if (str(item, "id") != id || !quest_app(item))
     throw std::runtime_error("Meta has no Quest game with that id.");
@@ -1101,7 +1116,7 @@ std::vector<Build> Store::all_builds(std::string_view id) const {
 }
 Snapshot Store::owned_listing(std::string_view id) const {
   require_id(id);
-  const auto response = query("6549406941839522", {{"itemId", id}, {"hmdType", "EUREKA"}});
+  const auto response = query("6549406941839522", {{"itemId", id}, {"hmdType", store_headset()}});
   const auto &data = field(response, "data");
   const auto &item = field(data, "item");
   if (str(item, "id") != id || !quest_app(item))
@@ -1119,7 +1134,7 @@ Snapshot Store::owned_listing(std::string_view id) const {
   return s;
 }
 bool Store::owns(std::string_view id) const {
-  const auto response = query("6549406941839522", {{"itemId", id}, {"hmdType", "EUREKA"}});
+  const auto response = query("6549406941839522", {{"itemId", id}, {"hmdType", store_headset()}});
   const auto &item = field(field(response, "data"), "item");
   if (const auto &entitled = field(item, "is_viewer_entitled"); str(item, "id") == id && entitled.is_boolean())
     return entitled.get<bool>();
@@ -1129,7 +1144,7 @@ bool Store::owns(std::string_view id) const {
 Plan Store::owned_plan(std::string_view id) const {
   require_id(id);
   // The live headset release is independent of the upload/version listing.
-  const auto release = query("6549406941839522", {{"hmdType", "EUREKA"}, {"itemId", id}});
+  const auto release = query("6549406941839522", {{"hmdType", store_headset()}, {"itemId", id}});
   const auto &application = field(field(release, "data"), "item");
   if (str(application, "id") != id || !quest_app(application))
     throw std::runtime_error("The live release response did not identify this Quest application.");

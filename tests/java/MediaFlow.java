@@ -288,6 +288,27 @@ public class MediaFlow {
       if(samples!=12 || extractor.getSampleTime()!=-1 || extractor.readSampleData(heap,0)!=-1)return "extractor end "+samples;
       extractor.seekTo(0,android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
       if(extractor.getSampleTime()!=0)return "extractor seek";
+      // An app MediaDataSource (4XVR's network shares) is read on demand
+      // through readAt, which may return fewer bytes than asked.
+      var bytes=java.nio.file.Files.readAllBytes(java.nio.file.Path.of(fixture));
+      var reads=new AtomicInteger();
+      var source=new android.media.MediaDataSource() {
+        @Override public int readAt(long position,byte[] buffer,int offset,int size) {
+          if(position>=bytes.length)return -1;
+          int count=(int)Math.min(Math.min(size,1000),bytes.length-position);
+          System.arraycopy(bytes,(int)position,buffer,offset,count);reads.incrementAndGet();return count;
+        }
+        @Override public long getSize(){return bytes.length;}
+        @Override public void close(){}
+      };
+      var streamed=new android.media.MediaExtractor();
+      try {
+        streamed.setDataSource(source);
+        if(streamed.getTrackCount()!=1 || !"video/avc".equals(streamed.getTrackFormat(0).getString("mime")))return "source extractor format";
+        streamed.selectTrack(0);int streamedSamples=0;
+        do {if(streamed.readSampleData(heap,0)<=0)return "source extractor sample";streamedSamples++;} while(streamed.advance());
+        if(streamedSamples!=12 || reads.get()==0)return "source extractor samples "+streamedSamples+" reads "+reads.get();
+      } finally {streamed.release();}
       player.setDataSource(file.getFD(),0,file.getChannel().size());player.prepare();
       var tracks=player.getTrackInfo();
       if(tracks.length!=1 || tracks[0].getTrackType()!=MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO ||

@@ -323,6 +323,46 @@ struct HostWaiter {
   bool shared_queue = true;
   bool ending = false;  // an asynchronous host End is requested or in flight
   bool end_alone = false;  // no host wait follows it (a failed one is left done)
+  // The guest's next Begin while that End is in flight: the host xrBeginFrame
+  // follows the host xrEndFrame here, under the same queue lock, so the guest
+  // never waits for the End (and its GPU completion) to begin its next frame.
+  // begin_pending until it has run; its result is the guest End's to return.
+  bool end_returned = false;
+  bool begin_deferred = false;
+  bool begin_pending = false;
+  XrResult begin_result = XR_SUCCESS;
+  // Takes the guest's Begin while the End is in flight; false once it returned.
+  bool defer_begin() {
+    std::lock_guard lock(mutex);
+    if (!ending || end_returned || begin_pending) return false;
+    begin_deferred = begin_pending = true;
+    begin_result = XR_SUCCESS;
+    return true;
+  }
+  // Before a guest's host wait: a host Begin deferred to this waiter runs first
+  // (OpenXR: a frame's wait follows the previous frame's Begin), and a failed
+  // End alone that has returned is the wait's result. An End still in flight
+  // is not waited for: a host wait may run beside a host End, as for any
+  // pipelined application, and the guest's simulation overlaps that frame's GPU work.
+  XrResult settle_for_wait() {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return !begin_pending; });
+    if (!end_alone || state != State::done) return XR_SUCCESS;
+    state = State::idle;
+    return result;
+  }
+  bool begin_owed() {
+    std::lock_guard lock(mutex);
+    return begin_pending || begin_result != XR_SUCCESS;
+  }
+  // Until a deferred host Begin has run; its result.
+  XrResult await_begin() {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return !begin_pending; });
+    const auto r = begin_result;
+    begin_result = XR_SUCCESS;
+    return r;
+  }
   // Until an asynchronous host End has returned. With `take`, a failed End
   // alone is handed over (the waiter goes idle): the guest's wait, decided
   // while that End was in flight, returns its failure instead of a host wait.
@@ -346,6 +386,7 @@ struct HostWaiter {
       const bool then_wait = !end_alone;
       lock.unlock();
       XrResult r = XR_SUCCESS;
+      bool delivered = false;  // a failed End handed to the guest End that owed a host Begin
       if (owner) {
         // No queue lock: the guest's next frame submits meanwhile.
         if (completed) r = wait_gpu_completion(completed);
@@ -357,6 +398,26 @@ struct HostWaiter {
                      : [&] { vulkan::ScopedHostWait timing("xr_end_frame"); return xrEndFrame(target, &end); }();
           dev_dump_frame(&end, r);
         }
+        // The deferred host Begin even after a failed End: the host frame the
+        // guest waited for must begin, or the host's next wait never returns.
+        lock.lock();
+        end_returned = true;
+        const bool begin = begin_deferred && !cancelled;
+        if (begin) begin_deferred = false;
+        lock.unlock();
+        if (begin) {
+          std::optional<vulkan::ScopedHostWait> lock_timing(std::in_place, "xr_end_queue_lock");
+          HostQueueLock queue(shared);
+          lock_timing.reset();
+          const auto b = !queue ? XR_ERROR_RUNTIME_FAILURE
+                                : [&] { vulkan::ScopedHostWait timing("xr_begin_frame"); return xrBeginFrame(target, nullptr); }();
+          lock.lock();
+          // A failed End is the guest End's result; the host frame has begun regardless.
+          begin_result = XR_FAILED(r) ? r : XR_FAILED(b) ? b : XR_SUCCESS;
+          begin_pending = false;
+          delivered = XR_FAILED(r);
+          lock.unlock();
+        }
         owner.reset();
         completed = nullptr;
       }
@@ -365,10 +426,18 @@ struct HostWaiter {
       lock.lock();
       const bool skip = cancelled;
       ending = false;
+      end_returned = true;
+      // A failed End is reported once: to the guest End that owed a host Begin, else as before.
+      if (begin_deferred) {
+        // No host Begin for a cancelled request (loss, end, destroy): the guest's End returns why.
+        begin_deferred = begin_pending = false;
+        begin_result = XR_FAILED(r) ? r : XR_ERROR_SESSION_NOT_RUNNING;
+        delivered = XR_FAILED(r);
+      }
       if (!then_wait) {
         // Settled together with `ending`: an await_end that returns sees how it ended.
         state = State::idle;
-        if (XR_FAILED(r)) {
+        if (XR_FAILED(r) && !delivered) {
           frame = {XR_TYPE_FRAME_STATE};
           result = r;
           returned_ns = monotonic_ns();
@@ -419,7 +488,8 @@ XrResult Session::destroy(SessionOwner requested) {
   // A runtime that faulted in its teardown keeps nothing Venture can use: the session is gone.
   if (host_teardown_faulted()) result = XR_SUCCESS;
   if (XR_SUCCEEDED(result)) {
-    log::info("xr", "Session ended: submitted={} xrEndFrame_errors={}", frame_index, end_errors);
+    log::info("xr", "Session ended: submitted={} xrEndFrame_errors={} deferred_begins={}", frame_index, end_errors,
+              deferred_begins);
     clear_haptic_bindings(handle);
     forget_reference_spaces(handle);
     dev_dump_end();
@@ -487,6 +557,7 @@ bool Session::request_host_end(const XrFrameEndInfo& info, std::shared_ptr<const
   std::lock_guard lock(host_waiter->mutex);
   if (host_waiter->state != HostWaiter::State::idle) return false;
   host_waiter->ending = owned != nullptr;
+  host_waiter->end_returned = false;
   host_waiter->end_owner = std::move(owned);
   host_waiter->end_alone = bool(completed) || !lead_active();
   host_waiter->end_completed = std::move(completed);
@@ -802,9 +873,9 @@ XrResult Session::wait(const XrFrameWaitInfo *info, XrFrameState *out) {
   // No API-state or GPU queue lock may be held across the runtime's pacing wait.
   const auto end_waiter = proxied ? nullptr : host_waiter;
   lock.unlock();
-  // An End alone still in flight comes first; if it failed, that is this wait's
-  // result and no host wait is made.
-  const auto ended = end_waiter ? end_waiter->await_end(true) : XR_SUCCESS;
+  // A failed End alone is this wait's result and no host wait is made; one still
+  // in flight runs beside this wait (settle_for_wait).
+  const auto ended = end_waiter ? end_waiter->settle_for_wait() : XR_SUCCESS;
   const auto wait_start = monotonic_ns();
   auto result = [&] {
     if (XR_FAILED(ended)) return ended;
@@ -891,7 +962,29 @@ XrResult Session::begin(const XrFrameBeginInfo *info) {
     notify_frame_waiters();
     return abandoned ? XR_FRAME_DISCARDED : XR_SUCCESS;
   }
-  // The previous frame's asynchronous host End comes first.
+  // The previous frame's asynchronous host End comes first. While it is in
+  // flight (an End alone waits for its GPU work), the waiter begins this host
+  // frame right after it and the guest goes on now. A frame begun over an
+  // abandoned one, or with a chained begin info, begins here.
+  if (phase != Phase::begun && (!info || !info->next) &&
+      (state == XR_SESSION_STATE_VISIBLE || state == XR_SESSION_STATE_FOCUSED)) {
+    std::shared_ptr<HostWaiter> waiter;
+    {
+      std::lock_guard lock(mutex);
+      waiter = host_waiter;
+    }
+    if (waiter && waiter->defer_begin()) {
+      ++deferred_begins;
+      frame = pending_frame;
+      pending_wait = false;
+      phase = Phase::begun;
+      render_thread = std::this_thread::get_id();
+      lead.begun_owed = false;
+      lead.frame_start_ns = lead.pending_start_ns;
+      notify_frame_waiters();
+      return XR_SUCCESS;
+    }
+  }
   finish_host_end();
   HostQueueLock queue(uses_shared_gpu);
   if (!queue)
@@ -955,6 +1048,24 @@ XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> ow
   if (!running) return XR_ERROR_SESSION_NOT_RUNNING;
   if (phase != Phase::begun)
     return XR_ERROR_CALL_ORDER_INVALID;
+  // A host Begin deferred to the waiter runs before this End.
+  if (host_waiter && host_waiter->begin_owed()) {
+    const auto waiter = host_waiter;
+    mutex.unlock();
+    const auto begun = waiter->await_begin();
+    mutex.lock();
+    note(begun);
+    if (XR_FAILED(begun)) {
+      phase = pending_wait ? Phase::waited : Phase::idle;
+      if (pending_wait) frame = pending_frame;
+      render_thread = {};
+      ++end_errors;
+      notify_frame_waiters();
+      return begun;
+    }
+    if (XR_FAILED(lost)) return lost;
+    if (!running) return XR_ERROR_SESSION_NOT_RUNNING;
+  }
   // The frame's lead on its predicted display as its submission starts ([timeline] margin).
   std::int64_t app_ns = 0, margin_ns = 0;
   if (info) {

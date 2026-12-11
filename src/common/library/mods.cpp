@@ -900,6 +900,92 @@ Json identity_json(const FileIdentity &id) {
   return Json::array({id.volume, id.file, id.size, id.write_seconds, id.write_nanoseconds});
 }
 }  // namespace
+fs::path folder_mods_dir(const fs::path &storage) {
+  std::error_code ec;
+  const auto files = storage / "files";
+  for (fs::directory_iterator it(files, ec), end; !ec && it != end; it.increment(ec))
+    if (it->path().filename() == "Mods" && paths::utf8(it->path().filename()) == "Mods" && it->is_directory(ec))
+      return it->path();
+  return {};
+}
+
+std::vector<FolderMod> folder_mods(const fs::path &dir) {
+  std::vector<FolderMod> out;
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    auto name = paths::guest_name(paths::utf8(it->path().filename()));
+    std::string lower = name;
+    std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    if (lower.starts_with("readme")) continue;
+    out.push_back({std::move(name), it->is_directory(ec)});
+  }
+  std::ranges::sort(out, {}, &FolderMod::name);
+  return out;
+}
+
+std::string add_folder_mod(const fs::path &dir, const fs::path &file, std::stop_token stop) {
+  const auto stem = paths::utf8(file.stem()), whole = paths::utf8(file.filename());
+  std::error_code ec;
+  if (!android::is_archive(file)) {
+    if (!paths::safe_name(whole)) throw std::runtime_error("This file name cannot be used.");
+    const auto to = dir / file.filename();
+    fs::remove_all(to, ec);
+    fs::copy_file(file, to, fs::copy_options::overwrite_existing);
+    return whole;
+  }
+  android::Archive archive(file);
+  // Its members' paths, checked, and whether they share one top folder.
+  std::vector<std::pair<const android::Archive::Entry *, std::vector<std::string>>> members;
+  std::set<std::string> tops;
+  bool loose = false;
+  for (const auto &e : archive.entries()) {
+    std::vector<std::string> parts;
+    for (auto &part : split(e.name, '/')) {
+      if (part.empty() || part == ".") continue;
+      if (part == ".." || !paths::safe_name(part)) throw std::runtime_error("This ZIP has file names that cannot be used.");
+      parts.push_back(std::move(part));
+    }
+    if (parts.empty()) continue;
+    const bool folder_entry = e.name.ends_with('/');
+    tops.insert(parts.front());
+    if (parts.size() == 1 && !folder_entry) loose = true;
+    if (!folder_entry) members.emplace_back(&e, std::move(parts));
+  }
+  if (members.empty()) throw std::runtime_error("This ZIP is empty.");
+  const bool one_folder = tops.size() == 1 && !loose;
+  const std::string name = one_folder ? *tops.begin() : stem;
+  if (!paths::safe_name(name)) throw std::runtime_error("This file name cannot be used.");
+  // Extracted beside it first, so a failure leaves the mod it replaces.
+  const auto staging = dir / paths::from_utf8(".venture-" + name);
+  fs::remove_all(staging, ec);
+  try {
+    for (const auto &[entry, parts] : members) {
+      fs::path to = staging;
+      for (std::size_t i = one_folder ? 1 : 0; i < parts.size(); ++i) to /= paths::from_utf8(paths::host_name(parts[i]));
+      fs::create_directories(to.parent_path());
+      std::ofstream out(to, std::ios::binary);
+      archive.extract(*entry, [&](std::span<const std::uint8_t> bytes) {
+        out.write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+      }, stop);
+      if (!out) throw std::runtime_error("Could not write the mod's files.");
+    }
+    const auto target = dir / paths::from_utf8(paths::host_name(name));
+    fs::remove_all(target, ec);
+    fs::rename(staging, target);
+  } catch (...) {
+    fs::remove_all(staging, ec);
+    throw;
+  }
+  return name;
+}
+
+void remove_folder_mod(const fs::path &dir, std::string_view name) {
+  if (!paths::safe_name(name)) return;
+  std::error_code ec;
+  fs::remove_all(dir / paths::from_utf8(paths::host_name(name)), ec);
+  if (ec) throw std::runtime_error("Could not remove it: " + ec.message());
+}
+
 SyncResult sync(const fs::path &mods, std::string_view package, const fs::path &data_dir) {
   SyncResult result;
   struct Source {

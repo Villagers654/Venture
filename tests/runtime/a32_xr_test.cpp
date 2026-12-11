@@ -258,6 +258,15 @@ TEST_CASE("A32 VrApi 1.21 wire layouts, sret, Token32 and frame submission") {
   auto frames = ventureMockXrStats().ends;
   c.v("vrapi_SubmitFrame", {mobile, c.put(4096, legacy)});
   CHECK(ventureMockXrStats().ends == frames + 1);
+  // OVRPlugin's VrApi 1.13 path passes a type 0x10000001 record pointing at the
+  // ovrFrameParms just before it; its count slot reading 0 is not a count.
+  ++legacy.frame_index;
+  const auto parms = c.put(4096, legacy);
+  vr::abi32::LegacyFrame record{};
+  record.type = std::int32_t(0x10000001u);
+  record.padding = std::uint32_t(parms);
+  c.v("vrapi_SubmitFrame", {mobile, c.put(4096 + 1864, record)});
+  CHECK(ventureMockXrStats().ends == frames + 2);
   c.v("vrapi_DestroyTextureSwapChain", {ring});
   CHECK(std::int32_t(c.v("vrapi_GetTextureSwapChainLength", {ring})) ==
         vr::abi::invalid);

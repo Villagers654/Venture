@@ -3,11 +3,13 @@
 // accepted options are covered by the common test suite.
 #include "common/json.h"
 #include "common/paths.h"
+#include <cstdlib>
 #include <string>
 #include <vector>
 namespace venture::launcher {
 struct Options {
   int smoke_seconds = 0;
+  int smoke_width = 0, smoke_height = 0;  // --smoke-size WxH: the window's size for screenshots, past the screen's
   bool smoke_play = false, smoke_auth = false, smoke_details = false;
   bool offline = false;
   std::string language; // --language CODE: the interface language for this run (not saved)
@@ -60,6 +62,13 @@ inline Options parse_options(const std::vector<std::string> &args) {
       out.language = args[++i];
     else if (args[i] == "--smoke-view" && i + 1 < args.size())
       out.smoke_view = args[++i];
+    else if (args[i] == "--smoke-size" && i + 1 < args.size()) {
+      const std::string size = args[++i];
+      if (const auto x = size.find('x'); x != std::string::npos) {
+        out.smoke_width = std::atoi(size.substr(0, x).c_str());
+        out.smoke_height = std::atoi(size.substr(x + 1).c_str());
+      }
+    }
     else if (args[i] == "--smoke-select" && i + 1 < args.size())
       out.smoke_select = args[++i];
     else if (args[i] == "--smoke-version" && i + 1 < args.size())

@@ -174,6 +174,11 @@ struct Material {
   V3 kd{0.6f, 0.6f, 0.6f};
   const Texture* texture = nullptr;
   bool gltf = false;  // glTF: the texture is multiplied by kd and its rows run top down
+  // glTF's metallic-roughness model (its defaults where the model gives none; a
+  // SteamVR model is plastic). The maps read the first texture coordinates.
+  float metallic = 0, roughness = 0.5f, normal_scale = 1, occlusion_strength = 1;
+  V3 emissive{0, 0, 0};
+  const Texture *normal = nullptr, *occlusion = nullptr, *metal_rough = nullptr, *emission = nullptr;
 };
 struct Tri {
   int v[3], t[3], n[3];
@@ -353,9 +358,7 @@ struct Model {
   Mesh mesh;
   std::vector<Part> parts;
   std::vector<int> part_of;  // the input part each vertex belongs to, or -1
-  // Light closer to the bundled pictures' renderer (brighter, with a soft
-  // reflection of the room), so turning one does not change its look much.
-  float gain = 1, sheen = 0, gloss = 1, curve = 1;
+  float gain = 1;  // exposure
   V3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
   // Fills part_of, the parts' boxes and the model's box.
   void finish() {
@@ -535,7 +538,31 @@ std::optional<Model> load_glb(std::span<const unsigned char> data,
   const Json& doc = glb->doc;
   Model model;
   Mesh& mesh = model.mesh;
-  // Materials: base color only.
+  // Materials: glTF's metallic-roughness model, with its normal, occlusion and
+  // emissive maps (on the first texture coordinates).
+  auto texture = [&](const Json& info) -> const Texture* {
+    if (!info.is_object() || info.value("texCoord", 0) != 0) return nullptr;
+    const int ti = info.value("index", -1);
+    const auto& textures = field(doc, "textures");
+    const int ii = ti >= 0 && size_t(ti) < textures.size() ? textures[size_t(ti)].value("source", -1) : -1;
+    const auto& images = field(doc, "images");
+    const int vi = ii >= 0 && size_t(ii) < images.size() ? images[size_t(ii)].value("bufferView", -1) : -1;
+    const auto& views = field(doc, "bufferViews");
+    if (vi < 0 || size_t(vi) >= views.size()) return nullptr;
+    const size_t at = views[size_t(vi)].value("byteOffset", size_t(0)),
+                 len = views[size_t(vi)].value("byteLength", size_t(0));
+    auto& slot = mesh.textures[fs::path(std::format("glb-image-{}", ii))];
+    if (!slot && at + len <= glb->bin.size()) {
+      slot = std::make_unique<Texture>();
+      int w = 0, h = 0, n = 0;
+      if (unsigned char* px = stbi_load_from_memory(glb->bin.data() + at, int(len), &w, &h, &n, 3)) {
+        slot->width = w, slot->height = h;
+        slot->rgb.assign(px, px + size_t(w) * h * 3);
+        stbi_image_free(px);
+      }
+    }
+    return slot && !slot->rgb.empty() ? slot.get() : nullptr;
+  };
   std::vector<int> material_of;
   for (const auto& m : field(doc, "materials")) {
     Material mat;
@@ -544,29 +571,16 @@ std::optional<Model> load_glb(std::span<const unsigned char> data,
     const auto& pbr = field(m, "pbrMetallicRoughness");
     if (const auto& f = field(pbr, "baseColorFactor"); f.is_array() && f.size() >= 3)
       mat.kd = {f[0].get<float>(), f[1].get<float>(), f[2].get<float>()};
-    if (const auto& t = field(pbr, "baseColorTexture"); t.is_object()) {
-      const int ti = t.value("index", -1);
-      const auto& textures = field(doc, "textures");
-      const int ii = ti >= 0 && size_t(ti) < textures.size() ? textures[size_t(ti)].value("source", -1) : -1;
-      const auto& images = field(doc, "images");
-      const int vi = ii >= 0 && size_t(ii) < images.size() ? images[size_t(ii)].value("bufferView", -1) : -1;
-      const auto& views = field(doc, "bufferViews");
-      if (vi >= 0 && size_t(vi) < views.size()) {
-        const size_t at = views[size_t(vi)].value("byteOffset", size_t(0)),
-                     len = views[size_t(vi)].value("byteLength", size_t(0));
-        auto& slot = mesh.textures[fs::path(std::format("glb-image-{}", ii))];
-        if (!slot && at + len <= glb->bin.size()) {
-          slot = std::make_unique<Texture>();
-          int w = 0, h = 0, n = 0;
-          if (unsigned char* px = stbi_load_from_memory(glb->bin.data() + at, int(len), &w, &h, &n, 3)) {
-            slot->width = w, slot->height = h;
-            slot->rgb.assign(px, px + size_t(w) * h * 3);
-            stbi_image_free(px);
-          }
-        }
-        if (slot && !slot->rgb.empty()) mat.texture = slot.get();
-      }
-    }
+    mat.texture = texture(field(pbr, "baseColorTexture"));
+    mat.metallic = pbr.is_object() ? pbr.value("metallicFactor", 1.f) : 1.f;
+    mat.roughness = pbr.is_object() ? pbr.value("roughnessFactor", 1.f) : 1.f;
+    mat.metal_rough = texture(field(pbr, "metallicRoughnessTexture"));
+    if (const auto& t = field(m, "normalTexture"); (mat.normal = texture(t))) mat.normal_scale = t.value("scale", 1.f);
+    if (const auto& t = field(m, "occlusionTexture"); (mat.occlusion = texture(t)))
+      mat.occlusion_strength = t.value("strength", 1.f);
+    if (const auto& f = field(m, "emissiveFactor"); f.is_array() && f.size() >= 3)
+      mat.emissive = {f[0].get<float>(), f[1].get<float>(), f[2].get<float>()};
+    mat.emission = texture(field(m, "emissiveTexture"));
     mesh.materials.push_back(mat);
   }
   Material plain;
@@ -722,7 +736,8 @@ const std::array<float, 256>& to_linear() {
 struct Raster {
   int W = 0, H = 0;  // samples
   std::vector<float> depth;
-  std::vector<std::array<float, 3>> color;
+  std::vector<std::array<float, 3>> color;    // linear light, without the ambient
+  std::vector<std::array<float, 3>> ambient;  // the room's light, for occlusion to darken
   std::vector<int> owner;  // the input part each sample shows, or -1
 };
 // Draws `model` with its vertices at `screen` (sample x, y and depth toward the
@@ -735,11 +750,19 @@ Raster raster(const Model& model, const Camera& cam, const std::vector<V3>& scre
   if (W <= 0 || H <= 0) return f;
   f.depth.assign(size_t(W) * H, -std::numeric_limits<float>::infinity());
   if (owners) f.owner.assign(size_t(W) * H, -1);
-  if (shade) f.color.resize(size_t(W) * H);
-  // Lights in the camera frame: key from the upper left, a soft fill, a rim from behind.
-  const V3 key = normalize(cam.r * -0.45f + cam.u * 0.65f + cam.d * 0.65f),
-           fill = normalize(cam.r * 0.7f + cam.u * -0.1f + cam.d * 0.6f), rim = normalize(cam.u * 0.6f + cam.d * -0.8f),
-           half = normalize(key + cam.d);
+  if (shade) f.color.resize(size_t(W) * H), f.ambient.resize(size_t(W) * H);
+  // A studio in the camera frame: a key light from the upper left, a soft fill
+  // from the right, a rim from behind, and a room bright above and dark below.
+  struct Light {
+    V3 dir;
+    float power;
+  };
+  const Light lights[] = {{normalize(cam.r * -0.45f + cam.u * 0.65f + cam.d * 0.65f), 0.85f},
+                          {normalize(cam.r * 0.7f + cam.u * -0.1f + cam.d * 0.6f), 0.3f},
+                          {normalize(cam.u * 0.6f + cam.d * -0.8f + cam.r * 0.3f), 1.3f}};
+  const V3 view = cam.d, up = cam.u;
+  constexpr float kPi = std::numbers::pi_v<float>;
+  constexpr float kSky = 0.75f, kGround = 0.14f;
   const auto& lin = to_linear();
   const bool colors = !mesh.col.empty();
   for (const auto& tri : mesh.tris) {
@@ -754,7 +777,20 @@ Raster raster(const Model& model, const Camera& cam, const std::vector<V3>& scre
     const V3 face = normalize(cross(mesh.v[tri.v[1]] - mesh.v[tri.v[0]], mesh.v[tri.v[2]] - mesh.v[tri.v[0]]));
     const Material& m = mesh.materials[tri.material];
     const bool has_n = tri.n[0] >= 0 && tri.n[1] >= 0 && tri.n[2] >= 0;
-    const bool has_t = m.texture && tri.t[0] >= 0 && tri.t[1] >= 0 && tri.t[2] >= 0;
+    const bool has_uv = tri.t[0] >= 0 && tri.t[1] >= 0 && tri.t[2] >= 0;
+    const bool has_t = m.texture && has_uv;
+    // The surface's texture directions, for its normal map.
+    V3 tangent{0, 0, 0}, bitangent{0, 0, 0};
+    if (shade && m.normal && has_uv) {
+      const auto &t0 = mesh.t[tri.t[0]], &t1 = mesh.t[tri.t[1]], &t2 = mesh.t[tri.t[2]];
+      const V3 e1 = mesh.v[tri.v[1]] - mesh.v[tri.v[0]], e2 = mesh.v[tri.v[2]] - mesh.v[tri.v[0]];
+      const float du1 = t1[0] - t0[0], dv1 = t1[1] - t0[1], du2 = t2[0] - t0[0], dv2 = t2[1] - t0[1];
+      const float det = du1 * dv2 - du2 * dv1;
+      if (std::abs(det) > 1e-12f) {
+        tangent = (e1 * dv2 - e2 * dv1) * (1 / det);
+        bitangent = (e2 * du1 - e1 * du2) * (1 / det);
+      }
+    }
     const int part = owners ? model.part_of[tri.v[0]] : -1;
     const float inv = 1 / area;
     for (int py = py0; py <= py1; ++py)
@@ -772,37 +808,92 @@ Raster raster(const Model& model, const Camera& cam, const std::vector<V3>& scre
         V3 n = has_n ? normalize(mesh.n[tri.n[0]] * w0 + mesh.n[tri.n[1]] * w1 + mesh.n[tri.n[2]] * w2) : face;
         if (has_n && dot(n, n) < 0.5f) n = face;
         if (dot(n, cam.d) < 0) n = n * -1;  // two-sided
-        V3 albedo = m.kd;
-        if (has_t) {
+        float tu = 0, tv = 0;
+        if (has_uv) {
           const auto& t0 = mesh.t[tri.t[0]];
           const auto& t1 = mesh.t[tri.t[1]];
           const auto& t2 = mesh.t[tri.t[2]];
-          float tu = t0[0] * w0 + t1[0] * w1 + t2[0] * w2, tv = t0[1] * w0 + t1[1] * w1 + t2[1] * w2;
+          tu = t0[0] * w0 + t1[0] * w1 + t2[0] * w2, tv = t0[1] * w0 + t1[1] * w1 + t2[1] * w2;
           if (!m.gltf) tv = 1 - tv;
           tu -= std::floor(tu), tv -= std::floor(tv);
-          const Texture& tx = *m.texture;
+        }
+        // Bilinear: sRGB maps (colors) as linear light, data maps (normals...) as stored.
+        auto sample = [&](const Texture& tx, bool srgb) {
           const float fx = tu * float(tx.width) - 0.5f, fy = tv * float(tx.height) - 0.5f;
           const int ix = int(std::floor(fx)), iy = int(std::floor(fy));
           const float ax = fx - float(ix), ay = fy - float(iy);
-          float rgb[3] = {};
+          V3 out{0, 0, 0};
           for (int k = 0; k < 4; ++k) {
             const int sx = ((ix + (k & 1)) % tx.width + tx.width) % tx.width,
                       sy = ((iy + (k >> 1)) % tx.height + tx.height) % tx.height;
             const float wk = ((k & 1) ? ax : 1 - ax) * ((k >> 1) ? ay : 1 - ay);
-            const unsigned char* p = &tx.rgb[(size_t(sy) * tx.width + sx) * 3];
-            for (int ch = 0; ch < 3; ++ch) rgb[ch] += lin[p[ch]] * wk;
+            const unsigned char* q = &tx.rgb[(size_t(sy) * tx.width + sx) * 3];
+            if (srgb) out = out + V3{lin[q[0]], lin[q[1]], lin[q[2]]} * wk;
+            else out = out + V3{float(q[0]), float(q[1]), float(q[2])} * (wk / 255.f);
           }
-          albedo = m.gltf ? V3{rgb[0] * m.kd.x, rgb[1] * m.kd.y, rgb[2] * m.kd.z} : V3{rgb[0], rgb[1], rgb[2]};
+          return out;
+        };
+        V3 albedo = m.kd;
+        if (has_t) {
+          const V3 t = sample(*m.texture, true);
+          albedo = m.gltf ? V3{t.x * m.kd.x, t.y * m.kd.y, t.z * m.kd.z} : t;
         }
         if (colors) {
           const V3 vc = mesh.col[tri.v[0]] * w0 + mesh.col[tri.v[1]] * w1 + mesh.col[tri.v[2]] * w2;
           albedo = {albedo.x * vc.x, albedo.y * vc.y, albedo.z * vc.z};
         }
-        const float light = 0.42f + 0.8f * std::max(0.f, dot(n, key)) + 0.22f * std::max(0.f, dot(n, fill));
-        const float spec =
-            0.18f * std::pow(std::max(0.f, dot(n, half)), 36.f) + 0.12f * std::pow(std::max(0.f, dot(n, rim)), 2.f);
-        const float g = light * model.gain, add = spec * model.gloss + model.sheen;
-        f.color[at] = {albedo.x * g + add, albedo.y * g + add, albedo.z * g + add};
+        float metal = m.metallic, rough = m.roughness, occlusion = 1;
+        if (has_uv && m.metal_rough) {
+          const V3 mr = sample(*m.metal_rough, false);
+          rough *= mr.y, metal *= mr.z;
+        }
+        if (has_uv && m.occlusion) occlusion = 1 + m.occlusion_strength * (sample(*m.occlusion, false).x - 1);
+        if (has_uv && m.normal && dot(tangent, tangent) > 0) {
+          const V3 t = sample(*m.normal, false);
+          const float nx = (t.x * 2 - 1) * m.normal_scale, ny = (t.y * 2 - 1) * m.normal_scale, nz = t.z * 2 - 1;
+          const V3 tn = normalize(tangent - n * dot(n, tangent));
+          V3 bn = cross(n, tn);
+          if (dot(bn, bitangent) < 0) bn = bn * -1;  // along +v
+          // The map's +Y points up its picture, toward -v.
+          const V3 bumped = normalize(tn * nx - bn * ny + n * nz);
+          if (dot(bumped, view) > 0) n = bumped;
+        }
+        rough = std::clamp(rough, 0.06f, 1.f), metal = std::clamp(metal, 0.f, 1.f);
+        const V3 diffuse = albedo * (1 - metal);
+        const V3 f0 = V3{0.04f, 0.04f, 0.04f} * (1 - metal) + albedo * metal;
+        const float nv = std::max(dot(n, view), 1e-3f), a2 = rough * rough * rough * rough;
+        const float kg = (rough + 1) * (rough + 1) / 8;
+        V3 lit{0, 0, 0};
+        for (const auto& light : lights) {
+          const float nl = dot(n, light.dir);
+          if (nl <= 0) continue;
+          const V3 hv = normalize(light.dir + view);
+          const float nh = std::max(dot(n, hv), 0.f), vh = std::max(dot(view, hv), 0.f);
+          const float d = a2 / (kPi * std::pow(nh * nh * (a2 - 1) + 1, 2.f));
+          const float g = nl / (nl * (1 - kg) + kg) * nv / (nv * (1 - kg) + kg);
+          const float fresnel = std::pow(1 - vh, 5.f);
+          const V3 fr = f0 + (V3{1, 1, 1} - f0) * fresnel;
+          const float spec = d * g / (4 * nl * nv);
+          lit = lit + (diffuse * (1 / kPi) + fr * spec) * (light.power * kPi * nl);
+        }
+        // The room: diffuse light by how much the surface faces up, and its
+        // reflection, blurred by roughness.
+        const float facing = 0.5f + 0.5f * dot(n, up);
+        const V3 r = n * (2 * dot(n, view)) - view;
+        const float sharp = kGround + (2.6f - kGround) * std::clamp((dot(r, up) + 0.15f) / 0.6f, 0.f, 1.f);
+        const float room = sharp + (kGround + (kSky - kGround) * facing - sharp) * rough;
+        const float fe = std::pow(1 - nv, 5.f);
+        const V3 fenv = f0 + (V3{1, 1, 1} - f0) * (fe * (1 - rough) * (1 - rough));
+        const V3 ambient = (diffuse * (kGround + (kSky - kGround) * facing) + fenv * room) * occlusion;
+        // Emission at half strength: a still picture, not a lit room (Cosmos's face plate).
+        V3 glow = m.emissive * 0.5f;
+        if (has_uv && m.emission) {
+          const V3 e = sample(*m.emission, true);
+          glow = {glow.x * e.x, glow.y * e.y, glow.z * e.z};
+        }
+        const float g = model.gain;
+        f.color[at] = {(lit.x + glow.x) * g, (lit.y + glow.y) * g, (lit.z + glow.z) * g};
+        f.ambient[at] = {ambient.x * g, ambient.y * g, ambient.z * g};
       }
   }
   return f;
@@ -937,7 +1028,63 @@ Shot draw(const Scene& scene, const Turn& turn, float scale, int ss, bool whole)
   std::vector<V3> screen(pic.size());
   for (size_t i = 0; i < pic.size(); ++i) screen[i] = {(pic[i].x - x0) * k, (pic[i].y - y0) * k, pic[i].z};
   const int W = shot.width * ss, H = shot.height * ss;
-  const Raster f = raster(model, cam, screen, W, H, true, true);
+  Raster f = raster(model, cam, screen, W, H, true, true);
+  // Occlusion of the room's light by the model's own shape (creases, the inside of
+  // a ring), from the depth: the share of nearby points that stand in front.
+  // Found once per output pixel, smoothed, and applied to its samples.
+  {
+    const int w = shot.width, h = shot.height;
+    const float radius = std::max(2.f, 0.045f * float(scene.height) * scale);  // output pixels
+    const float reach = radius / (scene.scale * scale);                        // model units
+    constexpr int kTaps = 12;
+    std::array<std::array<float, 2>, kTaps> taps;
+    for (int i = 0; i < kTaps; ++i) {
+      const float a = float(i) * 2.39996f, d = std::sqrt((float(i) + 0.5f) / kTaps);
+      taps[size_t(i)] = {std::cos(a) * d, std::sin(a) * d};
+    }
+    // Each pixel's nearest sample.
+    std::vector<float> z(size_t(w) * h, -std::numeric_limits<float>::infinity());
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        float& near = z[size_t(y / ss) * w + x / ss];
+        near = std::max(near, f.depth[size_t(y) * W + x]);
+      }
+    std::vector<float> ao(size_t(w) * h, 1), smooth(size_t(w) * h, 1);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const float here = z[size_t(y) * w + x];
+        if (!std::isfinite(here)) continue;
+        const float spin = float((x * 7 + y * 13) % 16) * 0.3927f, cs = std::cos(spin), sn = std::sin(spin);
+        float occluded = 0;
+        for (const auto& t : taps) {
+          const int sx = x + int(std::lround((t[0] * cs - t[1] * sn) * radius)),
+                    sy = y + int(std::lround((t[0] * sn + t[1] * cs) * radius));
+          if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
+          const float dz = z[size_t(sy) * w + sx] - here;
+          if (dz > reach * 0.04f && dz < reach * 2) occluded += 1 - std::max(0.f, dz - reach) / reach;
+        }
+        ao[size_t(y) * w + x] = 1 - 0.9f * occluded / kTaps;
+      }
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        if (!std::isfinite(z[size_t(y) * w + x])) continue;
+        float sum = 0, n = 0;
+        for (int dy = -1; dy <= 1; ++dy)
+          for (int dx = -1; dx <= 1; ++dx) {
+            const int sx = x + dx, sy = y + dy;
+            if (sx < 0 || sy < 0 || sx >= w || sy >= h || !std::isfinite(z[size_t(sy) * w + sx])) continue;
+            sum += ao[size_t(sy) * w + sx], n += 1;
+          }
+        smooth[size_t(y) * w + x] = sum / n;
+      }
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        const size_t at = size_t(y) * W + x;
+        if (!std::isfinite(f.depth[at])) continue;
+        const float o = smooth[size_t(y / ss) * w + x / ss];
+        for (int ch = 0; ch < 3; ++ch) f.color[at][ch] += f.ambient[at][ch] * o;
+      }
+  }
 
   shot.rgba.resize(size_t(shot.width) * shot.height * 4);
   shot.depth.assign(size_t(shot.width) * shot.height, -std::numeric_limits<float>::infinity());
@@ -956,8 +1103,10 @@ Shot draw(const Scene& scene, const Turn& turn, float scale, int ss, bool whole)
       unsigned char* p = &shot.rgba[(size_t(y) * shot.width + x) * 4];
       if (cover == 0) continue;
       for (int ch = 0; ch < 3; ++ch) {
-        const float v = std::clamp(sum[ch] / cover, 0.f, 1.f);
-        p[ch] = (unsigned char)std::lround(std::pow(v, model.curve / 2.2f) * 255);
+        // A filmic curve (ACES, fitted) so bright plastic keeps its shading.
+        const float v = sum[ch] / cover;
+        const float t = std::clamp(v * (2.51f * v + 0.03f) / (v * (2.43f * v + 0.59f) + 0.14f), 0.f, 1.f);
+        p[ch] = (unsigned char)std::lround(std::pow(t, 1 / 2.2f) * 255);
       }
       p[3] = (unsigned char)std::lround(cover / float(ss * ss) * 255);
     }
@@ -1090,11 +1239,80 @@ std::optional<std::array<ScenePtr, 2>> installed_pair(const fs::path& left, cons
   return out;
 }
 
+namespace {
+// Paints the light print (a logo) on the surfaces of the nodes named `name` out
+// of their texture: inside the texture area those surfaces use, each texel much
+// lighter than the area's median takes the median's color.
+void paint_out(Model& model, const Json& nodes, const std::vector<std::pair<size_t, size_t>>& node_range,
+               std::string_view name) {
+  Mesh& mesh = model.mesh;
+  for (size_t n = 0; n < nodes.size() && n < node_range.size(); ++n) {
+    if (nodes[n].value("name", std::string()) != name) continue;
+    const auto [v0, v1] = node_range[n];
+    for (auto& [key, owned] : mesh.textures) {
+      Texture* texture = owned.get();
+      if (!texture || texture->rgb.empty()) continue;
+      const int w = texture->width, h = texture->height;
+      std::vector<unsigned char> mask(size_t(w) * h);
+      for (const Tri& tri : mesh.tris) {
+        if (size_t(tri.v[0]) < v0 || size_t(tri.v[0]) >= v1 || tri.t[0] < 0) continue;
+        if (mesh.materials[size_t(tri.material)].texture != texture) continue;
+        float x[3], y[3];
+        for (int k = 0; k < 3; ++k) {
+          const auto uv = mesh.t[size_t(tri.t[k])];
+          x[k] = (uv[0] - std::floor(uv[0])) * float(w), y[k] = (uv[1] - std::floor(uv[1])) * float(h);
+        }
+        const int x0 = std::max(0, int(std::min({x[0], x[1], x[2]})) - 1), x1 = std::min(w - 1, int(std::max({x[0], x[1], x[2]})) + 1);
+        const int y0 = std::max(0, int(std::min({y[0], y[1], y[2]})) - 1), y1 = std::min(h - 1, int(std::max({y[0], y[1], y[2]})) + 1);
+        const float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+        if (std::abs(area) < 1e-6f) continue;
+        for (int py = y0; py <= y1; ++py)
+          for (int px = x0; px <= x1; ++px) {
+            const float cx = float(px) + 0.5f, cy = float(py) + 0.5f;
+            const float a = ((x[1] - cx) * (y[2] - cy) - (x[2] - cx) * (y[1] - cy)) / area;
+            const float b = ((x[2] - cx) * (y[0] - cy) - (x[0] - cx) * (y[2] - cy)) / area;
+            if (a >= -0.02f && b >= -0.02f && a + b <= 1.04f) mask[size_t(py) * w + px] = 1;
+          }
+      }
+      auto luma = [&](size_t i) {
+        const unsigned char* p = &texture->rgb[i * 3];
+        return 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
+      };
+      std::vector<std::pair<float, size_t>> covered;
+      for (size_t i = 0; i < mask.size(); ++i)
+        if (mask[i]) covered.push_back({luma(i), i});
+      if (covered.size() < 16) continue;
+      std::ranges::nth_element(covered, covered.begin() + covered.size() / 2);
+      const auto [median, at] = covered[covered.size() / 2];
+      const std::array<unsigned char, 3> plate{texture->rgb[at * 3], texture->rgb[at * 3 + 1], texture->rgb[at * 3 + 2]};
+      // The print's letters and their soft edges (a few texels around them).
+      std::vector<unsigned char> print(mask.size());
+      for (auto [l, i] : covered)
+        if (l > median + 40) print[i] = 1;
+      for (int pass = 0; pass < 3; ++pass) {
+        std::vector<unsigned char> grown = print;
+        for (int py = 1; py + 1 < h; ++py)
+          for (int px = 1; px + 1 < w; ++px) {
+            const size_t i = size_t(py) * w + px;
+            if (print[i] || !mask[i] || luma(i) <= median + 8) continue;
+            if (print[i - 1] || print[i + 1] || print[i - w] || print[i + w]) grown[i] = 1;
+          }
+        print = std::move(grown);
+      }
+      for (size_t i = 0; i < print.size(); ++i)
+        if (print[i]) std::copy(plate.begin(), plate.end(), &texture->rgb[i * 3]);
+    }
+  }
+}
+}  // namespace
+
 ScenePtr bundled_scene(std::span<const unsigned char> glb, float side, float azimuth, float elevation, float roll,
-                       int height, std::span<const Spot2> spots) {
+                       int height, std::span<const Spot2> spots, std::string_view plain) {
   std::vector<std::pair<size_t, size_t>> node_range;
   auto loaded = load_glb(glb, &node_range);
   if (!loaded) return nullptr;
+  if (!plain.empty())
+    if (auto parsed = parse_glb(glb)) paint_out(*loaded, field(parsed->doc, "nodes"), node_range, plain);
   // render_controller.py's camera, in glTF space (Blender's Z up is glTF's Y up).
   const float a = azimuth * kDeg, e = elevation * kDeg;
   Camera cam;
@@ -1150,7 +1368,7 @@ ScenePtr bundled_scene(std::span<const unsigned char> glb, float side, float azi
       m.node = int(model.parts.size()) - 1;  // now the part
     }
   model.finish();
-  model.gain = 1.5f, model.sheen = 0.01f, model.gloss = 2.2f, model.curve = 0.8f;
+  model.gain = 1.15f;
   auto scene = std::make_shared<Scene>(std::make_shared<const Model>(std::move(model)), cam, scale, width, height, cx, cy);
   // Surface points: what the unturned picture shows at the spot.
   std::vector<V3> screen(scene->model->mesh.v.size());

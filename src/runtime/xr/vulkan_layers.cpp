@@ -106,8 +106,14 @@ VulkanLayerPlan plan_vulkan_layers(const std::vector<ImplicitVulkanLayer>& layer
     const bool fossilize = layer.name.starts_with("VK_LAYER_VALVE_steam_fossilize");
     bool requested = false;
     each_item(instance, ";:,", [&](std::string_view item) { requested = requested || equal_folded(item, layer.name); });
-    // A layer that runs only when its variable says so was asked for.
-    const bool asked = !layer.enable_environment.empty() &&
+    // A layer that runs only when its variable says so was asked for, except
+    // Mesa's VRAM report limit: SteamOS turns it on for every game it starts
+    // (a 4096 MiB heap on a Steam Frame), which scales the budget the game
+    // plans with down to the share left after the limit. H3VR2 then ran out
+    // at 1559 of 1618 MiB with 4.5 GB free. A Quest game expects the
+    // headset's memory, so it stays out unless the player names it.
+    const bool shrinks_memory = equal_folded(layer.name, "VK_LAYER_MESA_vram_report_limit");
+    const bool asked = !shrinks_memory && !layer.enable_environment.empty() &&
         std::ranges::all_of(layer.enable_environment, [&](const auto& e) { return value(e.first.c_str()) == e.second; });
     const bool keep = !fossilize && (requested || asked || vulkan_layer_filter_matches(builtin_kept_vulkan_layers, layer.name) ||
                                      vulkan_layer_filter_matches(venture, layer.name) ||

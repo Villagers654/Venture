@@ -1,0 +1,29 @@
+# Closes new issues about GILLA, which will never run on Venture.
+name: Close GILLA issues
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  close:
+    # Issues from the maintainers stay open.
+    if: ${{ !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            // The title, or the bug report's Game field when GILLA is the only game
+            // in it; a report that lists GILLA among other games stays open.
+            const gilla = /\bgilla\b|playgilla/i;
+            const game = ((issue.body || '').match(/###\s*Game\s*\n+([^\n]*)/i) || [])[1] || '';
+            const only = gilla.test(game) && !/[,;&/+]|\band\b/i.test(game);
+            if (!gilla.test(issue.title) && !only) return;
+            const target = { owner: context.repo.owner, repo: context.repo.repo, issue_number: issue.number };
+            await github.rest.issues.createComment({ ...target, body: 'Gilla does not, and will not ever work on Venture' });
+            await github.rest.issues.update({ ...target, state: 'closed', state_reason: 'not_planned' });

@@ -130,6 +130,9 @@ ProcessConfig& process_config() {
 GuestThread::GuestThread(std::int32_t tid)
     : cpu_(std::make_unique<test::FakeCpu>()), tid_(tid) {}
 GuestThread::~GuestThread() = default;
+namespace java {
+bool call_guest_free(std::uint64_t, std::uint64_t) { return false; }
+}
 GuestThread& GuestThread::adopt_current() {
   static thread_local GuestThread thread(123);
   return thread;

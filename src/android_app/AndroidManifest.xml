@@ -77,11 +77,6 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".SignInActivity"
-            android:label="@string/sign_in_title"
-            android:exported="false"
-            android:configChanges="orientation|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density" />
-
         <!-- The Meta Platform broker for the games Venture installed. Exported
              so they can bind it; every call checks that the caller is one of
              them, signed with the user's game key (PlatformService). -->

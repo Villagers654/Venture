@@ -1,7 +1,7 @@
 package android.media;
 
 /** Streaming PCM backed by the same native mixer as guest AAudio/OpenSL. */
-public class AudioTrack {
+public class AudioTrack implements AudioRouting {
   static {
     Runtime.getRuntime().addShutdownHook(new Thread(AudioTrack::nativeShutdown, "Venture-audio-stop"));
   }
@@ -141,6 +141,31 @@ public class AudioTrack {
   }
   public void unregisterStreamEventCallback(StreamEventCallback callback) {}
   public int getUnderrunCount() { return 0; }
+  private AudioDeviceInfo preferredDevice;
+  @Override public boolean setPreferredDevice(AudioDeviceInfo device) {
+    preferredDevice = device;
+    return true;
+  }
+  @Override public AudioDeviceInfo getPreferredDevice() { return preferredDevice; }
+  @Override public AudioDeviceInfo getRoutedDevice() { return null; }
+  @Override public void addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener, android.os.Handler handler) {}
+  @Override public void removeOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener) {}
+  /** @deprecated AOSP's pre-N listener type. */
+  @Deprecated public interface OnRoutingChangedListener extends AudioRouting.OnRoutingChangedListener {
+    void onRoutingChanged(AudioTrack track);
+    @Override default void onRoutingChanged(AudioRouting router) { if (router instanceof AudioTrack t) onRoutingChanged(t); }
+  }
+  @Deprecated public void addOnRoutingChangedListener(OnRoutingChangedListener listener, android.os.Handler handler) {}
+  @Deprecated public void removeOnRoutingChangedListener(OnRoutingChangedListener listener) {}
+  public int setBufferSizeInFrames(int frames) {
+    return frames < 0 ? ERROR_BAD_VALUE : Math.min(frames, capacityFrames);
+  }
+  public int setStartThresholdInFrames(int frames) {
+    if (frames < 1) throw new IllegalArgumentException("startThresholdInFrames " + frames + " must be positive");
+    return Math.min(frames, capacityFrames);
+  }
+  public int getPlaybackRate() { return sampleRate; }
+  public int write(short[] data, int offset, int size, int mode) { return write(data, offset, size); }
   public static final class Builder {
     private AudioAttributes attributes = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
     private AudioFormat format;
@@ -156,6 +181,7 @@ public class AudioTrack {
     public Builder setTransferMode(int value) { mode = value; return this; }
     public Builder setSessionId(int value) { sessionId = value; return this; }
     public Builder setPerformanceMode(int value) { return this; }
+    public Builder setContext(android.content.Context context) { java.util.Objects.requireNonNull(context); return this; }
     public Builder setOffloadedPlayback(boolean value) {
       if (value) throw new UnsupportedOperationException("Offloaded playback unavailable");
       return this;

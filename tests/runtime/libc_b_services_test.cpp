@@ -518,6 +518,11 @@ TEST_CASE("libc B: syscall numbers and Linux errno convention") {
   CHECK(call("getpid") == call("syscall", {172}));
   CHECK(call("getppid") == 1);
   for (const char* name : {"getuid", "geteuid", "getgid", "getegid"}) CHECK(call(name) == 10125);
+  // getlogin_r (libsmb2 calls it): the app user, ERANGE when the buffer is short.
+  char login[16]{};
+  CHECK(call("getlogin_r", {h2g(login), sizeof(login)}) == 0);
+  CHECK(std::string(login) == "u0_a125");
+  CHECK(call("getlogin_r", {h2g(login), 4}) == err::erange);
 }
 TEST_CASE("libc B: guest setjmp register layout and longjmp writeback") {
   Thread thread;

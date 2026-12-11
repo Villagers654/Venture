@@ -55,6 +55,10 @@ Response get_releases(int page, std::stop_token stop = {});
 // each Horizon OS SDK release publishes it, so its newest version is the newest OS
 // SDK. No account data is sent.
 Response get_metavr_os_sdk(std::stop_token stop = {});
+// A controller model of WebXR Input Profiles (npm @webxr-input-profiles/assets
+// 1.0.20, pinned) from jsDelivr, for the Controls page: `path` names it within
+// the package's dist/profiles ("valve-index/left.glb"). No account data is sent.
+Response get_controller_model(std::string_view path, std::stop_token stop = {});
 // OculusDB's public package lookup (oculusdb.rui2015.me): only the package
 // name is sent, with no account data.
 Response get_oculusdb_package(std::string_view package, std::stop_token stop = {});
@@ -68,7 +72,7 @@ struct RangeDecision {
   uint64_t offset, total;
 };
 // The message for a delivery or transfer the file server refused.
-std::string refusal(long status);
+std::string refusal(long status, bool meta = true);
 RangeDecision check_range(long status, uint64_t offset, uint64_t expected,
                           std::string_view content_range, uint64_t length);
 using Progress = std::function<void(uint64_t done, uint64_t total)>;

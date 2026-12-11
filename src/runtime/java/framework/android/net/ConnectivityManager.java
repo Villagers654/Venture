@@ -26,6 +26,9 @@ public class ConnectivityManager {
     if (network == null || network != getActiveNetwork()) return null;
     return capabilitiesOf(network);
   }
+  // AOSP returns null for a network it does not track. The host keeps the route's
+  // interface and DNS details; callers such as Cronet then use the system resolver.
+  public LinkProperties getLinkProperties(Network network) { return null; }
   private NetworkCapabilities capabilitiesOf(Network network) {
     return new NetworkCapabilities(network.type, com.venture.runtime.RuntimeEnvironment.host().hasInternetConnectivity());
   }
@@ -74,17 +77,25 @@ public class ConnectivityManager {
     }
   }
   public synchronized void registerDefaultNetworkCallback(NetworkCallback callback) {
-    registerCallback(callback, null);
+    registerCallback(callback, null, null);
+  }
+  public synchronized void registerDefaultNetworkCallback(NetworkCallback callback, android.os.Handler handler) {
+    registerCallback(callback, null, Objects.requireNonNull(handler));
   }
   public synchronized void registerNetworkCallback(NetworkRequest request, NetworkCallback callback) {
-    registerCallback(callback, Objects.requireNonNull(request));
+    registerCallback(callback, Objects.requireNonNull(request), null);
   }
-  private void registerCallback(NetworkCallback callback, NetworkRequest request) {
+  public synchronized void registerNetworkCallback(NetworkRequest request, NetworkCallback callback, android.os.Handler handler) {
+    registerCallback(callback, Objects.requireNonNull(request), Objects.requireNonNull(handler));
+  }
+  // Callbacks run on the given Handler's thread, as AOSP delivers them, else on the observer thread.
+  private void registerCallback(NetworkCallback callback, NetworkRequest request, android.os.Handler handler) {
     Objects.requireNonNull(callback);
     Registration registration = new Registration(callback, request);
     if (callbacks.putIfAbsent(callback, registration) != null)
       throw new IllegalArgumentException("Network callback already registered");
-    registration.future = observer.scheduleWithFixedDelay(registration, 0, 1, TimeUnit.SECONDS);
+    Runnable poll = handler == null ? registration : () -> handler.post(registration);
+    registration.future = observer.scheduleWithFixedDelay(poll, 0, 1, TimeUnit.SECONDS);
   }
   public synchronized void unregisterNetworkCallback(NetworkCallback callback) {
     Registration registration = callbacks.remove(Objects.requireNonNull(callback));
@@ -96,6 +107,13 @@ public class ConnectivityManager {
     Network network = getActiveNetwork();
     return network == null ? null : new NetworkInfo(network.type, true);
   }
+  public NetworkInfo getNetworkInfo(Network network) {
+    return network != null && network == getActiveNetwork() ? new NetworkInfo(network.type, true) : null;
+  }
+  // Sockets follow the host's routing; no process binding is in effect or possible.
+  public Network getBoundNetworkForProcess() { return null; }
+  @Deprecated public static Network getProcessDefaultNetwork() { return null; }
+  public boolean bindProcessToNetwork(Network network) { return network == null; }
   public NetworkInfo getNetworkInfo(int type) {
     NetworkInfo active = getActiveNetworkInfo();
     if (active != null && active.getType() == type) return active;
@@ -104,6 +122,10 @@ public class ConnectivityManager {
       default -> null;
     };
   }
+  public static final int RESTRICT_BACKGROUND_STATUS_DISABLED = 1, RESTRICT_BACKGROUND_STATUS_WHITELISTED = 2,
+      RESTRICT_BACKGROUND_STATUS_ENABLED = 3;
+  // Data Saver is off on a PC host.
+  public int getRestrictBackgroundStatus() { return RESTRICT_BACKGROUND_STATUS_DISABLED; }
   // Deprecated since API 14, where AOSP always answers true: background data is never restricted.
   @Deprecated public boolean getBackgroundDataSetting() { return true; }
   public boolean isActiveNetworkMetered() {

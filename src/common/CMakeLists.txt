@@ -47,16 +47,17 @@ add_library(venture_common STATIC
   download/asset_files.cpp
 )
 target_include_directories(venture_common PUBLIC ${PROJECT_SOURCE_DIR}/src)
-# The eye scale database (third_party/venture-eye-scale, a copy of its own
-# repository; tools/sync_eye_scale_db.py) is compiled in.
-set(venture_eye_scale_db "${PROJECT_SOURCE_DIR}/third_party/venture-eye-scale/titles.json")
+# The eye scale database (the venture-eye-scale repository at its pinned commit,
+# cmake/SatelliteData.cmake) is compiled in.
+include("${PROJECT_SOURCE_DIR}/cmake/SatelliteData.cmake")
+venture_satellite_file(venture_eye_scale_db EYE_SCALE)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${venture_eye_scale_db}")
 file(READ "${venture_eye_scale_db}" VENTURE_EYE_SCALE_TITLES)
 configure_file(library/eye_scale_titles.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/eye_scale_titles.h" @ONLY)
 # How Steam portraits frame known titles' store covers (common/steam_art.cpp):
-# the Steam art database (third_party/venture-steam-art, a copy of its own
-# repository; tools/sync_steam_art_db.py) is compiled in.
-set(venture_steam_art_db "${PROJECT_SOURCE_DIR}/third_party/venture-steam-art/titles.json")
+# the Steam art database (the venture-steam-art repository at its pinned commit)
+# is compiled in.
+venture_satellite_file(venture_steam_art_db STEAM_ART)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${venture_steam_art_db}")
 file(READ "${venture_steam_art_db}" VENTURE_STEAM_PORTRAITS)
 configure_file(steam_portraits.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/steam_portraits.h" @ONLY)

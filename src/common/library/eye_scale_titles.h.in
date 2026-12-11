@@ -1,4 +1,4 @@
-// Generated from xr/eye_scale_titles.json; edit that file.
+// Generated from venture-eye-scale's titles.json at the commit cmake/SatelliteData.cmake pins.
 #pragma once
 #include <string_view>
 inline constexpr std::string_view eye_scale_titles_json = R"VENTURE_JSON(@VENTURE_EYE_SCALE_TITLES@)VENTURE_JSON";

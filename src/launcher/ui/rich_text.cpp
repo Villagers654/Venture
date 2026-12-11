@@ -42,7 +42,7 @@ void draw_description(const std::vector<Block>& blocks, float width) {
     float indent = list ? s(24) : 0;
     ImU32 base = b.kind == K::heading ? color::text : color::text2;
     if (b.kind == K::bullet)
-      dl->AddCircleFilled({origin.x + s(8), std::round(y + line_h * 0.5f)}, s(2.5f), color::text3, 12);
+      dl->AddCircleFilled({origin.x + s(8), std::round(y + line_h * 0.5f)}, s(2.5f), color::text3, 0);
     else if (b.kind == K::numbered)
       draw_text(dl, fonts().regular, size,
                 {std::round(origin.x + indent - s(8) - measure(fonts().regular, size, b.marker).x),

@@ -651,8 +651,13 @@ TEST_CASE("audio: playback and recording use the headset endpoint the XR runtime
     std::lock_guard lock(answers);
     return direction == audio::Direction::input ? input : output;
   });
+  // The Microphone setting chooses the headset's microphone too.
+  backend.set_microphone("headset");
   struct Reset {
-    ~Reset() { audio::Backend::get().set_headset_endpoints({}, nullptr); }
+    ~Reset() {
+      audio::Backend::get().set_headset_endpoints({}, nullptr);
+      audio::Backend::get().set_microphone({});
+    }
   } reset;
   std::atomic<int> count{0};
   auto cb = add_callback([&](std::span<const std::uint64_t> args) {
@@ -677,6 +682,12 @@ TEST_CASE("audio: playback and recording use the headset endpoint the XR runtime
   CHECK(backend.route(audio::Direction::output).device == "NULL Playback Device");
   CHECK(backend.route(audio::Direction::input).device == "NULL Capture Device");
   CHECK(backend.route(audio::Direction::output).named == "NULL Playback Device");
+  // The default setting records from the system default while the output stays on the headset.
+  backend.set_microphone("default");
+  CHECK(on(audio::Direction::input, false));
+  CHECK(backend.route(audio::Direction::output).headset);
+  backend.set_microphone("headset");
+  CHECK(on(audio::Direction::input, true));
   // An endpoint that is not active: the system default, and the stream plays on.
   answer("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}", "NULL Capture Device");
   CHECK(on(audio::Direction::output, false));

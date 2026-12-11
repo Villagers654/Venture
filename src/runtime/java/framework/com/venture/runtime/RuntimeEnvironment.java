@@ -79,6 +79,7 @@ public final class RuntimeEnvironment {
     host = Objects.requireNonNull(bridge);
     TlsPolicy.install();
     AndroidCAStore.install();
+    AndroidTrustManagers.install();
     AndroidKeyStore.install();
     Components.configureProcess();
     current = new RuntimeEnvironment(args);

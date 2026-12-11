@@ -263,4 +263,19 @@ public class AudioManager {
     return false;
   }
   public void preDispatchKeyEvent(android.view.KeyEvent event, int stream) {}
+  public void dispatchMediaKeyEvent(android.view.KeyEvent event) {}
+  // Audio HAL key/value parameters: a Quest's HAL answers "" for keys it does not know
+  // (ExoPlayer asks for offloadVariableRateSupported).
+  public String getParameters(String keys) { return ""; }
+  public void setParameters(String keyValuePairs) {}
+  // No routing or direct (passthrough) output: the default device, mixed PCM.
+  public java.util.List<AudioDeviceInfo> getAudioDevicesForAttributes(AudioAttributes attributes) {
+    java.util.Objects.requireNonNull(attributes);
+    return java.util.List.of();
+  }
+  public static int getDirectPlaybackSupport(AudioFormat format, AudioAttributes attributes) { return 0; }
+  public java.util.List<Object> getDirectProfilesForAttributes(AudioAttributes attributes) {
+    java.util.Objects.requireNonNull(attributes);
+    return java.util.List.of();
+  }
 }

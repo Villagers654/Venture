@@ -154,6 +154,12 @@ class Linker {
   GuestAddr symbol_next(std::string_view name, Library* caller);     // RTLD_NEXT
   bool address_info(GuestAddr address, DlInfo* out);                  // dladdr
   Library* library_at(GuestAddr address);  // current guest code's defining image
+  // __cxa_thread_atexit: the image holding `address` (the destructor's DSO
+  // handle) stays loaded until release_thread_dtor, as bionic's
+  // add_thread_local_dtor holds it, so a dlclose before the thread exits does
+  // not unmap the destructor. nullptr when no image holds it.
+  Library* retain_thread_dtor(GuestAddr address);
+  void release_thread_dtor(Library* library) { close(library); }
   // Runtime diagnostics must not hold up a worker which a constructor awaits.
   // False/zero means unavailable or unknown; callers retain raw guest PCs.
   bool try_address_info(GuestAddr address, DlInfo* out);

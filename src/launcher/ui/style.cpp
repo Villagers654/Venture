@@ -16,6 +16,8 @@
 #include <imgui_freetype.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #ifdef _WIN32
@@ -553,6 +555,9 @@ void apply_style() {
   // Lines are drawn as geometry: the baked line textures need linear
   // sampling, and the atlas is sampled nearest (see begin_frame).
   st.AntiAliasedLinesUseTex = false;
+  // Circles and rounded corners within a tenth of a pixel of round (ImGui's
+  // default allows 0.3, which shows facets on rings and large pills).
+  st.CircleTessellationMaxError = 0.1f;
   st.ScaleAllSizes(g_scale);
   st.FontScaleDpi = g_scale;
 }
@@ -649,7 +654,7 @@ void draw_sidebar_icon(ImDrawList* dl, ImVec2 center, float size, bool collapsed
 }
 
 void status_dot(ImDrawList* dl, ImVec2 center, float radius, ImU32 col) {
-  dl->AddCircleFilled(center, s(radius), col, 16);
+  dl->AddCircleFilled(center, s(radius), col, 0);
 }
 
 namespace {
@@ -693,6 +698,15 @@ bool painted_ink(ImFont* font, float size, ImWchar cp, ImVec4* out) {
   ImTextureData* tex = atlas ? atlas->TexData : nullptr;
   ImFontAtlasRect r;
   if (!tex || !tex->Pixels || g->PackId < 0 || !atlas->GetCustomRect(g->PackId, &r) || !r.w || !r.h) return true;
+  // text_y runs for nearly every label each frame; scan each glyph once per
+  // atlas texture.
+  using Key = std::tuple<const ImFont*, float, ImWchar, int>;
+  static std::map<Key, ImVec4> painted;
+  const Key key{font, font_px(size), cp, tex->UniqueID};
+  if (auto it = painted.find(key); it != painted.end()) {
+    *out = it->second;
+    return true;
+  }
   const int alpha = tex->Format == ImTextureFormat_Alpha8 ? 0 : 3;
   int x0 = r.w, y0 = r.h, x1 = -1, y1 = -1;
   for (int y = 0; y < r.h; ++y)
@@ -700,9 +714,11 @@ bool painted_ink(ImFont* font, float size, ImWchar cp, ImVec4* out) {
       if (static_cast<const unsigned char*>(tex->GetPixelsAt(r.x + x, r.y + y))[alpha] >= 64) {
         x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
       }
-  if (x1 < 0) return true;
-  const float sx = (out->z - out->x) / r.w, sy = (out->w - out->y) / r.h;
-  *out = {out->x + x0 * sx, out->y + y0 * sy, out->x + (x1 + 1) * sx, out->y + (y1 + 1) * sy};
+  if (x1 >= 0) {
+    const float sx = (out->z - out->x) / r.w, sy = (out->w - out->y) / r.h;
+    *out = {out->x + x0 * sx, out->y + y0 * sy, out->x + (x1 + 1) * sx, out->y + (y1 + 1) * sy};
+  }
+  painted.emplace(key, *out);
   return true;
 }
 }  // namespace
@@ -733,15 +749,23 @@ float caps_y(ImFont* font, float size, float top, float height) {
 float text_y(ImFont* font, float size, float top, float height) {
   // Center the cap height (the "H"), not the line box: Segoe UI's box has
   // more room above the caps than below the baseline, so box centering sits
-  // text visibly low next to icons and inside pills.
+  // text visibly low next to icons and inside pills. The glyph's bitmap box
+  // keeps empty rows that differ by size, so measure the painted pixels.
   ImVec4 h;
-  if (!ink(font, size, 'H', &h)) return std::round(top + (height - s(size)) * 0.5f);
-  return std::round(top + (height - (h.w - h.y)) * 0.5f - h.y);
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top + (height - s(size)) * 0.5f);
+  // An odd leftover pixel goes below: text a hair high reads as centred.
+  return std::ceil(top + (height - (h.w - h.y)) * 0.5f - h.y - 0.5f);
+}
+
+float baseline(ImFont* font, float size, float top) {
+  ImVec4 h;
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top) + s(size);
+  return std::round(top) + h.w;
 }
 
 float cap_center(ImFont* font, float size, float top) {
   ImVec4 h;
-  if (!ink(font, size, 'H', &h)) return std::round(top) + s(size) * 0.5f;
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top) + s(size) * 0.5f;
   return std::round(top) + (h.y + h.w) * 0.5f;
 }
 
@@ -888,7 +912,7 @@ bool icon_button(const char* id, char32_t glyph, const char* tip, float size, bo
   float radius = dim.x * 0.5f - s(0.9f) * in.press;
   ImU32 bg = color::alpha(filled ? color::mix(color::surface_hi, color::surface_top, in.hover) : color::surface_hi,
                           std::max(rest, std::max(in.press, in.hover)));
-  dl->AddCircleFilled(c, radius, bg, 40);
+  dl->AddCircleFilled(c, radius, bg, 0);
   ImU32 fg = enabled ? color::mix(color::text2, color::text, std::max(in.hover, rest * 0.6f))
                      : color::alpha(color::text3, 0.6f);
   if (*icon(glyph))
@@ -904,8 +928,17 @@ bool icon_button(const char* id, char32_t glyph, const char* tip, float size, bo
 bool filter_chip(const char* id_label, bool selected) {
   std::string_view shown = visible_label(id_label);
   ImFont* font = g_fonts.semibold;
-  ImVec2 ts = measure(font, kSmall + 1, shown);
-  ImVec2 size{ts.x + s(28), s(34)};
+  // "Label  12": the count is drawn on its own, a tight gap after the label and
+  // in a quieter tone, so it reads as part of the label instead of trailing it.
+  std::string_view label = shown, count;
+  if (const auto split = shown.rfind("  "); split != std::string_view::npos) {
+    label = shown.substr(0, split);
+    count = shown.substr(split + 2);
+  }
+  const float count_gap = count.empty() ? 0.f : std::round(s(5));
+  const float label_w = measure(font, kSmall + 1, label).x;
+  const float count_w = count.empty() ? 0.f : measure(font, kSmall + 1, count).x;
+  ImVec2 size{std::round(label_w + count_gap + count_w + s(32)), s(38)};  // the search field's height
   ImGui::PushID(id_label);
   ImVec2 p = ImGui::GetCursorScreenPos();
   auto in = interact("##chip", size);
@@ -917,7 +950,13 @@ bool filter_chip(const char* id_label, bool selected) {
   ImU32 rest = color::mix(color::surface, color::surface_hi, in.hover);
   dl->AddRectFilled(dp, dq, color::mix(rest, color::selected, sel), r);
   ImU32 fg = color::mix(color::text, color::on_selected, sel);
-  draw_text(dl, font, kSmall + 1, {std::round(p.x + s(14)), text_y(font, kSmall + 1, p.y, size.y)}, fg, shown);
+  const float ty = text_y(font, kSmall + 1, p.y, size.y);
+  const float tx = std::round(p.x + (size.x - (label_w + count_gap + count_w)) * 0.5f);
+  draw_text(dl, font, kSmall + 1, {tx, ty}, fg, label);
+  if (!count.empty())
+    draw_text(dl, font, kSmall + 1, {std::round(tx + label_w + count_gap), ty},
+              color::mix(color::mix(color::text2, color::text, 0.35f), color::mix(color::on_selected, color::text3, 0.4f), sel),
+              count);
   ImGui::PopID();
   return in.clicked;
 }
@@ -1314,7 +1353,7 @@ void spinner(float radius, ImU32 col) {
   ImVec2 c{p.x + r, p.y + r};
   float t = float(wall_time()) * 6.2f;
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  dl->AddCircle(c, r - s(1.5f), color::alpha(col, 0.18f), 32, s(2.25f));
+  dl->AddCircle(c, r - s(1.5f), color::alpha(col, 0.18f), 0, s(2.25f));
   dl->PathClear();
   dl->PathArcTo(c, r - s(1.5f), t, t + IM_PI * 1.35f, 32);
   dl->PathStroke(col, 0, s(2.25f));

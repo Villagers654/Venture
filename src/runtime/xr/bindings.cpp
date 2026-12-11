@@ -22,6 +22,9 @@ namespace {
 struct Controls {
   std::uint64_t generation = ~0ull;
   std::map<std::string, std::shared_ptr<const controls::Resolved>, std::less<>> resolved;
+  // A Gear VR era app's (controls::gear_vr): its Gear VR controls by controller,
+  // else its Quest ones as the Gear VR controller (VENTURE_GEAR_VR_CONTROLS).
+  std::map<std::string, std::shared_ptr<const controls::Resolved>, std::less<>> gear_vr;
   // By host profile, the controller whose player controls apply there: the host
   // profile, or the controller the host's evidence names (evident_profile).
   // Kept once known, so every binding of an instance follows one controller.
@@ -34,14 +37,18 @@ Controls& current() {
   if (controls.generation != generation) {
     controls.generation = generation;
     controls.resolved.clear();
+    controls.gear_vr.clear();
     controls.evident.clear();
     const auto* text = venture::environment::getenv("VENTURE_CONTROLS");
     const auto config = controls::decode(text ? text : "");
+    const auto* gear_text = venture::environment::getenv("VENTURE_GEAR_VR_CONTROLS");
+    const auto gear = controls::decode(gear_text ? gear_text : "");
     for (const auto& p : controls::kProfiles) {
       const auto it = config.find(p.path);
-      controls.resolved.emplace(
-          std::string(p.path),
-          std::make_shared<controls::Resolved>(controls::resolve(p, it == config.end() ? nullptr : &it->second)));
+      const auto* quest = it == config.end() ? nullptr : &it->second;
+      controls.resolved.emplace(std::string(p.path), std::make_shared<const controls::Resolved>(controls::resolve(p, quest)));
+      const auto own = gear.find(p.path);
+      controls.gear_vr.emplace(std::string(p.path), std::make_shared<const controls::Resolved>(controls::gear_vr(controls::resolve(p, own == gear.end() ? quest : &own->second))));
     }
     if (!config.empty()) log::info("xr", "Player controls for {} controller(s)", config.size());
   }
@@ -91,6 +98,8 @@ bool host_dpad() {
   const auto& extensions = host_xr().enabled_extensions;
   return extensions.contains("XR_EXT_dpad_binding") && extensions.contains("XR_KHR_binding_modification");
 }
+std::atomic<bool> gear_vr_controls{false};
+void set_gear_vr_controls(bool on) { gear_vr_controls = on; }
 std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view profile) {
   std::lock_guard lock(controls_mutex);
   auto& c = current();
@@ -105,8 +114,9 @@ std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view pro
       if (key != profile) log::info("xr", "Player controls of {} apply on {} (render model {})", key, profile, model);
     }
   }
-  const auto it = c.resolved.find(key);
-  if (it == c.resolved.end()) return nullptr;
+  const auto& map = gear_vr_controls ? c.gear_vr : c.resolved;
+  const auto it = map.find(key);
+  if (it == map.end()) return nullptr;
   return it->second;
 }
 std::vector<std::string> touch_bindings(std::string_view path, std::string_view profile) {

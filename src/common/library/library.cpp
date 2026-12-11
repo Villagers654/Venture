@@ -838,6 +838,18 @@ const controls::Config& Settings::controls_for(std::string_view app_id) const {
   const auto it = game_controls.find(std::string(app_id));
   return it == game_controls.end() ? controls : it->second;
 }
+const controls::Config& Settings::gear_controls_for(std::string_view app_id) const {
+  const auto it = game_gear_controls.find(std::string(app_id));
+  return it == game_gear_controls.end() ? gear_controls : it->second;
+}
+Settings::Emulated Settings::emulated_for(std::string_view app_id) const {
+  Emulated e = emulated;
+  if (const auto it = game_emulated.find(std::string(app_id)); it != game_emulated.end()) {
+    if (!it->second.headset.empty()) e.headset = it->second.headset;
+    if (!it->second.controller.empty()) e.controller = it->second.controller;
+  }
+  return e;
+}
 Settings Settings::load(const fs::path &data) {
   auto s = defaults(data);
   if (!fs::exists(data / "settings.json"))
@@ -856,6 +868,10 @@ Settings Settings::load(const fs::path &data) {
     if (const auto& games = field(controls, "games"); games.is_object())
       for (const auto& [id, config] : games.items())
         if (config.is_object() && id.size() <= 64) s.game_controls[id] = controls::decode(config.dump());
+    if (const auto& gear = field(controls, "gearVr"); gear.is_object()) s.gear_controls = controls::decode(gear.dump());
+    if (const auto& games = field(controls, "gearVrGames"); games.is_object())
+      for (const auto& [id, config] : games.items())
+        if (config.is_object() && id.size() <= 64) s.game_gear_controls[id] = controls::decode(config.dump());
   } else {
     // Before the Controls page: Settings > Runtime "Menu from both stick clicks".
     s.controls = controls::migrate_menu_button(int(std::min<uint64_t>(2, number(j, "menuButton"))));
@@ -866,6 +882,21 @@ Settings Settings::load(const fs::path &data) {
   if (auto jobs = number(j, "parallelDownloads"); jobs >= 1 && jobs <= 4)
     s.parallel_downloads = int(jobs);
   s.keep_translated_code = field(j, "keepTranslatedCode") != false;
+  auto emulated = [](const Json& o) {
+    Emulated e;
+    if (!o.is_object()) return e;
+    if (auto h = str(o, "headset"); controls::emulated_known(controls::kHeadsets, h)) e.headset = h;
+    if (auto c = str(o, "controller"); controls::emulated_known(controls::kControllers, c)) e.controller = c;
+    return e;
+  };
+  s.emulated = emulated(field(j, "emulated"));
+  if (const auto& games = field(j, "gameEmulated"); games.is_object())
+    for (const auto& [id, o] : games.items())
+      if (id.size() <= 64)
+        if (const auto e = emulated(o); e != Emulated{}) s.game_emulated[id] = e;
+  if (auto hmd = str(j, "storeHeadset"); meta::store_headset_known(hmd) && hmd != meta::kDefaultStoreHeadset)
+    s.store_headset = hmd;
+  meta::set_store_headset(s.store_headset);
   s.xr_runtime = str(j, "xrRuntime");
   if (auto tag = str(j, "gameLanguage"); tag.size() <= 16 && std::ranges::all_of(tag, [](unsigned char c) {
         return std::isalnum(c) || c == '-';
@@ -960,7 +991,26 @@ void Settings::save(const fs::path &data) const {
     Json games = Json::object();
     for (const auto& [id, config] : game_controls) games[id] = Json::parse(controls::encode(config));
     j["controls"] = Json{{"global", Json::parse(controls::encode(controls))}, {"games", std::move(games)}};
+    if (!gear_controls.empty()) j["controls"]["gearVr"] = Json::parse(controls::encode(gear_controls));
+    Json gear_games = Json::object();
+    for (const auto& [id, config] : game_gear_controls) gear_games[id] = Json::parse(controls::encode(config));
+    if (!gear_games.empty()) j["controls"]["gearVrGames"] = std::move(gear_games);
   }
+  {
+    // The emulated headset and controller: known names only.
+    auto emulated_json = [](const Emulated& e) {
+      Json o = Json::object();
+      if (!e.headset.empty()) o["headset"] = e.headset;
+      if (!e.controller.empty()) o["controller"] = e.controller;
+      return o;
+    };
+    if (emulated != Emulated{}) j["emulated"] = emulated_json(emulated);
+    Json games = Json::object();
+    for (const auto& [id, e] : game_emulated)
+      if (e != Emulated{}) games[id] = emulated_json(e);
+    if (!games.empty()) j["gameEmulated"] = std::move(games);
+  }
+  if (!store_headset.empty()) j["storeHeadset"] = store_headset;
   j["display"] = display_to_json(display);
   Json games_display = Json::object();
   for (const auto &[id, d] : game_display)
@@ -1009,6 +1059,12 @@ std::vector<std::pair<std::string, std::string>> launch_environment(const Settin
   environment.push_back({"VENTURE_PASSTHROUGH", s.passthrough ? "1" : "0"});
   // The player's controls (the game's own when it has them).
   environment.push_back({"VENTURE_CONTROLS", controls::encode(s.controls_for(app_id))});
+  // A Gear VR era app's (the runtime decides): its own, else the player's Gear VR controls.
+  environment.push_back({"VENTURE_GEAR_VR_CONTROLS", controls::encode(s.gear_controls_for(app_id))});
+  // The headset and controller the game is told it runs on; unset is automatic.
+  const auto emulated = s.emulated_for(app_id);
+  if (!emulated.headset.empty()) environment.push_back({"VENTURE_HEADSET", emulated.headset});
+  if (!emulated.controller.empty()) environment.push_back({"VENTURE_CONTROLLER", emulated.controller});
   // The color key passthrough color, only when the user chose it; empty otherwise.
   environment.push_back({"VENTURE_PASSTHROUGH_KEY", s.passthrough && s.color_key ? s.key_color : ""});
   if (!s.game_language.empty()) environment.push_back({"VENTURE_LOCALE", s.game_language});
@@ -1043,11 +1099,15 @@ std::vector<std::pair<std::string, std::string>> launch_environment(const Settin
   environment.push_back({"VENTURE_MIRROR_FULLSCREEN", mirror_fullscreen_environment(display)});
   // The game's audio on the PC too; off by default.
   environment.push_back({"VENTURE_PC_AUDIO", pc_audio_environment(display)});
+  // The microphone games record from; the system default unless chosen.
+  environment.push_back({"VENTURE_MICROPHONE", microphone_environment(display)});
   // Games that multiply the eye size they are told render at the resolution above.
   environment.push_back({"VENTURE_EYE_SCALE", eye_scale_environment(display)});
   // Anisotropic filtering of the game's textures: 16x unless the player chose otherwise.
   environment.push_back({"VENTURE_ANISOTROPY", anisotropy_environment(display)});
   environment.push_back({"VENTURE_FOVEATION", foveation_environment(display)});
+  environment.push_back({"VENTURE_FOVEATION_FIXED_LEVEL", foveation_fixed_level_environment(display)});
+  environment.push_back({"VENTURE_FOVEATION_DYNAMIC_LEVEL", foveation_dynamic_level_environment(display)});
   // A game's advanced switches, only those it changed.
   for (auto &variable : advanced_environment(display)) environment.push_back(std::move(variable));
   // The in-headset performance overlay; off by default.

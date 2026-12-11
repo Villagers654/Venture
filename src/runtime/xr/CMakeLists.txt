@@ -23,7 +23,7 @@ add_library(venture_xr_capture STATIC capture.cpp)
 target_include_directories(venture_xr_capture PUBLIC ${PROJECT_SOURCE_DIR}/src/runtime)
 target_link_libraries(venture_xr_capture PUBLIC Vulkan::Headers OpenXR::headers PRIVATE zlibstatic)
 
-add_library(venture_xr STATIC system_keyboard.cpp gamepads.cpp stats_overlay.cpp panel_window.cpp panel_xr.cpp passthrough_source.cpp passthrough_source_sbn1.cpp color_space.cpp color_images.cpp sphere_images.cpp guest_images.cpp desktop_mirror.cpp dev_dump.cpp session.cpp host_teardown.cpp sanitize.cpp clock.cpp reference_spaces.cpp menu_chord.cpp grip_toggle.cpp bindings.cpp openvr_devices.cpp hands.cpp angle_images.cpp haptic_output.cpp haptic_sequence.cpp trial_timer.cpp
+add_library(venture_xr STATIC system_keyboard.cpp gamepads.cpp stats_overlay.cpp panel_window.cpp panel_xr.cpp passthrough_source.cpp passthrough_source_sbn1.cpp color_space.cpp color_images.cpp sphere_images.cpp guest_images.cpp desktop_mirror.cpp mirror_window.cpp dev_dump.cpp session.cpp host_teardown.cpp sanitize.cpp clock.cpp reference_spaces.cpp menu_chord.cpp grip_toggle.cpp bindings.cpp openvr_devices.cpp hands.cpp angle_images.cpp haptic_output.cpp haptic_sequence.cpp trial_timer.cpp
   ../hle/openxr/state.cpp ../hle/openxr/openxr.cpp ../hle/openxr/graphics.cpp
   ../hle/openxr/extensions.cpp ../hle/openxr/actions.cpp ../hle/openxr/controller_layer.cpp ../hle/openxr/register.cpp ../hle/openxr/a32.cpp ../hle/openxr/hands.cpp
   ../hle/openxr/spaces.cpp ../hle/openxr/haptics.cpp ../hle/openxr/spatial.cpp ../hle/openxr/debug_utils.cpp
@@ -36,13 +36,13 @@ add_library(venture_xr STATIC system_keyboard.cpp gamepads.cpp stats_overlay.cpp
   ../hle/vrapi/vulkan_images.cpp
   ../hle/vrapi/properties.cpp ../hle/vrapi/integration.cpp ../hle/vrapi/register.cpp)
 if(WIN32)
-  target_sources(venture_xr PRIVATE ../platform/win32/xr_clock.cpp ../platform/win32/passthrough_source.cpp ../platform/win32/passthrough_source_sbn1.cpp
+  target_sources(venture_xr PRIVATE ../platform/win32/mirror_process.cpp ../platform/win32/xr_clock.cpp ../platform/win32/passthrough_source.cpp ../platform/win32/passthrough_source_sbn1.cpp
     ../platform/win32/tracked_camera.cpp)
   # Structured exception guards around the OpenVR client's calls.
   set_source_files_properties(../platform/win32/tracked_camera.cpp PROPERTIES COMPILE_OPTIONS "-fms-extensions")
   target_link_libraries(venture_xr PRIVATE bcrypt)
 else()
-  target_sources(venture_xr PRIVATE ../platform/posix/xr_clock.cpp ../platform/posix/passthrough_source.cpp ../platform/posix/passthrough_source_sbn1.cpp
+  target_sources(venture_xr PRIVATE ../platform/posix/mirror_process.cpp ../platform/posix/xr_clock.cpp ../platform/posix/passthrough_source.cpp ../platform/posix/passthrough_source_sbn1.cpp
     ../platform/posix/tracked_camera.cpp)
   target_link_libraries(venture_xr PRIVATE ${CMAKE_DL_LIBS})
 endif()

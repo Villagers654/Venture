@@ -9,19 +9,19 @@ robin-map and, for tests, Catch2 and oaknut) are unmodified and pinned by commit
 and archive SHA256 in `cmake/Dependencies.cmake` like every other fetched
 dependency; release packages ship their license files under `licenses/<name>`.
 
-The launcher's controller pictures (`src/launcher/assets/controllers/*.png`)
-and turnable models (`src/launcher/assets/controllers/*.glb`, the original
-models reduced to their meshes, node tree and base color textures) are made
-by `tools/controller_art/build_controller_art.py` from the glTF
-models of the WebXR Input Profiles project
-(`@webxr-input-profiles/assets` 1.0.20, https://github.com/immersive-web/webxr-input-profiles,
-models pinned by SHA256 in the script): valve-index, meta-quest-touch-plus,
-htc-vive, hp-mixed-reality, pico-4, htc-vive-cosmos, htc-vive-focus-3 and
-generic-trigger-squeeze-thumbstick. They are the fallback: when the player has
-SteamVR render models installed, the launcher draws those at run time from the
+The launcher's Controls page draws the glTF models of the WebXR Input
+Profiles project (`@webxr-input-profiles/assets` 1.0.20,
+https://github.com/immersive-web/webxr-input-profiles): valve-index,
+meta-quest-touch-plus, htc-vive, hp-mixed-reality, pico-4, htc-vive-cosmos,
+htc-vive-focus-3 and generic-trigger-squeeze-thumbstick. They are not in the
+repository or the packages: the launcher downloads the one it shows from
+jsDelivr the first time, checked against the SHA256 in
+`src/launcher/assets/controllers/models.txt`. The views and input positions
+beside them are made by `tools/controller_art/build_controller_art.py`. When the
+player has SteamVR render models installed, the launcher draws those from the
 player's own installation and caches only the drawing; no SteamVR or vendor
-model is copied into the repository or the package. The bundled pictures and
-models are used under the MIT License:
+model is copied into the repository or the package. The WebXR models are used
+under the MIT License:
 
     MIT License
 

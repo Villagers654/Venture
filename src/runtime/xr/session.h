@@ -50,6 +50,7 @@ struct Session {
   std::uint64_t completed_startup_frames = 0;  // empty host frames ended for abandoned guest frames
   bool profile_eye_seen = false;
   std::uint64_t end_errors = 0, last_report_frame = 0;
+  std::uint64_t deferred_begins = 0;  // guest Begins whose host Begin followed an in-flight End
   std::chrono::steady_clock::time_point last_report_time{};
   FrameHitches hitches;  // per periodic report window
   // The first submission's display time and clock, for the display clock rate.

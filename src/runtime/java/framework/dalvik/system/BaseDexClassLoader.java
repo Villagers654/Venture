@@ -109,9 +109,17 @@ public class BaseDexClassLoader extends java.net.URLClassLoader {
         return true;
     return false;
   }
+  // An array class by descriptor ("[B", "[Ljava.lang.String;"): ART's BootClassLoader
+  // answers these through Class.classForName for every app loader, where the JDK's
+  // ClassLoader.loadClass looks for a class file. Cronet's JNI resolves "[B" this way.
+  protected final Class<?> arrayClass(String name) throws ClassNotFoundException {
+    return Class.forName(name, false, this);
+  }
   @Override
   protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
     name = binaryName(name);
+    if (name.startsWith("["))
+      return arrayClass(name);
     if (!apkFirst(name))
       return super.loadClass(name, resolve);
     synchronized (getClassLoadingLock(name)) {

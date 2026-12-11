@@ -2466,6 +2466,13 @@ TEST_CASE("Foveation: full rate in the middle, half then quarter towards the edg
   CHECK(effective_level(Level::high, false) == Level::medium);
   CHECK(effective_level(Level::low, true) == Level::high);
   CHECK(effective_level(Level::medium, true) == Level::high);
+  // Each mode's strength: dynamic's while the gaze drives the pattern, fixed's otherwise.
+  CHECK(effective_level(Level::high, true, Level::high, Level::low) == Level::low);
+  CHECK(effective_level(Level::none, false, Level::low, Level::high) == Level::low);
+  CHECK(effective_level(Level::none, true, Level::low) == Level::high);
+  CHECK(parse_level("medium") == Level::medium);
+  CHECK(parse_level("auto") == Level::none);
+  CHECK(parse_level("") == Level::none);
   const float d = 3.14159265f / 180;
   const Fov fov{-52 * d, 42 * d, 43 * d, -50 * d};  // about a Quest 3 left eye
   const Centre ahead{};

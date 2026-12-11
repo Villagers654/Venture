@@ -30,6 +30,11 @@ constexpr std::array devices{
                    {0x08, 0x27, 0x46, 0xba, 0xa0, 0x71, 0x4c, 0xf7, 0x8f, 0x87, 0xba, 0xde, 0x5c, 0xce, 0x43, 0xce}}};
 }
 const DeviceIdentity& native_device_identity() { return devices.back(); }
+const DeviceIdentity* named_device_identity(std::string_view name) {
+  for (const auto& device : devices)
+    if (device.manifest_name == name) return &device;
+  return nullptr;
+}
 const DeviceIdentity& select_device_identity(std::string_view supported) {
   auto lists = [&](const DeviceIdentity& device) {
     auto rest = supported;

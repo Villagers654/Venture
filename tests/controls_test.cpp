@@ -1100,3 +1100,37 @@ TEST_CASE("Controls read SteamVR bindings of the stick's direction and touch act
   CHECK(imported.mapped == 4);
   CHECK(imported.skipped == 0);
 }
+
+TEST_CASE("Controls for a Gear VR era app are the Gear VR controller's, from the player's") {
+  const auto& touch = profile("/interaction_profiles/meta/touch_controller_plus");
+  const auto r = gear_vr(resolve(touch, nullptr));
+  // X/A and the stick click are the touchpad's click; Y/B and the left menu button Back.
+  CHECK(r.rows[0][int(Quest::primary)] == Inputs{"/input/x/click", "/input/thumbstick/click"});
+  CHECK(r.rows[1][int(Quest::primary)] == Inputs{"/input/a/click", "/input/thumbstick/click"});
+  CHECK(r.rows[0][int(Quest::secondary)] == Inputs{"/input/y/click", "/input/menu/click"});
+  CHECK(r.rows[1][int(Quest::secondary)] == Inputs{"/input/b/click"});
+  CHECK(r.rows[1][int(Quest::stick)] == Inputs{"/input/thumbstick"});
+  CHECK(r.rows[1][int(Quest::trigger)] == Inputs{"/input/trigger/value"});
+  // No grip, stick click or menu of its own.
+  for (int hand = 0; hand < 2; ++hand)
+    for (auto q : {Quest::stick_click, Quest::grip, Quest::thumbrest}) CHECK(r.rows[size_t(hand)][size_t(q)].empty());
+  CHECK(r.menu.kind == Menu::Kind::off);
+  CHECK(r.menu.sources.empty());
+  // The player's own remap carries over.
+  Choice moved;
+  moved.rows[1][int(Quest::primary)] = Inputs{"/input/b/click"};
+  moved.rows[1][int(Quest::secondary)] = Inputs{"/input/a/click"};
+  const auto swapped = gear_vr(resolve(touch, &moved));
+  CHECK(swapped.rows[1][int(Quest::primary)] == Inputs{"/input/b/click", "/input/thumbstick/click"});
+  CHECK(swapped.rows[1][int(Quest::secondary)] == Inputs{"/input/a/click"});
+  // A game's own Gear VR controls pass through as saved: the stick click removed stays removed.
+  auto own = gear_vr_choice(touch, nullptr);
+  own.rows[1][int(Quest::primary)] = Inputs{"/input/a/click"};
+  const auto kept = gear_vr(resolve(touch, &own));
+  CHECK(kept.rows[1][int(Quest::primary)] == Inputs{"/input/a/click"});
+  CHECK(kept.rows[0][int(Quest::secondary)] == Inputs{"/input/y/click", "/input/menu/click"});
+  CHECK(kept.rows == gear_vr(kept).rows);
+  // Saved and read back, it is the same choice.
+  const Config saved{{std::string(touch.path), own}};
+  CHECK(decode(encode(saved)) == saved);
+}

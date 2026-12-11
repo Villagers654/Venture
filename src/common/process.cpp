@@ -21,6 +21,24 @@ std::wstring quote_windows_arg(std::wstring_view arg) {
   result += L'\"';
   return result;
 }
+std::string url_for_log(std::string_view url) {
+  const auto query = url.find_first_of("?#");
+  std::string out(url.substr(0, query));
+  if (query == url.npos || url[query] == '#') return out;
+  auto rest = url.substr(query + 1);
+  rest = rest.substr(0, rest.find('#'));
+  out += '?';
+  bool first = true;
+  while (!rest.empty()) {
+    auto pair = rest.substr(0, rest.find('&'));
+    rest = pair.size() < rest.size() ? rest.substr(pair.size() + 1) : std::string_view();
+    const auto eq = pair.find('=');
+    out += std::format("{}{}=<{}>", first ? "" : "&", pair.substr(0, eq),
+                       eq == pair.npos ? 0 : pair.size() - eq - 1);
+    first = false;
+  }
+  return out;
+}
 std::string tail_log(const fs::path &file, size_t limit) {
   std::ifstream in(file, std::ios::binary | std::ios::ate);
   if (!in)

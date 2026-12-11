@@ -2,7 +2,7 @@
 # Build the Linux release on the glibc 2.35 baseline (docs/LINUX_RELEASE_BUILD.md).
 #
 #   tools/linux-baseline/baseline.sh image        # build the container image
-#   tools/linux-baseline/baseline.sh deps         # ANGLE + FFmpeg for the baseline
+#   tools/linux-baseline/baseline.sh deps         # ANGLE (prebuilt) + FFmpeg for the baseline
 #   tools/linux-baseline/baseline.sh release      # configure, build, package-release
 #   tools/linux-baseline/baseline.sh run CMD...   # any command in the container
 #
@@ -32,7 +32,7 @@ run() {
 case "${1:-}" in
   image) podman build -t "$image" -f "$here/Containerfile" "$here" ;;
   deps)
-    run python3 tools/angle/build_angle.py --jobs "$jobs"
+    run python3 tools/angle/fetch_angle.py
     run python3 tools/ffmpeg/build_ffmpeg.py ;;
   release)
     run bash -c "cmake --preset linux-baseline ${VENTURE_BASELINE_CMAKE_ARGS:-} && cmake --build build/linux-baseline -j $jobs --target package-release" ;;

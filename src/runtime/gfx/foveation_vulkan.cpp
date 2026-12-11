@@ -62,6 +62,19 @@ Mode configured_mode() {
   return mode;
 }
 
+Level configured_level(const char* name) {
+  const char* value = environment::getenv(name);
+  return parse_level(value ? value : "");
+}
+Level fixed_level() {
+  static const Level level = configured_level("VENTURE_FOVEATION_FIXED_LEVEL");
+  return level;
+}
+Level dynamic_level() {
+  static const Level level = configured_level("VENTURE_FOVEATION_DYNAMIC_LEVEL");
+  return level;
+}
+
 struct Image {
   VkImage image{};
   VkDeviceMemory memory{};
@@ -1766,7 +1779,7 @@ namespace {
 // lost, a blink held too long) the wider fixed regions, as Quest does.
 Pattern frame_pattern(Level requested, float vertical_offset_degrees, bool gaze) {
   const bool tracked = eye_tracked() && gaze;
-  Pattern pattern{effective_level(requested, tracked), tracked, vertical_offset_degrees};
+  Pattern pattern{effective_level(requested, tracked, fixed_level(), dynamic_level()), tracked, vertical_offset_degrees};
   pattern_frames.fetch_add(1, std::memory_order_relaxed);
   if (pattern.eye_tracked) gaze_frames.fetch_add(1, std::memory_order_relaxed);
   const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(

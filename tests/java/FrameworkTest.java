@@ -1043,6 +1043,10 @@ public final class FrameworkTest {
     check(horizon.getPackageName().equals("com.oculus.horizon")
         && Class.forName("com.oculus.avatar.loader.EntryPoint", true, horizon.getClassLoader())
                .getMethod("loadGeneric", android.content.Context.class, android.content.Context.class,
+                          int.class, int.class, int.class, int.class, int.class).getReturnType() == long.class
+        // First Steps' 32-bit loader (build 46242) asks for load32 with five ints.
+        && Class.forName("com.oculus.avatar.loader.EntryPoint", true, horizon.getClassLoader())
+               .getMethod("load32", android.content.Context.class, android.content.Context.class,
                           int.class, int.class, int.class, int.class, int.class).getReturnType() == long.class,
         "Avatar SDK 1 loaders find Horizon's EntryPoint");
     var flagsDriver = android.content.Context.CONTEXT_INCLUDE_CODE | android.content.Context.CONTEXT_IGNORE_SECURITY;
@@ -2136,7 +2140,7 @@ public final class FrameworkTest {
     com.venture.runtime.Gamepads.Listener listener = (id, added) -> changes.add(id + (added ? "+" : "-"));
     com.venture.runtime.Gamepads.addListener(listener);
     com.venture.runtime.Gamepads.start(events::add);
-    check(android.view.InputDevice.getDeviceIds().length == 1, "only the virtual keyboard without a gamepad");
+    check(android.view.InputDevice.getDeviceIds().length == 2, "only the virtual keyboard and the mouse without a gamepad");
     String name = "Xbox", descriptor = "d1";
     int[] add = new int[8 + name.length() + descriptor.length()];
     int at = 0;
@@ -2147,7 +2151,7 @@ public final class FrameworkTest {
     com.venture.runtime.Gamepads.dispatch(add);
     check(changes.equals(java.util.List.of("10+")), "listeners hear of a new pad");
     var ids = android.view.InputDevice.getDeviceIds();
-    check(ids.length == 2 && ids[1] == 10, "a connected pad is an input device");
+    check(ids.length == 3 && ids[2] == 10, "a connected pad is an input device");
     var pad = android.view.InputDevice.getDevice(10);
     check(pad != null && pad.getName().equals("Xbox") && pad.getDescriptor().equals("d1")
         && pad.getVendorId() == 0x045e && pad.getProductId() == 0x0b12 && pad.getControllerNumber() == 1
@@ -2239,7 +2243,7 @@ public final class FrameworkTest {
 
     com.venture.runtime.Gamepads.dispatch(new int[] {3, 10, 0, 0, 0, 0, 0, 0});
     check(changes.equals(java.util.List.of("10+", "10-")) && android.view.InputDevice.getDevice(10) == null
-        && android.view.InputDevice.getDeviceIds().length == 1, "a disconnected pad is gone");
+        && android.view.InputDevice.getDeviceIds().length == 2, "a disconnected pad is gone");
     com.venture.runtime.Gamepads.removeListener(listener);
   }
 
@@ -2315,11 +2319,19 @@ public final class FrameworkTest {
     // Every Android device, a Quest included, has EventHub's virtual keyboard and lists it.
     var ids = android.view.InputDevice.getDeviceIds();
     var keyboard = android.view.InputDevice.getDevice(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD);
-    check(ids.length == 1 && ids[0] == -1 && keyboard != null && keyboard.getId() == -1
-        && android.view.InputDevice.getDevice(0) == null && android.view.InputDevice.getDevice(1) == null
+    check(ids.length == 2 && ids[0] == -1 && ids[1] == 1 && keyboard != null && keyboard.getId() == -1
+        && android.view.InputDevice.getDevice(0) == null
         && android.hardware.input.InputManager.getInstance().getInputDevice(-1) == keyboard
         && java.util.Arrays.equals(android.hardware.input.InputManager.getInstance().getInputDeviceIds(), ids),
-        "the virtual keyboard is the one listed input device");
+        "the virtual keyboard and the mouse are the listed input devices");
+    // A Quest lists a mouse (Unity's Input System makes Mouse.current from it); it reports nothing.
+    var mouse = android.view.InputDevice.getDevice(1);
+    check(mouse != null && mouse.getSources() == android.view.InputDevice.SOURCE_MOUSE
+        && mouse.supportsSource(android.view.InputDevice.SOURCE_MOUSE)
+        && !mouse.supportsSource(android.view.InputDevice.SOURCE_KEYBOARD)
+        && mouse.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_NONE
+        && !mouse.isVirtual() && !mouse.isExternal() && !mouse.getVibrator().hasVibrator()
+        && !mouse.hasKeys(96)[0], "the mouse is an internal pointer device");
     check("Virtual".equals(keyboard.getName()) && keyboard.isVirtual() && !keyboard.isExternal() && keyboard.isEnabled()
         && keyboard.getSources() == android.view.InputDevice.SOURCE_KEYBOARD
         && keyboard.supportsSource(android.view.InputDevice.SOURCE_KEYBOARD)

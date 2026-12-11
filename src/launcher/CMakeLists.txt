@@ -14,8 +14,11 @@ target_compile_definitions(venture_imgui PUBLIC IMGUI_ENABLE_FREETYPE IMGUI_USE_
 include(${PROJECT_SOURCE_DIR}/cmake/I18n.cmake)
 i18n_add_library(venture_i18n SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/i18n)
 # The launcher without its window (core.h): the GUI and venture-cli share it.
-add_library(venture_launcher_core STATIC core.cpp debug_report.cpp diagnosis.cpp drives.cpp headset_check.cpp host_features.cpp import.cpp mods.cpp sign_in_link.cpp store_link.cpp updater.cpp ui/rich_text_parse.cpp ui/text_scripts.cpp)
+add_library(venture_launcher_core STATIC core.cpp debug_report.cpp diagnosis.cpp drives.cpp headset_check.cpp host_features.cpp import.cpp mods.cpp sign_in_diag.cpp sign_in_link.cpp store_link.cpp updater.cpp ui/rich_text_parse.cpp ui/text_scripts.cpp)
 target_link_libraries(venture_launcher_core PUBLIC venture_common venture_ovrplatform venture_i18n)
+if(WIN32)
+  target_link_libraries(venture_launcher_core PUBLIC ws2_32)  # sign_in_diag.cpp's test page
+endif()
 # Store links are looked up again once per version (core.cpp).
 target_compile_definitions(venture_launcher_core PRIVATE VENTURE_VERSION="${VENTURE_VERSION_FULL}")
 set(venture_gui_sources main.cpp app.cpp ui/style.cpp ui/views.cpp ui/chrome.cpp ui/logo.cpp ui/rich_text.cpp assets/texture_cache.cpp
@@ -25,7 +28,9 @@ if(ANDROID)
   # The APK's native library (src/android_app): SDL's Java activity runs the
   # launcher's SDL_main from libventure.so.
   add_library(venture SHARED ${venture_gui_sources})
-  target_link_options(venture PRIVATE -Wl,--no-undefined)
+  target_link_options(venture PRIVATE -Wl,--no-undefined
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/platform/android/exports.map")
+  set_property(TARGET venture APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/platform/android/exports.map")
   # All of SDL: its Java classes call natives (JNI_OnLoad's registrations,
   # HIDAPI) that nothing in C++ references.
   target_link_libraries(venture PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,SDL3::SDL3-static>")
@@ -63,10 +68,7 @@ target_compile_definitions(venture PRIVATE VENTURE_VERSION="${VENTURE_VERSION_FU
 target_link_libraries(venture PRIVATE venture_launcher_core venture_imgui webpdecoder)
 target_include_directories(venture SYSTEM PRIVATE ${stb_SOURCE_DIR} ${webp_SOURCE_DIR}/src ${nanosvg_SOURCE_DIR}/src)
 if(WIN32)
-  target_sources(venture_launcher_core PRIVATE platform/win32/auth_browser.cpp)
   target_include_directories(venture_launcher_core PRIVATE platform/win32)
-  target_include_directories(venture_launcher_core SYSTEM PRIVATE ${webview2_SOURCE_DIR}/build/native/include)
-  target_compile_options(venture_launcher_core PRIVATE -fms-extensions)
   target_link_libraries(venture_launcher_core PUBLIC ole32 user32 advapi32)
   target_sources(venture PRIVATE platform/win32/window_style.cpp)
   target_include_directories(venture PRIVATE platform/win32)
@@ -84,20 +86,18 @@ if(WIN32)
     CONTENT "1 ICON \"${VENTURE_ICON}\"\n" @ONLY)
   set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/generated/launcher/launcher.rc PROPERTIES OBJECT_DEPENDS ${VENTURE_ICON})
   target_sources(venture PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/launcher/launcher.rc ${VENTURE_ICON})
-  add_custom_command(TARGET venture POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    ${webview2_SOURCE_DIR}/build/native/x64/WebView2Loader.dll $<TARGET_FILE_DIR:venture>/WebView2Loader.dll)
 elseif(ANDROID)
-  target_sources(venture_launcher_core PRIVATE platform/android/auth_browser.cpp platform/android/headset_play.cpp)
+  target_sources(venture_launcher_core PRIVATE platform/android/headset_play.cpp)
   # Games install as the device's own apps (headset_play.h), which defines host_features().
   target_compile_definitions(venture_launcher_core PUBLIC VENTURE_GAMES_AS_DEVICE_APPS=1)
   # The headset check asks the OpenXR runtime through the app's Khronos loader (dlopen).
   target_link_libraries(venture_launcher_core PRIVATE OpenXR::headers)
   # platform_service.cpp holds only JNI entry points: in the library itself, so no archive drops it.
   target_sources(venture PRIVATE platform/android/window_style.cpp platform/android/platform_service.cpp
-    platform/android/documents.cpp)
+    platform/android/documents.cpp platform/android/sign_in.cpp)
 else()
   # The headset check is shown on Linux arm64 only (headset_check.h); built everywhere here.
-  target_sources(venture_launcher_core PRIVATE platform/posix/auth_browser.cpp platform/posix/headset_check.cpp)
+  target_sources(venture_launcher_core PRIVATE platform/posix/headset_check.cpp)
   target_sources(venture PRIVATE platform/posix/window_style.cpp)
 endif()
 if(MINGW)
@@ -110,10 +110,6 @@ endif()
 add_executable(venture-cli cli.cpp)
 target_compile_definitions(venture-cli PRIVATE VENTURE_VERSION="${VENTURE_VERSION_FULL}")
 target_link_libraries(venture-cli PRIVATE venture_launcher_core)
-if(WIN32)
-  add_custom_command(TARGET venture-cli POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    ${webview2_SOURCE_DIR}/build/native/x64/WebView2Loader.dll $<TARGET_FILE_DIR:venture-cli>/WebView2Loader.dll)
-endif()
 if(MINGW)
   target_link_options(venture-cli PRIVATE -municode)
 endif()

@@ -30,6 +30,9 @@ void throw_thread_death(JNIEnv*) noexcept;
 // natives layoutlib's runtime registers; their bridges then stand aside.
 bool declares_method(JNIEnv*, jclass cls, const char* name, const char* signature, bool is_static) noexcept;
 void init_bridge(JNIEnv*);
+// A NativeAllocationRegistry free function an app's native code supplied, run on the
+// guest CPU. False when `function` is not in a guest image (layoutlib's host natives).
+bool call_guest_free(std::uint64_t function, std::uint64_t pointer);
 jobject current_loader();
 
 class LoaderScope {

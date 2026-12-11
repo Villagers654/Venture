@@ -13,6 +13,7 @@ public final class MediaCodecList {
       new MediaCodecInfo("c2.android.opus.decoder", "audio/opus"),
       new MediaCodecInfo("c2.android.ac3.decoder", "audio/ac3"),
       new MediaCodecInfo("c2.android.eac3.decoder", "audio/eac3"),
+      new MediaCodecInfo("c2.android.flac.decoder", "audio/flac"),
   };
   public MediaCodecList(int kind) {
     if (kind != REGULAR_CODECS && kind != ALL_CODECS) throw new IllegalArgumentException("Invalid kind " + kind);

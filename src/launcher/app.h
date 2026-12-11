@@ -119,8 +119,14 @@ private:
   SDL_Texture *discord_logo(int pixels);
   std::map<int, SDL_Texture *> hearts_; // by pixel size; negative: the outlined heart
   SDL_Texture *heart(int pixels, bool outline = false);
-  std::map<const art::Image *, SDL_Texture *> controller_textures_;
-  SDL_Texture *controller_texture(const art::Image *image);
+  // Each controller picture at the size it is shown, scaled with an area filter
+  // (the GPU's linear filter skips pixels past 2:1 and leaves jagged edges).
+  struct ControllerTexture {
+    SDL_Texture *texture = nullptr;
+    int width = 0, height = 0;
+  };
+  std::map<const art::Image *, ControllerTexture> controller_textures_;
+  SDL_Texture *controller_texture(const art::Image *image, int width, int height);
   // Turned controllers: each picture's turn while the page stays open on one
   // controller, its newest drawing and texture.
   std::map<const art::Image *, art::Turn> controller_turns_;
@@ -186,6 +192,7 @@ private:
   // Settings > VR runtime: the installed OpenXR runtimes, re-read every few seconds.
   std::vector<openxr_layers::Runtime> xr_runtimes_;
   double xr_runtimes_checked_ = -10;
+  void draw_device_rows(const meta::Game* game, bool gear);
   void draw_game_settings(const meta::Game& g, float width);
   void draw_game_changelog(const meta::Game& g, float width);
   bool smoke_played_ = false, smoke_auth_opened_ = false, smoke_reported_ = false;
@@ -212,6 +219,9 @@ private:
   float sidebar_width_ = 216;  // live animated sidebar width in pixels, shared with draw_toast()
   bool in_frame_ = false;  // guards re-entrant live redraw during Windows modal resize
   uint64_t last_frame_ns_ = 0;    // frame-start timestamp for true frame-to-frame DeltaTime
+  // A game runs and the launcher window is not focused: the launcher draws
+  // nothing, so its GPU work never shares the desktop's queue with the game.
+  bool background_play_ = false;
   uint64_t last_present_ns_ = 0;  // post-present timestamp for duplicate expose debounce
   bool steam_banner_dismissed_ = false;
   std::string steam_banner_reason_;
@@ -283,6 +293,8 @@ private:
     std::optional<mods::Loader> apk_loader;
     std::vector<std::string> obbs;  // the install's expansion files
     bool loader_present = false, original_apk = false;
+    fs::path folder;                         // the Mods folder the game made, if any
+    std::vector<mods::FolderMod> folder_mods;  // its contents
   };
   ModsView mods_view_;
   // Controls files: a dialog to read one into, or save the shown controller's
@@ -340,6 +352,20 @@ private:
   double controls_report_check_ = 0;
   fs::file_time_type controls_report_stamp_{};
   std::string controls_game_;  // the game game_controls_ edits
+  // The game's Controls tab shows the Gear VR controller (gear_vr_game): its rows
+  // and labels, and the player's controls as that controller (gear_view_).
+  bool controls_gear_ = false;
+  // The Controls page shows the Gear VR games' controls (gear_edit_) over the Quest ones.
+  bool controls_gear_tab_ = false;
+  ControlsEdit gear_edit_;
+  // A game's tab without its own controls edits a copy of the player's; a change
+  // there gives the game its own. controls_game_gear_: the tab shows Gear VR controls.
+  ControlsEdit player_view_;
+  bool controls_game_gear_ = false;
+  // A Gear VR era game: what the runtime saw when it last ran, else the store's
+  // Gear VR and Go platform. By game: the answer and when to read it again.
+  bool gear_vr_game(const meta::Game& game);
+  std::map<std::string, std::pair<double, bool>, std::less<>> gear_vr_games_;
   int controls_menu_detail_ = 0, controls_menu_kind_ = 0;
   bool controls_menu_panel_ = false;  // the menu's hold / two-button popover is open
   void draw_language_row();
@@ -374,7 +400,10 @@ private:
   void draw_game_page();
   void draw_toast();
   void draw_chrome();
-  void draw_about(const meta::Game &game, float width);
+  // side_x > 0 puts the details in a column of side_w that far right of the description,
+  // starting at window y side_y when that is not negative.
+  void draw_about(const meta::Game &game, float width, float side_x = 0, float side_w = 0, float side_y = -1);
+  void draw_game_details(const meta::Game &game, float width);
   void draw_backdrop(std::string_view id, ImVec2 a, ImVec2 b, float strength);
   float s(float value) const { return value * scale_; }
 };

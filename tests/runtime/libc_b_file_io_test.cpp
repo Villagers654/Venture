@@ -146,6 +146,26 @@ TEST_CASE("positioned file IO preserves guest and exported descriptor offsets") 
   REQUIRE(fd_pread(fd, bytes, 6, 0) == 6);
   CHECK(std::string(bytes, 6) == "abcdXZ");
   CHECK(call("fsync", {std::uint64_t(fd)}) == 0);
+  {
+    // LevelDB fsyncs the database folder after each new manifest and Linux
+    // fsyncs read-only descriptors; neither may fail with EACCES (Skybox's
+    // rime user dictionaries never opened, issue 198).
+    const auto data = process_config().guest_data_dir();
+    const auto folder = std::uint64_t(call("open", {h2g(data.c_str()), 0, 0}));
+    REQUIRE(static_cast<std::int64_t>(folder) >= 0);
+    CHECK(call("fsync", {folder}) == 0);
+    CHECK(call("fdatasync", {folder}) == 0);
+    CHECK(call("close", {folder}) == 0);
+    const auto readonly = data + "/fsync-readonly.bin";
+    const auto created = std::uint64_t(call("open", {h2g(readonly.c_str()), 0100 | 01000 | 1, 0600}));
+    REQUIRE(static_cast<std::int64_t>(created) >= 0);
+    CHECK(call("close", {created}) == 0);
+    const auto reader = std::uint64_t(call("open", {h2g(readonly.c_str()), 0, 0}));
+    REQUIRE(static_cast<std::int64_t>(reader) >= 0);
+    CHECK(call("fsync", {reader}) == 0);
+    CHECK(call("close", {reader}) == 0);
+    CHECK(call("unlink", {h2g(readonly.c_str())}) == 0);
+  }
 #ifdef _WIN32
   CHECK(_close(native) == 0);
 #else

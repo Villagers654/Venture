@@ -35,7 +35,7 @@ No virtual machine. Free and open source.
 1. Download `Venture-windows64-setup.exe` from [Releases](https://github.com/Villagers654/Venture/releases/latest) and run it.
    On Linux, install the package for your distribution (`.deb`, `.rpm`, AUR `venture-bin`, AppImage or Flatpak), or extract the `.tar.gz` anywhere.
 2. Start Venture and choose Sign in with Meta and use the account that owns your Quest games.
-   If Meta's sign-in window doesn't open, or you'd rather use your own browser, choose **Sign in manually** under it.
+   Meta's sign-in opens in your browser. When it asks, let it open Venture; or copy the oculus:// address it shows and paste it into Venture.
 3. Pick a game in your library and choose **Install**.
 4. Start your headset's runtime, then choose **Play**.
 

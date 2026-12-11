@@ -70,7 +70,8 @@ public final class MediaCodec {
         : lower.contains("vp9") ? "video/x-vnd.on2.vp9" : lower.contains("vp8") ? "video/x-vnd.on2.vp8"
         : lower.contains("av1") ? "video/av01"
         : lower.contains("aac") ? "audio/mp4a-latm" : lower.contains("opus") ? "audio/opus"
-        : lower.contains("eac3") ? "audio/eac3" : lower.contains("ac3") ? "audio/ac3" : null;
+        : lower.contains("eac3") ? "audio/eac3" : lower.contains("ac3") ? "audio/ac3"
+        : lower.contains("flac") ? "audio/flac" : null;
     if (mime == null) throw new IllegalArgumentException("Unknown codec name: " + name);
     var codec = new MediaCodec(mime);
     codec.name = name;

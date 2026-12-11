@@ -40,6 +40,7 @@ from android\.security\.keystore\.ParcelableKeyGenParameterSpec$
 # Layoutlib member classes of classes Venture replaces, which only layoutlib's
 # own version of the outer class creates (its builders, subclasses and impls).
 from android\.app\.usage\.UsageStats\$Builder$
+from android\.content\.ContentProviderClient\$(CallNotCancelledRunnable|NotRespondingRunnable)$
 from android\.hardware\.usb\.UsbDevice\$Builder$
 from android\.media\.MediaCodecInfo\$
 from android\.media\.MediaCodec\$EventHandler$

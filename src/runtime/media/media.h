@@ -25,6 +25,9 @@ inline constexpr int nv12_extent(int size) { return (size+1)&~1; }
 struct Input {
   std::int64_t length = 0;
   std::function<std::int64_t(void*, std::uint64_t, std::int64_t)> read_at;
+  // An app callback source (MediaDataSource) read on demand, possibly over a
+  // network: its identity hash samples it instead of reading it all.
+  bool streamed = false;
 };
 Input file_input(std::shared_ptr<hle::libc::File>, std::int64_t offset, std::int64_t length);
 Input fd_input(int fd, std::int64_t offset, std::int64_t length);

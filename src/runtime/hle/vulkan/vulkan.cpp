@@ -58,6 +58,7 @@
 #include "xr/vulkan_extensions.h"
 #include "xr/vulkan_layers.h"
 #include "xr/display_override.h"
+#include "gfx/queue_priority.h"
 
 namespace venture::vulkan {
 std::optional<std::pair<std::uint32_t, std::uint32_t>> private_texture_queue(
@@ -1154,15 +1155,6 @@ VkResult create_instance_impl(const VkInstanceCreateInfo* info, const VkAllocati
   if (!native_xr_extensions(false, xr, required)) return VK_ERROR_INITIALIZATION_FAILED;
   for (const auto& name : required)
     if (std::ranges::find(names, std::string_view(name)) == names.end()) names.push_back(name.c_str());
-  // The desktop mirror window presents from the game's own device
-  // (xr/desktop_mirror.h); the guest still sees only emulated WSI.
-  const auto& mirror = venture::xr::mirror_instance_extensions();
-  const bool mirror_capable = !mirror.empty() && std::ranges::all_of(mirror, [](std::string_view name) {
-    return std::ranges::any_of(native_instance_extensions(), [&](const auto& e) { return name == e.extensionName; });
-  });
-  if (mirror_capable)
-    for (const char* name : mirror)
-      if (std::ranges::find(names, std::string_view(name)) == names.end()) names.push_back(name);
   auto copy = *info;
   // Host diagnostics also work for Vulkan 1.0 guests. Checkpoints require
   // properties2 even when verbose tracing is off. Keep the
@@ -1183,7 +1175,6 @@ VkResult create_instance_impl(const VkInstanceCreateInfo* info, const VkAllocati
   if (!f) return VK_ERROR_INITIALIZATION_FAILED;
   auto r = f(&copy, alloc, out);
   if (r == VK_SUCCESS) {
-    if (mirror_capable) venture::xr::note_mirror_capable(*out);
     address_log_attach(*out);
     adopt_instance(*out, *info, alloc != nullptr);
     std::lock_guard lock(state_lock);
@@ -1416,16 +1407,6 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
         return std::string_view(e.extensionName) == VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
       }) && unique_names.insert(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME).second)
     names.push_back(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-  // The desktop mirror's swapchain (xr/desktop_mirror.h), on a mirror-capable instance.
-  const char* mirror_swapchain = venture::xr::mirror_device_extension();
-  const bool mirror_capable = !venture::xr::mirror_instance_extensions().empty() &&
-      venture::xr::mirror_capable([&] {
-        std::lock_guard lock(state_lock);
-        const auto it = physicals.find(physical);
-        return it != physicals.end() ? static_cast<const void*>(it->second) : nullptr;
-      }()) &&
-      std::ranges::any_of(host_extensions, [&](const auto& e) { return std::string_view(e.extensionName) == mirror_swapchain; });
-  if (mirror_capable && unique_names.insert(mirror_swapchain).second) names.push_back(mirror_swapchain);
   copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   copy.ppEnabledExtensionNames = names.data();
   VkPhysicalDeviceFeatures features{};
@@ -1873,14 +1854,27 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
                 copy.pQueueCreateInfos[i].queueCount, copy.pQueueCreateInfos[i].flags);
     log::info("vulkan-device", "Host allocator {}", alloc != nullptr);
   }
-  // The desktop mirror presents on a queue of its own, which the guest never
-  // sees, or on one of the guest's when it took them all (xr/display_override.h).
-  venture::xr::MirrorQueueRequest mirror_queue;
-  if (mirror_capable) mirror_queue.add(families, copy);
+  // Global queue priority (gfx/queue_priority.h).
+  gfx::QueuePriority priority;
+  if (gfx::apply_queue_priority(copy, host_extensions, priority) &&
+      unique_names.insert(priority.extension).second) {
+    names.push_back(priority.extension);
+    copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
+    copy.ppEnabledExtensionNames = names.data();
+  }
   // Foveated rendering's shading-rate attachments (gfx/foveation_vulkan.h).
   gfx::foveation::DeviceAdditions foveated;
   gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
   auto r = f(physical, &foveated.info, alloc, out);
+  if (priority.applied && r != VK_SUCCESS) {
+    log::warn("vulkan-device", "Queue priority {}: vkCreateDevice returned {}; creating the device without it",
+              gfx::queue_priority_name(priority.level), int(r));
+    gfx::drop_queue_priority(copy, names, priority);
+    gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
+    r = f(physical, &foveated.info, alloc, out);
+  } else if (priority.applied && r == VK_SUCCESS)
+    log::info("vulkan-device", "Queue priority {} granted ({})", gfx::queue_priority_name(priority.level),
+              priority.extension);
   if ((r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT) && !marker_names.empty()) {
     // Diagnostics never cost the game its device.
     log::warn("vulkan", "vkCreateDevice returned {} with GPU breadcrumb extensions; creating it without them", int(r));
@@ -1902,10 +1896,6 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       log::error("vulkan", "Requested device feature structure: {}", int(next->sType));
   }
   if (r == VK_SUCCESS) {
-    if (mirror_capable) {
-      venture::xr::note_mirror_capable(*out);
-      mirror_queue.created(*out);
-    }
     try {
       adopt_device(physical, *out, *info, alloc != nullptr, shared_queues);
       choose_sampled_input_reads(physical, *out, *info, gpu_probe_cache_directory());
@@ -2110,8 +2100,10 @@ static VkResult VKAPI_CALL dispatch_submit2(VkQueue queue, std::uint32_t count, 
 }
 VkResult VKAPI_CALL queue_submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
   if (!facade_dispatch) guest_submitting_layouts(count, submits);
+  // The dispatcher's issue of facade work was filtered when the game submitted
+  // it; filtering again would see that signal as a repeat and drop it.
   BinarySignalStorage filtered;
-  submits = filter_binary_signals(queue, count, submits, filtered);
+  if (!facade_dispatch) submits = filter_binary_signals(queue, count, submits, filtered);
   if (auto facade = queue_facade(queue)) {
     stall_watch::guest_submit(sync_trace::handle(queue), sync_trace::handle(fence), true);
     return facade->deferred->submit(facade->deferred_index, count, submits, fence);
@@ -2129,8 +2121,10 @@ VkResult VKAPI_CALL queue_submit(VkQueue queue, std::uint32_t count, const VkSub
 }
 VkResult VKAPI_CALL queue_submit2(VkQueue queue, std::uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
   if (!facade_dispatch) guest_submitting_layouts(count, submits);
+  // The dispatcher's issue of facade work was filtered when the game submitted
+  // it; filtering again would see that signal as a repeat and drop it.
   BinarySignalStorage filtered;
-  submits = filter_binary_signals(queue, count, submits, filtered);
+  if (!facade_dispatch) submits = filter_binary_signals(queue, count, submits, filtered);
   if (auto facade = queue_facade(queue)) {
     stall_watch::guest_submit(sync_trace::handle(queue), sync_trace::handle(fence), true);
     return facade->deferred->submit2(facade->deferred_index, count, submits, fence);

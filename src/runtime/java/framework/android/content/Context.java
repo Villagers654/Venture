@@ -19,7 +19,7 @@ public class Context {
                              CONNECTIVITY_SERVICE = "connectivity",
                              TELEPHONY_SERVICE = "phone", CLIPBOARD_SERVICE = "clipboard",
                              BATTERY_SERVICE = "batterymanager", DISPLAY_SERVICE = "display";
-  public static final String LOCATION_SERVICE = "location", BLUETOOTH_SERVICE = "bluetooth", SHORTCUT_SERVICE = "shortcut";
+  public static final String LOCATION_SERVICE = "location", BLUETOOTH_SERVICE = "bluetooth", SHORTCUT_SERVICE = "shortcut", ACCOUNT_SERVICE = "account";
   public static final String SENSOR_SERVICE = "sensor", LAYOUT_INFLATER_SERVICE = "layout_inflater",
       UI_MODE_SERVICE = "uimode", CAMERA_SERVICE = "camera";
   public static final String MEDIA_ROUTER_SERVICE = "media_router", INPUT_SERVICE = "input";
@@ -309,6 +309,7 @@ public class Context {
       case USB_SERVICE -> new android.hardware.usb.UsbManager(this);
       case MIDI_SERVICE -> new android.media.midi.MidiManager();
       case SHORTCUT_SERVICE -> new android.content.pm.ShortcutManager(this);
+      case ACCOUNT_SERVICE -> new android.accounts.AccountManager(this);
       default -> null;
     });
   }
@@ -354,6 +355,7 @@ public class Context {
       java.util.Map.entry(android.hardware.usb.UsbManager.class, USB_SERVICE),
       java.util.Map.entry(android.media.midi.MidiManager.class, MIDI_SERVICE),
       java.util.Map.entry(android.content.pm.ShortcutManager.class, SHORTCUT_SERVICE),
+      java.util.Map.entry(android.accounts.AccountManager.class, ACCOUNT_SERVICE),
       java.util.Map.entry(android.hardware.fingerprint.FingerprintManager.class, FINGERPRINT_SERVICE));
   public String getSystemServiceName(Class<?> serviceClass) {
     return SERVICE_NAMES.get(serviceClass);

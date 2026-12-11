@@ -51,9 +51,6 @@ bool auth_navigation_allowed(std::string_view url) {
         return true;
   return false;
 }
-bool auth_frame_allowed(std::string_view url) {
-  return url == "about:blank" || url == "about:srcdoc" || plain_https(url).has_value();
-}
 std::string validate_callback(std::string_view url,
                               std::string_view challenge) {
   if (!is_callback(url) || challenge.empty() || url.size() > 3 * 1024 * 1024 ||

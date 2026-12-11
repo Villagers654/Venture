@@ -541,6 +541,20 @@ TEST_CASE("production framework JNI owns real NativeWindow references") {
   REQUIRE(statfs);
   CHECK(env->CallLongMethod(statfs, env->GetMethodID(statfs_class, "getTotalBytes", "()J")) > 0);
   for (jobject ref : std::initializer_list<jobject>{statfs, files_text, reflected, statfs_class}) env->DeleteLocalRef(ref);
+  // AndroidJavaObject finds File.getAbsolutePath by reflection too. Ultimate
+  // Swing Golf builds its save folder from that and stops initializing on a
+  // Windows drive path.
+  auto reflected_path = env->ToReflectedMethod(file_class, reinterpret_cast<jmethodID>(path_method), JNI_FALSE);
+  REQUIRE(reflected_path);
+  auto reflected_mid = thread.call(table[7], {jni, h2g(reflected_path)});
+  REQUIRE(reflected_mid);
+  auto reflected_text = g2h<_jstring>(thread.call(table[36], {jni, h2g(file), reflected_mid, 0}));
+  REQUIRE_FALSE(env->ExceptionCheck());
+  REQUIRE(reflected_text);
+  const auto* reflected_guest = env->GetStringUTFChars(reflected_text, nullptr);
+  CHECK(std::string(reflected_guest) == config.guest_data_dir() + "/files/example");
+  env->ReleaseStringUTFChars(reflected_text, reflected_guest);
+  for (jobject ref : std::initializer_list<jobject>{reflected_text, reflected_path}) env->DeleteLocalRef(ref);
   // GetStringUTFChars of null (ART aborts) returns null and logs its caller.
   CHECK(thread.call(table[169], {jni, 0, 0}) == 0);
   REQUIRE_FALSE(env->ExceptionCheck());

@@ -519,8 +519,8 @@ msgid "Wait for this game's downloads to finish, then play again."
 msgstr "Attendez la fin des téléchargements de ce jeu, puis relancez-le."
 
 #: src/launcher/core.cpp:2352
-msgid "Steam started Venture and would close it on quitting, before Venture could add the games. Quit Steam yourself (or switch to Desktop Mode) and start Venture from the desktop to add them."
-msgstr "Steam a démarré Venture et le fermerait en quittant, avant que Venture puisse ajouter les jeux. Quittez Steam vous-même (ou passez en mode Bureau) et démarrez Venture depuis le bureau pour les ajouter."
+msgid "Steam started Venture and would close it before the games were added. Quit Steam (or switch to Desktop Mode), then start Venture from the desktop."
+msgstr "Steam a lancé Venture et le fermerait avant l'ajout des jeux. Quittez Steam (ou passez en mode Bureau), puis lancez Venture depuis le bureau."
 
 #: src/launcher/core.cpp:2371
 msgid "Verifying your Quest account..."
@@ -585,8 +585,8 @@ msgstr "Il a affiché le message « {0} » puis s'est fermé."
 #. Why a game closed, on its card in the library. {0} is an OpenXR layer's name (such as XR_APILAYER_FREDEMMOTT_d3d11_metrics), {1} the folder of its files, which names the program.
 #: src/launcher/core.cpp:2625
 #, python-brace-format
-msgid "It crashed inside the OpenXR layer {0}, which another program installed on this PC (its files are in {1}). Venture cannot fix a crash inside another program's layer: update or uninstall that program, then start the game again."
-msgstr "Il a planté dans la couche OpenXR {0}, qu'un autre programme a installée sur ce PC (ses fichiers sont dans {1}). Venture ne peut pas corriger un plantage dans la couche d'un autre programme : mettez à jour ou désinstallez ce programme, puis relancez le jeu."
+msgid "It crashed inside the OpenXR layer {0}, installed by another program (files in {1}). Update or uninstall that program, then try again."
+msgstr "Le jeu a planté dans la couche OpenXR {0}, installée par un autre programme (fichiers dans {1}). Mettez à jour ou désinstallez ce programme, puis réessayez."
 
 #. {0} is the game's name. "Import save data" is the item in the game's menu.
 #: src/launcher/core.cpp:2631
@@ -1288,8 +1288,8 @@ msgid "Restore original APK"
 msgstr "Rétablir l'APK d'origine"
 
 #: src/launcher/ui/views.cpp:1651
-msgid "Mod packages (.qmod), a patched APK of this version, or files your mods take. Dropping them on this window works too. Changes apply at the next launch."
-msgstr "Des paquets de mods (.qmod), un APK modifié de cette version ou des fichiers que vos mods prennent en charge. Vous pouvez aussi les déposer sur cette fenêtre. Les changements s'appliquent au prochain lancement."
+msgid "Mod packages (.qmod), a patched APK of this version, or files your mods use. You can also drop them here. Changes apply at the next launch."
+msgstr "Paquets de mods (.qmod), un APK modifié de cette version ou les fichiers de vos mods. Vous pouvez aussi les déposer ici. Les changements s'appliquent au prochain lancement."
 
 #: src/launcher/ui/views.cpp:1657
 msgid "None: the APK is not patched"
@@ -1610,8 +1610,8 @@ msgstr "Runtime VR"
 
 #. Settings > VR runtime, under the row's name.
 #: src/launcher/ui/views.cpp:2345
-msgid "The OpenXR runtime games run on. Choose the one your headset uses when another is active, such as SteamVR for a Steam Frame while Virtual Desktop is the active runtime."
-msgstr "Le runtime OpenXR sur lequel tournent les jeux. Choisissez celui de votre casque quand un autre est actif, par exemple SteamVR pour un Steam Frame alors que Virtual Desktop est le runtime actif."
+msgid "The OpenXR runtime games run on. Pick your headset's runtime when another is active, such as SteamVR for a Steam Frame while Virtual Desktop is active."
+msgstr "Le runtime OpenXR des jeux. Choisissez celui de votre casque quand un autre est actif, par exemple SteamVR pour un Steam Frame quand Virtual Desktop est actif."
 
 #. Choices for "Passthrough (mixed reality)": Color key shows a chosen color as see-through.
 #. Choices for "Compress textures".
@@ -1941,8 +1941,8 @@ msgid "Match game resolution"
 msgstr "Adapter la résolution du jeu"
 
 #: src/launcher/ui/views.cpp:2894
-msgid "Many Quest games render larger than the size they are asked for. Automatic learns how much and asks for less, so they render at the resolution above instead of wasting GPU time."
-msgstr "Beaucoup de jeux Quest font leur rendu plus grand que la taille demandée. Automatique apprend de combien et demande moins, pour qu'ils rendent à la résolution ci-dessus au lieu de gaspiller du temps GPU."
+msgid "Many Quest games render larger than asked. Automatic learns by how much and asks for less, saving GPU time."
+msgstr "Beaucoup de jeux Quest affichent plus grand que demandé. Automatique apprend de combien et demande moins, ce qui économise du temps GPU."
 
 #. Settings row: texture filtering that keeps textures sharp at a distance.
 #: src/launcher/ui/views.cpp:2904
@@ -2083,8 +2083,8 @@ msgid "GPU bounds checks"
 msgstr "Contrôle des limites GPU"
 
 #: src/launcher/ui/views.cpp:3177
-msgid "Stops a game's out-of-range GPU reads, which crash PC graphics drivers. Off can fix effects that look wrong in some games, but the game may crash."
-msgstr "Bloque les lectures GPU hors limites d'un jeu, qui font planter les pilotes graphiques des PC. Désactivé peut corriger des effets qui s'affichent mal dans certains jeux, mais le jeu risque de planter."
+msgid "Stops out-of-range GPU reads, which crash PC graphics drivers. Off can fix effects that look wrong, but the game may crash."
+msgstr "Bloque les lectures GPU hors limites, qui font planter les pilotes graphiques du PC. Désactivé peut corriger des effets incorrects, mais le jeu peut planter."
 
 #: src/launcher/ui/views.cpp:3179
 #: src/launcher/ui/views.cpp:3184
@@ -2127,8 +2127,8 @@ msgid "Read pass inputs as images"
 msgstr "Lire les entrées de passe comme des images"
 
 #: src/launcher/ui/views.cpp:3197
-msgid "Reads render pass inputs as ordinary images, one layer per eye. Automatic turns it on for AMD graphics cards, whose driver otherwise shows the left eye's picture in the right eye."
-msgstr "Lit les entrées des passes de rendu comme des images ordinaires, une couche par œil. Automatique l'active pour les cartes graphiques AMD, dont le pilote affiche sinon l'image de l'œil gauche dans l'œil droit."
+msgid "Reads render pass inputs as plain images, one layer per eye. Automatic turns it on for AMD GPUs, which otherwise show the left eye in the right eye."
+msgstr "Lit les entrées de passe de rendu comme des images ordinaires, une couche par œil. Automatique l'active pour les GPU AMD, qui sinon montrent l'œil gauche dans l'œil droit."
 
 #: src/launcher/ui/views.cpp:3199
 msgid "Default (Automatic)"
@@ -2140,8 +2140,8 @@ msgid "Foveation support"
 msgstr "Prise en charge de la fovéation"
 
 #: src/launcher/ui/views.cpp:3202
-msgid "Offers games the Quest's foveated rendering interface: a game that asks for a level sets how strongly Venture foveates it. Off can help a game that shows nothing or flickers."
-msgstr "Propose aux jeux l'interface de rendu fovéal du Quest : un jeu qui demande un niveau règle l'intensité de la fovéation de Venture. Désactivé peut aider un jeu qui n'affiche rien ou scintille."
+msgid "Offers games the Quest's foveated rendering interface. A game's chosen level sets the strength. Off can help a game that shows nothing or flickers."
+msgstr "Offre aux jeux l'interface de rendu fovéal du Quest. Le niveau choisi par le jeu fixe l'intensité. Désactivé peut aider un jeu qui n'affiche rien ou scintille."
 
 #: src/launcher/ui/views.cpp:3229
 #: src/launcher/ui/views.cpp:4719
@@ -2548,8 +2548,8 @@ msgstr "Ses fichiers sont supprimés de ce PC. Les sauvegardes sont conservées,
 
 #. Uninstall dialog where each game is the headset's own app: Venture removes only its copy.
 #: src/launcher/ui/views.cpp:4171
-msgid "Venture's copy of its files is removed. The game stays installed on this headset, with its saves, until you uninstall it in the headset's app settings."
-msgstr "La copie de ses fichiers dans Venture est supprimée. Le jeu reste installé sur ce casque, avec ses sauvegardes, jusqu'à ce que vous le désinstalliez dans les paramètres des applications du casque."
+msgid "Venture's copy is removed. The game and its saves stay on this headset until you uninstall it there."
+msgstr "La copie de Venture est supprimée. Le jeu et ses sauvegardes restent sur ce casque jusqu'à ce que vous l'y désinstalliez."
 
 #. The Android 2D component downloading, before a 2D app starts.
 #: src/launcher/ui/views.cpp:4218
@@ -2604,12 +2604,12 @@ msgstr "SteamVR n'est pas visible pour le Flatpak"
 
 #: src/launcher/ui/views.cpp:4313
 #, python-brace-format
-msgid "SteamVR is your OpenXR runtime, but its folder {0} is not visible in the Flatpak sandbox, so games will not start. Give Venture read access with this command in a terminal, then start Venture again:"
-msgstr "SteamVR est votre runtime OpenXR, mais son dossier {0} n'est pas visible dans le bac à sable du Flatpak : les jeux ne démarreront pas. Donnez à Venture l'accès en lecture avec cette commande dans un terminal, puis relancez Venture :"
+msgid "SteamVR's folder {0} is hidden from the Flatpak sandbox, so games won't start. Run this command in a terminal, then restart Venture:"
+msgstr "Le dossier de SteamVR {0} est caché au bac à sable Flatpak, donc les jeux ne démarrent pas. Lancez cette commande dans un terminal, puis redémarrez Venture :"
 
 #: src/launcher/ui/views.cpp:4318
-msgid "SteamVR is your OpenXR runtime, but its files are not visible in the Flatpak sandbox, so games will not start. Use the Venture AppImage, tarball or your distribution's package with SteamVR."
-msgstr "SteamVR est votre runtime OpenXR, mais ses fichiers ne sont pas visibles dans le bac à sable du Flatpak : les jeux ne démarreront pas. Utilisez l'AppImage, l'archive tar ou le paquet de votre distribution de Venture avec SteamVR."
+msgid "SteamVR's files are hidden from the Flatpak sandbox, so games won't start. Use the AppImage, tarball or your distribution's package instead."
+msgstr "Les fichiers de SteamVR sont cachés au bac à sable Flatpak, donc les jeux ne démarrent pas. Utilisez plutôt l'AppImage, l'archive ou le paquet de votre distribution."
 
 #. Button in the SteamVR and Flatpak dialog: copies the flatpak override command.
 #: src/launcher/ui/views.cpp:4322
@@ -2647,8 +2647,8 @@ msgid "Send this game's saves to the headset?"
 msgstr "Envoyer les sauvegardes de ce jeu au casque ?"
 
 #: src/launcher/ui/views.cpp:4365
-msgid "This closes the game on the headset and replaces its saves with Venture's copy. The headset's current saves are backed up on this computer first."
-msgstr "Cela ferme le jeu sur le casque et remplace ses sauvegardes par la copie de Venture. Les sauvegardes actuelles du casque sont d'abord copiées sur cet ordinateur."
+msgid "This closes the game on the headset and replaces its saves with Venture's copy. The current saves are backed up here first."
+msgstr "Le jeu est fermé sur le casque et ses sauvegardes sont remplacées par la copie de Venture. Les sauvegardes actuelles sont d'abord copiées ici."
 
 #: src/launcher/ui/views.cpp:4367
 msgid "Send to headset"
@@ -2722,8 +2722,8 @@ msgstr "Vous avez la version {0}. "
 
 #. Update dialog on a headset when Stable offers a release older than the installed pre-release.
 #: src/launcher/ui/views.cpp:4618
-msgid "Android doesn't install an older version over a newer one. To go back, uninstall Venture, then install this version from the release page. Uninstalling removes the data Android keeps for Venture."
-msgstr "Android n'installe pas une version plus ancienne par-dessus une plus récente. Pour revenir en arrière, désinstallez Venture, puis installez cette version depuis la page de publication. La désinstallation supprime les données qu'Android conserve pour Venture."
+msgid "Android won't install an older version over a newer one. Uninstall Venture (this deletes its data), then install this version."
+msgstr "Android n'installe pas une version plus ancienne par-dessus une plus récente. Désinstallez Venture (ses données seront supprimées), puis installez cette version."
 
 #: src/launcher/ui/views.cpp:4622
 msgid "Download it from the release page."
@@ -2785,8 +2785,8 @@ msgstr "Passer aux mises à jour expérimentales ?"
 
 #. Message of the Switch to experimental updates? dialog.
 #: src/launcher/ui/views.cpp:4687
-msgid "Pre-releases bring new features first and may have bugs. Venture will offer the newest pre-release. You can switch back to Stable any time, and Venture then offers the latest stable release."
-msgstr "Les préversions apportent les nouveautés en premier et peuvent contenir des bugs. Venture proposera la préversion la plus récente. Vous pouvez revenir à Stable à tout moment : Venture propose alors la dernière version stable."
+msgid "Pre-releases get new features first and may have bugs. You can switch back to Stable any time."
+msgstr "Les préversions reçoivent les nouveautés en premier et peuvent avoir des bugs. Vous pouvez revenir à Stable à tout moment."
 
 #. Main button of the Switch to experimental updates? dialog.
 #: src/launcher/ui/views.cpp:4692
@@ -3449,3 +3449,93 @@ msgstr "Installation…"
 
 msgid "Uploading…"
 msgstr "Envoi…"
+
+msgid "Trigger"
+msgstr "Gâchette"
+
+msgid "Touchpad"
+msgstr "Pavé tactile"
+
+msgid "Touchpad click"
+msgstr "Clic du pavé tactile"
+
+msgid "Back"
+msgstr "Retour"
+
+msgid "Touchpad touch"
+msgstr "Pavé tactile touché"
+
+msgid "Touchpad up"
+msgstr "Pavé tactile haut"
+
+msgid "Touchpad down"
+msgstr "Pavé tactile bas"
+
+msgid "Touchpad left"
+msgstr "Pavé tactile gauche"
+
+msgid "Touchpad right"
+msgstr "Pavé tactile droite"
+
+msgid "Gear VR games see one controller, the last one you pressed."
+msgstr "Les jeux Gear VR voient une seule manette, la dernière utilisée."
+
+msgid "TOUCHPAD"
+msgstr "PAVÉ TACTILE"
+
+msgid "Invert touchpad left/right"
+msgstr "Inverser le pavé tactile gauche/droite"
+
+msgid "Invert touchpad up/down"
+msgstr "Inverser le pavé tactile haut/bas"
+
+msgid "Touchpad and trigger"
+msgstr "Pavé tactile et gâchette"
+
+msgid "Quest games"
+msgstr "Jeux Quest"
+
+msgid "Gear VR games"
+msgstr "Jeux Gear VR"
+
+msgid "Emulated headset"
+msgstr "Casque émulé"
+
+msgid "Controllers"
+msgstr "Manettes"
+
+msgid "Meta store headset"
+msgstr "Casque annoncé à la boutique Meta"
+
+msgid "Game data"
+msgstr "Données du jeu"
+
+msgid "Storage"
+msgstr "Stockage"
+
+msgid "Folders"
+msgstr "Dossiers"
+
+msgid "Mods folder"
+msgstr "Dossier Mods"
+
+msgid "Added {0}."
+msgstr "{0} ajouté."
+
+msgid "Mod packages, patched APKs and mod files. You can also drop them here."
+msgstr "Paquets de mods, APK patchés et fichiers de mods. Vous pouvez aussi les déposer ici."
+
+msgid "Puts back the unpatched APK. Saves stay."
+msgstr "Remet l'APK non patché. Les sauvegardes restent."
+
+msgid "Patch it with QuestPatcher or ModsBeforeFriday, then drop the APK here."
+msgstr "Patchez-le avec QuestPatcher ou ModsBeforeFriday, puis déposez l'APK ici."
+
+msgid "The original isn't kept: Restore downloads it again."
+msgstr "L'original n'est pas conservé : Rétablir le télécharge à nouveau."
+
+msgid "The original isn't kept: reinstall the game to get it back."
+msgstr "L'original n'est pas conservé : réinstallez le jeu pour le récupérer."
+
+msgid "Downloads the store's file again."
+msgstr "Télécharge à nouveau le fichier de la boutique."

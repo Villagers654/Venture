@@ -1,3 +1,4 @@
+#include <map>
 #include "common/library/library.h"
 #include "common/paths.h"
 #include "common/environment.h"
@@ -90,6 +91,43 @@ TEST_CASE("Controls are saved globally and per game, and the old menu setting mi
   // A settings file that has controls ignores a stale menuButton.
   paths::atomic_write(profile.root / "settings.json", Json{{"menuButton", 1}, {"controls", Json::object()}}.dump());
   CHECK(library::Settings::load(profile.root).controls.empty());
+}
+TEST_CASE("Gear VR controls and the emulated headset are saved globally and per game") {
+  Profile profile;
+  auto settings = library::Settings::load(profile.root);
+  settings.gear_controls["/interaction_profiles/valve/index_controller"].rows[0][0] = controls::Inputs{"/input/a/click"};
+  settings.game_gear_controls["1234"]["/interaction_profiles/htc/vive_controller"].rows[0][0] = controls::Inputs{"/input/menu/click"};
+  settings.emulated = {"quest2", "touch"};
+  settings.game_emulated["1234"] = {"questpro", ""};
+  settings.game_emulated["5678"] = {"nope", "touch_pro"};
+  settings.save(profile.root);
+  const auto loaded = library::Settings::load(profile.root);
+  CHECK(loaded.gear_controls == settings.gear_controls);
+  CHECK(loaded.game_gear_controls == settings.game_gear_controls);
+  CHECK(&loaded.gear_controls_for("1234") == &loaded.game_gear_controls.at("1234"));
+  CHECK(&loaded.gear_controls_for("999") == &loaded.gear_controls);
+  // A game's own choice wins field by field; an unknown name is dropped.
+  CHECK(loaded.emulated_for("1234") == library::Settings::Emulated{"questpro", "touch"});
+  CHECK(loaded.emulated_for("5678") == library::Settings::Emulated{"quest2", "touch_pro"});
+  CHECK(loaded.emulated_for("999") == library::Settings::Emulated{"quest2", "touch"});
+  std::map<std::string, std::string> env;
+  for (const auto &[key, value] : library::launch_environment(loaded, "1234")) env[key] = value;
+  CHECK(env["VENTURE_HEADSET"] == "questpro");
+  CHECK(env["VENTURE_CONTROLLER"] == "touch");
+  CHECK(env.contains("VENTURE_GEAR_VR_CONTROLS"));
+}
+TEST_CASE("The headset the Meta store is told is Quest 3 unless chosen, and loading settings applies it") {
+  Profile profile;
+  auto settings = library::Settings::load(profile.root);
+  CHECK(settings.store_headset.empty());
+  CHECK(meta::store_headset() == "EUREKA");
+  settings.store_headset = "PANTHER";
+  settings.save(profile.root);
+  CHECK(library::Settings::load(profile.root).store_headset == "PANTHER");
+  CHECK(meta::store_headset() == "PANTHER");
+  paths::atomic_write(profile.root / "settings.json", Json{{"storeHeadset", "VISOR"}}.dump());
+  CHECK(library::Settings::load(profile.root).store_headset.empty());
+  CHECK(meta::store_headset() == "EUREKA");
 }
 TEST_CASE("Color key passthrough is off unless chosen and keeps a valid key color") {
   Profile profile;

@@ -270,9 +270,10 @@ int Extractor::open(Input input) {
   auto& a=s.api();
   // The source's identity for logs and the AV harness: SHA-256 of the whole source, or for one over
   // 512 MiB (a long movie inside an OBB: Bulletstorm VR) of its size and first and last 4 MiB, so
-  // opening it does not read it all. Android plays sources of any size.
+  // opening it does not read it all. Android plays sources of any size. An app's streamed source
+  // (4XVR's network shares) is always sampled: Android reads only what the extractor needs.
   constexpr std::int64_t whole_limit=512LL*1024*1024, sample=4LL*1024*1024;
-  const bool sampled=s.input.length>whole_limit;
+  const bool sampled=s.input.length>whole_limit || s.input.streamed;
   auto sha=a.av_sha_alloc();if(!sha)return unsupported;
   a.av_sha_init(sha,256);
   if(sampled) {
@@ -291,7 +292,7 @@ int Extractor::open(Input input) {
     }
     return true;
   };
-  if(!(sampled ? hash_range(0,sample) && hash_range(s.input.length-sample,s.input.length)
+  if(!(sampled ? hash_range(0,std::min(sample,s.input.length)) && hash_range(std::max<std::int64_t>(0,s.input.length-sample),s.input.length)
                : hash_range(0,s.input.length))) {a.av_free(sha);return unsupported;}
   std::array<std::uint8_t,32> digest{};a.av_sha_final(sha,digest.data());a.av_free(sha);
   const char* hex="0123456789abcdef";
@@ -329,6 +330,7 @@ int Extractor::open(Input input) {
     else if(p->codec_id==AV_CODEC_ID_OPUS) track.mime="audio/opus";
     else if(p->codec_id==AV_CODEC_ID_AC3) track.mime="audio/ac3";
     else if(p->codec_id==AV_CODEC_ID_EAC3) track.mime="audio/eac3";
+    else if(p->codec_id==AV_CODEC_ID_FLAC) track.mime="audio/flac";
     else track.mime="application/octet-stream";
     track.rate=p->sample_rate;track.channels=p->ch_layout.nb_channels;
     if(p->width<0 || p->height<0 || p->width>16384 || p->height>16384){s.close();return unsupported;}
@@ -429,6 +431,7 @@ AVCodecID codec_id(std::string_view mime) {
   if(mime=="audio/opus")return AV_CODEC_ID_OPUS;
   if(mime=="audio/ac3")return AV_CODEC_ID_AC3;
   if(mime=="audio/eac3")return AV_CODEC_ID_EAC3;
+  if(mime=="audio/flac")return AV_CODEC_ID_FLAC;
   return AV_CODEC_ID_NONE;
 }
 }
@@ -679,12 +682,37 @@ int Decoder::Impl::convert(AVFrame* f,VideoFrame* out,int output_width,int outpu
      f->width>8192 || f->height>8192)return unsupported;
   auto width=output_width>1 && output_width<=8192?output_width:f->width;
   auto height=output_height>1 && output_height<=8192?output_height:f->height;
+  // NV12 buffers (ByteBuffer codecs) keep the picture's size. 8-bit 4:2:0 in
+  // limited range moves plane by plane; threaded swscale left the last chroma
+  // row of each slice unwritten in NV12 output (green lines, #197).
+  if(nv12 && width==f->width && height==f->height && f->color_range!=AVCOL_RANGE_JPEG &&
+     (f->format==AV_PIX_FMT_NV12 || f->format==AV_PIX_FMT_YUV420P)) {
+    const auto pitch=nv12_extent(width),rows_out=nv12_extent(height);
+    out->width=width;out->height=height;
+    out->time_us=f->best_effort_timestamp==AV_NOPTS_VALUE?0:f->best_effort_timestamp;
+    out->rgba.resize(std::size_t(pitch)*rows_out*3/2);
+    auto* y=out->rgba.data();auto* uv=y+std::size_t(pitch)*rows_out;
+    for(int row=0;row<height;++row)std::memcpy(y+std::size_t(row)*pitch,f->data[0]+std::ptrdiff_t(row)*f->linesize[0],width);
+    if(rows_out>height)std::memcpy(y+std::size_t(height)*pitch,y+std::size_t(height-1)*pitch,pitch);
+    const int chroma_width=(width+1)/2,chroma_rows=(height+1)/2;
+    for(int row=0;row<chroma_rows;++row) {
+      auto* dst=uv+std::size_t(row)*pitch;
+      if(f->format==AV_PIX_FMT_NV12) {
+        std::memcpy(dst,f->data[1]+std::ptrdiff_t(row)*f->linesize[1],std::size_t(chroma_width)*2);
+      } else {
+        const auto* u=f->data[1]+std::ptrdiff_t(row)*f->linesize[1];const auto* v=f->data[2]+std::ptrdiff_t(row)*f->linesize[2];
+        for(int x=0;x<chroma_width;++x){dst[2*x]=u[x];dst[2*x+1]=v[x];}
+      }
+    }
+    conversion_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-conversion_begin).count();
+    return 1;
+  }
   // Frame-based swscale converts slices on its own threads. The signaling
   // keeps the earlier contract: BT.709 and BT.2020 as tagged, otherwise
   // BT.601; limited range unless tagged full; no gamut or transfer change.
   if(!scale) {
     scale=a.sws_alloc_context();if(!scale)return unsupported;
-    scale->flags=SWS_BILINEAR;scale->threads=conversion_threads();
+    scale->flags=SWS_BILINEAR;scale->threads=nv12?1:conversion_threads();
   }
   if(!converted)converted=a.av_frame_alloc();if(!converted)return unsupported;
   a.av_frame_unref(converted);

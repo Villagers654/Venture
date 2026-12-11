@@ -199,6 +199,8 @@ Backend::Backend() {
   timing_enabled_ = av::enabled();
   const auto* pc = venture::environment::getenv("VENTURE_PC_AUDIO");
   pc_enabled_ = pc && pc_audio_enabled(pc);
+  if (const auto* mic = venture::environment::getenv("VENTURE_MICROPHONE"); mic && std::string_view(mic) != "default")
+    microphone_ = mic;
 }
 static_assert(std::atomic<Stream*>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
@@ -997,6 +999,13 @@ void Backend::set_headset_endpoints(std::string runtime, HeadsetSource source) {
   request_route_check();
 }
 void Backend::request_route_check() { route_check_.store(true); }
+void Backend::set_microphone(std::string microphone) {
+  {
+    std::lock_guard lock(headset_lock_);
+    microphone_ = microphone == "default" ? std::string() : std::move(microphone);
+  }
+  request_route_check();
+}
 Backend::Route Backend::route(Direction direction) {
   std::lock_guard lock(device_lock_);
   auto value = routes_[std::size_t(direction)].route;
@@ -1005,12 +1014,19 @@ Backend::Route Backend::route(Direction direction) {
 }
 std::string Backend::headset_answer(Direction direction, std::string& runtime, bool& sourced) {
   HeadsetSource source;
+  std::string microphone;
   {
     std::lock_guard lock(headset_lock_);
     source = headset_source_;
     runtime = headset_runtime_;
+    microphone = microphone_;
   }
   sourced = static_cast<bool>(source);
+  if (direction == Direction::input && microphone != "headset") {
+    runtime = "The Microphone setting";
+    sourced = !microphone.empty();
+    return microphone;
+  }
   try {
     return source ? source(direction) : std::string();
   } catch (...) {
@@ -1026,8 +1042,12 @@ bool Backend::headset_endpoint(Direction direction, std::string& named, std::str
     std::lock_guard lock(headset_lock_);
     runtime = headset_runtime_;
   }
+  const bool by_name = microphone_by_name(direction);
+  if (by_name) runtime = "The Microphone setting";
   if (!sourced) {
-    reason = runtime.empty() ? "no XR runtime names a headset endpoint" : runtime;
+    reason = by_name ? "the Microphone setting is the system default"
+             : runtime.empty()             ? "no XR runtime names a headset endpoint"
+                                           : runtime;
     return false;
   }
   if (named.empty()) {
@@ -1043,7 +1063,7 @@ bool Backend::headset_endpoint(Direction direction, std::string& named, std::str
   const bool out = direction == Direction::output;
   auto* list = out ? outputs : inputs;
   for (ma_uint32 i = 0, count = out ? output_count : input_count; i < count; ++i)
-    if (endpoint_named(context_.backend, list[i], named)) {
+    if (by_name ? named == list[i].name : endpoint_named(context_.backend, list[i], named)) {
       id = list[i].id;
       name = list[i].name;
       reason = std::format("{} names it", runtime);

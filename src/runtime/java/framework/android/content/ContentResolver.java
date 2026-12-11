@@ -65,6 +65,18 @@ public class ContentResolver {
     if (!"content".equals(uri.getScheme()) || uri.getAuthority() == null) return null;
     return com.venture.runtime.RuntimeEnvironment.get().contentProviders.get(uri.getAuthority());
   }
+  /** A client for an in-process provider; null when no provider serves the authority, as on Android. */
+  public final ContentProviderClient acquireContentProviderClient(String name) {
+    java.util.Objects.requireNonNull(name, "name");
+    var provider = com.venture.runtime.RuntimeEnvironment.get().contentProviders.get(name);
+    return provider == null ? null : new ContentProviderClient(provider, name);
+  }
+  public final ContentProviderClient acquireContentProviderClient(android.net.Uri uri) {
+    var provider = provider(uri);
+    return provider == null ? null : new ContentProviderClient(provider, uri.getAuthority());
+  }
+  public final ContentProviderClient acquireUnstableContentProviderClient(String name) { return acquireContentProviderClient(name); }
+  public final ContentProviderClient acquireUnstableContentProviderClient(android.net.Uri uri) { return acquireContentProviderClient(uri); }
   /** Writes to an in-process provider; Android fails an unknown authority with IllegalArgumentException. */
   private static ContentProvider writable(android.net.Uri uri) {
     var provider = provider(uri);

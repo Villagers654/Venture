@@ -292,6 +292,14 @@ const char* ttyname_fn(int fd) {
   return nullptr;
 }
 const char* login_fn() { return "u0_a125"; }
+// bionic (API 28): the getlogin() name, or ERANGE when it does not fit. libsmb2's context setup calls it.
+int login_r_fn(char* p, std::uint64_t n) {
+  constexpr char name[] = "u0_a125";
+  if (!p) return err::einval;
+  if (n < sizeof(name)) return err::erange;
+  std::memcpy(p, name, sizeof(name));
+  return 0;
+}
 int hostname_fn(char* p, std::uint64_t n) {
   constexpr char name[] = "localhost";
   if (n < sizeof(name)) return failure(err::enametoolong);
@@ -578,6 +586,7 @@ void register_process(HleLibrary& lib) {
   B("isatty", isatty_fn);
   B("ttyname", ttyname_fn);
   B("getlogin", login_fn);
+  B("getlogin_r", login_r_fn);
   B("gethostname", hostname_fn);
   B("setsid", setsid_fn);
   B("setpgid", setpgid_fn);

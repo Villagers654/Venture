@@ -135,6 +135,12 @@ void configure_game(const std::filesystem::path& install,
   if (!mz_zip_reader_extract_to_mem(&zip, index, manifest.data(), manifest.size(), 0))
     throw std::runtime_error("cannot read APK manifest");
   config.device_identity = &select_device_identity(manifest_supported_devices(manifest));
+  // The headset the player chose for this game, over Horizon's compatibility mode.
+  bool chosen = false;
+  if (const char* headset = environment::getenv("VENTURE_HEADSET"); headset && *headset) {
+    if (const auto* named = named_device_identity(headset)) config.device_identity = named, chosen = true;
+    else log::warn("launch", "Unknown VENTURE_HEADSET {}; ignored", headset);
+  }
   const auto started_activity = launch_payload::activity(launch_payload::peek());
   config.starts_on_panel = config.has_code && manifest_launches_2d(manifest, started_activity);
   if (const char* forced = environment::getenv("VENTURE_ANDROID_2D"); forced && *forced)
@@ -154,7 +160,8 @@ void configure_game(const std::filesystem::path& install,
                                              layoutlib_component::needs_2d(paths::data_dir(), config.package));
   log::info("launch", "Guest device identity: {} ({}){}", config.device_identity->model,
             config.device_identity->device,
-            config.device_identity == &native_device_identity() ? "" : " via Horizon compatibility mode");
+            chosen ? " (player's choice)"
+            : config.device_identity == &native_device_identity() ? "" : " via Horizon compatibility mode");
   auto base = paths::data_dir();
   config.passthrough = environment::passthrough_enabled();
   config.passthrough_key = environment::passthrough_color_key();

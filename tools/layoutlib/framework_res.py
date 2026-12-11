@@ -52,6 +52,13 @@ AOSP_VALUES = {
 }
 # The platform's staged public IDs are its own API level's; layoutlib's replace them.
 SKIPPED_SOURCES = {"public-staging.xml"}
+# Android's default wallpapers (7.3 MB of photographs) are read only by the
+# system's wallpaper service, which Venture lacks; the resource keeps its ID as
+# a transparent placeholder.
+DROPPED_FILES = {"drawable/default_wallpaper"}
+# The panel draws at 240 dpi and virtual displays at their own density; every
+# drawable keeps only the variant closest to xhdpi, which scales down cleanly.
+DENSITY = "xhdpi"
 
 
 def defined_names(res):
@@ -60,7 +67,8 @@ def defined_names(res):
         kind = directory.name.split("-")[0]
         for path in sorted(directory.iterdir()):
             if kind != "values":
-                names.add(f"{kind}/{path.name.split('.')[0]}")
+                if f"{kind}/{path.name.split('.')[0]}" not in DROPPED_FILES:
+                    names.add(f"{kind}/{path.name.split('.')[0]}")
                 continue
             if path.name in SKIPPED_SOURCES or path.suffix != ".xml":
                 continue
@@ -148,6 +156,9 @@ def main():
         for member in archive.namelist():
             if member.removeprefix("values_").removesuffix(".arsc.flat") + ".xml" in SKIPPED_SOURCES:
                 continue
+            kind, _, file = member.partition("_")
+            if f"{kind.split('-')[0]}/{file.split('.')[0]}" in DROPPED_FILES:
+                continue
             archive.extract(member, inputs)
     for source in generated.iterdir():
         run([args.aapt2, "compile", "-o", inputs, source])
@@ -159,6 +170,7 @@ def main():
     temporary = args.out.with_suffix(".tmp")
     run([args.aapt2, "link", "-o", temporary, "--manifest", manifest, "-x", "--min-sdk-version", "36",
          "--stable-ids", work / "stable-ids.txt", "--no-auto-version", "--no-version-vectors",
+         "--preferred-density", DENSITY,
          "@" + str(work / "inputs.txt")])
     temporary.replace(args.out)
     print(f"{args.out.name}: {len(placeholders)} placeholders, {len(unfilled)} resources without a source")

@@ -197,6 +197,20 @@ bool texture_transform(const Matrix &m) {
     }
   return m.m[0][0] > 0 && m.m[1][1] > 0;
 }
+// A cylinder matrix that mirrors (negative determinant) shows its texture
+// upright on a Quest: Tales from the Galaxy's Edge's menus come with a
+// negative height scale, and drawn as given their text stood upside down.
+// The cylinder is symmetric about its local horizon, so dropping the mirror
+// along its axis keeps its place and size.
+Matrix unmirrored_cylinder(Matrix m) {
+  const auto &a = m.m;
+  const float det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+                    a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                    a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+  if (det < 0)
+    for (auto &v : m.m[1]) v = -v;
+  return m;
+}
 } // namespace
 // The host layers that show this layer exactly, or an error with dst.reason.
 static XrResult translate_native(const LayerHeader &header, const XrView *eyes, LayerImage image,
@@ -342,7 +356,7 @@ static XrResult translate_native(const LayerHeader &header, const XrView *eyes, 
       XrVector3f scale{};
       if (!texture_transform(t.texture_matrix))
         return unsupported("cylinder texture matrix is not a positive scale and offset");
-      auto r = layer_pose(t.tan_angles, head(src.head), layer.pose, scale);
+      auto r = layer_pose(unmirrored_cylinder(t.tan_angles), head(src.head), layer.pose, scale);
       if (XR_FAILED(r))
         return dst.reason = "cylinder matrix is not a rotation, translation and scale", r;
       if (!close(scale.x, scale.z))
@@ -544,7 +558,8 @@ static XrResult draw_layer(const LayerHeader &header, const XrView *eyes, LayerS
     for (int eye = 0; eye < 2 && XR_SUCCEEDED(r); ++eye) {
       const auto &t = src.textures[eye];
       if (!affine_texture(t.texture_matrix)) return XR_ERROR_VALIDATION_FAILURE;
-      r = prepare(eye, t.chain, t.index, t.rect, t.tan_angles, head, venture::xr::LayerShape::cylinder);
+      r = prepare(eye, t.chain, t.index, t.rect, unmirrored_cylinder(t.tan_angles), head,
+                  venture::xr::LayerShape::cylinder);
       if (XR_SUCCEEDED(r))
         texture(layer.eyes[eye].placement, t.texture_matrix, 1 / pi, 0.5f, up / (2 * std::tan(pi / 6)), 0.5f);
     }

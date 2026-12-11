@@ -5,7 +5,7 @@ Every signing request is a zip, so the project needs one artifact configuration,
 a zip whose .exe and .dll files are signed (docs/WINDOWS_SIGNING.md):
 
   pack-layout   zip the release layout's own programs (venture*.exe, venture*.dll);
-                third-party files (JRE, FFmpeg, ANGLE, WebView2) keep their own signatures or none
+                third-party files (JRE, FFmpeg, ANGLE) keep their own signatures or none
   unpack-layout put the signed programs back and update release-files.json
   pack-file     zip one file (the installer)
   unpack-file   put the signed file back

@@ -9,6 +9,7 @@
 
 #include "common/log.h"
 #include "core/libc_lifecycle.h"
+#include "core/linker.h"
 #include "core/process.h"
 #include "core/shutdown_trace.h"
 #include "core/guest_storage.h"
@@ -196,6 +197,7 @@ int sigrtmax() { return 64; }
 struct Destructor {
   GuestAddr function, arg, dso;
   bool no_arg = false;
+  Library* retained = nullptr;  // thread destructors: the DSO kept loaded until it runs
 };
 std::mutex exit_mutex;
 std::vector<Destructor> exit_handlers;
@@ -275,6 +277,10 @@ int cxa_thread_atexit_impl(GuestAddr f, GuestAddr arg, GuestAddr dso) {
   shutdown_trace::trace_destructor("__cxa_thread_atexit register", f, dso);
   try {
     thread_handlers().push_back({f, arg, dso});
+    // As bionic: the destructor's library stays loaded until the thread runs it,
+    // so dlclose before the thread exits (LiteRT's GPU accelerator in 4XVR)
+    // leaves its code mapped.
+    thread_handlers().back().retained = dso ? Linker::get().retain_thread_dtor(dso) : nullptr;
     return 0;
   } catch (const std::bad_alloc&) {
     set_error(err::kENOMEM);
@@ -361,6 +367,7 @@ void run_thread_destructors(GuestThread& t) {
     thread_handlers().pop_back();
     shutdown_trace::trace_destructor("thread exit invoke", d.function, d.dso);
     t.call(d.function, {d.arg});
+    if (d.retained) Linker::get().release_thread_dtor(d.retained);
   }
 }
 void run_exit_destructors(GuestThread& t) { finalize(t, 0); }

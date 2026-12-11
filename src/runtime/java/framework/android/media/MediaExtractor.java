@@ -5,6 +5,7 @@ public final class MediaExtractor {
   public static final int SEEK_TO_PREVIOUS_SYNC = 0, SEEK_TO_NEXT_SYNC = 1, SEEK_TO_CLOSEST_SYNC = 2;
   public static final int SAMPLE_FLAG_SYNC = 1, SAMPLE_FLAG_ENCRYPTED = 2, SAMPLE_FLAG_PARTIAL_FRAME = 4;
   private static native long nativeOpen(String path, java.io.FileDescriptor fd, long offset, long length);
+  private static native long nativeOpenSource(MediaDataSource source, long size);
   private static native String nativeTrack(long peer, int index, long[] values);
   private static native byte[] nativeConfig(long peer, int index);
   private static native long nativeControl(long peer, int operation, long value, int mode);
@@ -106,7 +107,25 @@ public final class MediaExtractor {
   public synchronized void release() { if (peer != 0) nativeRelease(peer); peer = 0; tracks = 0; }
   private java.io.FileInputStream copiedSource;
   public void setDataSource(MediaDataSource source) throws java.io.IOException {
-    var stream = MediaDataSourceCopy.open(java.util.Objects.requireNonNull(source));
+    java.util.Objects.requireNonNull(source);
+    // A source of known size is read on demand, as Android does: the
+    // extractor asks readAt for what it needs (headers, then samples).
+    long size = source.getSize();
+    if (size > 0) {
+      synchronized (this) {
+        if (peer != 0) { nativeRelease(peer); peer = 0; tracks = 0; }
+        long value;
+        try { value = nativeOpenSource(source, size); }
+        catch (UnsatisfiedLinkError missing) { throw new java.io.IOException("Host media backend unavailable", missing); }
+        if (value == 0) throw new java.io.IOException("Failed to instantiate extractor.");
+        peer = value;
+        while (nativeTrack(peer, tracks, new long[5]) != null) tracks++;
+      }
+      if (copiedSource != null) { copiedSource.close(); copiedSource = null; }
+      return;
+    }
+    // A source of unknown size is copied to a file first.
+    var stream = MediaDataSourceCopy.open(source);
     try {
       setDataSource(stream.getFD());
     } catch (java.io.IOException | RuntimeException failure) {

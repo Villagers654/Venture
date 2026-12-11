@@ -11,9 +11,6 @@ public:
 };
 std::string sha256(std::string_view text);
 bool auth_navigation_allowed(std::string_view url);
-// Embedded frames (security checks, captchas) may come from any plain HTTPS origin;
-// the page itself stays on Meta domains.
-bool auth_frame_allowed(std::string_view url);
 bool is_callback(std::string_view url);
 // The oculus:// address in pasted text, such as a whole browser console message
 // ("Prevented navigation to “oculus://…”"); empty when there is none.

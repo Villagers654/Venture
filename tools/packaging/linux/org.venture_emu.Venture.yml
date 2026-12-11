@@ -1,6 +1,5 @@
 # The Flatpak, for x86_64 and aarch64 (the Steam Frame), on the GNOME runtime
-# (freedesktop 26.08 underneath), which carries WebKitGTK 6.0 for the embedded
-# Meta sign-in window. A template: `build_packages.sh flathub` fills in the
+# (freedesktop 26.08 underneath). A template: `build_packages.sh flathub` fills in the
 # version and each architecture's tarball checksum for the Flathub submission;
 # `build_packages.sh flatpak` assembles a bundle from a local layout with these
 # finish-args. OpenXR: the bundled loader reaches the host runtime through
@@ -80,7 +79,7 @@ modules:
     buildsystem: simple
     build-commands:
       - install -d /app/venture
-      - find . -mindepth 1 -maxdepth 1 ! -name share ! -name webkit ! -name venture-flatpak.sh ! -name '*.desktop' -exec cp -a {} /app/venture/ \;
+      - find . -mindepth 1 -maxdepth 1 ! -name share ! -name venture-flatpak.sh ! -name '*.desktop' -exec cp -a {} /app/venture/ \;
       - cp -a share /app/share
       - sed -i 's/^Exec=venture /Exec=venture-flatpak.sh /' /app/share/applications/org.venture_emu.Venture.desktop
       - install -Dm755 venture-flatpak.sh /app/bin/venture-flatpak.sh

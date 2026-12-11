@@ -792,7 +792,10 @@ void launch_android_app(const AppLaunchOptions& options) {
     log::error("runtime", "The game exited before its first XR frame ({}){}{}",
                status >= 0 ? std::format("exit code {}", status) : std::string("main loop ended"),
                last.empty() ? "" : "; last game error: ", last);
-    throw ProcessExit(status > 0 ? status : 1);
+    // The game's worker threads still run (YouTube VR's pools); a normal return
+    // would wait for them. Android ends such a process, so end it the same way.
+    record_guest_process_failure(status > 0 ? status : 1);
+    exit_guest_process(guest_process_exit_status());
   }
   if (status >= 0) throw ProcessExit(status);
   log::info("launch", "Android main loop exited");

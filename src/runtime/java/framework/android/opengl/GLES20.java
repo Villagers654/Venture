@@ -82,6 +82,9 @@ public class GLES20 {
   public static native void glUniform1f(int location, float x);
   public static native void glUniform1i(int location, int x);
   public static native void glUniform2f(int location, float x, float y);
+  public static native void glUniform2i(int location, int x, int y);
+  public static native void glUniform3f(int location, float x, float y, float z);
+  public static native void glValidateProgram(int program);
   public static native void glUniform4f(int location, float x, float y, float z, float w);
   public static native void glUseProgram(int program);
   public static native void glVertexAttribPointer(int index, int size, int type, boolean normalized, int stride, int offset);
@@ -163,7 +166,65 @@ public class GLES20 {
     for (int i = 0; i < values.length; ++i) params[offset + i] = values[i] != 0;
   }
 
-  // floats(): 0 glUniformMatrix4fv, 1 glUniform4fv, 2 glUniform1fv.
+  // floats(): 0 glUniformMatrix4fv, 1 glUniform4fv, 2 glUniform1fv, 3 glUniform3fv, 4 glUniformMatrix3fv, 5 glUniform2fv.
+  public static void glUniform3fv(int location, int count, float[] v, int offset) {
+    if (count < 0) throw new IllegalArgumentException("count < 0");
+    array(v, offset, count * 3, "v");
+    floats(3, location, count, false, v, offset);
+  }
+  public static void glUniform2fv(int location, int count, float[] v, int offset) {
+    if (count < 0) throw new IllegalArgumentException("count < 0");
+    array(v, offset, count * 2, "v");
+    floats(5, location, count, false, v, offset);
+  }
+  public static void glUniformMatrix3fv(int location, int count, boolean transpose, float[] value, int offset) {
+    if (count < 0) throw new IllegalArgumentException("count < 0");
+    array(value, offset, count * 9, "value");
+    floats(4, location, count, transpose, value, offset);
+  }
+  // AOSP's array forms: the name is written NUL-terminated into name[nameOffset..].
+  public static void glGetActiveAttrib(int program, int index, int bufsize, int[] length, int lengthOffset,
+      int[] size, int sizeOffset, int[] type, int typeOffset, byte[] name, int nameOffset) {
+    active(false, program, index, bufsize, length, lengthOffset, size, sizeOffset, type, typeOffset, name, nameOffset);
+  }
+  public static void glGetActiveUniform(int program, int index, int bufsize, int[] length, int lengthOffset,
+      int[] size, int sizeOffset, int[] type, int typeOffset, byte[] name, int nameOffset) {
+    active(true, program, index, bufsize, length, lengthOffset, size, sizeOffset, type, typeOffset, name, nameOffset);
+  }
+  public static String glGetActiveAttrib(int program, int index, int[] size, int sizeOffset, int[] type, int typeOffset) {
+    return activeName(false, program, index, size, sizeOffset, type, typeOffset);
+  }
+  public static String glGetActiveUniform(int program, int index, int[] size, int sizeOffset, int[] type, int typeOffset) {
+    return activeName(true, program, index, size, sizeOffset, type, typeOffset);
+  }
+  private static void active(boolean uniform, int program, int index, int bufsize, int[] length, int lengthOffset,
+      int[] size, int sizeOffset, int[] type, int typeOffset, byte[] name, int nameOffset) {
+    if (bufsize < 0) throw new IllegalArgumentException("bufsize < 0");
+    if (length != null) array(length, lengthOffset, 1, "length");
+    array(size, sizeOffset, 1, "size");
+    array(type, typeOffset, 1, "type");
+    array(name, nameOffset, bufsize, "name");
+    int[] out = new int[3];
+    byte[] text = activeVariable(uniform, program, index, bufsize, out);
+    if (text == null) return;
+    System.arraycopy(text, 0, name, nameOffset, text.length);
+    if (length != null) length[lengthOffset] = out[0];
+    size[sizeOffset] = out[1];
+    type[typeOffset] = out[2];
+  }
+  private static String activeName(boolean uniform, int program, int index, int[] size, int sizeOffset,
+      int[] type, int typeOffset) {
+    array(size, sizeOffset, 1, "size");
+    array(type, typeOffset, 1, "type");
+    int[] out = new int[3];
+    byte[] text = activeVariable(uniform, program, index, -1, out);
+    if (text == null) return null;
+    size[sizeOffset] = out[1];
+    type[typeOffset] = out[2];
+    return new String(text, 0, out[0], java.nio.charset.StandardCharsets.UTF_8);
+  }
+  // The name (NUL-terminated, at most bufsize bytes; any length when bufsize < 0), and {length, size, type}.
+  private static native byte[] activeVariable(boolean uniform, int program, int index, int bufsize, int[] out);
   public static void glUniformMatrix4fv(int location, int count, boolean transpose, float[] value, int offset) {
     if (count < 0) throw new IllegalArgumentException("count < 0");
     array(value, offset, count * 16, "value");

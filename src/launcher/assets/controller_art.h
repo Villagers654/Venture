@@ -1,13 +1,13 @@
 #pragma once
 // Controller pictures for the Controls page, with the picture position of each
-// input for the callouts: the user's own installed SteamVR render models first
-// (drawn once and cached), else the bundled WebXR pictures (tools/controller_art).
-// Both turn: the player drags a model to see it from any side.
+// input for the callouts: the user's own installed SteamVR render models first,
+// else WebXR Input Profiles models downloaded when first shown
+// (controllers/models.txt); drawn once and cached. Both turn: the player drags a
+// model to see it from any side.
 #include "common/paths.h"
 #include "launcher/assets/render_model.h"
 #include <functional>
 #include <memory>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,19 +22,27 @@ struct Image {
   std::string name, hand;  // "index" / "left"
   int width = 0, height = 0;
   std::vector<Spot> spots;
-  std::span<const unsigned char> png;  // bundled pictures
-  std::vector<unsigned char> rgba;     // drawn pictures (straight alpha)
+  std::vector<unsigned char> rgba;     // the picture (straight alpha)
   bool installed = false;              // drawn from the user's installed model
   std::shared_ptr<SceneSource> source; // its model, when it can turn
 };
-// The bundled picture of `name` for `hand`, or nullptr.
-const Image* controller(std::string_view name, std::string_view hand);
+// Where the pictures' models and drawings are kept.
+struct Store {
+  fs::path models;    // downloaded WebXR models, by SHA-256
+  fs::path pictures;  // drawn pictures (empty: drawn again each run)
+};
+// The picture of controller `name` ("index", "touch"... "generic", the unbranded
+// stand-in) for `hand`, drawn in the background from its WebXR model, which is
+// downloaded the first time. nullptr while it is drawn (`*pending` set; `wake`
+// runs when it is ready), for an unknown name, or when the model cannot be had.
+const Image* controller(std::string_view name, std::string_view hand, const Store& store,
+                        const std::function<void()>& wake, bool* pending = nullptr);
 // The installed SteamVR render model `model` for `hand` ("<model>_<hand>", else
-// "<model>"), drawn in the background and cached in `cache`. nullptr while it is
-// drawn (`*pending` set; `wake` runs when it is ready) or when it is not installed.
-// Inputs the model has no part for are carried over from bundled model `art`.
+// "<model>"), drawn in the background and cached in store.pictures. nullptr while
+// it is drawn (`*pending` set; `wake` runs when it is ready) or when it is not
+// installed. Inputs the model has no part for are carried over from WebXR model `art`.
 const Image* installed_controller(std::string_view model, std::string_view art, std::string_view hand,
-                                  const fs::path& cache, const std::function<void()>& wake,
+                                  const Store& store, const std::function<void()>& wake,
                                   bool* pending = nullptr);
 
 // Turned views, drawn on one background thread; the newest request per picture wins.

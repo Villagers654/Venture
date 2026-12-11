@@ -16,6 +16,10 @@
 ^android/(database|hardware|net|bluetooth|location|telephony|security|system|print|nfc|accounts|accessibilityservice)/
 # AOSP's DocumentsContract stays: it reaches HostDocuments through ContentResolver.call as Venture's does.
 ^android/provider/(?!DocumentsContract(\$.*)?$)
+# JSR-239 EGL runs on android.opengl.EGL14 and the host's EGL (java/natives/graphics_bridge.cpp),
+# where layoutlib's EGLImpl is a stub: GLSurfaceView and renderers built like it (YouTube VR)
+# create contexts and window surfaces on a SurfaceView's Surface. AOSP's GLSurfaceView stays.
+^javax/microedition/khronos/egl/
 # Web views are out of scope: Venture's stand-ins fail quietly.
 ^android/webkit/
 ^android/app/(job|usage|admin)/
@@ -32,8 +36,25 @@
 # component host (LocalServices, PackageModel).
 ^android/content/pm/PackageManager$
 ^android/content/pm/PackageInstaller(\$.*)?$
-^android/content/(ContentResolver|ContentProvider|BroadcastReceiver)$
+^android/content/(ContentResolver|ContentProvider|ContentProviderClient|BroadcastReceiver)$
 ^android/app/(Service|IntentService|QueuedWork)$
+
+# Plain data and exception classes in the kept packages come from layoutlib:
+# AOSP's versions are complete and need no host service.
+layoutlib ^android/accounts/(Account|AccountsException|AuthenticatorException|OperationCanceledException)$
+layoutlib ^android/database/(SQLException|Observable|DataSetObserver|CursorIndexOutOfBoundsException|StaleDataException)$
+layoutlib ^android/database/sqlite/SQLite\w*Exception$
+layoutlib ^android/location/Location$
+layoutlib ^android/net/(Uri|LinkProperties)$
+layoutlib ^android/net/wifi/SupplicantState$
+layoutlib ^android/net/http/SslError$
+layoutlib ^android/system/ErrnoException$
+layoutlib ^android/security/keystore/(KeyExpiredException|KeyNotYetValidException|KeyPermanentlyInvalidatedException|StrongBoxUnavailableException|UserNotAuthenticatedException|KeyProperties)$
+layoutlib ^android/hardware/usb/(UsbAccessory|UsbConfiguration|UsbDevice|UsbEndpoint|UsbInterface)$
+layoutlib ^android/hardware/camera2/CameraAccessException$
+layoutlib ^android/media/(MediaCryptoException|MediaDrmException|NotProvisionedException)$
+layoutlib ^android/media/midi/(MidiDeviceInfo|MidiDeviceStatus)$
+layoutlib ^android/telephony/TelephonyDisplayInfo$
 
 # Venture-only classes the classic framework's own views use.
 omit ^android/view/QuestWindowInsetsController$

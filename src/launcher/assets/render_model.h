@@ -85,16 +85,18 @@ std::optional<fs::path> find_render_model(std::string_view name);
 std::optional<std::array<ScenePtr, 2>> installed_pair(const fs::path& left, const fs::path& right, View view,
                                                       int height);
 
-// A bundled glTF binary model seen like tools/controller_art/render_controller.py
-// sees it (`side` -1 for the left hand, +1 for the right; azimuth, elevation and
-// roll in degrees), `height` pixels tall. `spots` are the bundled picture's input
-// positions: inputs the model has no part for are found on its surface there.
+// A WebXR Input Profiles glTF binary model seen like
+// tools/controller_art/render_controller.py sees it (`side` -1 for the left hand,
+// +1 for the right; azimuth, elevation and roll in degrees), `height` pixels
+// tall. `spots` are where that view shows each input: inputs the model has no
+// part for are found on its surface there. The light print (a logo) on the
+// nodes named `plain` is painted out of their texture.
 struct Spot2 {
   std::string_view input;
   float x = 0, y = 0;
 };
 ScenePtr bundled_scene(std::span<const unsigned char> glb, float side, float azimuth, float elevation, float roll,
-                       int height, std::span<const Spot2> spots);
+                       int height, std::span<const Spot2> spots, std::string_view plain = {});
 
 // `target` with the inputs `donor` (another model of the same controller) shows and
 // `target` does not, such as a Touch thumbrest, a surface without a part of its own in

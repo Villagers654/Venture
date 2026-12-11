@@ -4,8 +4,8 @@
 //
 // Records come from, in order: this user's own (eye-scale.json in the data
 // folder, which the runtime writes as sessions observe a game), then the
-// bundled table (third_party/venture-eye-scale/titles.json, a copy of the
-// separate venture-eye-scale repository, from Venture's runs and debug reports).
+// bundled table (the venture-eye-scale repository's titles.json at the commit
+// cmake/SatelliteData.cmake pins, from Venture's runs and debug reports).
 #pragma once
 #include "common/json.h"
 #include "common/paths.h"

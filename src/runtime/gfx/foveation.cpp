@@ -22,7 +22,17 @@ const char* mode_name(Mode mode) {
   }
 }
 
-Level effective_level(Level, bool eye_tracked) { return eye_tracked ? Level::high : Level::medium; }
+Level effective_level(Level, bool eye_tracked, Level fixed, Level dynamic) {
+  if (eye_tracked) return dynamic != Level::none ? dynamic : Level::high;
+  return fixed != Level::none ? fixed : Level::medium;
+}
+
+Level parse_level(std::string_view value) {
+  if (value == "low") return Level::low;
+  if (value == "medium") return Level::medium;
+  if (value == "high") return Level::high;
+  return Level::none;
+}
 
 Regions regions(const Pattern& pattern) {
   // Degrees from the centre where half rate (2x1 radial), quarter (2x2),

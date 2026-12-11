@@ -531,6 +531,41 @@ public class ProcessLayoutlib {
         }
         boolean valid = name.equals("isValid") && descriptor.equals("()Z");
         boolean release = name.equals("release") && descriptor.equals("()V");
+        // A software canvas on a Venture window draws into a bitmap that unlockCanvasAndPost
+        // publishes to the window (Layoutlib.lockWindowCanvas), where AOSP locks a buffer of
+        // its native object, which is 0 here.
+        boolean lock = (name.equals("lockCanvas") && descriptor.equals("(Landroid/graphics/Rect;)Landroid/graphics/Canvas;"))
+            || (name.equals("lockHardwareCanvas") && descriptor.equals("()Landroid/graphics/Canvas;"));
+        boolean post = name.equals("unlockCanvasAndPost") && descriptor.equals("(Landroid/graphics/Canvas;)V");
+        if (lock || post) {
+          return new MethodVisitor(Opcodes.ASM9, mv) {
+            @Override
+            public void visitCode() {
+              super.visitCode();
+              org.objectweb.asm.Label aosp = new org.objectweb.asm.Label();
+              super.visitVarInsn(Opcodes.ALOAD, 0);
+              super.visitFieldInsn(Opcodes.GETFIELD, cls, "ventureWindow", "J");
+              super.visitInsn(Opcodes.LCONST_0);
+              super.visitInsn(Opcodes.LCMP);
+              super.visitJumpInsn(Opcodes.IFEQ, aosp);
+              super.visitVarInsn(Opcodes.ALOAD, 0);
+              super.visitFieldInsn(Opcodes.GETFIELD, cls, "ventureWindow", "J");
+              if (lock) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/layoutlib/Layoutlib", "lockWindowCanvas",
+                    "(J)Landroid/graphics/Canvas;", false);
+                super.visitInsn(Opcodes.ARETURN);
+              } else {
+                super.visitVarInsn(Opcodes.ALOAD, 1);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/layoutlib/Layoutlib", "postWindowCanvas",
+                    "(JLandroid/graphics/Canvas;)V", false);
+                super.visitInsn(Opcodes.RETURN);
+              }
+              super.visitLabel(aosp);
+              super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+              super.visitInsn(Opcodes.NOP);
+            }
+          };
+        }
         if (!valid && !release) return mv;
         return new MethodVisitor(Opcodes.ASM9, mv) {
           @Override

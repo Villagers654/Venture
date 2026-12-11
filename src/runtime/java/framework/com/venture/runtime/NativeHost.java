@@ -25,6 +25,8 @@ public final class NativeHost implements Host {
   public native int[] audioOutputProperties();
   private static boolean nativeLoopersAvailable;
   public static boolean hasNativeLoopers() { return nativeLoopersAvailable; }
+  // Runs an app native library's NativeAllocationRegistry free function; false for host code.
+  public static native boolean freeGuestAllocation(long function, long pointer);
   public static native long prepareLooper();
   public static native void pollLooper(long handle, int timeoutMillis);
   public static native void wakeLooper(long handle);
@@ -53,6 +55,8 @@ public final class NativeHost implements Host {
   public static native void resizeSurface(long handle, int width, int height);
   // {width, height, serial low, serial high, ARGB...} of the newest frame after a serial, or null.
   public static native int[] surfaceFrame(long handle, long afterSerial);
+  // {width, height} of the window's next buffers, or null.
+  public static native int[] surfaceSize(long handle);
   public native long createNativeActivity(
       android.app.NativeActivity activity, String library, String entry);
   public native void nativeActivityEvent(long handle, int event, long surface);

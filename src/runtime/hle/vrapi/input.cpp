@@ -70,6 +70,7 @@ void refresh_profiles() {
 } // namespace
 XrResult initialize_input() {
   auto &input = state().input;
+  venture::xr::set_gear_vr_controls(gear_vr_era());
   auto instance = host_xr().instance;
   XrActionSetCreateInfo sci{XR_TYPE_ACTION_SET_CREATE_INFO};
   std::strcpy(sci.actionSetName, "vrapi");
@@ -259,6 +260,10 @@ namespace {
 std::uint64_t input_syncs = 0;  // protected by state().mutex
 std::array<std::array<venture::xr::GripLatch, controls::kQuestCount>, 2> toggles{};
 std::array<bool, 2> trigger_down{}, grip_down{};
+// Gear VR era apps: per hand, when Back (B, Y or menu) went down, while it is held.
+std::array<std::chrono::steady_clock::time_point, 2> back_since{};
+std::array<bool, 2> back_held{};
+void follow_gear_hand();
 } // namespace
 XrResult sync_input() {
   ++input_syncs;
@@ -267,6 +272,8 @@ XrResult sync_input() {
   const auto r = venture::xr::sync_with_menu_chord(session().handle, &info);
   if (r == XR_SUCCESS)
     refresh_profiles();
+  if (r == XR_SUCCESS && gear_vr_era())
+    follow_gear_hand();
   // The system keyboard, while open, takes each controller's aim ray and trigger.
   if (r == XR_SUCCESS && venture::xr::keyboard::shown()) [[unlikely]] {
     auto &i = state().input;
@@ -305,6 +312,18 @@ bool active(int hand) {
   XrActionStatePose value{XR_TYPE_ACTION_STATE_POSE};
   return XR_SUCCEEDED(::xrGetActionStatePose(session().handle, &gi, &value)) && value.isActive;
 }
+// A Gear VR or Go had one controller, held in either hand. Here it is the
+// controller last pressed with (trigger, A or X, or a stick click), so either
+// hand plays and the other is free; Back (B, Y or menu) does not move it.
+void follow_gear_hand() {
+  auto &i = state().input;
+  auto pressed = [&](int hand) {
+    return axis(i.trigger, hand) > 0.55f || button(i.a, hand) || button(i.click, hand);
+  };
+  int &held = state().gear_hand;
+  const int other = 1 - held;
+  if ((pressed(other) && !pressed(held)) || (!active(held) && active(other))) held = other;
+}
 XrResult joints(int hand, XrTime time, XrHandJointLocationsEXT &out) {
   if (!state().input.hands_supported)
     return XR_ERROR_FEATURE_UNSUPPORTED;
@@ -327,6 +346,31 @@ XrQuaternionf hand_basis(bool left) {
 }
 XrQuaternionf hand_local_rotation(XrQuaternionf rotation, XrQuaternionf basis) {
   return multiply(multiply(inverse(basis), rotation), basis);
+}
+// The Gear VR controller's touchpad, in VrApi's units (0..max on each axis).
+constexpr std::uint16_t kTrackpadMax = 300;
+// VrApi before 1.16 (Gear VR and Go apps) knew one controller, the Gear VR
+// controller (VrApi_Input.h of that era): its trigger set ovrButton_A, a click
+// of its touchpad ovrButton_Enter with the touch's position, and a short press
+// of Back ovrButton_Back for one read. A, X and a stick click are the touchpad's
+// click (these apps' "Select"), the stick the thumb on it. Only those bits are
+// set: the Quest's own overlap them (A is 0x1, the menu button 0x100000).
+void gear_vr_controller(int hand, RemoteState &remote, bool trigger, bool click, bool back) {
+  remote.buttons = (trigger ? 1u : 0u) | (click ? 0x100000u : 0u);
+  // A stick without a touch sensor is touched while it is pushed.
+  if ((remote.touches & 0x20u) || std::hypot(remote.raw_joystick.x, remote.raw_joystick.y) >= 0.15f) {
+    remote.pad_status = 1;
+    remote.pad = {(remote.raw_joystick.x + 1) * 0.5f * kTrackpadMax,
+                  (1 - remote.raw_joystick.y) * 0.5f * kTrackpadMax};
+  }
+  // While remote emulation is on, Back already reaches the app as KEYCODE_BACK.
+  if (state().remote_emulation) return;
+  using Clock = std::chrono::steady_clock;
+  const auto now = Clock::now();
+  if (back && !back_held[hand]) back_since[hand] = now;
+  if (!back && back_held[hand] && now - back_since[hand] < std::chrono::milliseconds(500))
+    remote.buttons |= 0x200000u;
+  back_held[hand] = back;
 }
 } // namespace
 namespace guest {
@@ -355,6 +399,10 @@ std::int32_t vrapi_EnumerateInputDevices(Mobile *mobile, std::uint32_t index, In
   for (int hand = 0; hand < 2; ++hand)
     if (!hand_shown[hand] && active(hand))
       devices.push_back({4, std::uint32_t(hand + 1)});
+  // A Gear VR or Go had one controller: an app of that era (VrApi before 1.16)
+  // sees one, id 2, the hand last pressed with (controller_hand).
+  if (gear_vr_era() && !devices.empty())
+    devices = {{4, 2}};
   devices.insert(devices.end(), hands.begin(), hands.end());
   if (index >= devices.size())
     return no_device;
@@ -376,6 +424,14 @@ std::int32_t vrapi_GetInputDeviceCapabilities(Mobile *mobile, InputHeader *out) 
     caps->buttons =
         0x20000000 | 0x04000000 | 0x80000000 | (id == 1 ? 0x100 | 0x200 | 0x100000 : 1 | 2);
     caps->touches = 0x40 | 0x20 | (id == 1 ? 4 | 8 : 1 | 2);
+    if (gear_vr_era()) {
+      // VrApi before 1.16 knew only the Gear VR controller: orientation, a hand,
+      // the trigger (A), the touchpad (Enter and its position) and Back.
+      caps->capabilities = 1 | 2 | (controller_hand(id) ? 8 : 4);
+      caps->buttons = 1 | 0x100000 | 0x200000;
+      caps->pad_max_x = caps->pad_max_y = kTrackpadMax;
+      caps->pad_size_x = caps->pad_size_y = 0.04f;
+    }
     return success;
   }
   if (out->type == 32 && id >= 3 && id <= 4 && state().input.hands_supported) {
@@ -391,7 +447,7 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
     return invalid;
   auto &i = state().input;
   if (id >= 1 && id <= 2 && out->type == 4) {
-    int hand = int(id - 1);
+    int hand = controller_hand(id);
     if (!internal_input_read) state().app_reads_controllers = true;
     auto *remote = reinterpret_cast<RemoteState *>(out);
     *remote = {};
@@ -475,6 +531,9 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
       remote->joystick = {shaped[0], shaped[1]};
       remote->touches |= 0x20u;
     }
+    if (!internal_input_read && gear_vr_era())
+      gear_vr_controller(hand, *remote, trigger_pressed, click || a,
+                         b || button(i.menu, hand) || button(i.b, 1 - hand) || button(i.menu, 1 - hand));
     if (av::enabled()) {
       using Clock = std::chrono::steady_clock;
       static std::array<Clock::time_point, 2> reported{}; // protected by state().mutex
@@ -528,7 +587,7 @@ std::int32_t vrapi_GetInputTrackingState(Mobile *mobile, std::uint32_t id, doubl
   if (id < 1 || id > 2)
     return no_device;
   const auto query_time = time_from_seconds(time);
-  const auto tracking = tracking_at(query_time, state().input.grip[id - 1]);
+  const auto tracking = tracking_at(query_time, state().input.grip[controller_hand(id)]);
   *out = TrackingHead{tracking.status, 0, tracking.head};
   // Record the pose actually returned to the guest, without another host
   // locate or any clock/serialization work when optional AV telemetry is off.
@@ -536,7 +595,7 @@ std::int32_t vrapi_GetInputTrackingState(Mobile *mobile, std::uint32_t id, doubl
     using Clock = std::chrono::steady_clock;
     static std::array<Clock::time_point, 2> reported{}; // protected by state().mutex
     const auto now = Clock::now();
-    const auto hand = id - 1;
+    const auto hand = controller_hand(id);
     if (now - reported[hand] >= std::chrono::milliseconds(250)) {
       reported[hand] = now;
       const auto& p = out->head.pose.position;
@@ -559,16 +618,16 @@ std::int32_t vrapi_SetHapticVibrationSimple(Mobile *mobile, std::uint32_t id, fl
   std::lock_guard lock(state().mutex);
   if (!valid(mobile) || id < 1 || id > 2 || !std::isfinite(amplitude)) {
     XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
-        id >= 1 && id <= 2 ? state().input.hands[id - 1] : XR_NULL_PATH};
+        id >= 1 && id <= 2 ? state().input.hands[controller_hand(id)] : XR_NULL_PATH};
     venture::xr::haptic_event("vrapi_simple", session().handle, ai, amplitude, 0, 0,
         "validate_guest_request", XR_ERROR_VALIDATION_FAILURE,
         {{"stage", "guest_request"}, {"host_query_safe", false}, {"device_id", id}, {"guest_result", invalid},
          {"hand", id == 1 ? "/user/hand/left" : id == 2 ? "/user/hand/right" : "invalid"}});
     return invalid;
   }
-  cancel_haptics(int(id - 1));
+  cancel_haptics(controller_hand(id));
   XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
-                        state().input.hands[id - 1]};
+                        state().input.hands[controller_hand(id)]};
   // Host haptic calls run on the haptics worker, never under this lock (xr/haptic_sequence.h).
   if (amplitude <= 0) {
     venture::xr::queue_stop("vrapi_simple", session().handle, ai);

@@ -7,7 +7,9 @@ classes join it in three ways:
     always comes from Venture;
   - a class both have comes from layoutlib, unless it matches a pattern in the
     keep file: those are Venture's host services (media, audio, databases,
-    sensors, ...), which reach the host through Venture's natives;
+    sensors, ...), which reach the host through Venture's natives. A
+    `layoutlib <pattern>` line takes a class from layoutlib even so: plain data
+    and exception classes in a kept package, which AOSP's code does fully;
   - a source under the 2D overlay directory replaces Venture's file of the same
     name, or adds a class;
   - a --fork-class from Venture's layoutlib fork (github.com/Villagers654/
@@ -42,11 +44,13 @@ def main() -> int:
     parser.add_argument('--replaced', required=True, type=Path)
     args = parser.parse_args()
 
-    patterns, omits = [], []
+    patterns, omits, aosp = [], [], []
     for line in args.keep.read_text(encoding='utf-8').splitlines():
         line = line.split('#', 1)[0].strip()
         if line.startswith('omit '):
             omits.append(re.compile(line[5:].strip()))
+        elif line.startswith('layoutlib '):
+            aosp.append(re.compile(line[10:].strip()))
         elif line:
             patterns.append(re.compile(line))
 
@@ -61,12 +65,15 @@ def main() -> int:
             return 1
         overlay[name] = path
     sources, replaced, unused = [], [], set(range(len(patterns)))
+    unused_aosp = set(range(len(aosp)))
     for name, path in java_classes(args.framework):
         if name in overlay or any(omit.search(name) for omit in omits):
             continue
         if in_layoutlib(name):
             hits = [i for i, pattern in enumerate(patterns) if pattern.search(name)]
-            if not hits:
+            taken = [i for i, pattern in enumerate(aosp) if pattern.search(name)]
+            unused_aosp.difference_update(taken)
+            if not hits or taken:
                 continue
             unused.difference_update(hits)
             replaced.append(name)
@@ -78,6 +85,10 @@ def main() -> int:
     sources.extend(args.extra)
     if unused:
         print('keep patterns matching nothing: ' + ', '.join(patterns[i].pattern for i in sorted(unused)),
+              file=sys.stderr)
+        return 1
+    if unused_aosp:
+        print('layoutlib patterns matching nothing: ' + ', '.join(aosp[i].pattern for i in sorted(unused_aosp)),
               file=sys.stderr)
         return 1
     args.sources.parent.mkdir(parents=True, exist_ok=True)

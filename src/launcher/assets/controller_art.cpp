@@ -1,7 +1,11 @@
-// The controller pictures: bundled ones embedded (images from
-// tools/controller_art/build_controller_art.py), installed ones drawn and cached.
+// The controller pictures: drawn from WebXR Input Profiles models downloaded
+// when first shown (controllers/models.txt), and from the user's installed
+// SteamVR render models; both drawn once and cached.
 #include "launcher/assets/controller_art.h"
+#include "common/digest.h"
+#include "common/http/client.h"
 #include "common/json.h"
+#include "common/log.h"
 #include "launcher/assets/render_model.h"
 #include <algorithm>
 #include <array>
@@ -14,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <thread>
 #include <condition_variable>
 #include <stb_image.h>
@@ -21,96 +26,11 @@
 #pragma clang diagnostic ignored "-Wc23-extensions"
 namespace venture::launcher::art {
 namespace {
-constexpr unsigned char index_left[] = {
-#embed "controllers/index-left.png"
-};
-constexpr unsigned char index_right[] = {
-#embed "controllers/index-right.png"
-};
-constexpr unsigned char touch_left[] = {
-#embed "controllers/touch-left.png"
-};
-constexpr unsigned char touch_right[] = {
-#embed "controllers/touch-right.png"
-};
-constexpr unsigned char vive_left[] = {
-#embed "controllers/vive-left.png"
-};
-constexpr unsigned char vive_right[] = {
-#embed "controllers/vive-right.png"
-};
-constexpr unsigned char wmr_left[] = {
-#embed "controllers/wmr-left.png"
-};
-constexpr unsigned char wmr_right[] = {
-#embed "controllers/wmr-right.png"
-};
-constexpr unsigned char pico4_left[] = {
-#embed "controllers/pico4-left.png"
-};
-constexpr unsigned char pico4_right[] = {
-#embed "controllers/pico4-right.png"
-};
-constexpr unsigned char cosmos_left[] = {
-#embed "controllers/cosmos-left.png"
-};
-constexpr unsigned char cosmos_right[] = {
-#embed "controllers/cosmos-right.png"
-};
-constexpr unsigned char focus3_left[] = {
-#embed "controllers/focus3-left.png"
-};
-constexpr unsigned char focus3_right[] = {
-#embed "controllers/focus3-right.png"
-};
-constexpr unsigned char generic_left[] = {
-#embed "controllers/generic-left.png"
-};
-constexpr unsigned char generic_right[] = {
-#embed "controllers/generic-right.png"
-};
-// The models the pictures were drawn from, for turning them (the generic picture,
-// unbranded for any controller without a picture of its own, stays still).
-constexpr unsigned char index_left_glb[] = {
-#embed "controllers/index-left.glb"
-};
-constexpr unsigned char index_right_glb[] = {
-#embed "controllers/index-right.glb"
-};
-constexpr unsigned char touch_left_glb[] = {
-#embed "controllers/touch-left.glb"
-};
-constexpr unsigned char touch_right_glb[] = {
-#embed "controllers/touch-right.glb"
-};
-constexpr unsigned char vive_glb[] = {
-#embed "controllers/vive.glb"
-};
-constexpr unsigned char wmr_left_glb[] = {
-#embed "controllers/wmr-left.glb"
-};
-constexpr unsigned char wmr_right_glb[] = {
-#embed "controllers/wmr-right.glb"
-};
-constexpr unsigned char pico4_left_glb[] = {
-#embed "controllers/pico4-left.glb"
-};
-constexpr unsigned char pico4_right_glb[] = {
-#embed "controllers/pico4-right.glb"
-};
-constexpr unsigned char cosmos_left_glb[] = {
-#embed "controllers/cosmos-left.glb"
-};
-constexpr unsigned char cosmos_right_glb[] = {
-#embed "controllers/cosmos-right.glb"
-};
-constexpr unsigned char focus3_left_glb[] = {
-#embed "controllers/focus3-left.glb"
-};
-constexpr unsigned char focus3_right_glb[] = {
-#embed "controllers/focus3-right.glb"
-};
+constexpr char kModelsText[] = {
+#embed "controllers/models.txt"
+    , 0};
 struct RowSpot { const char* input = nullptr; float x = 0, y = 0; };
+// Each controller's view: tools/controller_art's view of the model (and where it shows each input).
 struct Row {
   const char* name;
   const char* hand;
@@ -121,8 +41,63 @@ struct Row {
 constexpr Row kRows[] = {
 #include "controllers/controller_art.inc"
 };
-constexpr std::span<const unsigned char> kPngs[] = {index_left, index_right, touch_left, touch_right, vive_left, vive_right, wmr_left, wmr_right, pico4_left, pico4_right, cosmos_left, cosmos_right, focus3_left, focus3_right, generic_left, generic_right};
-constexpr std::span<const unsigned char> kGlbs[] = {index_left_glb, index_right_glb, touch_left_glb, touch_right_glb, vive_glb, vive_glb, wmr_left_glb, wmr_right_glb, pico4_left_glb, pico4_right_glb, cosmos_left_glb, cosmos_right_glb, focus3_left_glb, focus3_right_glb, {}, {}};
+struct ModelRow {
+  std::string name, hand, path, sha256, plain;
+  const Row* view = nullptr;
+};
+const std::vector<ModelRow>& model_rows() {
+  static const auto rows = [] {
+    std::vector<ModelRow> out;
+    std::istringstream text(kModelsText);
+    for (std::string line; std::getline(text, line);) {
+      if (line.empty() || line[0] == '#') continue;
+      std::istringstream fields(line);
+      ModelRow m;
+      fields >> m.name >> m.hand >> m.path >> m.sha256 >> m.plain;
+      for (const auto& r : kRows)
+        if (m.name == r.name && m.hand == r.hand) m.view = &r;
+      if (m.view && m.sha256.size() == 64) out.push_back(std::move(m));
+    }
+    return out;
+  }();
+  return rows;
+}
+const ModelRow* model_row(std::string_view name, std::string_view hand) {
+  for (const auto& m : model_rows())
+    if (m.name == name && m.hand == hand) return &m;
+  return nullptr;
+}
+
+std::vector<unsigned char> read_file(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+// The model's bytes: kept in `dir` as <first 16 hex of its SHA-256>.glb,
+// downloaded the first time, always checked against models.txt. Empty when it
+// cannot be had (no connection).
+std::vector<unsigned char> model_bytes(const ModelRow& m, const fs::path& dir) {
+  if (dir.empty()) return {};
+  const fs::path file = dir / (m.sha256.substr(0, 16) + ".glb");
+  if (auto bytes = read_file(file); !bytes.empty() && digest::sha256(bytes) == m.sha256) return bytes;
+  try {
+    const auto r = http::get_controller_model(m.path);
+    std::vector<unsigned char> bytes(r.body.begin(), r.body.end());
+    if (r.status != 200 || digest::sha256(bytes) != m.sha256) {
+      log::warn("controls", "Controller model {} could not be downloaded (HTTP {})", m.path, r.status);
+      return {};
+    }
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path part = dir / std::format("{}.{}.part", file.filename().string(), m.hand);
+    if (std::ofstream out(part, std::ios::binary); out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size())))
+      out.close(), fs::rename(part, file, ec);
+    if (ec) fs::remove(part, ec);
+    return bytes;
+  } catch (const std::exception& e) {
+    log::warn("controls", "Controller model {} could not be downloaded: {}", m.path, e.what());
+    return {};
+  }
+}
 }  // namespace
 
 struct SceneSource {
@@ -135,40 +110,35 @@ struct SceneSource {
   }
 };
 
-const Image* controller(std::string_view name, std::string_view hand) {
-  // The generated rows follow the embedded files' order: each controller, left then right.
-  static_assert(std::size(kRows) == std::size(kPngs));
-  static const auto images = [] {
-    std::vector<Image> all(std::size(kRows));
-    for (size_t i = 0; i < all.size(); ++i) {
-      const auto& r = kRows[i];
-      all[i] = Image{r.name, r.hand, r.width, r.height, {}, kPngs[i], {}};
-      for (const auto& sp : r.spots)
-        if (sp.input) all[i].spots.push_back({sp.input, sp.x, sp.y});
-      if (!kGlbs[i].empty()) {
-        all[i].source = std::make_shared<SceneSource>();
-        all[i].source->load = [i, right = std::string_view(r.hand) == "right"] {
-          const auto& row = kRows[i];
-          std::vector<Spot2> spots;
-          for (const auto& sp : row.spots)
-            if (sp.input) spots.push_back({sp.input, sp.x, sp.y});
-          std::array<ScenePtr, 2> out;
-          out[right ? 1 : 0] =
-              bundled_scene(kGlbs[i], row.side, row.azimuth, row.elevation, row.roll, row.height, spots);
-          return out;
-        };
-      }
-    }
-    return all;
-  }();
-  for (const auto& image : images)
-    if (image.name == name && image.hand == hand) return &image;
-  return nullptr;
+namespace {
+// The scene of each WebXR model, shared by its picture and by installed models that borrow its inputs.
+std::shared_ptr<SceneSource> model_source(const ModelRow& m, const fs::path& models) {
+  static std::mutex lock;
+  static std::map<std::string, std::shared_ptr<SceneSource>, std::less<>> sources;
+  std::lock_guard guard(lock);
+  auto& source = sources[m.name + "|" + m.hand];
+  if (!source) {
+    source = std::make_shared<SceneSource>();
+    source->load = [&m, models] {
+      std::array<ScenePtr, 2> out;
+      const auto bytes = model_bytes(m, models);
+      if (bytes.empty()) return out;
+      const Row& row = *m.view;
+      std::vector<Spot2> spots;
+      for (const auto& sp : row.spots)
+        if (sp.input) spots.push_back({sp.input, sp.x, sp.y});
+      out[m.hand == "right" ? 1 : 0] =
+          bundled_scene(bytes, row.side, row.azimuth, row.elevation, row.roll, row.height, spots, m.plain);
+      return out;
+    };
+  }
+  return source;
 }
+}  // namespace
 
 namespace {
 // Bumped when the drawing changes, so cached pictures are drawn again.
-constexpr int kDrawVersion = 4;
+constexpr int kDrawVersion = 5;
 constexpr int kDrawHeight = 720;
 using Pair = std::array<std::unique_ptr<Image>, 2>;
 
@@ -204,12 +174,55 @@ void save(const Image& image, const fs::path& png, const fs::path& spots) {
   }
 }
 
-// Both hands of `model`, drawn as a matched pair (or read from the cache).
-// Inputs the installed model has no part for (a Touch thumbrest) come from the
-// bundled model `art` of the same controller, when there is one.
-Pair draw_installed(const std::string& model, const std::string& art, const fs::path& cache) {
-  auto left = find_render_model(model + "_left"), right = find_render_model(model + "_right");
-  if (!left || !right) left = right = find_render_model(model);
+// `scene` drawn unturned, as a picture with its inputs' positions.
+std::unique_ptr<Image> picture_of(const Scene& scene) {
+  Shot d = draw(scene, Turn{}, 1, 2, true);
+  auto image = std::make_unique<Image>();
+  image->width = d.width, image->height = d.height;
+  image->rgba = std::move(d.rgba);
+  for (auto& a : d.anchors) image->spots.push_back({a.input, a.x, a.y});
+  return image;
+}
+
+// The picture of WebXR model `m` (read from store.pictures when drawn before).
+std::unique_ptr<Image> draw_model(const ModelRow& m, const Store& store) {
+  const size_t key = std::hash<std::string>{}(std::format("{}|{}|{}", m.sha256, kDrawVersion, m.plain));
+  const fs::path png = store.pictures / std::format("webxr-{}-{}-{:016x}.png", m.name, m.hand, key);
+  const fs::path spots = store.pictures / std::format("webxr-{}-{}-{:016x}.json", m.name, m.hand, key);
+  auto source = model_source(m, store.models);
+  std::unique_ptr<Image> image = store.pictures.empty() ? nullptr : load_cached(png, spots);
+  if (!image) {
+    const ScenePtr scene = source->get(m.hand == "right");
+    if (!scene) return nullptr;
+    image = picture_of(*scene);
+    if (!store.pictures.empty()) {
+      std::error_code ec;
+      fs::create_directories(store.pictures, ec);
+      save(*image, png, spots);
+    }
+  }
+  image->name = m.name;
+  image->hand = m.hand;
+  image->source = std::move(source);
+  return image;
+}
+
+// Both hands of the first installed model of `models` (space separated, in order
+// of preference), drawn as a matched pair (or read from the cache). Inputs the
+// installed model has no part for (a Touch thumbrest) come from the WebXR model
+// `art` of the same controller, when there is one.
+Pair draw_installed(const std::string& models, const std::string& art, const Store& store) {
+  const fs::path& cache = store.pictures;
+  std::optional<fs::path> left, right;
+  std::string model;
+  for (size_t at = 0; at < models.size() && !left;) {
+    const size_t end = std::min(models.find(' ', at), models.size());
+    model = models.substr(at, end - at);
+    at = end + 1;
+    if (model.empty()) continue;
+    left = find_render_model(model + "_left"), right = find_render_model(model + "_right");
+    if (!left || !right) left = right = find_render_model(model);
+  }
   if (!left) return {};
   std::error_code ec;
   std::string stamp;
@@ -229,13 +242,12 @@ Pair draw_installed(const std::string& model, const std::string& art, const fs::
   }
   // The models load again only when the player turns one (cached pictures skip them).
   auto source = std::make_shared<SceneSource>();
-  source->load = [l = *left, r = *right, art] {
+  source->load = [l = *left, r = *right, art, models = store.models] {
     auto scenes = installed_pair(l, r, View{}, kDrawHeight);
     if (!scenes) return std::array<ScenePtr, 2>{};
     for (int hand = 0; hand < 2; ++hand)
-      if (const Image* bundled = art.empty() ? nullptr : controller(art, hand ? "right" : "left");
-          bundled && bundled->source)
-        if (const ScenePtr donor = bundled->source->get(hand == 1))
+      if (const ModelRow* m = art.empty() ? nullptr : model_row(art, hand ? "right" : "left"))
+        if (const ScenePtr donor = model_source(*m, models)->get(hand == 1))
           (*scenes)[size_t(hand)] = with_points_from((*scenes)[size_t(hand)], *donor);
     return *scenes;
   };
@@ -244,11 +256,7 @@ Pair draw_installed(const std::string& model, const std::string& art, const fs::
     if (!scenes[0] || !scenes[1]) return {};
     fs::create_directories(cache, ec);
     for (int hand = 0; hand < 2; ++hand) {
-      Shot d = draw(*scenes[hand], Turn{}, 1, 2, true);
-      pair[hand] = std::make_unique<Image>();
-      pair[hand]->width = d.width, pair[hand]->height = d.height;
-      pair[hand]->rgba = std::move(d.rgba);
-      for (auto& a : d.anchors) pair[hand]->spots.push_back({a.input, a.x, a.y});
+      pair[hand] = picture_of(*scenes[hand]);
       save(*pair[hand], png[hand], spots[hand]);
     }
   }
@@ -266,10 +274,38 @@ struct Installed {
   Pair images;
   bool done = false;
 };
+struct Drawn {
+  std::future<std::unique_ptr<Image>> job;
+  std::unique_ptr<Image> image;
+  bool done = false;
+};
 }  // namespace
 
+const Image* controller(std::string_view name, std::string_view hand, const Store& store,
+                        const std::function<void()>& wake, bool* pending) {
+  static std::mutex lock;
+  static std::map<std::string, Drawn, std::less<>> drawings;
+  if (pending) *pending = false;
+  const ModelRow* m = model_row(name, hand);
+  if (!m) return nullptr;
+  std::lock_guard guard(lock);
+  auto& d = drawings[std::format("{}|{}", name, hand)];
+  if (!d.done && !d.job.valid())
+    d.job = std::async(std::launch::async, [m, store, wake] {
+      auto image = draw_model(*m, store);
+      if (wake) wake();
+      return image;
+    });
+  if (!d.done && d.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    d.image = d.job.get();
+    d.done = true;
+  }
+  if (pending) *pending = !d.done;
+  return d.image.get();
+}
+
 const Image* installed_controller(std::string_view model, std::string_view art, std::string_view hand,
-                                  const fs::path& cache, const std::function<void()>& wake, bool* pending) {
+                                  const Store& store, const std::function<void()>& wake, bool* pending) {
   static std::mutex lock;
   static std::map<std::string, Installed, std::less<>> drawings;
   if (pending) *pending = false;
@@ -277,8 +313,8 @@ const Image* installed_controller(std::string_view model, std::string_view art, 
   std::lock_guard guard(lock);
   auto& d = drawings[std::format("{}|{}", model, art)];
   if (!d.done && !d.job.valid())
-    d.job = std::async(std::launch::async, [m = std::string(model), a = std::string(art), cache, wake] {
-      auto pair = draw_installed(m, a, cache);
+    d.job = std::async(std::launch::async, [m = std::string(model), a = std::string(art), store, wake] {
+      auto pair = draw_installed(m, a, store);
       if (wake) wake();
       return pair;
     });

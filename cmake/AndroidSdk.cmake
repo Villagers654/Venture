@@ -3,7 +3,7 @@
 # platform's android.jar. Each is a hash-pinned archive from Google's SDK
 # repository (repository2-3.xml publishes the SHA-1), populated once per
 # machine into the shared source cache like the NDK. User-level only.
-include_guard(GLOBAL)
+include_guard(DIRECTORY)  # sets plain variables: once per including directory
 include("${CMAKE_CURRENT_LIST_DIR}/FetchCacheSource.cmake")
 
 # Build tools 37.0.0 and the API 36 platform (compileSdk). Verified against

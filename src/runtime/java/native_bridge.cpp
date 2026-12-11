@@ -29,6 +29,19 @@
 
 extern "C" void venture_java_native_entry();
 namespace venture::java {
+bool call_guest_free(std::uint64_t function, std::uint64_t pointer) {
+  const auto fn = static_cast<GuestAddr>(function);
+  if (fn == 0 || !Linker::get().library_at(fn)) return false;
+  auto& thread = GuestThread::adopt_current();
+  if (thread.cpu().isa() == GuestIsa::a32) {
+    hle::a32::CallBuilder32 call;
+    call.pointer(static_cast<GuestAddr>(pointer));
+    thread.call32(fn, call);
+  } else {
+    thread.call(fn, {pointer});
+  }
+  return true;
+}
 namespace {
 jclass loader_class = nullptr;
 jmethodID critical_natives_method = nullptr;

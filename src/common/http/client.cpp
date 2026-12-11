@@ -540,6 +540,15 @@ Response get_metavr_os_sdk(std::stop_token stop) {
   return memory("https://repo1.maven.org/maven2/com/meta/metavr/metavr-os-jsdk/maven-metadata.xml", nullptr,
                 256 * 1024, stop, {});
 }
+Response get_controller_model(std::string_view path, std::stop_token stop) {
+  const bool plain = !path.empty() && path.ends_with(".glb") && path.find("..") == path.npos &&
+                     std::ranges::all_of(path, [](char c) {
+                       return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '/' || c == '.';
+                     });
+  if (!plain) throw std::runtime_error("Invalid controller model name.");
+  return memory("https://cdn.jsdelivr.net/npm/@webxr-input-profiles/assets@1.0.20/dist/profiles/" + std::string(path),
+                nullptr, 32 * 1024 * 1024, stop, {});
+}
 Response get_oculusdb_package(std::string_view package, std::stop_token stop) {
   if (!paths::safe_package(package))
     throw std::runtime_error("Invalid package name.");
@@ -627,11 +636,14 @@ static int hex_digit(char c) {
 // copy granted with the headset rather than taken from the store (Theater
 // Elsewhere on such an account; other titles download), so signing in again
 // does not help there.
-std::string refusal(long status) {
+// Other servers (Venture's GitHub releases, mod hosts) answer 404 for a file
+// that is not there.
+std::string refusal(long status, bool meta) {
+  if (status == 404 && !meta)
+    return "The server has no such file (HTTP 404). Update Venture, then try again.";
   if (status == 404)
-    return "Meta's file server won't send this game to this account (HTTP 404). It does this for "
-           "apps that came with the headset rather than from the store. Get the game from the "
-           "Meta Horizon Store on this account, or download it with another account that owns it.";
+    return "Meta won't send this game to this account (HTTP 404), as with apps that came with the headset. "
+           "Get it from the Meta Horizon Store on this account, or download it with an account that owns it.";
   return "File server refused the transfer (HTTP " + std::to_string(status) +
          "). Sign in again, then resume.";
 }
@@ -782,7 +794,8 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
       bool opened = false;
       std::string error;
       const Progress *progress;
-    } sink{&r, part, {}, offset, expected, 0, 0, false, {}, &progress};
+      bool meta;
+    } sink{&r, part, {}, offset, expected, 0, 0, false, {}, &progress, allowed == allowed_delivery};
     auto write = +[](char *b, size_t s, size_t c, void *p) -> size_t {
           auto &out = *static_cast<Sink *>(p);
           auto n = s * c;
@@ -792,7 +805,7 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
             if (!out.opened) {
               auto &hdr = out.response->headers;
               if (out.response->status != 200 && out.response->status != 206)
-                throw std::runtime_error(refusal(out.response->status));
+                throw std::runtime_error(refusal(out.response->status, out.meta));
               auto type = lower(hdr["content-type"]);
               if (type.find("text/html") != type.npos ||
                   type.find("application/json") != type.npos)
@@ -855,7 +868,7 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     }
     // A refusal with an empty body never reaches the write callback's check.
     if (r.status != 200 && r.status != 206)
-      throw std::runtime_error(refusal(r.status));
+      throw std::runtime_error(refusal(r.status, sink.meta));
     if (!sink.opened || !sink.done || (sink.total && sink.done != sink.total) ||
         sink.out.fail())
       throw std::runtime_error(

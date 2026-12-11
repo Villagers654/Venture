@@ -355,7 +355,7 @@ public class Holder {
             # Shared caches (several packages, as the CLI allows) are left alone.
             self.assertTrue((bad / "app.jar").is_file() and (good / "app.jar").is_file())
 
-    def test_unframeable_method_throws_like_art_and_class_still_loads(self):
+    def test_unframeable_method_throws_at_the_missing_class_like_art(self):
         # Unreal's ProfilerAccessor merges types an older framework lacks: ART loads
         # the class and only the method throws when it runs; HotSpot needs frames.
         with tempfile.TemporaryDirectory(prefix="java-soft-", dir=ROOT / "build") as temp:
@@ -368,6 +368,12 @@ public class Soft {
     try { o = c ? new MissingA() : new MissingB(); } catch (RuntimeException e) { o = null; }
     return o;
   }
+  // Lumenoir's OkHttp names android.net.ssl.EchConfigList only behind an SDK
+  // check: ART runs the method and fails only the instruction that needs it.
+  public static int gated(boolean newer, boolean c) {
+    if (newer) { Object o = c ? new MissingA() : new MissingB(); return o.hashCode(); }
+    return 7;
+  }
 }
 class MissingA {} class MissingB {}
 ''', encoding="utf-8")
@@ -377,6 +383,9 @@ public class Driver {
     if (Soft.ok() != 5) throw new AssertionError("working method");
     try { Soft.pick(true); throw new AssertionError("no throw"); }
     catch (NoClassDefFoundError e) { System.out.println("missing " + e.getMessage()); }
+    if (Soft.gated(false, true) != 7) throw new AssertionError("branch without the missing class");
+    try { Soft.gated(true, false); throw new AssertionError("no throw on the missing class"); }
+    catch (NoClassDefFoundError e) { System.out.println("gated " + e.getMessage()); }
   }
 }
 ''', encoding="utf-8")
@@ -393,7 +402,7 @@ public class Driver {
             with zipfile.ZipFile(apk, "w") as archive:
                 archive.write(dex, "classes.dex")
             dest, report = convert(apk, "com.venture.soft", root / "cache")
-            self.assertEqual([f["stage"] for f in report["failures"]], ["frames"])
+            self.assertEqual([f["stage"] for f in report["failures"]], ["frames", "frames"])
             driver = root / "driver"
             driver.mkdir()
             (driver / "Driver.class").write_bytes((classes / "Driver.class").read_bytes())
@@ -401,6 +410,7 @@ public class Driver {
                                  capture_output=True, text=True, env=java_environment())
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("missing Missing", run.stdout)
+            self.assertIn("gated MissingB", run.stdout)
 
 
 if __name__ == "__main__":

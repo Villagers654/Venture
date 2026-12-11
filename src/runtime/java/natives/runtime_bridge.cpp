@@ -583,10 +583,58 @@ jobject to_hardware_buffer(void*, GuestAddr buffer) {
   if (cls) env->DeleteLocalRef(cls);
   return result;
 }
+jobject surface_texture_ref(void*, jobject object) {
+  auto* env = host_env();
+  if (!object) return nullptr;
+  auto cls = env->FindClass("android/graphics/SurfaceTexture");
+  jobject ref = cls && env->IsInstanceOf(object, cls) ? env->NewGlobalRef(object) : nullptr;
+  if (cls) env->DeleteLocalRef(cls);
+  return ref;
+}
+void surface_texture_unref(jobject ref) {
+  if (ref && host_vm()) host_env()->DeleteGlobalRef(ref);
+}
+int surface_texture_call(jobject ref, int op, int texture, float* matrix, std::int64_t* result) {
+  static constexpr struct { const char* name; const char* signature; } kMethods[] = {
+      {"ventureAcquireWindow", "()J"}, {"attachToGLContext", "(I)V"}, {"detachFromGLContext", "()V"},
+      {"updateTexImage", "()V"},       {"getTransformMatrix", "([F)V"}, {"getTimestamp", "()J"}};
+  if (!ref || op < 0 || op >= int(std::size(kMethods))) return -22;
+  auto* env = host_env();
+  auto cls = env->GetObjectClass(ref);
+  auto method = env->GetMethodID(cls, kMethods[op].name, kMethods[op].signature);
+  env->DeleteLocalRef(cls);
+  if (!method) { env->ExceptionClear(); return -38; }
+  switch (op) {
+    case android::st_acquire_window:
+    case android::st_timestamp: {
+      const auto value = env->CallLongMethod(ref, method);
+      if (result && !env->ExceptionCheck()) *result = value;
+      break;
+    }
+    case android::st_attach: env->CallVoidMethod(ref, method, jint(texture)); break;
+    case android::st_matrix: {
+      auto array = env->NewFloatArray(16);
+      if (!array) break;
+      env->CallVoidMethod(ref, method, array);
+      if (matrix && !env->ExceptionCheck()) env->GetFloatArrayRegion(array, 0, 16, matrix);
+      env->DeleteLocalRef(array);
+      break;
+    }
+    default: env->CallVoidMethod(ref, method); break;
+  }
+  if (env->ExceptionCheck()) {
+    // As libandroid: the framework's exception becomes an error code.
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    return -22;
+  }
+  return 0;
+}
 void install_runtime_framework_bridges() {
   static std::once_flag once;
   std::call_once(once, [] { add_framework_natives(register_loopers); add_framework_natives(register_audio_tracks); add_framework_natives(register_media_players); });
-  android::set_surface_bridge({from_surface, to_surface, from_hardware_buffer, to_hardware_buffer});
+  android::set_surface_bridge({from_surface, to_surface, from_hardware_buffer, to_hardware_buffer, surface_texture_ref,
+                              surface_texture_unref, surface_texture_call});
   set_native_activity_bridge({create_activity, activity_event, activity_input});
 }
 void destroy_native_activities() {

@@ -348,7 +348,25 @@ class DiskFile final : public File {
     FILE_END_OF_FILE_INFO end; end.EndOfFile.QuadPart = n;
     return SetFileInformationByHandle(handle_, FileEndOfFileInfo, &end, sizeof(end)) ? 0 : error();
   }
-  int sync() override { return FlushFileBuffers(handle_) ? 0 : error(); }
+  int sync() override {
+    if (FlushFileBuffers(handle_)) return 0;
+    if (GetLastError() != ERROR_ACCESS_DENIED) return error();
+    // Linux fsyncs any descriptor; Windows flushes only a handle with write
+    // access. A directory (LevelDB syncs the database's folder after each new
+    // manifest, so every open of a rime user dictionary failed with EACCES)
+    // has nothing to flush: NTFS journals its entries. A read-only file is
+    // flushed through a write handle to the same file when one can be had;
+    // otherwise the data written through other handles was theirs to flush.
+    FILE_BASIC_INFO basic{};
+    if (GetFileInformationByHandleEx(handle_, FileBasicInfo, &basic, sizeof(basic)) &&
+        (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+      return 0;
+    auto h = ReOpenFile(handle_, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    const int result = FlushFileBuffers(h) ? 0 : error();
+    CloseHandle(h);
+    return result;
+  }
   int set_times(const Timespec* t) override { return change_times(handle_, t); }
   int chmod(std::uint32_t mode) override {
     if (readonly_) return -err::erofs;

@@ -201,6 +201,23 @@ void JNICALL resize_surface(JNIEnv* env, jclass, jlong address, jint width, jint
   });
 }
 
+// {width, height} of the window's next buffers, or null for an invalid window.
+jintArray JNICALL surface_size(JNIEnv* env, jclass, jlong address) {
+  return guarded(env, [&]() -> jintArray {
+    auto window = android::pin_native_window(static_cast<GuestAddr>(address));
+    if (!window) return nullptr;
+    jint size[2]{};
+    {
+      std::lock_guard lock(window->lock);
+      size[0] = window->width;
+      size[1] = window->height;
+    }
+    auto result = env->NewIntArray(2);
+    if (result) env->SetIntArrayRegion(result, 0, 2, size);
+    return result;
+  });
+}
+
 // The window's newest frame after a serial: {width, height, serial low, serial
 // high, ARGB pixels top row first}, or null when none is newer.
 jintArray JNICALL surface_frame(JNIEnv* env, jclass, jlong address, jlong after) {
@@ -516,6 +533,10 @@ jint JNICALL copy_surface(JNIEnv* env, jclass, jlong address, jint left, jint to
   });
 }
 
+jboolean free_guest_allocation(JNIEnv*, jclass, jlong function, jlong pointer) {
+  return call_guest_free(static_cast<std::uint64_t>(function), static_cast<std::uint64_t>(pointer)) ? JNI_TRUE : JNI_FALSE;
+}
+
 void register_natives(JNIEnv* env) {
   auto cls = env->FindClass("com/venture/runtime/NativeHost");
   if (!cls) return;
@@ -544,6 +565,8 @@ void register_natives(JNIEnv* env) {
            return -2;
          }
        })},
+      {const_cast<char*>("freeGuestAllocation"), const_cast<char*>("(JJ)Z"),
+       reinterpret_cast<void*>(free_guest_allocation)},
       {const_cast<char*>("guestTid"), const_cast<char*>("()I"),
        reinterpret_cast<void*>(current_tid)},
       {const_cast<char*>("setThreadPriority"), const_cast<char*>("(II)V"),
@@ -568,6 +591,8 @@ void register_natives(JNIEnv* env) {
        reinterpret_cast<void*>(resize_surface)},
       {const_cast<char*>("surfaceFrame"), const_cast<char*>("(JJ)[I"),
        reinterpret_cast<void*>(surface_frame)},
+      {const_cast<char*>("surfaceSize"), const_cast<char*>("(J)[I"),
+       reinterpret_cast<void*>(surface_size)},
       {const_cast<char*>("readAsset"),
        const_cast<char*>("(Ljava/lang/String;)[B"),
        reinterpret_cast<void*>(read_asset)},
