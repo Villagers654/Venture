@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -15,18 +16,115 @@
 #include <imgui_freetype.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace venture::launcher::ui {
 namespace {
 float g_scale = 1;
 Fonts g_fonts;
+bool g_animating = false;
 struct AnimState {
   float value;
   int frame;
 };
+struct SpringState {
+  float value;
+  float velocity;
+  int frame;
+};
+struct SmoothScrollState {
+  float pos = 0;
+  float target = 0;
+  float velocity = 0;
+  float last_applied = 0;
+  double last_wheel_time = -10;
+  float last_wheel_dir = 0;
+  float boost = 1.f;
+  int last_frame = -10;
+  bool initialized = false;
+  bool active = false;
+  bool precision_mode = false;
+};
 std::unordered_map<ImGuiID, AnimState> g_anim;
+std::unordered_map<ImGuiID, SpringState> g_spring;
+std::unordered_map<ImGuiID, SmoothScrollState> g_scroll;
+float g_wheel_y = 0;
+bool g_wheel_precision = false;
+bool g_wheel_consumed = false;
+double g_last_precision_time = -10;
+
+struct TooltipReq {
+  bool active = false;
+  std::string text;
+  std::string shortcut;
+  ImVec2 anchor_min{};
+  ImVec2 anchor_max{};
+  TooltipSide side = TooltipSide::auto_place;
+};
+struct TooltipState {
+  std::string text;
+  std::string shortcut;
+  ImVec2 anchor_min{};
+  ImVec2 anchor_max{};
+  TooltipSide side = TooltipSide::auto_place;
+  double hover_start = 0.0;
+  double last_visible = -10.0;
+  float alpha = 0.f;
+  bool shown = false;
+  bool fading_out = false;
+};
+TooltipReq g_tip_req;
+TooltipState g_tip;
+
+// Analytic critically-damped spring (damping ratio = 1.0, Apple UIKit / SwiftUI standard).
+void step_critically_damped(float& x, float& v, float target, float response, float dt) {
+  const float omega = 2.0f / std::max(response, 0.005f);
+  const float dx = x - target;
+  const float e = std::exp(-omega * dt);
+  const float next_dx = (dx + (v + omega * dx) * dt) * e;
+  const float next_v = (v - omega * (v + omega * dx) * dt) * e;
+  x = target + next_dx;
+  v = next_v;
+}
+
+float native_wheel_pixels(float viewport_h) {
+#ifdef _WIN32
+  static UINT cached_lines = 3;
+  static double checked_at = -10;
+  const double now = wall_time();
+  if (now - checked_at > 2.0) {
+    checked_at = now;
+    UINT lines = 3;
+    if (SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0))
+      cached_lines = lines;
+  }
+  if (cached_lines == WHEEL_PAGESCROLL) return std::max(s(120), viewport_h * 0.85f);
+  const float lines = float(std::clamp<UINT>(cached_lines, 1u, 12u));
+  return lines * s(36.f);
+#else
+  (void)viewport_h;
+  return s(108.f);
+#endif
+}
+
+// Walks from the hovered ImGui window up to the innermost scrollable ancestor
+// without crossing out of a popup/modal root into a window behind it.
+ImGuiWindow* wheel_target_window() {
+  ImGuiContext& g = *GImGui;
+  ImGuiWindow* w = g.HoveredWindow;
+  while (w) {
+    if (w->ScrollMax.y > 0.5f && !(w->Flags & ImGuiWindowFlags_NoScrollbar)) return w;
+    if (!(w->Flags & ImGuiWindowFlags_ChildWindow)) break;
+    w = w->ParentWindow;
+  }
+  return nullptr;
+}
 
 std::string encode(char32_t cp) {
   std::string out;
@@ -93,13 +191,17 @@ ImFont* add_font(const std::string& path, const std::string& icon_path) {
   auto& io = ImGui::GetIO();
   if (path.empty()) return nullptr;
   ImFontConfig base;
+  base.OversampleH = 2;
+  base.OversampleV = 1;
   base.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
   ImFont* font = io.Fonts->AddFontFromFileTTF(path.c_str(), kBody, &base);
   if (!font) return nullptr;
   if (!icon_path.empty()) {
     ImFontConfig merge;
     merge.MergeMode = true;
-    merge.PixelSnapH = true;
+    merge.OversampleH = 2;
+    merge.OversampleV = 2;
+    merge.PixelSnapH = false;
     merge.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
     if (icon_path == kEmbeddedIcons) {
       merge.FontDataOwnedByAtlas = false;
@@ -219,19 +321,175 @@ const char* icon(char32_t code_point) {
 void set_scale(float value) { g_scale = value; }
 float scale() { return g_scale; }
 
+double wall_time() {
+  static const auto t0 = std::chrono::steady_clock::now();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void begin_motion_frame() {
+  g_animating = false;
+  g_wheel_consumed = false;
+  g_tip_req.active = false;
+}
+void request_motion() { g_animating = true; }
+bool is_animating() { return g_animating; }
+
 float anim(ImGuiID id, float target, float speed) {
   int frame = ImGui::GetFrameCount();
   auto [it, inserted] = g_anim.try_emplace(id, AnimState{target, frame});
   if (!inserted && it->second.frame != frame) {
-    float dt = ImGui::GetIO().DeltaTime;
+    float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.f / 1000.f, 1.f / 20.f);
     float k = 1 - std::exp(-speed * dt);
     it->second.value += (target - it->second.value) * k;
-    if (std::abs(target - it->second.value) < 0.001f) it->second.value = target;
+    if (std::abs(target - it->second.value) < 0.0005f) {
+      it->second.value = target;
+    } else {
+      g_animating = true;
+    }
     it->second.frame = frame;
+  } else if (std::abs(target - it->second.value) >= 0.0005f) {
+    g_animating = true;
   }
   return it->second.value;
 }
 float anim(const char* key, float target, float speed) { return anim(ImGui::GetID(key), target, speed); }
+
+float spring(ImGuiID id, float target, float response) {
+  int frame = ImGui::GetFrameCount();
+  auto [it, inserted] = g_spring.try_emplace(id, SpringState{target, 0.f, frame});
+  const float val_eps = std::max(0.0005f, std::abs(target) * 1e-4f);
+  const float vel_eps = std::max(0.005f, std::abs(target) * 1e-3f);
+  if (!inserted && it->second.frame != frame) {
+    float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.f / 1000.f, 1.f / 20.f);
+    step_critically_damped(it->second.value, it->second.velocity, target, response, dt);
+    if (std::abs(target - it->second.value) < val_eps && std::abs(it->second.velocity) < vel_eps) {
+      it->second.value = target;
+      it->second.velocity = 0.f;
+    } else {
+      g_animating = true;
+    }
+    it->second.frame = frame;
+  } else if (std::abs(target - it->second.value) >= val_eps || std::abs(it->second.velocity) >= vel_eps) {
+    g_animating = true;
+  }
+  return it->second.value;
+}
+float spring(const char* key, float target, float response) { return spring(ImGui::GetID(key), target, response); }
+float ease_out(float t) {
+  t = std::clamp(t, 0.f, 1.f);
+  return 1.f - std::pow(1.f - t, 3.5f);
+}
+
+// --- smooth scrolling --------------------------------------------------------
+void begin_input_frame() {
+  g_wheel_y = 0;
+  g_wheel_precision = false;
+}
+
+void feed_wheel(float delta_y, float /*delta_x*/, bool precision) {
+  g_wheel_y += delta_y;
+  const double now = wall_time();
+  if (precision) {
+    g_wheel_precision = true;
+    g_last_precision_time = now;
+  } else if (now - g_last_precision_time < 0.25) {
+    // Keep high-resolution touchpad swipes in precision mode even if a single
+    // fast frame happens to land on an integer multiple of WHEEL_DELTA.
+    g_wheel_precision = true;
+  }
+}
+
+void smooth_scroll() {
+  ImGuiWindow* win = ImGui::GetCurrentWindow();
+  if (!win) return;
+  const int frame = ImGui::GetFrameCount();
+  const float max_y = win->ScrollMax.y;
+  const float cur_y = win->Scroll.y;
+  auto& st = g_scroll[win->ID];
+
+  const bool dragging_bar = ImGui::GetActiveID() == ImGui::GetWindowScrollbarID(win, ImGuiAxis_Y);
+  const bool pending_programmatic = win->ScrollTarget.y < FLT_MAX;
+  const float clamped_last = std::clamp(st.last_applied, 0.f, max_y);
+  const bool external_jump =
+      !st.initialized || (frame - st.last_frame > 2) || dragging_bar || std::abs(cur_y - clamped_last) > 1.5f;
+
+  if (external_jump || pending_programmatic) {
+    st.pos = st.target = cur_y;
+    st.velocity = 0.f;
+    st.active = false;
+    st.initialized = true;
+  }
+
+  st.target = std::clamp(st.target, 0.f, max_y);
+  if (st.pos > max_y) {
+    st.pos = max_y;
+    if (st.velocity > 0.f) st.velocity = 0.f;
+  }
+
+  if (!g_wheel_consumed && g_wheel_y != 0.f && max_y > 0.5f && wheel_target_window() == win) {
+    g_wheel_consumed = true;
+    const double now = wall_time();
+    const float base_step = native_wheel_pixels(win->InnerRect.GetHeight());
+    const float dir = g_wheel_y > 0.f ? -1.f : 1.f;
+    if (g_wheel_precision) {
+      // Precision touchpad / high-res wheel: track 1:1 with ultra-short bridge
+      // smoothing to prevent 60Hz input judder on 120/144/240Hz displays.
+      const float delta = -g_wheel_y * base_step;
+      if ((delta < 0.f && st.target > st.pos) || (delta > 0.f && st.target < st.pos)) {
+        st.target = st.pos;
+        st.velocity *= 0.1f;
+      }
+      st.target = std::clamp(st.target + delta, 0.f, max_y);
+      st.precision_mode = true;
+      st.active = true;
+    } else {
+      // Discrete detented wheel: honor OS lines-per-notch with subtle
+      // rapid-flick acceleration and instant direction reversal.
+      if (dir == st.last_wheel_dir && (now - st.last_wheel_time) < 0.14)
+        st.boost = std::min(1.65f, st.boost + 0.18f);
+      else if (dir != st.last_wheel_dir || (now - st.last_wheel_time) > 0.22)
+        st.boost = 1.f;
+      st.last_wheel_time = now;
+      st.last_wheel_dir = dir;
+
+      const float delta = -g_wheel_y * base_step * st.boost;
+      if ((delta < 0.f && st.target > st.pos) || (delta > 0.f && st.target < st.pos)) {
+        st.target = st.pos;
+        st.velocity *= 0.15f;
+      }
+      st.target = std::clamp(st.target + delta, 0.f, max_y);
+      st.precision_mode = false;
+      st.active = true;
+    }
+  }
+
+  if (st.active && !pending_programmatic) {
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.f / 1000.f, 1.f / 20.f);
+    // Critically damped spring: ~35ms response for precision touchpads (glued to finger),
+    // ~115ms response for detented mice (silky, crisp native Windows/Chrome glide).
+    const float response = st.precision_mode ? 0.032f : 0.115f;
+    step_critically_damped(st.pos, st.velocity, st.target, response, dt);
+    if (st.pos < 0.f) {
+      st.pos = 0.f;
+      st.velocity = 0.f;
+    } else if (st.pos > max_y) {
+      st.pos = max_y;
+      st.velocity = 0.f;
+    }
+    if (std::abs(st.target - st.pos) < 0.15f && std::abs(st.velocity) < 1.5f) {
+      st.pos = st.target;
+      st.velocity = 0.f;
+      st.active = false;
+    } else {
+      g_animating = true;
+    }
+    ImGui::SetScrollY(st.pos);
+    st.last_applied = st.pos;
+  } else {
+    st.last_applied = cur_y;
+  }
+  st.last_frame = frame;
+}
 
 void apply_style() {
   ImGuiStyle& st = ImGui::GetStyle();
@@ -243,21 +501,21 @@ void apply_style() {
   st.ItemInnerSpacing = {8, 6};
   st.CellPadding = {0, 0};
   st.IndentSpacing = 18;
-  st.ScrollbarSize = 6;
-  st.GrabMinSize = 24;
+  st.ScrollbarSize = 7;
+  st.GrabMinSize = 28;
   st.WindowRounding = 0;
   st.ChildRounding = 12;
   st.FrameRounding = 10;
   st.PopupRounding = 12;
-  st.ScrollbarRounding = 6;
+  st.ScrollbarRounding = 7;
   st.GrabRounding = 6;
   st.TabRounding = 8;
   st.WindowBorderSize = 0;
   st.ChildBorderSize = 0;
-  st.PopupBorderSize = 0;
+  st.PopupBorderSize = 1;
   st.FrameBorderSize = 0;
   st.SeparatorTextBorderSize = 1;
-  st.DisabledAlpha = 0.4f;
+  st.DisabledAlpha = 0.42f;
   st.SelectableTextAlign = {0, 0.5f};
   ImVec4* c = st.Colors;
   using color::v;
@@ -274,9 +532,9 @@ void apply_style() {
   c[ImGuiCol_TitleBg] = v(color::bg);
   c[ImGuiCol_TitleBgActive] = v(color::bg);
   c[ImGuiCol_ScrollbarBg] = v(IM_COL32(0, 0, 0, 0));
-  c[ImGuiCol_ScrollbarGrab] = v(IM_COL32(255, 255, 255, 30));
-  c[ImGuiCol_ScrollbarGrabHovered] = v(IM_COL32(255, 255, 255, 52));
-  c[ImGuiCol_ScrollbarGrabActive] = v(IM_COL32(255, 255, 255, 70));
+  c[ImGuiCol_ScrollbarGrab] = v(IM_COL32(255, 255, 255, 24));
+  c[ImGuiCol_ScrollbarGrabHovered] = v(IM_COL32(255, 255, 255, 62));
+  c[ImGuiCol_ScrollbarGrabActive] = v(IM_COL32(255, 255, 255, 92));
   c[ImGuiCol_CheckMark] = v(color::accent_text);
   c[ImGuiCol_SliderGrab] = v(color::accent);
   c[ImGuiCol_SliderGrabActive] = v(color::accent_hi);
@@ -292,44 +550,45 @@ void apply_style() {
   c[ImGuiCol_ResizeGrip] = v(IM_COL32(0, 0, 0, 0));
   c[ImGuiCol_TextSelectedBg] = v(color::alpha(color::accent, 0.45f));
   c[ImGuiCol_NavCursor] = v(color::selected);
-  c[ImGuiCol_ModalWindowDimBg] = v(IM_COL32(12, 13, 15, 180));
+  c[ImGuiCol_ModalWindowDimBg] = v(IM_COL32(10, 11, 13, 205));
   c[ImGuiCol_PlotHistogram] = v(color::accent);
   // Lines are drawn as geometry: the baked line textures need linear
   // sampling, and the atlas is sampled nearest (see begin_frame).
   st.AntiAliasedLinesUseTex = false;
+  // Circles and rounded corners within a tenth of a pixel of round (ImGui's
+  // default allows 0.3, which shows facets on rings and large pills).
+  st.CircleTessellationMaxError = 0.1f;
   st.ScaleAllSizes(g_scale);
   st.FontScaleDpi = g_scale;
 }
 
 // --- drawing ---------------------------------------------------------------------
-// The glyph atlas is sampled nearest: glyphs keep the font's fractional
-// advances, and each lands on whole pixels instead of being smeared across
-// two by linear filtering. Artwork switches back to linear around its draw.
-void begin_frame(bool crisp_glyphs) {
-  auto& io = ImGui::GetPlatformIO();
-  if (crisp_glyphs && io.DrawCallback_SetSamplerNearest)
-    ImGui::GetBackgroundDrawList()->AddCallback(io.DrawCallback_SetSamplerNearest, nullptr);
-}
+// Keep ImGui's bilinear sampler active for the oversampled FreeType atlas so
+// 2x oversampled glyphs and icons downsample cleanly at any HiDPI scale
+// (100%, 125%, 150%, 175%, 200%) without dropping pixels or clipping strokes.
+namespace {
+float font_px(float size) { return std::max(1.f, std::round(s(size))); }
+}  // namespace
+
+void begin_frame(bool /*crisp_glyphs*/) {}
 
 void draw_image(ImDrawList* dl, ImTextureID texture, ImVec2 a, ImVec2 b, ImVec2 uv0, ImVec2 uv1, ImU32 col,
                 float rounding, ImDrawFlags corners) {
-  auto& io = ImGui::GetPlatformIO();
-  bool switch_sampler = io.DrawCallback_SetSamplerLinear && io.DrawCallback_SetSamplerNearest;
-  if (switch_sampler) dl->AddCallback(io.DrawCallback_SetSamplerLinear, nullptr);
   if (rounding > 0)
     dl->AddImageRounded(texture, a, b, uv0, uv1, col, rounding, corners);
   else
     dl->AddImage(texture, a, b, uv0, uv1, col);
-  if (switch_sampler) dl->AddCallback(io.DrawCallback_SetSamplerNearest, nullptr);
 }
 
 void draw_text(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col, std::string_view text,
                float wrap_width) {
-  dl->AddText(font, s(size), pos, col, text.data(), text.data() + text.size(), wrap_width);
+  dl->AddText(font, font_px(size), {pos.x, std::round(pos.y)}, col, text.data(), text.data() + text.size(), wrap_width);
 }
 
 ImVec2 measure(ImFont* font, float size, std::string_view text, float wrap_width) {
-  return font->CalcTextSizeA(s(size), FLT_MAX, wrap_width, text.data(), text.data() + text.size());
+  // An empty view may have no data, and ImGui reads a null begin as a C string.
+  if (text.empty()) text = "";
+  return font->CalcTextSizeA(font_px(size), FLT_MAX, wrap_width, text.data(), text.data() + text.size());
 }
 
 std::string ellipsize(ImFont* font, float size, std::string_view text, float max_width) {
@@ -368,6 +627,36 @@ void vertical_fade(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom) 
   dl->AddRectFilledMultiColor(a, b, top, top, bottom, bottom);
 }
 
+void scroll_edge_fade(ImDrawList* dl, ImVec2 top_left, float width, float scroll_y, ImU32 bg_col) {
+  const float alpha = std::clamp(scroll_y / s(20), 0.f, 1.f);
+  if (alpha <= 0.01f) return;
+  const float h = s(20);
+  vertical_fade(dl, top_left, {top_left.x + width, top_left.y + h}, color::alpha(bg_col, 0.94f * alpha),
+                color::alpha(bg_col, 0.f));
+  hline(dl, top_left.x, top_left.x + width, top_left.y, color::alpha(color::stroke, alpha));
+}
+
+void draw_sidebar_icon(ImDrawList* dl, ImVec2 center, float size, bool collapsed, ImU32 col) {
+  const float w = std::round(s(size));
+  const float h = std::round(s(size * 0.80f));
+  const float t = std::max(1.f, std::round(s(1.35f)));
+  const ImVec2 a{std::round(center.x - w * 0.5f), std::round(center.y - h * 0.5f)};
+  const ImVec2 b{a.x + w, a.y + h};
+  const float r = s(3.f);
+  const float split_x = std::round(a.x + w * 0.34f);
+  if (!collapsed) {
+    // Subtly fill the left pane when expanded so the icon immediately conveys open state.
+    dl->AddRectFilled({a.x + t, a.y + t}, {split_x, b.y - t}, color::alpha(col, 0.22f), std::max(0.f, r - t),
+                      ImDrawFlags_RoundCornersLeft);
+  }
+  dl->AddRect(a, b, col, r, 0, t);
+  dl->AddRectFilled({split_x, a.y + t * 0.5f}, {split_x + t, b.y - t * 0.5f}, col);
+}
+
+void status_dot(ImDrawList* dl, ImVec2 center, float radius, ImU32 col) {
+  dl->AddCircleFilled(center, s(radius), col, 0);
+}
+
 namespace {
 bool g_on_card = false;
 ImU32 field_bg(float t) {
@@ -381,30 +670,102 @@ void hline(ImDrawList* dl, float x0, float x1, float y, ImU32 col) {
   dl->AddRectFilled({x0, y}, {x1, y + std::max(1.f, std::round(s(1)))}, col);
 }
 
+void vline(ImDrawList* dl, float x, float y0, float y1, ImU32 col) {
+  x = std::round(x);
+  dl->AddRectFilled({x, y0}, {x + std::max(1.f, std::round(s(1))), y1}, col);
+}
+
 namespace {
 // Ink bounds of a glyph relative to its text origin, in pixels.
 bool ink(ImFont* font, float size, ImWchar cp, ImVec4* out) {
-  ImFontBaked* baked = font->GetFontBaked(s(size));
+  const float px = font_px(size);
+  ImFontBaked* baked = font->GetFontBaked(px);
   const ImFontGlyph* g = baked ? baked->FindGlyphNoFallback(cp) : nullptr;
   if (!g || !g->Visible) return false;
-  float k = s(size) / baked->Size;
+  float k = px / baked->Size;
   *out = {g->X0 * k, g->Y0 * k, g->X1 * k, g->Y1 * k};
+  return true;
+}
+
+// The glyph's drawn pixels, which can sit off-center in the box ink() gives
+// (the rasterizer's bitmap keeps empty rows and columns). Read from the font
+// atlas; falls back to ink() when the atlas has no CPU copy.
+bool painted_ink(ImFont* font, float size, ImWchar cp, ImVec4* out) {
+  if (!ink(font, size, cp, out)) return false;
+  ImFontBaked* baked = font->GetFontBaked(font_px(size));
+  const ImFontGlyph* g = baked->FindGlyphNoFallback(cp);
+  ImFontAtlas* atlas = font->OwnerAtlas;
+  ImTextureData* tex = atlas ? atlas->TexData : nullptr;
+  ImFontAtlasRect r;
+  if (!tex || !tex->Pixels || g->PackId < 0 || !atlas->GetCustomRect(g->PackId, &r) || !r.w || !r.h) return true;
+  // text_y runs for nearly every label each frame; scan each glyph once per
+  // atlas texture.
+  using Key = std::tuple<const ImFont*, float, ImWchar, int>;
+  static std::map<Key, ImVec4> painted;
+  const Key key{font, font_px(size), cp, tex->UniqueID};
+  if (auto it = painted.find(key); it != painted.end()) {
+    *out = it->second;
+    return true;
+  }
+  const int alpha = tex->Format == ImTextureFormat_Alpha8 ? 0 : 3;
+  int x0 = r.w, y0 = r.h, x1 = -1, y1 = -1;
+  for (int y = 0; y < r.h; ++y)
+    for (int x = 0; x < r.w; ++x)
+      if (static_cast<const unsigned char*>(tex->GetPixelsAt(r.x + x, r.y + y))[alpha] >= 64) {
+        x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+      }
+  if (x1 >= 0) {
+    const float sx = (out->z - out->x) / r.w, sy = (out->w - out->y) / r.h;
+    *out = {out->x + x0 * sx, out->y + y0 * sy, out->x + (x1 + 1) * sx, out->y + (y1 + 1) * sy};
+  }
+  painted.emplace(key, *out);
   return true;
 }
 }  // namespace
 
+ImVec2 ink_span(ImFont* font, float size, std::string_view text) {
+  const ImVec2 box = measure(font, size, text);
+  if (text.empty()) return {0, 0};
+  const char *at = text.data(), *end = at + text.size(), *last_at = at;
+  unsigned int first = 0, last = 0;
+  at += ImTextCharFromUtf8(&first, at, end);
+  last = first;
+  while (at < end) {
+    last_at = at;
+    at += ImTextCharFromUtf8(&last, at, end);
+  }
+  ImVec4 a, b;
+  if (!painted_ink(font, size, ImWchar(first), &a) || !painted_ink(font, size, ImWchar(last), &b)) return {0, box.x};
+  const float before_last = measure(font, size, std::string_view(text.data(), size_t(last_at - text.data()))).x;
+  return {a.x, before_last + b.z};
+}
+
+float caps_y(ImFont* font, float size, float top, float height) {
+  ImVec4 h;
+  if (!painted_ink(font, size, 'E', &h)) return text_y(font, size, top, height);
+  return top + (height - (h.w - h.y)) * 0.5f - h.y;
+}
+
 float text_y(ImFont* font, float size, float top, float height) {
   // Center the cap height (the "H"), not the line box: Segoe UI's box has
   // more room above the caps than below the baseline, so box centering sits
-  // text visibly low next to icons and inside pills.
+  // text visibly low next to icons and inside pills. The glyph's bitmap box
+  // keeps empty rows that differ by size, so measure the painted pixels.
   ImVec4 h;
-  if (!ink(font, size, 'H', &h)) return std::round(top + (height - s(size)) * 0.5f);
-  return std::round(top + (height - (h.w - h.y)) * 0.5f - h.y);
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top + (height - s(size)) * 0.5f);
+  // An odd leftover pixel goes below: text a hair high reads as centred.
+  return std::ceil(top + (height - (h.w - h.y)) * 0.5f - h.y - 0.5f);
+}
+
+float baseline(ImFont* font, float size, float top) {
+  ImVec4 h;
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top) + s(size);
+  return std::round(top) + h.w;
 }
 
 float cap_center(ImFont* font, float size, float top) {
   ImVec4 h;
-  if (!ink(font, size, 'H', &h)) return std::round(top) + s(size) * 0.5f;
+  if (!painted_ink(font, size, 'H', &h)) return std::round(top) + s(size) * 0.5f;
   return std::round(top) + (h.y + h.w) * 0.5f;
 }
 
@@ -415,8 +776,10 @@ void draw_glyph(ImDrawList* dl, char32_t glyph, float size, ImVec2 center, ImU32
   // its line box.
   ImVec4 k;
   ImVec2 pos;
-  if (ink(g_fonts.regular, size, ImWchar(glyph), &k)) {
-    pos = {std::round(center.x - (k.x + k.z) * 0.5f), std::round(center.y - (k.y + k.w) * 0.5f)};
+  if (painted_ink(g_fonts.regular, size, ImWchar(glyph), &k)) {
+    // A half-pixel tie goes up and left: std::round would put the ink a
+    // pixel right of and below the center of the circle or pill around it.
+    pos = {std::ceil(center.x - (k.x + k.z) * 0.5f - 0.5f), std::ceil(center.y - (k.y + k.w) * 0.5f - 0.5f)};
   } else {
     ImVec2 gs = measure(g_fonts.regular, size, g);
     pos = {std::round(center.x - gs.x * 0.5f), std::round(center.y - gs.y * 0.5f)};
@@ -430,6 +793,7 @@ namespace {
 struct Interaction {
   bool clicked, hovered, held;
   float hover;
+  float press;
 };
 Interaction interact(const char* id, ImVec2 size, bool enabled = true) {
   ImGui::BeginDisabled(!enabled);
@@ -438,8 +802,10 @@ Interaction interact(const char* id, ImVec2 size, bool enabled = true) {
   bool hovered = enabled && ImGui::IsItemHovered();
   bool held = enabled && ImGui::IsItemActive();
   if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-  float t = anim(ImGui::GetItemID(), hovered ? 1.f : 0.f, 20);
-  return {clicked && enabled, hovered, held, t};
+  const ImGuiID item_id = ImGui::GetItemID();
+  float t = anim(item_id, hovered ? 1.f : 0.f, 22);
+  float p = anim(item_id ^ 0x5A3C9E1Du, held ? 1.f : 0.f, 34);
+  return {clicked && enabled, hovered, held, t, p};
 }
 std::string_view visible_label(const char* id_label) {
   std::string_view full(id_label);
@@ -488,28 +854,31 @@ bool button(const char* id_label, char32_t glyph, Tone tone, ImVec2 size, bool e
   auto in = interact("##button", size, enabled);
   float t = in.hover;
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  ImVec2 q{p.x + size.x, p.y + size.y};
-  float r = size.y * 0.5f;
+  // Subtle tactile press compression without disturbing surrounding layout.
+  const float inset = s(0.9f) * in.press;
+  ImVec2 dp{p.x + inset, p.y + inset * 0.7f};
+  ImVec2 dq{p.x + size.x - inset, p.y + size.y - inset * 0.7f};
+  float r = (dq.y - dp.y) * 0.5f;
   ImU32 bg = 0, fg = color::text;
   switch (tone) {
     case Tone::primary:
-      bg = in.held ? color::accent_lo : color::mix(color::accent, color::accent_hi, t);
+      bg = color::mix(color::mix(color::accent, color::accent_hi, t), color::accent_lo, in.press);
       fg = color::on_accent;
       break;
     case Tone::secondary:
-      bg = in.held ? color::surface_top : color::mix(color::surface_hi, color::surface_top, t);
+      bg = color::mix(color::mix(color::surface_hi, color::surface_top, t), color::surface, in.press * 0.25f);
       break;
     case Tone::ghost:
-      bg = color::alpha(color::surface_hi, in.held ? 1.f : t);
-      fg = color::mix(color::text2, color::text, t);
+      bg = color::alpha(color::surface_hi, std::max(in.press, t));
+      fg = color::mix(color::text2, color::text, std::max(t, in.press));
       break;
     case Tone::danger:
-      bg = in.held ? color::mix(color::danger, IM_COL32(0, 0, 0, 255), 0.15f)
-                   : color::mix(color::danger, IM_COL32(255, 255, 255, 255), 0.08f * t);
+      bg = color::mix(color::mix(color::danger, IM_COL32(255, 255, 255, 255), 0.08f * t),
+                      color::mix(color::danger, IM_COL32(0, 0, 0, 255), 0.15f), in.press);
       fg = IM_COL32_WHITE;
       break;
     case Tone::light:
-      bg = in.held ? IM_COL32(200, 203, 209, 255) : color::mix(color::selected, IM_COL32_WHITE, t);
+      bg = color::mix(color::mix(color::selected, IM_COL32_WHITE, t), IM_COL32(200, 203, 209, 255), in.press);
       fg = color::on_selected;
       break;
   }
@@ -517,7 +886,7 @@ bool button(const char* id_label, char32_t glyph, Tone tone, ImVec2 size, bool e
     bg = color::alpha(bg, 0.4f);
     fg = color::alpha(fg, 0.45f);
   }
-  dl->AddRectFilled(p, q, bg, r);
+  dl->AddRectFilled(dp, dq, bg, r);
   float x = std::round(p.x + (size.x - content) * 0.5f);
   if (image) {
     float h = std::round(glyph_size.y * 0.5f), cy = std::round(p.y + size.y * 0.5f);
@@ -540,9 +909,10 @@ bool icon_button(const char* id, char32_t glyph, const char* tip, float size, bo
   ImDrawList* dl = ImGui::GetWindowDrawList();
   ImVec2 c{p.x + dim.x * 0.5f, p.y + dim.y * 0.5f};
   float rest = filled ? 1.f : 0.f;
+  float radius = dim.x * 0.5f - s(0.9f) * in.press;
   ImU32 bg = color::alpha(filled ? color::mix(color::surface_hi, color::surface_top, in.hover) : color::surface_hi,
-                          std::max(rest, in.held ? 1.f : in.hover));
-  dl->AddCircleFilled(c, dim.x * 0.5f, bg, 40);
+                          std::max(rest, std::max(in.press, in.hover)));
+  dl->AddCircleFilled(c, radius, bg, 0);
   ImU32 fg = enabled ? color::mix(color::text2, color::text, std::max(in.hover, rest * 0.6f))
                      : color::alpha(color::text3, 0.6f);
   if (*icon(glyph))
@@ -558,17 +928,35 @@ bool icon_button(const char* id, char32_t glyph, const char* tip, float size, bo
 bool filter_chip(const char* id_label, bool selected) {
   std::string_view shown = visible_label(id_label);
   ImFont* font = g_fonts.semibold;
-  ImVec2 ts = measure(font, kSmall + 1, shown);
-  ImVec2 size{ts.x + s(28), s(34)};
+  // "Label  12": the count is drawn on its own, a tight gap after the label and
+  // in a quieter tone, so it reads as part of the label instead of trailing it.
+  std::string_view label = shown, count;
+  if (const auto split = shown.rfind("  "); split != std::string_view::npos) {
+    label = shown.substr(0, split);
+    count = shown.substr(split + 2);
+  }
+  const float count_gap = count.empty() ? 0.f : std::round(s(5));
+  const float label_w = measure(font, kSmall + 1, label).x;
+  const float count_w = count.empty() ? 0.f : measure(font, kSmall + 1, count).x;
+  ImVec2 size{std::round(label_w + count_gap + count_w + s(32)), s(38)};  // the search field's height
   ImGui::PushID(id_label);
   ImVec2 p = ImGui::GetCursorScreenPos();
   auto in = interact("##chip", size);
   float sel = anim(ImGui::GetID("sel"), selected ? 1.f : 0.f, 22);
   ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float inset = s(0.75f) * in.press;
+  ImVec2 dp{p.x + inset, p.y + inset * 0.7f}, dq{p.x + size.x - inset, p.y + size.y - inset * 0.7f};
+  const float r = (dq.y - dp.y) * 0.5f;
   ImU32 rest = color::mix(color::surface, color::surface_hi, in.hover);
-  dl->AddRectFilled(p, {p.x + size.x, p.y + size.y}, color::mix(rest, color::selected, sel), size.y * 0.5f);
+  dl->AddRectFilled(dp, dq, color::mix(rest, color::selected, sel), r);
   ImU32 fg = color::mix(color::text, color::on_selected, sel);
-  draw_text(dl, font, kSmall + 1, {std::round(p.x + s(14)), text_y(font, kSmall + 1, p.y, size.y)}, fg, shown);
+  const float ty = text_y(font, kSmall + 1, p.y, size.y);
+  const float tx = std::round(p.x + (size.x - (label_w + count_gap + count_w)) * 0.5f);
+  draw_text(dl, font, kSmall + 1, {tx, ty}, fg, label);
+  if (!count.empty())
+    draw_text(dl, font, kSmall + 1, {std::round(tx + label_w + count_gap), ty},
+              color::mix(color::mix(color::text2, color::text, 0.35f), color::mix(color::on_selected, color::text3, 0.4f), sel),
+              count);
   ImGui::PopID();
   return in.clicked;
 }
@@ -605,8 +993,11 @@ void progress_bar(float fraction, ImVec2 size, bool indeterminate, ImU32 fill_co
   float r = size.y * 0.5f;
   dl->AddRectFilled(p, q, color::surface_top, r);
   if (indeterminate) {
-    float t = std::fmod(float(ImGui::GetTime()) * 0.7f, 1.f);
-    float w = size.x * 0.28f;
+    request_motion();
+    float raw = std::fmod(float(wall_time()) * 0.72f, 1.f);
+    // Smooth ease-in-out sweep across the bar instead of a constant-speed jump.
+    float t = 0.5f - 0.5f * std::cos(raw * IM_PI);
+    float w = size.x * (0.22f + 0.12f * std::sin(raw * IM_PI));
     float x0 = p.x - w + (size.x + w) * t;
     dl->PushClipRect(p, q, true);
     dl->AddRectFilled({x0, p.y}, {x0 + w, q.y}, fill_col, r);
@@ -626,14 +1017,16 @@ bool search_field(const char* id, const char* hint, std::string* value, float wi
   ImDrawList* dl = ImGui::GetWindowDrawList();
   bool focused = ImGui::GetID("##input") == ImGui::GetActiveID();
   bool hovered = ImGui::IsMouseHoveringRect(p, {p.x + width, p.y + height});
-  float t = anim(ImGui::GetID("focus"), focused ? 1.f : 0.f, 16);
-  float h = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 16);
-  dl->AddRectFilled(p, {p.x + width, p.y + height}, field_bg(std::max(t, h * 0.6f)), height * 0.5f);
+  float t = anim(ImGui::GetID("focus"), focused ? 1.f : 0.f, 18);
+  float h = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 18);
+  const float r = height * 0.5f;
+  dl->AddRectFilled(p, {p.x + width, p.y + height}, field_bg(std::max(t, h * 0.6f)), r);
   if (t > 0.01f)
-    dl->AddRect(p, {p.x + width, p.y + height}, color::alpha(color::selected, 0.55f * t), height * 0.5f, 0, s(1.5f));
+    dl->AddRect(p, {p.x + width, p.y + height}, color::alpha(color::selected, 0.55f * t), r, 0, s(1.5f));
   float left = s(16);
   if (const char* g = icon(icons::search); *g) {
-    draw_glyph(dl, icons::search, kSmall + 1, {p.x + s(24), p.y + height * 0.5f}, color::text2);
+    draw_glyph(dl, icons::search, kSmall + 1, {p.x + s(24), p.y + height * 0.5f},
+               color::mix(color::text2, color::text, t));
     left = s(42);
   }
   bool clear = !value->empty();
@@ -662,23 +1055,34 @@ bool search_field(const char* id, const char* hint, std::string* value, float wi
 }
 
 FieldResult text_field(const char* id, const char* hint, std::string* value, float width, int flags) {
-  const float height = s(38), pad = s(14);
+  const float height = s(38), pad = s(14), r = s(10);
   const ImVec2 p = ImGui::GetCursorScreenPos();
+  ImGui::PushID(id);
+  const bool focused = ImGui::GetID(id) == ImGui::GetActiveID();
+  const bool hovered = ImGui::IsMouseHoveringRect(p, {p.x + width, p.y + height});
+  const float t = anim(ImGui::GetID("focus"), focused ? 1.f : 0.f, 18);
+  const float h = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 18);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
   // The box is drawn here and the input sits inside its padding, so ImGui clips
   // the text there (it clips at its own frame, which has no right inset).
-  ImGui::GetWindowDrawList()->AddRectFilled(p, {p.x + width, p.y + height}, color::surface_hi, s(10));
+  dl->AddRectFilled(p, {p.x + width, p.y + height}, field_bg(std::max(t, h * 0.6f)), r);
+  if (t > 0.01f)
+    dl->AddRect(p, {p.x + width, p.y + height}, color::alpha(color::selected, 0.55f * t), r, 0, s(1.5f));
   ImGui::SetCursorScreenPos({p.x + pad, p.y});
   ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+  ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
+  ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, text_y(ImGui::GetFont(), kBody, 0, height)});
   ImGui::SetNextItemWidth(width - 2 * pad);
-  FieldResult r;
-  r.entered = ImGui::InputTextWithHint(id, hint, value, flags) && (flags & ImGuiInputTextFlags_EnterReturnsTrue);
-  r.committed = ImGui::IsItemDeactivatedAfterEdit();
+  FieldResult r_out;
+  r_out.entered = ImGui::InputTextWithHint(id, hint, value, flags) && (flags & ImGuiInputTextFlags_EnterReturnsTrue);
+  r_out.committed = ImGui::IsItemDeactivatedAfterEdit();
   ImGui::PopStyleVar();
-  ImGui::PopStyleColor();
+  ImGui::PopStyleColor(3);
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy({width, height});
-  return r;
+  ImGui::PopID();
+  return r_out;
 }
 
 bool submit_field(const char* id, const char* hint, std::string* value, float width, char32_t glyph,
@@ -689,13 +1093,16 @@ bool submit_field(const char* id, const char* hint, std::string* value, float wi
   ImDrawList* dl = ImGui::GetWindowDrawList();
   bool focused = ImGui::GetID("##input") == ImGui::GetActiveID();
   bool hovered = ImGui::IsMouseHoveringRect(p, {p.x + width, p.y + height});
-  float t = anim(ImGui::GetID("focus"), focused ? 1.f : 0.f, 16);
-  float h = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 16);
-  dl->AddRectFilled(p, {p.x + width, p.y + height}, field_bg(std::max(t, h * 0.6f)), height * 0.5f);
+  float t = anim(ImGui::GetID("focus"), focused ? 1.f : 0.f, 18);
+  float h = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 18);
+  const float r = height * 0.5f;
+  dl->AddRectFilled(p, {p.x + width, p.y + height}, field_bg(std::max(t, h * 0.6f)), r);
   if (t > 0.01f)
-    dl->AddRect(p, {p.x + width, p.y + height}, color::alpha(color::selected, 0.55f * t), height * 0.5f, 0, s(1.5f));
+    dl->AddRect(p, {p.x + width, p.y + height}, color::alpha(color::selected, 0.55f * t), r, 0, s(1.5f));
   // Without an icon font the text starts where the glyph would be.
-  if (g_fonts.icons) draw_glyph(dl, glyph, kSmall, {p.x + s(20), p.y + height * 0.5f}, color::text2);
+  if (g_fonts.icons)
+    draw_glyph(dl, glyph, kSmall, {p.x + s(20), p.y + height * 0.5f},
+               color::mix(color::text2, color::text, t));
   const float left = g_fonts.icons ? s(36) : s(16), right = s(36);
   ImGui::SetCursorScreenPos({p.x + left, p.y});
   ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
@@ -721,7 +1128,7 @@ bool submit_field(const char* id, const char* hint, std::string* value, float wi
 
 float menu_height(int rows) { return rows * s(38) + std::max(0, rows - 1) * s(2) + s(12); }
 
-void place_menu(ImVec2 at, float control_h, float menu_h, float pivot_x) {
+float place_menu(ImVec2 at, float control_h, float menu_h, float pivot_x) {
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const float gap = s(6), margin = s(12);
   const float below = vp->WorkPos.y + vp->WorkSize.y - margin - (at.y + control_h + gap);
@@ -731,26 +1138,32 @@ void place_menu(ImVec2 at, float control_h, float menu_h, float pivot_x) {
     ImGui::SetNextWindowPos({at.x, at.y - gap}, ImGuiCond_Always, {pivot_x, 1});
   else
     ImGui::SetNextWindowPos({at.x, at.y + control_h + gap}, ImGuiCond_Always, {pivot_x, 0});
-  ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, std::max(s(80), up ? above : below)});
+  const float room = std::max(s(80), up ? above : below);
+  ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, room});
+  return room;
 }
 
 bool begin_menu(const char* id) {
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(6), s(6)});
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, s(2)});
   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, s(12));
+  ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, std::max(1.f, std::round(s(1))));
   ImGui::PushStyleColor(ImGuiCol_PopupBg, color::surface_hi);
-  bool open = ImGui::BeginPopup(id);
+  ImGui::PushStyleColor(ImGuiCol_Border, color::stroke_hi);
+  bool open = ImGui::BeginPopup(id, ImGuiWindowFlags_NoScrollWithMouse);
   if (!open) {
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(4);
+  } else {
+    smooth_scroll();
   }
   return open;
 }
 
 void end_menu() {
   ImGui::EndPopup();
-  ImGui::PopStyleColor();
-  ImGui::PopStyleVar(3);
+  ImGui::PopStyleColor(2);
+  ImGui::PopStyleVar(4);
 }
 
 bool menu_item(const char* label, char32_t glyph, bool danger, bool enabled, ImTextureID image, bool dim) {
@@ -761,7 +1174,9 @@ bool menu_item(const char* label, char32_t glyph, bool danger, bool enabled, ImT
   ImVec2 p = ImGui::GetCursorScreenPos();
   auto in = interact("##item", {w, s(38)}, enabled);
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  if (in.hover > 0.01f) dl->AddRectFilled(p, {p.x + w, p.y + s(38)}, color::alpha(color::surface_top, in.hover), s(8));
+  if (in.hover > 0.01f)
+    dl->AddRectFilled(p, {p.x + w, p.y + s(38)},
+                      color::alpha(danger ? color::danger_wash : color::surface_top, in.hover), s(8));
   ImU32 fg = !enabled || dim ? color::text3 : danger ? color::danger : color::text;
   float x = p.x + s(12);
   if (image) {
@@ -792,7 +1207,7 @@ float dropdown_width(const char* prefix, const char* const* items, int count) {
 }
 
 bool dropdown(const char* id, const char* prefix, const char* const* items, int count, int* current, float width,
-              const bool* dim, bool right) {
+              const bool* dim, bool right, const DropdownOption* option) {
   ImGui::PushID(id);
   std::string shown = std::string(prefix) + items[*current];
   ImFont* font = g_fonts.semibold;
@@ -807,17 +1222,46 @@ bool dropdown(const char* id, const char* prefix, const char* const* items, int 
   ImVec2 p = ImGui::GetCursorScreenPos();
   auto in = interact("##dropdown", size);
   bool open = ImGui::IsPopupOpen("##menu");
+  float open_t = anim(ImGui::GetID("open"), open ? 1.f : 0.f, 20);
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  dl->AddRectFilled(p, {p.x + size.x, p.y + size.y}, field_bg(std::max(in.hover, open ? 1.f : 0.f)), size.y * 0.5f);
+  const float inset = s(0.75f) * in.press;
+  ImVec2 dp{p.x + inset, p.y + inset * 0.7f}, dq{p.x + size.x - inset, p.y + size.y - inset * 0.7f};
+  const float r = (dq.y - dp.y) * 0.5f;
+  dl->AddRectFilled(dp, dq, field_bg(std::max(in.hover, open_t)), r);
+  if (open_t > 0.01f)
+    dl->AddRect(dp, dq, color::alpha(color::selected, 0.55f * open_t), r, 0, s(1.5f));
   // Centered in the field (or beside the chevron); a long label stops short of the chevron.
   const float end_x = p.x + size.x - chev_w - s(15) - ts.x;
   const float text_x = std::max(p.x + s(15), right ? end_x : std::min(p.x + (size.x - ts.x) * 0.5f, end_x));
   draw_text(dl, font, kSmall + 1, {std::round(text_x), text_y(font, kSmall + 1, p.y, size.y)}, color::text, shown);
-  if (chev_w > 0) draw_glyph(dl, icons::chevron_down, kLabel, {p.x + size.x - s(20), p.y + size.y * 0.5f}, color::text2);
+  if (chev_w > 0)
+    draw_glyph(dl, open ? icons::chevron_up : icons::chevron_down, kLabel, {p.x + size.x - s(20), p.y + size.y * 0.5f},
+               color::mix(color::text2, color::text, std::max(in.hover, open_t)));
   if (in.clicked) ImGui::OpenPopup("##menu");
   bool changed = false;
-  place_menu(p, size.y, menu_height(count));
+  const float option_h = s(56), divider_h = s(11);
+  const float room = place_menu(p, size.y, menu_height(count) + (option ? divider_h + option_h : 0));
   if (begin_menu("##menu")) {
+    // With an option and too little room, the choices scroll and the option stays
+    // in view under them.
+    const bool scroll = option && menu_height(count) + divider_h + option_h > room;
+    if (scroll) {
+      // As wide as the widest row (menu_item's width rule), with room for the scrollbar.
+      float wide = std::max({s(220), measure(g_fonts.regular, kBody, option->label).x + s(64),
+                             measure(g_fonts.regular, kLabel, option->hint).x + s(64)});
+      for (int i = 0; i < count; ++i)
+        wide = std::max(wide, measure(g_fonts.regular, kBody, visible_label(items[i])).x + s(64));
+      ImGui::BeginChild("##choices",
+                        {wide + ImGui::GetStyle().ScrollbarSize, std::max(s(76), room - s(12) - divider_h - option_h - s(4))},
+                        0, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+      smooth_scroll();
+    }
+    auto check = [](ImVec2 row, float h) {
+      draw_glyph(ImGui::GetWindowDrawList(), icons::check, kSmall,
+                 {row.x + ImGui::GetWindowContentRegionMax().x - ImGui::GetWindowContentRegionMin().x - s(18),
+                  row.y + h * 0.5f},
+                 color::accent_text);
+    };
     for (int i = 0; i < count; ++i) {
       ImGui::PushID(i);
       ImVec2 row = ImGui::GetCursorScreenPos();
@@ -825,12 +1269,38 @@ bool dropdown(const char* id, const char* prefix, const char* const* items, int 
         changed = *current != i;
         *current = i;
       }
-      if (i == *current)
-        draw_glyph(ImGui::GetWindowDrawList(), icons::check, kSmall,
-                   {row.x + ImGui::GetWindowContentRegionMax().x - ImGui::GetWindowContentRegionMin().x - s(18),
-                    row.y + s(19)},
-                   color::accent_text);
+      if (i == *current) {
+        check(row, s(38));
+        if (scroll && ImGui::IsWindowAppearing()) ImGui::SetScrollHereY();  // the current choice in view
+      }
       ImGui::PopID();
+    }
+    if (scroll) ImGui::EndChild();
+    if (option) {
+      // A divider sets the option apart from the choices above it.
+      const ImVec2 d = ImGui::GetCursorScreenPos();
+      const float full = ImGui::GetWindowContentRegionMax().x - ImGui::GetWindowContentRegionMin().x;
+      hline(ImGui::GetWindowDrawList(), d.x + s(8), d.x + full - s(8), d.y + divider_h * 0.5f - s(1),
+            color::alpha(color::stroke, 0.8f));
+      ImGui::Dummy({0, divider_h - s(4)});  // with the item spacing above and below
+      // Its label and hint, the check at the right like the choices'.
+      const ImVec2 row = ImGui::GetCursorScreenPos();
+      const float w = std::max({s(220), measure(g_fonts.regular, kBody, option->label).x + s(64),
+                                measure(g_fonts.regular, kLabel, option->hint).x + s(64), full});
+      auto opt_in = interact("##option", {w, option_h});
+      ImDrawList* odl = ImGui::GetWindowDrawList();
+      if (opt_in.hover > 0.01f)
+        odl->AddRectFilled(row, {row.x + w, row.y + option_h}, color::alpha(color::surface_top, opt_in.hover), s(8));
+      draw_text(odl, g_fonts.regular, kBody, {std::round(row.x + s(12)), text_y(g_fonts.regular, kBody, row.y + s(6), s(24))},
+                color::text, option->label);
+      draw_text(odl, g_fonts.regular, kLabel,
+                {std::round(row.x + s(12)), text_y(g_fonts.regular, kLabel, row.y + s(29), s(18))}, color::text3,
+                option->hint);
+      if (*option->value) check(row, option_h);
+      if (opt_in.clicked) {
+        *option->value = !*option->value;
+        ImGui::CloseCurrentPopup();
+      }
     }
     end_menu();
   }
@@ -850,7 +1320,7 @@ bool tabs(const char* id, const char* const* items, int count, int* current, flo
   float x = p.x, sel_x = 0, sel_w = 0;
   for (int i = 0; i < count; ++i) {
     ImVec2 ts = measure(font, kBody, items[i]);
-    float w = ts.x + s(4);
+    float w = ts.x + s(8);
     ImGui::SetCursorScreenPos({x, p.y});
     ImGui::PushID(i);
     auto in = interact("##tab", {w, height});
@@ -861,14 +1331,14 @@ bool tabs(const char* id, const char* const* items, int count, int* current, flo
     }
     bool on = *current == i;
     ImU32 fg = on ? color::text : color::mix(color::text2, color::text, in.hover);
-    draw_text(dl, font, kBody, {std::round(x + s(2)), text_y(font, kBody, p.y, height - s(3))}, fg, items[i]);
+    draw_text(dl, font, kBody, {std::round(x + s(4)), text_y(font, kBody, p.y, height - s(3))}, fg, items[i]);
     if (on) {
       sel_x = x - p.x;
       sel_w = w;
     }
-    x += w + s(28);
+    x += w + s(24);
   }
-  float ax = anim(ImGui::GetID("x"), sel_x, 22), aw = anim(ImGui::GetID("w"), sel_w, 22);
+  float ax = spring(ImGui::GetID("x"), sel_x, 0.14f), aw = spring(ImGui::GetID("w"), sel_w, 0.14f);
   dl->AddRectFilled({p.x + ax, p.y + height - s(3)}, {p.x + ax + aw, p.y + height}, color::selected, s(1.5f));
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy({full, height});
@@ -877,13 +1347,15 @@ bool tabs(const char* id, const char* const* items, int count, int* current, flo
 }
 
 void spinner(float radius, ImU32 col) {
+  request_motion();
   ImVec2 p = ImGui::GetCursorScreenPos();
   float r = s(radius);
   ImVec2 c{p.x + r, p.y + r};
-  float t = float(ImGui::GetTime()) * 5.f;
+  float t = float(wall_time()) * 6.2f;
   ImDrawList* dl = ImGui::GetWindowDrawList();
+  dl->AddCircle(c, r - s(1.5f), color::alpha(col, 0.18f), 0, s(2.25f));
   dl->PathClear();
-  dl->PathArcTo(c, r - s(1.5f), t, t + IM_PI * 1.4f, 32);
+  dl->PathArcTo(c, r - s(1.5f), t, t + IM_PI * 1.35f, 32);
   dl->PathStroke(col, 0, s(2.25f));
   ImGui::Dummy({r * 2, r * 2});
 }
@@ -894,15 +1366,20 @@ bool toggle(const char* id, bool* value) {
   ImVec2 p = ImGui::GetCursorScreenPos();
   auto in = interact("##toggle", size);
   if (in.clicked) *value = !*value;
-  float t = anim(ImGui::GetID("on"), *value ? 1.f : 0.f, 18);
+  float t = spring(ImGui::GetID("on"), *value ? 1.f : 0.f, 0.12f);
   ImDrawList* dl = ImGui::GetWindowDrawList();
   ImVec2 q{p.x + size.x, p.y + size.y};
   float r = size.y * 0.5f;
-  ImU32 off = color::mix(color::surface_top, IM_COL32(74, 77, 83, 255), in.hover);
+  ImU32 off = color::mix(color::surface_top, IM_COL32(72, 74, 80, 255), in.hover);
   dl->AddRectFilled(p, q, color::mix(off, color::mix(color::accent, color::accent_hi, in.hover), t), r);
-  float knob = r - s(3);
-  float x = p.x + r + (size.x - 2 * r) * t;
-  dl->AddCircleFilled({x, p.y + r}, knob, IM_COL32_WHITE, 24);
+  // Subtle physical knob elongation when held (iOS / Meta Horizon switch feel).
+  const float knob_r = r - s(3);
+  const float stretch = s(2.5f) * in.press;
+  const float cx = p.x + r + (size.x - 2 * r) * t;
+  const float left_k = std::max(p.x + s(3), cx - knob_r - stretch * t);
+  const float right_k = std::min(q.x - s(3), cx + knob_r + stretch * (1.f - t));
+  dl->AddRectFilled({left_k, p.y + s(3) + s(1)}, {right_k, q.y - s(3) + s(1)}, IM_COL32(0, 0, 0, 48), knob_r);
+  dl->AddRectFilled({left_k, p.y + s(3)}, {right_k, q.y - s(3)}, IM_COL32_WHITE, knob_r);
   ImGui::PopID();
   return in.clicked;
 }
@@ -918,13 +1395,14 @@ bool checkbox(const char* id, std::string_view label, bool* value, std::string_v
   ImVec2 p = ImGui::GetCursorScreenPos();
   auto in = interact("##checkbox", size);
   if (in.clicked) *value = !*value;
-  float t = anim(ImGui::GetID("on"), *value ? 1.f : 0.f, 18);
+  float t = anim(ImGui::GetID("on"), *value ? 1.f : 0.f, 20);
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  ImVec2 q{p.x + box, p.y + box};
-  ImU32 off = color::mix(color::surface_top, IM_COL32(74, 77, 83, 255), in.hover);
+  const float inset = s(0.75f) * in.press;
+  ImVec2 dp{p.x + inset, p.y + inset}, dq{p.x + box - inset, p.y + box - inset};
+  ImU32 off = color::mix(color::surface_top, IM_COL32(72, 74, 80, 255), in.hover);
   const float round = s(small ? 4 : 6);
-  dl->AddRectFilled(p, q, color::mix(off, color::mix(color::accent, color::accent_hi, in.hover), t), round);
-  if (t < 1) dl->AddRect(p, q, color::alpha(IM_COL32(150, 154, 162, 255), 1 - t), round, 0, s(1.5f));
+  dl->AddRectFilled(dp, dq, color::mix(off, color::mix(color::accent, color::accent_hi, in.hover), t), round);
+  if (t < 1) dl->AddRect(dp, dq, color::alpha(color::mix(IM_COL32(142, 145, 152, 255), color::text2, in.hover), 1 - t), round, 0, s(1.35f));
   if (t > 0.01f)
     draw_glyph(dl, icons::check, small ? kLabel - 2 : kSmall, {p.x + box * 0.5f, p.y + box * 0.5f},
                color::alpha(IM_COL32_WHITE, t));
@@ -941,18 +1419,221 @@ bool checkbox(const char* id, std::string_view label, bool* value, std::string_v
   return in.clicked;
 }
 
-void tooltip(std::string_view value) {
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(10), s(7)});
-  ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, s(8));
-  ImGui::PushStyleColor(ImGuiCol_PopupBg, color::surface_top);
-  if (ImGui::BeginTooltip()) {
-    ImGui::PushTextWrapPos(s(360));
-    text(g_fonts.regular, kSmall, color::text, value);
-    ImGui::PopTextWrapPos();
-    ImGui::EndTooltip();
+void tooltip_for(ImVec2 anchor_min, ImVec2 anchor_max, std::string_view value, TooltipSide side,
+                 std::string_view shortcut) {
+  if (value.empty()) return;
+  g_tip_req.active = true;
+  g_tip_req.text.assign(value);
+  g_tip_req.shortcut.assign(shortcut);
+  g_tip_req.anchor_min = anchor_min;
+  g_tip_req.anchor_max = anchor_max;
+  g_tip_req.side = side;
+}
+
+void tooltip(std::string_view value, TooltipSide side, std::string_view shortcut) {
+  if (value.empty()) return;
+  ImVec2 amin = ImGui::GetItemRectMin();
+  ImVec2 amax = ImGui::GetItemRectMax();
+  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  const float pad = s(6);
+  const bool valid_rect = amax.x > amin.x && amax.y > amin.y;
+  const bool near_item = valid_rect &&
+                         (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) ||
+                          (mouse.x >= amin.x - pad && mouse.x <= amax.x + pad &&
+                           mouse.y >= amin.y - pad && mouse.y <= amax.y + pad));
+  if (!near_item && !valid_rect) {
+    amin = {mouse.x - s(4), mouse.y - s(4)};
+    amax = {mouse.x + s(4), mouse.y + s(14)};
+  } else if (!near_item && side == TooltipSide::auto_place) {
+    amin = {mouse.x - s(4), mouse.y - s(4)};
+    amax = {mouse.x + s(4), mouse.y + s(14)};
   }
-  ImGui::PopStyleColor();
-  ImGui::PopStyleVar(2);
+  tooltip_for(amin, amax, value, side, shortcut);
+}
+
+void draw_tooltip() {
+  const double now = wall_time();
+  const float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.f / 1000.f, 1.f / 20.f);
+  if (g_tip_req.active) {
+    const bool changed = g_tip_req.text != g_tip.text || g_tip_req.shortcut != g_tip.shortcut;
+    if (changed) {
+      g_tip.text = g_tip_req.text;
+      g_tip.shortcut = g_tip_req.shortcut;
+      g_tip.anchor_min = g_tip_req.anchor_min;
+      g_tip.anchor_max = g_tip_req.anchor_max;
+      g_tip.side = g_tip_req.side;
+      g_tip.fading_out = false;
+      if (g_tip.shown || (now - g_tip.last_visible) < 0.35) {
+        // Warm handoff: switching directly between icons shows immediately.
+        g_tip.shown = true;
+        g_tip.alpha = std::max(g_tip.alpha, 0.35f);
+      } else {
+        g_tip.shown = false;
+        g_tip.hover_start = now;
+        g_tip.alpha = 0.f;
+      }
+    } else {
+      g_tip.anchor_min = g_tip_req.anchor_min;
+      g_tip.anchor_max = g_tip_req.anchor_max;
+      g_tip.side = g_tip_req.side;
+      g_tip.fading_out = false;
+    }
+    if (!g_tip.shown) {
+      if (now - g_tip.hover_start >= 0.16) {
+        g_tip.shown = true;
+      } else {
+        request_motion();
+        return;
+      }
+    }
+    g_tip.last_visible = now;
+    g_tip.alpha = std::min(1.f, g_tip.alpha + dt / 0.105f);
+    if (g_tip.alpha < 0.999f) request_motion();
+  } else {
+    if (g_tip.shown || g_tip.alpha > 0.01f) {
+      g_tip.shown = false;
+      g_tip.fading_out = true;
+      g_tip.alpha = std::max(0.f, g_tip.alpha - dt / 0.075f);
+      if (g_tip.alpha > 0.01f) {
+        request_motion();
+      } else {
+        g_tip.fading_out = false;
+        g_tip.text.clear();
+        g_tip.shortcut.clear();
+        return;
+      }
+    } else {
+      return;
+    }
+  }
+  if (g_tip.text.empty() || g_tip.alpha <= 0.01f) return;
+
+  ImFont* rf = g_fonts.regular;
+  ImFont* sf = g_fonts.semibold;
+  if (!rf || !sf) return;
+
+  const std::string_view full = g_tip.text;
+  const size_t nl = full.find('\n');
+  const float max_pill_w = s(280);
+  const float max_wrap_w = s(310);
+
+  enum class Layout { pill, two_part, paragraph };
+  Layout layout = Layout::paragraph;
+  std::string_view head, body;
+  float body_sz = kSmall;
+  ImVec2 head_sz{}, body_dim{};
+  ImVec2 key_sz{};
+  float key_w = 0.f, key_h = s(20), key_gap = s(8);
+  const bool has_key = !g_tip.shortcut.empty();
+  if (has_key) {
+    key_sz = measure(sf, kLabel, g_tip.shortcut);
+    key_w = std::round(key_sz.x + s(11));
+  }
+
+  float box_w = 0.f, box_h = 0.f, pad_x = s(13), pad_y = s(9), rounding = s(11);
+  if (nl == std::string_view::npos && measure(sf, kSmall, full).x <= max_pill_w) {
+    layout = Layout::pill;
+    head = full;
+    head_sz = measure(sf, kSmall, head);
+    pad_x = s(13);
+    box_h = std::round(std::max(head_sz.y + s(13), s(30)));
+    box_w = std::round(pad_x + head_sz.x + (has_key ? key_gap + key_w + s(8) : pad_x));
+    rounding = box_h * 0.5f;
+  } else if (nl != std::string_view::npos && measure(sf, kSmall, full.substr(0, nl)).x <= max_wrap_w) {
+    layout = Layout::two_part;
+    head = full.substr(0, nl);
+    body = full.substr(nl + 1);
+    while (!body.empty() && body.front() == '\n') body.remove_prefix(1);
+    head_sz = measure(sf, kSmall, head);
+    const bool short_sub = body.find('\n') == std::string_view::npos && measure(rf, kLabel, body).x <= max_pill_w;
+    body_sz = short_sub ? kLabel : kSmall;
+    body_dim = body.empty() ? ImVec2{0, 0} : measure(rf, body_sz, body, max_wrap_w);
+    pad_x = s(13);
+    pad_y = s(9);
+    const float line_gap = body.empty() ? 0.f : s(3);
+    box_w = std::round(std::max(head_sz.x + (has_key ? key_gap + key_w : 0.f), body_dim.x) + pad_x * 2.f);
+    box_h = std::round(head_sz.y + line_gap + body_dim.y + pad_y * 2.f);
+    rounding = s(11);
+  } else {
+    layout = Layout::paragraph;
+    body = full;
+    body_dim = measure(rf, kSmall, body, max_wrap_w);
+    pad_x = s(13);
+    pad_y = s(9);
+    box_w = std::round(body_dim.x + pad_x * 2.f);
+    box_h = std::round(body_dim.y + pad_y * 2.f);
+    rounding = s(11);
+  }
+
+  const ImVec2 vp = ImGui::GetIO().DisplaySize;
+  const float margin = s(10);
+  const float gap_px = s(9);
+  TooltipSide eff = g_tip.side;
+  if (eff == TooltipSide::auto_place)
+    eff = (g_tip.anchor_min.y - gap_px - box_h >= s(46)) ? TooltipSide::top : TooltipSide::bottom;
+
+  const float eased = ease_out(g_tip.alpha);
+  const float slide = g_tip.fading_out ? 0.f : (1.f - eased) * s(4.f);
+  float x = 0.f, y = 0.f, sx = 0.f, sy = 0.f;
+  if (eff == TooltipSide::right) {
+    x = g_tip.anchor_max.x + gap_px;
+    y = (g_tip.anchor_min.y + g_tip.anchor_max.y) * 0.5f - box_h * 0.5f;
+    sx = -slide;
+    if (x + box_w > vp.x - margin) {
+      x = g_tip.anchor_min.x - gap_px - box_w;
+      sx = slide;
+    }
+  } else if (eff == TooltipSide::bottom) {
+    x = (g_tip.anchor_min.x + g_tip.anchor_max.x) * 0.5f - box_w * 0.5f;
+    y = g_tip.anchor_max.y + gap_px;
+    sy = -slide;
+    if (y + box_h > vp.y - margin) {
+      y = g_tip.anchor_min.y - gap_px - box_h;
+      sy = slide;
+    }
+  } else {
+    x = (g_tip.anchor_min.x + g_tip.anchor_max.x) * 0.5f - box_w * 0.5f;
+    y = g_tip.anchor_min.y - gap_px - box_h;
+    sy = slide;
+    if (y < margin) {
+      y = g_tip.anchor_max.y + gap_px;
+      sy = -slide;
+    }
+  }
+  x = std::clamp(x, margin, std::max(margin, vp.x - margin - box_w));
+  y = std::clamp(y, margin, std::max(margin, vp.y - margin - box_h));
+
+  const ImVec2 b0{std::round(x + sx), std::round(y + sy)};
+  const ImVec2 b1{b0.x + box_w, b0.y + box_h};
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  // Ambient elevation shadow + Oculus elevated charcoal surface + crisp hairline rim.
+  dl->AddRectFilled({b0.x - s(2), b0.y + s(3)}, {b1.x + s(2), b1.y + s(7)},
+                    IM_COL32(0, 0, 0, int(46 * eased)), rounding + s(2));
+  dl->AddRectFilled({b0.x - s(0.5f), b0.y + s(1.5f)}, {b1.x + s(0.5f), b1.y + s(3.5f)},
+                    IM_COL32(0, 0, 0, int(76 * eased)), rounding + s(1));
+  dl->AddRectFilled(b0, b1, IM_COL32(42, 44, 50, int(248 * eased)), rounding);
+  dl->AddRect(b0, b1, IM_COL32(255, 255, 255, int(30 * eased)), rounding, 0, 1.f);
+
+  const ImU32 fg = color::alpha(color::text, eased);
+  const ImU32 fg2 = color::alpha(color::text2, eased);
+  if (layout == Layout::pill) {
+    draw_text(dl, sf, kSmall, {b0.x + pad_x, text_y(sf, kSmall, b0.y, box_h)}, fg, head);
+    if (has_key) {
+      const ImVec2 k0{std::round(b1.x - s(8) - key_w), std::round(b0.y + (box_h - key_h) * 0.5f)};
+      const ImVec2 k1{k0.x + key_w, k0.y + key_h};
+      dl->AddRectFilled(k0, k1, IM_COL32(255, 255, 255, int(18 * eased)), key_h * 0.5f);
+      dl->AddRect(k0, k1, IM_COL32(255, 255, 255, int(24 * eased)), key_h * 0.5f, 0, 1.f);
+      draw_text(dl, sf, kLabel,
+                {std::round(k0.x + (key_w - key_sz.x) * 0.5f), text_y(sf, kLabel, k0.y, key_h)}, fg2,
+                g_tip.shortcut);
+    }
+  } else if (layout == Layout::two_part) {
+    draw_text(dl, sf, kSmall, {b0.x + pad_x, b0.y + pad_y}, fg, head);
+    if (!body.empty())
+      draw_text(dl, rf, body_sz, {b0.x + pad_x, b0.y + pad_y + head_sz.y + s(3)}, fg2, body, max_wrap_w);
+  } else {
+    draw_text(dl, rf, kSmall, {b0.x + pad_x, b0.y + pad_y}, fg, body, max_wrap_w);
+  }
 }
 
 }  // namespace venture::launcher::ui

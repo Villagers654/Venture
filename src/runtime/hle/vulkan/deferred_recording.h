@@ -3,6 +3,7 @@
 // created in the background. Used by vulkan.cpp's guest call boundary.
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -182,6 +183,26 @@ std::function<void()> capture(F fp, C cb, A... a) {
                        is<Name>("vkCmdSetViewportWithCountEXT") || is<Name>("vkCmdSetScissorWithCountEXT")) {
     auto [count, items] = std::tuple(a...);
     return [=, v = Array(items, count)] { fp(cb, count, v.get()); };
+  } else if constexpr (is<Name>("vkCmdSetVertexInputEXT")) {
+    // Unity sets it before most draws: a buffer that flushed here awaited and
+    // created its pending pipelines on the render thread mid-recording (H3VR2
+    // on a Steam Frame: 0.5-0.8 s frames).
+    auto [binding_count, bindings, attribute_count, attributes] = std::tuple(a...);
+    if (!bare(bindings, binding_count) || !bare(attributes, attribute_count)) return {};
+    return [=, b = Array(bindings, binding_count), at = Array(attributes, attribute_count)] {
+      fp(cb, binding_count, b.get(), attribute_count, at.get());
+    };
+  } else if constexpr (is<Name>("vkCmdSetColorBlendEnableEXT") || is<Name>("vkCmdSetColorWriteMaskEXT") ||
+                       is<Name>("vkCmdSetColorBlendEquationEXT") || is<Name>("vkCmdSetColorBlendAdvancedEXT")) {
+    auto [first, count, items] = std::tuple(a...);
+    return [=, v = Array(items, count)] { fp(cb, first, count, v.get()); };
+  } else if constexpr (is<Name>("vkCmdSetSampleMaskEXT")) {
+    auto [samples, mask] = std::tuple(a...);
+    return [=, m = Array(mask, (static_cast<std::size_t>(samples) + 31) / 32)] { fp(cb, samples, m.get()); };
+  } else if constexpr (is<Name>("vkCmdSetFragmentShadingRateKHR")) {
+    auto [size, ops] = std::tuple(a...);
+    if (!size || !ops) return {};
+    return [=, s = *size, o = std::array{ops[0], ops[1]}] { fp(cb, &s, o.data()); };
   } else if constexpr (is<Name>("vkCmdSetBlendConstants")) {
     auto [constants] = std::tuple(a...);
     return [=, v = Array(constants, 4)] { fp(cb, v.get()); };

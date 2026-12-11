@@ -377,7 +377,7 @@ TEST_CASE("Platform paging never attaches credentials to an untrusted URL") {
 
 TEST_CASE("Platform read backoff is bounded and writes are never retried") {
   Server server;
-  auto http = loopback_http_transport(server.port);
+  auto http = loopback_http_transport(server.port, std::chrono::milliseconds(250));
   http->register_endpoint({"read", HttpMethod::get, "/fixture", {}});
   http->register_endpoint({"write", HttpMethod::post, "/fixture", {}});
   server.push("{}", 429);
@@ -459,6 +459,22 @@ TEST_CASE(
         std::string::npos);
 }
 
+TEST_CASE("Platform entitlement accepts the app's Gear VR and Go listings") {
+  Server server;
+  auto store = std::make_shared<optest::FakeStore>();
+  auto provider = owned_library_provider(optest::app(), store, loopback_http_transport(server.port));
+  REQUIRE_FALSE(provider->prepare());
+  auto body = library();
+  auto &item = body["data"]["viewer"]["user"]["active_entitlements"]["nodes"][0]["item"];
+  SUBCASE("ANDROID_3DOF") { item["platform"] = "ANDROID_3DOF"; }
+  SUBCASE("Android with its Android build") {
+    item["platform"] = "ANDROID";
+    item["latest_supported_binary"] = {{"__typename", "AndroidBinary"}, {"package_name", optest::app().package}};
+  }
+  server.push(body.dump());
+  CHECK_FALSE(provider->entitlement({}).error);
+}
+
 TEST_CASE("Platform initialization never asks Meta about entitlement; only the game's own request does") {
   Server server;
   auto store = std::make_shared<optest::FakeStore>();
@@ -474,7 +490,7 @@ TEST_CASE("Platform initialization never asks Meta about entitlement; only the g
 TEST_CASE("Platform entitlement asks the app's store listing when Meta fails the whole library") {
   Server server;
   auto store = std::make_shared<optest::FakeStore>();
-  auto provider = owned_library_provider(optest::app(), store, loopback_http_transport(server.port));
+  auto provider = owned_library_provider(optest::app(), store, loopback_http_transport(server.port, std::chrono::milliseconds(50)));
   REQUIRE_FALSE(provider->prepare());
   Json item{{"id", optest::app().app_id},
             {"is_viewer_entitled", true},
@@ -506,7 +522,8 @@ TEST_CASE("Platform entitlement asks the app's store listing when Meta fails the
   CHECK(result.error.code == expected);
   // A report: the store listing waited out the failed library query's 4 s
   // backoff (0.25+0.5+1+2 s of retries, then 4 s more) before it was asked.
-  CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(7000));
+  // At a 50 ms unit: 0.75 s of retries, and that wait would add 0.8 s.
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(1300));
   for (auto& request : server.requests())
     library_attempts += request.find("4850747515044496") != std::string::npos;
   CHECK(library_attempts >= 1);

@@ -7,8 +7,12 @@ if(TARGET venture AND TARGET venture-runtime)
     get_filename_component(venture_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
     set(venture_import_tools --readobj "${venture_compiler_bin}/llvm-readobj.exe")
   else()
-    set(venture_package_name Venture-linux64)
-    set(VENTURE_ANGLE_ROOT "${PROJECT_SOURCE_DIR}/.deps/angle/d2e5e488da0c6215f8276e5b8d992a4a6ec20c32" CACHE PATH "Installed Venture ANGLE dependency")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+      set(venture_package_name Venture-linux-arm64)
+    else()
+      set(venture_package_name Venture-linux64)
+    endif()
+    include("${PROJECT_SOURCE_DIR}/cmake/AngleRoot.cmake")
   endif()
   set(venture_package_command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package_release.py"
     --build "${CMAKE_BINARY_DIR}" --output "${PROJECT_SOURCE_DIR}/dist/${venture_package_name}"
@@ -28,6 +32,8 @@ if(TARGET venture AND TARGET venture-runtime)
       "${PROJECT_SOURCE_DIR}/tests/package_release_test.py"
       --build "${CMAKE_BINARY_DIR}" --angle "${VENTURE_ANGLE_ROOT}"
       --strip "${CMAKE_STRIP}" ${venture_import_tools})
-    set_tests_properties(release_layout PROPERTIES TIMEOUT 600)
+    # Packages the whole release, the 2D component included, and scans every file:
+    # about 3.5 minutes here and well over 10 on CI's Windows runners.
+    set_tests_properties(release_layout PROPERTIES TIMEOUT 1800)
   endif()
 endif()

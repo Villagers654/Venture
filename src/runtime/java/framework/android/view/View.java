@@ -427,6 +427,25 @@ public class View implements ViewParent {
   public boolean onKeyUp(int code, KeyEvent event) {
     return false;
   }
+  // AOSP: keys reach the focused view before a shown input method takes them
+  // (Unity's text field finishes its edit on Back there).
+  public boolean dispatchKeyEventPreIme(KeyEvent event) {
+    return onKeyPreIme(event.getKeyCode(), event);
+  }
+  public boolean onKeyPreIme(int code, KeyEvent event) {
+    return false;
+  }
+  // A text editor overrides these (TextView, GameActivity's InputEnabledSurfaceView):
+  // the input method asks the view it serves for its connection.
+  public boolean onCheckIsTextEditor() {
+    return false;
+  }
+  public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo info) {
+    return null;
+  }
+  public boolean checkInputConnectionProxy(View view) {
+    return false;
+  }
   public boolean onTouchEvent(MotionEvent e) {
     return false;
   }
@@ -439,6 +458,13 @@ public class View implements ViewParent {
         || onTouchEvent(event);
   }
   public boolean onGenericMotionEvent(MotionEvent e) {
+    return false;
+  }
+  // No trackball input reaches a game; AOSP's defaults for apps that forward one.
+  public boolean dispatchTrackballEvent(MotionEvent event) {
+    return onTrackballEvent(event);
+  }
+  public boolean onTrackballEvent(MotionEvent event) {
     return false;
   }
   private OnApplyWindowInsetsListener insetsListener;
@@ -675,7 +701,6 @@ public class View implements ViewParent {
   public void setLongClickable(boolean longClickable) { this.longClickable = longClickable; }
   public boolean isLongClickable() { return longClickable; }
   public void bringToFront() { if (parent instanceof ViewGroup group) group.bringChildToFront(this); }
-  public boolean onKeyPreIme(int keyCode, KeyEvent event) { return false; }
   public boolean hasOnClickListeners() {
     return clickListener != null;
   }
@@ -749,6 +774,43 @@ public class View implements ViewParent {
   protected void onLayout(boolean changed, int left, int top, int right, int bottom) {}
   public void draw(android.graphics.Canvas canvas) { onDraw(canvas); }
   protected void onDraw(android.graphics.Canvas canvas) {}
+  // AOSP View layer, scroll bar style and over-scroll state. Venture composes no
+  // Java view tree, so these only keep what the app set (WebView-based SDKs set
+  // a software layer and inside-overlay scroll bars on their web views).
+  public static final int LAYER_TYPE_NONE = 0, LAYER_TYPE_SOFTWARE = 1, LAYER_TYPE_HARDWARE = 2;
+  public static final int SCROLLBARS_INSIDE_OVERLAY = 0, SCROLLBARS_INSIDE_INSET = 0x01000000,
+      SCROLLBARS_OUTSIDE_OVERLAY = 0x02000000, SCROLLBARS_OUTSIDE_INSET = 0x03000000;
+  public static final int OVER_SCROLL_ALWAYS = 0, OVER_SCROLL_IF_CONTENT_SCROLLS = 1, OVER_SCROLL_NEVER = 2;
+  private int layerType = LAYER_TYPE_NONE, scrollBarStyle = SCROLLBARS_INSIDE_OVERLAY,
+      overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS;
+  private android.graphics.Paint layerPaint;
+  private float alpha = 1f;
+  public void setLayerType(int type, android.graphics.Paint paint) {
+    if (type < LAYER_TYPE_NONE || type > LAYER_TYPE_HARDWARE)
+      throw new IllegalArgumentException("Layer type can only be one of: LAYER_TYPE_NONE, LAYER_TYPE_SOFTWARE or LAYER_TYPE_HARDWARE");
+    layerType = type;
+    layerPaint = type == LAYER_TYPE_NONE ? null : paint;
+  }
+  public void setLayerPaint(android.graphics.Paint paint) {
+    if (layerType != LAYER_TYPE_NONE) layerPaint = paint;
+  }
+  public int getLayerType() { return layerType; }
+  public void setScrollBarStyle(int style) { scrollBarStyle = style & SCROLLBARS_OUTSIDE_INSET; }
+  public int getScrollBarStyle() { return scrollBarStyle; }
+  public void setOverScrollMode(int mode) {
+    if (mode < OVER_SCROLL_ALWAYS || mode > OVER_SCROLL_NEVER)
+      throw new IllegalArgumentException("Invalid overscroll mode " + mode);
+    overScrollMode = mode;
+  }
+  public int getOverScrollMode() { return overScrollMode; }
+  public float getAlpha() { return alpha; }
+  public void setAlpha(float alpha) { this.alpha = alpha; }
+  public void offsetLeftAndRight(int offset) {
+    left += offset; // AOSP moves mLeft and mRight together, with no layout pass
+  }
+  public void offsetTopAndBottom(int offset) {
+    top += offset;
+  }
   private OnHoverListener hoverListener;
   public void setOnHoverListener(OnHoverListener l) { hoverListener = l; }
   public interface OnHoverListener { boolean onHover(View v, MotionEvent event); }

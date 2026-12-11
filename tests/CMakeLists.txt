@@ -14,21 +14,28 @@ add_executable(venture_tests
   auth_test.cpp
   sign_in_link_test.cpp
   debug_report_test.cpp
+  stall_record_test.cpp
   environment_test.cpp
   log_test.cpp
   dlc_test.cpp
   import_test.cpp
+  native_host_test.cpp
+  mods_test.cpp
   accounts_test.cpp
   launcher_accounts_test.cpp
   versions_test.cpp
   launcher_settings_test.cpp
   launcher_text_test.cpp
+  host_features_test.cpp
 
   ${PROJECT_SOURCE_DIR}/src/launcher/ui/rich_text_parse.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/ui/text_scripts.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/debug_report.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/diagnosis.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/drives.cpp
+  ${PROJECT_SOURCE_DIR}/src/launcher/headset_check.cpp
+  ${PROJECT_SOURCE_DIR}/src/launcher/host_features.cpp
+  ${PROJECT_SOURCE_DIR}/src/launcher/sign_in_diag.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/sign_in_link.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/updater.cpp
   broker_test.cpp
@@ -37,10 +44,47 @@ add_executable(venture_tests
   runtime/hle_marshal_test.cpp
   runtime/process_paths_test.cpp
   runtime/invalidation_gate_test.cpp
+  runtime/engine_choice_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/cpu/engine_choice.cpp
+  runtime/guest_entry_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/cpu/guest_entry.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/cpu/stubs.cpp
+  runtime/native_entry_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/cpu/native_entry.cpp
+  ${PROJECT_SOURCE_DIR}/src/common/sha256_portable.cpp
 
 )
 target_include_directories(venture_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
 target_link_libraries(venture_tests PRIVATE venture_common doctest::doctest miniz)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  enable_language(ASM)
+  target_sources(venture_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime/cpu/native_entry_a64.S
+    runtime/native_a64_test.cpp)
+endif()
+# Adapts a game APK on the PC as Play on an Android headset does, for the
+# emulator test (tools/android/headset_play_test.py --direct).
+add_executable(venture_adapt_game android/adapt_game.cpp)
+target_link_libraries(venture_adapt_game PRIVATE venture_common)
+if(NOT VENTURE_BUILD_RUNTIME)
+  # Without the game runtime (the arm64 Linux CI job, the Steam Frame stand-in):
+  # the tests of code that already runs on any host. venture_tests needs the runtime.
+  add_executable(venture_shared_tests test_main.cpp digest_test.cpp native_host_test.cpp
+    runtime/engine_choice_test.cpp runtime/guest_entry_test.cpp runtime/native_entry_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/common/sha256_portable.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime/cpu/engine_choice.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime/cpu/guest_entry.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime/cpu/stubs.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime/cpu/native_entry.cpp
+    ${PROJECT_SOURCE_DIR}/src/launcher/headset_check.cpp)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    # The native entry's routines run for real on an AArch64 host.
+    enable_language(ASM)
+    target_sources(venture_shared_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime/cpu/native_entry_a64.S)
+  endif()
+  target_include_directories(venture_shared_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
+  target_link_libraries(venture_shared_tests PRIVATE venture_common doctest::doctest miniz)
+  add_test(NAME shared_code COMMAND venture_shared_tests --duration=true)
+endif()
 if(TARGET venture_steam)
   target_sources(venture_tests PRIVATE runtime/steam_cpp_test.cpp)
   target_link_libraries(venture_tests PRIVATE venture_steam)
@@ -67,6 +111,35 @@ if(VENTURE_BUILD_LAUNCHER)
   target_include_directories(venture_controller_art_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_include_directories(venture_controller_art_tests SYSTEM PRIVATE ${stb_SOURCE_DIR})
   target_link_libraries(venture_controller_art_tests PRIVATE venture_common doctest::doctest)
+  # The WebXR models the launcher downloads, fetched once per machine into the
+  # shared cache (or this tree) so the test runs offline after configure.
+  if(VENTURE_FETCH_CACHE_DIR)
+    set(_venture_controller_models "${VENTURE_FETCH_CACHE_DIR}/webxr-input-profiles-1.0.20")
+  else()
+    set(_venture_controller_models "${CMAKE_BINARY_DIR}/webxr-input-profiles-1.0.20")
+  endif()
+  file(TO_CMAKE_PATH "${_venture_controller_models}" _venture_controller_models)
+  file(STRINGS "${PROJECT_SOURCE_DIR}/src/launcher/assets/controllers/models.txt" _venture_model_rows REGEX "^[a-z0-9]")
+  foreach(_row IN LISTS _venture_model_rows)
+    string(REGEX REPLACE "[ \t]+" ";" _row "${_row}")
+    list(GET _row 2 _path)
+    list(GET _row 3 _sha)
+    string(SUBSTRING "${_sha}" 0 16 _short)
+    set(_file "${_venture_controller_models}/${_short}.glb")
+    if(NOT EXISTS "${_file}")
+      file(DOWNLOAD "https://cdn.jsdelivr.net/npm/@webxr-input-profiles/assets@1.0.20/dist/profiles/${_path}"
+        "${_file}.part" EXPECTED_HASH SHA256=${_sha} STATUS _status)
+      list(GET _status 0 _code)
+      if(_code EQUAL 0)
+        file(RENAME "${_file}.part" "${_file}")
+      else()
+        file(REMOVE "${_file}.part")
+        message(STATUS "Controller model ${_path} not downloaded; the art test downloads it")
+      endif()
+    endif()
+  endforeach()
+  target_compile_definitions(venture_controller_art_tests PRIVATE
+    VENTURE_TEST_CONTROLLER_MODELS="${_venture_controller_models}")
   add_test(NAME controller_art COMMAND venture_controller_art_tests)
   # The real settings command and the play command's child environment, with a
   # probe standing in for the runtime. No account, game runtime or headset.
@@ -84,7 +157,7 @@ if(VENTURE_BUILD_LAUNCHER AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ${PROJECT_SOURCE_DIR}/src/launcher/platform/posix/window_style.cpp
     ${PROJECT_SOURCE_DIR}/src/launcher/ui/chrome.cpp)
   target_include_directories(venture_launcher_video_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
-  target_link_libraries(venture_launcher_video_tests PRIVATE SDL3::SDL3-static doctest::doctest)
+  target_link_libraries(venture_launcher_video_tests PRIVATE venture_common SDL3::SDL3-static doctest::doctest)
   add_test(NAME launcher_video_driver COMMAND venture_launcher_video_tests)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -120,7 +193,7 @@ add_dependencies(venture_tests venture_launch_channel_child)
 target_compile_definitions(venture_tests PRIVATE VENTURE_LAUNCH_CHANNEL_CHILD="$<TARGET_FILE:venture_launch_channel_child>")
 if(TARGET venture_hle)
   file(GLOB LIBC_A_TEST_SOURCES CONFIGURE_DEPENDS runtime/libc_a_*_test.cpp runtime/libc_b_*_test.cpp)
-  target_sources(venture_tests PRIVATE ${LIBC_A_TEST_SOURCES} runtime/ossdk_test.cpp runtime/memory_pressure_test.cpp runtime/session_timeline_test.cpp)
+  target_sources(venture_tests PRIVATE ${LIBC_A_TEST_SOURCES} runtime/ossdk_test.cpp runtime/memory_pressure_test.cpp runtime/session_timeline_test.cpp runtime/frame_path_test.cpp runtime/gpu_frames_test.cpp runtime/hot_spots_test.cpp)
   target_link_libraries(venture_tests PRIVATE venture_hle)
   target_compile_definitions(venture_tests PRIVATE VENTURE_TEST_CRASH_REPORT)
   target_compile_definitions(venture_tests PRIVATE VENTURE_LIBC_B_TEST_ROOT="${CMAKE_CURRENT_BINARY_DIR}/libc-b-fixtures")
@@ -203,7 +276,10 @@ if(TARGET venture_runtime)
 endif()
 # The source catalog matches the marked strings and every translation checks out.
 add_test(NAME i18n_catalogs COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/i18n_check.py")
-add_test(NAME i18n_tools COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/i18n_tools_test.py")
+# The Android APK's packaging helpers and device-free APK checks (tools/android).
+add_test(NAME android_apk COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/android_apk_test.py")
+# The Linux Flatpak's Steam and SteamVR permissions and its entry point (tools/packaging/linux).
+add_test(NAME flatpak_wrapper COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/flatpak_wrapper_test.py")
 foreach(abi IN ITEMS a64 a32)
   add_executable(venture_replacement_exports_${abi} test_main.cpp runtime/replacement_exports_test.cpp)
   target_link_libraries(venture_replacement_exports_${abi} PRIVATE venture_hle doctest::doctest)
@@ -263,9 +339,6 @@ add_test(NAME guest_signal_unwind COMMAND "${Python3_EXECUTABLE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/signal_unwind_test.py"
   "$<TARGET_FILE:venture_guest_unwind_runner>" "${CMAKE_CURRENT_BINARY_DIR}/signal-unwind")
 set_tests_properties(guest_signal_unwind PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-# Venture measurements hold the shared gpu-quiet lease for their whole run; builds never take it.
-
-
 add_test(NAME ffmpeg_cache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg_cache_test.py")
 add_executable(venture_paths_migration_child paths_migration_child.cpp)
 target_link_libraries(venture_paths_migration_child PRIVATE venture_common)
@@ -273,6 +346,8 @@ add_test(NAME venture_data_migration COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CU
 set_tests_properties(venture_data_migration PROPERTIES TIMEOUT 300)
 add_executable(venture_environment_child environment_child.cpp)
 target_link_libraries(venture_environment_child PRIVATE venture_common)
+add_dependencies(venture_tests venture_environment_child)
+target_compile_definitions(venture_tests PRIVATE VENTURE_ENVIRONMENT_CHILD="$<TARGET_FILE:venture_environment_child>")
 if(VENTURE_JAVA_HOME)
   add_test(NAME venture_host_environment COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/host_environment_test.py" "${VENTURE_JAVA_HOME}" "$<TARGET_FILE:venture_environment_child>")
 endif()
@@ -306,10 +381,14 @@ if(TARGET dynarmic)
   target_link_libraries(venture_fp_round_tests PRIVATE dynarmic doctest::doctest)
   add_test(NAME fp_round_semantics COMMAND venture_fp_round_tests)
   add_test(NAME dynarmic COMMAND venture_dynarmic_tests)
-  target_sources(venture_tests PRIVATE runtime/jit_memory_test.cpp runtime/jit_cache_test.cpp runtime/jit_block_list_test.cpp)
-  add_test(NAME jit_block_list COMMAND venture_tests "--test-case=JIT block list*")
-  set_tests_properties(jit_block_list PROPERTIES ENVIRONMENT "VENTURE_JIT_PRETRANSLATE=1")
-  target_link_libraries(venture_tests PRIVATE dynarmic merry::mcl xbyak::xbyak tsl::robin_map)
+  target_link_libraries(venture_tests PRIVATE dynarmic merry::mcl tsl::robin_map)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|x64")
+    # These exercise the x64 backend's code cache, block list and portable blocks.
+    target_sources(venture_tests PRIVATE runtime/jit_memory_test.cpp runtime/jit_cache_test.cpp runtime/jit_block_list_test.cpp)
+    add_test(NAME jit_block_list COMMAND venture_tests "--test-case=JIT block list*")
+    set_tests_properties(jit_block_list PROPERTIES ENVIRONMENT "VENTURE_JIT_PRETRANSLATE=1")
+    target_link_libraries(venture_tests PRIVATE xbyak::xbyak)
+  endif()
 
   if(WIN32)
 
@@ -464,40 +543,44 @@ if(TARGET venture_runtime AND TARGET venture_hle)
     target_link_options(venture_a64_arena_release_tests PRIVATE -pie)
   endif()
   add_test(NAME a64_early_arena_release COMMAND venture_a64_arena_release_tests)
-  add_executable(venture_pretranslate_tests test_main.cpp runtime/pretranslate_test.cpp)
-  target_link_libraries(venture_pretranslate_tests PRIVATE venture_runtime doctest::doctest)
-  if(NOT WIN32)
-    set_property(TARGET venture_pretranslate_tests PROPERTY POSITION_INDEPENDENT_CODE ON)
-    target_link_options(venture_pretranslate_tests PRIVATE -pie)
+  # The portable block cache and background translation exist on the x64
+  # backend only (src/runtime/cpu/jit_backend.h, VENTURE_JIT_PORTABLE_BLOCKS).
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    add_executable(venture_pretranslate_tests test_main.cpp runtime/pretranslate_test.cpp)
+    target_link_libraries(venture_pretranslate_tests PRIVATE venture_runtime doctest::doctest)
+    if(NOT WIN32)
+      set_property(TARGET venture_pretranslate_tests PROPERTY POSITION_INDEPENDENT_CODE ON)
+      target_link_options(venture_pretranslate_tests PRIVATE -pie)
+    endif()
+    add_test(NAME jit_pretranslate COMMAND ${CMAKE_COMMAND} -E env VENTURE_JIT_PTC_DIR=${CMAKE_CURRENT_BINARY_DIR}/pretranslate-blocks
+             ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/pretranslate-blocks)
+    add_test(NAME jit_pretranslate_run COMMAND ${CMAKE_COMMAND} -E env VENTURE_JIT_PTC_DIR=${CMAKE_CURRENT_BINARY_DIR}/pretranslate-blocks
+             $<TARGET_FILE:venture_pretranslate_tests>)
+    set_tests_properties(jit_pretranslate PROPERTIES FIXTURES_SETUP pretranslate_dir LABELS "cpu;jit")
+    set_tests_properties(jit_pretranslate_run PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED pretranslate_dir LABELS "cpu;jit")
+    # The block cache under concurrent stores, lookups and flushes, from an empty directory.
+    add_executable(venture_portable_cache_tests test_main.cpp runtime/portable_cache_test.cpp)
+    target_link_libraries(venture_portable_cache_tests PRIVATE venture_runtime doctest::doctest)
+    if(NOT WIN32)
+      set_property(TARGET venture_portable_cache_tests PROPERTY POSITION_INDEPENDENT_CODE ON)
+      target_link_options(venture_portable_cache_tests PRIVATE -pie)
+    endif()
+    add_test(NAME jit_portable_cache COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/portable-cache-blocks)
+    add_test(NAME jit_portable_cache_run COMMAND ${CMAKE_COMMAND} -E env VENTURE_JIT_PTC_DIR=${CMAKE_CURRENT_BINARY_DIR}/portable-cache-blocks
+             $<TARGET_FILE:venture_portable_cache_tests>)
+    set_tests_properties(jit_portable_cache PROPERTIES FIXTURES_SETUP portable_cache_dir LABELS "cpu;jit")
+    set_tests_properties(jit_portable_cache_run PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED portable_cache_dir LABELS "cpu;jit")
+    # Explored marks across three runs (processes) on one cache directory, in order.
+    add_test(NAME jit_portable_cache_marks COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/portable-cache-marks)
+    set_tests_properties(jit_portable_cache_marks PROPERTIES FIXTURES_SETUP portable_cache_marks_dir LABELS "cpu;jit")
+    set(previous jit_portable_cache_marks)
+    foreach(step 1 2 3)
+      add_test(NAME jit_portable_cache_marks_${step} COMMAND ${CMAKE_COMMAND} -E env VENTURE_JIT_PTC_DIR=${CMAKE_CURRENT_BINARY_DIR}/portable-cache-marks
+               $<TARGET_FILE:venture_portable_cache_tests> "--test-case=explored marks ${step}:*" --no-skip=true)
+      set_tests_properties(jit_portable_cache_marks_${step} PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED portable_cache_marks_dir DEPENDS ${previous} LABELS "cpu;jit")
+      set(previous jit_portable_cache_marks_${step})
+    endforeach()
   endif()
-  add_test(NAME jit_pretranslate COMMAND ${CMAKE_COMMAND} -E env VENTURE_JIT_PTC_DIR=${CMAKE_CURRENT_BINARY_DIR}/pretranslate-blocks
-           ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/pretranslate-blocks)
-  add_test(NAME jit_pretranslate_run COMMAND ${CMAKE_COMMAND} -E env VENTURE_JIT_PTC_DIR=${CMAKE_CURRENT_BINARY_DIR}/pretranslate-blocks
-           $<TARGET_FILE:venture_pretranslate_tests>)
-  set_tests_properties(jit_pretranslate PROPERTIES FIXTURES_SETUP pretranslate_dir LABELS "cpu;jit")
-  set_tests_properties(jit_pretranslate_run PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED pretranslate_dir LABELS "cpu;jit")
-  # The block cache under concurrent stores, lookups and flushes, from an empty directory.
-  add_executable(venture_portable_cache_tests test_main.cpp runtime/portable_cache_test.cpp)
-  target_link_libraries(venture_portable_cache_tests PRIVATE venture_runtime doctest::doctest)
-  if(NOT WIN32)
-    set_property(TARGET venture_portable_cache_tests PROPERTY POSITION_INDEPENDENT_CODE ON)
-    target_link_options(venture_portable_cache_tests PRIVATE -pie)
-  endif()
-  add_test(NAME jit_portable_cache COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/portable-cache-blocks)
-  add_test(NAME jit_portable_cache_run COMMAND ${CMAKE_COMMAND} -E env VENTURE_JIT_PTC_DIR=${CMAKE_CURRENT_BINARY_DIR}/portable-cache-blocks
-           $<TARGET_FILE:venture_portable_cache_tests>)
-  set_tests_properties(jit_portable_cache PROPERTIES FIXTURES_SETUP portable_cache_dir LABELS "cpu;jit")
-  set_tests_properties(jit_portable_cache_run PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED portable_cache_dir LABELS "cpu;jit")
-  # Explored marks across three runs (processes) on one cache directory, in order.
-  add_test(NAME jit_portable_cache_marks COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/portable-cache-marks)
-  set_tests_properties(jit_portable_cache_marks PROPERTIES FIXTURES_SETUP portable_cache_marks_dir LABELS "cpu;jit")
-  set(previous jit_portable_cache_marks)
-  foreach(step 1 2 3)
-    add_test(NAME jit_portable_cache_marks_${step} COMMAND ${CMAKE_COMMAND} -E env VENTURE_JIT_PTC_DIR=${CMAKE_CURRENT_BINARY_DIR}/portable-cache-marks
-             $<TARGET_FILE:venture_portable_cache_tests> "--test-case=explored marks ${step}:*" --no-skip=true)
-    set_tests_properties(jit_portable_cache_marks_${step} PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED portable_cache_marks_dir DEPENDS ${previous} LABELS "cpu;jit")
-    set(previous jit_portable_cache_marks_${step})
-  endforeach()
 endif()
 
 if(TARGET venture_runtime)
@@ -583,24 +666,6 @@ if(TARGET venture_runtime)
   add_test(NAME jit_halt_poll COMMAND venture_jit_halt_poll_test)
   set_tests_properties(jit_halt_poll PROPERTIES TIMEOUT 60 LABELS "cpu;jit")
 
-  if(NOT TARGET Python3::Interpreter)
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  endif()
-
-  # These scripts already isolate their queues, homes and child jobs in private
-  # temporary directories. Register them directly so their waits can overlap.
-
-  foreach(fixture quiet backfill build)
-
-    if(fixture STREQUAL "quiet")
-
-    elseif(fixture STREQUAL "backfill")
-
-    else()
-
-    endif()
-  endforeach()
-
   add_test(NAME jre_modules COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/jre_modules_test.py")
 
   # Enrollment and wake completion each have a 120-second watchdog; interrupt
@@ -658,7 +723,12 @@ if(TARGET venture_android)
 endif()
 
 target_sources(venture_tests PRIVATE runtime/ovrplatform_test.cpp runtime/ovrplatform_http_test.cpp
-  runtime/ovrplatform_presence_test.cpp runtime/assetfile_test.cpp runtime/horizon_test.cpp)
+  runtime/ovrplatform_presence_test.cpp runtime/assetfile_test.cpp runtime/horizon_test.cpp
+  runtime/ovrplatform_emulated_test.cpp
+  # The Android Platform loader's dispatcher, host independent.
+  runtime/native_platform_test.cpp ${PROJECT_SOURCE_DIR}/src/android_game/platform/native_platform.cpp
+  # The 32-bit loader's call conversion, host independent.
+  runtime/native_platform_a32_test.cpp ${PROJECT_SOURCE_DIR}/src/android_game/platform/a32_call.cpp)
 target_link_libraries(venture_tests PRIVATE venture_ovrplatform)
 
 target_compile_definitions(venture_tests PRIVATE VENTURE_OVR_PLAN_FIXTURE="${CMAKE_CURRENT_BINARY_DIR}/ovrplatform-plan-test.json")
@@ -667,10 +737,6 @@ if(WIN32)
 endif()
 
 if(TARGET venture_audio)
-  add_executable(venture_media_decode_probe runtime/media_decode_probe.cpp)
-  target_link_libraries(venture_media_decode_probe PRIVATE venture_audio)
-  venture_stage_media(venture_media_decode_probe)
-
   add_executable(venture_media_tests test_main.cpp runtime/media_test.cpp runtime/android_test_support.cpp runtime/audio_test_support.cpp)
   target_include_directories(venture_media_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
   target_link_libraries(venture_media_tests PRIVATE venture_audio venture_android doctest::doctest)
@@ -679,6 +745,7 @@ if(TARGET venture_audio)
   target_compile_definitions(venture_media_tests PRIVATE VENTURE_AV_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/pattern-av.mp4")
   target_compile_definitions(venture_media_tests PRIVATE VENTURE_VP9_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/pattern-vp9.webm")
   target_compile_definitions(venture_media_tests PRIVATE VENTURE_MP3_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/tone-mp3.mp3")
+  target_compile_definitions(venture_media_tests PRIVATE VENTURE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media")
   venture_stage_media(venture_media_tests)
   add_test(NAME media_audio COMMAND venture_media_tests)
   add_executable(venture_a32_media_tests runtime/a32_memory_main.cpp runtime/a32_media_test.cpp)
@@ -717,7 +784,7 @@ endif()
 if(TARGET venture_java)
   set(media_java_classes "${CMAKE_CURRENT_BINARY_DIR}/media-java-classes")
   add_custom_command(OUTPUT "${media_java_classes}/MediaFlow.class"
-    COMMAND "${VENTURE_JAVA_HOME}/bin/javac" -encoding UTF-8 --release 21 -cp "${VENTURE_FRAMEWORK_JAR}"
+    COMMAND "${VENTURE_HOST_JAVA_HOME}/bin/javac${VENTURE_HOST_JAVA_SUFFIX}" -encoding UTF-8 --release 21 -cp "${VENTURE_FRAMEWORK_JAR}"
       -d "${media_java_classes}" "${CMAKE_CURRENT_SOURCE_DIR}/java/MediaFlow.java"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/java/MediaFlow.java" venture-framework VERBATIM)
   add_custom_target(venture_media_java_fixture DEPENDS "${media_java_classes}/MediaFlow.class")
@@ -743,7 +810,7 @@ if(TARGET venture_java)
     VENTURE_TEST_JVM_AGENT="$<TARGET_FILE:venture_jvmti_agent>"
     VENTURE_TEST_JAVA_CLASSES="${CMAKE_CURRENT_BINARY_DIR}/java-classes")
   add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/java-classes/BridgeFixture.class"
-    COMMAND "${VENTURE_JAVA_HOME}/bin/javac" -encoding UTF-8 -d "${CMAKE_CURRENT_BINARY_DIR}/java-classes"
+    COMMAND "${VENTURE_HOST_JAVA_HOME}/bin/javac${VENTURE_HOST_JAVA_SUFFIX}" -encoding UTF-8 -d "${CMAKE_CURRENT_BINARY_DIR}/java-classes"
       "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java_fixture/BridgeFixture.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java_fixture/ExportFixture.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java_fixture/DependencyFixture.java"
@@ -815,6 +882,19 @@ if(TARGET venture_java)
     add_test(NAME venture_java_conversion COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java_conversion_test.py")
     set_tests_properties(venture_java_conversion PROPERTIES ENVIRONMENT "VENTURE_CONVERSION_PROBE=$<TARGET_FILE:venture_java_conversion_probe>")
     # Locks the build JARs exclusively to prove the copy never reads them.
+    # A 2D app's windows stop with its activity, so the OS quit completes.
+    get_property(venture_test_android_jar GLOBAL PROPERTY VENTURE_LAYOUTLIB_ANDROID_JAR)
+    get_property(venture_test_build_tools GLOBAL PROPERTY VENTURE_LAYOUTLIB_BUILD_TOOLS)
+    if(VENTURE_LAYOUTLIB AND venture_test_android_jar)
+      # A Java-only 2D app starts on the primary ABI without a headset.
+      # A 2D app's panel in the headset: Venture's own session, the laser, the
+      # system keyboard, a runtime that appears later and both quits.
+    endif()
+    # A first launch's one-time work done before the launch (venture-runtime --prepare).
+    add_test(NAME venture_first_launch_prepare COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/first_launch_prepare_test.py"
+      --runtime "$<TARGET_FILE:venture-runtime>" --cc "${CMAKE_C_COMPILER}")
+    set_tests_properties(venture_first_launch_prepare PROPERTIES TIMEOUT 600 LABELS "cpu;jit")
   endif()
 endif()
 
@@ -907,8 +987,10 @@ if(TARGET venture_xr)
 add_executable(venture_xr_tests test_main.cpp  runtime/xr_test.cpp runtime/xr_vrapi_test.cpp runtime/xr_controls_test.cpp
      mock_openxr_runtime/input_timeline.cpp runtime/xr_android_surface_test.cpp
      runtime/xr_color_space_test.cpp runtime/xr_call_trace_test.cpp runtime/xr_passthrough_test.cpp
-     runtime/xr_vulkan_layers_test.cpp runtime/xr_api_layers_test.cpp)
-  target_link_libraries(venture_xr_tests PRIVATE venture_java_framework)
+     runtime/xr_vulkan_layers_test.cpp runtime/xr_api_layers_test.cpp runtime/xr_keyboard_test.cpp
+     runtime/xr_zero_copy_test.cpp runtime/xr_panel_window_test.cpp runtime/xr_stats_overlay_test.cpp
+     runtime/xr_gamepads_test.cpp runtime/xr_clock_offset_test.cpp)
+  target_link_libraries(venture_xr_tests PRIVATE venture_java_framework SDL3::SDL3-static)
   target_compile_definitions(venture_xr_tests PRIVATE
     VENTURE_TEST_JAVA_HOME="${VENTURE_JAVA_HOME}" VENTURE_TEST_FRAMEWORK_JAR="${VENTURE_FRAMEWORK_JAR}")
   target_include_directories(venture_xr_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
@@ -917,6 +999,9 @@ add_executable(venture_xr_tests test_main.cpp  runtime/xr_test.cpp runtime/xr_vr
   add_test(NAME venture_xr_tests COMMAND venture_xr_tests)
   add_subdirectory(passthrough)
   add_subdirectory(passthrough_source_transport)
+  if(WIN32)
+    add_subdirectory(openvr_camera_fault)
+  endif()
   # Run wall-clock pacing assertions before long CPU/compile work accumulates.
   set_tests_properties(venture_xr_tests PROPERTIES COST 2000)
 
@@ -969,11 +1054,15 @@ add_executable(venture_xr_tests test_main.cpp  runtime/xr_test.cpp runtime/xr_vr
   target_link_libraries(venture_test_xr_layer PRIVATE OpenXR::headers)
   add_dependencies(venture_xr_tests venture_test_xr_layer)
   target_compile_definitions(venture_xr_tests PRIVATE VENTURE_TEST_XR_LAYER="$<TARGET_FILE:venture_test_xr_layer>")
-  foreach(working 0 1 2)
+  foreach(working 0 1 2 3)
+    set(layers_off "")
+    if(working EQUAL 3)
+      set(layers_off ";VENTURE_OPENXR_LAYERS_OFF=XR_APILAYER_VENTURE_test_working")
+    endif()
     add_test(NAME xr_api_layer_skip_${working} COMMAND venture_xr_tests
       "--test-case=The host OpenXR instance leaves out only the implicit layers that fail to load" --no-skip=true)
     set_tests_properties(xr_api_layer_skip_${working} PROPERTIES TIMEOUT 60 ENVIRONMENT
-      "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/xr-api-layer-${working}-data;VENTURE_TEST_XR_WORKING_LAYER=${working}")
+      "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/xr-api-layer-${working}-data;VENTURE_TEST_XR_WORKING_LAYER=${working}${layers_off}")
   endforeach()
   add_test(NAME xr_no_hmd COMMAND venture_xr_probe)
   set_tests_properties(xr_no_hmd PROPERTIES
@@ -1001,6 +1090,22 @@ if(TARGET venture-runtime)
 
 target_sources(venture_tests PRIVATE )
 
+  endif()
+  # The headset check's host lines (runtime/host_check.h) against the mock OpenXR runtime.
+  if(TARGET venture_mock_openxr_runtime)
+    add_test(NAME runtime_host_check COMMAND venture-runtime --host-check)
+    set_tests_properties(runtime_host_check PROPERTIES
+      ENVIRONMENT "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json"
+      PASS_REGULAR_EXPRESSION "CPU engine for A64 games: [a-z0-9-]+ \\([^\n]+\\)\nCPU engine for A32 games: [^\n]+\nGLES: ANGLE on Vulkan\nOpenXR runtime manifest \\(XR_RUNTIME_JSON\\): [^\n]+\nOpenXR: [^\n]+, accepts version 1\\.[01]\nHeadset: [^\n]+\nOpenXR extensions \\([1-9]"
+      TIMEOUT 60)
+    # The debug report's passive check names the manifest and never loads the
+    # runtime: no runtime name, headset or extension list.
+    add_test(NAME runtime_host_check_passive COMMAND venture-runtime --host-check-passive)
+    set_tests_properties(runtime_host_check_passive PROPERTIES
+      ENVIRONMENT "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json"
+      PASS_REGULAR_EXPRESSION "GLES: ANGLE on Vulkan\nOpenXR runtime manifest \\(XR_RUNTIME_JSON\\): [^\n]+\nOpenXR: runtime not queried "
+      FAIL_REGULAR_EXPRESSION "Headset:|OpenXR extensions|accepts version"
+      TIMEOUT 60)
   endif()
 endif()
 
@@ -1037,7 +1142,7 @@ if(TARGET venture-framework)
   set(manifest_api_classes "${CMAKE_CURRENT_BINARY_DIR}/manifest-api-classes")
   add_custom_command(OUTPUT "${manifest_api_classes}/ManifestApiFixture.class"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${manifest_api_classes}"
-    COMMAND "${VENTURE_JAVA_HOME}/bin/javac" -encoding UTF-8 -d "${manifest_api_classes}"
+    COMMAND "${VENTURE_HOST_JAVA_HOME}/bin/javac${VENTURE_HOST_JAVA_SUFFIX}" -encoding UTF-8 -d "${manifest_api_classes}"
       "${CMAKE_CURRENT_SOURCE_DIR}/java/ManifestApiFixture.java"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/java/ManifestApiFixture.java"
     VERBATIM)
@@ -1056,11 +1161,33 @@ if(TARGET dynarmic)
   add_test(NAME jit_pc_observer COMMAND venture_jit_pc_observer_test)
 endif()
 
-
 # Isolate allocation-failure injection from the broad test suite and runtime.
 if(TARGET venture_vulkan)
   add_executable(venture_deferred_queue_error_tests runtime/deferred_queue_error_test.cpp)
   target_include_directories(venture_deferred_queue_error_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
   target_link_libraries(venture_deferred_queue_error_tests PRIVATE venture_vulkan doctest::doctest)
   add_test(NAME vulkan_deferred_error_contract COMMAND venture_deferred_queue_error_tests)
+endif()
+if(TARGET venture_quest_layer AND TARGET venture_mock_openxr_runtime)
+  # The Quest compatibility layer through the Khronos loader against the mock
+  # runtime wearing each headset profile (mock_openxr_runtime/headsets.h).
+  add_executable(venture_quest_layer_tests test_main.cpp runtime/quest_layer_test.cpp)
+  target_include_directories(venture_quest_layer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/mock_openxr_runtime)
+  target_link_libraries(venture_quest_layer_tests PRIVATE venture_quest_layer_core venture_common OpenXR::openxr_loader
+    Vulkan::Headers doctest::doctest ${CMAKE_DL_LIBS})
+  target_compile_definitions(venture_quest_layer_tests PRIVATE
+    VENTURE_QUEST_LAYER_FILE="$<TARGET_FILE_NAME:venture_quest_layer>"
+    VENTURE_QUEST_LAYER_MANIFEST="${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit/venture_quest_layer.json"
+    VENTURE_QUEST_LAYER_IMPLICIT_MANIFEST="${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/venture_quest_layer.json")
+  add_dependencies(venture_quest_layer_tests venture_quest_layer venture_mock_openxr_runtime)
+  set(venture_quest_layer_profiles quest pico android-xr frame openxr-1.0)
+  foreach(headset IN LISTS venture_quest_layer_profiles)
+    add_test(NAME quest_layer_${headset} COMMAND venture_quest_layer_tests)
+    set_tests_properties(quest_layer_${headset} PROPERTIES TIMEOUT 120 ENVIRONMENT
+      "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;XR_API_LAYER_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit;VENTURE_MOCK_HEADSET=${headset};VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-${headset}-data;VENTURE_QUEST_LAYER_LOG=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-${headset}-data/questlayer.log")
+  endforeach()
+  # A 1.0 runtime without XR_EXT_local_floor: LOCAL_FLOOR comes from STAGE.
+  add_test(NAME quest_layer_openxr-1.0_no_local_floor COMMAND venture_quest_layer_tests)
+  set_tests_properties(quest_layer_openxr-1.0_no_local_floor PROPERTIES TIMEOUT 120 ENVIRONMENT
+    "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;XR_API_LAYER_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit;VENTURE_MOCK_HEADSET=openxr-1.0;VENTURE_MOCK_NO_EXTENSIONS=XR_EXT_local_floor;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-no-floor-data;VENTURE_QUEST_LAYER_LOG=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-no-floor-data/questlayer.log")
 endif()

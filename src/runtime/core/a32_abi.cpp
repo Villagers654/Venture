@@ -207,6 +207,24 @@ const Descriptor* descriptor(std::string_view library, std::string_view symbol) 
         {"libm.so", "lgamma_rf", {Kind::F32, "float"}, f32_sign, false, "bionic libm.map.txt"}};
     for (const auto& entry : legacy) if (entry.symbol == symbol) return &entry;
   }
+  // Venture's Avatar SDK 1 driver (hle/ovravatar): the function lookup Horizon's
+  // EntryPoint hands a game's avatar loader, and the ovrAvatar_ functions it
+  // returns, which take any arguments and return zero (First Steps' 32-bit build).
+  if (library == "libovravatar.so") {
+    static constexpr Type name[]{{Kind::Ptr, "const char *", 1, 4}};
+    static constexpr Descriptor driver[]{
+        {"libovravatar.so", "<avatar driver lookup>", {Kind::Ptr, "void *"}, name, false, "Venture Avatar SDK 1 driver"},
+        {"libovravatar.so", "<no avatar>", {Kind::Ptr, "void *"}, {}, false, "Venture Avatar SDK 1 driver"}};
+    for (const auto& entry : driver) if (entry.symbol == symbol) return &entry;
+  }
+  // bionic's libc.map.txt keeps tkill (int tkill(int tid, int sig)) as an
+  // export the NDK headers no longer declare. Mono suspends threads with it
+  // for its GC (CubeyTube's libmono.so). Plain base-PCS int signature.
+  if (library == "libc.so" && symbol == "tkill") {
+    static constexpr Type ints[]{{Kind::I32, "int"}, {Kind::I32, "int"}};
+    static constexpr Descriptor tkill{"libc.so", "tkill", {Kind::I32, "int"}, ints, false, "bionic libc.map.txt"};
+    return &tkill;
+  }
   // VrApi.h: const char * vrapi_GetVersionString(void). The vendor inventory
   // lists First Contact's imports only; Venture answers this query for every
   // A32 VrApi library, imported or not.

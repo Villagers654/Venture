@@ -14,6 +14,7 @@
 #include "hle/vrapi/layers.h"
 #include "hle/vrapi/vrapi.h"
 #include "hle/vrapi/state.h"
+#include "hle/vrapi/submit.h"
 #include "hle/vrapi/vulkan_images.h"
 #include "vulkan_test_support.h"
 #include "gfx/queue_sync.h"
@@ -31,6 +32,7 @@
 #include "xr/hands.h"
 #include "xr/math.h"
 #include "xr/session.h"
+#include "xr/haptic_sequence.h"
 #include <doctest/doctest.h>
 #include <thread>
 #include <future>
@@ -145,6 +147,8 @@ TEST_CASE("Legacy XR Vulkan requirements separate Android capabilities from nati
       if (!expected.empty()) expected += ' ';
       expected += name;
     }
+    // Never empty: some engines split the list on spaces and read "" as one missing name.
+    if (expected.empty()) expected = device ? "VK_KHR_external_memory" : "VK_KHR_get_physical_device_properties2";
     auto get = [&](std::uint32_t cap, std::uint32_t* count, char* out) {
       return device ? hle::openxr::guest::xrGetVulkanDeviceExtensionsKHR(guest, host.system, cap, count, out)
                     : hle::openxr::guest::xrGetVulkanInstanceExtensionsKHR(guest, host.system, cap, count, out);
@@ -230,7 +234,10 @@ TEST_CASE("VrApi legacy stereo producers copy a shared slot only once") {
   REQUIRE(mobile);
   vr::abi::LegacyFrame frame{};
   frame.type = 3;
-  frame.swap_interval = 1;
+  // VrApi 1.0 integrations leave MinimumVsyncs 0 (every vsync) and set compositor hints
+  // (INHIBIT_SRGB_FRAMEBUFFER here); neither refuses the frame.
+  frame.swap_interval = 0;
+  frame.flags = 1;
   frame.frame_index = 1;
   frame.layer_count = 1;
   auto& layer = frame.layers[0];
@@ -526,8 +533,9 @@ TEST_CASE("VrApi projection sends each eye only the part of its frustum inside t
     }
   }
   // The Climb 2's credits: +-45 degrees, narrower than the host's view on some
-  // sides. The part inside the host's view becomes one quad per eye, 10 m
-  // ahead, which the Meta runtime cannot stretch over the display.
+  // sides. The part inside the host's view stays a projection layer at that
+  // part's frustum, as a Quest composes it (SteamVR on the Steam Frame showed
+  // per-eye quads black).
   for (auto &t : projection.textures) {
     t.tan_angles = tan_angles(45 * degree, 45 * degree, false);
     t.rect = {0, 0, 1, 1};
@@ -536,7 +544,10 @@ TEST_CASE("VrApi projection sends each eye only the part of its frustum inside t
   vr::LayerStorage storage;
   std::vector<const XrCompositionLayerBaseHeader *> layers;
   REQUIRE(vr::translate_layer(projection.header, eyes, image, storage, layers) == XR_SUCCESS);
-  REQUIRE(layers.size() == 2);
+  REQUIRE(layers.size() == 1);
+  CHECK(layers[0] == reinterpret_cast<const XrCompositionLayerBaseHeader *>(&storage.projection));
+  CHECK(storage.projection.space == vr::state().app);
+  REQUIRE(storage.projection.viewCount == 2);
   for (int eye = 0; eye < 2; ++eye) {
     CAPTURE(eye);
     const float l = std::max(-1.f, std::tan(host[eye].angleLeft));
@@ -547,15 +558,11 @@ TEST_CASE("VrApi projection sends each eye only the part of its frustum inside t
     CHECK(rects[eye].width == doctest::Approx((r - l) / 2));
     CHECK(rects[eye].y == doctest::Approx((d + 1) / 2));
     CHECK(rects[eye].height == doctest::Approx((u - d) / 2));
-    const auto &quad = storage.quad[eye];
-    CHECK(layers[eye] == reinterpret_cast<const XrCompositionLayerBaseHeader *>(&quad));
-    CHECK(quad.space == vr::state().app);
-    CHECK(quad.eyeVisibility == (eye ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT));
-    CHECK(quad.size.width == doctest::Approx((r - l) * 10));
-    CHECK(quad.size.height == doctest::Approx((u - d) * 10));
-    CHECK(quad.pose.position.x == doctest::Approx(eyes[eye].pose.position.x + (l + r) / 2 * 10));
-    CHECK(quad.pose.position.y == doctest::Approx((u + d) / 2 * 10));
-    CHECK(quad.pose.position.z == doctest::Approx(-10));
+    const auto &fov = storage.projection.views[eye].fov;
+    CHECK(fov.angleLeft == doctest::Approx(std::atan(l)));
+    CHECK(fov.angleRight == doctest::Approx(std::atan(r)));
+    CHECK(fov.angleUp == doctest::Approx(std::atan(u)));
+    CHECK(fov.angleDown == doctest::Approx(std::atan(d)));
   }
 }
 
@@ -890,6 +897,90 @@ TEST_CASE("VrApi Vulkan copies persistent guest images on the guest-owned device
     CHECK((bytes[eye * 4 + 1] == 127 || bytes[eye * 4 + 1] == 128));
     CHECK(bytes[eye * 4 + 2] == 191);
     CHECK(bytes[eye * 4 + 3] == 255);
+  }
+  // A slot the guest never drew is copied as transparent black: eye images
+  // start cleared, in the shader-read layout every copy assumes.
+  REQUIRE(xr::xr_images()->copy_to_image(native_ring.textures[1], destination.image, native_ring.desc, 0, false) == XR_SUCCESS);
+  gpu.begin();
+  barrier(destination.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  test::vk_call("vkCmdCopyImageToBuffer", gpu.command, destination.image,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 2u, copies);
+  barrier(destination.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  for (int i = 0; i < 8; ++i) CHECK(bytes[i] == 0);
+  // A guest may submit an image in the layout it rendered it in, as VrApi on a
+  // Quest allows: the copy reads it there and leaves it there.
+  auto slot1 = vg::vrapi_GetTextureSwapChainBufferVulkan(ring, 1);
+  auto all = [&](VkImage image, VkImageLayout layout) {
+    const auto layouts = vulkan::tracked_layouts(image);
+    return layouts.size() == 2 && std::all_of(layouts.begin(), layouts.end(), [&](auto l) { return l == layout; });
+  };
+  CHECK(all(slot1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+  gpu.begin();
+  barrier(slot1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  VkClearColorValue red{{1, 0, 0, 1}};
+  test::vk_call("vkCmdClearColorImage", gpu.command, slot1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1u, &range);
+  barrier(slot1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  CHECK(all(slot1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));  // recorded, not yet submitted
+  gpu.submit();
+  CHECK(all(slot1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+  REQUIRE(xr::xr_images()->copy_to_image(native_ring.textures[1], destination.image, native_ring.desc, 0, false) == XR_SUCCESS);
+  CHECK(all(slot1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+  gpu.begin();
+  barrier(destination.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  test::vk_call("vkCmdCopyImageToBuffer", gpu.command, destination.image,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 2u, copies);
+  barrier(destination.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  for (int eye = 0; eye < 2; ++eye) {
+    CHECK(bytes[eye * 4] == 255);
+    CHECK(bytes[eye * 4 + 1] == 0);
+    CHECK(bytes[eye * 4 + 3] == 255);
+  }
+  // A render pass leaves its attachment in the pass's final layout.
+  {
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = slot1; vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY; vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vi.subresourceRange = range;
+    VkImageView view{};
+    REQUIRE(test::vk_call("vkCreateImageView", gpu.device, &vi, nullptr, &view) == VK_SUCCESS);
+    VkAttachmentDescription attachment{0, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL};
+    VkAttachmentReference color{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1; subpass.pColorAttachments = &color;
+    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rp.attachmentCount = 1; rp.pAttachments = &attachment; rp.subpassCount = 1; rp.pSubpasses = &subpass;
+    VkRenderPass pass{};
+    REQUIRE(test::vk_call("vkCreateRenderPass", gpu.device, &rp, nullptr, &pass) == VK_SUCCESS);
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = pass; fi.attachmentCount = 1; fi.pAttachments = &view;
+    fi.width = fi.height = 32; fi.layers = 2;
+    VkFramebuffer framebuffer{};
+    REQUIRE(test::vk_call("vkCreateFramebuffer", gpu.device, &fi, nullptr, &framebuffer) == VK_SUCCESS);
+    gpu.begin();
+    VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    bi.renderPass = pass; bi.framebuffer = framebuffer; bi.renderArea = {{0, 0}, {32, 32}};
+    test::vk_call("vkCmdBeginRenderPass", gpu.command, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    test::vk_call("vkCmdEndRenderPass", gpu.command);
+    gpu.submit();
+    CHECK(all(slot1, VK_IMAGE_LAYOUT_GENERAL));
+    REQUIRE(xr::xr_images()->copy_to_image(native_ring.textures[1], destination.image, native_ring.desc, 0, false) == XR_SUCCESS);
+    CHECK(all(slot1, VK_IMAGE_LAYOUT_GENERAL));
+    // Back to the layout VrApi images are handed out in, for the rest of the test.
+    gpu.begin();
+    barrier(slot1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    gpu.submit();
+    CHECK(all(slot1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+    test::vk_call("vkDestroyFramebuffer", gpu.device, framebuffer, nullptr);
+    test::vk_call("vkDestroyRenderPass", gpu.device, pass, nullptr);
+    test::vk_call("vkDestroyImageView", gpu.device, view, nullptr);
   }
   // Repeated copies retain both layouts and stable VkImage handles.
   REQUIRE(xr::xr_images()->copy_to_image(native_ring.textures[0], destination.image, native_ring.desc, 0, true) == XR_SUCCESS);
@@ -1561,6 +1652,69 @@ TEST_CASE(
   remote.header.type = 4;
   CHECK(vg::vrapi_GetCurrentInputState(mobile, 1, &remote.header) == 0);
   CHECK(remote.trigger == doctest::Approx(0.25));
+  {
+    // A Gear VR era app (VrApi before 1.16) sees one controller, the right one,
+    // as the Gear VR controller: its trigger sets ovrButton_A.
+    const auto minor = vr::state().init.minor;
+    vr::state().init.minor = 13;
+    vr::abi::InputHeader only{};
+    CHECK(vg::vrapi_EnumerateInputDevices(mobile, 0, &only) == 0);
+    CHECK(only.id == 2);
+    CHECK(vg::vrapi_EnumerateInputDevices(mobile, 1, &only) != 0);
+    vr::abi::RemoteCapabilities caps{};
+    caps.header = {4, 2};
+    REQUIRE(vg::vrapi_GetInputDeviceCapabilities(mobile, &caps.header) == 0);
+    CHECK(caps.buttons == (1u | 0x100000u | 0x200000u));
+    CHECK(caps.capabilities == (1u | 2u | 8u));
+    MockXrScript pulled{};
+    pulled.trigger = 0.9f;
+    ventureMockXrSetScript(&pulled);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    vr::abi::RemoteState go{};
+    go.header.type = 4;
+    REQUIRE(vg::vrapi_GetCurrentInputState(mobile, 2, &go.header) == 0);
+    CHECK((go.buttons & 1u) != 0);
+    // X on the left controller moves the one controller there: Enter (the
+    // touchpad's click), the left pose and hand, and the right's A no longer
+    // reads as the trigger (both are bit 0x1).
+    MockXrScript left_hand{};
+    left_hand.trigger = 0;
+    left_hand.left.primary = true;
+    ventureMockXrSetScript(&left_hand);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    CHECK(vr::state().gear_hand == 0);
+    REQUIRE(vg::vrapi_GetInputDeviceCapabilities(mobile, &caps.header) == 0);
+    CHECK(caps.capabilities == (1u | 2u | 4u));
+    go = {};
+    go.header.type = 4;
+    REQUIRE(vg::vrapi_GetCurrentInputState(mobile, 2, &go.header) == 0);
+    CHECK(go.buttons == 0x100000u);
+    vr::abi::TrackingHead held{};
+    REQUIRE(vg::vrapi_GetInputTrackingState(mobile, 2, time, &held) == 0);
+    CHECK(held.head.pose.position.x == doctest::Approx(-0.25f));
+    // A stick without a touch sensor puts the thumb on the touchpad while pushed.
+    left_hand.left.primary = false;
+    left_hand.left.thumbstick = {0.5f, 0};
+    ventureMockXrSetScript(&left_hand);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    CHECK(vr::state().gear_hand == 0);
+    go = {};
+    go.header.type = 4;
+    REQUIRE(vg::vrapi_GetCurrentInputState(mobile, 2, &go.header) == 0);
+    CHECK(go.pad_status == 1);
+    CHECK(go.pad.x == doctest::Approx(225.f));
+    // A press on the right moves the controller back.
+    MockXrScript right_hand{};
+    right_hand.trigger = 0;
+    right_hand.right.primary = true;
+    ventureMockXrSetScript(&right_hand);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    CHECK(vr::state().gear_hand == 1);
+    vr::state().init.minor = minor;
+    MockXrScript defaults{};
+    ventureMockXrSetScript(&defaults);
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+  }
   // ovrTracking is 104 bytes; nothing after it may be written (ovrTracking2 is 360).
   struct {
     vr::abi::TrackingHead tracking;
@@ -1616,10 +1770,12 @@ TEST_CASE(
   pulses = ventureMockXrStats().haptic_pulses;
   const float overdrive = 96.3344497680664f;
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, overdrive) == 0);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_pulses == pulses + 1);
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, -0.00035392120480537415f) == 0);
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, -0.5f) == 0);
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, std::nanf("")) == vr::abi::invalid);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_pulses == pulses + 1);
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, 0) == 0);
   vr::abi::HandPose hand{};
@@ -2137,6 +2293,16 @@ TEST_CASE("Host Activity quit stops the VrApi session without EXITING") {
   vr_frames.drain();
   CHECK(venture::xr::session().state == XR_SESSION_STATE_IDLE);
   CHECK_FALSE(venture::xr::session().running);
+  CHECK_FALSE(venture::xr::session().host_ended.load());
+}
+TEST_CASE("A quit from the host runtime's menu stops the VrApi session and starts the host quit") {
+  VrApiFrames vr_frames;
+  CHECK_FALSE(venture::xr::session().host_ended.load());
+  ventureMockXrEndSession();
+  vr_frames.drain();
+  CHECK(venture::xr::session().state == XR_SESSION_STATE_IDLE);
+  CHECK_FALSE(venture::xr::session().running);
+  CHECK(venture::xr::session().host_ended.load());
 }
 TEST_CASE("VrApi keeps a lagging renderer's frame and retires only abandoned ones") {
   using namespace std::chrono_literals;
@@ -2223,6 +2389,45 @@ TEST_CASE("VrApi cylinder sub-rects sit where the full layer shows their rows") 
       }
     }
   }
+  api = saved;
+}
+TEST_CASE("VrApi mirrored cylinders show as their upright form") {
+  // Tales from the Galaxy's Edge's menus: a negative height scale. Shown as
+  // given, their text stood upside down; a Quest shows it upright.
+  VrApiFrames vr_frames; // Host cylinder extension.
+  auto &api = vr::state().init.graphics_api;
+  const auto saved = api;
+  api = 0x10300;
+  XrView eyes[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+  for (auto &eye : eyes) eye.pose.orientation.w = 1;
+  auto image = [](vr::abi::TextureSwapChain *, int, vr::abi::Rect, int, bool, XrSwapchainSubImage &) {
+    return XR_SUCCESS;
+  };
+  auto place = [&](float height) {
+    vr::abi::Cylinder cylinder{};
+    cylinder.header = {3, 0, {1, 1, 1, 1}, 1, 0, 0};
+    cylinder.head.pose.orientation.w = 1;
+    for (auto &t : cylinder.textures) {
+      for (int i = 0; i < 4; ++i) t.tan_angles.m[i][i] = t.texture_matrix.m[i][i] = 1;
+      t.tan_angles.m[0][0] = t.tan_angles.m[2][2] = 0.25f; // radius 4
+      t.tan_angles.m[1][1] = height;
+      t.tan_angles.m[1][3] = -0.2f;
+      t.rect = {0, 0, 1, 0.5f};
+    }
+    vr::LayerStorage storage;
+    std::vector<const XrCompositionLayerBaseHeader *> layers;
+    REQUIRE(vr::translate_layer(cylinder.header, eyes, image, storage, layers) == XR_SUCCESS);
+    REQUIRE(layers.size() == 2);
+    return storage.cylinder[0];
+  };
+  const auto upright = place(0.5f), mirrored = place(-0.5f);
+  CHECK(mirrored.radius == doctest::Approx(upright.radius));
+  CHECK(mirrored.aspectRatio == doctest::Approx(upright.aspectRatio));
+  CHECK(mirrored.pose.orientation.w == doctest::Approx(upright.pose.orientation.w));
+  CHECK(mirrored.pose.orientation.x == doctest::Approx(upright.pose.orientation.x));
+  // Each centre is where its matrix's height row is zero (0.4 upright, -0.4
+  // mirrored); the texture's lower half sits below it in both.
+  CHECK(mirrored.pose.position.y == doctest::Approx(upright.pose.position.y - 0.8f));
   api = saved;
 }
 TEST_CASE("VrApi flipped texture rects stay inside odd-height images") {
@@ -2506,6 +2711,12 @@ TEST_CASE("VrApi aliases and AAPCS64 aggregate returns are guest thunks") {
   CHECK(vr::integration::set_thread_performance(42, 2) == 0);
   CHECK(vr::integration::set_thread_performance(42, 3) == vr::abi::invalid);
   vr::integration::shutdown();
+  // OVRPlugin 1.13's loader (Relic Seeker) has the same ABI; another product does not.
+  vr::integration::Init older{1, 1, 13, 0, {1, 2, 3}};
+  CHECK(vr::integration::initialize(&older) == 0);
+  vr::integration::shutdown();
+  vr::integration::Init other{2, 1, 13, 0, {1, 2, 3}};
+  CHECK(vr::integration::initialize(&other) == vr::abi::invalid);
 }
 
 TEST_CASE("host XR identity uses game label and preserves UTF-8 boundaries") {
@@ -2724,7 +2935,9 @@ TEST_CASE("A hands-only app sees the host's hands in place of its controllers") 
 }
 namespace {
 // Layers no host layer shows exactly are drawn into one image per eye, shown
-// as one quad per eye over that eye's view (drawn_layers.h). The mock host's eyes see 45 degrees each way, 1024 pixels
+// as one quad per eye over that eye's view, or as the frame's projection layer
+// when they are its bottom and it has no other (drawn_layers.h). The mock
+// host's eyes see 45 degrees each way, 1024 pixels
 // across, 32 mm either side of the head; a layer in VIEW space (flag 4) has
 // the head at the origin. Ring textures are painted in quadrants, GLES rows
 // (row 0 at the bottom): bottom left red, bottom right green, top left blue,
@@ -2760,19 +2973,22 @@ struct DrawnLayerScene {
                         });
     return chain;
   }
-  // Submits one layer; returns the host layers of the frame.
-  std::uint32_t submit(const vr::abi::LayerHeader &header) {
-    const vr::abi::LayerHeader *layers[]{&header};
-    frames.submit.layer_count = 1;
+  // Submits one layer, over `below` if given; returns the host sub-images of the frame.
+  std::uint32_t submit(const vr::abi::LayerHeader &header, const vr::abi::LayerHeader *below = nullptr) {
+    const vr::abi::LayerHeader *layers[]{below ? below : &header, &header};
+    frames.submit.layer_count = below ? 2 : 1;
     frames.submit.layers = layers;
     REQUIRE(frames.submit_frame(index++) == 0);
     return ventureMockXrLastSubImages(nullptr, 0);
   }
-  // The drawn layer's texel for eye `eye` at view tangents (x, y): the frame
-  // must have been the drawn quads alone.
+  // The drawn layer's texel for eye `eye` at view tangents (x, y): the frame's
+  // last two sub-images must be the drawn ones.
   std::array<std::uint8_t, 4> pixel(int eye, float x, float y) {
-    std::array<XrSwapchainSubImage, 2> drawn{};
-    REQUIRE(ventureMockXrLastSubImages(drawn.data(), 2) == 2);
+    std::array<XrSwapchainSubImage, 4> all{};
+    const auto count = ventureMockXrLastSubImages(all.data(), 4);
+    REQUIRE(count >= 2);
+    REQUIRE(count <= 4);
+    const auto *drawn = &all[count - 2];
     const auto image = reinterpret_cast<VkImage>(ventureMockXrReleasedImage(drawn[eye].swapchain));
     REQUIRE(image);
     const auto px = std::int32_t((x + 1) / 2 * 1024), py = std::int32_t((1 - y) / 2 * 1024);
@@ -2821,9 +3037,10 @@ TEST_CASE("VrApi cylinders the host cannot compose are drawn at their true arc")
     const auto before = ventureMockXrStats();
     CHECK(scene.submit(cylinder.header) == 2);
     CHECK(ventureMockXrStats().cylinder == before.cylinder);
-    // One quad per eye, not a second projection layer.
-    CHECK(ventureMockXrStats().projection == before.projection);
-    CHECK(ventureMockXrStats().quad == before.quad + 2);
+    // Alone in the frame: its projection layer (SteamVR on the Steam Frame
+    // shows a frame of quads alone black).
+    CHECK(ventureMockXrStats().projection == before.projection + 1);
+    CHECK(ventureMockXrStats().quad == before.quad);
     // The unit cylinder spans pi radians and tan(30 degrees) up and down:
     // the left of the view shows the image's left, its top the image's top.
     for (int eye = 0; eye < 2; ++eye) {
@@ -2847,9 +3064,8 @@ TEST_CASE("VrApi cylinders the host cannot compose are drawn at their true arc")
     const auto before = ventureMockXrStats();
     CHECK(scene.submit(cylinder.header) == 2);
     CHECK(ventureMockXrStats().cylinder == before.cylinder);
-    // One quad per eye, not a second projection layer.
-    CHECK(ventureMockXrStats().projection == before.projection);
-    CHECK(ventureMockXrStats().quad == before.quad + 2);
+    CHECK(ventureMockXrStats().projection == before.projection + 1);
+    CHECK(ventureMockXrStats().quad == before.quad);
     CHECK(near(scene.pixel(0, -.3f, .1f), S::blue));
     CHECK(near(scene.pixel(0, .3f, -.1f), S::green));
     // Two metres ahead the arc is half as tall in the view as a round one's.
@@ -2869,25 +3085,43 @@ TEST_CASE("VrApi cylinders the host cannot compose are drawn at their true arc")
   }
 }
 TEST_CASE("VrApi drawn world-locked layers stay put in the world while the head moves") {
-  // Each eye's quad must cover exactly the view its image was drawn for, and
-  // the content must keep its place in app space as the head turns and moves.
+  // Each eye's quad (over a game's own eye buffer) or projection view (alone)
+  // must cover exactly the view its image was drawn for, and the content must
+  // keep its place in app space as the head turns and moves.
   DrawnLayerScene scene;
   HostExtension hidden("XR_KHR_composition_layer_cylinder");
   auto cylinder = head_locked_cylinder(scene.ring());
   cylinder.header.flags = 0; // world-locked: a unit cylinder about the app origin
+  // A game's eye buffer the host shows itself.
+  vr::abi::Projection below{};
+  below.header = {1, 0, {1, 1, 1, 1}, 1, 0, 0};
+  below.head.pose.orientation.w = 1;
+  auto *below_ring = scene.ring();
+  for (auto &t : below.textures) {
+    t.chain = below_ring;
+    t.tan_angles.m[0][0] = t.tan_angles.m[1][1] = 0.5f;
+    t.tan_angles.m[0][2] = t.tan_angles.m[1][2] = -0.5f;
+    t.tan_angles.m[2][2] = -1;
+    t.rect = {0, 0, 1, 1};
+  }
   struct Head {
     float yaw;
     XrVector3f position;
   };
+  for (const bool alone : {false, true})
   for (const Head head : {Head{0, {0, 0, 0}}, Head{.35f, {.05f, .02f, .03f}}, Head{-.3f, {-.04f, 0, -.05f}}}) {
+    CAPTURE(alone);
     CAPTURE(head.yaw);
     // The mock's head at 1.6 m is the app space's origin height.
     scene.script.head = {{0, std::sin(head.yaw / 2), 0, std::cos(head.yaw / 2)},
                          {head.position.x, 1.6f + head.position.y, head.position.z}};
     ventureMockXrSetScript(&scene.script);
-    CHECK(scene.submit(cylinder.header) == 2);
+    const auto before = ventureMockXrStats();
+    CHECK(scene.submit(cylinder.header, alone ? nullptr : &below.header) == (alone ? 2u : 4u));
+    // One projection layer either way: the game's, or the drawn one alone.
+    CHECK(ventureMockXrStats().projection == before.projection + 1);
     std::array<XrCompositionLayerQuad, 2> quads{};
-    REQUIRE(ventureMockXrLastQuads(quads.data(), 2) == 2);
+    REQUIRE(ventureMockXrLastQuads(quads.data(), 2) == (alone ? 0u : 2u));
     auto &session = venture::xr::session();
     XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO, nullptr, session.view_configuration,
                             ventureMockXrLastDisplayTime(), vr::state().app};
@@ -2895,14 +3129,19 @@ TEST_CASE("VrApi drawn world-locked layers stay put in the world while the head 
     std::array<XrView, 2> views{{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}}};
     std::uint32_t count = 0;
     REQUIRE(::xrLocateViews(session.handle, &locate, &view_state, 2, &count, views.data()) == XR_SUCCESS);
+    std::array<XrFovf, 4> fovs{};
+    REQUIRE(ventureMockXrLastProjectionFov(fovs.data(), 4) == 2);
     for (int eye = 0; eye < 2; ++eye) {
       CAPTURE(eye);
+      const auto to_eye = venture::xr::inverse(views[eye].pose);
+      if (alone) {
+        CHECK(std::memcmp(&fovs[eye], &views[eye].fov, sizeof(XrFovf)) == 0);
+      } else {
       const auto &quad = quads[eye];
       CHECK(quad.space == vr::state().app);
       CHECK(quad.eyeVisibility == (eye ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT));
       CHECK(quad.subImage.imageArrayIndex == std::uint32_t(eye));
       // The quad's corners, seen from the eye, lie on its view's frustum edges.
-      const auto to_eye = venture::xr::inverse(views[eye].pose);
       for (float sx : {-1.f, 1.f})
         for (float sy : {-1.f, 1.f}) {
           const auto corner = venture::xr::compose(
@@ -2912,6 +3151,7 @@ TEST_CASE("VrApi drawn world-locked layers stay put in the world while the head 
           CHECK(std::abs(-p.x / p.z - sx) < 1e-4f);
           CHECK(std::abs(-p.y / p.z - sy) < 1e-4f);
         }
+      }
       // The image's blue/white edge is the cylinder's line straight ahead of
       // the app origin, (0, y, -1): find it along one row of this eye's image
       // and check it is where that world point is seen from this eye now.
@@ -2943,6 +3183,57 @@ TEST_CASE("VrApi straight alpha cylinders are drawn premultiplied over the layer
   cylinder.header.src_blend = 5, cylinder.header.dst_blend = 2;
   CHECK(scene.submit(cylinder.header) == 2);
   CHECK(near(scene.pixel(1, -.3f, -.15f), {127, 0, 0, 127}));
+}
+TEST_CASE("VrApi eye buffers drawn for their blend are the frame's projection layer unless it has one") {
+  // RE4 (ONE_MINUS_SRC_ALPHA/SRC_ALPHA) and Robo Recall (ONE/ONE_MINUS_SRC_ALPHA
+  // with a color scale) on a host without XR_KHR_composition_layer_color_scale_bias
+  // (SteamVR on the Steam Frame): their eye buffers are drawn. Shown as quads
+  // alone, SteamVR there showed the headset black after the logos.
+  DrawnLayerScene scene;
+  HostExtension hidden("XR_KHR_composition_layer_color_scale_bias");
+  auto projection = [&](vr::abi::TextureSwapChain *ring, std::int32_t src, std::int32_t dst, float scale) {
+    vr::abi::Projection p{};
+    p.header = {1, 4, {scale, scale, scale, 1}, src, dst, 0};
+    p.head.pose.orientation.w = 1;
+    for (auto &t : p.textures) {
+      t.chain = ring;
+      t.rect = {0, 0, 1, 1};
+      t.tan_angles.m[0][0] = t.tan_angles.m[1][1] = 0.5f;
+      t.tan_angles.m[0][2] = t.tan_angles.m[1][2] = -0.5f;
+      t.tan_angles.m[2][2] = -1;
+    }
+    return p;
+  };
+  // Inverse alpha: the game's alpha 0 is opaque.
+  auto *clear_ring = scene.ring(0, 0);
+  auto re4 = projection(clear_ring, 5, 2, 1);
+  auto before = ventureMockXrStats();
+  CHECK(scene.submit(re4.header) == 2);
+  CHECK(ventureMockXrStats().projection == before.projection + 1);
+  CHECK(ventureMockXrStats().quad == before.quad);
+  CHECK(near(scene.pixel(0, -.5f, .5f), {0, 0, 255, 255}));
+  CHECK(near(scene.pixel(1, .5f, -.5f), {0, 255, 0, 255}));
+  // Premultiplied with a color scale.
+  auto *ring = scene.ring();
+  auto robo = projection(ring, 1, 5, .5f);
+  before = ventureMockXrStats();
+  CHECK(scene.submit(robo.header) == 2);
+  CHECK(ventureMockXrStats().projection == before.projection + 1);
+  CHECK(ventureMockXrStats().quad == before.quad);
+  CHECK(near(scene.pixel(0, .5f, .5f), {128, 128, 128, 255}));
+  // Drawn ahead of a projection layer the host shows (Tales from the Galaxy's
+  // Edge's transition layer before its eye buffer): quads, never a second
+  // projection layer.
+  auto game = projection(ring, 1, 0, 1);
+  const vr::abi::LayerHeader *layers[]{&robo.header, &game.header};
+  scene.frames.submit.layer_count = 2;
+  scene.frames.submit.layers = layers;
+  before = ventureMockXrStats();
+  REQUIRE(scene.frames.submit_frame(scene.index++) == 0);
+  CHECK(ventureMockXrStats().projection == before.projection + 1);
+  CHECK(ventureMockXrStats().quad == before.quad + 2);
+  std::array<XrCompositionLayerQuad, 2> quads{};
+  CHECK(ventureMockXrLastQuads(quads.data(), 2) == 2);
 }
 TEST_CASE("VrApi equirects, cubes and projective planes the host cannot compose are drawn") {
   DrawnLayerScene scene;
@@ -3010,94 +3301,289 @@ TEST_CASE("VrApi equirects, cubes and projective planes the host cannot compose 
   }
 }
 
-// A measurement, not a check: run with --no-skip, VENTURE_MOCK_VIEW_SIZE and
-// VENTURE_VULKAN_GPU_TIMING set. Prints SubmitFrame2 wall times of a native
-// projection frame and the GPU time of drawn frames (cylinder menu, full view
-// equirect) at the host's view size.
-TEST_CASE("VrApi drawn layer frame cost (measurement)" * doctest::skip()) {
-  DrawnLayerScene scene;
-  using Clock = std::chrono::steady_clock;
-  auto median = [](std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
+// A frame whose host End follows its GPU work may still be ending on the host
+// waiter when the game goes on to its next frame or tears its session down.
+TEST_CASE("VrApi frames ended after their GPU work keep the host's frame order and objects") {
+  using namespace std::chrono_literals;
+  venture::test::XrImageFixture images;
+  venture::xr::install_xr_images(&images);
+  vr::abi::Init init{1, 1, 1, 42, 0, 0x10300, {1, 2, 3}};
+  REQUIRE(vg::vrapi_Initialize(&init) == 0);
+  vr::abi::Mode mode{2, 0, {1, 2, 3}, 4, 5, 6};
+  auto *mobile = vg::vrapi_EnterVrMode(&mode);
+  REQUIRE(mobile);
+  auto &s = venture::xr::session();
+  struct Restore {
+    ~Restore() { ventureMockXrGateEnd(false); }
+  } restore;
+  auto wait = [&] {
+    XrFrameState frame{XR_TYPE_FRAME_STATE};
+    return s.wait(nullptr, &frame);
   };
-  auto &gpu = venture::gfx::gpu_device();
-  const auto device_idle =
-      reinterpret_cast<PFN_vkDeviceWaitIdle>(gpu.get_instance_proc_addr(gpu.instance, "vkDeviceWaitIdle"));
-  REQUIRE(device_idle);
-  // Software Vulkan's timestamps do not wait for draws: also the wall time
-  // from SubmitFrame2 until the device is idle (all its GPU work done).
-  double completed = 0;
-  auto run = [&](const vr::abi::LayerHeader &header, int frames) {
-    std::vector<double> wall, done;
-    for (int i = 0; i < frames; ++i) {
-      const vr::abi::LayerHeader *layers[]{&header};
-      scene.frames.submit.layer_count = 1;
-      scene.frames.submit.layers = layers;
-      {
-        std::lock_guard lock(gpu.queue_lock);
-        REQUIRE(device_idle(gpu.device) == VK_SUCCESS);
-      }
-      const auto start = Clock::now();
-      REQUIRE(scene.frames.submit_frame(scene.index++) == 0);
-      wall.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
-      {
-        std::lock_guard lock(gpu.queue_lock);
-        REQUIRE(device_idle(gpu.device) == VK_SUCCESS);
-      }
-      done.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+  auto begin = [&] {
+    std::lock_guard lock(s.mutex);
+    return s.begin(nullptr);
+  };
+  auto end = [&](std::function<void()> completed) {
+    std::lock_guard lock(s.mutex);
+    XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+    info.displayTime = s.frame.predictedDisplayTime;
+    info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    if (!completed) return s.end(&info);
+    return s.end(&info, std::make_shared<int>(), std::move(completed));
+  };
+  // Ends the next frame with its GPU work (`gpu`) or its host End held, then
+  // runs `next` meanwhile: `next` must wait for that End.
+  auto during_held_end = [&](bool gpu, auto next) {
+    std::promise<void> reached, release;
+    auto reached_future = reached.get_future();
+    std::shared_future<void> released = release.get_future().share();
+    std::function<void()> completed = [] {};
+    if (gpu) completed = [&reached, released] { reached.set_value(); released.wait(); };
+    else ventureMockXrGateEnd(true);
+    REQUIRE(end(std::move(completed)) == XR_SUCCESS);
+    REQUIRE((gpu ? reached_future.wait_for(5s) == std::future_status::ready : ventureMockXrAwaitGatedEnd(5000)));
+    auto pending = std::async(std::launch::async, next);
+    CHECK(pending.wait_for(100ms) == std::future_status::timeout);
+    if (gpu) release.set_value();
+    else ventureMockXrGateEnd(false);
+    REQUIRE(pending.wait_for(5s) == std::future_status::ready);
+    return pending.get();
+  };
+  // A plain first frame: its End's diagnostics create and destroy a space.
+  REQUIRE(wait() == XR_SUCCESS);
+  REQUIRE(begin() == XR_SUCCESS);
+  REQUIRE(end({}) == XR_SUCCESS);
+  const auto destroys = ventureMockXrDestroysDuringEnd();
+
+  // The game waits for its next frame before ending this one: its next Begin
+  // returns at once (its CPU work overlaps the GPU work of the frame ending),
+  // and the host Begin follows the host End.
+  REQUIRE(wait() == XR_SUCCESS);
+  REQUIRE(begin() == XR_SUCCESS);
+  REQUIRE(wait() == XR_SUCCESS);
+  const auto before = ventureMockXrStats();
+  {
+    std::promise<void> reached, release;
+    auto reached_future = reached.get_future();
+    std::shared_future<void> released = release.get_future().share();
+    REQUIRE(end([&reached, released] { reached.set_value(); released.wait(); }) == XR_SUCCESS);
+    REQUIRE(reached_future.wait_for(5s) == std::future_status::ready);
+    auto pending = std::async(std::launch::async, begin);
+    REQUIRE(pending.wait_for(5s) == std::future_status::ready);
+    CHECK(pending.get() == XR_SUCCESS);
+    CHECK(ventureMockXrStats().begins == before.begins);
+    CHECK(ventureMockXrStats().ends == before.ends);
+    release.set_value();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (ventureMockXrStats().begins == before.begins && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+  }
+  CHECK(ventureMockXrStats().ends == before.ends + 1);
+  CHECK(ventureMockXrStats().begins == before.begins + 1);
+  CHECK(ventureMockXrStats().waits == before.waits);
+
+  // The game's next host wait does not wait for the End's GPU work, with or
+  // without a frame rate cap pacing it: its simulation overlaps that work.
+  auto with_held_gpu = [&](auto next) {
+    std::promise<void> reached, release;
+    auto reached_future = reached.get_future();
+    std::shared_future<void> released = release.get_future().share();
+    const auto ends = ventureMockXrStats().ends;
+    REQUIRE(end([&reached, released] { reached.set_value(); released.wait(); }) == XR_SUCCESS);
+    REQUIRE(reached_future.wait_for(5s) == std::future_status::ready);
+    auto pending = std::async(std::launch::async, next);
+    const bool returned = pending.wait_for(5s) == std::future_status::ready;
+    CHECK(ventureMockXrStats().ends == ends);
+    release.set_value();
+    REQUIRE(returned);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (ventureMockXrStats().ends == ends && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+    CHECK(ventureMockXrStats().ends == ends + 1);
+    return pending.get();
+  };
+  for (const bool capped : {false, true}) {
+    CAPTURE(capped);
+    {
+      std::lock_guard lock(s.mutex);
+      s.cap = {};
+      s.cap.period_ns = capped ? 1'000'000'000 / 30 : 0;
     }
-    completed = median(done);
-    return median(wall);
-  };
-  auto *small = scene.ring();
-  vr::abi::Projection projection{};
-  projection.header = {1, 4, {1, 1, 1, 1}, 1, 0, 0};
-  projection.head.pose.orientation.w = 1;
-  for (auto &eye : projection.textures) {
-    eye.chain = small;
-    eye.rect = {0, 0, 1, 1};
-    eye.tan_angles.m[0][0] = eye.tan_angles.m[1][1] = 0.5f;
-    eye.tan_angles.m[0][2] = eye.tan_angles.m[1][2] = -0.5f;
-    eye.tan_angles.m[2][2] = -1;
+    const auto waits = ventureMockXrStats().waits;
+    CHECK(with_held_gpu(wait) == XR_SUCCESS);
+    CHECK(ventureMockXrStats().waits == waits + 1);
+    REQUIRE(begin() == XR_SUCCESS);
   }
-  run(projection.header, 50);
-  const auto native_wall = run(projection.header, 300);
-  MESSAGE("native projection SubmitFrame2 median us: ", native_wall, " until idle: ", completed);
-  auto *menu = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 1024, 1024, 1, 1);
-  auto *panorama = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 2048, 1024, 1, 1);
-  REQUIRE(menu);
-  REQUIRE(panorama);
-  auto cylinder = head_locked_cylinder(menu);
-  vr::abi::Equirect sphere{};
-  sphere.header = {5, 4, {1, 1, 1, 1}, 1, 0, 0};
-  sphere.head.pose.orientation.w = 1;
-  for (int i = 0; i < 4; ++i) sphere.tan_angles.m[i][i] = 1;
-  for (auto &t : sphere.textures) {
-    t.chain = panorama;
-    t.rect = {0, 0, 1, 1};
-    for (int i = 0; i < 4; ++i) t.texture_matrix.m[i][i] = 1;
+  {
+    std::lock_guard lock(s.mutex);
+    s.cap = {};
   }
-  // The same layers as host layers, for their copies' share of the time.
-  for (const auto *header : {&cylinder.header, &sphere.header}) {
-    run(*header, 10);
-    const auto wall = run(*header, 60);
-    MESSAGE("native type ", header->type, " SubmitFrame2 median us: ", wall, " until idle: ", completed);
+
+  // An End whose GPU wait fails while the game has already waited for and
+  // begun its next frame: no host End is made but the host frame it waited for
+  // begins (or the host's next wait would never return), the game's next End
+  // returns the failure (once), and the frame after it runs on the host again.
+  {
+    std::promise<void> reached, release;
+    auto reached_future = reached.get_future();
+    std::shared_future<void> released = release.get_future().share();
+    const auto before_fail = ventureMockXrStats();
+    REQUIRE(end([&reached, released] {
+      reached.set_value();
+      released.wait();
+      throw std::runtime_error("device lost");
+    }) == XR_SUCCESS);
+    REQUIRE(reached_future.wait_for(5s) == std::future_status::ready);
+    auto pending = std::async(std::launch::async, wait);
+    const bool waited = pending.wait_for(5s) == std::future_status::ready;
+    if (!waited) release.set_value();
+    REQUIRE(waited);
+    CHECK(pending.get() == XR_SUCCESS);
+    CHECK(ventureMockXrStats().waits == before_fail.waits + 1);
+    CHECK(begin() == XR_SUCCESS);
+    release.set_value();
+    CHECK(end({}) == XR_ERROR_RUNTIME_FAILURE);
+    CHECK(ventureMockXrStats().ends == before_fail.ends);
+    CHECK(ventureMockXrStats().begins == before_fail.begins + 1);
+    REQUIRE(wait() == XR_SUCCESS);
+    CHECK(ventureMockXrStats().waits == before_fail.waits + 2);
+    CHECK(XR_SUCCEEDED(begin()));
   }
-  HostExtension cylinders("XR_KHR_composition_layer_cylinder");
-  HostExtension equirects("XR_KHR_composition_layer_equirect");
-  for (const auto *header : {&cylinder.header, &sphere.header}) {
-    run(*header, 10);
-    const auto wall = run(*header, 60);
-    std::array<XrSwapchainSubImage, 2> drawn{};
-    REQUIRE(ventureMockXrLastSubImages(drawn.data(), 2) == 2);
-    const auto extent = drawn[0].imageRect.extent;
-    const auto image = reinterpret_cast<VkImage>(ventureMockXrReleasedImage(drawn[0].swapchain));
-    CHECK(scene.frames.images.read_pixel(extent.width / 2, extent.height / 2, 0, image)[3] == 255);
-    MESSAGE("drawn type ", header->type, " at ", extent.width, "x", extent.height, " SubmitFrame2 median us: ", wall,
-            " until idle: ", completed,
-            " GPU timestamps us: ", double(venture::hle::vrapi::drawn_layers_gpu_ns()) / 1000);
-  }
-  vg::vrapi_DestroyTextureSwapChain(menu);
-  vg::vrapi_DestroyTextureSwapChain(panorama);
+
+  // Recentering and leaving VR mode destroy host spaces and swapchains only
+  // after the End that may use them.
+  auto pose = vg::vrapi_GetTrackingTransform(mobile, 2);
+  during_held_end(false, [&] {
+    vg::set_tracking_transform(mobile, &pose);
+    return 0;
+  });
+  CHECK(ventureMockXrDestroysDuringEnd() == destroys);
+  REQUIRE(wait() == XR_SUCCESS);
+  REQUIRE(begin() == XR_SUCCESS);
+  during_held_end(false, [&] {
+    vg::vrapi_LeaveVrMode(mobile);
+    return 0;
+  });
+  CHECK(ventureMockXrDestroysDuringEnd() == destroys);
+  vg::vrapi_Shutdown();
+  venture::xr::install_xr_images(nullptr);
+}
+
+// VrApi's conventions in a swapchain request: a full mip chain (-1), the
+// protected and subsampled create flags, and usage flags are accepted, as
+// VrApi accepts them (Art Plunge's OVRPlugin divided by the length of a
+// refused swapchain).
+TEST_CASE("VrApi swapchain requests take VrApi's conventions") {
+  namespace abi = venture::hle::vrapi;
+  abi::SwapChainCreate ci{0x8c43, 1024, 512, -1, 1, 2, 3, 0x3, 0x7};
+  CHECK(abi::valid_swapchain_create(ci));
+  CHECK(abi::normalized_swapchain_create(ci).levels == 11);
+  ci.levels = 1;
+  CHECK(abi::normalized_swapchain_create(ci).levels == 1);
+  ci.create_flags = 0x4;
+  CHECK(!abi::valid_swapchain_create(ci));
+  ci.create_flags = 0;
+  ci.levels = 0;
+  CHECK(!abi::valid_swapchain_create(ci));
+  // A 0x0 zero-level request (Art Plunge's OVRPlugin) becomes a 1x1 ring.
+  ci.width = ci.height = 0;
+  const auto tiny = abi::normalized_swapchain_create(ci);
+  CHECK(tiny.width == 1);
+  CHECK(tiny.height == 1);
+  CHECK(tiny.levels == 1);
+  CHECK(abi::valid_swapchain_create(tiny));
+  ci.width = -4;
+  CHECK(!abi::valid_swapchain_create(abi::normalized_swapchain_create(ci)));
+}
+
+TEST_CASE("VrApi 1.0 initializes and its rings take the size of the application's textures") {
+  // Unity 5.3's Gear VR integration (VrApi 1.0.0.0, major 0, e.g. CubeyTube) creates 1x1 rings,
+  // hands over its 1024x1024 eye textures and clears the slots it does not draw with texture 0.
+  venture::test::XrImageFixture images;
+  images.report_texture_sizes = true;
+  venture::xr::install_xr_images(&images);
+  struct Restore { ~Restore() { venture::xr::install_xr_images(nullptr); } } restore;
+  vr::abi::Init future{1, 1, 2, 0, 0, 0x10300, {1, 2, 3}};
+  CHECK(vg::vrapi_Initialize(&future) == -1);
+  vr::abi::Init init{1, 1, 0, 0, 0, 0x10300, {1, 2, 3}};
+  REQUIRE(vg::vrapi_Initialize(&init) == 0);
+  struct Shutdown { ~Shutdown() { vg::vrapi_Shutdown(); } } shutdown;
+  auto *ring = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 1, 1, 1, 3);
+  REQUIRE(ring);
+  const auto ours = vg::vrapi_GetTextureSwapChainHandle(ring, 2);
+  const venture::xr::ImageDesc desc{0x8058, VK_FORMAT_R8G8B8A8_UNORM, 64, 32, 1, 1, 1, 1};
+  const auto app = images.make_foreign(desc);
+  vg::vrapi_SetTextureSwapChainHandle(ring, 0, app);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(ring, 0) == app);
+  CHECK(images.owns_texture(app, desc));
+  CHECK(vr::state().rings.at(ring)->desc.width == 64);
+  CHECK(vr::state().rings.at(ring)->desc.height == 32);
+  // The ring's own slots were made again at the new size.
+  const auto remade = vg::vrapi_GetTextureSwapChainHandle(ring, 2);
+  CHECK(remade != ours);
+  CHECK(images.owns_texture(remade, desc));
+  CHECK_FALSE(images.owns_texture(ours, desc));
+  vg::vrapi_SetTextureSwapChainHandle(ring, 1, 0);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(ring, 1) != 0);
+  vg::vrapi_DestroyTextureSwapChain(ring);
+  CHECK(images.forgotten.contains(app));
+}
+
+TEST_CASE("A 1x1 VrApi 1.0 ring takes the format of the application's texture") {
+  // Unity 5.4's Gear VR integration (Cerevrum) asks for sRGB 1x1 rings and hands over RGBA8 eye textures.
+  venture::test::XrImageFixture images;
+  images.report_texture_sizes = true;
+  venture::xr::install_xr_images(&images);
+  struct Restore { ~Restore() { venture::xr::install_xr_images(nullptr); } } restore;
+  vr::abi::Init init{1, 1, 0, 4, 0, 0x10300, {1, 2, 3}};
+  REQUIRE(vg::vrapi_Initialize(&init) == 0);
+  struct Shutdown { ~Shutdown() { vg::vrapi_Shutdown(); } } shutdown;
+  auto *ring = vg::vrapi_CreateTextureSwapChain3(0, 0x8c43, 1, 1, 1, 3);
+  REQUIRE(ring);
+  const venture::xr::ImageDesc desc{0x8058, VK_FORMAT_R8G8B8A8_UNORM, 1024, 1024, 1, 1, 1, 1};
+  const auto app = images.make_foreign(desc);
+  vg::vrapi_SetTextureSwapChainHandle(ring, 0, app);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(ring, 0) == app);
+  CHECK(images.owns_texture(app, desc));
+  CHECK(vr::state().rings.at(ring)->desc.gl_format == 0x8058);
+  CHECK(vr::state().rings.at(ring)->desc.vk_format == VK_FORMAT_R8G8B8A8_UNORM);
+  CHECK(vr::state().rings.at(ring)->desc.width == 1024);
+  vg::vrapi_DestroyTextureSwapChain(ring);
+}
+
+TEST_CASE("VrApi ring slots accept the application's own matching textures") {
+  // Gear VR era Unity integrations hand their eye textures to
+  // SetTextureSwapChainHandle; frames then copy from them.
+  venture::test::XrImageFixture images;
+  venture::xr::install_xr_images(&images);
+  vr::abi::Init init{1, 1, 1, 5, 0, 0x10300, {1, 2, 3}};
+  REQUIRE(vg::vrapi_Initialize(&init) == 0);
+  auto *ring = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 64, 64, 1, 3);
+  REQUIRE(ring);
+  auto *other = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 64, 64, 1, 3);
+  REQUIRE(other);
+  const auto ours = vg::vrapi_GetTextureSwapChainHandle(ring, 1);
+  const venture::xr::ImageDesc desc{0x8058, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 1, 1};
+  const auto app = images.make_foreign(desc);
+  vg::vrapi_SetTextureSwapChainHandle(ring, 1, app);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(ring, 1) == app);
+  CHECK(images.owns_texture(app, desc));
+  // The same texture in a second slot stays a copy source while either holds it.
+  vg::vrapi_SetTextureSwapChainHandle(other, 0, app);
+  vg::vrapi_SetTextureSwapChainHandle(ring, 1, vg::vrapi_GetTextureSwapChainHandle(ring, 2));
+  CHECK(images.owns_texture(app, desc));
+  CHECK_FALSE(images.forgotten.contains(app));
+  // A texture of another size is refused and the slot keeps its texture.
+  const auto wrong = images.make_foreign({0x8058, VK_FORMAT_R8G8B8A8_UNORM, 32, 64, 1, 1, 1, 1});
+  vg::vrapi_SetTextureSwapChainHandle(other, 1, wrong);
+  CHECK(vg::vrapi_GetTextureSwapChainHandle(other, 1) != wrong);
+  vg::vrapi_DestroyTextureSwapChain(other);
+  // Forgotten, not deleted: the application still owns it.
+  CHECK(images.forgotten.contains(app));
+  CHECK_FALSE(images.owns_texture(app, desc));
+  CHECK(ours != app);
+  vg::vrapi_DestroyTextureSwapChain(ring);
+  vg::vrapi_Shutdown();
+  venture::xr::install_xr_images(nullptr);
 }

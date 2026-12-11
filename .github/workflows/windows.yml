@@ -1,7 +1,8 @@
-# Windows build from source: pinned toolchain, JDK and ANGLE (tools/bootstrap.py), then the
-# windows-release preset. Called by ci.yml (build + tests) and release.yml (tests, zip + installer).
+# Windows build from source: pinned toolchain, JDK and ANGLE (tools/bootstrap.py; ANGLE is
+# venture-angle's prebuilt release), then the windows-release preset. Called by ci.yml (build +
+# tests) and release.yml (tests, zip + installer).
 #
-# Only changed work runs: the toolchains (with FFmpeg) and ANGLE are cached by their recipe and
+# Only changed work runs: the toolchains (with FFmpeg) are cached by their recipe and
 # saved as soon as they are built, FetchContent sources by the CMake files, and compiles go
 # through ccache (compiler_check=content), restored from the newest earlier run.
 name: Windows
@@ -9,36 +10,86 @@ name: Windows
 on:
   workflow_call:
     inputs:
+      # The commit to build (a tag); empty builds the commit the run is on. release.yml runs on the release
+      # branch and passes the tag, so every build of that branch shares its caches (a tag's own are seen by no other tag).
+      ref:
+        type: string
+        default: ""
       test:
         type: boolean
         default: true
       package:
         type: boolean
         default: false
+      # A SignPath signing policy (release-signing, test-signing): the packages' own programs and the
+      # installer are Authenticode-signed (docs/WINDOWS_SIGNING.md). Empty leaves them unsigned.
+      signing-policy:
+        type: string
+        default: ""
+    secrets:
+      SIGNPATH_API_TOKEN:
+        required: false
 
 permissions:
   contents: read
+  actions: read  # earlier runs' artifacts (.github/actions/earlier-result)
 
 env:
-  # Toolchains and the ANGLE build live under the data root; D: has the space for them.
+  # Toolchains and ANGLE live under the data root; D: has the space for them.
   VENTURE_DATA_DIR: D:\venture
 
 jobs:
+  # A successful earlier run on the same inputs stands in for the build (.github/actions/earlier-result).
+  reuse:
+    runs-on: ubuntu-24.04
+    outputs:
+      key: ${{ steps.earlier.outputs.key }}
+      run: ${{ steps.earlier.outputs.run }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - id: earlier
+        uses: ./.github/actions/earlier-result
+        with:
+          name: windows-${{ inputs.package && 'release' || 'ci' }}-${{ inputs.test && 'test' || 'notest' }}${{ inputs.signing-policy && format('-{0}', inputs.signing-policy) || '' }}
+          workflow: windows.yml
+          artifacts: ${{ inputs.package && 'windows' || '' }}
+  reused:
+    needs: reuse
+    if: needs.reuse.outputs.run != '' && inputs.package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: windows
+          run-id: ${{ needs.reuse.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: windows/*
+          if-no-files-found: error
+          compression-level: 0
+
   build:
+    needs: reuse
+    if: needs.reuse.outputs.run == ''
     runs-on: windows-2025
     timeout-minutes: 360
     steps:
       - name: Long paths
         run: git config --global core.longpaths true
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
       # hashFiles only exists inside steps.
       - name: Cache keys
         shell: bash
         run: |
           {
             echo "TOOLCHAINS_KEY=win-toolchains-${{ hashFiles('tools/bootstrap.py', 'tools/bootstrap_framework.py', 'tools/ffmpeg/**', 'tools/dex/**') }}"
-            echo "ANGLE_KEY=win-angle-${{ hashFiles('tools/angle/**') }}"
-            echo "FETCH_KEY=win-fetch-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt', 'third_party/**/CMakeLists.txt') }}"
           } >> "$GITHUB_ENV"
       - uses: actions/setup-python@v6
         with:
@@ -50,20 +101,6 @@ jobs:
         with:
           path: D:\venture\dev-cache\toolchains
           key: ${{ env.TOOLCHAINS_KEY }}
-      - name: Restore ANGLE
-        id: angle
-        uses: actions/cache/restore@v4
-        with:
-          path: D:\venture\dev-cache\angle\prebuilt
-          key: ${{ env.ANGLE_KEY }}
-      - name: Restore FetchContent sources
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            .deps/fetch
-            !.deps/fetch/*-build
-          key: ${{ env.FETCH_KEY }}
-          restore-keys: win-fetch-
       - name: Restore compiler cache
         uses: actions/cache/restore@v4
         with:
@@ -76,36 +113,22 @@ jobs:
 
       - name: Bootstrap (toolchain, JDK, FFmpeg, ANGLE, ccache)
         run: python tools/bootstrap.py --jdk --angle --ccache
-      # Saved right away, so a later failure never throws away a long ANGLE build. ANGLE is saved even when a later
-      # bootstrap step fails (its prebuilt folder only appears once the build is complete).
+      # Saved right away, so a later failure never throws away the toolchain downloads.
       - name: Save toolchains
         if: steps.toolchains.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: D:\venture\dev-cache\toolchains
           key: ${{ env.TOOLCHAINS_KEY }}
-      - name: Save ANGLE
-        if: always() && steps.angle.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: D:\venture\dev-cache\angle\prebuilt
-          key: ${{ env.ANGLE_KEY }}
 
+      # CMake's check results ride along in the compiler cache (ccache only manages its 0-f subdirectories).
       - name: Configure
         run: >-
           .deps/cmake/bin/cmake --preset windows-release -DVENTURE_BUILD_TESTS=${{ inputs.test && 'ON' || 'OFF' }}
           -DVENTURE_AGENT_CACHE=ON "-DVENTURE_AGENT_CACHE_ROOT=${{ runner.temp }}" -DVENTURE_CCACHE_MAX_SIZE=3GiB
+          "-DVENTURE_PROBE_CACHE_ROOT=${{ runner.temp }}/ccache/probes"
       - name: Build
         run: .deps/cmake/bin/cmake --build --preset windows-release ${{ inputs.package && '--target all package-release' || '' }}
-      - name: Save FetchContent sources
-        if: always()
-        uses: actions/cache/save@v4
-        continue-on-error: true  # the key already exists when the CMake files did not change
-        with:
-          path: |
-            .deps/fetch
-            !.deps/fetch/*-build
-          key: ${{ env.FETCH_KEY }}
       - name: Save compiler cache
         if: always()
         uses: actions/cache/save@v4
@@ -144,6 +167,33 @@ jobs:
           Set-ItemProperty $key ActiveRuntime "$pwd\build\windows-release\bin\mock_openxr_runtime.json"
           .deps/cmake/bin/ctest --preset windows-release -E '^xr_missing_runtime$' -j 4 --timeout 900 --output-on-failure
 
+      # Signing goes through SignPath's GitHub Actions connector (its trusted build system for
+      # GitHub.com): it takes the zip as an artifact of this run, so SignPath verifies the origin.
+      - name: Pack the programs for signing
+        if: inputs.package && inputs.signing-policy != ''
+        run: python tools/packaging/windows/signing.py pack-layout dist/Venture-win64 dist/sign/programs.zip
+      - id: programs-artifact
+        if: inputs.package && inputs.signing-policy != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/sign/programs.zip
+          archive: false
+          retention-days: 1
+      - name: Sign the programs
+        if: inputs.package && inputs.signing-policy != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: Venture
+          signing-policy-slug: ${{ inputs.signing-policy }}
+          github-artifact-id: ${{ steps.programs-artifact.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/sign/programs-signed
+          skip-decompress: true
+      - name: Unpack the signed programs
+        if: inputs.package && inputs.signing-policy != ''
+        run: python tools/packaging/windows/signing.py unpack-layout dist/Venture-win64 dist/sign/programs-signed/programs.zip
       - name: Package (zip and installer)
         if: inputs.package
         run: |
@@ -154,6 +204,31 @@ jobs:
             if (-not (Test-Path $makensis)) { Start-Sleep -Seconds (30 * $i) }
           }
           python tools/packaging/windows/build_installer.py --makensis "C:\Program Files (x86)\NSIS\makensis.exe" --readobj .deps/llvm-mingw/bin/llvm-readobj.exe
+      - name: Pack the installer for signing
+        if: inputs.package && inputs.signing-policy != ''
+        run: python tools/packaging/windows/signing.py pack-file dist/Venture-windows64-setup.exe dist/sign/setup.zip
+      - id: setup-artifact
+        if: inputs.package && inputs.signing-policy != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/sign/setup.zip
+          archive: false
+          retention-days: 1
+      - name: Sign the installer
+        if: inputs.package && inputs.signing-policy != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: Venture
+          signing-policy-slug: ${{ inputs.signing-policy }}
+          github-artifact-id: ${{ steps.setup-artifact.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/sign/setup-signed
+          skip-decompress: true
+      - name: Unpack the signed installer
+        if: inputs.package && inputs.signing-policy != ''
+        run: python tools/packaging/windows/signing.py unpack-file dist/Venture-windows64-setup.exe dist/sign/setup-signed/setup.zip
       - uses: actions/upload-artifact@v4
         if: inputs.package
         with:
@@ -161,5 +236,9 @@ jobs:
           path: |
             dist/Venture-windows64.zip
             dist/Venture-windows64-setup.exe
+            dist/Venture-layoutlib-windows64.zip
           if-no-files-found: error
           compression-level: 0
+      - uses: ./.github/actions/save-result
+        with:
+          key: ${{ needs.reuse.outputs.key }}

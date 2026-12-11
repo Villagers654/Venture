@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -38,6 +39,9 @@ class Library {
   std::size_t lifecycle_references = 0;
   bool global = false, nodelete = false;
   Library* group_root = nullptr;  // Original load group, including inactive HLE slots.
+  // When a guest load first reached this library (1, 2, ...), 0 before
+  // (guest_load_order).
+  std::uint64_t guest_order = 0;
 
   // ELF images only.
   GuestAddr load_bias = 0;
@@ -82,6 +86,9 @@ class HleLibrary final : public Library {
   elf::Image* mapped_image() const override;
   std::shared_ptr<elf::Image> backing() const;
   void set_backing(std::shared_ptr<elf::Image> image);
+  // The guest path while no backing is mapped: the APK's own copy for a Quest
+  // runtime library the app bundles (linker.cpp bundled_runtime_library).
+  void set_unbacked_path(std::string path);
   // Registration snapshots for ABI coverage and inspection (no dispatch work).
   std::vector<std::pair<std::string, GuestAddr>> functions() const;
 
@@ -109,6 +116,13 @@ struct DlInfo {
   GuestAddr symbol_address = 0;
 };
 
+// The key dl_iterate_phdr lists objects by, as bionic's solist holds them:
+// system objects (path) first, in registration order (0), then app objects in
+// the order the guest first loaded them. An app library Venture loaded or
+// registered early (the APK's libc++_shared, a runtime slot backed by the
+// APK's copy) is listed where the guest loaded it. Unloaded ones go last.
+std::uint64_t guest_load_order(const Library& library, std::string_view path);
+
 class Linker {
  public:
   static Linker& get();
@@ -116,11 +130,17 @@ class Linker {
   void register_hle_library(std::shared_ptr<HleLibrary> library);
   // Directories searched for bare names (the APK's extracted lib dir first).
   void set_search_paths(std::vector<std::string> host_directories);
+  // A library file that exists only in guest memory (android_dlopen_ext with a
+  // memfd): open(guest_path) reads it from host_file.
+  void register_file(std::string guest_path, std::filesystem::path host_file);
 
   // dlopen(): loads `name` (bare soname or guest path) and its DT_NEEDED
   // closure, relocates, assigns TLS, runs initializers on the calling guest
   // thread. Returns nullptr and sets the dlerror() message on failure.
   Library* open(std::string_view name, int flags, Library* caller, const elf::Placement* placement = nullptr);
+  // open() for Venture's own process setup (app_process's platform libc++):
+  // the guest has not loaded the library yet, so it takes no guest_order.
+  Library* preload(std::string_view name, int flags);
   // dlopen(nullptr): the process's system dependencies and RTLD_GLOBAL images.
   // Kept separate from open("") so an empty filename still fails normally.
   Library* open_main(int flags);
@@ -134,6 +154,12 @@ class Linker {
   GuestAddr symbol_next(std::string_view name, Library* caller);     // RTLD_NEXT
   bool address_info(GuestAddr address, DlInfo* out);                  // dladdr
   Library* library_at(GuestAddr address);  // current guest code's defining image
+  // __cxa_thread_atexit: the image holding `address` (the destructor's DSO
+  // handle) stays loaded until release_thread_dtor, as bionic's
+  // add_thread_local_dtor holds it, so a dlclose before the thread exits does
+  // not unmap the destructor. nullptr when no image holds it.
+  Library* retain_thread_dtor(GuestAddr address);
+  void release_thread_dtor(Library* library) { close(library); }
   // Runtime diagnostics must not hold up a worker which a constructor awaits.
   // False/zero means unavailable or unknown; callers retain raw guest PCs.
   bool try_address_info(GuestAddr address, DlInfo* out);
@@ -141,6 +167,9 @@ class Linker {
   bool try_address_info(GuestAddr address, DlInfo* out, std::chrono::milliseconds wait);
   GuestAddr try_find_exidx(GuestAddr pc, std::int32_t* count);
   std::string take_error();                                           // dlerror
+  // The last failed open on this thread found no file for the requested library
+  // (an optional probe, which bionic does not log), not a broken library.
+  bool error_is_absent_library() const;
 
   // dl_iterate_phdr() data for loaded ELF images and the synthetic unwind image.
   void for_each_image(const std::function<void(const Library&)>& visit);

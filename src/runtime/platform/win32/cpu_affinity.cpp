@@ -1,6 +1,7 @@
 #include "platform/cpu_affinity.h"
 #include <windows.h>
 #include <stdexcept>
+#include <thread>
 
 namespace venture::platform {
 int current_cpu() {
@@ -25,6 +26,7 @@ std::vector<HostCpu> host_cpus() {
   }
   return out;
 }
+unsigned usable_cpu_count() { return std::max(1u, std::thread::hardware_concurrency()); }
 bool pin_current_thread(std::uint32_t index) {
   GROUP_AFFINITY affinity{};
   affinity.Group = static_cast<WORD>(index / 64);

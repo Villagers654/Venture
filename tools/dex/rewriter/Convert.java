@@ -9,6 +9,7 @@ import com.googlecode.d2j.dex.*;
 import com.googlecode.d2j.node.*;
 import com.googlecode.d2j.reader.DexFileReader;
 import org.objectweb.asm.*;
+import org.objectweb.asm.tree.*;
 
 /** Pinned dex2jar 2.4 API, with an output visitor suitable for execution.
  * The stock command uses LambadaNameSafeClassAdapter, renaming '-' to '_'.
@@ -75,6 +76,10 @@ public final class Convert {
                             writing[0] += System.nanoTime() - start;
                         } catch (IOException e) { throw new UncheckedIOException(e); }
                     }
+                    @Override public MethodVisitor visitMethod(int access, String n, String desc, String sig, String[] exceptions) {
+                        return new LongStrings(new SuperReceivers(owner, access, n, desc, sig, exceptions,
+                            super.visitMethod(access, n, desc, sig, exceptions)));
+                    }
                     @Override public void visitInnerClass(String n, String outer, String inner, int access) {
                         Integer original = flags.get(n);
                         if (original != null) {
@@ -91,5 +96,85 @@ public final class Convert {
         }
         System.out.printf(Locale.ROOT, "phases parse=%.6f translate=%.6f write=%.6f%n",
             (parsed-started)/1e9, (System.nanoTime()-parsed-writing[0])/1e9, writing[0]/1e9);
+    }
+
+    /** DEX invoke-super takes any register holding the object, and R8 passes `this` through
+     * fields and locals typed as a superclass (YouTube VR's AppCompatEditText). The JVM
+     * requires invokespecial's receiver to be typed as the current class (JVMS 4.10.1.9), so
+     * each super call casts its receiver, its arguments spilled to locals past the method's. */
+    static final class SuperReceivers extends MethodNode {
+        final String owner;
+        final MethodVisitor next;
+        SuperReceivers(String owner, int access, String name, String desc, String sig, String[] exceptions, MethodVisitor next) {
+            super(Opcodes.ASM9, access, name, desc, sig, exceptions);
+            this.owner = owner;
+            this.next = next;
+        }
+        boolean written;
+        @Override public void visitEnd() {
+            // dex2jar ends a method with code twice (ExDex2Asm.convertCode's
+            // MethodNode.accept, then Dex2Asm.convertMethod): write it once, or
+            // the class file gets its annotations twice.
+            if (written) return;
+            written = true;
+            int base = -1;
+            for (AbstractInsnNode insn = instructions.getFirst(); insn != null; insn = insn.getNext()) {
+                if (!(insn instanceof MethodInsnNode call) || call.getOpcode() != Opcodes.INVOKESPECIAL
+                        || call.name.equals("<init>") || call.owner.equals(owner)) continue;
+                if (base < 0) base = maxLocals();
+                Type[] args = Type.getArgumentTypes(call.desc);
+                InsnList cast = new InsnList();
+                int[] slots = new int[args.length];
+                int local = base;
+                for (int i = 0; i < args.length; i++) { slots[i] = local; local += args[i].getSize(); }
+                for (int i = args.length - 1; i >= 0; i--) cast.add(new VarInsnNode(args[i].getOpcode(Opcodes.ISTORE), slots[i]));
+                cast.add(new TypeInsnNode(Opcodes.CHECKCAST, owner));
+                for (int i = 0; i < args.length; i++) cast.add(new VarInsnNode(args[i].getOpcode(Opcodes.ILOAD), slots[i]));
+                instructions.insertBefore(call, cast);
+            }
+            super.visitEnd();
+            if (next != null) accept(next);
+        }
+        int maxLocals() {
+            int max = Type.getArgumentsAndReturnSizes(desc) >> 2;
+            if ((access & Opcodes.ACC_STATIC) != 0) max--;
+            for (AbstractInsnNode insn = instructions.getFirst(); insn != null; insn = insn.getNext()) {
+                if (insn instanceof VarInsnNode v) {
+                    int size = switch (v.getOpcode()) { case Opcodes.LLOAD, Opcodes.DLOAD, Opcodes.LSTORE, Opcodes.DSTORE -> 2; default -> 1; };
+                    max = Math.max(max, v.var + size);
+                } else if (insn instanceof IincInsnNode inc) max = Math.max(max, inc.var + 1);
+            }
+            return max;
+        }
+    }
+
+    /** A DEX string constant has no length limit; a class file's CONSTANT_Utf8 holds at most 65535
+     * bytes of modified UTF-8 (Brotli's DictionaryData in YouTube VR). Such a constant is built
+     * from pieces at run time and interned, so it is still the same String as the literal. */
+    static final class LongStrings extends MethodVisitor {
+        static final int LIMIT = 65535, PIECE = 60000;
+        LongStrings(MethodVisitor next) { super(Opcodes.ASM9, next); }
+        static int utf8Length(char c) { return c != 0 && c < 0x80 ? 1 : c < 0x800 ? 2 : 3; }
+        static int utf8Length(String s) {
+            int length = 0;
+            for (int i = 0; i < s.length() && length <= LIMIT; i++) length += utf8Length(s.charAt(i));
+            return length;
+        }
+        @Override public void visitLdcInsn(Object value) {
+            if (!(value instanceof String text) || utf8Length(text) <= LIMIT) { super.visitLdcInsn(value); return; }
+            super.visitTypeInsn(Opcodes.NEW, "java/lang/StringBuilder");
+            super.visitInsn(Opcodes.DUP);
+            super.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/StringBuilder", "<init>", "()V", false);
+            for (int start = 0; start < text.length();) {
+                int end = start, bytes = 0;
+                while (end < text.length() && bytes + utf8Length(text.charAt(end)) <= PIECE) bytes += utf8Length(text.charAt(end++));
+                super.visitLdcInsn(text.substring(start, end));
+                super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "append",
+                    "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false);
+                start = end;
+            }
+            super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", false);
+            super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "intern", "()Ljava/lang/String;", false);
+        }
     }
 }

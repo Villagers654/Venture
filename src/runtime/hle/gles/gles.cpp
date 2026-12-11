@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <sstream>
 
 #include <vulkan/vulkan.h>
@@ -15,12 +16,14 @@
 #include "core/thread.h"
 #include "core/guest_storage.h"
 #include "core/process.h"
+#include "hle/gles/flat_integer_varyings.h"
 #include "core/pipeline_stats.h"
 #include "core/wait.h"
 #include "hle/egl/egl.h"
 #include "hle/gles/gles_state.h"
 #include "gfx/a32_handles.h"
 #include "gfx/gpu_device.h"
+#include "gfx/texture_decode.h"
 
 namespace venture::gfx {
 GLint guest_max_samples() {
@@ -88,9 +91,11 @@ void build_extensions(GlContextState& state) {
       has_extension(text, "GL_EXT_texture_compression_bptc") &&
       !(compression && (!std::strcmp(compression, "never") ||
                         !std::strcmp(compression, "0")));
+  // Where the GPU samples ASTC, ANGLE passes it straight to Vulkan and the
+  // fallback stays off; VENTURE_NATIVE_ASTC=0 turns it on regardless.
   state.astc_fallback =
       !has_extension(text, "GL_KHR_texture_compression_astc_ldr") ||
-      (compress && !native_astc());
+      (compress && !native_astc()) || !native_astc_allowed();
   state.bc7_fallback = state.astc_fallback && compress;
   GLint minor = 0;
   if (state.major_version >= 3)
@@ -112,6 +117,15 @@ void build_extensions(GlContextState& state) {
     state.extension_string += name;
   }
   state.extensions_ready = true;
+  // What the game sees decides its render path (UE4 picks framebuffer
+  // fetch, depth fetch and multiview MSAA from this list), and the list
+  // follows the host's Vulkan capabilities. Once per process, near the log's
+  // start, which debug reports keep.
+  static std::once_flag reported;
+  std::call_once(reported, [&] {
+    log::info("gles", "Guest GLES {}.{} on {}: {} extensions: {}", state.major_version, minor,
+              renderer ? renderer : "?", state.extensions.size(), state.extension_string);
+  });
   if (verbose_gl_debug()) {
     if (auto fn = reinterpret_cast<PFNGLDEBUGMESSAGECALLBACKPROC>(
             angle_proc("glDebugMessageCallbackKHR"))) {
@@ -402,6 +416,71 @@ struct ProgramTimer {
     }
   }
 };
+std::atomic<bool> raised_shader_versions{false};
+// The joined source with integer varyings made flat, or nothing when the
+// source is unchanged (or unreadable, which ANGLE then reports itself).
+std::optional<std::string> flat_varying_source(GLenum type, GLsizei count,
+                                               const GLchar* const* strings, const GLint* lengths) {
+  if (count <= 0 || !strings || (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER))
+    return std::nullopt;
+  std::string original;
+  for (GLsizei i = 0; i < count; ++i) {
+    if (!strings[i]) return std::nullopt;
+    if (lengths && lengths[i] >= 0) original.append(strings[i], std::size_t(lengths[i]));
+    else original.append(strings[i]);
+  }
+  auto versioned = version_first_line(original);
+  // GL_MAJOR_VERSION is an ES 3.0 query; only an ES 3 shader asks, so an
+  // ES 2 context never sees the INVALID_ENUM it would raise there.
+  GLint major = 0, minor = 0;
+  if (versioned.starts_with("#version 300 es")) {
+    angle_function<PFNGLGETINTEGERVPROC, "glGetIntegerv">()(GL_MAJOR_VERSION, &major);
+    angle_function<PFNGLGETINTEGERVPROC, "glGetIntegerv">()(GL_MINOR_VERSION, &minor);
+  }
+  const bool supports_310 = major > 3 || (major == 3 && minor >= 1);
+  auto corrected = flat_integer_varyings(adreno_glsl_leniencies(versioned, supports_310), type == GL_VERTEX_SHADER);
+  if (type == GL_FRAGMENT_SHADER) corrected = default_float_precision(corrected);
+  if (corrected == original) return std::nullopt;
+  if (corrected.starts_with("#version 310 es") && versioned.starts_with("#version 300 es"))
+    raised_shader_versions.store(true, std::memory_order_relaxed);
+  log::debug("gles", "repaired shader source (Adreno leniencies, integer varyings) type={:#x}", type);
+  return corrected;
+}
+// ESSL 3.00 section 10.2: a program's shaders share one version. Once a shader
+// was raised to 3.10 for its uniform locations (adreno_glsl_leniencies), its
+// program's "#version 300 es" shaders are raised and recompiled before the
+// link, as Adreno links them. Games whose shaders were never raised skip this.
+void match_raised_versions(GLuint program) {
+  GLuint shaders[8]{};
+  GLsizei count = 0;
+  angle_function<PFNGLGETATTACHEDSHADERSPROC, "glGetAttachedShaders">()(program, 8, &count, shaders);
+  if (count < 2) return;
+  std::vector<std::string> sources(static_cast<std::size_t>(count));
+  bool raised = false, older = false;
+  for (GLsizei i = 0; i < count; ++i) {
+    GLint length = 0;
+    angle_function<PFNGLGETSHADERIVPROC, "glGetShaderiv">()(shaders[i], GL_SHADER_SOURCE_LENGTH, &length);
+    if (length <= 1) continue;
+    auto& text = sources[std::size_t(i)];
+    text.resize(std::size_t(length));
+    GLsizei written = 0;
+    angle_function<PFNGLGETSHADERSOURCEPROC, "glGetShaderSource">()(shaders[i], length, &written, text.data());
+    text.resize(std::size_t(std::max<GLsizei>(written, 0)));
+    raised |= text.starts_with("#version 310 es");
+    older |= text.starts_with("#version 300 es");
+  }
+  if (!raised || !older) return;
+  for (GLsizei i = 0; i < count; ++i) {
+    auto& text = sources[std::size_t(i)];
+    if (!text.starts_with("#version 300 es")) continue;
+    text.replace(0, 15, "#version 310 es");
+    const GLchar* data = text.data();
+    const GLint size = static_cast<GLint>(text.size());
+    angle_function<PFNGLSHADERSOURCEPROC, "glShaderSource">()(shaders[i], 1, &data, &size);
+    angle_function<PFNGLCOMPILESHADERPROC, "glCompileShader">()(shaders[i]);
+    log::debug("gles", "raised shader {} to ESSL 3.10 to match its program {}", shaders[i], program);
+  }
+}
 void compile_shader(GLuint shader) {
   static const auto fn = angle_function<PFNGLCOMPILESHADERPROC, "glCompileShader">();
   ProgramTimer timer{0};
@@ -409,7 +488,9 @@ void compile_shader(GLuint shader) {
 }
 void link_program(GLuint program) {
   static const auto fn = angle_function<PFNGLLINKPROGRAMPROC, "glLinkProgram">();
-  ProgramTimer timer{1};
+  std::optional<ProgramTimer> timer;
+  if (program_timing) timer.emplace(1);
+  if (raised_shader_versions.load(std::memory_order_relaxed)) match_raised_versions(program);
   fn(program);
 }
 void program_binary(GLuint program, GLenum format, const void* binary, GLsizei length) {
@@ -417,15 +498,40 @@ void program_binary(GLuint program, GLenum format, const void* binary, GLsizei l
   ProgramTimer timer{2};
   fn(program, format, binary, length);
 }
+// A failed compile or link that the game reads back is logged with the
+// driver's info log, so a game that quits on one (Unreal's fatal shader-state
+// error) leaves its reason in the debug report. Logging happens only on the
+// game's own status query, so a parallel compile is never forced to finish.
+template <class GetLog>
+void log_build_failure(const char* what, GLuint object, GetLog get_log) {
+  static std::atomic<unsigned> reports{0};
+  if (reports.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+  std::string text(4096, '\0');
+  GLsizei length = 0;
+  get_log(object, static_cast<GLsizei>(text.size()), &length, text.data());
+  text.resize(static_cast<std::size_t>(std::clamp<GLsizei>(length, 0, static_cast<GLsizei>(text.size()))));
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\0')) text.pop_back();
+  log::warn("gles", "{} {} failed: {}", what, object, text.empty() ? "(no info log)" : text);
+}
 void get_programiv(GLuint program, GLenum name, GLint* value) {
   static const auto fn = angle_function<PFNGLGETPROGRAMIVPROC, "glGetProgramiv">();
-  ProgramTimer timer{3};
-  fn(program, name, value);
+  {
+    std::optional<ProgramTimer> timer;
+    if (program_timing) timer.emplace(3);
+    fn(program, name, value);
+  }
+  if (name == GL_LINK_STATUS && value && *value == GL_FALSE)
+    log_build_failure("Program link", program, angle_function<PFNGLGETPROGRAMINFOLOGPROC, "glGetProgramInfoLog">());
 }
 void get_shaderiv(GLuint shader, GLenum name, GLint* value) {
   static const auto fn = angle_function<PFNGLGETSHADERIVPROC, "glGetShaderiv">();
-  ProgramTimer timer{4};
-  fn(shader, name, value);
+  {
+    std::optional<ProgramTimer> timer;
+    if (program_timing) timer.emplace(4);
+    fn(shader, name, value);
+  }
+  if (name == GL_COMPILE_STATUS && value && *value == GL_FALSE)
+    log_build_failure("Shader compile", shader, angle_function<PFNGLGETSHADERINFOLOGPROC, "glGetShaderInfoLog">());
 }
 void get_program_binary(GLuint program, GLsizei size, GLsizei* length, GLenum* format, void* binary) {
   static const auto fn = angle_function<PFNGLGETPROGRAMBINARYPROC, "glGetProgramBinary">();
@@ -544,7 +650,33 @@ bool capture_gl_errors() {
   }
   return ok;
 }
+void guest_shader_source(GLuint shader, GLsizei count, const GLchar* const* strings,
+                         const GLint* lengths) {
+  static const auto forward = angle_function<PFNGLSHADERSOURCEPROC, "glShaderSource">();
+  GLint type = 0;
+  if (count > 0 && strings && angle_function<PFNGLISSHADERPROC, "glIsShader">()(shader))
+    angle_function<PFNGLGETSHADERIVPROC, "glGetShaderiv">()(shader, GL_SHADER_TYPE, &type);
+  if (const auto corrected = flat_varying_source(GLenum(type), count, strings, lengths)) {
+    const GLchar* data = corrected->data();
+    const GLint size = static_cast<GLint>(corrected->size());
+    forward(shader, 1, &data, &size);
+    return;
+  }
+  forward(shader, count, strings, lengths);
+}
+GLuint guest_shader_program(GLenum type, GLsizei count, const GLchar* const* strings) {
+  static const auto forward =
+      angle_function<PFNGLCREATESHADERPROGRAMVPROC, "glCreateShaderProgramv">();
+  if (const auto corrected = flat_varying_source(type, count, strings, nullptr)) {
+    const GLchar* data = corrected->c_str();
+    return forward(type, 1, &data);
+  }
+  return forward(type, count, strings);
+}
 hle::Handler special_gl_handler(std::string_view name) {
+  if (name == "glShaderSource") return wrap<&guest_shader_source>();
+  if (name == "glCreateShaderProgramv" || name == "glCreateShaderProgramvEXT")
+    return wrap<&guest_shader_program>();
   if (name == "glLabelObjectEXT") return wrap<&label_object>();
   if (name == "glGetObjectLabelEXT") return wrap<&get_object_label>();
   if (name == "glGetString")
@@ -563,12 +695,14 @@ hle::Handler special_gl_handler(std::string_view name) {
     return wrap<&get_pointer>();
   if (name == "glClientWaitSync") return wrap<&client_wait>();
   if (name == "glFinish") return wrap<&finish>();
+  if (name == "glGetProgramiv") return wrap<&get_programiv>();
+  if (name == "glGetShaderiv") return wrap<&get_shaderiv>();
+  // Linking also matches the ESSL versions of shaders raised for Adreno's
+  // leniencies (flat_varying_source), so it is always wrapped.
+  if (name == "glLinkProgram") return wrap<&link_program>();
   if (program_timing) {
     if (name == "glCompileShader") return wrap<&compile_shader>();
-    if (name == "glLinkProgram") return wrap<&link_program>();
     if (name == "glProgramBinary" || name == "glProgramBinaryOES") return wrap<&program_binary>();
-    if (name == "glGetProgramiv") return wrap<&get_programiv>();
-    if (name == "glGetShaderiv") return wrap<&get_shaderiv>();
     if (name == "glGetProgramBinary" || name == "glGetProgramBinaryOES") return wrap<&get_program_binary>();
   }
   return texture_gl_handler(name);

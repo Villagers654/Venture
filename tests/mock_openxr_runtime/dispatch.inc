@@ -148,6 +148,10 @@ XrResult XRAPI_CALL dispatch_xrDestroyTriangleMeshFB(XrTriangleMeshFB /*mesh*/) 
   std::lock_guard lock(mutex);
   return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
+XrResult XRAPI_CALL dispatch_xrDiscoverSpacesMETA(XrSession /*session*/, const XrSpaceDiscoveryInfoMETA* /*info*/, XrAsyncRequestIdFB* /*requestId*/) {
+  std::lock_guard lock(mutex);
+  return XR_ERROR_FUNCTION_UNSUPPORTED;
+}
 XrResult XRAPI_CALL dispatch_xrEndFrame(XrSession session, const XrFrameEndInfo* frameEndInfo) {
   return m_xrEndFrame(session, frameEndInfo);
 }
@@ -287,11 +291,19 @@ XrResult XRAPI_CALL dispatch_xrGetSpaceComponentStatusFB(XrSpace /*space*/, XrSp
   std::lock_guard lock(mutex);
   return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
+XrResult XRAPI_CALL dispatch_xrGetSpaceContainerFB(XrSession /*session*/, XrSpace /*space*/, XrSpaceContainerFB* /*spaceContainerOutput*/) {
+  std::lock_guard lock(mutex);
+  return XR_ERROR_FUNCTION_UNSUPPORTED;
+}
 XrResult XRAPI_CALL dispatch_xrGetSpaceRoomLayoutFB(XrSession /*session*/, XrSpace /*space*/, XrRoomLayoutFB* /*roomLayoutOutput*/) {
   std::lock_guard lock(mutex);
   return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 XrResult XRAPI_CALL dispatch_xrGetSpaceSemanticLabelsFB(XrSession /*session*/, XrSpace /*space*/, XrSemanticLabelsFB* /*semanticLabelsOutput*/) {
+  std::lock_guard lock(mutex);
+  return XR_ERROR_FUNCTION_UNSUPPORTED;
+}
+XrResult XRAPI_CALL dispatch_xrGetSpaceTriangleMeshMETA(XrSpace /*space*/, const XrSpaceTriangleMeshGetInfoMETA* /*getInfo*/, XrSpaceTriangleMeshMETA* /*triangleMeshOutput*/) {
   std::lock_guard lock(mutex);
   return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
@@ -426,6 +438,10 @@ XrResult XRAPI_CALL dispatch_xrRequestSceneCaptureFB(XrSession /*session*/, cons
 XrResult XRAPI_CALL dispatch_xrResultToString(XrInstance instance, XrResult value, char buffer[XR_MAX_RESULT_STRING_SIZE]) {
   std::lock_guard lock(mutex);
   return m_xrResultToString(instance, value, buffer);
+}
+XrResult XRAPI_CALL dispatch_xrRetrieveSpaceDiscoveryResultsMETA(XrSession /*session*/, XrAsyncRequestIdFB /*requestId*/, XrSpaceDiscoveryResultsMETA* /*results*/) {
+  std::lock_guard lock(mutex);
+  return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 XrResult XRAPI_CALL dispatch_xrRetrieveSpaceQueryResultsFB(XrSession /*session*/, XrAsyncRequestIdFB /*requestId*/, XrSpaceQueryResultsFB* /*results*/) {
   std::lock_guard lock(mutex);
@@ -565,6 +581,7 @@ const Entry dispatch[]{
   {"xrDestroySpace", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrDestroySpace)},
   {"xrDestroySwapchain", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrDestroySwapchain)},
   {"xrDestroyTriangleMeshFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrDestroyTriangleMeshFB)},
+  {"xrDiscoverSpacesMETA", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrDiscoverSpacesMETA)},
   {"xrEndFrame", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrEndFrame)},
   {"xrEndSession", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrEndSession)},
   {"xrEnumerateApiLayerProperties", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrEnumerateApiLayerProperties)},
@@ -600,8 +617,10 @@ const Entry dispatch[]{
   {"xrGetSpaceBoundingBox2DFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSpaceBoundingBox2DFB)},
   {"xrGetSpaceBoundingBox3DFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSpaceBoundingBox3DFB)},
   {"xrGetSpaceComponentStatusFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSpaceComponentStatusFB)},
+  {"xrGetSpaceContainerFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSpaceContainerFB)},
   {"xrGetSpaceRoomLayoutFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSpaceRoomLayoutFB)},
   {"xrGetSpaceSemanticLabelsFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSpaceSemanticLabelsFB)},
+  {"xrGetSpaceTriangleMeshMETA", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSpaceTriangleMeshMETA)},
   {"xrGetSpaceUuidFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSpaceUuidFB)},
   {"xrGetSwapchainStateFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSwapchainStateFB)},
   {"xrGetSystem", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrGetSystem)},
@@ -635,6 +654,7 @@ const Entry dispatch[]{
   {"xrRequestExitSession", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrRequestExitSession)},
   {"xrRequestSceneCaptureFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrRequestSceneCaptureFB)},
   {"xrResultToString", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrResultToString)},
+  {"xrRetrieveSpaceDiscoveryResultsMETA", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrRetrieveSpaceDiscoveryResultsMETA)},
   {"xrRetrieveSpaceQueryResultsFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrRetrieveSpaceQueryResultsFB)},
   {"xrSaveSpaceFB", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrSaveSpaceFB)},
   {"xrSessionBeginDebugUtilsLabelRegionEXT", reinterpret_cast<PFN_xrVoidFunction>(&dispatch_xrSessionBeginDebugUtilsLabelRegionEXT)},

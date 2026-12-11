@@ -47,6 +47,25 @@ public class NativeActivity extends Activity implements android.view.SurfaceHold
   public void onLowMemory() {
     event(8, 0);
   }
+  // AOSP: a NativeActivity's window input goes to its native input queue
+  // (onInputQueueCreated), never through the Java dispatch methods.
+  @Override void dispatchInput(android.view.InputEvent event) {
+    if (nativeActivity == 0) return;
+    long nanos = 1_000_000L;
+    if (event instanceof android.view.KeyEvent key) {
+      com.venture.runtime.RuntimeEnvironment.host().nativeActivityInput(nativeActivity,
+          new int[] {1, key.getDeviceId(), key.getSource(), key.getAction(), key.getKeyCode(), key.getScanCode(),
+              key.getMetaState(), key.getRepeatCount(), key.getFlags()},
+          null, key.getDownTime() * nanos, key.getEventTime() * nanos);
+    } else if (event instanceof android.view.MotionEvent motion) {
+      float[] axes = new float[48];
+      for (int axis = 0; axis < axes.length; ++axis) axes[axis] = motion.getAxisValue(axis);
+      com.venture.runtime.RuntimeEnvironment.host().nativeActivityInput(nativeActivity,
+          new int[] {2, motion.getDeviceId(), motion.getSource(), motion.getAction(), 0, 0, motion.getMetaState(), 0,
+              motion.getFlags()},
+          axes, motion.getDownTime() * nanos, motion.getEventTime() * nanos);
+    }
+  }
   private void event(int event, long surface) {
     if (nativeActivity != 0)
       com.venture.runtime.RuntimeEnvironment.host().nativeActivityEvent(

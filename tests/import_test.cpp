@@ -1,13 +1,16 @@
 // Game import: APK manifests, adb output, source discovery, the import plan
 // against Meta's catalog, and a whole import through the download queue.
 #include "common/android/adb.h"
+#include "common/android/apk_salvage.h"
 #include "common/android/archive.h"
 #include "common/android/manifest.h"
 #include "common/digest.h"
+#include "common/layoutlib_component.h"
 #include "common/download/manager.h"
 #include "common/download/unity_bundle.h"
 #include "common/library/import.h"
 #include "common/library/library.h"
+#include "common/library/mods.h"
 #include "common/process.h"
 #include "common/library/save_import.h"
 #include "common/saves_migration.h"
@@ -283,6 +286,90 @@ TEST_CASE("resource tables resolve labels for an en-US device and the densest la
   CHECK_THROWS(android::resource_string(truncated, 0x7f010000));
 }
 
+TEST_CASE("an APK the file server stops sending is rebuilt only when what arrived runs") {
+  // CubeyTube 2 on Meta's storage: every request past 20 MB fails, inside the x86 Unity library,
+  // so the ARM game, its data and the signer of another build make a complete APK.
+  const auto root = fs::temp_directory_path() / "venture-apk-salvage";
+  fs::remove_all(root);
+  fs::create_directories(root);
+  struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{root};
+  std::string noise(300000, '\0');
+  std::uint32_t seed = 12345;
+  for (auto &c : noise) c = char((seed = seed * 1103515245u + 12345u) >> 24);
+  const auto full = root / "game.apk";
+  // Written by hand like a 2016 build tool: sizes in each local header, no data descriptors.
+  const auto stored_zip = [](const fs::path &file, const std::vector<std::pair<std::string, std::string>> &members) {
+    std::string out, directory;
+    const auto put16 = [](std::string &o, std::uint32_t v) { o += char(v & 0xff); o += char(v >> 8 & 0xff); };
+    const auto put32 = [&](std::string &o, std::uint32_t v) { put16(o, v & 0xffff); put16(o, v >> 16); };
+    for (const auto &[name, data] : members) {
+      const auto crc = std::uint32_t(mz_crc32(MZ_CRC32_INIT, reinterpret_cast<const unsigned char *>(data.data()), data.size()));
+      const auto offset = std::uint32_t(out.size());
+      put32(out, 0x04034b50); put16(out, 10); put16(out, 0); put16(out, 0); put16(out, 0); put16(out, 0x21);
+      put32(out, crc); put32(out, std::uint32_t(data.size())); put32(out, std::uint32_t(data.size()));
+      put16(out, std::uint32_t(name.size())); put16(out, 0); out += name; out += data;
+      put32(directory, 0x02014b50); put16(directory, 10); put16(directory, 10); put16(directory, 0); put16(directory, 0);
+      put16(directory, 0); put16(directory, 0x21); put32(directory, crc); put32(directory, std::uint32_t(data.size()));
+      put32(directory, std::uint32_t(data.size())); put16(directory, std::uint32_t(name.size())); put16(directory, 0);
+      put16(directory, 0); put16(directory, 0); put16(directory, 0); put32(directory, 0); put32(directory, offset);
+      directory += name;
+    }
+    const auto at = std::uint32_t(out.size());
+    out += directory;
+    put32(out, 0x06054b50); put16(out, 0); put16(out, 0); put16(out, std::uint32_t(members.size()));
+    put16(out, std::uint32_t(members.size())); put32(out, std::uint32_t(directory.size())); put32(out, at); put16(out, 0);
+    std::ofstream(file, std::ios::binary) << out;
+  };
+  stored_zip(full, {{"AndroidManifest.xml", as_string(axml("com.example.cut", 2, "2", "Cut"))},
+             {"classes.dex", std::string(5000, 'd')},
+             {"assets/bin/Data/level0", noise.substr(0, 100000)},
+             {"lib/armeabi-v7a/libgame.so", std::string(20000, 'a')},
+             {"lib/x86/libgame.so", noise},
+             {"META-INF/CERT.RSA", "signer"}});
+  std::string bytes;
+  {
+    std::ifstream in(full, std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  const auto x86 = bytes.find("lib/x86/libgame.so");
+  REQUIRE(x86 != bytes.npos);
+  const auto cut = [&](std::size_t at) {
+    write(root / "game.apk.part", bytes.substr(0, at));
+    return root / "game.apk.part";
+  };
+  const std::vector<android::Member> signer{{"META-INF/CERT.RSA", {'o', 't', 'h', 'e', 'r'}}};
+  const auto salvage = android::salvage_truncated_apk(cut(x86 + 100000), bytes.size(), root / "rebuilt.apk", signer);
+  INFO(salvage.reason);
+  REQUIRE(salvage.ok);
+  CHECK(salvage.lost == "lib/x86/libgame.so");
+  CHECK(salvage.members == 5);
+  CHECK(salvage.size == fs::file_size(root / "rebuilt.apk"));
+  android::Archive rebuilt(root / "rebuilt.apk");
+  CHECK(rebuilt.find("lib/x86/libgame.so") == nullptr);
+  REQUIRE(rebuilt.find("assets/bin/Data/level0"));
+  CHECK(as_string(rebuilt.read(*rebuilt.find("assets/bin/Data/level0"))) == noise.substr(0, 100000));
+  CHECK(as_string(rebuilt.read(*rebuilt.find("classes.dex"))) == std::string(5000, 'd'));
+  CHECK(as_string(rebuilt.read(*rebuilt.find("META-INF/CERT.RSA"))) == "other");
+  CHECK(android::signing_members(root / "rebuilt.apk").size() == 1);
+  // Stopped inside the game's own data: refused.
+  const auto data = bytes.find("assets/bin/Data/level0");
+  const auto refused = android::salvage_truncated_apk(cut(data + 50000), bytes.size(), root / "no.apk", signer);
+  CHECK_FALSE(refused.ok);
+  CHECK(refused.reason.find("assets/bin/Data/level0") != std::string::npos);
+  // A whole file is not partial.
+  CHECK_FALSE(android::salvage_truncated_apk(full, bytes.size(), root / "no.apk").ok);
+  // Another build's signer, read by ranges from its end record and central directory.
+  int fetches = 0;
+  const auto remote = android::signing_members(bytes.size(), [&](std::uint64_t offset, std::uint64_t length) {
+    ++fetches;
+    REQUIRE(offset + length <= bytes.size());
+    return bytes.substr(std::size_t(offset), std::size_t(length));
+  });
+  REQUIRE(remote.size() == 1);
+  CHECK(remote[0].name == "META-INF/CERT.RSA");
+  CHECK(as_string(remote[0].data) == "signer");
+  CHECK(fetches == 4);
+}
 TEST_CASE("APKs and archives are read through miniz from files and memory") {
   Directory d;
   apk(d.root / "game.apk", "com.example.game", 7, 100);
@@ -302,6 +389,100 @@ TEST_CASE("APKs and archives are read through miniz from files and memory") {
   std::stop_source stop;
   stop.request_stop();
   CHECK_THROWS(archive.extract(*dex, [](auto) {}, stop.get_token()));
+}
+
+namespace {
+// Documents as a system picker hands them out (Android's SAF): addresses
+// ("doc://<name>"), each read through a path the host gives for it. Here the
+// addresses name files in a folder; a picked "doc://tree/<dir>" lists a folder.
+class FakeDocuments final : public import::Documents {
+public:
+  explicit FakeDocuments(fs::path root) : root_(std::move(root)) {}
+  mutable int opened = 0;
+  bool handles(std::string_view picked) const override { return picked.starts_with("doc://"); }
+  Listing list(const std::vector<std::string> &picks, std::stop_token) const override {
+    Listing out;
+    for (const auto &pick : picks) {
+      const auto name = pick.substr(6);
+      if (name.starts_with("tree/")) {
+        const auto dir = root_ / paths::from_utf8(name.substr(5));
+        out.root = paths::utf8(dir.filename());
+        for (auto &e : fs::recursive_directory_iterator(dir))
+          if (e.is_regular_file()) {
+            auto relative = paths::utf8(e.path().lexically_relative(dir));
+            auto address = "doc://" + paths::utf8(e.path().lexically_relative(root_));
+            std::ranges::replace(relative, '\\', '/');
+            std::ranges::replace(address, '\\', '/');
+            out.files.push_back({relative, e.file_size(), address});
+          }
+      } else {
+        out.files.push_back({name, fs::file_size(root_ / name), pick});
+      }
+    }
+    return out;
+  }
+  std::shared_ptr<const fs::path> open(std::string_view uri) const override {
+    ++opened;
+    return std::make_shared<const fs::path>(root_ / paths::from_utf8(std::string(uri.substr(6))));
+  }
+
+private:
+  fs::path root_;
+};
+}  // namespace
+
+TEST_CASE("picked documents import like files: an APK with its expansion file, a folder, a ZIP") {
+  Directory d;
+  apk(d.root / "game.apk", "com.example.game", 12, 10);
+  write(d.root / "main.12.com.example.game.obb", "obbdata");
+  write(d.root / "notes.txt", "unrelated");
+  const auto docs = std::make_shared<FakeDocuments>(d.root);
+  import::set_documents(docs);
+  struct Reset {
+    ~Reset() { import::set_documents(nullptr); }
+  } reset;
+
+  // The APK and its expansion file picked together are one pick.
+  auto found = import::open_local(paths::from_utf8("doc://game.apk\ndoc://main.12.com.example.game.obb"));
+  REQUIRE(found.size() == 1);
+  auto &source = *found.front();
+  CHECK(source.manifest.package == "com.example.game");
+  CHECK(source.apk.location == "doc://game.apk");
+  REQUIRE(source.data.size() == 1);
+  CHECK(source.data.front().name == "main.12.com.example.game.obb");
+  CHECK(source.data.front().location == "doc://main.12.com.example.game.obb");
+  CHECK(source.describe() == "game.apk");
+  std::string obb;
+  source.read(source.data.front(), [&](auto chunk) { obb.append(chunk.begin(), chunk.end()); }, {});
+  CHECK(obb == "obbdata");
+  // An interrupted import reopens the same pick.
+  auto again = import::reopen(source.spec(), "com.example.game", {});
+  CHECK(again->data.size() == 1);
+
+  // A picked folder named after the package: its loose expansion files.
+  fs::create_directories(d.root / "com.example.game");
+  apk(d.root / "com.example.game" / "base.apk", "com.example.game", 12, 10);
+  write(d.root / "com.example.game" / "patch.12.com.example.game.obb", "patch");
+  found = import::open_local(paths::from_utf8("doc://tree/com.example.game"));
+  REQUIRE(found.size() == 1);
+  CHECK(found.front()->describe() == "com.example.game");
+  REQUIRE(found.front()->data.size() == 1);
+  CHECK(found.front()->data.front().location == "doc://com.example.game/patch.12.com.example.game.obb");
+
+  // A ZIP picked alone: the apps in it.
+  zip(d.root / "bundle.zip", {{"game.apk", paths::read(d.root / "game.apk")},
+                              {"com.example.game/main.12.com.example.game.obb", "zipped"}});
+  found = import::open_local(paths::from_utf8("doc://bundle.zip"));
+  REQUIRE(found.size() == 1);
+  CHECK(found.front()->describe() == "bundle.zip");
+  REQUIRE(found.front()->data.size() == 1);
+  std::string zipped;
+  found.front()->read(found.front()->data.front(), [&](auto chunk) { zipped.append(chunk.begin(), chunk.end()); }, {});
+  CHECK(zipped == "zipped");
+
+  // Nothing importable picked.
+  CHECK_THROWS_WITH(import::open_local(paths::from_utf8("doc://notes.txt\ndoc://main.12.com.example.game.obb")),
+                    doctest::Contains("No Android app"));
 }
 
 namespace {
@@ -554,16 +735,66 @@ TEST_CASE("a partly downloaded install names the files that make it so") {
                 {{}, "gone.bin", {}, "asset", 6}, {{}, "extra.bin", {}, "asset", 7}};
   plan.files[4].required = false;  // not a base file: never reported
   auto write = [&](const char *name, std::size_t n) { std::ofstream(d.root / name, std::ios::binary) << std::string(n, 'x'); };
-  write("game.apk", 3);
-  write("main.obb", 2);  // changed after install
+  write("game.apk", 2);  // changed after install
+  write("main.obb", 2);  // replaced by the player: named apart, never a problem
   write("data.bin.part", 1);
   CHECK(library::install_problems(d.root, plan) ==
-        std::vector<std::string>{"main.obb has 2 bytes, the manifest says 4",
+        std::vector<std::string>{"game.apk has 2 bytes, the manifest says 3",
                                  "data.bin is still downloading (1 of 5 bytes)", "gone.bin is missing"});
+  CHECK(library::replaced_files(d.root, plan) ==
+        std::vector<std::string>{"main.obb was replaced (2 bytes; the store's file has 4)"});
+  write("game.apk", 3);
   write("main.obb", 4);
   write("data.bin", 5);
   write("gone.bin", 6);
   CHECK(library::install_problems(d.root, plan).empty());
+}
+TEST_CASE("a patched APK replaces an installed game's APK in place, and the original comes back") {
+  Directory d;
+  const auto dir = d.root / "com.example.game" / "7";
+  apk(dir / "game.apk", "com.example.game", 7, 10);
+  write(dir / "main.7.com.example.game.obb", "obb");
+  meta::Plan plan{"1234567", "99", "com.example.game", "1.0", "7", {}};
+  plan.files = {{{}, "game.apk", {}, "apk", fs::file_size(dir / "game.apk")}, {{}, "main.7.com.example.game.obb", {}, "obb", 3}};
+  paths::atomic_write(dir / "plan.json", plan.json().dump(2));
+  const auto store_bytes = as_string(std::vector<std::uint8_t>(std::istreambuf_iterator<char>(std::ifstream(dir / "game.apk", std::ios::binary).rdbuf()), {}));
+  CHECK(mods::original_apk(dir).empty());
+  apk(d.root / "patched.apk", "com.example.game", 7, 500);
+  CHECK(mods::replace_apk(dir, d.root / "patched.apk"));
+  auto installed = meta::parse_plan(paths::read_json(dir / "plan.json"));
+  CHECK(installed.binary_id == "99");
+  CHECK(installed.files[0].size == fs::file_size(d.root / "patched.apk"));
+  CHECK(installed.files[0].sha256.size() == 64);
+  CHECK(fs::file_size(dir / "game.apk") == fs::file_size(d.root / "patched.apk"));
+  CHECK(fs::exists(dir / "main.7.com.example.game.obb"));
+  CHECK(library::install_problems(dir, installed).empty());
+  CHECK(mods::original_apk(dir) == dir / "game.apk.original");
+  // The same APK again changes nothing; another patch keeps the store's original.
+  CHECK_FALSE(mods::replace_apk(dir, d.root / "patched.apk"));
+  apk(d.root / "patched2.apk", "com.example.game", 7, 900);
+  CHECK(mods::replace_apk(dir, d.root / "patched2.apk"));
+  // Another game or version is refused.
+  apk(d.root / "other.apk", "com.example.other", 7);
+  apk(d.root / "newer.apk", "com.example.game", 8);
+  CHECK_THROWS(mods::replace_apk(dir, d.root / "other.apk"));
+  CHECK_THROWS(mods::replace_apk(dir, d.root / "newer.apk"));
+  mods::restore_apk(dir);
+  installed = meta::parse_plan(paths::read_json(dir / "plan.json"));
+  CHECK(installed.files[0].size == store_bytes.size());
+  CHECK(fs::file_size(dir / "game.apk") == store_bytes.size());
+  CHECK(mods::original_apk(dir).empty());
+  CHECK_THROWS(mods::restore_apk(dir));
+  // A replacement expansion file is written over the installed one; the install stays complete.
+  CHECK(mods::obb_names(dir) == std::vector<std::string>{"main.7.com.example.game.obb"});
+  write(d.root / "modded.obb", "a modded expansion file");
+  mods::replace_obb(dir, "main.7.com.example.game.obb", d.root / "modded.obb");
+  std::ifstream obb(dir / "main.7.com.example.game.obb", std::ios::binary);
+  CHECK(std::string(std::istreambuf_iterator<char>(obb), {}) == "a modded expansion file");
+  installed = meta::parse_plan(paths::read_json(dir / "plan.json"));
+  CHECK(library::install_problems(dir, installed).empty());
+  CHECK(library::replaced_files(dir, installed).size() == 1);
+  CHECK_THROWS(mods::replace_obb(dir, "patch.7.com.example.game.obb", d.root / "modded.obb"));
+  CHECK_THROWS(mods::replace_obb(dir, "../plan.json", d.root / "modded.obb"));
 }
 TEST_CASE("queued jobs start in list order, move, and cancel; a running job stops before it leaves") {
   Directory d;
@@ -816,3 +1047,96 @@ TEST_CASE("a save export backs up the headset's saves and replaces the folders i
   CHECK(text(headset / "files/save.dat") == "venture");
 }
 #endif
+
+TEST_CASE("the Android 2D component is found where a build or a release put it, and unpacks only inside its folder") {
+  const auto root = fs::temp_directory_path() / ("venture-layoutlib-" + std::to_string(current_process_id()));
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  const auto bin = root / "bin", data = root / "data";
+  fs::create_directories(bin);
+  namespace lc = layoutlib_component;
+  // No layoutlib.json and nothing staged: this copy has no 2D framework (arm64).
+  CHECK(lc::find(bin, data).empty());
+  CHECK_FALSE(lc::manifest(bin));
+  CHECK(lc::ensure(bin, data).empty());
+  // A release's manifest names a GitHub release file; anything else is ignored.
+  const std::string sum(64, 'a');
+  paths::atomic_write(bin / "layoutlib.json", std::string(R"({"url": "https://example.com/x.zip", "sha256": ")") + sum + R"(", "size": 10})");
+  CHECK_FALSE(lc::manifest(bin));
+  paths::atomic_write(bin / "layoutlib.json", std::string(R"({"url": "https://github.com/Villagers654/Venture/releases/download/v1/Venture-layoutlib-windows64.zip", "sha256": ")") + sum + R"(", "size": 10})");
+  const auto m = lc::manifest(bin);
+  REQUIRE(m);
+  CHECK(lc::folder(data, *m) == data / "components" / "layoutlib-aaaaaaaaaaaaaaaa");
+  CHECK(lc::find(bin, data).empty());
+  // Unpacked: found there.
+  const auto archive = root / "component.zip";
+  zip(archive, {{"layoutlib/layoutlib.jar", "jar"}, {"layoutlib/data/fonts/a.ttf", "font"}});
+  lc::unpack(archive, lc::folder(data, *m));
+  CHECK(lc::find(bin, data) == lc::folder(data, *m) / "layoutlib" / "layoutlib.jar");
+  CHECK(paths::read(lc::folder(data, *m) / "layoutlib/data/fonts/a.ttf", 64) == "font");
+  // An archive member outside the folder, or one without layoutlib.jar, is refused.
+  zip(archive, {{"../escape.txt", "x"}, {"layoutlib/layoutlib.jar", "jar"}});
+  CHECK_THROWS(lc::unpack(archive, root / "other"));
+  CHECK_FALSE(fs::exists(root / "escape.txt"));
+  zip(archive, {{"layoutlib/readme.txt", "x"}});
+  CHECK_THROWS_WITH(lc::unpack(archive, root / "other"), doctest::Contains("no layoutlib/layoutlib.jar"));
+  // A build tree's own copy comes first.
+  paths::atomic_write(bin / "layoutlib/layoutlib.jar", "staged");
+  CHECK(lc::find(bin, data) == bin / "layoutlib" / "layoutlib.jar");
+  fs::remove_all(root, ec);
+}
+
+TEST_CASE("a game that died on Android API only the 2D class path has needs Android 2D support") {
+  namespace lc = layoutlib_component;
+  Directory d;
+  paths::atomic_write(d.root / "index.txt",
+                      "android/app/Activity>android/view/ContextThemeWrapper\n"
+                      "android/view/View.animate()Landroid/view/ViewPropertyAnimator;\n"
+                      "android/widget/CompoundButton>android/widget/Button\n"
+                      "android/widget/Button>android/widget/TextView\n"
+                      "android/widget/TextView>android/view/View\n"
+                      "android/widget/Switch>android/widget/CompoundButton\n"
+                      "android/widget/Switch\n"
+                      "android/widget/TextView.<init>(Landroid/content/Context;)V\n"
+                      "android/widget/TextView.setText(Ljava/lang/CharSequence;[I)V\n"
+                      "android/graphics/BitmapFactory$Options.inPremultiplied:Z\n");
+  REQUIRE_FALSE(lc::read_index(d.root / "missing.txt"));
+  const auto index = lc::read_index(d.root / "index.txt");
+  REQUIRE(index);
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoClassDefFoundError", "android/widget/Switch") == "android/widget/Switch");
+  CHECK(lc::missing_2d_api(*index, "java.lang.ClassNotFoundException", "android.widget.Switch") == "android/widget/Switch");
+  // Methods resolve through the 2D side's superclasses, as the JVM resolves them; constructors do not.
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'android.view.ViewPropertyAnimator android.widget.Switch.animate()'") ==
+        "android/view/View.animate()Landroid/view/ViewPropertyAnimator;");
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'void android.widget.TextView.setText(java.lang.CharSequence, int[])'") ==
+        "android/widget/TextView.setText(Ljava/lang/CharSequence;[I)V");
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'void android.widget.TextView.<init>(android.content.Context)'") ==
+        "android/widget/TextView.<init>(Landroid/content/Context;)V");
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'void android.widget.Button.<init>(android.content.Context)'").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchFieldError",
+                           "Class android.graphics.BitmapFactory$Options does not have member field 'boolean inPremultiplied'") ==
+        "android/graphics/BitmapFactory$Options.inPremultiplied:Z");
+  // Nothing else: API the index does not list, messages that do not say whose
+  // member it is, a class that exists but failed to initialize, other errors.
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoClassDefFoundError", "android/widget/Button").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoClassDefFoundError", "Could not initialize class android.widget.Switch").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoClassDefFoundError", "com/example/Switch").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError", "animate").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchMethodError",
+                           "'android.view.ViewPropertyAnimator android.widget.Switch.animate(int)'").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.NoSuchFieldError", "inPremultiplied").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.UnsatisfiedLinkError", "android/widget/Switch").empty());
+  CHECK(lc::missing_2d_api(*index, "java.lang.RuntimeException", "android.widget.Switch").empty());
+  // The mark lasts, per package, and only for package names.
+  CHECK_FALSE(lc::needs_2d(d.root, "com.example.game"));
+  lc::mark_needs_2d(d.root, "com.example.game");
+  CHECK(lc::needs_2d(d.root, "com.example.game"));
+  CHECK_FALSE(lc::needs_2d(d.root, "com.example.other"));
+  lc::mark_needs_2d(d.root, "../escape");
+  CHECK_FALSE(lc::needs_2d(d.root, "../escape"));
+  CHECK_FALSE(fs::exists(d.root / "components" / "escape"));
+}

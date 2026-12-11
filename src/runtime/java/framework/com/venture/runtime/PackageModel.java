@@ -49,9 +49,27 @@ public final class PackageModel {
     BinaryResources.Node sdk = manifest.child("uses-sdk");
     app.targetSdkVersion = sdk == null ? 1 : sdk.integer("targetSdkVersion", 1);
     app.minSdkVersion = sdk == null ? 1 : sdk.integer("minSdkVersion", 1);
+    var features = new java.util.ArrayList<android.content.pm.FeatureInfo>();
     for (var n : manifest.children)
       if (n.name.equals("uses-permission"))
         permissions.add(n.text("name", ""));
+      else if (n.name.equals("uses-feature")) {
+        // Unity reads these (GET_CONFIGURATIONS) to enable the Quest system keyboard
+        // (oculus.software.overlay_keyboard); without them it reported the keyboard
+        // disabled and name entry never opened (Pinball Universe, #160).
+        var feature = new android.content.pm.FeatureInfo();
+        feature.name = n.text("name", null);
+        feature.version = n.integer("version", 0);
+        if (feature.name == null) feature.reqGlEsVersion = n.integer("glEsVersion", 0);
+        if (n.integer("required", 1) != 0) feature.flags = android.content.pm.FeatureInfo.FLAG_REQUIRED;
+        features.add(feature);
+      }
+    info.reqFeatures = features.isEmpty() ? null : features.toArray(android.content.pm.FeatureInfo[] ::new);
+    // Android's split permission (platform.xml <split-permission>, no target SDK limit): an app
+    // that declares WRITE_EXTERNAL_STORAGE also holds READ_EXTERNAL_STORAGE. Skybox VR declares
+    // only WRITE, requests READ, and quit on the denial (#198).
+    if (permissions.contains("android.permission.WRITE_EXTERNAL_STORAGE"))
+      permissions.add("android.permission.READ_EXTERNAL_STORAGE");
     BinaryResources.Node application = manifest.child("application");
     if (application == null)
       throw new IllegalArgumentException("Manifest has no application");
@@ -60,8 +78,17 @@ public final class PackageModel {
     app.enabled = application.integer("enabled", 1) != 0;
     app.processName = processName(application.text("process", info.packageName));
     app.metaData = metadata(application, resources);
+    label(app, application);
     app.theme = application.integer("theme", 0);
     app.flags = application.integer("debuggable", 0) != 0 ? ApplicationInfo.FLAG_DEBUGGABLE : 0;
+    // The manifest flags framework code reads (a view's RTL and text alignment
+    // resolution needs supportsRtl; AOSP's defaults otherwise).
+    if (application.integer("hasCode", 1) != 0) app.flags |= ApplicationInfo.FLAG_HAS_CODE;
+    if (application.integer("allowBackup", 1) != 0) app.flags |= ApplicationInfo.FLAG_ALLOW_BACKUP;
+    if (application.integer("largeHeap", 0) != 0) app.flags |= ApplicationInfo.FLAG_LARGE_HEAP;
+    if (application.integer("supportsRtl", 0) != 0) app.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
+    if (application.integer("hardwareAccelerated", app.targetSdkVersion >= 14 ? 1 : 0) != 0)
+      app.flags |= ApplicationInfo.FLAG_HARDWARE_ACCELERATED;
     for (var n : application.children) {
       if (n.name.equals("activity") || n.name.equals("activity-alias")) {
         ActivityInfo a = new ActivityInfo();
@@ -71,6 +98,7 @@ public final class PackageModel {
         a.targetActivity = target == null ? null : qualified(target);
         a.applicationInfo = app;
         a.metaData = metadata(n, resources);
+        label(a, n);
         a.theme = n.integer("theme", app.theme);
         a.screenOrientation = n.integer("screenOrientation", -1);
         a.configChanges = n.integer("configChanges", 0);
@@ -125,7 +153,7 @@ public final class PackageModel {
         s.processName = processName(n.text("process", app.processName));
         s.enabled = n.integer("enabled", 1) != 0 && app.enabled;
         s.exported = n.integer("exported", 0) != 0;
-        s.foregroundServiceType = n.integer("foregroundServiceType", 0);
+        s.mForegroundServiceType = n.integer("foregroundServiceType", 0);
         services.add(s);
         for (var filter : n.children) {
           if (!filter.name.equals("intent-filter")) continue;
@@ -310,6 +338,18 @@ public final class PackageModel {
         : name.contains(".")    ? name
                                 : info.packageName + "." + name;
   }
+  /**
+   * android:label, as PackageItemInfo.loadLabel and an activity's title read it:
+   * a string resource, or literal text.
+   */
+  private static void label(android.content.pm.PackageItemInfo info, BinaryResources.Node n) {
+    BinaryResources.Value label = n.attributes.get("label");
+    if (label != null) {
+      if (label.type() == 1) info.labelRes = label.data();
+      else if (label.type() == 3) info.nonLocalizedLabel = label.text();
+    }
+  }
+
   // AOSP ParsingPackageUtils.parseMetaData: android:resource keeps its id;
   // android:value is read through the TypedArray, so a reference (such as
   // @string/sentry_dsn) arrives resolved, as the string, boolean or number it names.

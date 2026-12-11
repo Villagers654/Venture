@@ -264,6 +264,34 @@ public class Holder {
             self.assertTrue(report["translation_complete"], report["failures"])
             self.assertTrue(any(f.get("kind") == "java.lang.IllegalAccessError" for f in report["failures"]))
 
+    def test_app_class_extending_bundled_jdk_internal_class_is_deferred(self):
+        # 4XVR bundles the JDK's XML classes. HotSpot resolves their package to its java.xml
+        # module, which does not export it; ART uses the app's copy.
+        with tempfile.TemporaryDirectory(prefix="java-module-", dir=ROOT / "build") as temp:
+            root = Path(temp)
+            base = root / "com/sun/org/apache/xerces/internal/dom/ElementNSImpl.java"
+            base.parent.mkdir(parents=True)
+            base.write_text("package com.sun.org.apache.xerces.internal.dom; public class ElementNSImpl {}", encoding="utf-8")
+            (root / "app").mkdir()
+            (root / "app/Element.java").write_text(
+                "package app; public class Element extends com.sun.org.apache.xerces.internal.dom.ElementNSImpl {}", encoding="utf-8")
+            subprocess.run([java_tool("javac"), "-Xlint:-options", "--release", "8", "-d", str(root / "classes"),
+                            str(base), str(root / "app/Element.java")], check=True)
+            classes = root / "classes.jar"
+            with zipfile.ZipFile(classes, "w") as archive:
+                for name in ("com/sun/org/apache/xerces/internal/dom/ElementNSImpl.class", "app/Element.class"):
+                    archive.write(root / "classes" / name, name)
+            dex = root / "classes.dex"
+            subprocess.run([java_tool("java"), "-cp", str(DEPS / "dex2jar/lib/*"), "com.android.dx.command.Main",
+                            "--dex", "--min-sdk-version=26", "--output=" + str(dex), str(classes)], check=True)
+            apk = root / "module.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.write(dex, "classes.dex")
+            _, report = convert(apk, "com.venture.module", root / "cache")
+            self.assertTrue(report["translation_complete"], report["failures"])
+            self.assertTrue(any("superclass access check failed" in str(f.get("detail")) for f in report["failures"]),
+                            report["failures"])
+
     def test_missing_external_class_never_publishes_ready_cache(self):
         with tempfile.TemporaryDirectory(prefix="java-missing-", dir=ROOT / "build") as temp:
             root = Path(temp)
@@ -327,7 +355,7 @@ public class Holder {
             # Shared caches (several packages, as the CLI allows) are left alone.
             self.assertTrue((bad / "app.jar").is_file() and (good / "app.jar").is_file())
 
-    def test_unframeable_method_throws_like_art_and_class_still_loads(self):
+    def test_unframeable_method_throws_at_the_missing_class_like_art(self):
         # Unreal's ProfilerAccessor merges types an older framework lacks: ART loads
         # the class and only the method throws when it runs; HotSpot needs frames.
         with tempfile.TemporaryDirectory(prefix="java-soft-", dir=ROOT / "build") as temp:
@@ -340,6 +368,12 @@ public class Soft {
     try { o = c ? new MissingA() : new MissingB(); } catch (RuntimeException e) { o = null; }
     return o;
   }
+  // Lumenoir's OkHttp names android.net.ssl.EchConfigList only behind an SDK
+  // check: ART runs the method and fails only the instruction that needs it.
+  public static int gated(boolean newer, boolean c) {
+    if (newer) { Object o = c ? new MissingA() : new MissingB(); return o.hashCode(); }
+    return 7;
+  }
 }
 class MissingA {} class MissingB {}
 ''', encoding="utf-8")
@@ -349,6 +383,9 @@ public class Driver {
     if (Soft.ok() != 5) throw new AssertionError("working method");
     try { Soft.pick(true); throw new AssertionError("no throw"); }
     catch (NoClassDefFoundError e) { System.out.println("missing " + e.getMessage()); }
+    if (Soft.gated(false, true) != 7) throw new AssertionError("branch without the missing class");
+    try { Soft.gated(true, false); throw new AssertionError("no throw on the missing class"); }
+    catch (NoClassDefFoundError e) { System.out.println("gated " + e.getMessage()); }
   }
 }
 ''', encoding="utf-8")
@@ -365,7 +402,7 @@ public class Driver {
             with zipfile.ZipFile(apk, "w") as archive:
                 archive.write(dex, "classes.dex")
             dest, report = convert(apk, "com.venture.soft", root / "cache")
-            self.assertEqual([f["stage"] for f in report["failures"]], ["frames"])
+            self.assertEqual([f["stage"] for f in report["failures"]], ["frames", "frames"])
             driver = root / "driver"
             driver.mkdir()
             (driver / "Driver.class").write_bytes((classes / "Driver.class").read_bytes())
@@ -373,6 +410,7 @@ public class Driver {
                                  capture_output=True, text=True, env=java_environment())
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("missing Missing", run.stdout)
+            self.assertIn("gated MissingB", run.stdout)
 
 
 if __name__ == "__main__":

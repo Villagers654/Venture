@@ -1,8 +1,11 @@
 #include "vfs.h"
 #include "abi32.h"
 #include "core/thread_api.h"
+#include "platform/thread_priority.h"
 #include <algorithm>
 #include <climits>
+#include <mutex>
+#include "common/log.h"
 
 namespace venture::hle::libc {
 namespace {
@@ -214,17 +217,31 @@ int create(std::uint32_t* handle, const Attr* a, GuestAddr fn, GuestAddr arg) {
   threads::Options o;
   if (a) {
     o.stack = a->stack; o.stack_size = a->size; o.guard_size = a->guard; o.detached = a->flags & 1;
-    // Match Bionic's historical SCHED_OTHER behavior and explicit overrides.
+    // Bionic applies an explicit policy in the new thread and, on 32-bit devices, only warns when
+    // it cannot ("for backwards compatibility reasons, we only report failures on 64-bit devices"):
+    // FMOD's SCHED_FIFO mixer thread (Unity 5 games) starts at the normal policy. A priority
+    // without a policy that takes one is still invalid.
     const bool apply_schedule = !(a->flags & 4u) && ((a->flags & 8u) || a->policy);
     if (apply_schedule) {
       if (!a->policy && a->priority) return err::einval;
-      if (a->policy || a->priority) return err::enotsup;
+      if (a->policy) {
+        static std::once_flag warned;
+        std::call_once(warned, [&] {
+          log::warn("libc", "pthread_create: scheduling policy {} priority {} not applied; the thread starts at the normal policy",
+                    a->policy, a->priority);
+        });
+      }
     }
   }
   o.on_exit = run_key_destructors;
   GuestAddr wide = 0;
   int r = -threads::create(o, fn, arg, &wide);
   if (!r) *handle = static_cast<std::uint32_t>(wide);
+  // The real-time request a sched_setscheduler call makes: the host runs it with audio scheduling.
+  if (!r && a && !(a->flags & 4u) && (a->policy == 1 || a->policy == 2)) {
+    std::int32_t tid = 0;
+    if (!threads::describe(wide, nullptr, &tid, nullptr)) platform::request_realtime_thread(tid);
+  }
   return r;
 }
 int getattr(GuestAddr h, Attr* a) {

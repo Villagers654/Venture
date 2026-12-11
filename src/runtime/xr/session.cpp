@@ -1,9 +1,13 @@
 #include "core/xr_call_trace.h"
 #include "xr/menu_chord.h"
 #include "xr/grip_toggle.h"
+#include "xr/system_keyboard.h"
+#include "xr/stats_overlay.h"
 #include "common/first_frame_progress.h"
+#include "common/injected_modules.h"
 #include "common/startup_progress.h"
 #include "xr/dev_dump.h"
+#include "xr/host_teardown.h"
 #include "xr/session.h"
 #include "xr/display_memory.h"
 #include "xr/display_override.h"
@@ -12,6 +16,8 @@
 #include "core/profile.h"
 #include "core/pipeline_stats.h"
 #include "core/session_timeline.h"
+#include "core/capture.h"
+#include "core/frame_path.h"
 #include "core/thread.h"
 #include "core/wait.h"
 #include "gfx/gpu_device.h"
@@ -23,6 +29,7 @@
 #include "xr/clock.h"
 #include "xr/reference_spaces.h"
 #include "xr/haptic_output.h"
+#include "xr/haptic_sequence.h"
 #include <algorithm>
 #include <string>
 #include <string_view>
@@ -84,6 +91,25 @@ Session &session() {
   static Session s;
   return s;
 }
+XrResult display_refresh_rate(XrSession handle, float *out) {
+  if (!out)
+    return XR_ERROR_VALIDATION_FAILURE;
+  std::lock_guard sl(session().mutex);
+  if (handle && host_xr().enabled_extensions.contains("XR_FB_display_refresh_rate")) {
+    float rate = 0;
+    auto result = host_call<PFN_xrGetDisplayRefreshRateFB, "xrGetDisplayRefreshRateFB">(handle, &rate);
+    // Before the host session runs it may not expose the mode yet. Keep the
+    // same shared fallback as Android until the first period is available.
+    if (XR_FAILED(result) && result != XR_ERROR_SESSION_NOT_RUNNING) return result;
+    if (XR_SUCCEEDED(result)) {
+      if (!std::isfinite(rate) || rate <= 0) return XR_ERROR_RUNTIME_FAILURE;
+      session().observe_display_period(std::int64_t(std::llround(1e9 / rate)),
+                                       DisplayTiming::Source::host);
+    }
+  }
+  *out = session().display_timing.rate();
+  return XR_SUCCESS;
+}
 
 void Session::observe_display_period(std::int64_t value, DisplayTiming::Source source) {
   const auto previous = display_timing.period.load();
@@ -105,11 +131,13 @@ void Session::observe_host_event(const XrEventDataBuffer& event) {
                            DisplayTiming::Source::host);
 }
 
-bool Session::deliver_host_event(const XrEventDataBuffer& event) const {
+bool Session::deliver_host_event(const XrEventDataBuffer& event) {
   if (event.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) return true;
   const auto& changed = reinterpret_cast<const XrEventDataSessionStateChanged&>(event);
-  return changed.session != handle || changed.state != XR_SESSION_STATE_EXITING ||
-         !host_stop_requested || guest_exit_requested;
+  if (changed.session != handle || changed.state != XR_SESSION_STATE_EXITING || guest_exit_requested) return true;
+  if (!host_stop_requested && !host_ended.exchange(true))
+    log::info("xr", "Host session state=8 (the VR runtime ended the session; quitting the game as a Quest menu quit)");
+  return false;
 }
 XrResult Session::request_host_stop() {
   // The game's frame thread holds the session mutex for most of each frame; a
@@ -198,48 +226,84 @@ XrResult Session::create(SessionOwner requested, const XrGraphicsBindingVulkanKH
   if (XR_SUCCEEDED(result)) {
     dev_dump_bind(b);
     this->binding = b;
-    frame_index = end_errors = last_report_frame = 0;
-    last_report_time = {};
-    hitches.restart();
-    owner = requested;
-    host_stop_requested = guest_exit_requested = false;
     auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(
         gpu.get_instance_proc_addr(b.instance, "vkGetDeviceQueue"));
     get_queue(b.device, b.queueFamilyIndex, b.queueIndex, &queue);
     uses_shared_gpu = queue == gpu.queue;
     gfx::register_queue(b.device, queue);
-    state = XR_SESSION_STATE_IDLE;
-    running = false;
-    phase = Phase::idle;
-    render_thread = {};
-    frame = {XR_TYPE_FRAME_STATE};
-    pending_frame = {XR_TYPE_FRAME_STATE};
-    wait_in_progress = pending_wait = false;
-    lost = XR_SUCCESS;
-    lead = {};
-    const auto* lead_setting = venture::environment::getenv("VENTURE_XR_FRAME_LEAD");
-    lead.enabled = lead_setting && std::string_view(lead_setting) == "1";
-    if (const auto* fixed = venture::environment::getenv("VENTURE_XR_FRAME_LEAD_MS"); lead.enabled && fixed) {
-      const auto ms = std::strtod(fixed, nullptr);
-      if (std::isfinite(ms) && ms > 0 && ms <= 8) lead.fixed_ns = lead.lead_ns = std::int64_t(ms * 1e6);
-    }
-    const auto* async_setting = venture::environment::getenv("VENTURE_XR_ASYNC_END");
-    lead.async = lead.enabled && async_setting && std::string_view(async_setting) == "1";
-    display_timing.restart();
-    guest_swap_interval = 1;
-    logged_swap_interval = 0;
-    if (h.enabled_extensions.contains("XR_FB_display_refresh_rate")) {
-      float rate = 0;
-      if (XR_SUCCEEDED((host_call<PFN_xrGetDisplayRefreshRateFB, "xrGetDisplayRefreshRateFB">(handle, &rate))) && std::isfinite(rate) && rate > 0)
-        observe_display_period(std::int64_t(std::llround(1e9 / rate)), DisplayTiming::Source::host);
-    }
-    if (auto observer = display_observer.load()) observer(display_timing.period.load());
+    created(requested);
   }
   return result;
 }
+XrResult Session::create_native(SessionOwner requested, const void *graphics) {
+  if (handle)
+    return XR_ERROR_LIMIT_REACHED;
+  auto &h = host_xr();
+  if (!h.available)
+    return XR_ERROR_FORM_FACTOR_UNAVAILABLE;
+  XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};
+  info.systemId = h.system;
+  info.next = graphics;
+  const auto result = xrCreateSession(h.instance, &info, &handle);
+  log::info("xr", "Host xrCreateSession result={}", int(result));
+  if (XR_FAILED(result)) return session_failed(result, std::format("{} refused it", h.runtime_name));
+  binding = {XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR};
+  queue = nullptr;
+  uses_shared_gpu = false;
+  created(requested);
+  return result;
+}
+void Session::created(SessionOwner requested) {
+  auto &h = host_xr();
+  frame_index = end_errors = last_report_frame = 0;
+  last_report_time = {};
+  hitches.restart();
+  owner = requested;
+  host_stop_requested = guest_exit_requested = false;
+  host_ended = false;
+  focus_dips.reset();
+  state = XR_SESSION_STATE_IDLE;
+  running = false;
+  phase = Phase::idle;
+  render_thread = {};
+  frame = {XR_TYPE_FRAME_STATE};
+  pending_frame = {XR_TYPE_FRAME_STATE};
+  wait_in_progress = pending_wait = false;
+  lost = XR_SUCCESS;
+  lead = {};
+  const auto* lead_setting = venture::environment::getenv("VENTURE_XR_FRAME_LEAD");
+  lead.enabled = lead_setting && std::string_view(lead_setting) == "1";
+  if (const auto* fixed = venture::environment::getenv("VENTURE_XR_FRAME_LEAD_MS"); lead.enabled && fixed) {
+    const auto ms = std::strtod(fixed, nullptr);
+    if (std::isfinite(ms) && ms > 0 && ms <= 8) lead.fixed_ns = lead.lead_ns = std::int64_t(ms * 1e6);
+  }
+  const auto* async_setting = venture::environment::getenv("VENTURE_XR_ASYNC_END");
+  lead.async = async_setting && std::string_view(async_setting) == "1";
+  display_timing.restart();
+  guest_swap_interval = 1;
+  logged_swap_interval = 0;
+  if (h.enabled_extensions.contains("XR_FB_display_refresh_rate")) {
+    float rate = 0;
+    if (XR_SUCCEEDED((host_call<PFN_xrGetDisplayRefreshRateFB, "xrGetDisplayRefreshRateFB">(handle, &rate))) && std::isfinite(rate) && rate > 0)
+      observe_display_period(std::int64_t(std::llround(1e9 / rate)), DisplayTiming::Source::host);
+  }
+  if (auto observer = display_observer.load()) observer(display_timing.period.load());
+}
+// Blocks until a frame's GPU work has completed; a failed wait fails its End.
+static XrResult wait_gpu_completion(const std::function<void()> &completed) {
+  vulkan::ScopedHostWait timing("xr_end_gpu_completion");
+  try {
+    completed();
+    return XR_SUCCESS;
+  } catch (const std::exception &e) {
+    log::warn("xr", "Frame completion wait failed: {}", e.what());
+    return XR_ERROR_RUNTIME_FAILURE;
+  }
+}
 // Issues the runtime's xrWaitFrame for led frames as soon as it is requested,
 // independent of guest progress, after the host xrEndFrame of an asynchronous
-// submission. One per session, retired at destroy after its last request has
+// submission. An End after its GPU work is made alone: the guest's next wait
+// is its own. One per session, retired at destroy after its last request has
 // returned; detached and shared, so process exit never joins it.
 struct HostWaiter {
   std::mutex mutex;
@@ -254,9 +318,61 @@ struct HostWaiter {
   // An asynchronous submission: its owner keeps the layers alive until the
   // host xrEndFrame returns. A failed End is this request's result, unwaited.
   std::shared_ptr<const void> end_owner;
+  std::function<void()> end_completed;  // waited before the End
   XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
   bool shared_queue = true;
   bool ending = false;  // an asynchronous host End is requested or in flight
+  bool end_alone = false;  // no host wait follows it (a failed one is left done)
+  // The guest's next Begin while that End is in flight: the host xrBeginFrame
+  // follows the host xrEndFrame here, under the same queue lock, so the guest
+  // never waits for the End (and its GPU completion) to begin its next frame.
+  // begin_pending until it has run; its result is the guest End's to return.
+  bool end_returned = false;
+  bool begin_deferred = false;
+  bool begin_pending = false;
+  XrResult begin_result = XR_SUCCESS;
+  // Takes the guest's Begin while the End is in flight; false once it returned.
+  bool defer_begin() {
+    std::lock_guard lock(mutex);
+    if (!ending || end_returned || begin_pending) return false;
+    begin_deferred = begin_pending = true;
+    begin_result = XR_SUCCESS;
+    return true;
+  }
+  // Before a guest's host wait: a host Begin deferred to this waiter runs first
+  // (OpenXR: a frame's wait follows the previous frame's Begin), and a failed
+  // End alone that has returned is the wait's result. An End still in flight
+  // is not waited for: a host wait may run beside a host End, as for any
+  // pipelined application, and the guest's simulation overlaps that frame's GPU work.
+  XrResult settle_for_wait() {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return !begin_pending; });
+    if (!end_alone || state != State::done) return XR_SUCCESS;
+    state = State::idle;
+    return result;
+  }
+  bool begin_owed() {
+    std::lock_guard lock(mutex);
+    return begin_pending || begin_result != XR_SUCCESS;
+  }
+  // Until a deferred host Begin has run; its result.
+  XrResult await_begin() {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return !begin_pending; });
+    const auto r = begin_result;
+    begin_result = XR_SUCCESS;
+    return r;
+  }
+  // Until an asynchronous host End has returned. With `take`, a failed End
+  // alone is handed over (the waiter goes idle): the guest's wait, decided
+  // while that End was in flight, returns its failure instead of a host wait.
+  XrResult await_end(bool take = false) {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return !ending; });
+    if (!take || !end_alone || state != State::done) return XR_SUCCESS;
+    state = State::idle;
+    return result;
+  }
   void run() {
     std::unique_lock lock(mutex);
     for (;;) {
@@ -264,26 +380,72 @@ struct HostWaiter {
       if (state != State::requested) return;
       const auto target = session;
       auto owner = std::move(end_owner);
+      auto completed = std::move(end_completed);
       const auto end = end_info;
       const bool shared = shared_queue;
+      const bool then_wait = !end_alone;
       lock.unlock();
       XrResult r = XR_SUCCESS;
+      bool delivered = false;  // a failed End handed to the guest End that owed a host Begin
       if (owner) {
-        {
+        // No queue lock: the guest's next frame submits meanwhile.
+        if (completed) r = wait_gpu_completion(completed);
+        if (XR_SUCCEEDED(r)) {
           std::optional<vulkan::ScopedHostWait> lock_timing(std::in_place, "xr_end_queue_lock");
           HostQueueLock queue(shared);
           lock_timing.reset();
           r = !queue ? XR_ERROR_RUNTIME_FAILURE
                      : [&] { vulkan::ScopedHostWait timing("xr_end_frame"); return xrEndFrame(target, &end); }();
+          dev_dump_frame(&end, r);
         }
-        dev_dump_frame(&end, r);
+        // The deferred host Begin even after a failed End: the host frame the
+        // guest waited for must begin, or the host's next wait never returns.
+        lock.lock();
+        end_returned = true;
+        const bool begin = begin_deferred && !cancelled;
+        if (begin) begin_deferred = false;
+        lock.unlock();
+        if (begin) {
+          std::optional<vulkan::ScopedHostWait> lock_timing(std::in_place, "xr_end_queue_lock");
+          HostQueueLock queue(shared);
+          lock_timing.reset();
+          const auto b = !queue ? XR_ERROR_RUNTIME_FAILURE
+                                : [&] { vulkan::ScopedHostWait timing("xr_begin_frame"); return xrBeginFrame(target, nullptr); }();
+          lock.lock();
+          // A failed End is the guest End's result; the host frame has begun regardless.
+          begin_result = XR_FAILED(r) ? r : XR_FAILED(b) ? b : XR_SUCCESS;
+          begin_pending = false;
+          delivered = XR_FAILED(r);
+          lock.unlock();
+        }
         owner.reset();
+        completed = nullptr;
       }
       XrFrameState waited{XR_TYPE_FRAME_STATE};
       // A cancelled request (loss, end, destroy) still made its promised End.
       lock.lock();
       const bool skip = cancelled;
       ending = false;
+      end_returned = true;
+      // A failed End is reported once: to the guest End that owed a host Begin, else as before.
+      if (begin_deferred) {
+        // No host Begin for a cancelled request (loss, end, destroy): the guest's End returns why.
+        begin_deferred = begin_pending = false;
+        begin_result = XR_FAILED(r) ? r : XR_ERROR_SESSION_NOT_RUNNING;
+        delivered = XR_FAILED(r);
+      }
+      if (!then_wait) {
+        // Settled together with `ending`: an await_end that returns sees how it ended.
+        state = State::idle;
+        if (XR_FAILED(r) && !delivered) {
+          frame = {XR_TYPE_FRAME_STATE};
+          result = r;
+          returned_ns = monotonic_ns();
+          state = State::done;
+        }
+        changed.notify_all();
+        continue;
+      }
       changed.notify_all();
       lock.unlock();
       if (XR_SUCCEEDED(r)) r = skip ? XR_ERROR_SESSION_NOT_RUNNING : xrWaitFrame(target, nullptr, &waited);
@@ -308,6 +470,8 @@ XrResult Session::destroy(SessionOwner requested) {
     return XR_ERROR_RUNTIME_FAILURE;
   reset_menu_session(handle);
   reset_grip_session(handle);
+  keyboard::reset_session(handle);
+  stats_overlay::reset_session(handle);
   if (host_waiter) {
     {
       std::lock_guard waiter_lock(host_waiter->mutex);
@@ -316,10 +480,16 @@ XrResult Session::destroy(SessionOwner requested) {
     }
     host_waiter.reset();
   }
-  dev_destroy_parked_swapchains();
-  auto result = xrDestroySession(handle);
+  // Parked host chains go with the session; the line shows how far a teardown got.
+  // No haptic call for this session may still be waiting or running on the haptics worker.
+  cancel_sequence(handle);
+  log::info("xr", "Destroying the host session with {} parked swapchain(s)", dev_forget_parked_swapchains());
+  auto result = guarded_host_teardown("xrDestroySession", [&] { return xrDestroySession(handle); });
+  // A runtime that faulted in its teardown keeps nothing Venture can use: the session is gone.
+  if (host_teardown_faulted()) result = XR_SUCCESS;
   if (XR_SUCCEEDED(result)) {
-    log::info("xr", "Session ended: submitted={} xrEndFrame_errors={}", frame_index, end_errors);
+    log::info("xr", "Session ended: submitted={} xrEndFrame_errors={} deferred_begins={}", frame_index, end_errors,
+              deferred_begins);
     clear_haptic_bindings(handle);
     forget_reference_spaces(handle);
     dev_dump_end();
@@ -372,14 +542,14 @@ void Session::finish_host_end() {
     std::lock_guard lock(mutex);
     waiter = host_waiter;
   }
-  if (!waiter) return;
-  std::unique_lock lock(waiter->mutex);
-  waiter->changed.wait(lock, [&] { return !waiter->ending; });
+  if (waiter) waiter->await_end();
 }
 void Session::request_host_wait() {
-  request_host_end({XR_TYPE_FRAME_END_INFO}, nullptr);
+  std::function<void()> none;
+  request_host_end({XR_TYPE_FRAME_END_INFO}, nullptr, none);
 }
-bool Session::request_host_end(const XrFrameEndInfo& info, std::shared_ptr<const void> owned) {
+bool Session::request_host_end(const XrFrameEndInfo& info, std::shared_ptr<const void> owned,
+                               std::function<void()>& completed) {
   if (!host_waiter) {
     host_waiter = std::make_shared<HostWaiter>();
     std::thread([waiter = host_waiter] { waiter->run(); }).detach();
@@ -387,7 +557,10 @@ bool Session::request_host_end(const XrFrameEndInfo& info, std::shared_ptr<const
   std::lock_guard lock(host_waiter->mutex);
   if (host_waiter->state != HostWaiter::State::idle) return false;
   host_waiter->ending = owned != nullptr;
+  host_waiter->end_returned = false;
   host_waiter->end_owner = std::move(owned);
+  host_waiter->end_alone = bool(completed) || !lead_active();
+  host_waiter->end_completed = std::move(completed);
   host_waiter->end_info = info;
   host_waiter->shared_queue = uses_shared_gpu;
   host_waiter->cancelled = false;
@@ -401,6 +574,8 @@ bool Session::host_wait_pending() {
   if (!host_waiter) return false;
   std::lock_guard lock(host_waiter->mutex);
   if (host_waiter->state == HostWaiter::State::idle) return false;
+  // An End alone in flight: the guest's wait is its own.
+  if (host_waiter->state == HostWaiter::State::requested && host_waiter->end_alone) return false;
   if (host_waiter->generation == run_generation) return true;
   // A wait from before a session reset: retire it once it has returned.
   if (host_waiter->state == HostWaiter::State::done) host_waiter->state = HostWaiter::State::idle;
@@ -440,7 +615,7 @@ void Session::observe_host_frame(const XrFrameState& host, std::int64_t returned
     lead.base_period_ns = host.predictedDisplayPeriod;
   const auto period = lead.base_period_ns;
   // Adapt in gameplay only; loading and menus skip displays for other reasons.
-  if (lead.host_valid && !lead.pipelined && period > 0 && state == XR_SESSION_STATE_FOCUSED) {
+  if (lead.enabled && lead.host_valid && !lead.pipelined && period > 0 && state == XR_SESSION_STATE_FOCUSED) {
     // A runtime that skips a display for a late frame predicts two periods on.
     // Only a frame that fit a period missed on the deadline: a longer one is a
     // hitch or throughput-bound, which lead cannot help and would only delay.
@@ -696,9 +871,14 @@ XrResult Session::wait(const XrFrameWaitInfo *info, XrFrameState *out) {
   }
   // A simulation thread may wait for frame N+1 while the render thread ends N.
   // No API-state or GPU queue lock may be held across the runtime's pacing wait.
+  const auto end_waiter = proxied ? nullptr : host_waiter;
   lock.unlock();
+  // A failed End alone is this wait's result and no host wait is made; one still
+  // in flight runs beside this wait (settle_for_wait).
+  const auto ended = end_waiter ? end_waiter->settle_for_wait() : XR_SUCCESS;
   const auto wait_start = monotonic_ns();
   auto result = [&] {
+    if (XR_FAILED(ended)) return ended;
     vulkan::ScopedHostWait timing("xr_wait_frame");
     if (!proxied) return xrWaitFrame(handle, info, out);
     // Unled: the requested wait is this frame's host wait.
@@ -782,6 +962,30 @@ XrResult Session::begin(const XrFrameBeginInfo *info) {
     notify_frame_waiters();
     return abandoned ? XR_FRAME_DISCARDED : XR_SUCCESS;
   }
+  // The previous frame's asynchronous host End comes first. While it is in
+  // flight (an End alone waits for its GPU work), the waiter begins this host
+  // frame right after it and the guest goes on now. A frame begun over an
+  // abandoned one, or with a chained begin info, begins here.
+  if (phase != Phase::begun && (!info || !info->next) &&
+      (state == XR_SESSION_STATE_VISIBLE || state == XR_SESSION_STATE_FOCUSED)) {
+    std::shared_ptr<HostWaiter> waiter;
+    {
+      std::lock_guard lock(mutex);
+      waiter = host_waiter;
+    }
+    if (waiter && waiter->defer_begin()) {
+      ++deferred_begins;
+      frame = pending_frame;
+      pending_wait = false;
+      phase = Phase::begun;
+      render_thread = std::this_thread::get_id();
+      lead.begun_owed = false;
+      lead.frame_start_ns = lead.pending_start_ns;
+      notify_frame_waiters();
+      return XR_SUCCESS;
+    }
+  }
+  finish_host_end();
   HostQueueLock queue(uses_shared_gpu);
   if (!queue)
     return XR_ERROR_RUNTIME_FAILURE;
@@ -833,7 +1037,8 @@ XrResult Session::begin(const XrFrameBeginInfo *info) {
 
   }());
 }
-XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> owned) {
+XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> owned,
+                      std::function<void()> completed) {
   xr_call_trace::Call trace("session.xrEndFrame");
   return trace.finish([&]() -> XrResult {
   if (info) { trace.display(info->displayTime); trace.layers(info->layerCount); }
@@ -843,6 +1048,24 @@ XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> ow
   if (!running) return XR_ERROR_SESSION_NOT_RUNNING;
   if (phase != Phase::begun)
     return XR_ERROR_CALL_ORDER_INVALID;
+  // A host Begin deferred to the waiter runs before this End.
+  if (host_waiter && host_waiter->begin_owed()) {
+    const auto waiter = host_waiter;
+    mutex.unlock();
+    const auto begun = waiter->await_begin();
+    mutex.lock();
+    note(begun);
+    if (XR_FAILED(begun)) {
+      phase = pending_wait ? Phase::waited : Phase::idle;
+      if (pending_wait) frame = pending_frame;
+      render_thread = {};
+      ++end_errors;
+      notify_frame_waiters();
+      return begun;
+    }
+    if (XR_FAILED(lost)) return lost;
+    if (!running) return XR_ERROR_SESSION_NOT_RUNNING;
+  }
   // The frame's lead on its predicted display as its submission starts ([timeline] margin).
   std::int64_t app_ns = 0, margin_ns = 0;
   if (info) {
@@ -921,15 +1144,38 @@ XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> ow
     led_info.displayTime = host_frame.predictedDisplayTime;
     info = &led_info;
   }
+  // The system keyboard's panel goes on top of the game's layers, for every
+  // API. The extended End owns the game's owner, so an asynchronous End keeps
+  // both alive; keyboard_frame keeps it for a synchronous one.
+  std::shared_ptr<const keyboard::Frame> keyboard_frame;
+  if (info && keyboard::shown()) [[unlikely]] {
+    keyboard_frame = keyboard::extend(handle, *info, owned);
+    if (keyboard_frame) {
+      info = &keyboard_frame->info;
+      if (owned) owned = keyboard_frame;
+    }
+  }
+  // The performance overlay goes on top of both when it is on (off: one load).
+  std::shared_ptr<const stats_overlay::Frame> overlay_frame;
+  if (info && stats_overlay::enabled()) [[unlikely]] {
+    overlay_frame = stats_overlay::extend(handle, *info, owned ? owned : std::shared_ptr<const void>(keyboard_frame));
+    if (overlay_frame) {
+      info = &overlay_frame->info;
+      if (owned) owned = overlay_frame;
+    }
+  }
   // An asynchronous submission returns success now; a failed host End is the
-  // result of the guest's next wait or End, which take this request.
-  const bool async = owned && async_end_ready() && request_host_end(*info, std::move(owned));
+  // result of the guest's next wait or End, which take this request. A refused
+  // request leaves `owned` and `completed` to this thread.
+  const bool async = owned && (completed || async_end_ready()) && request_host_end(*info, owned, completed);
   std::optional<HostQueueLock> queue;
   XrResult result = XR_SUCCESS;
   std::int64_t end_ns = 0;
   if (async) {
     ++lead.async_ends;
   } else {
+    if (completed)
+      if (auto r = wait_gpu_completion(completed); XR_FAILED(r)) return r;
     std::optional<vulkan::ScopedHostWait> lock_timing(std::in_place, "xr_end_queue_lock");
     queue.emplace(uses_shared_gpu);
     lock_timing.reset();
@@ -962,6 +1208,10 @@ XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> ow
       const auto period = display_timing.period.load();
       hitches.submitted(now, period);
       session_timeline::frame_submitted(now, period);
+      if (const auto* guest = GuestThread::current()) {
+        frame_path::frame_ended(guest->tid(), now, period);
+        capture::frame(guest->tid(), now, period);
+      }
       session_timeline::frame_phases(app_ns, end_ns, margin_ns);
       for (std::uint32_t i = 0; i < info->layerCount; ++i)
         if (info->layers[i] && info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
@@ -974,7 +1224,12 @@ XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> ow
         }
     }
     vulkan::timing_end_frame(info->displayTime, guest_swap_interval, display_timing.rate());
-    if (frame_index == 1) { profile::mark("first_frame_submission"); startup_diagnostics::arm(); }
+    if (frame_index == 1) {
+      profile::mark("first_frame_submission");
+      startup_diagnostics::arm();
+      // Capture tools often inject once the game shows its first frame.
+      injected_modules::log_loaded();
+    }
     startup_diagnostics::note_frame_submitted();
     if (profile::enabled) {
       for (std::uint32_t i = 0; i < info->layerCount; ++i)

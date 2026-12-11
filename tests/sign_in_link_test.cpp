@@ -53,6 +53,26 @@ TEST_CASE("sign-in link: an address handed over is received once") {
   CHECK(sign_in_link::deliver(data.path / "missing", "oculus://auth") == 2);
   CHECK(sign_in_link::deliver(data.path, "oculus://" + std::string(20000, 'a')) == 2);
   CHECK(sign_in_link::receive(data.path).empty());
+  // Each launch left a line for the launcher's log, which receive() consumed.
+  CHECK_FALSE(fs::exists(data.path / "sign-in-link.trace"));
+}
+
+TEST_CASE("sign-in link: a diagnostics self-test's address is not a sign-in") {
+  TempDir data("venture-sign-in-selftest");
+  CHECK(sign_in_link::deliver(data.path, "oculus://venture-selftest/xdg-open") == 0);
+  CHECK(fs::exists(data.path / "sign-in-selftest-xdg-open"));
+  CHECK(fs::exists(data.path / "sign-in-link.trace"));
+  CHECK(sign_in_link::receive(data.path).empty());
+  CHECK(sign_in_link::deliver(data.path, "oculus://venture-selftest/../x") == 0);
+  CHECK_FALSE(fs::exists(data.path / "sign-in-selftest-.."));
+}
+
+TEST_CASE("links in the log keep no query values") {
+  CHECK(url_for_log("https://auth.meta.com/native_sso/confirm?native_app_id=5124&native_sso_etoken=secret") ==
+        "https://auth.meta.com/native_sso/confirm?native_app_id=<4>&native_sso_etoken=<6>");
+  CHECK(url_for_log("oculus://login?token=abc&blob=xyz#frag") == "oculus://login?token=<3>&blob=<3>");
+  CHECK(url_for_log("https://example.com/path#x?y") == "https://example.com/path");
+  CHECK(url_for_log("oculus://a?flag") == "oculus://a?flag=<0>");
 }
 
 #ifdef _WIN32

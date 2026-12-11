@@ -1,6 +1,7 @@
 #include "xr/color_space.h"
 #include <cmath>
 #include <doctest/doctest.h>
+#include "xr_zero_copy_setting.h"
 #include <stdexcept>
 #include "unorm_test_support.h"
 
@@ -404,6 +405,191 @@ TEST_CASE("XR color handoff resolves multisample coverage and restores native "
   CHECK(read() == original);
 }
 
+namespace {
+// Records every image a copy or blit reads.
+struct CopySourceProbe {
+  inline static PFN_vkGetInstanceProcAddr fallback{};
+  inline static PFN_vkCmdCopyImage copy{};
+  inline static PFN_vkCmdCopyImageToBuffer to_buffer{};
+  inline static PFN_vkCmdBlitImage blit{};
+  inline static std::vector<VkImage> sources;
+  static void VKAPI_CALL copy_image(VkCommandBuffer command, VkImage source, VkImageLayout source_layout,
+      VkImage target, VkImageLayout target_layout, std::uint32_t count, const VkImageCopy* regions) {
+    sources.push_back(source);
+    copy(command, source, source_layout, target, target_layout, count, regions);
+  }
+  static void VKAPI_CALL copy_to_buffer(VkCommandBuffer command, VkImage source, VkImageLayout layout,
+      VkBuffer buffer, std::uint32_t count, const VkBufferImageCopy* regions) {
+    sources.push_back(source);
+    to_buffer(command, source, layout, buffer, count, regions);
+  }
+  static void VKAPI_CALL blit_image(VkCommandBuffer command, VkImage source, VkImageLayout source_layout,
+      VkImage target, VkImageLayout target_layout, std::uint32_t count, const VkImageBlit* regions, VkFilter filter) {
+    sources.push_back(source);
+    blit(command, source, source_layout, target, target_layout, count, regions, filter);
+  }
+  static PFN_vkVoidFunction VKAPI_CALL get(VkInstance instance, const char* name) {
+    if (!std::strcmp(name, "vkCmdCopyImage")) {
+      copy = reinterpret_cast<PFN_vkCmdCopyImage>(fallback(instance, name));
+      return reinterpret_cast<PFN_vkVoidFunction>(copy_image);
+    }
+    if (!std::strcmp(name, "vkCmdCopyImageToBuffer")) {
+      to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(fallback(instance, name));
+      return reinterpret_cast<PFN_vkVoidFunction>(copy_to_buffer);
+    }
+    if (!std::strcmp(name, "vkCmdBlitImage")) {
+      blit = reinterpret_cast<PFN_vkCmdBlitImage>(fallback(instance, name));
+      return reinterpret_cast<PFN_vkVoidFunction>(blit_image);
+    }
+    return fallback(instance, name);
+  }
+  explicit CopySourceProbe(PFN_vkGetInstanceProcAddr original) {
+    fallback = original;
+    sources.clear();
+  }
+};
+} // namespace
+TEST_CASE("XR color pass draws from the game's image into a host image it only writes, matching copy then convert") {
+  using namespace venture::test;
+  VulkanDevice gpu;
+  auto get = venture::gfx::gpu_device().get_instance_proc_addr;
+  XrGraphicsBindingVulkanKHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR,
+      nullptr, gpu.instance, gpu.physical, gpu.device, gpu.family, 0};
+  constexpr std::uint32_t size = 8, layers = 2, bytes = size * size * layers * 4;
+  auto barrier = [&](VkImage image, VkImageLayout before, VkImageLayout after) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.image = image;
+    b.oldLayout = before;
+    b.newLayout = after;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    b.srcAccessMask = before == VK_IMAGE_LAYOUT_UNDEFINED
+                          ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vk_call("vkCmdPipelineBarrier", gpu.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b);
+  };
+  VkBufferImageCopy whole{};
+  whole.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
+  whole.imageExtent = {size, size, 1};
+  auto read = [&](VkImage image) {
+    VulkanBuffer download(gpu, bytes);
+    REQUIRE(vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+    gpu.begin();
+    barrier(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vk_call("vkCmdCopyImageToBuffer", gpu.command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            download.buffer, 1u, &whole);
+    barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    gpu.submit();
+    auto data = static_cast<unsigned char*>(download.mapped);
+    return std::vector<unsigned char>(data, data + bytes);
+  };
+  // A host image starts as a solid yellow with alpha 0, the fill one report
+  // showed: none of it may survive the pass.
+  auto fill_host = [&](VkImage image) {
+    REQUIRE(vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+    gpu.begin();
+    barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkClearColorValue yellow{{1, 1, 0, 0}};
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    vk_call("vkCmdClearColorImage", gpu.command, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &yellow, 1u, &range);
+    barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    gpu.submit();
+  };
+  for (auto format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB}) {
+    CAPTURE(format);
+    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    info.format = format;
+    info.width = info.height = size;
+    info.arraySize = layers;
+    info.faceCount = info.mipCount = info.sampleCount = 1;
+    // The game asks for no sampling; Venture's slot images allow it anyway.
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    GuestImages guest(binding, get, info);
+    REQUIRE(guest.sampled());
+    REQUIRE(guest.wait(0) == XR_SUCCESS);
+    const auto game = guest.images()[0].image;
+    std::vector<unsigned char> original(bytes);
+    for (std::uint32_t i = 0; i < bytes; i += 4) {
+      const auto pixel = i / 4, layer = pixel / (size * size);
+      original[i] = std::uint8_t(pixel * 7 + 16 * layer);
+      original[i + 1] = std::uint8_t(255 - pixel * 3);
+      original[i + 2] = std::uint8_t(pixel * 11 + 90 * layer);
+      original[i + 3] = std::uint8_t(pixel % 3 ? 255 : 40 + pixel);
+    }
+    VulkanBuffer upload(gpu, bytes);
+    std::memcpy(upload.mapped, original.data(), bytes);
+    REQUIRE(vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+    gpu.begin();
+    barrier(game, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vk_call("vkCmdCopyBufferToImage", gpu.command, upload.buffer, game, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1u, &whole);
+    barrier(game, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    gpu.submit();
+    const auto matrix = color_matrix(XR_COLOR_SPACE_RIFT_CV1_FB, XR_COLOR_SPACE_REC709_FB);
+    for (bool passthrough : {false, true}) {
+      CAPTURE(passthrough);
+      const auto alpha = passthrough ? ColorImages::Alpha::opaque : ColorImages::Alpha::preserve;
+      VulkanImage direct_host(gpu, format, size, size, 1, layers, 0, nullptr, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+      VulkanImage copied_host(gpu, format, size, size, 1, layers, 0, nullptr, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+      fill_host(direct_host.image);
+      fill_host(copied_host.image);
+      XrSwapchainImageVulkanKHR direct_image{XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, direct_host.image};
+      XrSwapchainImageVulkanKHR copied_image{XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, copied_host.image};
+      // Reference: copy into the host image, then convert it in place.
+      REQUIRE(guest.copy(0, copied_host.image, format) == XR_SUCCESS);
+      REQUIRE(guest.wait(0) == XR_SUCCESS);
+      std::vector<unsigned char> expected;
+      {
+        ColorImages in_place(binding, get, info, {&copied_image, 1}, false, passthrough);
+        REQUIRE(in_place.convert(0, matrix, false, alpha) == XR_SUCCESS);
+        expected = read(copied_host.image);
+      }
+      CopySourceProbe probe(get);
+      ColorImages direct(binding, probe.get, info, {&direct_image, 1}, false, passthrough);
+      for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        REQUIRE(guest.submit(0, [&](VkCommandBuffer command, VkImage image, VkImageLayout layout) {
+          CHECK(image == game);
+          CHECK(layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+          return direct.record_from(command, image, layout, 0, matrix, alpha);
+        }) == XR_SUCCESS);
+        REQUIRE(guest.wait(0) == XR_SUCCESS);
+        CHECK(read(direct_host.image) == expected);
+      }
+      // The host image is never read, and the game's image stays as drawn.
+      CHECK(probe.sources.empty());
+      CHECK(read(game) == original);
+      if (!passthrough) {
+        // The pass converts: compare with the matrix applied on the CPU.
+        auto decode = [](double x) { return x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4); };
+        auto encode = [](double x) { return x <= .0031308 ? x * 12.92 : 1.055 * std::pow(x, 1 / 2.4) - .055; };
+        const auto output = read(direct_host.image);
+        for (std::uint32_t i = 0; i < bytes; i += 4) {
+          std::array<double, 3> rgb{};
+          for (unsigned c = 0; c < 3; ++c)
+            rgb[c] = format == VK_FORMAT_R8G8B8A8_SRGB ? decode(original[i + c] / 255.) : original[i + c] / 255.;
+          const auto converted = transform_color(matrix, rgb);
+          for (unsigned c = 0; c < 3; ++c) {
+            auto value = std::clamp(converted[c], 0., 1.);
+            if (format == VK_FORMAT_R8G8B8A8_SRGB) value = encode(value);
+            // Drivers approximate the sRGB encode on store: Mesa's lavapipe lands 2 steps off in the darks.
+            const int tolerance = format == VK_FORMAT_R8G8B8A8_SRGB ? 2 : 1;
+            CHECK(std::abs(int(output[i + c]) - int(std::lround(value * 255))) <= tolerance);
+          }
+          CHECK(output[i + 3] == original[i + 3]);
+        }
+      } else {
+        const auto output = read(direct_host.image);
+        for (std::uint32_t i = 3; i < bytes; i += 4) CHECK(output[i] == 255);
+      }
+      // A failing recorder submits nothing and leaves the slot usable.
+      CHECK(guest.submit(0, [](VkCommandBuffer, VkImage, VkImageLayout) { return XR_ERROR_LIMIT_REACHED; }) ==
+            XR_ERROR_LIMIT_REACHED);
+      REQUIRE(guest.wait(0) == XR_SUCCESS);
+    }
+  }
+}
+
 #include "../mock_openxr_runtime/control.h"
 #include "common/environment.h"
 #include <cstdlib>
@@ -545,6 +731,7 @@ TEST_CASE("XR guest first wait establishes attachment layouts and handoff copies
 }
 
 TEST_CASE("XR lazy swapchains retain guest color and recycle only inactive host chains") {
+  venture::test::ZeroCopySetting copies("0");  // the copy path
   namespace g = venture::hle::openxr::guest;
   MockXrScript script;
   script.swapchain_limit = 16;
@@ -703,20 +890,16 @@ TEST_CASE("XR lazy swapchains retain guest color and recycle only inactive host 
         const auto& record = venture::hle::openxr::state().swapchains.at(chain);
         const auto guest_image = record.images.at(record.released_index).image;
         const auto& original = originals.at(guest_image);
+        // Same size and format: the pass draws from the game's image directly.
+        CHECK(record.backing->sampled());
         XrSwapchainSubImage sub{record.host_handle, {{0,0},{8,8}}, 0};
         std::vector<unsigned char> converted;
         std::string error;
         REQUIRE(read_eye(binding, get, record.host_images.at(record.host_index).image,
             VkFormat(info.format), sub, converted, &error));
-        auto decode = [](double x) { return x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4); };
-        auto encode = [](double x) { return x <= .0031308 ? x * 12.92 : 1.055 * std::pow(x, 1 / 2.4) - .055; };
-        const auto matrix = color_matrix(XR_COLOR_SPACE_P3_FB, XR_COLOR_SPACE_REC709_FB);
-        const auto rgb = transform_color(matrix, {decode(original[0]/255.), decode(original[1]/255.), decode(original[2]/255.)});
-        for (unsigned pixel = 0; pixel < converted.size(); pixel += 4) {
-          for (unsigned c = 0; c < 3; ++c)
-            CHECK(std::abs(int(converted[pixel+c]) - int(std::lround(encode(std::clamp(rgb[c], 0., 1.)) * 255))) <= 1);
-          CHECK(converted[pixel+3] == original[pixel+3]);
-        }
+        // The game's P3 goes to a host without XR_FB_color_space unconverted.
+        for (unsigned pixel = 0; pixel < converted.size(); pixel += 4)
+          for (unsigned c = 0; c < 4; ++c) CHECK(converted[pixel+c] == original[pixel+c]);
       }
       CHECK(host[1].imageArrayIndex == 1);
       CHECK(host[0].imageRect.offset.y == 2);
@@ -1013,6 +1196,7 @@ TEST_CASE("XR eye presentation fits the reported eye size and keeps small oversh
 }
 
 TEST_CASE("XR eye chains past the reported eye size present through a host chain of that size") {
+  venture::test::ZeroCopySetting copies("0");  // the copy path
   // The mock recommends 1024x1024 per eye. A game multiplying that renders a
   // larger eye; the host chain holds the reported size, a quad keeps its own.
   namespace g = venture::hle::openxr::guest;
@@ -1097,7 +1281,177 @@ TEST_CASE("XR eye chains past the reported eye size present through a host chain
   REQUIRE(g::xrDestroyInstance(instance) == XR_SUCCESS);
 }
 
+TEST_CASE("XR fields of view that contain the host's crop to it exactly") {
+  using venture::xr::crop_view_rect;
+  using venture::xr::fov_crop;
+  const auto rad = [](float degrees) { return degrees * 3.14159265358979f / 180; };
+  // Underdogs (Unity Symmetric Projection) on the Meta Horizon PC runtime: the
+  // host's left eye is 52/45 degrees out/in, 48 up and 50 down; the game renders 52/52/50/50.
+  const XrFovf host{rad(-52), rad(45), rad(48), rad(-50)};
+  const XrFovf symmetric{rad(-52), rad(52), rad(50), rad(-50)};
+  const auto crop = fov_crop(symmetric, host);
+  REQUIRE(crop);
+  CHECK(crop->left == doctest::Approx(0));
+  CHECK(crop->right == doctest::Approx((std::tan(rad(52)) - 1) / (2 * std::tan(rad(52)))).epsilon(1e-4));
+  CHECK(crop->up == doctest::Approx((std::tan(rad(50)) - std::tan(rad(48))) / (2 * std::tan(rad(50)))).epsilon(1e-4));
+  CHECK(crop->down == doctest::Approx(0));
+  // A Vulkan image has its up edge at row 0; a GLES image at its last row.
+  const auto right_pixels = std::int32_t(std::lround(2784 * crop->right));
+  const auto up_pixels = std::int32_t(std::lround(2536 * crop->up));
+  CHECK(right_pixels == 304);
+  CHECK(up_pixels == 86);
+  const auto vulkan = crop_view_rect({{0, 0}, {2784, 2536}}, *crop, true);
+  CHECK(vulkan.offset.x == 0);
+  CHECK(vulkan.extent.width == 2784 - right_pixels);
+  CHECK(vulkan.offset.y == up_pixels);
+  CHECK(vulkan.extent.height == 2536 - up_pixels);
+  const auto gles = crop_view_rect({{10, 20}, {2784, 2536}}, *crop, false);
+  CHECK(gles.offset.x == 10);
+  CHECK(gles.offset.y == 20);
+  CHECK(gles.extent.height == 2536 - up_pixels);
+  // The right eye mirrors it: the crop comes off its left side.
+  const auto right = fov_crop(symmetric, {rad(-45), rad(52), rad(48), rad(-50)});
+  REQUIRE(right);
+  CHECK(crop_view_rect({{0, 0}, {2784, 2536}}, *right, true).offset.x == right_pixels);
+  // Matching fields, and fields that do not contain the host's, are left alone.
+  CHECK_FALSE(fov_crop(host, host));
+  CHECK_FALSE(fov_crop(host, symmetric));
+  CHECK_FALSE(fov_crop({rad(-40), rad(40), rad(40), rad(-40)}, host));
+  CHECK_FALSE(fov_crop({0, 0, 0, 0}, host));
+}
+
+TEST_CASE("XR views wider than a fixed host field of view present through the crop that covers it") {
+  // The mock reports fovMutable false, as the Meta Horizon PC runtime does; such
+  // a host may compose with its own field of view whatever the game submits.
+  namespace g = venture::hle::openxr::guest;
+  const auto rad = [](float degrees) { return degrees * 3.14159265358979f / 180; };
+  struct Restore {
+    ~Restore() {
+      MockXrScript defaults{};
+      ventureMockXrSetScript(&defaults);
+    }
+  } restore;
+  MockXrScript script{};
+  script.view_fov = std::array{rad(-52), rad(45), rad(48), rad(-50)};
+  ventureMockXrSetScript(&script);
+  const char *names[]{"XR_KHR_vulkan_enable2"};
+  XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
+  ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  ci.enabledExtensionCount = 1;
+  ci.enabledExtensionNames = names;
+  XrInstance instance{};
+  REQUIRE(g::xrCreateInstance(&ci, &instance) == XR_SUCCESS);
+  auto &gpu = venture::gfx::gpu_device();
+  XrGraphicsBindingVulkanKHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR,
+      nullptr, gpu.instance, gpu.physical_device, gpu.device,
+      gpu.queue_family, gpu.queue_index};
+  XrSessionCreateInfo sc{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, venture::xr::host_xr().system};
+  XrSession session{};
+  REQUIRE(g::xrCreateSession(instance, &sc, &session) == XR_SUCCESS);
+  XrReferenceSpaceCreateInfo reference{XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
+      nullptr, XR_REFERENCE_SPACE_TYPE_LOCAL, {{0,0,0,1},{0,0,0}}};
+  XrSpace space{};
+  REQUIRE(g::xrCreateReferenceSpace(session, &reference, &space) == XR_SUCCESS);
+  XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+  while (g::xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  REQUIRE(g::xrBeginSession(session, &begin) == XR_SUCCESS);
+  XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  info.format = VK_FORMAT_R8G8B8A8_UNORM;
+  info.width = 400;
+  info.height = 300;
+  info.sampleCount = info.faceCount = info.mipCount = 1;
+  info.arraySize = 2;
+  info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+  XrSwapchain eyes{};
+  REQUIRE(g::xrCreateSwapchain(session, &info, &eyes) == XR_SUCCESS);
+  struct Submitted {
+    std::array<XrSwapchainSubImage, 2> subimages{};
+    std::array<XrFovf, 2> fov{};
+  };
+  // Submits both eyes with the given fields; returns the host's rects and fields.
+  auto submit = [&](const XrFovf& left, const XrFovf& right) {
+    XrFrameState frame{XR_TYPE_FRAME_STATE};
+    REQUIRE(g::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
+    XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                            frame.predictedDisplayTime, space};
+    XrViewState state{XR_TYPE_VIEW_STATE};
+    std::array<XrView, 2> located{XrView{XR_TYPE_VIEW}, XrView{XR_TYPE_VIEW}};
+    std::uint32_t count = 0;
+    REQUIRE(g::xrLocateViews(session, &locate, &state, 2, &count, located.data()) == XR_SUCCESS);
+    REQUIRE(g::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+    std::uint32_t index{};
+    REQUIRE(g::xrAcquireSwapchainImage(eyes, nullptr, &index) == XR_SUCCESS);
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+    REQUIRE(g::xrWaitSwapchainImage(eyes, &wait) == XR_SUCCESS);
+    REQUIRE(g::xrReleaseSwapchainImage(eyes, nullptr) == XR_SUCCESS);
+    XrCompositionLayerProjectionView views[2]{};
+    for (std::uint32_t i = 0; i < 2; ++i) {
+      views[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+      views[i].pose = located[i].pose;
+      views[i].fov = i ? right : left;
+      views[i].subImage = {eyes, {{0, 0}, {400, 300}}, i};
+    }
+    XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION, nullptr, 0, space, 2, views};
+    const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+    XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, frame.predictedDisplayTime,
+        XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 1, &layer};
+    REQUIRE(g::xrEndFrame(session, &end) == XR_SUCCESS);
+    Submitted host;
+    REQUIRE(ventureMockXrLastSubImages(host.subimages.data(), 2) == 2);
+    REQUIRE(ventureMockXrLastProjectionFov(host.fov.data(), 2) == 2);
+    // The game's own views are unchanged.
+    CHECK(views[0].subImage.imageRect.extent.width == 400);
+    CHECK(views[0].fov.angleRight == left.angleRight);
+    return host;
+  };
+  const XrFovf host_fov{rad(-52), rad(45), rad(48), rad(-50)};
+  const XrFovf symmetric{rad(-52), rad(52), rad(50), rad(-50)};
+  const auto wide = submit(symmetric, symmetric);
+  const auto crop = venture::xr::fov_crop(symmetric, host_fov);
+  REQUIRE(crop);
+  const auto right_pixels = std::int32_t(std::lround(400 * crop->right));
+  const auto up_pixels = std::int32_t(std::lround(300 * crop->up));
+  CHECK(right_pixels > 0);
+  CHECK(up_pixels > 0);
+  for (std::uint32_t i = 0; i < 2; ++i) {
+    CAPTURE(i);
+    CHECK(wide.fov[i].angleLeft == doctest::Approx(host_fov.angleLeft));
+    CHECK(wide.fov[i].angleRight == doctest::Approx(host_fov.angleRight));
+    CHECK(wide.fov[i].angleUp == doctest::Approx(host_fov.angleUp));
+    CHECK(wide.fov[i].angleDown == doctest::Approx(host_fov.angleDown));
+    CHECK(wide.subimages[i].imageArrayIndex == i);
+    CHECK(wide.subimages[i].imageRect.offset.x == 0);
+    CHECK(wide.subimages[i].imageRect.extent.width == 400 - right_pixels);
+    CHECK(wide.subimages[i].imageRect.offset.y == up_pixels);
+    CHECK(wide.subimages[i].imageRect.extent.height == 300 - up_pixels);
+  }
+  // Views that match the host's, or are narrower, reach it as submitted.
+  const auto matching = submit(host_fov, host_fov);
+  CHECK(matching.subimages[0].imageRect.extent.width == 400);
+  CHECK(matching.subimages[0].imageRect.offset.y == 0);
+  const XrFovf narrow{rad(-40), rad(40), rad(40), rad(-40)};
+  const auto narrower = submit(narrow, narrow);
+  CHECK(narrower.subimages[1].imageRect.extent.width == 400);
+  CHECK(narrower.fov[1].angleLeft == doctest::Approx(narrow.angleLeft));
+  // Teardown: the parked host chain goes with the host session, which destroys
+  // its swapchains; no xrDestroySwapchain reaches the host for it (the Meta
+  // Horizon PC runtime called through null there when Underdogs quit).
+  const auto destroys = ventureMockXrStats().swapchain_destroys;
+  REQUIRE(g::xrDestroySwapchain(eyes) == XR_SUCCESS);
+  CHECK(ventureMockXrStats().live_swapchains == 1);
+  REQUIRE(g::xrRequestExitSession(session) == XR_SUCCESS);
+  while (g::xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  REQUIRE(g::xrEndSession(session) == XR_SUCCESS);
+  REQUIRE(g::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(ventureMockXrStats().swapchain_destroys == destroys);
+  CHECK(ventureMockXrStats().live_swapchains == 0);
+  CHECK(ventureMockXrStats().live_images == 0);
+  REQUIRE(g::xrDestroyInstance(instance) == XR_SUCCESS);
+}
+
 TEST_CASE("XR hosts reporting zero limits get Quest values and unclamped chains") {
+  venture::test::ZeroCopySetting copies("0");  // the copy path
   // SteamVR 2.18 with a Quest over Link reports a 0x0 swapchain maximum, no layers and
   // no tracking; Batman's eye chain once shrank to 1x1 and the headset went black.
   namespace g = venture::hle::openxr::guest;

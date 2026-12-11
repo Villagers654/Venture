@@ -28,12 +28,27 @@ assert actual == files | {"release-files.json"}
 # jlink links legal notices on POSIX; the shipped layout must contain no links.
 assert not any(p.is_symlink() for p in layout.rglob("*"))
 assert "java/jdk/legal/java.logging/LICENSE" in files or os.name == "nt"
-expected = {"venture.exe", "venture-runtime.exe", "libEGL.dll", "libGLESv2.dll", "WebView2Loader.dll"} if os.name == "nt" else {"venture", "venture-runtime", "libEGL.so", "libGLESv2.so"}
+expected = {"venture.exe", "venture-runtime.exe", "libEGL.dll", "libGLESv2.dll"} if os.name == "nt" else {"venture", "venture-runtime", "libEGL.so", "libGLESv2.so"}
 expected |= {"venture-framework.jar", "venture-java-bridge.jar", "LICENSE", "release-files.json"}
-expected |= {"avutil-60.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dll"} if os.name == "nt" else {
-    "libavutil.so.60", "libavcodec.so.62", "libavformat.so.62", "libswscale.so.9", "libsqlite3.so.0"}
+expected |= {"avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dll"} if os.name == "nt" else {
+    "libavutil.so.60", "libswresample.so.6", "libavcodec.so.62", "libavformat.so.62", "libswscale.so.9", "libsqlite3.so.0"}
+# Android 2D apps' framework ships where the build made it (x86_64 hosts).
+layoutlib = (layout_parent / "bin/venture-framework-2d.jar").is_file()
+if layoutlib:
+    expected |= {"venture-framework-2d.jar", "layoutlib.json", "android-2d-index.txt"}
 assert {p for p in actual if "/" not in p} == expected
 directories = {"java", "licenses"}
+if layoutlib:
+    # layoutlib is its own release file, downloaded the first time a 2D app needs it.
+    component = json.loads((layout / "layoutlib.json").read_text())
+    archive = layout.parent / component["url"].rsplit("/", 1)[1]
+    assert component["url"] == f"{release.RELEASES}/{release.release_tag()}/{archive.name}"
+    assert component["size"] == archive.stat().st_size
+    assert component["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+    with zipfile.ZipFile(archive) as packed:
+        names = set(packed.namelist())
+    assert {"layoutlib/layoutlib.jar", "layoutlib/framework-res.apk", "layoutlib/build.prop", "layoutlib/LICENSE"} <= names
+    assert any(p.startswith("layoutlib/licenses/") for p in names)
 assert {p.split("/")[0] for p in actual if "/" in p} == directories
 assert not any(Path(p).suffix in (".pdb", ".cpp", ".py", ".h", ".a", ".lib") for p in files)
 assert not any("mock" in p.lower() or "test" in p.lower() for p in files if not p.startswith("java/jdk/legal/"))
@@ -61,8 +76,10 @@ assert (layout / "licenses/ffmpeg/LGPL-2.1.txt").read_bytes() == (ROOT / "LICENS
 media_recipe=json.loads((layout / "licenses/ffmpeg/venture-ffmpeg.json").read_text())
 from tools.ffmpeg.build_ffmpeg import COMPONENTS
 assert set(media_recipe["components"]) == COMPONENTS
-assert hashlib.sha256((layout / "licenses/ffmpeg/ffmpeg-8.1.3.tar.xz").read_bytes()).hexdigest() == media_recipe["recipe"]["sha256"]
-assert (layout / "licenses/ffmpeg/ffmpeg-8.1.3.tar.xz.asc").is_file()
+# The source is a release asset (licenses/ffmpeg/SOURCE.txt names it and its hash).
+assert not (layout / "licenses/ffmpeg/ffmpeg-8.1.3.tar.xz").exists()
+source_note = (layout / "licenses/ffmpeg/SOURCE.txt").read_text()
+assert media_recipe["recipe"]["sha256"] in source_note and "Venture-source-ffmpeg-8.1.3.tar.xz" in source_note
 assert (layout / "licenses/venture/0BSD.txt").read_bytes() == (ROOT / "LICENSES/0BSD.txt").read_bytes()
 assert (layout / "licenses/xbyak/COPYRIGHT").read_bytes() == (ROOT / "src/jit/xbyak/COPYRIGHT").read_bytes()
 for component in ("fmt", "mcl", "robin_map"):

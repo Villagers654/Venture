@@ -205,12 +205,18 @@ Image::Image(const std::filesystem::path& file, std::string guest_path, const Pl
     for (const auto& ph : headers) if (ph.type == pt_load && ph.memsz) {
       const auto start = align_down(load_bias + ph.vaddr, 4096);
       const auto size = align_up(load_bias + ph.vaddr + ph.memsz, 4096) - start;
-      // Preserve guest execute permission for ifuncs while relocation writes remain possible.
-      if (AddressSpace::get().protect(start, size, kProtRead | kProtWrite | ((ph.flags & 1) ? kProtExec : 0))) throw std::bad_alloc();
+      // The segment's bytes arrive before its execute permission: code
+      // translated from an executable range while the file was still being
+      // read in (another thread installing remembered JIT hints at this
+      // library's usual address) was zeros, and ran as undefined instructions
+      // although the bytes were right by then (Skybox VR, #198).
+      if (AddressSpace::get().protect(start, size, kProtRead | kProtWrite)) throw std::bad_alloc();
       label_memory(start, size, path_, align_down(ph.offset, 4096));
       input.seekg(static_cast<std::streamoff>(ph.offset));
       if (ph.filesz && !input.read(g2h<char>(load_bias + ph.vaddr), static_cast<std::streamsize>(ph.filesz))) throw std::runtime_error("truncated ELF PT_LOAD");
       if (ph.memsz > ph.filesz) std::memset(g2h(load_bias + ph.vaddr + ph.filesz), 0, ph.memsz - ph.filesz);
+      // Preserve guest execute permission for ifuncs while relocation writes remain possible.
+      if ((ph.flags & 1) && AddressSpace::get().protect(start, size, kProtRead | kProtWrite | kProtExec)) throw std::bad_alloc();
     }
     phnum = header.phnum;
     for (const auto& ph : headers) {

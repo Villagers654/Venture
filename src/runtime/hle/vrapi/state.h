@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 namespace venture::hle::vrapi {
 using namespace abi;
@@ -22,6 +23,11 @@ struct Ring {
   ImageDesc desc;
   std::vector<std::uint32_t> textures;
   std::vector<bool> owned;
+  // The application's own texture in that slot (XrImages::adopt_texture).
+  std::vector<bool> adopted;
+  // An application texture whose format no host image takes (RGB565: Easter Rising): its slot
+  // keeps the ring's own RGBA8 texture, which each frame takes a converting blit of it. 0: none.
+  std::vector<std::uint32_t> converted;
   // Four host chains per slot: one per displayed row order (XrImages
   // bottom_up), and the same again sampled by drawn layers (drawn_layers.h).
   // Each is created when first used.
@@ -45,6 +51,15 @@ struct Input {
   XrAction grip_action{}, aim_action{}, trigger{}, squeeze{}, stick{}, a{}, b{}, click{}, menu{},
       haptic{};
   XrAction touch_trigger{}, touch_stick{}, touch_a{}, touch_b{}, touch_rest{};
+  // The player's buttons for the stick's directions (controls::push_stick).
+  XrAction stick_up{}, stick_down{}, stick_left{}, stick_right{};
+  // Without XR_EXT_dpad_binding: the pad and its press, split into halves here.
+  XrAction pad{}, pad_press{};
+  // Each hand's host profile (its offset and halves), refreshed when the host
+  // reports a change; the grip and aim spaces carry that controller's offset.
+  XrPath profiles[2]{};
+  std::string profile_names[2];
+  bool profiles_stale = true;
   XrHandTrackerEXT trackers[2]{};
   bool hands_supported = false;
 };
@@ -74,6 +89,14 @@ struct State {
   std::int64_t input_frame_index = -1; // Latest frame whose prediction sampled input.
   bool prediction_input_sampled = false; // One legacy input sample until the next actual wait.
   std::uint32_t recenter_count = 0;
+  // vrapi_SetRemoteEmulation: a Gear VR-era app's controller also acts as the
+  // headset's touchpad and back button (on until the app turns it off).
+  bool remote_emulation = true;
+  // The app read a controller's state itself (vrapi_GetCurrentInputState): it
+  // has their trigger, and remote emulation taps only for A and stick clicks.
+  bool app_reads_controllers = false;
+  // A Gear VR era app's one controller: the hand (0 left, 1 right) last pressed with.
+  int gear_hand = 1;
   std::map<TextureSwapChain *, std::unique_ptr<Ring>> rings;
   std::map<std::int32_t, std::int32_t> properties;
   std::map<std::int32_t, float> float_properties;
@@ -83,6 +106,14 @@ struct State {
 };
 State &state();
 bool valid(Mobile *);
+// An app built for VrApi before 1.16, when Quest support came, knew only Gear VR
+// and Go: square eye buffers and one field of view for both axes. Such apps
+// derive their projection from that (Annie Amber, Smash Hit). State lock held.
+bool gear_vr_era();
+// The hand behind VrApi controller id 1 or 2: for a Gear VR era app, whose one
+// controller follows the hand last pressed with (state().gear_hand), always that
+// hand, except for remote emulation's own reads, which see both hands.
+int controller_hand(std::uint32_t id);
 std::int32_t result(XrResult, const char *operation);
 void failure(const char *, std::int32_t);
 XrResult pump_events();
@@ -107,4 +138,6 @@ XrPosef pose(Pose);
 Tracking tracking_at(XrTime, XrSpace target);
 XrResult destroy_host_chains();
 XrResult set_app_space(XrPosef);
+// Set while Venture itself reads controller state, which is not the app's read.
+inline thread_local bool internal_input_read = false;
 } // namespace venture::hle::vrapi

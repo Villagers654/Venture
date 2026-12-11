@@ -61,10 +61,19 @@ XrResult guest_vulkan_extensions(XrInstance instance, XrSystemId system, bool de
   auto result = vulkan_extension_requirements(instance, system, device, names);
   if (XR_FAILED(result)) return result;
   std::string guest;
-  for (const auto& name : names) {
-    if (!translatable(name)) continue;
+  auto add = [&](std::string_view name) {
+    if (!translatable(name)) return;
     if (!guest.empty()) guest += ' ';
     guest += name;
+  };
+  for (const auto& name : names) add(name);
+  // A Quest's runtime always names extensions; an empty list (every host name
+  // is host-only, or the host needs none) is valid but Meta Spatial SDK splits
+  // it into one empty name and fails "missing extensions". Name what Quest's
+  // runtime asks for, which the game can enable here anyway.
+  if (guest.empty()) {
+    if (device) add("VK_KHR_external_memory");
+    else add("VK_KHR_get_physical_device_properties2");
   }
   *count = static_cast<std::uint32_t>(guest.size() + 1);
   if (!capacity) return XR_SUCCESS;

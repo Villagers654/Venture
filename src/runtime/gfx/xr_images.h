@@ -36,6 +36,8 @@ struct XrImageDescription {
   // Destination mip_count may select only its base or a prefix of its levels.
   // Export subresources only; no guest-visible aggregate texture is needed.
   bool external_subresources = false;
+  // The external source's GL target when not implied by layers (GL_TEXTURE_CUBE_MAP: layers are its faces).
+  std::uint32_t source_target = 0;
   // Size of the destination images when smaller than the source (zero: the
   // same). The handoff blit scales the base level with linear filtering.
   std::uint32_t target_width = 0, target_height = 0;
@@ -89,5 +91,23 @@ class XrImageBridge {
   XrImageBridge();
   struct Impl;
   std::unique_ptr<Impl> impl_;
+};
+// Everything submitted to the shared queue so far, ANGLE's and the bridges'
+// work included: an empty submission whose fence signals once all of it has
+// completed (a fence's scope covers all earlier submissions on its queue).
+class QueueMarker {
+ public:
+  // Takes the shared queue's locks for the submission; throws on failure.
+  static std::shared_ptr<QueueMarker> submit();
+  ~QueueMarker();
+  // Blocks without any queue lock until the marked work has completed.
+  void wait();
+  QueueMarker(const QueueMarker&) = delete;
+  QueueMarker& operator=(const QueueMarker&) = delete;
+
+ private:
+  explicit QueueMarker(VkFence fence) : fence_(fence) {}
+  VkFence fence_;
+  bool waited_ = false;
 };
 }  // namespace venture::gfx

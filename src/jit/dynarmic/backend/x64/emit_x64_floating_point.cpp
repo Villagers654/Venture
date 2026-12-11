@@ -1154,20 +1154,6 @@ static void EmitFPRecipStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     if constexpr (fsize != 16) {
-        if (code.HasHostFeature(HostFeature::FMA) && ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
-            Xbyak::Label end, fallback;
-
-            const Xbyak::Xmm operand1 = ctx.reg_alloc.UseXmm(code, args[0]);
-            const Xbyak::Xmm operand2 = ctx.reg_alloc.UseXmm(code, args[1]);
-            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
-
-            code.movaps(result, code.Const(xword, FP::FPValue<FPT, false, 0, 2>()));
-            FCODE(vfnmadd231s)(result, operand1, operand2);
-
-            ctx.reg_alloc.DefineValue(code, inst, result);
-            return;
-        }
-
         if (code.HasHostFeature(HostFeature::FMA)) {
             SharedLabel end = ctx.GenSharedLabel(), fallback = ctx.GenSharedLabel();
 
@@ -1352,9 +1338,27 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
         const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(code, args[0]);
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
         const Xbyak::Xmm value = ctx.reg_alloc.ScratchXmm(code);
-        [[maybe_unused]] const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr(code).cvt32();
+        const Xbyak::Reg64 bits = ctx.reg_alloc.ScratchGpr(code);
+        [[maybe_unused]] const Xbyak::Reg32 tmp = bits.cvt32();
 
         SharedLabel bad_values = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+
+        // Detect NaNs, negatives, zeros, denormals and infinities by their bits:
+        // sign and biased exponent from 1 to the largest finite. A ucomis of the
+        // rounded value raised MXCSR.IE for an infinity (the rounding bit makes
+        // it a signalling NaN), and the guest saw IOC.
+        if constexpr (fsize == 32) {
+            code.movd(tmp, operand);
+            code.shr(tmp, 23);
+            code.dec(tmp);
+            code.cmp(tmp, 0xFD);
+        } else {
+            code.movq(bits, operand);
+            code.shr(bits, 52);
+            code.dec(bits);
+            code.cmp(bits, 0x7FD);
+        }
+        code.ja(*bad_values, code.T_NEAR);
 
         code.movaps(value, operand);
 
@@ -1362,13 +1366,15 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
         code.pand(value, xmm0);
         code.por(value, code.Const(xword, fsize == 32 ? 0x00008000 : 0x0000'1000'0000'0000));
 
-        // Detect NaNs, negatives, zeros, denormals and infinities
-        FCODE(ucomis)(value, code.Const(xword, FPT(1) << FP::FPInfo<FPT>::explicit_mantissa_width));
-        code.jna(*bad_values, code.T_NEAR);
-
+        // Round-to-nearest, and no flags reach the guest (as in the vector form).
+        code.lea(rsp, ptr[rsp - 8]);
+        code.stmxcsr(dword[rsp]);
+        code.ldmxcsr(code.Const(xword, 0x1F80, 0));
         FCODE(sqrts)(value, value);
         ICODE(mov)(result, code.Const(xword, FP::FPValue<FPT, false, 0, 1>()));
         FCODE(divs)(result, value);
+        code.ldmxcsr(dword[rsp]);
+        code.lea(rsp, ptr[rsp + 8]);
 
         ICODE(padd)(result, code.Const(xword, fsize == 32 ? 0x00004000 : 0x0000'0800'0000'0000));
         code.pand(result, xmm0);
@@ -1507,19 +1513,6 @@ static void EmitFPRSqrtStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     if constexpr (fsize != 16) {
-        if (code.HasHostFeature(HostFeature::FMA | HostFeature::AVX) && ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
-            const Xbyak::Xmm operand1 = ctx.reg_alloc.UseXmm(code, args[0]);
-            const Xbyak::Xmm operand2 = ctx.reg_alloc.UseXmm(code, args[1]);
-            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
-
-            code.vmovaps(result, code.Const(xword, FP::FPValue<FPT, false, 0, 3>()));
-            FCODE(vfnmadd231s)(result, operand1, operand2);
-            FCODE(vmuls)(result, result, code.Const(xword, FP::FPValue<FPT, false, -1, 1>()));
-
-            ctx.reg_alloc.DefineValue(code, inst, result);
-            return;
-        }
-
         if (code.HasHostFeature(HostFeature::FMA | HostFeature::AVX)) {
             SharedLabel end = ctx.GenSharedLabel(), fallback = ctx.GenSharedLabel();
 

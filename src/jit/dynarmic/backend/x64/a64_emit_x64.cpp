@@ -303,7 +303,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     if (conf.fast_dispatch_census)
         census_shadow.emplace((size_t(1) << 18) * sizeof(u64) + (size_t(1) << 16) * sizeof(u64), true);
     if (conf.dispatch_site_cache && conf.HasOptimization(OptimizationFlag::FastDispatch) && !conf.fast_dispatch_census)
-        dispatch_sites.emplace(dispatch_site_count * sizeof(FastDispatchEntry), false);
+        dispatch_sites.emplace(dispatch_site_count * sizeof(FastDispatchEntry), true);
     host_return_stack = UsesHostReturnStack(conf);
     GenMemory128Accessors();
 #ifdef _WIN32
@@ -895,7 +895,10 @@ void A64EmitX64::ClearCache() {
     block_ranges.ClearCache();
     ClearFastDispatchTable();
     next_dispatch_site = 0;
-    ResetDispatchSites();
+    if (dispatch_sites && initialized_dispatch_sites) {
+        dispatch_sites->Reset();
+        initialized_dispatch_sites = 0;
+    }
     fastmem_patch_info.clear();
     unlinked_exits.clear();
 }
@@ -953,6 +956,7 @@ bool A64EmitX64::NZCVDeadAt(u64 pc, size_t& budget, size_t depth, std::vector<bo
         const auto word = conf.callbacks->MemoryReadCode(pc);
         if (!word)
             return false;
+        code_reads.emplace_back(pc, *word);
         const u32 i = *word;
         switch (ClassifyNZCV(i)) {
         case NZCVUse::Overwrite:
@@ -1080,11 +1084,22 @@ void A64EmitX64::EmitExitNZCV() {
     code.mov(dword[code.ABI_JIT_PTR + offsetof(A64JitState, cpsr_nzcv)], eax);
 }
 
+size_t A64EmitX64::AllocDispatchSite() {
+    const size_t index = next_dispatch_site++ & (dispatch_site_count - 1);
+    if (index >= initialized_dispatch_sites) {
+        dispatch_sites->data()[index] = FastDispatchEntry{~u64(0), terminal_handler_site_miss};
+        initialized_dispatch_sites = index + 1;
+    }
+    return index;
+}
+
 void A64EmitX64::ResetDispatchSites() {
     // An empty slot's ~0 tag matches only a branch to PC ~0, which its handler
-    // dispatches without caching.
-    if (dispatch_sites)
-        std::fill_n(dispatch_sites->data(), dispatch_site_count, FastDispatchEntry{~u64(0), terminal_handler_site_miss});
+    // dispatches without caching. Only touch slots already allocated so unused
+    // OS pages stay uncommitted.
+    if (dispatch_sites && initialized_dispatch_sites)
+        std::fill_n(dispatch_sites->data(), initialized_dispatch_sites,
+                    FastDispatchEntry{~u64(0), terminal_handler_site_miss});
 }
 
 void A64EmitX64::ClearFastDispatchTable() {
@@ -1427,7 +1442,7 @@ void A64EmitX64::EmitSiteDispatch() {
         code.cmp(dword[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)], 0);
         code.jne(code.GetForceReturnFromRunCodeAddress());
     }
-    FastDispatchEntry* const slot = dispatch_sites->data() + (next_dispatch_site++ & (dispatch_site_count - 1));
+    FastDispatchEntry* const slot = dispatch_sites->data() + AllocDispatchSite();
     code.mov(rax, qword[code.ABI_JIT_PTR + offsetof(A64JitState, pc)]);
     code.mov(r8, u64(slot));
     code.cmp(rax, qword[r8 + offsetof(FastDispatchEntry, location_descriptor)]);

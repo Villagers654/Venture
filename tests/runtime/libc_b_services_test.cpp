@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <thread>
 using namespace venture;
 using namespace venture::hle::libc;
@@ -32,6 +33,9 @@ TEST_CASE(
   REQUIRE(view > 0);
   auto readonly = call("mmap", {0, 8192, 1, 1, static_cast<std::uint64_t>(fd), 4096});
   REQUIRE(readonly > 0);
+  // Guest addresses even where the host OS places mappings higher (Linux arm64).
+  CHECK(static_cast<std::uint64_t>(view) < (1ull << 47));
+  CHECK(static_cast<std::uint64_t>(readonly) < (1ull << 47));
   CHECK(*g2h<std::uint32_t>(view) == original);
   *g2h<std::uint32_t>(view) = changed;
   CHECK(*g2h<std::uint32_t>(readonly) == changed);
@@ -63,6 +67,34 @@ TEST_CASE(
   CHECK(call("munmap", {static_cast<GuestAddr>(readonly), 8192}) == 0);
   CHECK(call("close", {static_cast<std::uint64_t>(fd)}) == 0);
   CHECK(call("unlink", {h2g(path.c_str())}) == 0);
+}
+
+// Mod loaders and allocators (Scotland2 for Beat Saber) query and set these
+// options at startup; a Quest kernel accepts them, so EINVAL is a divergence.
+TEST_CASE("libc B: prctl accepts the THP and anonymous VMA name options a Quest kernel supports") {
+  Thread thread;
+  constexpr std::uint64_t set_thp = 41, get_thp = 42, set_vma = 0x53564d41;
+  CHECK(call("prctl", {get_thp, 0, 0, 0, 0}) == 0);
+  CHECK(call("prctl", {set_thp, 1, 0, 0, 0}) == 0);
+  CHECK(call("prctl", {get_thp, 0, 0, 0, 0}) == 1);
+  CHECK(call("prctl", {set_thp, 0, 0, 0, 0}) == 0);
+  CHECK(call("prctl", {get_thp, 0, 0, 0, 0}) == 0);
+  CHECK(call("prctl", {set_thp, 1, 1, 0, 0}) == -1);
+  CHECK(*thread.thread.errno_location() == err::einval);
+  CHECK(call("prctl", {get_thp, 1, 0, 0, 0}) == -1);
+
+  const char name[] = "scudo:primary";
+  CHECK(call("prctl", {set_vma, 0, 0x7000, 8192, h2g(name)}) == 0);
+  CHECK(call("prctl", {set_vma, 0, 0x7000, 8192, 0}) == 0); // clears
+  CHECK(call("prctl", {set_vma, 0, 0x7001, 8192, h2g(name)}) == -1); // unaligned start
+  CHECK(*thread.thread.errno_location() == err::einval);
+  CHECK(call("prctl", {set_vma, 1, 0x7000, 8192, h2g(name)}) == -1); // unknown sub-option
+  const char bracket[] = "[heap]";
+  CHECK(call("prctl", {set_vma, 0, 0x7000, 8192, h2g(bracket)}) == -1);
+  const std::string longest(79, 'a'), too_long(80, 'a');
+  CHECK(call("prctl", {set_vma, 0, 0x7000, 8192, h2g(longest.c_str())}) == 0);
+  CHECK(call("prctl", {set_vma, 0, 0x7000, 8192, h2g(too_long.c_str())}) == -1);
+  CHECK(call("prctl", {12345, 0, 0, 0, 0}) == -1); // still unsupported
 }
 
 TEST_CASE("libc B: guest stat and dirent layouts") {
@@ -486,6 +518,11 @@ TEST_CASE("libc B: syscall numbers and Linux errno convention") {
   CHECK(call("getpid") == call("syscall", {172}));
   CHECK(call("getppid") == 1);
   for (const char* name : {"getuid", "geteuid", "getgid", "getegid"}) CHECK(call(name) == 10125);
+  // getlogin_r (libsmb2 calls it): the app user, ERANGE when the buffer is short.
+  char login[16]{};
+  CHECK(call("getlogin_r", {h2g(login), sizeof(login)}) == 0);
+  CHECK(std::string(login) == "u0_a125");
+  CHECK(call("getlogin_r", {h2g(login), 4}) == err::erange);
 }
 TEST_CASE("libc B: guest setjmp register layout and longjmp writeback") {
   Thread thread;
@@ -660,6 +697,31 @@ TEST_CASE("libc B: memfd seals positional I/O and UTF-8 streams") {
   CHECK(fd_pread(fd, bytes, 4, 0) == 4);
   CHECK(std::string(bytes, 4) == "abcd");
   FdTable::get().close(fd);
+  // A shared mapping (liblinkernsbypass patches a library copy through one):
+  // the bytes move to a host file, and descriptor I/O, the mapping, size and
+  // seals stay one object. The file is in the host cache and goes on close.
+  fd = call("memfd_create", {h2g("shared"), 2});
+  REQUIRE(fd >= 0);
+  const auto u = static_cast<std::uint64_t>(fd);
+  CHECK(fd_write(fd, "abcd", 4) == 4);
+  REQUIRE(call("ftruncate", {u, 8192}) == 0);
+  auto view = call("mmap", {0, 8192, 3, 1, u, 0});
+  REQUIRE(view > 0);
+  CHECK(std::string(g2h<char>(view), 4) == "abcd");
+  std::memcpy(g2h<char>(view) + 4096, "efgh", 4);
+  CHECK(fd_pread(fd, bytes, 4, 4096) == 4);
+  CHECK(std::string(bytes, 4) == "efgh");
+  CHECK(fd_pwrite(fd, "ijkl", 4, 0) == 4);
+  CHECK(std::string(g2h<char>(view), 4) == "ijkl");
+  CHECK(fd_seek(fd, 0, 2) == 8192);
+  CHECK(fd_fcntl(fd, 1033, 2 | 4) == 0);
+  CHECK(call("ftruncate", {u, 4096}) == -1);
+  CHECK(fd_pwrite(fd, "m", 1, 8192) == -err::eperm);
+  const auto memfd_dir = process_config().cache_dir / "memfd";
+  CHECK(std::distance(std::filesystem::directory_iterator(memfd_dir), {}) == 1);
+  CHECK(call("munmap", {static_cast<GuestAddr>(view), 8192}) == 0);
+  FdTable::get().close(fd);
+  CHECK(std::filesystem::is_empty(memfd_dir));
   char buffer[32]{};
   auto file = call("fmemopen", {h2g(buffer), 32, h2g("w+")});
   REQUIRE(file);

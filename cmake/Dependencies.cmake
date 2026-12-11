@@ -60,6 +60,11 @@ set(CURL_DISABLE_LDAPS ON CACHE BOOL "" FORCE)
 if(WIN32)
   set(CURL_USE_SCHANNEL ON CACHE BOOL "" FORCE)
   set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
+elseif(ANDROID)
+  # The NDK exposes no TLS library. HTTPS on Android goes through the device's
+  # own stack (docs/design/native-headsets.md); libcurl serves URL handling.
+  set(CURL_ENABLE_SSL OFF CACHE BOOL "" FORCE)
+  set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
 else()
   set(CURL_USE_OPENSSL ON CACHE BOOL "" FORCE)
 endif()
@@ -77,12 +82,65 @@ set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 set(SDL_TESTS OFF CACHE BOOL "" FORCE)
 set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
-# Wayland only on Linux: no X11 video backend (Xlib, xcb, XCursor, XInput,
-# XRandR...) is compiled in or loaded at run time. No libdecor either: its
-# cairo/GTK plugins load libX11 and libxcb; the launcher draws its own
-# window chrome instead (launcher/ui/chrome.h).
-set(SDL_X11 OFF CACHE BOOL "" FORCE)
+# Only what Venture calls: no SDL GPU API (nor the renderer built on it), camera,
+# haptic devices (gamepad rumble is the joystick's), power status, OpenVR
+# overlay or offscreen video, or disk audio. Virtual joysticks stay (the
+# runtime's gamepads use them); KMS video is for consoles without a desktop. On
+# Windows the launcher's renderer is Direct3D 11, then Direct3D 12, then
+# software; Direct3D 9, OpenGL and the Vulkan renderer never come first there
+# (SDL's Vulkan window support stays for the mirror).
+foreach(option GPU RENDER_GPU CAMERA DUMMYCAMERA HAPTIC POWER OPENVR OFFSCREEN DISKAUDIO KMSDRM)
+  set(SDL_${option} OFF CACHE BOOL "" FORCE)
+endforeach()
+if(WIN32)
+  foreach(option RENDER_D3D OPENGL OPENGLES RENDER_VULKAN)
+    set(SDL_${option} OFF CACHE BOOL "" FORCE)
+  endforeach()
+endif()
+# Wayland on Linux, with one exception: inside gamescope (SteamOS's game mode,
+# the Steam Frame) the launcher's window goes on gamescope's Xwayland, because
+# gamescope closes an app's windows (SteamVR's close on its panel) only by
+# WM_DELETE_WINDOW to X11 windows (launcher/window_style.h). SDL's X11 backend
+# is therefore compiled in, loading libX11 and libXext at run time and only when
+# that driver is asked for; everything else asks for Wayland by name. Its
+# optional extensions (XCursor, XInput2, XRandR, XFixes...) stay out: their
+# headers are not in the build's baseline. No libdecor either: its cairo/GTK
+# plugins load libX11 and libxcb on every Wayland desktop; the launcher draws
+# its own window chrome instead (launcher/ui/chrome.h).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(SDL_X11 ON CACHE BOOL "" FORCE)
+else()
+  set(SDL_X11 OFF CACHE BOOL "" FORCE)
+endif()
+set(SDL_X11_SHARED ON CACHE BOOL "" FORCE)
+foreach(extension XCURSOR XDBE XINPUT XFIXES XRANDR XSCRNSAVER XSHAPE XSYNC)
+  set(SDL_X11_${extension} OFF CACHE BOOL "" FORCE)
+endforeach()
 set(SDL_WAYLAND_LIBDECOR OFF CACHE BOOL "" FORCE)
+# SDL loads its desktop libraries at run time by the name it derives from the
+# library it finds: the symlink chain lib<x>.so -> lib<x>.so.N -> lib<x>.so.N.M.
+# A sysroot unpacked on Windows (cmake/toolchains/linux-arm64.cmake) holds
+# copies instead of links, so SDL would ask for the development name
+# lib<x>.so, which only -dev packages install: the Frame's launcher found no
+# Wayland. Point SDL at each library's runtime name (lib<x>.so.N) instead.
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSROOT)
+  set(triple "${CMAKE_LIBRARY_ARCHITECTURE}")
+  if(NOT triple AND VENTURE_LINUX_ARM64_TRIPLE)
+    set(triple "${VENTURE_LINUX_ARM64_TRIPLE}")
+  endif()
+  foreach(library asound drm gbm pulse udev wayland-client wayland-cursor wayland-egl xkbcommon pipewire-0.3 usb-1.0 X11 Xext
+                  dbus-1)
+    string(TOUPPER "${library}" variable)
+    string(REPLACE "-" "_" variable "${variable}")
+    file(GLOB candidates "${CMAKE_SYSROOT}/usr/lib/${triple}/lib${library}.so.[0-9]"
+                         "${CMAKE_SYSROOT}/usr/lib/${triple}/lib${library}.so.[0-9][0-9]"
+                         "${CMAKE_SYSROOT}/lib/${triple}/lib${library}.so.[0-9]")
+    if(candidates)
+      list(GET candidates 0 runtime_name)
+      set(${variable}_LIB "${runtime_name}" CACHE FILEPATH "" FORCE)
+    endif()
+  endforeach()
+endif()
 FetchContent_Declare(SDL3
   URL https://github.com/libsdl-org/SDL/archive/7f3ae3d57459e59943a4ecfefc8f6277ec6bf540.tar.gz # release-3.2.28
   URL_HASH SHA256=7a8347c770b90b33daac2352858ca03f9c9a2ccc8ce711054870361d1a6b32e5
@@ -120,20 +178,16 @@ if(VENTURE_BUILD_LAUNCHER)
     URL_HASH SHA256=e3a6189054f81e06a5fbadb0d5c5a4678018c6df6d37e17bd99a86f66c650a97
     SYSTEM EXCLUDE_FROM_ALL)
   FetchContent_MakeAvailable(webp)
-  if(WIN32)
-    FetchContent_Declare(webview2
-      URL https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3537.50/microsoft.web.webview2.1.0.3537.50.nupkg
-      URL_HASH SHA256=5ea526bbd728adda0da4d31219267e96460494a427e4894c4e09d9f320f4b9aa
-      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-    FetchContent_MakeAvailable(webview2)
-  endif()
 endif()
 
 # Shared by package assets and the libz HLE. Static, pinned upstream release.
 if(NOT TARGET zlibstatic)
   set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
   FetchContent_Declare(zlib
-    URL https://zlib.net/fossils/zlib-1.3.1.tar.gz
+    # zlib.net sometimes serves something else under this name; the author's GitHub
+    # release carries the same file.
+    URL https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+        https://zlib.net/fossils/zlib-1.3.1.tar.gz
     URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
     SYSTEM)
   FetchContent_MakeAvailable(zlib)
@@ -187,7 +241,7 @@ if(VENTURE_BUILD_RUNTIME)
   # (boost/icl/impl_config.hpp) consistently inside both Dynarmic frontends.
   target_compile_definitions(dynarmic PRIVATE ICL_USE_BOOST_MOVE_IMPLEMENTATION)
   # Pinned fmt predates libc++ removing the transitive malloc declaration.
-  target_compile_options(fmt PUBLIC "SHELL:-include stdlib.h")
+  target_compile_options(fmt PUBLIC "$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include stdlib.h>")
 endif()
 
 # miniz reads APKs and ZIP archives: the runtime's APK loader and the
@@ -246,7 +300,8 @@ endif()
 # DejaVu Sans for the bundled headless JRE (java/jdk/lib/fonts with a static
 # tools/dex/fontconfig.properties) and the launcher's fallback font, so text
 # renders without fontconfig or installed fonts. Files only, no build.
-if(NOT WIN32)
+# Android has its own system fonts and no bundled JRE.
+if(NOT WIN32 AND NOT ANDROID)
   FetchContent_Declare(dejavu_fonts
     URL https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2
     URL_HASH SHA256=fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7

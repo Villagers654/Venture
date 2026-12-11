@@ -69,6 +69,24 @@ TEST_CASE("debug report: known causes, most specific first") {
   auto reset = diagnose("kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n");
   REQUIRE(reset);
   CHECK(reset->cause.find("reset the GPU") != std::string::npos);
+  // GPU breadcrumbs: the cause quotes the verdict; one inside Venture's own pass is Venture's to fix, even with
+  // the reset Windows logs for every device loss.
+  constexpr std::string_view venture_verdict =
+      "W [vulkan-fault] GPU fault verdict: the GPU stopped inside Venture's ASTC 8x8 texture decode of a 2048x2048 "
+      "linear image (mip 0 at 2048x2048, layer 0) (submission 135, command buffer 1 of 2 (0x1234))\n";
+  auto pass = diagnose(std::string(venture_verdict) + "E [vulkan-fault] Native Vulkan device lost on guest tid 7\n"
+                       "Display 4101: Display driver amdkmdag stopped responding and has successfully recovered.\n");
+  REQUIRE(pass);
+  CHECK(pass->cause.find("Venture's own GPU work") != std::string::npos);
+  CHECK(pass->cause.find("The GPU stopped inside Venture's ASTC 8x8 texture decode of a 2048x2048 linear image") !=
+        std::string::npos);
+  CHECK(pass->advice.find("Send this report") != std::string::npos);
+  auto game = diagnose("W [vulkan-fault] GPU fault verdict: the GPU stopped in the game's commands (it holds no "
+                       "Venture pass) (submission 9, command buffer 1 of 1 (0x10))\n"
+                       "E [vulkan-fault] Native Vulkan device lost on guest tid 7\n");
+  REQUIRE(game);
+  CHECK(game->cause.find("The game lost the graphics device. The GPU stopped in the game's commands") !=
+        std::string::npos);
   auto trap = diagnose("E [hle] unimplemented libandroid.so!AFoo\nE [libc] Fatal signal 11\n");
   REQUIRE(trap);
   CHECK(trap->cause.find("Android function") != std::string::npos);
@@ -90,12 +108,44 @@ TEST_CASE("debug report: known causes, most specific first") {
                               "Callback\n");
   REQUIRE(main_thread);
   CHECK(main_thread->cause.find("uncaught Java exception") != std::string::npos);
+  // Another game thread's exception that ended the app (RDR's Play Games shortcuts thread).
+  auto other_thread = diagnose("E [runtime] The game stopped on an uncaught exception on its initialize-shortcuts "
+                               "thread: java.lang.NoClassDefFoundError: android/content/pm/ShortcutManager\n");
+  REQUIRE(other_thread);
+  CHECK(other_thread->cause.find("uncaught Java exception") != std::string::npos);
   // UE4 and Unity probe for optional patch OBBs at every start: the probe alone
   // names no cause (Pinball FX VR quit for another reason and was told to reinstall).
   CHECK_FALSE(diagnose("W [vfs] Missing expansion file: the game looked for patch.com.example.obb, which this "
                        "install does not have\nI [Process] Application requested process exit 0\n").has_value());
   CHECK(diagnose("The Venture launcher needs a Wayland session, and no Wayland display was reachable")->cause.find(
             "Wayland") != std::string::npos);
+  // A report: three starts in SteamOS's game mode failed, then one from the desktop
+  // ran the game; its report blamed the missing Wayland session.
+  const std::string failed_start =
+      "331.249 31904 I [launcher] Venture native launcher starting.\n"
+      "331.265 31904 E [launcher] Startup failed: The Venture launcher needs a Wayland session, and no Wayland "
+      "display was reachable (check WAYLAND_DISPLAY and XDG_RUNTIME_DIR). (wayland not available)\n"
+      "331.265 31904 E [launcher] Exit {\"children\":[],\"launcherExitCode\":1,\"reason\":\"launcher_exception\","
+      "\"signal\":0}\n"
+      "331.265 31904 E [launcher] Launcher initialization failed. See system graphics configuration and folder "
+      "permissions.\n";
+  const std::string good_start =
+      "491.230 42784 I [launcher] Venture native launcher starting.\n"
+      "491.473 42784 I [library] Found 0 complete installations.\n"
+      "608.012 42784 I [launcher] Exit {\"children\":[],\"launcherExitCode\":0,\"reason\":\"window_close\","
+      "\"signal\":0}\n";
+  const auto recovered = without_recovered_startup_failures(failed_start + failed_start + good_start);
+  CHECK(recovered.find("Startup failed") == std::string::npos);
+  CHECK(recovered.find("launcher_exception") == std::string::npos);
+  CHECK(recovered.find("Found 0 complete installations") != std::string::npos);
+  CHECK_FALSE(diagnose(recovered).has_value());
+  // A failure after the last good start, or with no good start, still counts.
+  CHECK(diagnose(without_recovered_startup_failures(good_start + failed_start)).has_value());
+  CHECK(diagnose(without_recovered_startup_failures(failed_start)).has_value());
+  // A tail that begins inside a failed start.
+  CHECK_FALSE(diagnose(without_recovered_startup_failures(failed_start.substr(failed_start.find('\n') + 1) +
+                                                          good_start))
+                  .has_value());
   CHECK(error_line("Something FAILED here"));
   CHECK(error_line("connection timed out"));
   CHECK_FALSE(error_line("errorless profile, xidle"));
@@ -144,6 +194,20 @@ TEST_CASE("debug report: a failed run, its times, cause and next steps come firs
   CHECK(text.find("=== Likely cause ===\nThe game crashed.") != std::string::npos);
   in.close();
   fs::remove(data / "logs" / "launcher.log");
+
+  // A guest crash with no exit code logged (the process ended in Unity's crash handler)
+  // is a failed run, not "did not fail" (Trombone Champ).
+  std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
+      << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n"
+                     "  3.000 2 E [signal] guest tid 1000 signal 11 code 1 at PC 0x1000, fault 0x14c\n"
+                     "  3.010 2 E [CRASH] signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr --------\n",
+                     start);
+  file = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+  in.open(file, std::ios::binary);
+  text.assign(std::istreambuf_iterator<char>(in), {});
+  CHECK(text.find("Result: The runtime stopped unexpectedly (exit code 139).") != std::string::npos);
+  CHECK(text.find("The last run did not fail.") == std::string::npos);
+  in.close();
 
   // A run stopped from Venture is not a failure.
   std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
@@ -203,6 +267,66 @@ TEST_CASE("debug report: a failed run, its times, cause and next steps come firs
   fs::remove_all(data);
 }
 
+TEST_CASE("debug report: modules injected into the game, and the first step after a device loss") {
+  const auto data = fs::temp_directory_path() / ("venture-report-modules-" + std::to_string(current_process_id()));
+  fs::remove_all(data);
+  fs::create_directories(data / "logs");
+  const auto start = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) - std::chrono::minutes(2);
+  auto report = [&](const std::string &log) {
+    std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
+        << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n", start) << log;
+    auto file = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+    std::ifstream in(file, std::ios::binary);
+    return std::string{std::istreambuf_iterator<char>(in), {}};
+  };
+  // H3VR2 on an AMD GPU with Medal running: the device loss names Medal first.
+  const std::string medal =
+      "  2.000 1 I [modules] Injected modules: none\n"
+      "  9.000 3 I [modules] Injected module: C:\\Users\\u\\AppData\\Local\\Medal\\MedalHook_x64.dll (product "
+      "\"Medal\", company \"Medal B.V.\", version \"4.2.0.0\")\n"
+      "  9.000 3 W [modules] Injected modules: Medal\n";
+  const std::string lost =
+      "  537.696 3 E [vulkan-fault] Native Vulkan device lost on guest tid 1024; ending the app as a fatal error\n"
+      "  537.800 1 I [launch] Exit code: 1\n";
+  auto text = report(medal + lost);
+  CHECK(text.find("Result: The runtime stopped unexpectedly (exit code 1). A capture or overlay program (Medal) was "
+                  "loaded into the game. Close it fully, then try again. Last error: Native Vulkan device lost") !=
+        std::string::npos);
+  CHECK(text.find("=== Likely cause ===\nThe game lost the graphics device.") != std::string::npos);
+  CHECK(text.find("=== Next steps ===\n- A capture or overlay program (Medal) was loaded into the game. Close it "
+                  "fully, then try again.\n- Update the graphics driver") != std::string::npos);
+  CHECK(text.find("=== Injected modules ===\nAt the last check: Medal\nC:\\Users\\u\\AppData\\Local\\Medal\\"
+                  "MedalHook_x64.dll (product \"Medal\", company \"Medal B.V.\", version \"4.2.0.0\")\n") !=
+        std::string::npos);
+
+  // Without injected modules the device loss keeps its usual step, and the section says none.
+  text = report("  2.000 1 I [modules] Injected modules: none\n" + lost);
+  CHECK(text.find("=== Next steps ===\n- Update the graphics driver") != std::string::npos);
+  CHECK(text.find("capture or overlay program") == std::string::npos);
+  CHECK(text.find("=== Injected modules ===\nNone: no other program had put a library into the game's process.\n") !=
+        std::string::npos);
+
+  // Steam's overlay in a game started from a Steam library shortcut: listed, never named.
+  const std::string overlay = "  2.000 1 I [modules] Injected module: D:\\Steam\\gameoverlayrenderer64.dll (product "
+                              "\"Steam\", from the program that started Venture)\n"
+                              "  2.000 1 I [modules] Injected modules: none\n";
+  text = report(overlay + lost);
+  CHECK(text.find("capture or overlay program") == std::string::npos);
+  CHECK(text.find("=== Next steps ===\n- Update the graphics driver") != std::string::npos);
+  CHECK(text.find("=== Injected modules ===\nAt the last check: none apart from the program that started Venture\n"
+                  "D:\\Steam\\gameoverlayrenderer64.dll (product \"Steam\", from the program that started Venture)\n") !=
+        std::string::npos);
+
+  // A crash is not blamed on them, and a log from before the check says so.
+  text = report(medal + "  3.000 2 E [libc] Fatal signal 11 (SIGSEGV), code 1 in tid 2\n  3.100 1 I [launch] Exit "
+                        "code: 139\n");
+  CHECK(text.find("=== Likely cause ===\nThe game crashed.") != std::string::npos);
+  CHECK(text.find("- A capture or overlay program") == std::string::npos);
+  text = report(lost);
+  CHECK(text.find("=== Injected modules ===\nNot recorded for this run.\n") != std::string::npos);
+  fs::remove_all(data);
+}
+
 TEST_CASE("debug report: the game's overrides, effective settings and launch environment") {
   const auto data = fs::temp_directory_path() / ("venture-report-settings-" + std::to_string(current_process_id()));
   fs::remove_all(data);
@@ -210,7 +334,7 @@ TEST_CASE("debug report: the game's overrides, effective settings and launch env
   std::ofstream(data / "settings.json")
       << R"({"textureCompression": 1, "keepTranslatedCode": false, "vulkanLayers": ["VK_LAYER_reshade*"],
              "display": {"mirror": "full"},
-             "gameDisplay": {"1234": {"resolution": "quest3", "pcAudio": "on"},
+             "gameDisplay": {"1234": {"resolution": "quest3", "pcAudio": "on", "overlay": "on"},
                              "5678": {"textureCompression": "auto", "textureCompressionThreshold": 70}},
              "controls": {"games": {"1234": {}}}})";
   auto report = [&](std::string app_id) {
@@ -221,11 +345,12 @@ TEST_CASE("debug report: the game's overrides, effective settings and launch env
   };
   auto text = report("1234");
   CHECK(text.find("=== Settings for this game ===") != std::string::npos);
-  CHECK(text.find("Game overrides:\n  resolution: 1680x1760\n  PC audio: on\n  controls: ") != std::string::npos);
+  CHECK(text.find("Game overrides:\n  resolution: 1680x1760\n  PC audio: on\n  performance overlay: on\n  controls: ") != std::string::npos);
   CHECK(text.find("  resolution: Quest 3 (1680x1760) (game override)") != std::string::npos);
   CHECK(text.find("  frame rate: the host runtime's rate (global default)") != std::string::npos);
   CHECK(text.find("  mirror: full (global setting), eye left (global default)") != std::string::npos);
   CHECK(text.find("  PC audio: on (game override)") != std::string::npos);
+  CHECK(text.find("  performance overlay: on (game override)") != std::string::npos);
   CHECK(text.find("  texture compression: Automatic (global setting), threshold 50% (global default)") !=
         std::string::npos);
   CHECK(text.find("  controls: the game's own") != std::string::npos);
@@ -244,6 +369,7 @@ TEST_CASE("debug report: the game's overrides, effective settings and launch env
   CHECK(text.find("  texture compression: Automatic (game override), threshold 70% (game override)") !=
         std::string::npos);
   CHECK(text.find("  controls: the global controls") != std::string::npos);
+  CHECK(text.find("  performance overlay: off (global default)") != std::string::npos);
 
   text = report("");
   CHECK(text.find("Game overrides: (game not identified; the global settings apply)") != std::string::npos);
@@ -288,10 +414,16 @@ TEST_CASE("debug report: the session timeline comes from the whole runtime log")
     out << "  3.000 4 I [xr] Host session state=5\n"
            "  4.000 4 I [xr-layers] layers arrangement #1: 1 layer, blend mode 1; [0] projection flags=0x0 -> host: projection\n";
     for (int i = 0; i < 2000; ++i) out << std::format("  5.{:03} 3 I [game] filler line {}\n", i % 1000, i);
+    // The controllers the host reports, with their render models, also survive the cut.
+    out << "  6.000 4 I [xr] Controllers: /interaction_profiles/oculus/touch_controller | "
+           "/interaction_profiles/oculus/touch_controller; render models a_left | a_right\n";
+    for (int i = 0; i < 2000; ++i) out << std::format("  7.{:03} 3 I [game] filler line {}\n", i % 1000, i);
   }
   text = report();
-  CHECK(text.find("=== Frame layers and session states (2 lines) ===\n  3.000 4 I [xr] Host session state=5\n"
+  CHECK(text.find("=== Frame layers and session states (3 lines) ===\n  3.000 4 I [xr] Host session state=5\n"
                   "  4.000 4 I [xr-layers] layers arrangement #1") != std::string::npos);
+  CHECK(text.find("projection\n  6.000 4 I [xr] Controllers: /interaction_profiles/oculus/touch_controller") !=
+        std::string::npos);
   {
     std::ofstream out(log, std::ios::binary);
     for (int i = 0; i < 300; ++i) out << std::format("{:6}.000 4 I [xr-layers] layers back to arrangement #{}\n", i, i);
@@ -309,5 +441,57 @@ TEST_CASE("debug report: the session timeline comes from the whole runtime log")
   text = report();
   CHECK(text.find("=== Session timeline (1 minutes) ===\n     60.000 9 I [timeline] t=1m fps=72.0\n") !=
         std::string::npos);
+  fs::remove_all(data);
+}
+
+TEST_CASE("debug report: a huge runtime log gives a report that still uploads") {
+  const auto data = fs::temp_directory_path() / ("venture-report-huge-" + std::to_string(current_process_id()));
+  fs::remove_all(data);
+  fs::create_directories(data / "logs");
+  const auto log = data / "logs" / "runtime-com.example.game.log";
+  {
+    // 6000 timeline and 6000 layer lines past the 1 and 2 KiB kept of each, ~25 MB of log.
+    std::ofstream out(log, std::ios::binary);
+    out << "  1.000 1 I [launch] Process started\n";
+    const std::string pad(2100, 'x');
+    for (int i = 0; i < 6000; ++i)
+      out << std::format("{:7}.000 9 I [timeline] t={}m fps=90 {}\n", i, i, pad)
+          << std::format("{:7}.500 4 I [xr-layers] layers back to arrangement #{} {}\n", i, i, pad);
+  }
+  const auto file = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+  CHECK(fs::file_size(file) <= 1'000'000);
+  std::string text;
+  {
+    std::ifstream in(file, std::ios::binary);
+    text.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  CHECK(text.find("=== Session timeline (6000 minutes, 120 shown) ===") != std::string::npos);
+  CHECK(text.find("[timeline] t=0m ") != std::string::npos);
+  CHECK(text.find("[timeline] t=5999m ") != std::string::npos);
+  CHECK(text.find("=== Frame layers and session states (6000 lines, first and last 60 shown) ===") !=
+        std::string::npos);
+  CHECK(text.find("arrangement #59 x") != std::string::npos);
+  CHECK(text.find("... 5880 lines left out ...\n   5940.500") != std::string::npos);
+  CHECK(text.find("arrangement #5999 x") != std::string::npos);
+  fs::remove_all(data);
+}
+
+TEST_CASE("debug report: without a game, the last launch is the newest runtime log") {
+  const auto data = fs::temp_directory_path() / ("venture-report-latest-" + std::to_string(current_process_id()));
+  fs::remove_all(data);
+  fs::create_directories(data / "logs");
+  CHECK(latest_launched_package(data).empty());
+  const auto now = fs::file_time_type::clock::now();
+  auto write = [&](const char *name, auto age) {
+    std::ofstream(data / "logs" / name) << "x";
+    fs::last_write_time(data / "logs" / name, now - age);
+  };
+  write("runtime-com.example.old.log", std::chrono::hours(2));
+  write("runtime-com.example.last.log", std::chrono::hours(1));
+  // Side files of a run never name the game.
+  write("runtime-com.example.side.console.log", std::chrono::minutes(1));
+  write("runtime-com.example.side.prev.log", std::chrono::minutes(1));
+  write("launcher.log", std::chrono::minutes(1));
+  CHECK(latest_launched_package(data) == "com.example.last");
   fs::remove_all(data);
 }

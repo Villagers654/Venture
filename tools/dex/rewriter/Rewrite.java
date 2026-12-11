@@ -87,6 +87,9 @@ public final class Rewrite {
                 census.println("C\t" + owner);
                 List<String> superCalls = inheritedSuperInterfaceCalls(reader, hierarchy);
                 for (String itf : superCalls) census.println("R\t" + owner + "\t<class>\tdirect superinterface " + itf);
+                // invokestatic/invokespecial of an InterfaceMethodref, or such a method handle,
+                // needs class version 52 (JVMS 4.4.2); dex2jar writes 50. Every class is framed below.
+                boolean[] interfaceCalls = {false};
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
                     @Override public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
                         if (!superCalls.isEmpty()) {
@@ -131,6 +134,10 @@ public final class Rewrite {
                                     // must stay non-virtual, or GuestFiles.exists would recurse into it.
                                     rewrite("java/io/File.exists virtual filesystem query");
                                     super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/GuestFiles", "exists", "(Ljava/io/File;)Z", false);
+                                } else if (opcode == Opcodes.INVOKEVIRTUAL && cls.equals("java/io/File") && method.equals("renameTo") && descriptor.equals("(Ljava/io/File;)Z")) {
+                                    // Android's rename(2) replaces an existing target; Windows' File.renameTo refuses.
+                                    rewrite("java/io/File.renameTo POSIX replace");
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/GuestFiles", "renameTo", "(Ljava/io/File;Ljava/io/File;)Z", false);
                                 } else if (opcode == Opcodes.INVOKEVIRTUAL && cls.equals("java/io/File") && method.equals("isDirectory") && descriptor.equals("()Z")) {
                                     // Unreal's GameActivity takes /system/fonts only when it exists and is a directory.
                                     rewrite("java/io/File.isDirectory virtual filesystem query");
@@ -195,8 +202,12 @@ public final class Rewrite {
                                     // (IncompatibleClassChangeError), e.g. D8 lambdas calling a static
                                     // lambda$ body on an interface.
                                     rewrite("interface method reference");
+                                    interfaceCalls[0] = true;
                                     super.visitMethodInsn(opcode, cls, method, descriptor, true);
-                                } else super.visitMethodInsn(opcode, cls, method, descriptor, itf);
+                                } else {
+                                    if (itf && (opcode == Opcodes.INVOKESTATIC || opcode == Opcodes.INVOKESPECIAL)) interfaceCalls[0] = true;
+                                    super.visitMethodInsn(opcode, cls, method, descriptor, itf);
+                                }
                             }
                             void hostPath() {
                                 super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/GuestFiles", "host", "(Ljava/lang/String;)Ljava/lang/String;", false);
@@ -215,6 +226,7 @@ public final class Rewrite {
                                 if (value instanceof Handle h && !h.isInterface() && isInterface(h.getOwner())
                                         && (h.getTag() == Opcodes.H_INVOKESTATIC || h.getTag() == Opcodes.H_INVOKESPECIAL)) {
                                     rewrite("interface method handle");
+                                    interfaceCalls[0] = true;
                                     return new Handle(h.getTag(), h.getOwner(), h.getName(), h.getDesc(), true);
                                 }
                                 if (value instanceof ConstantDynamic c) {
@@ -222,6 +234,8 @@ public final class Rewrite {
                                     for (int i = 0; i < a.length; ++i) a[i] = constant(c.getBootstrapMethodArgument(i));
                                     return new ConstantDynamic(c.getName(), c.getDescriptor(), (Handle)constant(c.getBootstrapMethod()), a);
                                 }
+                                if (value instanceof Handle h && h.isInterface()
+                                        && (h.getTag() == Opcodes.H_INVOKESTATIC || h.getTag() == Opcodes.H_INVOKESPECIAL)) interfaceCalls[0] = true;
                                 return value;
                             }
                             @Override public void visitLdcInsn(Object value) {
@@ -243,6 +257,8 @@ public final class Rewrite {
                 try {
                     Hierarchy.FrameResult framed = hierarchy.frames(rewritten);
                     rewritten = framed.bytes();
+                    int major = ((rewritten[6] & 0xff) << 8) | (rewritten[7] & 0xff);
+                    if (interfaceCalls[0] && major < Opcodes.V1_8) { rewritten[6] = 0; rewritten[7] = (byte) Opcodes.V1_8; }
                     for (String failure : framed.failures()) census.println("F\t" + owner + "\t" + failure);
                 }
                 catch (RuntimeException e) {

@@ -24,7 +24,7 @@ public class PowerManager {
     return Float.NaN;
   }
   public void addThermalStatusListener(OnThermalStatusChangedListener listener) {
-    addThermalStatusListener(new android.content.Context().getMainExecutor(), listener);
+    addThermalStatusListener(com.venture.runtime.Components.newContext().getMainExecutor(), listener);
   }
   public void addThermalStatusListener(java.util.concurrent.Executor executor, OnThermalStatusChangedListener listener) {
     java.util.Objects.requireNonNull(executor);
@@ -36,7 +36,7 @@ public class PowerManager {
     // and posts the current status once, then only reports actual status changes.
     int status = getCurrentThermalStatus();
     try {
-      new android.content.Context().getMainExecutor().execute(() -> {
+      com.venture.runtime.Components.newContext().getMainExecutor().execute(() -> {
         try { executor.execute(() -> listener.onThermalStatusChanged(status)); }
         catch (RuntimeException error) { android.util.Log.e("PowerManager", "Thermal status callback failed"); }
       });
@@ -73,13 +73,26 @@ public class PowerManager {
   public static class WakeLock {
     private int count;
     private boolean referenceCounted = true;
+    // AOSP PowerManager.WakeLock: a lock that is not reference counted is held
+    // or not, and releasing it when not held does nothing (ExoPlayer's
+    // WakeLockManager does so); only a counted lock can be under-locked.
     public synchronized void acquire() {
       count = referenceCounted ? count + 1 : 1;
     }
-    public synchronized void release() {
+    public void acquire(long timeout) {
+      acquire();
+    }
+    public void release() {
+      release(0);
+    }
+    public synchronized void release(int flags) {
+      if (!referenceCounted) {
+        count = 0;
+        return;
+      }
       if (count == 0)
-        throw new IllegalStateException("WakeLock under-locked");
-      count = referenceCounted ? count - 1 : 0;
+        throw new RuntimeException("WakeLock under-locked");
+      --count;
     }
     public synchronized boolean isHeld() {
       return count > 0;

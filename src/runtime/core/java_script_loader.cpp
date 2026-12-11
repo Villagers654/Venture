@@ -25,7 +25,7 @@ std::size_t prepare_java_script_loaders(
     const std::function<std::filesystem::path(std::string_view)>& resolve_absolute) {
   std::size_t prepared = 0;
   for (const auto& config_path : libraries) {
-    // Gadget supports arbitrary library names and this Android configuration
+    // A startup library may have any name and this Android configuration
     // suffix. Recognize its documented schema, never an application identity.
     const auto name = paths::utf8(config_path.filename());
     constexpr std::string_view suffix = ".config.so";
@@ -73,7 +73,7 @@ std::size_t prepare_java_script_loaders(
         paths::read(wrapper_path, wrapper.size() + 1) != wrapper)
       paths::atomic_write(wrapper_path, wrapper);
     interaction["path"] = wrapper_name;
-    // QuickJS is Gadget's documented interpreter backend; it needs no second
+    // QuickJS is the documented interpreter backend; it needs no second
     // architecture-specific JavaScript JIT inside the guest process.
     config["runtime"] = "qjs";
     paths::atomic_write(config_path, config.dump());

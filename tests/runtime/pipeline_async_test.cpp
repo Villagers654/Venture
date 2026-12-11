@@ -7,10 +7,15 @@
 #include <string>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "common/environment.h"
 #include "gfx/pipeline_trace.h"
 #include "hle/vulkan/deferred_recording.h"
 
@@ -52,6 +57,25 @@ VkResult VKAPI_CALL create(VkDevice, VkPipelineCache, std::uint32_t count, const
   driver.changed.notify_all();
   return VK_SUCCESS;
 }
+VkResult VKAPI_CALL create_compute(VkDevice, VkPipelineCache, std::uint32_t count,
+                                   const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks*,
+                                   VkPipeline* out) {
+  std::unique_lock lock(driver.mutex);
+  ++driver.holding;
+  driver.changed.notify_all();
+  driver.changed.wait(lock, [] { return !driver.hold; });
+  --driver.holding;
+  driver.creator = std::this_thread::get_id();
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const auto& stage = infos[i].stage;
+    if (std::strcmp(stage.pName, "main") != 0 || !stage.pSpecializationInfo || stage.pSpecializationInfo->dataSize != 4)
+      ++driver.bad_copies;
+    out[i] = reinterpret_cast<VkPipeline>(driver.next += 0x10);
+    driver.created.push_back(reinterpret_cast<std::uint64_t>(out[i]));
+  }
+  driver.changed.notify_all();
+  return VK_SUCCESS;
+}
 void VKAPI_CALL bind(VkCommandBuffer, VkPipelineBindPoint, VkPipeline pipeline) {
   std::lock_guard lock(driver.mutex);
   driver.bound.push_back(reinterpret_cast<std::uint64_t>(pipeline));
@@ -73,6 +97,7 @@ void VKAPI_CALL destroy_module(VkDevice, VkShaderModule module, const VkAllocati
 }
 PFN_vkVoidFunction VKAPI_CALL gdpa(VkDevice, const char* name) {
   if (!std::strcmp(name, "vkCreateGraphicsPipelines")) return reinterpret_cast<PFN_vkVoidFunction>(create);
+  if (!std::strcmp(name, "vkCreateComputePipelines")) return reinterpret_cast<PFN_vkVoidFunction>(create_compute);
   if (!std::strcmp(name, "vkCmdBindPipeline")) return reinterpret_cast<PFN_vkVoidFunction>(bind);
   if (!std::strcmp(name, "vkDestroyPipeline")) return reinterpret_cast<PFN_vkVoidFunction>(destroy);
   if (!std::strcmp(name, "vkDestroyShaderModule")) return reinterpret_cast<PFN_vkVoidFunction>(destroy_module);
@@ -284,12 +309,21 @@ void VKAPI_CALL logged_push(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlag
 void VKAPI_CALL logged_draw(VkCommandBuffer, std::uint32_t vertices, std::uint32_t, std::uint32_t, std::uint32_t) {
   command_log.add("draw " + std::to_string(vertices));
 }
+void VKAPI_CALL logged_dispatch(VkCommandBuffer, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+  command_log.add(std::format("dispatch {} {} {}", x, y, z));
+}
 void VKAPI_CALL logged_viewport(VkCommandBuffer, std::uint32_t, std::uint32_t count, const VkViewport* v) {
   command_log.add("viewport " + std::to_string(count) + " " + std::to_string(int(v[count - 1].width)));
 }
 void VKAPI_CALL logged_push_descriptors(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, std::uint32_t,
                                         std::uint32_t, const VkWriteDescriptorSet*) {
   command_log.add("push descriptors");
+}
+void VKAPI_CALL logged_vertex_input(VkCommandBuffer, std::uint32_t binding_count,
+                                    const VkVertexInputBindingDescription2EXT* bindings, std::uint32_t attribute_count,
+                                    const VkVertexInputAttributeDescription2EXT* attributes) {
+  command_log.add(std::format("vertex input {} stride {} {} offset {}", binding_count, bindings[binding_count - 1].stride,
+                              attribute_count, attributes[attribute_count - 1].offset));
 }
 VkResult VKAPI_CALL logged_end(VkCommandBuffer) { return VK_SUCCESS; }
 VkResult VKAPI_CALL logged_reset(VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; }
@@ -357,6 +391,38 @@ TEST_CASE("Commands after binding a pipeline still being created replay in order
   proc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device(), pipeline, nullptr);
 }
 
+TEST_CASE("Dynamic vertex input is recorded behind a pending pipeline, not flushed mid-buffer") {
+  // Unity sets it before most draws; a flush there created pending pipelines
+  // on the render thread in the middle of its recording.
+  const auto pipeline = pending_pipeline(0x980);
+  const auto c = command();
+  CHECK(intercept<"vkCmdBindPipeline">(key(), no_pool, static_cast<PFN_vkCmdBindPipeline>(logged_bind), c,
+                                       VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline));
+  {
+    std::vector<VkVertexInputBindingDescription2EXT> bindings(
+        2, {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, 0, 32, VK_VERTEX_INPUT_RATE_VERTEX, 1});
+    std::vector<VkVertexInputAttributeDescription2EXT> attributes(
+        3, {VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, nullptr, 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 12});
+    CHECK(intercept<"vkCmdSetVertexInputEXT">(key(), no_pool,
+        static_cast<PFN_vkCmdSetVertexInputEXT>(logged_vertex_input), c, 2u, bindings.data(), 3u, attributes.data()));
+    bindings.assign(2, {});
+    attributes.assign(3, {});
+  }
+  CHECK(intercept<"vkCmdDraw">(key(), no_pool, static_cast<PFN_vkCmdDraw>(logged_draw), c, 3u, 1u, 0u, 0u));
+  CHECK(events().empty());
+  CHECK(venture::gfx::pipeline_pending(pipeline));
+  std::thread release;
+  release_later(release);
+  CHECK_FALSE(intercept<"vkEndCommandBuffer">(key(), no_pool, static_cast<PFN_vkEndCommandBuffer>(logged_end), c));
+  release.join();
+  const auto log = events();
+  REQUIRE(log.size() == 3);
+  CHECK(log[0].starts_with("bind "));
+  CHECK(log[1] == "vertex input 2 stride 32 3 offset 12");
+  CHECK(log[2] == "draw 3");
+  proc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device(), pipeline, nullptr);
+}
+
 TEST_CASE("A command deferred recording cannot copy replays what was recorded before it runs") {
   const auto pipeline = pending_pipeline(0xa00);
   const auto c = command();
@@ -392,4 +458,193 @@ TEST_CASE("Resetting a command buffer discards what deferred recording kept") {
   proc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device(), pipeline, nullptr);
   CHECK(settled(pipeline));
   CHECK(bad_copies() == 0);
+}
+
+TEST_CASE("Background compute pipelines resolve at bind and keep their shader modules until created") {
+  registered();
+  auto create_pipelines = proc<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
+  auto bind_pipeline = proc<PFN_vkCmdBindPipeline>("vkCmdBindPipeline");
+  auto destroy_pipeline = proc<PFN_vkDestroyPipeline>("vkDestroyPipeline");
+  auto destroy_shader = proc<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
+  REQUIRE(create_pipelines);
+  REQUIRE(bind_pipeline);
+  REQUIRE(destroy_pipeline);
+  REQUIRE(destroy_shader);
+  {
+    std::lock_guard lock(driver.mutex);
+    driver.hold = true;
+    driver.created.clear();
+    driver.bound.clear();
+    driver.destroyed.clear();
+    driver.destroyed_modules.clear();
+  }
+  VkPipeline pipeline{};
+  {
+    std::uint32_t constant = 9;
+    VkSpecializationMapEntry entry{0, 0, 4};
+    VkSpecializationInfo special{1, &entry, 4, &constant};
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = reinterpret_cast<VkShaderModule>(0xc00);
+    info.stage.pName = "main";
+    info.stage.pSpecializationInfo = &special;
+    info.basePipelineIndex = -1;
+    REQUIRE(create_pipelines(device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) == VK_SUCCESS);
+    std::memset(static_cast<void*>(&info), 0xcd, sizeof(info));
+    constant = 0;
+  }
+  REQUIRE(pipeline);
+  destroy_shader(device(), reinterpret_cast<VkShaderModule>(0xc00), nullptr);
+  { std::lock_guard lock(driver.mutex); CHECK(driver.destroyed_modules.empty()); CHECK(driver.created.empty()); }
+  { std::lock_guard lock(driver.mutex); driver.hold = false; }
+  driver.changed.notify_all();
+  REQUIRE(wait_until([] { return driver.destroyed_modules.size() == 1; }));
+  CHECK(driver.creator != std::this_thread::get_id());
+  bind_pipeline(command(), VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+  std::uint64_t real;
+  {
+    std::lock_guard lock(driver.mutex);
+    REQUIRE(driver.created.size() == 1);
+    real = driver.created[0];
+    REQUIRE(driver.bound.size() == 1);
+    CHECK(driver.bound[0] == real);
+    CHECK(reinterpret_cast<std::uint64_t>(pipeline) != real);
+  }
+  destroy_pipeline(device(), pipeline, nullptr);
+  CHECK(settled(pipeline));
+  {
+    std::lock_guard lock(driver.mutex);
+    CHECK(driver.destroyed.back() == real);
+    CHECK(driver.bad_copies == 0);
+  }
+}
+
+TEST_CASE("Commands after binding a pending compute pipeline replay in order at the end of the buffer") {
+  registered();
+  auto create_pipelines = proc<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
+  {
+    std::lock_guard lock(driver.mutex);
+    driver.hold = true;
+    driver.created.clear();
+    driver.bound.clear();
+    driver.destroyed.clear();
+  }
+  { std::lock_guard lock(command_log.mutex); command_log.events.clear(); }
+  std::uint32_t constant = 11;
+  VkSpecializationMapEntry entry{0, 0, 4};
+  VkSpecializationInfo special{1, &entry, 4, &constant};
+  VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  info.stage.module = reinterpret_cast<VkShaderModule>(0xc40);
+  info.stage.pName = "main";
+  info.stage.pSpecializationInfo = &special;
+  info.basePipelineIndex = -1;
+  VkPipeline pipeline{};
+  REQUIRE(create_pipelines(device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) == VK_SUCCESS);
+  REQUIRE(venture::gfx::pipeline_pending(pipeline));
+  const auto c = command();
+  CHECK(intercept<"vkCmdBindPipeline">(key(), no_pool, static_cast<PFN_vkCmdBindPipeline>(logged_bind), c,
+                                       VK_PIPELINE_BIND_POINT_COMPUTE, pipeline));
+  CHECK(intercept<"vkCmdDispatch">(key(), no_pool, static_cast<PFN_vkCmdDispatch>(logged_dispatch), c, 2u, 3u, 4u));
+  CHECK(events().empty());
+  std::thread release;
+  release_later(release);
+  CHECK_FALSE(intercept<"vkEndCommandBuffer">(key(), no_pool, static_cast<PFN_vkEndCommandBuffer>(logged_end), c));
+  release.join();
+  CHECK_FALSE(venture::gfx::pipeline_pending(pipeline));
+  std::uint64_t real;
+  { std::lock_guard lock(driver.mutex); REQUIRE(driver.created.size() == 1); real = driver.created[0]; }
+  const std::vector<std::string> expected{"bind " + std::to_string(real), "dispatch 2 3 4"};
+  CHECK(events() == expected);
+  proc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device(), pipeline, nullptr);
+  CHECK(settled(pipeline));
+  CHECK(bad_copies() == 0);
+}
+
+TEST_CASE("Persistent pipeline cache retries VK_INCOMPLETE when saving on device release") {
+  struct CacheDriver {
+    static std::atomic<unsigned>& fills() { static std::atomic<unsigned> n{0}; return n; }
+    static const std::string& payload() { static const std::string s = "VENTURE_CACHE_V1"; return s; }
+    static VkResult VKAPI_CALL create_cache(VkDevice, const VkPipelineCacheCreateInfo*, const VkAllocationCallbacks*,
+                                            VkPipelineCache* out) {
+      *out = reinterpret_cast<VkPipelineCache>(0x5555);
+      return VK_SUCCESS;
+    }
+    static void VKAPI_CALL destroy_cache(VkDevice, VkPipelineCache, const VkAllocationCallbacks*) {}
+    static VkResult VKAPI_CALL merge_caches(VkDevice, VkPipelineCache, std::uint32_t, const VkPipelineCache*) {
+      return VK_SUCCESS;
+    }
+    static VkResult VKAPI_CALL get_cache_data(VkDevice, VkPipelineCache, std::size_t* size, void* data) {
+      if (!data) {
+        *size = fills().load() == 0 ? 8 : payload().size();
+        return VK_SUCCESS;
+      }
+      if (fills().fetch_add(1) == 0) {
+        // Simulate concurrent pipeline creation growing the driver cache between size query and fill.
+        *size = 8;
+        return VK_INCOMPLETE;
+      }
+      if (*size < payload().size()) return VK_INCOMPLETE;
+      std::memcpy(data, payload().data(), payload().size());
+      *size = payload().size();
+      return VK_SUCCESS;
+    }
+    static PFN_vkVoidFunction VKAPI_CALL cache_gdpa(VkDevice d, const char* name) {
+      if (!std::strcmp(name, "vkCreatePipelineCache")) return reinterpret_cast<PFN_vkVoidFunction>(create_cache);
+      if (!std::strcmp(name, "vkDestroyPipelineCache")) return reinterpret_cast<PFN_vkVoidFunction>(destroy_cache);
+      if (!std::strcmp(name, "vkMergePipelineCaches")) return reinterpret_cast<PFN_vkVoidFunction>(merge_caches);
+      if (!std::strcmp(name, "vkGetPipelineCacheData")) return reinterpret_cast<PFN_vkVoidFunction>(get_cache_data);
+      return gdpa(d, name);
+    }
+  };
+  CacheDriver::fills() = 0;
+
+  const auto temp_dir = std::filesystem::temp_directory_path() / "venture_pipeline_cache_retry_test";
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
+  struct EnvGuard {
+    std::filesystem::path dir;
+    std::string previous;
+    bool had_previous = false;
+    explicit EnvGuard(std::filesystem::path d) : dir(std::move(d)) {
+      if (const auto* old = std::getenv("VENTURE_VK_PIPELINE_CACHE_DIR")) {
+        had_previous = true;
+        previous = old;
+      }
+      set(dir.string().c_str());
+    }
+    ~EnvGuard() {
+      set(had_previous ? previous.c_str() : "");
+      std::error_code ignored;
+      std::filesystem::remove_all(dir, ignored);
+    }
+    static void set(const char* value) {
+#ifdef _WIN32
+      _putenv_s("VENTURE_VK_PIPELINE_CACHE_DIR", value);
+#else
+      if (*value) setenv("VENTURE_VK_PIPELINE_CACHE_DIR", value, 1); else unsetenv("VENTURE_VK_PIPELINE_CACHE_DIR");
+#endif
+      venture::environment::refresh();
+    }
+  } guard(temp_dir);
+
+  FakeHandle cache_device_object;
+  const auto cache_device = reinterpret_cast<VkDevice>(&cache_device_object);
+  venture::gfx::register_pipeline_device(cache_device, CacheDriver::cache_gdpa, false,
+                                         venture::profile::PipelineSource::guest, false);
+  auto create_pipelines = proc<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines");
+  { std::lock_guard lock(driver.mutex); driver.hold = false; driver.created.clear(); driver.destroyed.clear(); }
+  Description description(0xc80);
+  VkPipeline pipeline{};
+  REQUIRE(create_pipelines(cache_device, VK_NULL_HANDLE, 1, &description.info, nullptr, &pipeline) == VK_SUCCESS);
+  venture::gfx::release_pipeline_device(cache_device);
+
+  CHECK(CacheDriver::fills().load() == 2);
+  const auto saved_path = temp_dir / "vk-pipeline-cache.bin";
+  REQUIRE(std::filesystem::exists(saved_path));
+  std::ifstream in(saved_path, std::ios::binary);
+  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  CHECK(content == CacheDriver::payload());
 }

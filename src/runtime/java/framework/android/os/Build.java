@@ -13,6 +13,8 @@ public final class Build {
   public static final String FINGERPRINT = "oculus/" + DEVICE + "/" + DEVICE + ":12/Venture/0:user/release-keys";
   public static final String CPU_ABI = System.getProperty("venture.guest.abi", "arm64-v8a"), CPU_ABI2 = "", BOARD = DEVICE,
                              HOST = "venture", ID = "Venture", DISPLAY = ID, SERIAL = "unknown";
+  // The build time in milliseconds since the epoch (ro.build.date.utc * 1000): the Android 12L release.
+  public static final long TIME = 1646092800000L;
   public static final String[] SUPPORTED_ABIS = {CPU_ABI},
                                SUPPORTED_64_BIT_ABIS = CPU_ABI.equals("arm64-v8a") ? new String[] {CPU_ABI} : new String[] {},
                                SUPPORTED_32_BIT_ABIS = CPU_ABI.equals("armeabi-v7a") ? new String[] {CPU_ABI} : new String[] {};

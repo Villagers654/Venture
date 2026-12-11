@@ -22,16 +22,23 @@ public:
   Process &operator=(Process &&) noexcept;
   void spawn(const fs::path &executable, const std::vector<std::string> &args,
              const fs::path &log, bool console);
-  // `log` receives the child's stdout and stderr.
+  // `log` receives the child's stdout and stderr. The child inherits the
+  // launcher's environment with `environment` applied and without the
+  // variables named in `removed`.
   void spawn(const fs::path &executable, const std::vector<std::string> &args,
              const fs::path &log, bool console, PipeChannel::Handler broker,
-             const Environment &environment = {});
+             const Environment &environment = {}, const std::vector<std::string> &removed = {});
   bool active() const;
   std::optional<int> poll();
   // Asks a running venture-runtime to quit normally (the Android Activity
   // lifecycle): its stop event on Windows, SIGTERM on POSIX. False when the
   // request could not be delivered.
   bool request_stop();
+  // Waits up to `milliseconds` for the process to exit; its exit code, or none
+  // if it is still running.
+  std::optional<int> wait(unsigned milliseconds);
+  // Ends the process at once (a stop request it did not answer).
+  void terminate();
 
 private:
   struct Impl;
@@ -49,7 +56,11 @@ void open_folder(const fs::path &directory);
 // manager cannot select one).
 void reveal_file(const fs::path &file);
 // Opens a web link with the desktop's handler; throws if none accepted it.
+// Logs (tag "open") the route it took and, where it can tell, the outcome.
 void open_url(const std::string &url);
+// A link as the log may show it: scheme, host and path, and the query's
+// names without their values (sign-in links carry one-time tokens).
+std::string url_for_log(std::string_view url);
 // Starts a program that outlives this process (an update's installer or new
 // AppImage); throws if it could not be started.
 void start_detached(const fs::path &executable, const std::vector<std::string> &args);

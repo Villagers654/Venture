@@ -151,7 +151,14 @@ void JNICALL load_library(JNIEnv* env, jobject, jstring name, jobject loader) {
     }
     // load_guest_library owns any retained loader reference, never this call's.
     if (global) env->DeleteGlobalRef(global);
-    if (!loaded) fail(env, "java/lang/UnsatisfiedLinkError", error);
+    // load_guest_library logged the failure at its level; an absent optional
+    // library is a warning there, not an error to repeat here.
+    if (!loaded && !env->ExceptionCheck()) {
+      if (auto cls = env->FindClass("java/lang/UnsatisfiedLinkError")) {
+        env->ThrowNew(cls, error.c_str());
+        env->DeleteLocalRef(cls);
+      }
+    }
   });
 }
 
@@ -160,12 +167,79 @@ jlong JNICALL create_surface(JNIEnv* env, jobject, jint width, jint height,
   return guarded(env, [&]() -> jlong {
     if (width <= 0 || height <= 0)
       throw std::invalid_argument("Invalid surface dimensions");
-    if (format != 1 && format != 4)
+    if (format != 1 && format != 2 && format != 4)
       throw std::invalid_argument("Unsupported surface pixel format");
     auto* window = android::create_native_window(width, height);
     if (!window) throw std::runtime_error("Cannot allocate native window");
     window->format = format;
     return static_cast<jlong>(h2g(window));
+  });
+}
+
+// A Surface the 2D panel composites (SurfaceView): EGL, Vulkan and
+// ANativeWindow producers publish each finished frame to the window.
+jlong JNICALL create_panel_surface(JNIEnv* env, jclass, jint width, jint height) {
+  return guarded(env, [&]() -> jlong {
+    if (width <= 0 || height <= 0) throw std::invalid_argument("Invalid surface dimensions");
+    auto* window = android::create_native_window(width, height);
+    if (!window) throw std::runtime_error("Cannot allocate native window");
+    std::lock_guard lock(window->lock);
+    window->image_consumer = true;
+    return static_cast<jlong>(h2g(window));
+  });
+}
+
+// The consumer's buffer size (SurfaceHolder.setFixedSize or the view's size),
+// which a producer's next buffers take unless it set its own geometry.
+void JNICALL resize_surface(JNIEnv* env, jclass, jlong address, jint width, jint height) {
+  guarded(env, [&] {
+    auto window = android::pin_native_window(static_cast<GuestAddr>(address));
+    if (!window || width <= 0 || height <= 0) throw std::invalid_argument("Invalid native window size");
+    std::lock_guard lock(window->lock);
+    window->width = width;
+    window->height = height;
+  });
+}
+
+// {width, height} of the window's next buffers, or null for an invalid window.
+jintArray JNICALL surface_size(JNIEnv* env, jclass, jlong address) {
+  return guarded(env, [&]() -> jintArray {
+    auto window = android::pin_native_window(static_cast<GuestAddr>(address));
+    if (!window) return nullptr;
+    jint size[2]{};
+    {
+      std::lock_guard lock(window->lock);
+      size[0] = window->width;
+      size[1] = window->height;
+    }
+    auto result = env->NewIntArray(2);
+    if (result) env->SetIntArrayRegion(result, 0, 2, size);
+    return result;
+  });
+}
+
+// The window's newest frame after a serial: {width, height, serial low, serial
+// high, ARGB pixels top row first}, or null when none is newer.
+jintArray JNICALL surface_frame(JNIEnv* env, jclass, jlong address, jlong after) {
+  return guarded(env, [&]() -> jintArray {
+    auto window = android::pin_native_window(static_cast<GuestAddr>(address));
+    if (!window) return nullptr;
+    std::shared_ptr<const android::SurfaceFrame> frame;
+    { std::lock_guard lock(window->lock); frame = window->frame; }
+    if (!frame || frame->serial <= static_cast<std::uint64_t>(after) || frame->width <= 0 || frame->height <= 0 ||
+        frame->rgba.size() != std::size_t(frame->width) * frame->height * 4)
+      return nullptr;
+    const auto count = std::size_t(frame->width) * frame->height;
+    std::vector<jint> out(4 + count);
+    out[0] = frame->width; out[1] = frame->height;
+    out[2] = static_cast<jint>(frame->serial & 0xffffffffu); out[3] = static_cast<jint>(frame->serial >> 32);
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto* p = frame->rgba.data() + i*4;
+      out[4+i] = static_cast<jint>(std::uint32_t(p[3]) << 24 | std::uint32_t(p[0]) << 16 | std::uint32_t(p[1]) << 8 | p[2]);
+    }
+    auto result = env->NewIntArray(static_cast<jsize>(out.size()));
+    if (result) env->SetIntArrayRegion(result, 0, static_cast<jsize>(out.size()), out.data());
+    return result;
   });
 }
 
@@ -342,6 +416,31 @@ jlong JNICALL create_activity(JNIEnv* env, jobject, jobject activity,
   });
 }
 
+// fields: type, device, source, action, key code, scan code, meta state, repeat
+// count, flags; axes by Android axis number (motion events).
+jboolean JNICALL activity_input(JNIEnv* env, jobject, jlong activity, jintArray fields, jfloatArray axes,
+                                jlong down_time, jlong event_time) {
+  return guarded(env, [&]() -> jboolean {
+    NativeActivityBridge bridge;
+    {
+      std::lock_guard lock(bridge_mutex);
+      bridge = activity_bridge;
+    }
+    if (!bridge.input || !fields || env->GetArrayLength(fields) < 9) return JNI_FALSE;
+    NativeActivityInput event;
+    jint f[9];
+    env->GetIntArrayRegion(fields, 0, 9, f);
+    event.type = f[0]; event.device = f[1]; event.source = f[2]; event.action = f[3]; event.key_code = f[4];
+    event.scan_code = f[5]; event.meta_state = f[6]; event.repeat_count = f[7]; event.flags = f[8];
+    if (axes)
+      env->GetFloatArrayRegion(axes, 0, std::min<jsize>(env->GetArrayLength(axes), jsize(std::size(event.axes))),
+                               event.axes);
+    event.down_time = down_time;
+    event.event_time = event_time;
+    return bridge.input(static_cast<GuestAddr>(activity), event) ? JNI_TRUE : JNI_FALSE;
+  });
+}
+
 void JNICALL activity_event(JNIEnv* env, jobject, jlong activity, jint event,
                             jlong surface) {
   guarded(env, [&] {
@@ -374,6 +473,27 @@ void JNICALL set_priority(JNIEnv* env, jobject, jint tid, jint priority) {
     const auto result = platform::set_thread_priority(tid, priority);
     if (result) fail(env, result == -err::kEPERM ? "java/lang/SecurityException" : "java/lang/IllegalArgumentException",
                      "Cannot set guest thread priority: Linux errno " + std::to_string(-result));
+  });
+}
+
+// A software producer's whole frame (Android's lockCanvas/unlockCanvasAndPost
+// on a Surface, as a virtual display's compositor posts): ARGB pixels, top row
+// first, published to the window's consumer.
+jint JNICALL publish_surface(JNIEnv* env, jclass, jlong address, jint width, jint height, jintArray source) {
+  return guarded(env, [&]() -> jint {
+    auto window = android::pin_native_window(static_cast<GuestAddr>(address));
+    if (!window) return -19; // -ENODEV: the Surface was released
+    if (!source || width <= 0 || height <= 0 || std::int64_t(width)*height != env->GetArrayLength(source)) return -22;
+    std::vector<jint> pixels(static_cast<std::size_t>(width)*height);
+    env->GetIntArrayRegion(source, 0, static_cast<jsize>(pixels.size()), pixels.data());
+    if (env->ExceptionCheck()) return -22;
+    std::vector<std::uint8_t> rgba(pixels.size()*4);
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+      const auto argb = static_cast<std::uint32_t>(pixels[i]);
+      rgba[i*4] = std::uint8_t(argb >> 16); rgba[i*4+1] = std::uint8_t(argb >> 8);
+      rgba[i*4+2] = std::uint8_t(argb); rgba[i*4+3] = std::uint8_t(argb >> 24);
+    }
+    return android::publish_window_rgba(window.get(), rgba, width, height);
   });
 }
 
@@ -413,6 +533,10 @@ jint JNICALL copy_surface(JNIEnv* env, jclass, jlong address, jint left, jint to
   });
 }
 
+jboolean free_guest_allocation(JNIEnv*, jclass, jlong function, jlong pointer) {
+  return call_guest_free(static_cast<std::uint64_t>(function), static_cast<std::uint64_t>(pointer)) ? JNI_TRUE : JNI_FALSE;
+}
+
 void register_natives(JNIEnv* env) {
   auto cls = env->FindClass("com/venture/runtime/NativeHost");
   if (!cls) return;
@@ -441,6 +565,8 @@ void register_natives(JNIEnv* env) {
            return -2;
          }
        })},
+      {const_cast<char*>("freeGuestAllocation"), const_cast<char*>("(JJ)Z"),
+       reinterpret_cast<void*>(free_guest_allocation)},
       {const_cast<char*>("guestTid"), const_cast<char*>("()I"),
        reinterpret_cast<void*>(current_tid)},
       {const_cast<char*>("setThreadPriority"), const_cast<char*>("(II)V"),
@@ -457,6 +583,16 @@ void register_natives(JNIEnv* env) {
        reinterpret_cast<void*>(release_surface)},
       {const_cast<char*>("copySurfacePixels"), const_cast<char*>("(JIIIIII[I)I"),
        reinterpret_cast<void*>(copy_surface)},
+      {const_cast<char*>("publishSurfacePixels"), const_cast<char*>("(JII[I)I"),
+       reinterpret_cast<void*>(publish_surface)},
+      {const_cast<char*>("createPanelSurface"), const_cast<char*>("(II)J"),
+       reinterpret_cast<void*>(create_panel_surface)},
+      {const_cast<char*>("resizeSurface"), const_cast<char*>("(JII)V"),
+       reinterpret_cast<void*>(resize_surface)},
+      {const_cast<char*>("surfaceFrame"), const_cast<char*>("(JJ)[I"),
+       reinterpret_cast<void*>(surface_frame)},
+      {const_cast<char*>("surfaceSize"), const_cast<char*>("(J)[I"),
+       reinterpret_cast<void*>(surface_size)},
       {const_cast<char*>("readAsset"),
        const_cast<char*>("(Ljava/lang/String;)[B"),
        reinterpret_cast<void*>(read_asset)},
@@ -482,6 +618,8 @@ void register_natives(JNIEnv* env) {
        reinterpret_cast<void*>(create_activity)},
       {const_cast<char*>("nativeActivityEvent"), const_cast<char*>("(JIJ)V"),
        reinterpret_cast<void*>(activity_event)},
+      {const_cast<char*>("nativeActivityInput"), const_cast<char*>("(J[I[FJJ)Z"),
+       reinterpret_cast<void*>(activity_input)},
   };
   if (env->RegisterNatives(cls, methods,
                            static_cast<jint>(std::size(methods))) != JNI_OK)

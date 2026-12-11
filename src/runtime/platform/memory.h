@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 #include "core/guest.h"
 
 namespace venture::platform {
@@ -12,7 +14,24 @@ void release(GuestAddr address, std::uint64_t size);
 bool commit(GuestAddr address, std::uint64_t size, std::uint32_t prot);
 bool decommit(GuestAddr address, std::uint64_t size);
 bool protect(GuestAddr address, std::uint64_t size, std::uint32_t prot);
+// Overcommit: the range's pages take `prot` but are committed on first touch,
+// as Linux backs an anonymous mapping, for a mapping the host's commit limit
+// refuses whole (Windows). commit/protect/decommit keep the range lazy;
+// forget_lazy drops it when the range is unmapped. POSIX hosts overcommit
+// already (reservations are MAP_NORESERVE): commit_lazy is commit and
+// forget_lazy does nothing.
+bool commit_lazy(GuestAddr address, std::uint64_t size, std::uint32_t prot);
+void forget_lazy(GuestAddr address, std::uint64_t size);
+// POSIX: guest PROT_EXEC maps to host PROT_EXEC from now on (an engine that runs
+// guest code in place). Set before the first guest mapping; by default guest
+// executable pages are only host readable.
+void set_guest_code_executable(bool executable);
 bool memory_accessible(GuestAddr address, std::size_t size, bool write);
+// The end of the host's default user address space, a power of two: where the
+// OS places stacks and mappings unless a program asks for wider addresses
+// (Linux x86-64 2^47, Linux arm64 with 48-bit addresses 2^48, Windows 2^47).
+// Addresses below it fault with their exact address.
+std::uint64_t host_user_address_limit();
 bool read_memory(GuestAddr address, void* out, std::size_t size);
 bool write_memory(GuestAddr address, const void* data, std::size_t size);
 bool compare_exchange(GuestAddr address, const void* value, void* expected, std::size_t size);
@@ -47,8 +66,14 @@ bool native_compare(GuestAddr a, GuestAddr b, std::size_t, int& result, NativeMe
 std::optional<std::uint64_t> committed_bytes(GuestAddr address, std::uint64_t size);
 // The first host mapping in a range, for diagnostics; empty when the range is free.
 std::string first_mapping(GuestAddr address, std::uint64_t size);
+// The free ranges of [address, address + size), as [begin, end) in address
+// order; empty when it cannot be queried.
+std::vector<std::pair<GuestAddr, GuestAddr>> free_ranges(GuestAddr address, std::uint64_t size);
 struct FileMapping { GuestAddr base = 0, address = 0; std::uint64_t size = 0; };
-int map_shared_file(int host_fd, std::uint64_t offset, std::uint64_t size, std::uint32_t prot, FileMapping& out);
+// The OS places the view, or with `at` the view replaces that reserved range
+// (POSIX only; Windows views are never placed and fail with ENOMEM).
+int map_shared_file(int host_fd, std::uint64_t offset, std::uint64_t size, std::uint32_t prot, FileMapping& out,
+                    GuestAddr at = 0);
 void unmap_shared_file(const FileMapping& mapping);
 int sync_shared_file(GuestAddr address, std::uint64_t size, bool synchronous);
 }

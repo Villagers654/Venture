@@ -50,6 +50,8 @@ void write_packet(int fd, std::string_view packet) {
 }
 }
 std::optional<int> run_runtime_dump_helper(int, char**) { return std::nullopt; }
+// Fatal signals reach Venture's own handlers here (platform/posix/crash_report.cpp).
+std::string system_crash_record(unsigned long, std::chrono::milliseconds) { return {}; }
 void set_runtime_restart_channel(std::uintptr_t channel) { restart_channel = static_cast<int>(channel); }
 void set_runtime_launch_channel(std::uintptr_t channel) { launch_channel = static_cast<int>(channel); }
 void set_runtime_teardown_channel(std::uintptr_t channel) { teardown_channel = static_cast<int>(channel); }
@@ -75,6 +77,7 @@ void notify_worker(std::string_view packet) noexcept {
 void notify_runtime_teardown_posted() { notify_worker(std::string_view("\1", 1)); }
 void notify_runtime_save_wait() { notify_worker(std::string_view("\3", 1)); }
 void notify_runtime_destroy_delivered() { notify_worker(std::string_view("\4", 1)); }
+void notify_runtime_host_ended() { notify_worker(std::string_view("\5", 1)); }
 const char* runtime_exit_wait_name(RuntimeExitWait wait) {
   switch (wait) {
     case RuntimeExitWait::arbitration: return "exit-arbitration";
@@ -270,6 +273,7 @@ RuntimeChildResult run_runtime_child(const std::filesystem::path& executable,
   RuntimeChildResult result{WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), restart,
       restart ? packet.substr(1, static_cast<std::size_t>(count - 1)) : std::string{}};
   result.os_termination = grace.os_termination;
+  result.host_ended = grace.host_ended;
   result.exit_wait = grace.exit_wait; result.exit_wait_tid = grace.exit_wait_tid;
   result.worker_pid = static_cast<unsigned long>(child);
   return result;

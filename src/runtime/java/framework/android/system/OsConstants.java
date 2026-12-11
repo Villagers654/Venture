@@ -13,6 +13,13 @@ public final class OsConstants {
   public static final int S_IFMT = 61440, S_IFREG = 32768, S_IFDIR = 16384;
   public static boolean S_ISREG(int mode) { return (mode & S_IFMT) == S_IFREG; }
   public static boolean S_ISDIR(int mode) { return (mode & S_IFMT) == S_IFDIR; }
+  public static final int S_IFIFO = 4096, S_IFSOCK = 49152, PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2;
+  // bionic libc/include/bits/sysconf.h numbers, as the guest's sysconf takes them.
+  public static final int _SC_ARG_MAX = 0x0, _SC_CHILD_MAX = 0x5, _SC_CLK_TCK = 0x6, _SC_OPEN_MAX = 0xb,
+      _SC_PAGESIZE = 0x27, _SC_PAGE_SIZE = 0x28, _SC_NPROCESSORS_CONF = 0x60, _SC_NPROCESSORS_ONLN = 0x61,
+      _SC_PHYS_PAGES = 0x62, _SC_AVPHYS_PAGES = 0x63;
+  public static boolean S_ISFIFO(int mode) { return (mode & S_IFMT) == S_IFIFO; }
+  public static boolean S_ISSOCK(int mode) { return (mode & S_IFMT) == S_IFSOCK; }
   public static String errnoName(int errno) {
     return switch (errno) {
       case EPERM -> "EPERM"; case ENOENT -> "ENOENT"; case EINTR -> "EINTR"; case EIO -> "EIO"; case EBADF -> "EBADF";

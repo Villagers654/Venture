@@ -1,5 +1,5 @@
 // Host C ABI matching wt/angle's eglext_angle_venture.h version 1, defined in
-// third_party/angle-patches/0001-venture-vulkan-creation-callbacks.patch.
+// Venture's ANGLE fork (github.com/Villagers654/venture-angle).
 // Keep version, size, userdata, calling convention and member order identical.
 #pragma once
 #include <vulkan/vulkan.h>

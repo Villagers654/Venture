@@ -24,8 +24,15 @@ typedef struct VkInstance_T* VkInstance;
 typedef struct VkPhysicalDevice_T* VkPhysicalDevice;
 typedef struct VkDevice_T* VkDevice;
 typedef struct VkQueue_T* VkQueue;
-typedef void (*PFN_vkVoidFunction)(void);
-typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(VkInstance, const char*);
+// The calling convention vulkan.h gives these (aapcs-vfp on 32-bit Android ARM).
+#if __has_include(<vulkan/vk_platform.h>)
+#include <vulkan/vk_platform.h>
+#endif
+#ifndef VKAPI_PTR
+#define VKAPI_PTR
+#endif
+typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
+typedef PFN_vkVoidFunction (VKAPI_PTR *PFN_vkGetInstanceProcAddr)(VkInstance, const char*);
 
 namespace venture::gfx {
 
@@ -50,6 +57,9 @@ struct GpuDevice {
 // available). Thread-safe; returns the same object afterwards.
 GpuDevice& gpu_device();
 bool shutdown_for_os_quit();
+// The device was created through the host XR runtime (XR_KHR_vulkan_enable2),
+// so a host session may use it; false for a device made without a runtime.
+bool gpu_device_through_xr();
 // Whether optimal-tiling images of `format` (a VkFormat; this header keeps
 // vulkan.h out) blit both ways with linear filtering on this device: what a
 // scaled presentation copy needs. False before the device exists.

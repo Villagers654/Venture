@@ -40,6 +40,17 @@ public interface Host {
   default boolean debuggerConnected() {
     throw new UnsupportedOperationException("Host debugger state unavailable");
   }
+  // A guest descriptor on a host file the framework opened for the app (a
+  // picked document handed to native code), with Linux open(2) flags; a
+  // negative errno on failure. closeGuestFd closes one the app gave back.
+  default int openDocumentFd(String hostPath, int flags) {
+    throw new UnsupportedOperationException("Guest descriptors unavailable");
+  }
+  default int closeGuestFd(int fd) {
+    throw new UnsupportedOperationException("Guest descriptors unavailable");
+  }
+  // A picked folder as the removable storage volume /storage/<id> (id "1A2B-3C4D").
+  default boolean mountDocumentRoot(String id, String hostPath) { return false; }
   default long[] processMemory() {
     throw new UnsupportedOperationException("Host process memory accounting unavailable");
   }
@@ -72,6 +83,13 @@ public interface Host {
   void releaseSurface(long handle);
   long createNativeActivity(android.app.NativeActivity activity, String library, String entry);
   void nativeActivityEvent(long handle, int event, long surface);
+  /**
+   * Queues an input event on a NativeActivity's input queue (fields: type, device, source, action,
+   * key code, scan code, meta state, repeat count, flags; axes by axis number); false without a queue.
+   */
+  default boolean nativeActivityInput(long handle, int[] fields, float[] axes, long downNanos, long eventNanos) {
+    return false;
+  }
   byte[] readAsset(String path);
   default java.io.InputStream openAsset(String path, int mode) throws java.io.IOException {
     byte[] data = readAsset(path);

@@ -1,3 +1,5 @@
+#include "cpu/engine_choice.h"
+#include "cpu/native_a64.h"
 #include "cpu/cpu.h"
 #include "cpu/outlined_atomics.h"
 #include "cpu/invalidation_gate.h"
@@ -19,7 +21,7 @@
 #include "platform/memory.h"
 #include "platform/process_info.h"
 #include <dynarmic/interface/A64/a64.h>
-#include <dynarmic/backend/x64/a64_jitstate.h>
+#include "cpu/jit_backend.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <dynarmic/interface/profiling.h>
 #include <algorithm>
@@ -27,6 +29,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <format>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -35,6 +38,14 @@
 
 namespace venture {
 namespace {
+// VENTURE_JIT_DEFER_IC=0 broadcasts every IC IVAU line on its own, as before the DSB deferral.
+bool defer_ic_lines() {
+  static const bool value = [] {
+    const auto* v = environment::getenv("VENTURE_JIT_DEFER_IC");
+    return !v || std::string_view(v) != "0";
+  }();
+  return value;
+}
 using Dynarmic::HaltReason;
 using Dynarmic::A64::VAddr;
 using Dynarmic::A64::Vector;
@@ -61,8 +72,18 @@ class Backend final : public CpuBackend {
   // Live-CPU peak logging only with the dispatch census (VENTURE_JIT_DISPATCH_CENSUS=1).
   const bool census = [] { const auto* e = environment::getenv("VENTURE_JIT_DISPATCH_CENSUS"); return e && std::string_view(e) == "1"; }();
   std::size_t peak = 0;
+  // CPUs of finished threads, reused by new ones: building a JIT (code cache,
+  // dispatch table, run and accessor code) took ~14 ms, and an app that starts
+  // a short thread per file read (CitraVR) stalled its caller by that much.
+  // VENTURE_JIT_CPU_POOL=<n> sets the size (0 disables).
+  const std::size_t pool_limit = [] {
+    const auto* e = environment::getenv("VENTURE_JIT_CPU_POOL");
+    return e ? std::size_t(std::strtoul(e, nullptr, 10)) : std::size_t(4);
+  }();
+  std::vector<std::unique_ptr<Cpu>> pool;
   const CpuBackendInfo& info() const override { return information; }
   std::unique_ptr<Cpu> create_cpu() override;
+  void retire_cpu(std::unique_ptr<Cpu> cpu) override;
   void invalidate(GuestAddr address, std::uint64_t size, InvalidationCause cause) override;
   void refresh_dispatch(GuestAddr address, std::uint64_t size, InvalidationCause cause = InvalidationCause::other);
 };
@@ -168,13 +189,15 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     config.tpidrro_el0 = &tpro_;
     // Keep load-time translations when the busiest thread exceeds 128 MiB.
     // This is a bounded reservation; the section commits pages only on emission.
-    config.code_cache_size = 256 * 1024 * 1024;
+    // The arm64 backend's branches reach at most 128 MiB.
+    config.code_cache_size = VENTURE_JIT_PORTABLE_BLOCKS ? 256 * 1024 * 1024 : 128 * 1024 * 1024;
     config.code_allocation_failed = alloc_failure::jit_code_refused;
     config.cntfrq_el0 = 1'000'000'000;
     config.ctr_el0 = 0x8444c004;  // 64-byte instruction/data lines.
     config.dczid_el0 = 0x10;     // DZP: the initial profile forbids DC ZVA.
     config.hook_data_cache_operations = true;
     config.hook_isb = true;
+    config.hook_dsb = defer_ic_lines();  // deferred IC IVAU lines are broadcast at the DSB that completes them
     config.wall_clock_cntpct = true;
     config.enable_cycle_counting = false;
     // Forward links inside a 64 KiB window skip the halt poll; backward and
@@ -248,9 +271,9 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
       config.diagnostic_entry.selected = [](VAddr pc) { return pc_trace::selection().contains(pc); };
       config.diagnostic_entry.user = this;
       config.diagnostic_entry.record = [](void* user, VAddr pc, const void* raw) noexcept {
-        const auto& state=*static_cast<const Dynarmic::Backend::X64::A64JitState*>(raw);
+        const auto& state=*static_cast<const jit_backend::A64State*>(raw);
         const auto slot=static_cast<DynarmicCpu*>(user)->pc_observer_slot_;
-        pc_trace::record(slot,pc,state.sp,state.GetPstate(),state.reg,
+        pc_trace::record(slot,pc,state.sp,jit_backend::pstate(state),jit_backend::registers(state),
                          platform::profile_thread_id(),api_result_trace::now());
       };
       config.nzcv_exit_liveness = false;
@@ -274,6 +297,45 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     jit_ = std::make_unique<Dynarmic::A64::Jit>(config);
     cache_begin_ = reinterpret_cast<std::uintptr_t>(jit_->CodeCacheBegin());
     cache_end_ = cache_begin_ + jit_->CodeCacheSize();
+    initial_pstate_ = jit_->GetPstate();
+    initial_fpcr_ = jit_->GetFpcr();
+    initial_fpsr_ = jit_->GetFpsr();
+  }
+  // A finished thread's CPU, before the pool keeps it (on that thread).
+  void retire() {
+    pretranslate::flush_reached();
+    JitBlockList::retire(std::move(block_list_));
+  }
+  // A pooled CPU for the calling thread, with the backend's mutex held: its
+  // translations stay, and everything else is as a new CPU has it. Ranges
+  // queued while pooled are applied; a new gate makes this thread its owner.
+  void reuse() {
+    invalidations_->enter([&](GuestAddr p, std::uint64_t n) { jit_->InvalidateCacheRange(p, n); });
+    invalidations_->leave();
+    invalidations_ = std::make_shared<InvalidationGate>();
+    for (int i = 0; i < 31; ++i) jit_->SetRegister(i, 0);
+    for (int i = 0; i < 32; ++i) jit_->SetVector(i, {0, 0});
+    jit_->SetSP(0);
+    jit_->SetPC(0);
+    jit_->SetPstate(initial_pstate_);
+    jit_->SetFpcr(initial_fpcr_);
+    jit_->SetFpsr(initial_fpsr_);
+    jit_->ClearExclusiveState();
+    backend_.monitor.ClearProcessor(slot_);
+    // Pending cache invalidation (HaltReason::CacheInvalidation) stays requested.
+    using enum HaltReason;
+    jit_->ClearHalt(Step | MemoryAbort | UserDefined1 | UserDefined2 | UserDefined3 | UserDefined4 |
+                    UserDefined5 | UserDefined6 | UserDefined7 | UserDefined8);
+    tp_ = tpro_ = 0;
+    exit_.reset();
+    fault_ = {};
+    svc_ = 0;
+    parked_ = false;
+    cache_operations_.clear();
+    external_halt_.store(false);
+    hints_reserved_ = false;
+    idle_hints_ = 0;
+    idle_ns_ = 0;
   }
   ~DynarmicCpu() override {
     pretranslate::flush_reached();  // a thread that ends without ever waiting
@@ -319,6 +381,12 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     }
   }
   void set_thread_name(std::string_view name) override { if (hints_) block_list_.name(name, false); }
+  bool has_idle_work() const noexcept override {
+    if (pretranslate::has_pending_reached()) return true;
+    if (!hints_ || external_halt_.load(std::memory_order_relaxed)) return false;
+    if (block_list_.hints_pending()) return true;
+    return block_list_.has_unsaved() && block_list_.snapshot_due(monotonic_ns());
+  }
   void idle(const std::function<bool()>& stop) noexcept override {
     pretranslate::flush_reached();
     if (!hints_ || external_halt_.load()) return;
@@ -351,6 +419,12 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
       log::info("jit", "Installed {} hints in {} ms of idle time", idle_hints_, idle_ns_ / 1'000'000);
       idle_hints_ = 0;
     }
+  }
+  void park() noexcept override {
+    if (jit_->IsExecuting()) { invalidations_->park(); parked_ = true; }
+  }
+  void unpark() noexcept override {
+    if (std::exchange(parked_, false)) invalidations_->unpark();
   }
   std::pair<std::shared_ptr<InvalidationGate>, std::uint64_t> queue_invalidation(GuestAddr p, std::uint64_t n) {
     return {invalidations_, invalidations_->queue(p, n, [&] { jit_->HaltExecution(HaltReason::UserDefined3); })};
@@ -387,6 +461,9 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   CpuProfileSnapshot profile_snapshot(std::uintptr_t ip) const noexcept override {
     return {jit_->GetPC(), ip >= cache_begin_ && ip < cache_end_, outlined_enabled_, outlined_counts_};
   }
+  void resolve_code(const std::uintptr_t* addresses, GuestAddr* pcs, std::size_t count) const override {
+    jit_->ResolveHostAddresses(addresses, pcs, count);
+  }
  private:
   Backend& backend_;
   std::size_t slot_;
@@ -395,6 +472,7 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   unsigned jit_bits_ = 0;
   std::array<std::uint64_t, 16> outlined_counts_{};
   std::uint64_t tp_{}, tpro_{};
+  std::uint32_t initial_pstate_ = 0, initial_fpcr_ = 0, initial_fpsr_ = 0;
   std::vector<std::uint8_t> portable_buffer_;  // the last cached block found (portable_block_source)
   std::unique_ptr<Dynarmic::A64::Jit> jit_;
   std::uintptr_t cache_begin_ = 0, cache_end_ = 0;
@@ -402,6 +480,7 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   CpuFault fault_{};
   std::uint32_t svc_{};
   std::shared_ptr<InvalidationGate> invalidations_ = std::make_shared<InvalidationGate>();
+  bool parked_ = false;
   std::vector<std::pair<GuestAddr, std::uint64_t>> cache_operations_;
   std::atomic<bool> external_halt_{false};
   JitBlockList block_list_;
@@ -452,6 +531,15 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   template<class T> bool exclusive(VAddr address, T value, T expected) {
     // Fault callbacks must not take the exclusive monitor: Dynarmic may hold it here.
     const auto mapped = data_address(address);
+    if constexpr (std::is_integral_v<T>) {
+      // One fault-contained CAS. The arm64 backend sends every store-exclusive
+      // here, and memory_accessible reads /proc/self/maps on Linux; only a
+      // fault takes that path below.
+      std::uint64_t old = 0;
+      if (!(address & (sizeof(T) - 1)) &&
+          platform::atomic_rmw(mapped, sizeof(T), platform::AtomicRmw::compare_exchange, expected, value, old))
+        return static_cast<T>(old) == expected;
+    }
     if ((address & (sizeof(T) - 1)) || !platform::memory_accessible(mapped, sizeof(T), true)) { memory_fault(address, true); return false; }
     return platform::compare_exchange(mapped, &value, &expected, sizeof(T));
   }
@@ -572,9 +660,9 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   }
   void CallSVCFastKnown(std::uint32_t immediate, const void* metadata, void* state) override {
     svc_ = immediate;
-    auto& registers = *static_cast<Dynarmic::Backend::X64::A64JitState*>(state);
+    auto& registers = *static_cast<jit_backend::A64State*>(state);
     if (hle::GuestFpScope fp(immediate == kSvcHleCallFastGuestFp);
-        dispatch_hle_in_jit(*static_cast<const hle::FunctionInfo*>(metadata), hle::Registers(registers.reg.data())))
+        dispatch_hle_in_jit(*static_cast<const hle::FunctionInfo*>(metadata), hle::Registers(jit_backend::registers(registers))))
       return;
     exit_ = has_hle_exception() ? CpuExit::HleException : CpuExit::Svc;
     jit_->HaltExecution();
@@ -584,12 +672,46 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     jit_->SetPC(address);
     if (exception == E::NoExecuteFault) { exit_ = CpuExit::MemoryFault; fault_ = {address, false, true}; }
     else exit_ = exception == E::Breakpoint ? CpuExit::Breakpoint : CpuExit::UndefinedInstruction;
+    if (exit_ == CpuExit::UndefinedInstruction) {
+      // The instruction the JIT refused, for a report: a guest SIGILL alone
+      // does not say whether the code was unsupported or not code at all.
+      static std::atomic<int> reported{0};
+      if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+        std::uint32_t word = 0;
+        const bool read = platform::read_memory(address, &word, sizeof(word));
+        constexpr const char* kinds[] = {"unallocated encoding", "reserved value", "unpredictable instruction",
+                                         "WFI", "WFE", "SEV", "SEVL", "YIELD", "BRK", "no-execute fault"};
+        const auto kind = std::size_t(exception);
+        log::warn("jit", "Undefined instruction at {:#x}: {} ({})", address,
+                  read ? std::format("{:08x}", word) : std::string("unreadable"),
+                  kind < std::size(kinds) ? kinds[kind] : "unknown exception");
+      }
+    }
     jit_->HaltExecution();
   }
   void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation, VAddr address) override {
     // Broadcast after leaving Run; simultaneous guest IC operations must not await each other's callbacks.
-    cache_operations_.emplace_back(align_down(address, 64), 64);
-    jit_->HaltExecution(HaltReason::UserDefined3);
+    // An IC IVAU completes at the next DSB (hook_dsb raises the ISB hook there), so the lines of one
+    // __clear_cache loop are gathered and merged and leave Run once, not once per 64-byte line: CitraVR's
+    // JIT invalidated 17 M lines in a minute, each a broadcast that halted every running thread.
+    const auto line = align_down(address, 64);
+    if (!defer_ic_lines()) {
+      cache_operations_.emplace_back(line, 64);
+      jit_->HaltExecution(HaltReason::UserDefined3);
+      return;
+    }
+    if (!cache_operations_.empty()) {
+      auto& [p, n] = cache_operations_.back();
+      if (line >= p && line <= p + n) {
+        n = std::max(n, line + 64 - p);
+        return;
+      }
+    }
+    cache_operations_.emplace_back(line, 64);
+    if (cache_operations_.size() >= 256) jit_->HaltExecution(HaltReason::UserDefined3);
+  }
+  void InstructionSynchronizationBarrierRaised() override {
+    if (!cache_operations_.empty()) jit_->HaltExecution(HaltReason::UserDefined3);
   }
   void AddTicks(std::uint64_t) override {}
   std::uint64_t GetTicksRemaining() override { return 1ull << 60; }
@@ -597,6 +719,12 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
 };
 std::unique_ptr<Cpu> Backend::create_cpu() {
   std::lock_guard lock(mutex);
+  if (!pool.empty()) {
+    auto cpu = std::move(pool.back());
+    pool.pop_back();
+    static_cast<DynarmicCpu*>(cpu.get())->reuse();
+    return cpu;
+  }
   auto it = std::find(cpus.begin(), cpus.end(), nullptr);
   if (it == cpus.end()) throw std::runtime_error("Dynarmic exclusive monitor slots exhausted (" + std::to_string(cpus.size()) + " threads)");
   auto cpu = std::make_unique<DynarmicCpu>(*this, static_cast<std::size_t>(it - cpus.begin()));
@@ -606,6 +734,18 @@ std::unique_ptr<Cpu> Backend::create_cpu() {
     if (live > peak) { peak = live; log::info("cpu", "A64 live CPUs peak {}/{}", peak, cpus.size()); }
   }
   return cpu;
+}
+void Backend::retire_cpu(std::unique_ptr<Cpu> cpu) {
+  if (!cpu) return;
+  if (pool_limit) {
+    static_cast<DynarmicCpu*>(cpu.get())->retire();
+    std::lock_guard lock(mutex);
+    if (pool.size() < pool_limit) {
+      pool.push_back(std::move(cpu));
+      return;
+    }
+  }
+  cpu.reset();  // outside the mutex: the destructor takes it
 }
 void Backend::invalidate(GuestAddr p, std::uint64_t n, InvalidationCause cause) {
   if (!n) return;
@@ -628,7 +768,19 @@ void Backend::refresh_dispatch(GuestAddr p, std::uint64_t n, InvalidationCause c
 }
 }
 CpuBackend& cpu_backend() {
-  static auto* backend = process_config().isa() == GuestIsa::a32 ? &a32_cpu_backend() : new Backend;
+  static auto* backend = [] () -> CpuBackend* {
+    // This build carries its host architecture's Dynarmic backend, and on
+    // Linux AArch64 the native-a64 engine, which process_engine() picks when
+    // the host can run A64 guest code directly.
+    constexpr auto translated = build_arch() == HostArch::arm64 ? CpuEngine::dynarmic_arm64 : CpuEngine::dynarmic_x64;
+    const auto& choice = process_engine();
+#if VENTURE_NATIVE_A64
+    if (choice.engine == CpuEngine::native_a64) return &native_a64_backend();
+#endif
+    if (choice.engine != translated)
+      throw std::runtime_error(std::string("this build has no ") + engine_name(choice.engine) + " engine: " + choice.reason);
+    return process_config().isa() == GuestIsa::a32 ? &a32_cpu_backend() : new Backend;
+  }();
   return *backend;
 }
 }

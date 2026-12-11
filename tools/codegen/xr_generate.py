@@ -36,11 +36,12 @@ MANUAL_EXT = [
     'XR_FB_passthrough', 'XR_META_boundary_visibility',
     'XR_FB_spatial_entity', 'XR_FB_spatial_entity_query', 'XR_FB_spatial_entity_storage',
     'XR_FB_scene', 'XR_FB_scene_capture', 'XR_EXT_debug_utils', 'XR_META_passthrough_color_lut',
+    'XR_FB_spatial_entity_container', 'XR_META_spatial_entity_discovery', 'XR_META_spatial_entity_mesh',
 ]
 MANUAL = set('''xrGetInstanceProcAddr xrEnumerateApiLayerProperties
 xrEnumerateInstanceExtensionProperties xrCreateInstance xrDestroyInstance
 xrGetInstanceProperties xrGetSystem xrGetSystemProperties xrCreateSession
-xrDestroySession xrCreateReferenceSpace xrDestroySpace xrBeginSession xrEndSession xrRequestExitSession xrPollEvent xrWaitFrame xrBeginFrame
+xrDestroySession xrCreateReferenceSpace xrGetReferenceSpaceBoundsRect xrDestroySpace xrBeginSession xrEndSession xrRequestExitSession xrPollEvent xrWaitFrame xrBeginFrame
 xrEndFrame xrEnumerateSwapchainFormats xrCreateSwapchain xrDestroySwapchain
 xrEnumerateSwapchainImages xrAcquireSwapchainImage xrWaitSwapchainImage
 xrReleaseSwapchainImage xrSuggestInteractionProfileBindings
@@ -48,6 +49,8 @@ xrGetCurrentInteractionProfile xrInitializeLoaderKHR xrCreateHandTrackerEXT
 xrDestroyHandTrackerEXT xrLocateHandJointsEXT xrGetHandMeshFB xrLocateSpaces
 xrGetDeviceSampleRateFB xrEnumerateBoundSourcesForAction xrGetInputSourceLocalizedName xrApplyHapticFeedback xrStopHapticFeedback
 xrCreateActionSpace xrLocateSpace xrPerfSettingsSetPerformanceLevelEXT xrEnumerateViewConfigurationViews
+xrEnumeratePerformanceMetricsCounterPathsMETA xrSetPerformanceMetricsStateMETA xrGetPerformanceMetricsStateMETA
+xrQueryPerformanceMetricsCounterMETA
 xrCreateActionSet xrDestroyActionSet xrCreateAction xrDestroyAction xrAttachSessionActionSets xrSyncActions
 xrGetActionStateBoolean xrGetActionStateFloat xrGetActionStateVector2f xrGetActionStatePose'''.split())
 

@@ -284,6 +284,14 @@ public:
     }
 
     void ReserveBlocks(size_t count) { emitter.ReserveBlocks(count); }
+    void ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const {
+        emitter.ResolveHostAddresses(addresses, pcs, count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (pcs[i]) {
+                pcs[i] = A64::LocationDescriptor{IR::LocationDescriptor{pcs[i]}}.PC();
+            }
+        }
+    }
 
     bool PrecompileIdle(u64 value) {
         if (Atomic::Load(&jit_state.halt_reason) != 0) return false;
@@ -396,17 +404,24 @@ private:
         };
 
         // JIT Compile
-        const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
+        const auto get_code = [this](u64 vaddr) {
+            const auto word = conf.callbacks->MemoryReadCode(vaddr);
+            if (word)
+                emitter.code_reads.emplace_back(vaddr, *word);
+            return word;
+        };
         // LocationDescriptor ctor() does important ops (like tflags) do not skip
         auto const arch_descriptor = A64::LocationDescriptor{descriptor};
         SetCompilePhase(CompilePhase::Decode);
         ir_block.Reset(arch_descriptor);
         emitter.inlined_code.clear();
+        emitter.code_reads.clear();
         A64::Translate(ir_block, arch_descriptor, get_code,
             {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, true,
              conf.enable_bounded_halt_polling && !conf.enable_cycle_counting,
              conf.inline_outlined_atomics && !conf.diagnostic_entry.record, &emitter.inlined_code,
-             conf.diagnostic_entry.record ? conf.diagnostic_entry.selected : std::function<bool(u64)>{}});
+             conf.diagnostic_entry.record ? conf.diagnostic_entry.selected : std::function<bool(u64)>{},
+             conf.hook_isb && conf.hook_dsb});
         Optimization::Optimize(ir_block, conf, polyfill_options);
         const auto emitted = emitter.Emit(ir_block);
         SetCompilePhase(CompilePhase::Finalize);
@@ -509,6 +524,10 @@ bool Jit::Precompile(std::uint64_t descriptor) {
 
 void Jit::ReserveBlocks(std::size_t count) {
     impl->ReserveBlocks(count);
+}
+
+void Jit::ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const {
+    impl->ResolveHostAddresses(addresses, pcs, count);
 }
 
 bool Jit::PrecompileIdle(std::uint64_t descriptor) {

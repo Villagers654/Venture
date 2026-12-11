@@ -137,6 +137,10 @@ public:
     /// Owner-thread only: sizes the block tables for `count` more blocks, so that
     /// installing them later never rehashes the tables on a busy frame.
     void ReserveBlocks(std::size_t count);
+
+    /// Venture: for each host address, the guest PC of the compiled block whose code holds it
+    /// (0: none), for sampling profilers. Only on the thread that runs this JIT, outside Run.
+    void ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const;
     /// Lock-free identity observation; never reads live architectural registers.
     std::uint32_t GetProfileCookie() const;
 

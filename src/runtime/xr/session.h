@@ -1,15 +1,19 @@
 #pragma once
 #include "xr/api.h"
 #include "xr/display_timing.h"
+#include "xr/focus_dips.h"
 #include "xr/frame_hitches.h"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
 
 namespace venture::xr {
-enum class SessionOwner { none, openxr, vrapi };
+// panel: Venture's own session showing a 2D app's panel (xr/panel_window.h).
+enum class SessionOwner { none, openxr, vrapi, panel };
 struct HostWaiter;
 
 // Shared by both APIs. Callers keep the recursive lock while operating on the
@@ -46,6 +50,7 @@ struct Session {
   std::uint64_t completed_startup_frames = 0;  // empty host frames ended for abandoned guest frames
   bool profile_eye_seen = false;
   std::uint64_t end_errors = 0, last_report_frame = 0;
+  std::uint64_t deferred_begins = 0;  // guest Begins whose host Begin followed an in-flight End
   std::chrono::steady_clock::time_point last_report_time{};
   FrameHitches hitches;  // per periodic report window
   // The first submission's display time and clock, for the display clock rate.
@@ -92,11 +97,10 @@ struct Session {
     // one, and the largest difference: the guest located poses for its time.
     std::uint64_t mispredicted = 0;
     std::int64_t max_misprediction_ns = 0;
-    // Asynchronous submission (VENTURE_XR_ASYNC_END=1, with the lead): the host
-    // waiter makes a led session's host xrEndFrame and then its next host wait.
-    // A runtime that blocks in xrEndFrame until its next wake-up (SteamVR) then
-    // holds the waiter instead of the guest's frame thread, and led waits can
-    // start the next frame before that wake-up.
+    // Asynchronous submission (VENTURE_XR_ASYNC_END=1): the host waiter makes
+    // the host xrEndFrame (and, when adaptive lead is active, its next host wait).
+    // A runtime that blocks in xrEndFrame (SteamVR) then holds the waiter instead
+    // of the guest's render thread; without lead, the next xrWaitFrame awaits it.
     bool async = false;
     std::uint64_t async_ends = 0;
   } lead;
@@ -122,6 +126,9 @@ struct Session {
   void observe_display_period(std::int64_t, DisplayTiming::Source);
   void observe_host_event(const XrEventDataBuffer&);
   XrResult create(SessionOwner, const XrGraphicsBindingVulkanKHR *binding = nullptr);
+  // A session on the game's own graphics (`graphics`: the XrSessionCreateInfo next chain,
+  // such as a GLES binding), with no GPU queue of Venture's: libvrapi.so on Android headsets.
+  XrResult create_native(SessionOwner, const void *graphics);
   XrResult destroy(SessionOwner);
   // Host xrBeginSession/xrEndSession for either owner; both reset frame state.
   XrResult begin_session(const XrSessionBeginInfo *);
@@ -130,16 +137,31 @@ struct Session {
   // its EXITING event private for an Activity-driven host quit; guest requests
   // retain the normal OpenXR exit contract.
   bool host_stop_requested = false, guest_exit_requested = false;
+  // The host runtime ended the session on its own (EXITING that neither
+  // Venture nor the game asked for: a quit from SteamVR's dashboard). A Quest
+  // menu quit never shows the game EXITING either: the runtime quits it
+  // through the Activity lifecycle (app_runtime.cpp's monitor), as for a stop
+  // the launcher requests, which a later session does not undo.
+  std::atomic<bool> host_ended{false};
+  // Brief host focus dips the game never sees (xrPollEvent and VrApi's event pump).
+  FocusDips focus_dips;
   XrResult request_host_stop();
   XrResult request_exit(SessionOwner expected = SessionOwner::none);
-  bool deliver_host_event(const XrEventDataBuffer&) const;
+  // Whether the game sees `event`: a host EXITING only after the game's own
+  // exit request. Records host_ended.
+  bool deliver_host_event(const XrEventDataBuffer&);
   XrResult wait(const XrFrameWaitInfo *, XrFrameState *);
   XrResult begin(const XrFrameBeginInfo *);
   // `owned` keeps everything `info` points to alive after the call returns; with
-  // it, a led session may submit asynchronously (FrameLead::async).
-  XrResult end(const XrFrameEndInfo *, std::shared_ptr<const void> owned = {});
+  // it, a led session may submit asynchronously (FrameLead::async). With a
+  // `completed` wait too (blocks until the frame's GPU work has completed;
+  // throws on failure), the host waiter makes the host xrEndFrame after it
+  // whenever the waiter is free, and the game's thread goes on meanwhile; the
+  // next Begin, and the guest's next host wait, follow that End.
+  XrResult end(const XrFrameEndInfo *, std::shared_ptr<const void> owned = {},
+               std::function<void()> completed = {});
   // The next end() may submit asynchronously; the caller holds the mutex.
-  bool async_end_ready() const { return lead.async && lead_active(); }
+  bool async_end_ready() const { return lead.async && owner == SessionOwner::openxr && state == XR_SESSION_STATE_FOCUSED; }
   // Waits until an asynchronous host xrEndFrame has returned: the submission
   // borrows host swapchain and space handles. Destroying any host object first
   // calls this. The caller may hold the API state lock, never a queue lock.
@@ -149,16 +171,20 @@ struct Session {
   void notify_frame_waiters();
 
 private:
+  // After a host xrCreateSession: this session's state for `owner`.
+  void created(SessionOwner owner);
   void note(XrResult);
   void reset_frames();
   void observe_host_frame(const XrFrameState&, std::int64_t returned_ns, std::int64_t frame_chain_ns, bool led);
   std::shared_ptr<HostWaiter> host_waiter;
   bool lead_active() const;
   void request_host_wait();
-  // Hands `info` (kept alive by `owned`) to the host waiter: host xrEndFrame,
-  // then the next host wait (only the wait without `owned`). False if a host
-  // wait is already outstanding.
-  bool request_host_end(const XrFrameEndInfo& info, std::shared_ptr<const void> owned);
+  // Hands `info` (kept alive by `owned`) to the host waiter: host xrEndFrame
+  // after `completed` (if any; moved from only when accepted) has returned,
+  // then the next host wait unless there was `completed`. False if the waiter
+  // is busy.
+  bool request_host_end(const XrFrameEndInfo& info, std::shared_ptr<const void> owned,
+                        std::function<void()>& completed);
   bool host_wait_pending();
   // Blocks for the requested host wait; the caller holds no session mutex.
   // A cancelled take (loss, end, destroy) returns without a frame.
@@ -169,6 +195,9 @@ private:
   void cancel_host_wait();
 };
 Session &session();
+// The display rate: the runtime's (XR_FB_display_refresh_rate) once it reports one, else
+// the observed or default period's. For VrApi's properties and the guest's OpenXR query.
+XrResult display_refresh_rate(XrSession, float *out);
 // Creates a host swapchain for `info`, falling back when the host rejects its format. Neither
 // VrApi nor guest OpenXR swapchain formats are negotiated with the host, and a host may reject
 // a format it lists (or not offer it at all: SteamVR on Windows has no 8-bit UNORM). An 8-bit

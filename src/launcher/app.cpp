@@ -1,5 +1,9 @@
+#define STB_IMAGE_RESIZE_IMPLEMENTATION
+#define STB_IMAGE_RESIZE_STATIC
+#include <stb_image_resize2.h>
 #include "launcher/exit_report.h"
 #include "launcher/app.h"
+#include "launcher/document_picker.h"
 #include "launcher/i18n/i18n.h"
 #include "common/library/import.h"
 #include "common/download/asset_files.h"
@@ -7,12 +11,18 @@
 #include "common/saves_migration.h"
 #include "hle/ovrplatform/broker.h"
 #include "common/log.h"
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <csignal>
+#include <fstream>
+#include <utility>
 #include "launcher/ui/logo.h"
 #include "launcher/ui/style.h"
 #include "launcher/window_style.h"
 #include <imgui_impl_sdl3.h>
+#include <imgui_internal.h>
 #include <imgui_impl_sdlrenderer3.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STBIW_WINDOWS_UTF8
@@ -42,12 +52,30 @@ void save_screenshot(SDL_Renderer *renderer, const fs::path &file) {
 // display's scale (Windows' DPI scale, Wayland's buffer scale such as 1.25 or
 // 1.5), so text, logos and edges are rasterized for the pixels they land on.
 static float ui_scale(SDL_Window *window) {
+#ifdef __ANDROID__
+  // A headset panel has a fixed size the user does not drag: the display's
+  // scale, but never so large that the narrowest layout (900 x 620) overflows.
+  int width = 0, height = 0;
+  SDL_GetWindowSizeInPixels(window, &width, &height);
+  const float fit = width > 0 && height > 0 ? std::min(width / 900.f, height / 620.f) : 1.f;
+  return std::max(1.f, std::min(SDL_GetWindowDisplayScale(window), fit));
+#else
   return std::max(1.f, SDL_GetWindowDisplayScale(window));
+#endif
 }
 // Pixels per window coordinate: 1 on Windows, the buffer scale on Wayland.
 static float pixel_density(SDL_Window *window) {
   const auto density = SDL_GetWindowPixelDensity(window);
   return density > 0 ? density : 1.f;
+}
+// Current display's native refresh rate for the monitor hosting `window`.
+static float window_refresh_hz(SDL_Window *window) {
+  SDL_DisplayID display = window ? SDL_GetDisplayForWindow(window) : 0;
+  if (!display) display = SDL_GetPrimaryDisplay();
+  const SDL_DisplayMode *mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
+  if (mode && mode->refresh_rate >= 24.f && mode->refresh_rate <= 1000.f)
+    return mode->refresh_rate;
+  return 60.f;
 }
 namespace {
 SDL_Renderer *g_ime_renderer = nullptr;
@@ -81,6 +109,10 @@ void App::fit_window() {
     min_height = std::min(min_height, height);
   }
   if (options_.smoke_view.ends_with("-narrow")) width = min_width;  // screenshots of the narrow layout
+  if (options_.smoke_width > 0 && options_.smoke_height > 0) {  // screenshots of a larger display than this one
+    width = options_.smoke_width;
+    height = options_.smoke_height;
+  }
   SDL_SetWindowMinimumSize(window_, min_width, min_height);
   SDL_SetWindowSize(window_, width, height);
 }
@@ -89,8 +121,18 @@ App::App(Options options) : Core(std::move(options)) {
   settings_adb_ = paths::utf8(settings_.adb);
   settings_key_hex_ = settings_.key_color;
   prefer_native_video_driver();
-  if (!SDL_Init(SDL_INIT_VIDEO))
+#if defined(__linux__) && !defined(__ANDROID__)
+  // A gamepad moves through the launcher like the keyboard (SteamOS's game
+  // mode and the Steam Frame give apps a gamepad); touch and controller rays
+  // arrive as mouse input.
+  constexpr SDL_InitFlags kSubsystems = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD;
+#else
+  constexpr SDL_InitFlags kSubsystems = SDL_INIT_VIDEO;
+#endif
+  if (!SDL_Init(kSubsystems))
     throw std::runtime_error(std::string(video_unavailable_message()) + " (" + SDL_GetError() + ")");
+  // Linux: wayland, or x11 on gamescope's Xwayland (window_style.h).
+  log::info("launcher", "Video driver: {}", SDL_GetCurrentVideoDriver());
   window_ = SDL_CreateWindow(
       "Venture", 1380, 880,
       SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN |
@@ -107,7 +149,13 @@ App::App(Options options) : Core(std::move(options)) {
           float x = float(point->x), y = float(point->y);
           if (app->renderer_)
             SDL_RenderCoordinatesFromWindow(app->renderer_, x, y, &x, &y);
-          return chrome::hit_test(app->chrome_, {int(x), int(y)});
+          const auto result = chrome::hit_test(app->chrome_, {int(x), int(y)});
+          if (result == SDL_HITTEST_DRAGGABLE) {
+            const auto &lc = app->titlebar_controls_;
+            if (x >= lc.x && x < lc.x + lc.w && y >= lc.y && y < lc.y + lc.h)
+              return SDL_HITTEST_NORMAL;
+          }
+          return result;
         },
         this);
   SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED,
@@ -126,6 +174,7 @@ App::App(Options options) : Core(std::move(options)) {
   ImGui::CreateContext();
   auto &io = ImGui::GetIO();
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+  if (kSubsystems & SDL_INIT_GAMEPAD) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
   io.IniFilename = nullptr;
   ui::load_fonts();
   theme();
@@ -143,13 +192,37 @@ App::App(Options options) : Core(std::move(options)) {
     SDL_ShowWindow(window_);
   if (options_.smoke_view == "downloads")
     page_ = 1;
+  if (options_.smoke_view == "library-collapsed" || options_.smoke_view == "library-collapsed-tip")
+    settings_.sidebar_collapsed = true;
   // The library searched for the text after ':' (library-search:, library-hover:,
   // library-menu:), for screenshots of particular cards.
   if (const auto colon = options_.smoke_view.find(':');
       options_.smoke_view.starts_with("library-") && colon != std::string::npos)
     search_ = options_.smoke_view.substr(colon + 1);
-  if (options_.smoke_view == "settings" || options_.smoke_view == "settings-end" ||
-      options_.smoke_view == "settings-runtime")
+  // Settings > Updates (with --smoke-version 0.3.0-alpha.2 for a pre-release's
+  // look): settings-updates as it is, -stable with Stable chosen, -switch on
+  // Stable with the dialog choosing Experimental shows. Nothing is saved.
+  if (options_.smoke_view.starts_with("settings-updates")) page_ = 2;
+  if (options_.smoke_view == "settings-updates-stable" || options_.smoke_view == "settings-updates-switch")
+    settings_.experimental_updates = false;
+  if (options_.smoke_view == "settings-updates-switch") experimental_switch_ = true;
+  // The update dialog for screenshots: update-dialog (Windows, installs and restarts),
+  // -downloading (40% in), -installing (downloaded, files being replaced), -page (a copy that
+  // updates from the release page). Nothing downloads.
+  if (options_.smoke_view.starts_with("update-dialog")) {
+    update_checked_ = true;
+    update_ = Update{"0.3.0-alpha.19", "https://github.com/Villagers654/Venture/releases/tag/v0.3.0-alpha.19"};
+    update_->method = options_.smoke_view == "update-dialog-page" ? update::Method::page : update::Method::folder;
+    update_->file = update::Asset{"Venture-windows64.zip", "", 100};
+    update_->sums = update::Asset{"SHA256SUMS", "", 1};
+    if (options_.smoke_view == "update-dialog-downloading" || options_.smoke_view == "update-dialog-installing") {
+      update_->downloading = true;
+      update_->done->store(options_.smoke_view == "update-dialog-installing" ? 96'000'000 : 38'400'000);
+      update_->total->store(96'000'000);
+    }
+  }
+  if (options_.smoke_view == "settings" || options_.smoke_view.starts_with("settings-end") ||
+      options_.smoke_view == "settings-runtime" || options_.smoke_view == "settings-runtime-xr")
     page_ = 2;
   // The texture compression warning from Settings > Runtime (nothing is changed).
   if (options_.smoke_view == "settings-runtime-texture-warning") {
@@ -157,10 +230,10 @@ App::App(Options options) : Core(std::move(options)) {
     texture_warning_ = [] {};
   }
   // Display override examples for screenshots: display (defaults), display-menu,
-  // display-rates, display-mirror, display-mirror-eye and display-pc-audio (open lists),
+  // display-rates, display-mirror, display-mirror-eye, display-pc-audio and display-overlay (open lists),
   // display-scale and display-custom (their extra rows); game-settings-override
   // shows a game's own choices, game-settings-override-end down to its Runtime card.
-  if (options_.smoke_view.starts_with("display")) page_ = 2;
+  if (options_.smoke_view.starts_with("display") || options_.smoke_view.starts_with("settings-device")) page_ = 2;
   // In memory only: smoke views never save settings.
   if (options_.smoke_view == "display-scale") {
     settings_.display.resolution = "percent";
@@ -172,7 +245,7 @@ App::App(Options options) : Core(std::move(options)) {
   }
   if (options_.smoke_view.starts_with("game-settings-override") && !options_.smoke_select.empty())
     settings_.game_display[options_.smoke_select] = {.resolution = "quest3", .rate = "144", .mirror = "full", .mirror_eye = "right",
-                                                     .pc_audio = "on", .texture_compression = "auto", .texture_compression_threshold = 75};
+                                                     .pc_audio = "on", .overlay = "on", .texture_compression = "auto", .texture_compression_threshold = 75};
   // game-settings-advanced opens a game's Advanced card; -changed has one switch turned off.
   if (options_.smoke_view == "game-settings-advanced-changed" && !options_.smoke_select.empty())
     settings_.game_display.try_emplace(options_.smoke_select, library::game_display_defaults())
@@ -188,23 +261,35 @@ App::App(Options options) : Core(std::move(options)) {
     signing_in_ = auth_manual_ = true;
     link_handler_ = options_.smoke_view == "manual-sign-in" ? 1 : -1;
     auth_url_ = "https://auth.meta.com/native_sso/confirm?native_app_id=512466987071624&native_sso_etoken=EXAMPLE";
-    auth_status_ = "Meta's sign-in window could not open. Sign in manually below.";
+    auth_status_ = i18n::tr("Meta's sign-in opened in your browser. Sign in there; the steps are below.");
   }
   if (options_.smoke_view == "import" || options_.smoke_view == "import-end" || options_.smoke_view == "import-link")
     page_ = 4;
   // The dialog Report issue / Upload debug report shows; nothing is saved or uploaded.
+  // report: the uploaded link; report-uploading and report-failed: the other two states.
   if (options_.smoke_view == "report")
     report_ = SharedReport{{}, "https://dpaste.com/EXAMPLE00", {}};
+  if (options_.smoke_view == "report-uploading") report_ = SharedReport{"venture-report.txt", {}, {}};
+  if (options_.smoke_view == "report-failed")
+    report_ = SharedReport{"venture-report.txt", {}, "The upload service didn't answer."};
   // The update dialog an installed copy shows (nothing downloads until Update now).
-  if (options_.smoke_view == "update") {
+  // update-experimental: the experimental channel's offer of a pre-release;
+  // update-stable-older: Stable's offer of an older release to a pre-release build.
+  if (options_.smoke_view == "update" || options_.smoke_view == "update-experimental" ||
+      options_.smoke_view == "update-stable-older") {
     const std::string release = "https://github.com/Villagers654/Venture/releases/";
+    const std::string version = options_.smoke_view == "update"                ? "0.2.6"
+                                : options_.smoke_view == "update-stable-older" ? "0.2.5.1"
+                                                                               : "0.3.0-alpha.3";
     update_checked_ = true;
-    update_ = Update{"0.1.1", release + "tag/v0.1.1"};
+    update_ = Update{version, release + "tag/v" + version};
     update_->method = update::Method::installer;
-    update_->file = update::Asset{"Venture-windows64-setup.exe", release + "download/v0.1.1/Venture-windows64-setup.exe"};
-    update_->sums = update::Asset{"SHA256SUMS", release + "download/v0.1.1/SHA256SUMS"};
+    update_->file = update::Asset{"Venture-windows64-setup.exe", release + "download/v" + version + "/Venture-windows64-setup.exe"};
+    update_->sums = update::Asset{"SHA256SUMS", release + "download/v" + version + "/SHA256SUMS"};
   }
-  if (!options_.smoke_import.empty())
+  // Screenshots of the Controls page read a controls file there (draw_controls).
+  if (!options_.smoke_import.empty() &&
+      !(options_.smoke_view.starts_with("controls") && options_.smoke_import.extension() == ".json"))
     scan_local(options_.smoke_import);
 }
 App::~App() {
@@ -215,6 +300,8 @@ App::~App() {
   for (auto &[pixels, texture] : steam_logos_)
     SDL_DestroyTexture(texture);
   for (auto &[pixels, texture] : discord_logos_)
+    SDL_DestroyTexture(texture);
+  for (auto &[pixels, texture] : hearts_)
     SDL_DestroyTexture(texture);
   if (ImGui::GetCurrentContext()) {
     ImGui_ImplSDLRenderer3_Shutdown();
@@ -236,6 +323,7 @@ void App::wake() {
 }
 void App::on_refresh() { textures_->retry(); }
 void App::on_art_changed(std::string_view id) { textures_->forget(id); }
+void App::on_needs_android_2d(std::string_view id) { android_2d_after_exit_.emplace_back(id); }
 void App::on_install_queued() {
   // A smoke that opens a game page keeps it so the page's progress is visible.
   if (options_.smoke_select.empty())
@@ -382,28 +470,31 @@ SDL_Texture *App::logo(int pixels) {
     }
   return it->second;
 }
-SDL_Texture *App::controller_texture(const art::Image *image) {
-  if (!image) return nullptr;
-  auto [it, inserted] = controller_textures_.try_emplace(image, nullptr);
-  if (inserted && !image->rgba.empty()) {
-    if (SDL_Surface *surface = SDL_CreateSurfaceFrom(image->width, image->height, SDL_PIXELFORMAT_ABGR8888,
-                                                     const_cast<unsigned char *>(image->rgba.data()), image->width * 4)) {
-      it->second = SDL_CreateTextureFromSurface(renderer_, surface);
-      if (it->second) SDL_SetTextureScaleMode(it->second, SDL_SCALEMODE_LINEAR);
-      SDL_DestroySurface(surface);
-    }
-  } else if (inserted) {
-    int w = 0, h = 0, channels = 0;
-    if (unsigned char *pixels = stbi_load_from_memory(image->png.data(), int(image->png.size()), &w, &h, &channels, 4)) {
-      if (SDL_Surface *surface = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ABGR8888, pixels, w * 4)) {
-        it->second = SDL_CreateTextureFromSurface(renderer_, surface);
-        if (it->second) SDL_SetTextureScaleMode(it->second, SDL_SCALEMODE_LINEAR);
-        SDL_DestroySurface(surface);
-      }
-      stbi_image_free(pixels);
-    }
+SDL_Texture *App::controller_texture(const art::Image *image, int width, int height) {
+  if (!image || image->rgba.empty() || width <= 0 || height <= 0) return nullptr;
+  // Never larger than drawn: a bigger window shows the picture itself.
+  if (width >= image->width || height >= image->height) width = image->width, height = image->height;
+  auto &slot = controller_textures_[image];
+  if (slot.texture && slot.width == width && slot.height == height) return slot.texture;
+  if (slot.texture) SDL_DestroyTexture(slot.texture);
+  slot = {nullptr, width, height};
+  std::vector<unsigned char> scaled;
+  const unsigned char *pixels = image->rgba.data();
+  if (width != image->width || height != image->height) {
+    scaled.resize(size_t(width) * height * 4);
+    // Straight alpha in, straight alpha out; stb weights by alpha, so edges keep no dark fringe.
+    if (!stbir_resize_uint8_srgb(image->rgba.data(), image->width, image->height, image->width * 4, scaled.data(),
+                                 width, height, width * 4, STBIR_RGBA))
+      return nullptr;
+    pixels = scaled.data();
   }
-  return it->second;
+  if (SDL_Surface *surface = SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_ABGR8888,
+                                                   const_cast<unsigned char *>(pixels), width * 4)) {
+    slot.texture = SDL_CreateTextureFromSurface(renderer_, surface);
+    if (slot.texture) SDL_SetTextureScaleMode(slot.texture, SDL_SCALEMODE_LINEAR);
+    SDL_DestroySurface(surface);
+  }
+  return slot.texture;
 }
 SDL_Texture *App::turned_texture(const art::Image *image, const std::shared_ptr<const art::Shot> &shot) {
   if (!image || !shot || shot->rgba.empty()) return nullptr;
@@ -439,14 +530,51 @@ SDL_Texture *App::discord_logo(int pixels) {
     }
   return it->second;
 }
+SDL_Texture *App::heart(int pixels, bool outline) {
+  auto [it, inserted] = hearts_.try_emplace(outline ? -pixels : pixels, nullptr);
+  if (inserted)
+    if (SDL_Surface *surface = ui::heart_surface(pixels, outline)) {
+      it->second = SDL_CreateTextureFromSurface(renderer_, surface);
+      SDL_DestroySurface(surface);
+    }
+  return it->second;
+}
 void App::tick() {
   Core::tick();
+  for (const auto ids = std::exchange(android_2d_after_exit_, {}); const auto &id : ids) {
+    const auto *g = game(id);
+    if (!g || (running_.contains(id) && !running_.at(id).exit)) continue;
+    if (const auto size = android_2d_download(id))
+      android_2d_ask_ = Android2dAsk{id, play_key(id), g->name, *size};
+    else
+      action([&] { play_as(id, play_key(id)); });
+  }
   take_import_picks();
+  take_controls_files();
   textures_->drain();
   for (auto &g : visible_games())
     textures_->request(g, !options_.offline, store_id_of(g.id));
 }
+#ifndef __ANDROID__
+// SDL's dialogs give paths here (launcher/document_picker.h).
+bool pick_documents(bool, std::function<void(std::vector<std::string>)>) { return false; }
+#endif
+
 void App::choose_import(bool folder) {
+  // A system document picker (Android's): the files or folder picked are one
+  // pick, their addresses one per line, so an APK and its expansion files
+  // picked together import together.
+  if (pick_documents(folder, [this](std::vector<std::string> uris) {
+        if (uris.empty()) return;  // cancelled
+        std::string picks;
+        for (const auto &uri : uris) picks += (picks.empty() ? "" : "\n") + uri;
+        {
+          std::lock_guard lock(import_mutex_);
+          import_picks_.push_back(paths::from_utf8(picks));
+        }
+        wake();
+      }))
+    return;
   // Portal (or zenity) dialogs answer on another thread; picks queue up for
   // the UI thread.
   auto picked = [](void *self, const char *const *files, int) {
@@ -464,7 +592,10 @@ void App::choose_import(bool folder) {
   if (folder) {
     SDL_ShowOpenFolderDialog(picked, this, window_, nullptr, false);
   } else {
-    static const SDL_DialogFileFilter filters[] = {{"Android apps and archives", "apk;zip"}};
+    // The names stay valid until the dialog's callback: translations are static text.
+    static SDL_DialogFileFilter filters[] = {{nullptr, "apk;zip"}};
+    // i18n: File type filter in the system's file picker for Import (.apk and .zip files).
+    filters[0].name = i18n::tr("Android apps and archives");
     SDL_ShowOpenFileDialog(picked, this, window_, filters, 1, nullptr, false);
   }
 }
@@ -490,6 +621,43 @@ void App::choose_save_folder(const std::string &app_id) {
   SDL_ShowOpenFolderDialog(picked, new Pick{this, app_id}, window_, nullptr, false);
 }
 
+void App::choose_controls_file(bool save, const std::string &game) {
+  auto picked = [](void *data, const char *const *files, int) {
+    std::unique_ptr<std::pair<App *, ControlsFilePick>> pick(static_cast<std::pair<App *, ControlsFilePick> *>(data));
+    if (!files) {
+      log::warn("controls", "The file dialog failed: {}", SDL_GetError());
+      return;
+    }
+    if (!*files) return;  // cancelled
+    pick->second.file = paths::from_utf8(*files);
+    {
+      std::lock_guard lock(pick->first->import_mutex_);
+      pick->first->controls_file_picks_.push_back(std::move(pick->second));
+    }
+    pick->first->wake();
+  };
+  static SDL_DialogFileFilter filters[] = {{nullptr, "json"}};
+  // i18n: File type filter in the system's file picker for controls files (.json).
+  filters[0].name = i18n::tr("Controls (Venture or SteamVR)");
+  auto *pick = new std::pair<App *, ControlsFilePick>{this, {save, game, {}}};
+  if (save)
+    SDL_ShowSaveFileDialog(picked, pick, window_, filters, 1, nullptr);
+  else
+    SDL_ShowOpenFileDialog(picked, pick, window_, filters, 1, nullptr, false);
+}
+
+void App::take_controls_files() {
+  std::vector<ControlsFilePick> picks;
+  {
+    std::lock_guard lock(import_mutex_);
+    picks.swap(controls_file_picks_);
+  }
+  for (auto &p : picks) {
+    if (p.save) export_controls(p.file, p.game);
+    else import_controls(p.file, p.game);
+  }
+}
+
 void App::take_import_picks() {
   std::vector<fs::path> picks;
   std::vector<std::pair<std::string, fs::path>> save_picks;
@@ -500,6 +668,57 @@ void App::take_import_picks() {
   }
   for (auto &p : picks) scan_local(p);
   for (auto &[id, folder] : save_picks) action([&] { import_saves_later(id, folder); });
+  std::vector<ModPick> mod_picks;
+  {
+    std::lock_guard lock(import_mutex_);
+    mod_picks.swap(mod_picks_);
+  }
+  for (auto &[id, obb, file] : mod_picks)
+    action([&] {
+      if (!obb.empty()) return replace_obb(id, obb, file);
+      if (!add_mod_file(file, id))
+        throw std::runtime_error(i18n::trf("No mod of this game takes {0}.", paths::utf8(file.filename())));
+    });
+}
+
+void App::take_dropped(const fs::path &file) {
+  const std::string shown = page_ == 0 ? selected_ : std::string();
+  bool taken = false, failed = false;
+  try {
+    std::error_code ec;
+    taken = fs::is_regular_file(file, ec) && add_mod_file(file, shown);
+  } catch (...) {
+    error(exception_text());
+    failed = true;
+  }
+  if (!taken && !failed) scan_local(file);
+}
+
+void App::choose_mod_file(const std::string &app_id, const std::string &obb) {
+  struct Pick {
+    App *app;
+    std::string id, obb;
+  };
+  auto picked = [](void *data, const char *const *files, int) {
+    std::unique_ptr<Pick> pick(static_cast<Pick *>(data));
+    if (!files) {
+      log::warn("mods", "The file dialog failed: {}", SDL_GetError());
+      return;
+    }
+    {
+      std::lock_guard lock(pick->app->import_mutex_);
+      for (auto f = files; *f; ++f) pick->app->mod_picks_.push_back({pick->id, pick->obb, paths::from_utf8(*f)});
+    }
+    pick->app->wake();
+  };
+  static SDL_DialogFileFilter filters[] = {{nullptr, "qmod;apk;zip;dll;so"}, {nullptr, "*"}};
+  static SDL_DialogFileFilter obb_filters[] = {{nullptr, "obb"}, {nullptr, "*"}};
+  // i18n: File type filters in the system's file picker for a game's mods (.qmod, .apk, .zip, .dll, .so) and expansion files (.obb).
+  filters[0].name = i18n::tr("Mods");
+  obb_filters[0].name = i18n::tr("Expansion files");
+  filters[1].name = obb_filters[1].name = i18n::tr("All files");
+  SDL_ShowOpenFileDialog(picked, new Pick{this, app_id, obb}, window_, obb.empty() ? filters : obb_filters, 2, nullptr,
+                         obb.empty());
 }
 
 void App::report_smoke() {
@@ -514,7 +733,6 @@ void App::report_smoke() {
                                 installs_, [](auto &i) { return i.complete; })},
               {"artworkTextures", textures_->size()},
               {"liveDetails", details_.size()},
-              {"authPageLoaded", auth_page_loaded_},
               {"playAttempted", smoke_played_},
               {"playRequestedUnixMs", smoke_play_requested_unix_ms_},
               {"renderer", SDL_GetRendererName(renderer_)},
@@ -566,20 +784,107 @@ void App::report_smoke() {
     SDL_DestroySurface(surface);
   }
 }
+void App::toggle_sidebar() {
+  settings_.sidebar_collapsed = !settings_.sidebar_collapsed;
+  if (options_.smoke_view.empty())
+    action([&] { settings_.save(data_); });
+}
+void App::render_frame(bool clamp_dt, float refresh_hz) {
+  struct Guard {
+    bool &flag;
+    ~Guard() { flag = false; }
+  };
+  in_frame_ = true;
+  Guard guard{in_frame_};
+  ui::load_script_fonts(i18n::language());  // a language chosen in Settings applies at once
+  ui::begin_motion_frame();
+  ImGui_ImplSDLRenderer3_NewFrame();
+  ImGui_ImplSDL3_NewFrame();
+  {
+    // ImGui works in framebuffer pixels (see ui_scale), not window coordinates.
+    auto &io = ImGui::GetIO();
+    int w = 0, h = 0;
+    if (io.DisplaySize.x > 0 && io.DisplaySize.y > 0 && SDL_GetCurrentRenderOutputSize(renderer_, &w, &h)) {
+      io.DisplaySize = {float(w), float(h)};
+      io.DisplayFramebufferScale = {1, 1};
+    }
+    const uint64_t now_ns = SDL_GetTicksNS();
+    // Measure frame-to-frame elapsed time at the same point every frame (never
+    // from post-Present, which excluded the vblank wait and made animations run
+    // in slow motion). On the first frame waking from idle sleep, clamp to one
+    // host frame so animations glide cleanly instead of jumping.
+    if (clamp_dt || last_frame_ns_ == 0) {
+      io.DeltaTime = 1.f / std::max(refresh_hz, 30.f);
+    } else {
+      const float real_dt = float(double(now_ns - last_frame_ns_) / 1'000'000'000.0);
+      io.DeltaTime = std::clamp(real_dt, 1.f / 1000.f, 1.f / 20.f);
+    }
+    last_frame_ns_ = now_ns;
+  }
+  ImGui::NewFrame();
+  // Anti-aliased edges a little wider than ImGui's one pixel: curves (pills,
+  // rings, toggles) step less. Set after NewFrame, which resets it.
+  ImGui::GetDrawListSharedData()->InitialFringeScale = 1.5f;
+  draw();
+  ui::draw_tooltip();
+  ImGui::Render();
+  SDL_SetRenderDrawColor(renderer_, 26, 27, 30, 255);
+  SDL_RenderClear(renderer_);
+  ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
+}
 int App::run() {
   exit_signal = 0;
   const auto previous_int = std::signal(SIGINT, request_signal_exit);
   const auto previous_term = std::signal(SIGTERM, request_signal_exit);
   auto started = SDL_GetTicks();
   last_input_ = started;
+  // Live-redraw on Windows during modal border resize drags so the layout
+  // reflows smoothly at host refresh instead of freezing until release.
+  auto live_resize = [](void *userdata, SDL_Event *e) -> bool {
+    auto *app = static_cast<App *>(userdata);
+    if (!e || !app->window_ || e->window.windowID != SDL_GetWindowID(app->window_))
+      return true;
+    if (e->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+      app->scale_ = ui_scale(app->window_) * float(app->settings_.interface_size) / 100;
+      if (ImGui::GetCurrentContext()) app->theme();
+      return true;
+    }
+    if (e->type != SDL_EVENT_WINDOW_EXPOSED)
+      return true;
+    if (app->in_frame_ || app->quit_ || !app->renderer_ || !ImGui::GetCurrentContext() ||
+        app->background_play_ || app->options_.launch_requested || !app->options_.screenshot.empty())
+      return true;
+    // Skip redundant back-to-back expose notifications if the size didn't change
+    // and we just presented within the last millisecond.
+    int rw = 0, rh = 0;
+    SDL_GetCurrentRenderOutputSize(app->renderer_, &rw, &rh);
+    const auto &io = ImGui::GetIO();
+    const bool size_changed = int(io.DisplaySize.x) != rw || int(io.DisplaySize.y) != rh;
+    const uint64_t now_ns = SDL_GetTicksNS();
+    if (!size_changed && app->last_present_ns_ && (now_ns - app->last_present_ns_) < 1'500'000ULL)
+      return true;
+    ui::begin_input_frame();
+    app->render_frame(false, window_refresh_hz(app->window_));
+    SDL_RenderPresent(app->renderer_);
+    app->last_present_ns_ = SDL_GetTicksNS();
+    app->last_input_ = SDL_GetTicks();
+    return true;
+  };
+  SDL_AddEventWatch(live_resize, this);
+  int fast_frames = 0;
+  int settle_frames = 4;  // render initial startup frames cleanly before idling
+  bool slept_last_frame = false;
+  uint64_t last_render_ms = 0;
   while (!quit_) {
     if (exit_signal) {
       exit_reason_ = "signal";
       smoke_exit_ = 128 + int(exit_signal);
       break;
     }
-    auto frame = SDL_GetTicks();
+    const float refresh_hz = window_refresh_hz(window_);
+    ui::begin_input_frame();
     SDL_Event event{};
+    bool got_event = false;
     auto process = [&](SDL_Event &e) {
       // Pointer positions from window coordinates to pixels, ImGui's coordinates.
       SDL_ConvertEventToRenderCoordinates(renderer_, &e);
@@ -591,25 +896,109 @@ int App::run() {
           exit_reason_ = e.type == SDL_EVENT_QUIT ? "quit_event" : "window_close";
         quit_ = true;
       }
-      if (e.type >= SDL_EVENT_KEY_DOWN && e.type <= SDL_EVENT_MOUSE_WHEEL)
+      if (e.type == SDL_EVENT_MOUSE_WHEEL) {
+        const float wy = e.wheel.y;
+        const float wx = e.wheel.x;
+        const float frac = std::abs(wy - std::round(wy));
+        const bool precision = (std::abs(wy) > 0.f && std::abs(wy) < 0.95f) || frac > 0.01f;
+        ui::feed_wheel(wy, wx, precision);
+      }
+      if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_B && (e.key.mod & SDL_KMOD_CTRL) &&
+          !e.key.repeat && ImGui::GetCurrentContext() && !ImGui::GetIO().WantTextInput) {
+        toggle_sidebar();
+      }
+      // Ignore sub-deadzone gamepad stick jitter so a plugged-in controller or
+      // VR joystick never keeps the launcher rendering at full refresh while idle.
+      const bool gamepad_axis =
+          e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(int(e.gaxis.value)) >= 8000;
+      const bool is_ui_event =
+          (e.type >= SDL_EVENT_KEY_DOWN && e.type <= SDL_EVENT_MOUSE_WHEEL) ||
+          (e.type >= SDL_EVENT_FINGER_DOWN && e.type <= SDL_EVENT_FINGER_CANCELED) ||
+          gamepad_axis ||
+          (e.type >= SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.type <= SDL_EVENT_GAMEPAD_TOUCHPAD_UP) ||
+          (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST) ||
+          e.type == SDL_EVENT_DROP_FILE ||
+          e.type == wake_event_;
+      if (is_ui_event) {
+        got_event = true;
         last_input_ = SDL_GetTicks();
+        settle_frames = std::max(settle_frames, 3);
+      }
       // A dropped APK, folder or archive opens the import page with it.
-      if (e.type == SDL_EVENT_DROP_FILE && e.drop.data)
-        scan_local(paths::from_utf8(e.drop.data));
-      if (e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+      // A .json dropped on a Controls page is a controls file. Mods (a .qmod,
+      // a patched APK of an installed version, a file a game's mod takes on its
+      // page) go to their game.
+      if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) {
+        const auto file = paths::from_utf8(e.drop.data);
+        auto ext = file.extension().string();
+        std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (ext == ".json" && ImGui::GetFrameCount() - controls_drawn_frame_ <= 2)
+          import_controls(file, controls_drawn_game_);
+        else
+          take_dropped(file);
+      }
+#ifdef __ANDROID__
+      const bool rescale = e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
+                           e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+#else
+      const bool rescale = e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+#endif
+      if (rescale) {
         scale_ = ui_scale(window_) * float(settings_.interface_size) / 100;
         theme();
       }
     };
-    int wait =
-        (frame - last_input_ > 1200 && !ImGui::IsAnyItemActive()) ? 100 : 0;
-    if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)
+    // Full host refresh rate only while animating, dragging, or settling right
+    // after input. When completely still, block in SDL_WaitEventTimeout and skip
+    // redundant GPU frames altogether (~0% CPU, 0% GPU at idle).
+    const bool playing = std::ranges::any_of(running_, [](const auto& r) { return r.second.process.active(); });
+    const SDL_WindowFlags win_flags = SDL_GetWindowFlags(window_);
+    const bool minimized = (win_flags & SDL_WINDOW_MINIMIZED) != 0;
+    const bool focused = (win_flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+    const bool active_motion = ui::is_animating() && (!playing || focused);
+    const bool pointer_drag =
+        ImGui::IsAnyItemActive() &&
+        (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+         ImGui::IsMouseDown(ImGuiMouseButton_Middle));
+    const bool text_caret = focused && ImGui::GetIO().WantTextInput;
+    const bool busy_dl = downloads_->busy();
+    const bool has_toast = !toast_.empty() || !notice_.empty();
+    const bool smoke_active = options_.smoke_seconds > 0 || !options_.smoke_install.empty() ||
+                              options_.smoke_import_start || options_.launch_requested;
+    background_play_ = playing && !focused && !smoke_active;
+    int wait = 0;
+    if (minimized && !smoke_active) {
+      wait = 1000;
+    } else if (active_motion || pointer_drag || settle_frames > 0) {
+      wait = 0;
+    } else if (smoke_active) {
+      wait = 50;
+    } else if (playing && !focused) {
+      wait = 1000;
+    } else if (busy_dl) {
+      wait = 100;
+    } else if (text_caret || signing_in_) {
       wait = 250;
+    } else if (has_toast || !running_.empty() || !launch_pending_.empty()) {
+      wait = 400;
+    } else if (steam_pending_ || steam_restart_) {
+      wait = 1000;
+    } else {
+      wait = 2000;
+    }
+    slept_last_frame = wait > 0;
     if (wait && SDL_WaitEventTimeout(&event, wait))
       process(event);
     while (SDL_PollEvent(&event))
       process(event);
+    const std::string notice_before = notice_;
+    const bool steam_before = steam_pending_;
+    const std::string selected_before = selected_;
     tick();
+    if (notice_ != notice_before || steam_pending_ != steam_before) {
+      got_event = true;
+      settle_frames = std::max(settle_frames, 3);
+    }
     if (options_.launch_requested) {
       if (!direct_started_ && !scanning_) {
         direct_started_ = true;
@@ -618,10 +1007,18 @@ int App::run() {
                                    options_.launch_package;
         });
         if (found == installs_.end()) {
-          error("The requested package is not installed.");
+          error(i18n::tr("The requested package is not installed."));
           smoke_exit_ = 1;
         } else {
           direct_app_ = found->id();
+          // A shortcut's start shows no launcher window to ask in: the Android 2D
+          // component is downloaded when the game is first played from Venture.
+          if (const auto size = android_2d_download(direct_app_)) {
+            // i18n: {0} is the download's size in megabytes.
+            error(i18n::trf("This game needs Venture's Android 2D support, a one-time {0} MB download. Play it "
+                            "once from Venture to download it.", (*size + (1 << 20) - 1) >> 20));
+            smoke_exit_ = 1;
+          } else
           try { launch_game(direct_app_, play_key(direct_app_), {}); }
           catch (...) { error(exception_text()); smoke_exit_ = 1; }
         }
@@ -693,32 +1090,58 @@ int App::run() {
         }
     }
     smoke_install();
+    // --smoke-debug-report: the one-button debug report, once the library is read.
+    if (!options_.smoke_debug_report.empty() && !smoke_debug_reported_ && !refreshing_ && !scanning_) {
+      smoke_debug_reported_ = true;
+      try {
+        const auto report = save_debug_report(options_.smoke_select, version_);
+        if (options_.smoke_debug_report == "log") {
+          // Each line into the log (on Android, logcat, where adb reads it).
+          std::ifstream in(report, std::ios::binary);
+          for (std::string line; std::getline(in, line);) log::info("report", "| {}", line);
+        } else {
+          fs::copy_file(report, options_.smoke_debug_report, fs::copy_options::overwrite_existing);
+        }
+        log::info("launcher", "Smoke debug report written.");
+        smoke_exit_ = 0;
+      } catch (...) {
+        log::warn("launcher", "Smoke debug report failed: {}", exception_text());
+        smoke_exit_ = 1;
+      }
+    }
     smoke_import();
+    if (!options_.smoke_drops.empty() && !smoke_dropped_ && !installs_.empty() &&
+        (options_.smoke_select.empty() || selected_ == options_.smoke_select)) {
+      smoke_dropped_ = true;
+      for (const auto &file : options_.smoke_drops) take_dropped(file);
+    }
     if (options_.smoke_auth && !smoke_auth_opened_ && !refreshing_) {
       smoke_auth_opened_ = true;
       sign_in();
     }
-    ui::load_script_fonts(i18n::language());  // a language chosen in Settings applies at once
-    ImGui_ImplSDLRenderer3_NewFrame();
-    ImGui_ImplSDL3_NewFrame();
-    {
-      // ImGui works in framebuffer pixels (see ui_scale), not window coordinates.
-      auto &io = ImGui::GetIO();
-      int w = 0, h = 0;
-      if (io.DisplaySize.x > 0 && io.DisplaySize.y > 0 && SDL_GetCurrentRenderOutputSize(renderer_, &w, &h)) {
-        io.DisplaySize = {float(w), float(h)};
-        io.DisplayFramebufferScale = {1, 1};
-      }
+    if (selected_ != selected_before) {
+      got_event = true;
+      settle_frames = std::max(settle_frames, 3);
     }
-    ImGui::NewFrame();
-    draw();
-    ImGui::Render();
-    SDL_SetRenderDrawColor(renderer_, 26, 27, 30, 255);
-    SDL_RenderClear(renderer_);
-    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
+    const uint64_t now_ms = SDL_GetTicks();
     const bool timed_out =
         options_.smoke_seconds &&
-        SDL_GetTicks() - started >= uint64_t(options_.smoke_seconds) * 1000;
+        now_ms - started >= uint64_t(options_.smoke_seconds) * 1000;
+    const bool need_caret_frame = text_caret && (now_ms - last_render_ms >= 350);
+    const bool need_toast_frame = has_toast && (now_ms - last_render_ms >= 500);
+    const bool need_dl_frame = busy_dl && (now_ms - last_render_ms >= 100);
+    const bool need_running_frame = !running_.empty() && (now_ms - last_render_ms >= 1000);
+    const bool should_render =
+        (!minimized && !background_play_ && (got_event || active_motion || pointer_drag || settle_frames > 0 ||
+                        need_caret_frame || need_toast_frame || need_dl_frame || need_running_frame)) ||
+        timed_out || smoke_exit_.has_value() || (smoke_active && last_render_ms == 0);
+    if (!should_render) {
+      fast_frames = 0;
+      continue;
+    }
+    const uint64_t frame_start_ns = SDL_GetTicksNS();
+    if (settle_frames > 0 && !got_event) --settle_frames;
+    render_frame(slept_last_frame, refresh_hz);
     if (timed_out && !options_.smoke_install.empty() && !smoke_exit_) {
       smoke_install_error_ = "Timed out before the install finished.";
       smoke_exit_ = 1;
@@ -737,10 +1160,23 @@ int App::run() {
       quit_ = true;
     }
     SDL_RenderPresent(renderer_);
-    auto elapsed = SDL_GetTicks() - frame;
-    if (elapsed < 17)
-      SDL_Delay(Uint32(17 - elapsed));
+    last_render_ms = SDL_GetTicks();
+    last_present_ns_ = SDL_GetTicksNS();
+    // Present paces directly to the host display's vblank when VSync is active.
+    // Only pace manually (via pure OS sleep SDL_DelayNS, never busy-spinning
+    // SDL_DelayPrecise) if VSync is unavailable or not blocking.
+    const uint64_t frame_ns = last_present_ns_ - frame_start_ns;
+    const uint64_t target_ns = uint64_t(1'000'000'000.0 / double(refresh_hz));
+    int vsync = 0;
+    SDL_GetRenderVSync(renderer_, &vsync);
+    if (!slept_last_frame && vsync == 1 && frame_ns < (target_ns * 4) / 10)
+      ++fast_frames;
+    else
+      fast_frames = 0;
+    if ((vsync <= 0 || fast_frames >= 4) && frame_ns < target_ns)
+      SDL_DelayNS(target_ns - frame_ns);
   }
+  SDL_RemoveEventWatch(live_resize, this);
   if (exit_reason_.empty()) exit_reason_ = "launcher_quit";
   std::vector<std::optional<int>> codes;
   for (auto &[id, r] : running_) {
@@ -776,8 +1212,8 @@ int run(Options options) {
                            "graphics configuration and folder permissions.");
     if (!direct) SDL_ShowSimpleMessageBox(
         SDL_MESSAGEBOX_ERROR, "Venture",
-        "Venture could not start. Check graphics drivers and access to the "
-        "application data folder.",
+        i18n::tr("Venture could not start. Check graphics drivers and access to the "
+                 "application data folder."),
         nullptr);
     return 1;
   }

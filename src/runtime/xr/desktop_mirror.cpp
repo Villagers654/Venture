@@ -2,18 +2,23 @@
 #include "common/log.h"
 #include "gfx/gpu_device_internal.h"
 #include "gfx/queue_sync.h"
+#include "gfx/shared_image.h"
 #include "hle/vulkan/internal.h"
 #include "xr/display_override.h"
+#include "xr/host_xr.h"
+#include "xr/mirror_process.h"
+#include "xr/system_keyboard.h"
 #include "xr/xr_images.h"
 
-#include <SDL3/SDL.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
-#else
-struct wl_display;
-struct wl_surface;
-#include <vulkan/vulkan_wayland.h>
 #endif
 
 #include <algorithm>
@@ -22,6 +27,9 @@ struct wl_surface;
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -31,6 +39,18 @@ namespace venture::xr {
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
+#ifdef _WIN32
+constexpr auto handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#else
+constexpr auto handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+#endif
+// What the window process copies to its swapchain: sRGB like the headset
+// compositor (OpenXR images in sRGB formats are decoded, linear ones taken as
+// linear), so the copy there is exact.
+constexpr VkFormat target_format = VK_FORMAT_R8G8B8A8_SRGB;
+constexpr VkImageUsageFlags target_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+constexpr std::uint32_t target_count = 2;
 
 // The shared queue's external synchronization (xr/queue.h), with the queue
 // fixed when the mirror started rather than read from the session.
@@ -53,82 +73,77 @@ class QueueGuard {
   explicit operator bool() const { return locked_; }
 };
 
-struct Frame {
+// One exported image the window process shows from.
+struct Target {
+  // free: the mirror thread may offer it. recording: the render thread blits
+  // into it. submitted: the blit is on the GPU. shown: the window process has
+  // it until it says it is done.
+  enum class State { free, recording, submitted, shown };
+  VkImage image{};
+  VkDeviceMemory memory{};
+  std::intptr_t handle = -1;
   VkCommandBuffer command{};
   VkFence fence{};
-  bool pending = false;  // `fence` belongs to a submission not yet waited
+  State state = State::free;
 };
 
 class Mirror {
  public:
-  // An image waits, or the mirror has yet to start.
+  // A target waits for a frame now, or the mirror has yet to start.
   bool wants() const {
-    return dormant_.load(std::memory_order_acquire) || slot_seen_.load(std::memory_order_acquire) == Slot::ready;
+    return dormant_.load(std::memory_order_acquire) ||
+           (offerable_.load(std::memory_order_acquire) &&
+            Clock::now().time_since_epoch().count() >= next_due_.load(std::memory_order_acquire));
   }
   void capture(const XrGraphicsBindingVulkanKHR& binding, bool shared, const MirrorSource& source);
   void release_device(VkDevice device);
 
  private:
-  // idle: the mirror thread owns everything. ready: an acquired window image
-  // waits for the render thread, which may then take it (recording) and hand
-  // it back submitted. The mirror thread reclaims only a ready image.
-  enum class Slot { idle, ready, recording, submitted };
   template <class T> T fn(const char* name) const { return reinterpret_cast<T>(get_(binding_.instance, name)); }
-  bool capable(const XrGraphicsBindingVulkanKHR& binding) const;
-  bool record(Frame& frame, VkImage target, VkExtent2D extent, VkSemaphore rendered, const MirrorSource& source);
-  bool blittable(VkFormat format, bool destination, bool& linear);
-  void run();
-  bool open_window();
-  bool create_swapchain();
-  void wait_frames();
-  bool wait_acquire();
-  struct Cost;
-  void log_costs(const Cost& capture);
-  void close_window();
-  void set_slot(Slot slot) {
-    slot_ = slot;
-    slot_seen_.store(slot, std::memory_order_release);
+  template <class T> T device_fn(const char* name) const {
+    return reinterpret_cast<T>(fn<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr")(binding_.device, name));
   }
+  bool capable(const XrGraphicsBindingVulkanKHR& binding) const;
+  bool blittable(VkFormat format, bool destination, bool& linear);
+  bool record(Target& target, VkExtent2D extent, const MirrorSource& source);
+  bool create_targets(VkExtent2D extent);
+  void destroy_targets();
+  std::uint32_t memory_type(std::uint32_t bits) const;
+  bool device_uuid(std::uint8_t* out) const;
+  // Under mutex_: whether the render thread may take a target.
+  void update_offer() {
+    bool free = false;
+    for (std::uint32_t i = 0; i < target_total_; ++i) free = free || targets_[i].state == Target::State::free;
+    offerable_ = visible_ && !resizing_ && free;
+  }
+  void run();
+  struct Cost;
+  void log_costs(const Cost& capture, std::uint64_t shown);
 
   std::mutex mutex_;
   std::condition_variable changed_;
-  Slot slot_ = Slot::idle;
-  std::atomic<Slot> slot_seen_{Slot::idle};
-  std::atomic<bool> dormant_{true}, failed_{false};
+  std::atomic<bool> dormant_{true}, offerable_{false}, failed_{false};
+  // Clock::rep of the time the next frame is due (desktop refresh pacing).
+  std::atomic<Clock::rep> next_due_{0};
   bool started_ = false, stop_ = false, user_closed_ = false, finished_ = false;
   std::thread thread_;
   // Fixed while the mirror runs.
   XrGraphicsBindingVulkanKHR binding_{};
   bool shared_ = false;
   VkQueue queue_{};
-  // The private queue the mirror presents on.
-  VkQueue present_queue_{};
-  std::uint32_t present_family_ = 0;
   PFN_vkGetInstanceProcAddr get_{};
   MirrorMode mode_ = MirrorMode::off;
-  // Mirror thread; while a slot is ready or recording the render thread reads
-  // images_, extent_, rendered_, image_index_ and frames_[frame_index_] and
-  // writes that frame.
-  SDL_Window* window_{};
-  bool video_ = false;
-  VkSurfaceKHR surface_{};
-  VkSwapchainKHR swapchain_{};
-  VkFormat format_ = VK_FORMAT_UNDEFINED;
+  // Under mutex_. The mirror thread creates and destroys targets only while
+  // every one is free; the render thread uses one while it is recording.
+  std::array<Target, target_count> targets_{};
+  std::uint32_t target_total_ = 0, generation_ = 0;
   VkExtent2D extent_{};
-  std::vector<VkImage> images_;
-  std::vector<VkSemaphore> rendered_;
   VkCommandPool pool_{};
-  std::array<Frame, 2> frames_{};
-  unsigned frame_index_ = 0;
-  std::uint32_t image_index_ = 0;
-  // Acquires signal a fence the mirror thread waits for, so the blit on the
-  // XR queue never waits for the presentation engine.
-  VkFence acquire_fence_{};
-  bool acquiring_ = false;  // acquire_fence_ not yet signalled
-  bool holding_ = false;    // image_index_ acquired, not yet presented
+  bool visible_ = true, resizing_ = false;
+  Clock::duration period_ = std::chrono::duration_cast<Clock::duration>(1s / 60.0);
   // Render thread: blit support of formats seen, by format.
   std::vector<std::pair<VkFormat, int>> formats_;
-  // Time spent in the XR loop (render thread) and in presents, for the log.
+  // Time the render thread spends per mirrored frame, for the log.
   struct Cost {
     std::uint64_t count = 0;
     Clock::duration total{}, max{};
@@ -137,42 +152,27 @@ class Mirror {
       total += d;
       max = std::max(max, d);
     }
-  } capture_cost_, present_cost_;
+  } capture_cost_;
 };
 
 Mirror& mirror() {
   // Process lifetime: the runtime ends with _Exit/TerminateProcess, and a
   // device's release hook stops the thread before Vulkan teardown.
   static Mirror* instance = [] {
-    vulkan::add_device_release_hook([](VkDevice device) {
-      mirror().release_device(device);
-      forget_mirror_queue(device);
-    });
+    vulkan::add_device_release_hook([](VkDevice device) { mirror().release_device(device); });
     return new Mirror;
   }();
   return *instance;
 }
 
-bool contains(const std::vector<std::string>& names, std::string_view name) {
-  return std::ranges::find(names, name) != names.end();
-}
-
 bool Mirror::capable(const XrGraphicsBindingVulkanKHR& binding) const {
-  if (!mirror_queue(binding.device)) return false;
-  if (binding.device == gfx::gpu_device_state().device) {
-    const auto& instance = gfx::enabled_gpu_instance_extensions();
-    return std::ranges::all_of(mirror_instance_extensions(), [&](const char* n) { return contains(instance, n); }) &&
-           contains(gfx::enabled_gpu_device_extensions(), mirror_device_extension());
-  }
-  return mirror_capable(binding.instance) && mirror_capable(binding.device);
+  return gfx::shared_image_device(binding.device);
 }
 
 void Mirror::capture(const XrGraphicsBindingVulkanKHR& binding, bool shared, const MirrorSource& source) {
   if (!wants()) return;
-  Frame* frame;
-  VkImage target;
+  Target* target = nullptr;
   VkExtent2D extent;
-  VkSemaphore rendered;
   {
     std::lock_guard lock(mutex_);
     if (user_closed_ || failed_) return;
@@ -180,7 +180,7 @@ void Mirror::capture(const XrGraphicsBindingVulkanKHR& binding, bool shared, con
       dormant_ = false;
       if (!capable(binding)) {
         failed_ = true;
-        log::warn("mirror", "Desktop mirror unavailable: the graphics device lacks window presentation");
+        log::warn("mirror", "Desktop mirror unavailable: the graphics device cannot share images");
         return;
       }
       started_ = true;
@@ -191,26 +191,35 @@ void Mirror::capture(const XrGraphicsBindingVulkanKHR& binding, bool shared, con
       mode_ = mirror_mode();
       get_ = gfx::gpu_device().get_instance_proc_addr;
       fn<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(binding.device, binding.queueFamilyIndex, binding.queueIndex, &queue_);
-      const auto present = *mirror_queue(binding.device);
-      present_family_ = present.first;
-      fn<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(binding.device, present.first, present.second, &present_queue_);
+      next_due_ = 0;
       thread_ = std::thread([this] { run(); });
       return;
     }
-    if (slot_ != Slot::ready || binding.device != binding_.device) return;
-    set_slot(Slot::recording);
-    frame = &frames_[frame_index_];
-    target = images_[image_index_];
+    if (!offerable_ || binding.device != binding_.device) return;
+    for (std::uint32_t i = 0; i < target_total_ && !target; ++i)
+      if (targets_[i].state == Target::State::free) target = &targets_[i];
+    if (!target) {
+      offerable_ = false;
+      return;
+    }
+    target->state = Target::State::recording;
     extent = extent_;
-    rendered = rendered_[image_index_];
+    // One frame per desktop refresh on average: the next is due a period
+    // after this one was, so a 90 Hz game shows two frames in three on a
+    // 60 Hz desktop. Behind by more than a period, the count restarts.
+    const auto now = Clock::now().time_since_epoch().count(), period = period_.count();
+    const auto due = next_due_.load();
+    next_due_ = now - due > period ? now + period : due + period;
+    update_offer();
   }
   const auto start = Clock::now();
-  const bool submitted = record(*frame, target, extent, rendered, source);
+  const bool submitted = record(*target, extent, source);
   const auto spent = Clock::now() - start;
   {
     std::lock_guard lock(mutex_);
     capture_cost_.add(spent);
-    set_slot(submitted ? Slot::submitted : Slot::ready);
+    target->state = submitted ? Target::State::submitted : Target::State::free;
+    update_offer();
   }
   changed_.notify_all();
 }
@@ -265,46 +274,48 @@ void regions(MirrorMode mode, const MirrorSource& s, VkExtent2D window, Box& fro
   from.y1 = std::max(from.y1, from.y0 + 1);
 }
 
-bool Mirror::record(Frame& frame, VkImage target, VkExtent2D extent, VkSemaphore rendered, const MirrorSource& source) {
-  bool source_linear = false, unused = false;
-  if (!blittable(source.format, false, source_linear) || !blittable(format_, true, unused)) {
+bool Mirror::record(Target& target, VkExtent2D extent, const MirrorSource& source) {
+  bool source_linear = false;
+  if (!blittable(source.format, false, source_linear)) {
     static std::atomic_bool reported{false};
-    if (!reported.exchange(true))
-      log::warn("mirror", "Desktop mirror cannot blit format {} to {}", int(source.format), int(format_));
+    if (!reported.exchange(true)) log::warn("mirror", "Desktop mirror cannot blit from format {}", int(source.format));
     return false;
   }
-  if (fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(frame.command, 0) != VK_SUCCESS) return false;
+  if (fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(target.command, 0) != VK_SUCCESS) return false;
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  if (fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(frame.command, &begin) != VK_SUCCESS) return false;
+  if (fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(target.command, &begin) != VK_SUCCESS) return false;
   const auto barrier = fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
   auto transition = [&](VkImage image, std::uint32_t layer, VkImageLayout before, VkImageLayout after,
                         VkAccessFlags src_access, VkAccessFlags dst_access, VkPipelineStageFlags src_stage,
-                        VkPipelineStageFlags dst_stage) {
+                        VkPipelineStageFlags dst_stage, std::uint32_t dst_family = VK_QUEUE_FAMILY_IGNORED) {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.srcAccessMask = src_access;
     b.dstAccessMask = dst_access;
     b.oldLayout = before;
     b.newLayout = after;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.srcQueueFamilyIndex = dst_family == VK_QUEUE_FAMILY_IGNORED ? VK_QUEUE_FAMILY_IGNORED : binding_.queueFamilyIndex;
+    b.dstQueueFamilyIndex = dst_family;
     b.image = image;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1};
-    barrier(frame.command, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+    barrier(target.command, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
   };
   // The eye image was just written by the presentation copy or conversion.
   transition(source.image, source.layer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
              VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
              VK_PIPELINE_STAGE_TRANSFER_BIT);
-  transition(target, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+  // Every pixel is written below, so the window process's last copy need not
+  // be acquired back: its contents are discarded.
+  transition(target.image, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
   Box from{}, to{};
   regions(mode_, source, extent, from, to);
   if (to.x0 > 0 || to.y0 > 0 || to.x1 < std::int32_t(extent.width) || to.y1 < std::int32_t(extent.height)) {
     const VkClearColorValue black{};
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    fn<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(frame.command, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                                         &black, 1, &range);
-    transition(target, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    fn<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(target.command, target.image,
+                                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+    transition(target.image, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                VK_PIPELINE_STAGE_TRANSFER_BIT);
   }
@@ -316,448 +327,372 @@ bool Mirror::record(Frame& frame, VkImage target, VkExtent2D extent, VkSemaphore
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {to.x0, to.y0, 0};
     blit.dstOffsets[1] = {to.x1, to.y1, 1};
-    fn<PFN_vkCmdBlitImage>("vkCmdBlitImage")(frame.command, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
-                                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+    fn<PFN_vkCmdBlitImage>("vkCmdBlitImage")(target.command, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                             target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                                              source_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
   }
   // Back to the layout OpenXR requires at release.
   transition(source.image, source.layer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
              VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-  transition(target, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-  if (fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(frame.command) != VK_SUCCESS) return false;
-  if (fn<PFN_vkResetFences>("vkResetFences")(binding_.device, 1, &frame.fence) != VK_SUCCESS) return false;
-  // The acquire already completed (wait_acquire); the present waits for `rendered`.
+  // Released to the window process's device (gfx/shared_image.h).
+  transition(target.image, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+             VK_QUEUE_FAMILY_EXTERNAL);
+  if (fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(target.command) != VK_SUCCESS) return false;
+  if (fn<PFN_vkResetFences>("vkResetFences")(binding_.device, 1, &target.fence) != VK_SUCCESS) return false;
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
-  submit.pCommandBuffers = &frame.command;
-  submit.signalSemaphoreCount = 1;
-  submit.pSignalSemaphores = &rendered;
+  submit.pCommandBuffers = &target.command;
   QueueGuard queue(queue_, shared_);
   if (!queue) return false;
-  if (const auto r = fn<PFN_vkQueueSubmit>("vkQueueSubmit")(queue_, 1, &submit, frame.fence); r != VK_SUCCESS) {
+  if (const auto r = fn<PFN_vkQueueSubmit>("vkQueueSubmit")(queue_, 1, &submit, target.fence); r != VK_SUCCESS) {
     log::warn("mirror", "Desktop mirror submission failed: {}", int(r));
     return false;
   }
-  frame.pending = true;
   return true;
 }
 
-bool Mirror::open_window() {
-  // The runtime keeps its own signal handling, system timer resolution and
-  // focus: SDL would install SIGINT/SIGTERM handlers, raise the Windows timer
-  // to 1 ms and activate the new window over the launcher or the game.
-  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-  SDL_SetHint(SDL_HINT_TIMER_RESOLUTION, "0");
-  SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
-  SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
-  if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
-    log::warn("mirror", "Desktop mirror unavailable: {}", SDL_GetError());
+std::uint32_t Mirror::memory_type(std::uint32_t bits) const {
+  VkPhysicalDeviceMemoryProperties memory{};
+  fn<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(binding_.physicalDevice, &memory);
+  std::uint32_t any = UINT32_MAX;
+  for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+    if (!(bits & (1u << i))) continue;
+    if (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) return i;
+    if (any == UINT32_MAX) any = i;
+  }
+  return any;
+}
+
+bool Mirror::device_uuid(std::uint8_t* out) const {
+  if (auto properties2 = fn<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")) {
+    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+    properties2(binding_.physicalDevice, &p);
+    std::memcpy(out, id.deviceUUID, VK_UUID_SIZE);
+    return true;
+  }
+  if (const auto gpu = gfx::host_gpu()) {
+    std::memcpy(out, gpu->device_uuid.data(), VK_UUID_SIZE);
+    return true;
+  }
+  return false;
+}
+
+// Mirror thread, with every target free.
+bool Mirror::create_targets(VkExtent2D extent) {
+  if (!pool_) {
+    VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool.queueFamilyIndex = binding_.queueFamilyIndex;
+    if (fn<PFN_vkCreateCommandPool>("vkCreateCommandPool")(binding_.device, &pool, nullptr, &pool_) != VK_SUCCESS)
+      return false;
+  }
+  bool dst_linear = false;
+  if (!blittable(target_format, true, dst_linear)) {
+    log::warn("mirror", "Desktop mirror unavailable: the GPU cannot blit to RGBA8 sRGB");
     return false;
   }
-  video_ = true;
-  auto title = application_name();
-  if (title.empty()) title = "Venture";
-  window_ = SDL_CreateWindow(title.c_str(), 1280, 720,
-                             SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
-  if (!window_) {
-    log::warn("mirror", "Desktop mirror window failed: {}", SDL_GetError());
-    return false;
-  }
-#ifndef _WIN32
-  // SDL has no libdecor here (cmake/Dependencies.cmake), so compositors
-  // without server-side decorations (GNOME) leave the window unframed. The
-  // mirror takes no input: dragging it moves the window, its borders resize
-  // it, and the compositor's close shortcut closes it.
-  SDL_SetWindowHitTest(
-      window_,
-      [](SDL_Window* window, const SDL_Point* point, void*) {
-        int w = 0, h = 0;
-        SDL_GetWindowSize(window, &w, &h);
-        constexpr int edge = 8;
-        const bool left = point->x < edge, right = point->x >= w - edge;
-        const bool top = point->y < edge, bottom = point->y >= h - edge;
-        if (top && left) return SDL_HITTEST_RESIZE_TOPLEFT;
-        if (top && right) return SDL_HITTEST_RESIZE_TOPRIGHT;
-        if (bottom && left) return SDL_HITTEST_RESIZE_BOTTOMLEFT;
-        if (bottom && right) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
-        if (top) return SDL_HITTEST_RESIZE_TOP;
-        if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
-        if (left) return SDL_HITTEST_RESIZE_LEFT;
-        if (right) return SDL_HITTEST_RESIZE_RIGHT;
-        return SDL_HITTEST_DRAGGABLE;
-      },
-      nullptr);
-#endif
-  const auto properties = SDL_GetWindowProperties(window_);
-  VkResult r = VK_ERROR_INITIALIZATION_FAILED;
 #ifdef _WIN32
-  VkWin32SurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
-  info.hinstance = static_cast<HINSTANCE>(SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, nullptr));
-  info.hwnd = static_cast<HWND>(SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-  if (info.hwnd)
-    r = fn<PFN_vkCreateWin32SurfaceKHR>("vkCreateWin32SurfaceKHR")(binding_.instance, &info, nullptr, &surface_);
+  const auto export_handle = device_fn<PFN_vkGetMemoryWin32HandleKHR>("vkGetMemoryWin32HandleKHR");
 #else
-  VkWaylandSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR};
-  info.display = static_cast<wl_display*>(SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr));
-  info.surface = static_cast<wl_surface*>(SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
-  if (info.display && info.surface)
-    r = fn<PFN_vkCreateWaylandSurfaceKHR>("vkCreateWaylandSurfaceKHR")(binding_.instance, &info, nullptr, &surface_);
+  const auto export_handle = device_fn<PFN_vkGetMemoryFdKHR>("vkGetMemoryFdKHR");
 #endif
-  if (r != VK_SUCCESS) {
-    log::warn("mirror", "Desktop mirror surface failed: {}", int(r));
-    return false;
-  }
-  VkBool32 supported = VK_FALSE;
-  fn<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>("vkGetPhysicalDeviceSurfaceSupportKHR")(
-      binding_.physicalDevice, present_family_, surface_, &supported);
-  if (!supported) {
-    log::warn("mirror", "Desktop mirror unavailable: queue family {} cannot present to the desktop", present_family_);
-    return false;
-  }
-  VkFenceCreateInfo acquire{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  if (fn<PFN_vkCreateFence>("vkCreateFence")(binding_.device, &acquire, nullptr, &acquire_fence_) != VK_SUCCESS)
-    return false;
-  VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-  pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-  pool.queueFamilyIndex = binding_.queueFamilyIndex;
-  if (fn<PFN_vkCreateCommandPool>("vkCreateCommandPool")(binding_.device, &pool, nullptr, &pool_) != VK_SUCCESS)
-    return false;
-  for (auto& frame : frames_) {
-    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    allocate.commandPool = pool_;
-    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate.commandBufferCount = 1;
+  if (!export_handle) return false;
+  for (std::uint32_t i = 0; i < target_count; ++i) {
+    auto& t = targets_[i];
+    VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+                                             VkExternalMemoryHandleTypeFlags(handle_type)};
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = target_format;
+    info.extent = {extent.width, extent.height, 1};
+    info.mipLevels = info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = target_usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    target_total_ = i + 1;
+    if (fn<PFN_vkCreateImage>("vkCreateImage")(binding_.device, &info, nullptr, &t.image) != VK_SUCCESS) return false;
+    VkMemoryRequirements requirements{};
+    fn<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(binding_.device, t.image, &requirements);
+    const auto type = memory_type(requirements.memoryTypeBits);
+    if (type == UINT32_MAX) return false;
+    VkExportMemoryAllocateInfo export_info{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr,
+                                           VkExternalMemoryHandleTypeFlags(handle_type)};
+    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &export_info, t.image,
+                                            VK_NULL_HANDLE};
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicated, requirements.size, type};
+    if (fn<PFN_vkAllocateMemory>("vkAllocateMemory")(binding_.device, &allocate, nullptr, &t.memory) != VK_SUCCESS ||
+        fn<PFN_vkBindImageMemory>("vkBindImageMemory")(binding_.device, t.image, t.memory, 0) != VK_SUCCESS)
+      return false;
+#ifdef _WIN32
+    VkMemoryGetWin32HandleInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, nullptr, t.memory, handle_type};
+    HANDLE handle{};
+    if (export_handle(binding_.device, &get, &handle) != VK_SUCCESS || !handle) return false;
+    t.handle = reinterpret_cast<std::intptr_t>(handle);
+#else
+    VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, t.memory, handle_type};
+    int fd = -1;
+    if (export_handle(binding_.device, &get, &fd) != VK_SUCCESS || fd < 0) return false;
+    t.handle = fd;
+#endif
+    VkCommandBufferAllocateInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    command.commandPool = pool_;
+    command.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command.commandBufferCount = 1;
     VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (fn<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(binding_.device, &allocate, &frame.command) !=
+    if (fn<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(binding_.device, &command, &t.command) !=
             VK_SUCCESS ||
-        fn<PFN_vkCreateFence>("vkCreateFence")(binding_.device, &fence, nullptr, &frame.fence) != VK_SUCCESS)
+        fn<PFN_vkCreateFence>("vkCreateFence")(binding_.device, &fence, nullptr, &t.fence) != VK_SUCCESS)
       return false;
+    t.state = Target::State::free;
   }
-  return true;
-}
-
-// Only when no frame or acquire is pending: the old swapchain retires into the new one.
-bool Mirror::create_swapchain() {
-  VkSurfaceCapabilitiesKHR caps{};
-  if (fn<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")(
-          binding_.physicalDevice, surface_, &caps) != VK_SUCCESS)
-    return false;
-  VkExtent2D extent = caps.currentExtent;
-  if (extent.width == 0xffffffffu) {
-    int w = 0, h = 0;
-    SDL_GetWindowSizeInPixels(window_, &w, &h);
-    extent = {std::clamp(std::uint32_t(std::max(w, 0)), caps.minImageExtent.width, caps.maxImageExtent.width),
-              std::clamp(std::uint32_t(std::max(h, 0)), caps.minImageExtent.height, caps.maxImageExtent.height)};
-  }
-  if (!extent.width || !extent.height) return false;  // minimized
-  if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-    log::warn("mirror", "Desktop mirror unavailable: the desktop surface takes no transfers");
-    failed_ = true;
-    return false;
-  }
-  std::uint32_t count = 0;
-  const auto formats_of = fn<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>("vkGetPhysicalDeviceSurfaceFormatsKHR");
-  formats_of(binding_.physicalDevice, surface_, &count, nullptr);
-  std::vector<VkSurfaceFormatKHR> formats(count);
-  formats_of(binding_.physicalDevice, surface_, &count, formats.data());
-  formats.resize(count);
-  if (formats.empty()) return false;
-  // An sRGB swapchain encodes like the headset compositor: OpenXR images in
-  // sRGB formats are decoded and linear ones are taken as linear.
-  auto chosen = formats.front();
-  for (auto wanted : {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_A8B8G8R8_SRGB_PACK32})
-    if (auto it = std::ranges::find_if(formats, [&](const auto& f) {
-          return f.format == wanted && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-        });
-        it != formats.end()) {
-      chosen = *it;
-      break;
-    }
-  const auto modes_of = fn<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>("vkGetPhysicalDeviceSurfacePresentModesKHR");
-  modes_of(binding_.physicalDevice, surface_, &count, nullptr);
-  std::vector<VkPresentModeKHR> modes(count);
-  modes_of(binding_.physicalDevice, surface_, &count, modes.data());
-  modes.resize(count);
-  // Presenting holds the shared queue. FIFO can block there for a display
-  // refresh, or indefinitely for a hidden Wayland window, stalling the game.
-  VkPresentModeKHR mode;
-  if (std::ranges::find(modes, VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) mode = VK_PRESENT_MODE_MAILBOX_KHR;
-  else if (std::ranges::find(modes, VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-  else {
-    log::warn("mirror", "Desktop mirror unavailable: the desktop offers only synchronized presentation");
-    failed_ = true;
-    return false;
-  }
-  VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
-  info.surface = surface_;
-  info.minImageCount = std::max(caps.minImageCount + 1, 3u);
-  if (caps.maxImageCount) info.minImageCount = std::min(info.minImageCount, caps.maxImageCount);
-  info.imageFormat = chosen.format;
-  info.imageColorSpace = chosen.colorSpace;
-  info.imageExtent = extent;
-  info.imageArrayLayers = 1;
-  info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  // Blitted on the XR queue, presented on the mirror's own.
-  const std::uint32_t families[] = {binding_.queueFamilyIndex, present_family_};
-  info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  if (present_family_ != binding_.queueFamilyIndex) {
-    info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
-    info.queueFamilyIndexCount = 2;
-    info.pQueueFamilyIndices = families;
-  }
-  info.preTransform = caps.currentTransform;
-  info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-  for (auto alpha : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
-                     VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR})
-    if (caps.supportedCompositeAlpha & alpha) {
-      info.compositeAlpha = alpha;
-      break;
-    }
-  info.presentMode = mode;
-  info.clipped = VK_TRUE;
-  info.oldSwapchain = swapchain_;
-  VkSwapchainKHR created{};
-  if (const auto r = fn<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(binding_.device, &info, nullptr, &created);
-      r != VK_SUCCESS) {
-    log::warn("mirror", "Desktop mirror swapchain failed: {}", int(r));
-    return false;
-  }
-  if (swapchain_) fn<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(binding_.device, swapchain_, nullptr);
-  swapchain_ = created;
-  holding_ = false;
-  const auto images_of = fn<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR");
-  images_of(binding_.device, swapchain_, &count, nullptr);
-  images_.resize(count);
-  images_of(binding_.device, swapchain_, &count, images_.data());
-  images_.resize(count);
-  // A present may still wait on a semaphore of the old chain; never destroy
-  // them early, reuse them in queue order.
-  while (rendered_.size() < images_.size()) {
-    VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    VkSemaphore s{};
-    if (fn<PFN_vkCreateSemaphore>("vkCreateSemaphore")(binding_.device, &semaphore, nullptr, &s) != VK_SUCCESS)
-      return false;
-    rendered_.push_back(s);
-  }
-  if (format_ != chosen.format || extent_.width != extent.width || extent_.height != extent.height)
-    log::info("mirror", "Desktop mirror {}x{} format={} present_mode={} images={} present_queue_family={}", extent.width,
-              extent.height, int(chosen.format), int(mode), images_.size(), present_family_);
-  format_ = chosen.format;
   extent_ = extent;
   return true;
 }
 
-void Mirror::wait_frames() {
-  for (auto& frame : frames_)
-    if (frame.pending) {
-      fn<PFN_vkWaitForFences>("vkWaitForFences")(binding_.device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
-      frame.pending = false;
+// Mirror thread, with no target recording.
+void Mirror::destroy_targets() {
+  for (std::uint32_t i = 0; i < target_total_; ++i) {
+    auto& t = targets_[i];
+    if (t.fence) {
+      if (t.state == Target::State::submitted)
+        fn<PFN_vkWaitForFences>("vkWaitForFences")(binding_.device, 1, &t.fence, VK_TRUE, UINT64_MAX);
+      fn<PFN_vkDestroyFence>("vkDestroyFence")(binding_.device, t.fence, nullptr);
     }
-}
-
-// Waits briefly for the pending acquire; false while it is still pending.
-bool Mirror::wait_acquire() {
-  if (!acquiring_) return true;
-  if (fn<PFN_vkWaitForFences>("vkWaitForFences")(binding_.device, 1, &acquire_fence_, VK_TRUE, 16'000'000) !=
-      VK_SUCCESS)
-    return false;
-  fn<PFN_vkResetFences>("vkResetFences")(binding_.device, 1, &acquire_fence_);
-  acquiring_ = false;
-  holding_ = true;
-  return true;
-}
-
-void Mirror::close_window() {
-  if (binding_.device) wait_frames();
-  // An acquire the presentation engine never completes keeps its fence and
-  // swapchain alive; the process outlives neither for long.
-  if (acquiring_ && fn<PFN_vkWaitForFences>("vkWaitForFences")(binding_.device, 1, &acquire_fence_, VK_TRUE,
-                                                               100'000'000) != VK_SUCCESS) {
-    log::warn("mirror", "Desktop mirror acquire never completed");
-    acquire_fence_ = {};
-    swapchain_ = {};
+    if (t.command) fn<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(binding_.device, pool_, 1, &t.command);
+    if (t.image) fn<PFN_vkDestroyImage>("vkDestroyImage")(binding_.device, t.image, nullptr);
+    if (t.memory) fn<PFN_vkFreeMemory>("vkFreeMemory")(binding_.device, t.memory, nullptr);
+    close_mirror_handle(t.handle);
+    t = {};
   }
-  acquiring_ = holding_ = false;
-  if (acquire_fence_) fn<PFN_vkDestroyFence>("vkDestroyFence")(binding_.device, acquire_fence_, nullptr);
-  acquire_fence_ = {};
-  if (swapchain_) fn<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(binding_.device, swapchain_, nullptr);
-  for (auto s : rendered_) fn<PFN_vkDestroySemaphore>("vkDestroySemaphore")(binding_.device, s, nullptr);
-  for (auto& frame : frames_) {
-    if (frame.fence) fn<PFN_vkDestroyFence>("vkDestroyFence")(binding_.device, frame.fence, nullptr);
-    frame = {};
-  }
-  if (pool_) fn<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(binding_.device, pool_, nullptr);
-  if (surface_) fn<PFN_vkDestroySurfaceKHR>("vkDestroySurfaceKHR")(binding_.instance, surface_, nullptr);
-  swapchain_ = {};
-  surface_ = {};
-  pool_ = {};
-  rendered_.clear();
-  images_.clear();
+  target_total_ = 0;
   extent_ = {};
-  format_ = VK_FORMAT_UNDEFINED;
-  if (window_) SDL_DestroyWindow(window_);
-  window_ = nullptr;
-  if (video_) SDL_QuitSubSystem(SDL_INIT_VIDEO);
-  video_ = false;
 }
 
-// Mirror thread; `capture` is a copy of capture_cost_ taken under the mutex.
-void Mirror::log_costs(const Cost& capture) {
+void Mirror::log_costs(const Cost& capture, std::uint64_t shown) {
   auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
-  log::info("mirror", "Desktop mirror showed {} frames; render thread avg {:.3f} max {:.3f} ms, present avg {:.3f} max {:.3f} ms",
-            present_cost_.count, ms(capture.total) / double(std::max<std::uint64_t>(capture.count, 1)), ms(capture.max),
-            ms(present_cost_.total) / double(present_cost_.count), ms(present_cost_.max));
+  log::info("mirror", "Desktop mirror showed {} frames; render thread avg {:.3f} max {:.3f} ms", shown,
+            ms(capture.total) / double(std::max<std::uint64_t>(capture.count, 1)), ms(capture.max));
 }
 
 void Mirror::run() {
-  bool hidden = false, resize = true, close = false;
-  auto period = 1s / 60.0;
-  Clock::time_point last_present{};
-  auto refresh = [&] {
-    if (const auto* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)); mode && mode->refresh_rate > 1)
-      period = 1s / double(mode->refresh_rate);
+  std::string error;
+  std::shared_ptr<MirrorChannel> channel = MirrorChannel::start(error);
+  // Messages from this run's window process, under mutex_.
+  struct Inbox {
+    std::deque<MirrorMessage> messages;
+    bool closed = false;
   };
-  auto pump = [&] {
-    SDL_Event event;
-    while (SDL_PollEvent(&event)) switch (event.type) {
-        case SDL_EVENT_WINDOW_CLOSE_REQUESTED: close = true; break;
-        case SDL_EVENT_WINDOW_MINIMIZED:
-        case SDL_EVENT_WINDOW_HIDDEN:
-        case SDL_EVENT_WINDOW_OCCLUDED: hidden = true; break;
-        case SDL_EVENT_WINDOW_RESTORED:
-        case SDL_EVENT_WINDOW_SHOWN:
-        case SDL_EVENT_WINDOW_EXPOSED:
-        case SDL_EVENT_WINDOW_MAXIMIZED: hidden = false; resize = true; break;
-        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: resize = true; break;
-        case SDL_EVENT_WINDOW_DISPLAY_CHANGED: refresh(); break;
+  auto inbox = std::make_shared<Inbox>();
+  if (!channel) {
+    log::warn("mirror", "Desktop mirror unavailable: its window process did not start: {}", error);
+  } else {
+    log::info("mirror", "Desktop mirror window process started");
+    // Waits on the channel and wakes this thread. It ends when the window
+    // process does (the channel's shutdown ensures that).
+    std::thread([this, channel, inbox] {
+      MirrorMessage message;
+      for (;;) {
+        const bool got = channel->receive_blocking(message) == 1;
+        {
+          std::lock_guard lock(mutex_);
+          if (got) inbox->messages.push_back(std::move(message));
+          else inbox->closed = true;
+        }
+        changed_.notify_all();
+        if (!got) return;
+      }
+    }).detach();
+  }
+  bool fatal = !channel, closed = false, ended = false;
+  if (channel) {
+    std::string config(sizeof(MirrorConfig), '\0');
+    MirrorConfig c{};
+    c.fullscreen = mirror_fullscreen();
+    fatal = !device_uuid(c.device_uuid);
+    std::memcpy(config.data(), &c, sizeof c);
+    config += application_name();
+    fatal = fatal || !channel->send(MirrorMessageType::config,
+                                    std::span(reinterpret_cast<const std::uint8_t*>(config.data()), config.size()));
+  }
+  VkExtent2D wanted{};
+  bool typing = false;
+  std::uint64_t shown = 0;
+  std::deque<MirrorMessage> messages;
+  std::vector<std::uint32_t> submitted;
+  while (!fatal && !closed && !ended) {
+    {
+      std::unique_lock lock(mutex_);
+      auto pending = [&] {
+        for (std::uint32_t i = 0; i < target_total_; ++i)
+          if (targets_[i].state == Target::State::submitted) return true;
+        return false;
+      };
+      // Woken by the window process, the render thread's submissions and
+      // stopping; the timeout only notices the system keyboard.
+      changed_.wait_for(lock, 100ms, [&] { return stop_ || inbox->closed || !inbox->messages.empty() || pending(); });
+      if (stop_) break;
+      messages.swap(inbox->messages);
+      ended = inbox->closed && messages.empty();
+      submitted.clear();
+      for (std::uint32_t i = 0; i < target_total_; ++i)
+        if (targets_[i].state == Target::State::submitted) submitted.push_back(i);
+    }
+    for (auto& message : messages) {
+      switch (message.type) {
+        case MirrorMessageType::size: {
+          MirrorSize size{};
+          if (!message.read(size)) break;
+          wanted = {size.width, size.height};
+          std::lock_guard lock(mutex_);
+          if (size.refresh_millihertz > 1000)
+            period_ = std::chrono::duration_cast<Clock::duration>(1s * (1000.0 / size.refresh_millihertz));
+          break;
+        }
+        case MirrorMessageType::visible: {
+          std::uint32_t on = 1;
+          message.read(on);
+          std::lock_guard lock(mutex_);
+          visible_ = on;
+          update_offer();
+          break;
+        }
+        case MirrorMessageType::freed: {
+          MirrorFrame frame{};
+          if (!message.read(frame)) break;
+          std::lock_guard lock(mutex_);
+          if (frame.generation == generation_ && frame.index < target_total_ &&
+              targets_[frame.index].state == Target::State::shown)
+            targets_[frame.index].state = Target::State::free;
+          update_offer();
+          break;
+        }
+        case MirrorMessageType::key: {
+          std::int32_t code = 0;
+          if (message.read(code)) keyboard::type_key(code);
+          break;
+        }
+        case MirrorMessageType::text:
+          keyboard::type_text(std::string_view(reinterpret_cast<const char*>(message.data.data()), message.data.size()));
+          break;
+        case MirrorMessageType::closed: closed = true; break;
+        case MirrorMessageType::log: {
+          std::uint32_t level = 0;
+          if (!message.read(level)) break;
+          const std::string_view text(reinterpret_cast<const char*>(message.data.data()) + sizeof level,
+                                      message.data.size() - sizeof level);
+          if (level) log::warn("mirror", "{}", text);
+          else log::info("mirror", "{}", text);
+          break;
+        }
         default: break;
       }
-  };
-  auto stopping = [&] {
-    std::lock_guard lock(mutex_);
-    return stop_;
-  };
-  auto idle_wait = [&](Clock::duration d) {
-    std::unique_lock lock(mutex_);
-    changed_.wait_for(lock, d, [&] { return stop_; });
-  };
-  bool fatal = !open_window();
-  if (!fatal) {
-    SDL_ShowWindow(window_);
-    refresh();
-  }
-  while (!fatal && !close && !stopping()) {
-    pump();
-    if (close) break;
-    if (hidden) {
-      idle_wait(50ms);
-      continue;
+      for (auto h : message.handles) close_mirror_handle(h);
     }
-    if (!wait_acquire()) continue;
-    if (resize || !swapchain_) {
-      wait_frames();
-      if (!create_swapchain()) {
-        if (failed_) break;
-        idle_wait(50ms);
-        continue;
-      }
-      resize = false;
+    messages.clear();
+    if (closed || ended) break;
+    // While the system keyboard is open the PC keyboard types into the game's
+    // field through the mirror window (SDL's text input: layouts, dead keys
+    // and IMEs), and Backspace, Enter and Escape act as the keyboard's Delete,
+    // action and close keys.
+    if (const bool open = keyboard::shown(); open != typing) [[unlikely]] {
+      typing = open;
+      channel->send(MirrorMessageType::typing, std::uint32_t(open));
     }
-    if (const auto next = last_present + std::chrono::duration_cast<Clock::duration>(period); Clock::now() < next) {
-      idle_wait(std::min<Clock::duration>(next - Clock::now(), 16ms));
-      continue;
-    }
-    auto& frame = frames_[frame_index_];
-    if (frame.pending) {
-      if (fn<PFN_vkWaitForFences>("vkWaitForFences")(binding_.device, 1, &frame.fence, VK_TRUE, 100'000'000) !=
+    // Finished blits go to the window process.
+    for (const auto i : submitted) {
+      if (fn<PFN_vkWaitForFences>("vkWaitForFences")(binding_.device, 1, &targets_[i].fence, VK_TRUE, 20'000'000) !=
           VK_SUCCESS)
         continue;
-      frame.pending = false;
-    }
-    VkResult r = VK_SUCCESS;
-    if (!holding_) {
-      std::uint32_t index = 0;
-      r = fn<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(binding_.device, swapchain_, 50'000'000,
-                                                                 VK_NULL_HANDLE, acquire_fence_, &index);
-      if (r == VK_TIMEOUT || r == VK_NOT_READY) continue;
-      if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        resize = true;
-        continue;
-      }
-      if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
-        log::warn("mirror", "Desktop mirror acquire failed: {}", int(r));
-        break;
-      }
-      if (r == VK_SUBOPTIMAL_KHR) resize = true;
-      image_index_ = index;
-      acquiring_ = true;
-      if (!wait_acquire()) continue;
-    }
-    const auto index = image_index_;
-    {
-      std::lock_guard lock(mutex_);
-      set_slot(Slot::ready);
-    }
-    // The render thread takes the image with its next eye frame.
-    bool submitted = false;
-    for (;;) {
-      std::unique_lock lock(mutex_);
-      changed_.wait_for(lock, 16ms, [&] { return stop_ || slot_ == Slot::submitted; });
-      if (slot_ == Slot::submitted) {
-        set_slot(Slot::idle);
-        submitted = true;
-        break;
-      }
-      if (stop_ && slot_ == Slot::ready) {
-        set_slot(Slot::idle);
-        break;
-      }
-      lock.unlock();
-      pump();
-      lock.lock();
-      if ((close || hidden) && slot_ == Slot::ready) {
-        set_slot(Slot::idle);
-        break;
-      }
-    }
-    // A reclaimed image stays acquired for the next frame.
-    if (!submitted) continue;
-    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    present.waitSemaphoreCount = 1;
-    present.pWaitSemaphores = &rendered_[index];
-    present.swapchainCount = 1;
-    present.pSwapchains = &swapchain_;
-    present.pImageIndices = &index;
-    // The mirror's own queue: a present that blocks holds nothing the game uses.
-    const auto start = Clock::now();
-    r = fn<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(present_queue_, &present);
-    holding_ = false;
-    last_present = Clock::now();
-    present_cost_.add(last_present - start);
-    if (present_cost_.count == 1800) {  // about 30 s in
-      Cost capture;
+      std::uint32_t generation;
       {
         std::lock_guard lock(mutex_);
-        capture = capture_cost_;
+        targets_[i].state = Target::State::shown;
+        generation = generation_;
       }
-      log_costs(capture);
+      if (!channel->send(MirrorMessageType::frame, MirrorFrame{generation, i})) {
+        ended = true;
+        break;
+      }
+      if (++shown == 1800) {  // about 30 s in
+        Cost capture;
+        {
+          std::lock_guard lock(mutex_);
+          capture = capture_cost_;
+        }
+        log_costs(capture, shown);
+      }
     }
-    frame_index_ ^= 1;
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) resize = true;
-    else if (r != VK_SUCCESS) {
-      log::warn("mirror", "Desktop mirror present failed: {}", int(r));
-      break;
+    if (ended) break;
+    // New images for a new window size, once the window process returned the old ones.
+    MirrorImages images{};
+    std::array<std::intptr_t, target_count> handles{};
+    {
+      std::lock_guard lock(mutex_);
+      resizing_ = wanted.width && (wanted.width != extent_.width || wanted.height != extent_.height);
+      bool all_free = true;
+      for (std::uint32_t i = 0; i < target_total_; ++i) all_free = all_free && targets_[i].state == Target::State::free;
+      if (resizing_ && all_free) {
+        destroy_targets();
+        if (!create_targets(wanted)) {
+          log::warn("mirror", "Desktop mirror unavailable: its {}x{} shared images failed", wanted.width, wanted.height);
+          destroy_targets();
+          fatal = true;
+          break;
+        }
+        ++generation_;
+        resizing_ = false;
+        images.generation = generation_;
+        images.count = target_total_;
+        images.width = extent_.width;
+        images.height = extent_.height;
+        images.format = target_format;
+        images.usage = target_usage;
+        images.handle_type = handle_type;
+        device_uuid(images.device_uuid);
+        for (std::uint32_t i = 0; i < target_total_; ++i) {
+          VkMemoryRequirements requirements{};
+          fn<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(binding_.device, targets_[i].image,
+                                                                              &requirements);
+          images.allocation_size[i] = requirements.size;
+          images.memory_type[i] = memory_type(requirements.memoryTypeBits);
+          handles[i] = targets_[i].handle;
+        }
+      }
+      update_offer();
     }
+    if (images.count && !channel->send(MirrorMessageType::images, images, std::span(handles.data(), images.count)))
+      ended = true;
   }
-  close_window();
-  std::lock_guard lock(mutex_);
-  set_slot(Slot::idle);
+  // Ends the window process (and with it the reader thread).
+  if (channel) channel->shutdown();
+  if (ended && channel) {
+    if (const auto code = channel->exit_code(); code)
+      log::warn("mirror", "Desktop mirror window process ended (exit code {:#x}); the game keeps running",
+                unsigned(*code));
+    else
+      log::warn("mirror", "Desktop mirror window process ended; the game keeps running");
+  }
+  channel.reset();
+  std::unique_lock lock(mutex_);
+  offerable_ = false;
+  // A frame the render thread is recording finishes first.
+  changed_.wait(lock, [&] {
+    return std::ranges::none_of(targets_, [](const Target& t) { return t.state == Target::State::recording; });
+  });
+  destroy_targets();
+  if (pool_) fn<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(binding_.device, pool_, nullptr);
+  pool_ = {};
+  visible_ = true;
+  resizing_ = false;
   finished_ = true;
   changed_.notify_all();
-  if (present_cost_.count) log_costs(capture_cost_);
-  if (close) {
+  if (shown) log_costs(capture_cost_, shown);
+  if (closed) {
     user_closed_ = true;
     log::info("mirror", "Desktop mirror closed");
   } else if (!stop_) {
@@ -773,8 +708,8 @@ void Mirror::release_device(VkDevice device) {
   }
   changed_.notify_all();
   std::unique_lock lock(mutex_);
-  // Bounded: a driver that never returns from a present must not hang the
-  // device's teardown (or the game's quit) with it.
+  // Bounded: a driver call that never returns must not hang the device's
+  // teardown (or the game's quit) with it.
   if (changed_.wait_for(lock, 2s, [&] { return finished_; })) {
     lock.unlock();
     if (thread_.joinable()) thread_.join();
@@ -788,7 +723,8 @@ void Mirror::release_device(VkDevice device) {
   stop_ = false;
   dormant_ = !user_closed_ && !failed_;
   binding_ = {};
-  queue_ = present_queue_ = {};
+  queue_ = {};
+  generation_ = 0;
   formats_.clear();
 }
 } // namespace

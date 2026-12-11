@@ -22,7 +22,7 @@ StubCode guest_stub(GuestIsa isa, GuestStub kind, std::uint32_t argument, std::u
     }
   }
   switch (kind) {
-    // MOVZ X17 gives in-process instrumentation (Frida, Dobby, ShadowHook) a
+    // MOVZ X17 gives in-process instrumentation (Dobby, ShadowHook) a
     // dead scratch register where an entry patch resumes. Keep its overwrite
     // AFTER the 16-byte far-branch patch area: relocation cannot cross SVC,
     // and a branch back must not clobber the live call id in X16.

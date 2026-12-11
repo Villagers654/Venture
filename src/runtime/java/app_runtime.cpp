@@ -1,3 +1,4 @@
+#include "cpu/a32_backend.h"
 #include "common/environment.h"
 #include "common/first_frame_progress.h"
 #include "core/startup_stack.h"
@@ -37,6 +38,7 @@
 #include "xr/display_override.h"
 #include "xr/host_xr.h"
 #include "xr/native.h"
+#include "xr/panel_window.h"
 #include "xr/vulkan_layers.h"
 #include "xr/session.h"
 #include "android/choreographer.h"
@@ -48,6 +50,8 @@
 #include "hle/vulkan/terminal_allocator.h"
 #include "core/process_exit.h"
 #include "java/execution_freeze.h"
+#include "java/gc_clock.h"
+#include "core/stall_finder.h"
 #include "java/natives/audio_bridge.h"
 #include "audio/audio.h"
 #include "gfx/angle.h"
@@ -259,9 +263,20 @@ void require_recorded_outcome(ExecutionFreeze& execution) {
     }
     // Read the framework acknowledgement before suspending application Java
     // threads. No Java code may be called after the suspension barrier.
-    const auto progress = quit_progress();
-    if (!progress.valid || (progress.stages & 15) != 15)
-      os_quit_failed("lifecycle acknowledgement changed before Java stop");
+    // Admission saw a quiet second of preference writes; a game that saves
+    // on a timer (4XVR) may have started another since. Writes replace the
+    // file atomically, so only an unfinished one matters here: wait for it
+    // on the still-running Java threads, as a Quest's kill would leave the
+    // last finished write.
+    auto progress = quit_progress();
+    for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+         progress.valid && (progress.stages & 7) == 7 && !(progress.stages & 16) &&
+         std::chrono::steady_clock::now() < end;
+         progress = quit_progress())
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (!progress.valid || (progress.stages & 7) != 7 || !(progress.stages & 16))
+      os_quit_failed(std::format("lifecycle acknowledgement changed before Java stop (stages {:#x} of 0x17{})",
+                                 progress.stages, progress.valid ? "" : ", progress unknown"));
     platform::notify_runtime_exit_wait(platform::RuntimeExitWait::java_execution_stop, 0);
     std::string error;
     if (!freeze.freeze(&error)) {
@@ -290,6 +305,9 @@ void require_recorded_outcome(ExecutionFreeze& execution) {
     if (!os_host_calls_safe()) os_quit_failed("host call remained after execution stop");
     if (!vulkan::begin_terminal_allocator_bridge())
       os_quit_failed("Vulkan allocator ownership unavailable after execution stop");
+    // A 2D app's headset view (xr/panel_window.h) ends before the devices idle
+    // and the host instance goes.
+    xr::panel::stop_headset();
     platform::notify_runtime_exit_wait(platform::RuntimeExitWait::vulkan_shutdown, 0);
     if (!vulkan::wait_devices_for_os_quit(std::chrono::seconds(2)))
       os_quit_failed("Vulkan queue/device idle failed or exceeded its bound");
@@ -352,8 +370,9 @@ void launch_android_app(const AppLaunchOptions& options) {
       throw std::runtime_error("Cannot select mock OpenXR runtime");
   } else if (!mode.empty() && mode != "host") {
     throw std::runtime_error("VENTURE_XR_RUNTIME must be mock or host");
-  } else {
+  } else if (!(process_config().launches_2d && process_config().starts_on_panel)) {
     // SteamVR and other runtimes report the headset unavailable while starting.
+    // A 2D app's panel needs no headset, so it does not wait for one.
     xr::set_system_wait(std::chrono::seconds(30));
   }
   const auto support = support_files();
@@ -363,10 +382,26 @@ void launch_android_app(const AppLaunchOptions& options) {
   add_framework_natives(register_dex_conversion);
   register_sqlite_natives();
   register_graphics_natives();
-  log::info("launch", "Starting HotSpot with Android framework and verified class loading");
-  JvmOptions jvm{paths::utf8(options.java_home), {paths::utf8(support.framework), paths::utf8(support.bridge)},
+  // A 2D app (its launch activity is a panel, not immersive) runs on Android
+  // Studio's layoutlib where the build has it (docs/design/layoutlib.md).
+  std::vector<std::string> framework_jars{paths::utf8(support.framework), paths::utf8(support.bridge)};
+  // A release's layoutlib is a component the launcher downloads once the player agrees
+  // (common/layoutlib_component.h); support_files() finds it, or the build tree's.
+  const auto& support_2d = support;
+  const bool layoutlib = process_config().launches_2d && std::filesystem::is_regular_file(support.framework_2d) &&
+                         !support_2d.layoutlib.empty() && std::filesystem::is_regular_file(support_2d.layoutlib);
+  if (layoutlib) {
+    framework_jars = {paths::utf8(support.framework_2d), paths::utf8(support_2d.layoutlib), paths::utf8(support.bridge)};
+    log::info("launch", "Starting HotSpot with the Android 2D framework (layoutlib) and verified class loading");
+  } else {
+    if (process_config().launches_2d)
+      log::warn("launch", "The app's launch activity is 2D, but this build has no layoutlib; using Venture's framework");
+    log::info("launch", "Starting HotSpot with Android framework and verified class loading");
+  }
+  JvmOptions jvm{paths::utf8(options.java_home), framework_jars,
                  {"-Dventure.displayPeriodNs=" +
                      std::to_string(xr::display_timing_state().period.load())}};
+  if (layoutlib) jvm.extra_options.push_back("-Dventure.layoutlib=" + paths::utf8(support_2d.layoutlib.parent_path()));
   if (process_config().embedded_java_scripts)
     jvm.agent_path = paths::utf8(support.agent);
   // Settings > Game language. Engines read the language from Java's default
@@ -383,12 +418,32 @@ void launch_android_app(const AppLaunchOptions& options) {
     }
   }
   if (!start_jvm(jvm, &error)) throw std::runtime_error(error);
+  // layoutlib's natives and fonts load before any framework class initializes:
+  // DisplayMetrics, Choreographer and the rest read them in static initializers.
+  if (layoutlib) {
+    auto* env = host_env();
+    auto cls = env->FindClass("com/venture/runtime/layoutlib/Layoutlib");
+    auto start = cls ? env->GetStaticMethodID(cls, "start", "()V") : nullptr;
+    if (start) env->CallStaticVoidMethod(cls, start);
+    if (cls) env->DeleteLocalRef(cls);
+    if (!start || env->ExceptionCheck()) {
+      env->ExceptionDescribe();
+      throw std::runtime_error("layoutlib did not start");
+    }
+  }
+  start_gc_clock();
   xr::set_application_identity(apk_label(), process_config().package, process_config().version_code);
   xr::configure_vulkan_layers_for_process();
   log::info("launch", "Initializing host OpenXR");
   auto& xr = xr::host_xr();
-  if (!xr.available) throw std::runtime_error(xr.error);
-  {
+  // A 2D app starting on its panel runs in its desktop window without a
+  // headset; an XR session it opens later then fails as on a device without one.
+  if (!xr.available && !(layoutlib && process_config().starts_on_panel)) throw std::runtime_error(xr.error);
+  if (!xr.available)
+    log::warn("launch", "No headset ({}); the 2D app runs in its desktop window", xr.error);
+  if (layoutlib) {
+    log::info("launch", "Android display: the 2D app's panel");
+  } else {
     // The Android display covers both eyes at the size games render, as a
     // Quest's covers its panels; Unreal draws no more of an eye than the window.
     const auto display = xr::android_display_size(xr::reported_eye().target);
@@ -419,7 +474,7 @@ void launch_android_app(const AppLaunchOptions& options) {
     conversion.apk = paths::utf8(process_config().apk);
     conversion.package = process_config().package;
     conversion.cache = paths::utf8(process_config().cache_dir / "java");
-    conversion.framework_jars = {paths::utf8(support.framework), paths::utf8(support.bridge)};
+    conversion.framework_jars = framework_jars;
     conversion.hierarchy_metadata = {paths::utf8(support.hierarchy)};
     ConvertedApk converted;
     if (!convert_apk(conversion, &converted, &error)) {
@@ -450,7 +505,10 @@ void launch_android_app(const AppLaunchOptions& options) {
   struct ClearObserver { ~ClearObserver() { xr::set_frame_observer(nullptr); xr::set_display_observer(nullptr); } } clear_observer;
 
   platform::RuntimeStop stop(options.parent_pid);
-  if (os_quit::enabled) os_quit::thread_cleanup = gfx::release_thread_for_os_quit;
+  if (os_quit::enabled) {
+    os_quit::thread_cleanup = gfx::release_thread_for_os_quit;
+    vulkan::prestart_os_quit_worker();
+  }
   std::atomic<bool> closing{false}, host_stop{false};
   std::jthread monitor([&](std::stop_token token) {
     const auto started = std::chrono::steady_clock::now();
@@ -471,6 +529,17 @@ void launch_android_app(const AppLaunchOptions& options) {
     startup_diagnostics::FirstFrameTrigger first_frame_probe;
     startup_diagnostics::FrameStallTrigger frame_stall_probe;
     startup_diagnostics::FrameStallTrigger frame_freeze_probe{startup_diagnostics::FrameStallTrigger::dump_stall_seconds};
+    // Shorter stalls (>= 250 ms) get a cheap snapshot and a [stall] record each.
+    stall_finder::Finder stall_records{stall_finder::Sources{
+        .gc_ns = gc_ns,
+        .gpu = &vulkan::stall_evidence,
+        .xr_session_lock_held = [] {
+          auto& mutex = xr::session().mutex;
+          if (!mutex.try_lock()) return true;
+          mutex.unlock();
+          return false;
+        },
+    }};
     const auto first_frame_bound = startup_diagnostics::first_frame_timeout_seconds();
     // Render progress up to the quit (see presenting_at_quit).
     std::uint64_t seen_frames = 0;
@@ -487,7 +556,14 @@ void launch_android_app(const AppLaunchOptions& options) {
       if (startup_diagnostics::enabled && !closing) startup_diagnostics::poll();
       const bool timed_out = options.run_seconds > 0 &&
           std::chrono::duration<double>(now - started).count() >= options.run_seconds;
-      const bool stopping = stop.requested() || timed_out || guest_process_exit_status() >= 0;
+      // The host runtime ended the session (a quit from SteamVR's dashboard):
+      // a stop like the launcher's, which SteamVR follows with a kill a few
+      // seconds later.
+      const bool host_ended = xr::session().host_ended.load();
+      // Closing a 2D app's window removes its task, as the launcher's stop does.
+      const bool window_closed = xr::panel::close_requested();
+      const bool stopping = stop.requested() || timed_out || host_ended || window_closed ||
+                            guest_process_exit_status() >= 0;
       if (first_frame_probe.poll(std::chrono::duration_cast<std::chrono::seconds>(now - started).count(),
                                  first_frame_bound, startup_diagnostics::first_frame_submitted(), stopping) &&
           (startup_diagnostics::first_frame_snapshot_configured() || guest_process_exit_status() < 0)) {
@@ -504,9 +580,14 @@ void launch_android_app(const AppLaunchOptions& options) {
       }
       if (frame_freeze_probe.poll(stall_now, startup_diagnostics::frames_submitted(), stall_excluded))
         signals::capture_frame_stall(frame_freeze_probe.seconds(), true);
+      stall_records.poll(std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count(),
+                         startup_diagnostics::frames_submitted(), stall_excluded || closing);
       if (!closing && stopping) {
         closing = true;
-        host_stop = stop.requested() || timed_out;
+        host_stop = stop.requested() || timed_out || host_ended || window_closed;
+        // The supervisor then tells a kill by the VR runtime during this quit
+        // from a crash (RuntimeChildResult::host_ended).
+        if (host_ended && !stop.requested()) platform::notify_runtime_host_ended();
         presenting = presenting_at_quit(startup_diagnostics::first_frame_submitted(),
                                         startup_diagnostics::host_session_ever_focused(),
                                         startup_diagnostics::host_session_focused(), now - frame_advanced);
@@ -523,11 +604,14 @@ void launch_android_app(const AppLaunchOptions& options) {
         profile::stop();
         gfx::flush_blob_cache();
         hle::write_census();
+        write_jit_code_stats();
         if (venture::environment::getenv("VENTURE_TRACE_THREADS") && guest_process_exit_status() < 0)
           signals::log_guest_threads(timed_out ? "run time elapsed" : "stop requested");
         log::info("launch", "Shutdown requested; posting Android lifecycle teardown (host_quit={} backstop_ms={} reason={})",
                   host_stop.load(), bound.count(),
-                  timed_out ? "run time elapsed" : stop.requested() ? stop.reason() : "game exited");
+                  timed_out ? "run time elapsed" : stop.requested() ? stop.reason()
+                  : host_ended ? "the VR runtime ended the session"
+                  : window_closed ? "the app's window was closed" : "game exited");
         shutdown_trace::phase("request");
         shutdown_trace::begin();
       }
@@ -700,13 +784,18 @@ void launch_android_app(const AppLaunchOptions& options) {
   shutdown_trace::phase("native-activities-destroyed");
   const auto status = guest_process_exit_status();
   // An exit the host did not request, before any XR frame, leaves the launcher
-  // nothing to show: report it and never return success for it.
-  if (!host_stop && !frame_loop_started.load(std::memory_order_relaxed)) {
+  // nothing to show: report it and never return success for it. A 2D app's
+  // shown panel frame counts (the person closed its window).
+  if (!host_stop && !frame_loop_started.load(std::memory_order_relaxed) &&
+      !startup_diagnostics::first_frame_submitted()) {
     const auto last = hle::libc::last_guest_error();
     log::error("runtime", "The game exited before its first XR frame ({}){}{}",
                status >= 0 ? std::format("exit code {}", status) : std::string("main loop ended"),
                last.empty() ? "" : "; last game error: ", last);
-    throw ProcessExit(status > 0 ? status : 1);
+    // The game's worker threads still run (YouTube VR's pools); a normal return
+    // would wait for them. Android ends such a process, so end it the same way.
+    record_guest_process_failure(status > 0 ? status : 1);
+    exit_guest_process(guest_process_exit_status());
   }
   if (status >= 0) throw ProcessExit(status);
   log::info("launch", "Android main loop exited");

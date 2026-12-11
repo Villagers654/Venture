@@ -76,6 +76,26 @@ public final class FrameworkTest {
   public static class NativeStartupActivity extends android.app.NativeActivity {
     public void createOnly() { super.onCreate(null); }
   }
+  // Games check the headset's OS through Meta's VR OS SDK version, under its current
+  // and earlier names; without them Starworn asked for a system update and closed.
+  private static void horizonOsVersion() throws Exception {
+    for (String[] call : new String[][]{{"metavr.os.Build$Version", "getApiVersion"},
+             {"horizonos.os.Build$HorizonOsSdk", "getVersion"}, {"horizonos.os.Build$Version", "getApiVersion"},
+             {"vros.os.VrosBuild", "getSdkVersion"}}) {
+      Object version = Class.forName(call[0]).getMethod(call[1]).invoke(null);
+      check(version instanceof Integer v && v >= 207, call[0] + "." + call[1] + " reports SDK 207 or later");
+    }
+    // The launcher's newest published SDK when higher than the framework's own.
+    var sdkVersion = Class.forName("metavr.os.Build").getDeclaredMethod("sdkVersion", String.class);
+    sdkVersion.setAccessible(true);
+    check((int) sdkVersion.invoke(null, "212") == 212 && (int) sdkVersion.invoke(null, "100") == 207
+          && (int) sdkVersion.invoke(null, (Object) null) == 207 && (int) sdkVersion.invoke(null, "x") == 207,
+          "the OS SDK is the launcher's newest, never below the framework's own");
+    for (String owner : new String[]{"metavr.os.Build$Version", "horizonos.os.Build$Version"}) {
+      Object name = Class.forName(owner).getMethod("getDisplayName").invoke(null);
+      check(name instanceof String n && !n.isBlank(), owner + ".getDisplayName names the OS");
+    }
+  }
   // AndroidX BuildCompat initializes SdkExtensions on every API 30+ device
   // (OnBackPressedDispatcher, so every ComponentActivity); a missing class
   // failed the activity's constructor (HyperVR's Bad Inmate).
@@ -106,6 +126,69 @@ public final class FrameworkTest {
       check(immutable, "extension level map is unmodifiable");
     } finally {
       hostField.set(null, oldHost);
+    }
+  }
+  // GeckoView (Vuplex's web view) reads the 12/24-hour setting when its
+  // runtime resumes and registers for contrast changes on its thread; both
+  // classes were missing, which stopped Interplay Learning at startup (#190).
+  private static void dateFormatAndContrast() {
+    java.util.Locale saved = java.util.Locale.getDefault();
+    try {
+      java.util.Locale.setDefault(java.util.Locale.US);
+      check(!android.text.format.DateFormat.is24HourFormat(null), "US English uses a 12-hour clock");
+      check(String.valueOf(android.text.format.DateFormat.getDateFormatOrder(null)).equals("Mdy"), "US date order");
+      java.util.Locale.setDefault(java.util.Locale.GERMANY);
+      check(android.text.format.DateFormat.is24HourFormat(null), "German uses a 24-hour clock");
+      check(String.valueOf(android.text.format.DateFormat.getDateFormatOrder(null)).equals("dMy"), "German date order");
+      java.util.Calendar day = new java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"));
+      day.clear();
+      day.set(2026, java.util.Calendar.NOVEMBER, 26, 14, 5);
+      java.util.Locale.setDefault(java.util.Locale.US);
+      check(android.text.format.DateFormat.format("yyyy-MM-dd HH:mm 'c'", day).toString().equals("2026-11-26 14:05 c"),
+            "DateFormat.format with a calendar");
+      check(android.text.format.DateFormat.getBestDateTimePattern(java.util.Locale.US, "jm").contains("h"),
+            "best pattern for hour and minute in US English");
+    } finally {
+      java.util.Locale.setDefault(saved);
+    }
+    var modes = new android.app.UiModeManager();
+    android.app.UiModeManager.ContrastChangeListener listener = contrast -> {};
+    modes.addContrastChangeListener(Runnable::run, listener);
+    modes.removeContrastChangeListener(listener);
+    check(modes.getContrast() == 0f, "standard contrast");
+  }
+  // Android's legacy Apache HttpClient (Cerevrum's Google Analytics v3 links it), over a local server.
+  private static void legacyApacheHttp() throws Exception {
+    var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/hit", exchange -> {
+      byte[] body = exchange.getRequestBody().readAllBytes();
+      String reply = exchange.getRequestMethod() + " " + exchange.getRequestURI().getQuery() + " "
+          + exchange.getRequestHeaders().getFirst("X-Test") + " " + new String(body, "UTF-8");
+      exchange.getResponseHeaders().add("Content-Type", "text/plain; charset=UTF-8");
+      byte[] out = reply.getBytes("UTF-8");
+      exchange.sendResponseHeaders(201, out.length);
+      exchange.getResponseBody().write(out);
+      exchange.close();
+    });
+    server.start();
+    try {
+      int port = server.getAddress().getPort();
+      org.apache.http.client.HttpClient client = new org.apache.http.impl.client.DefaultHttpClient();
+      org.apache.http.params.HttpConnectionParams.setConnectionTimeout(client.getParams(), 5000);
+      var post = new org.apache.http.client.methods.HttpPost("http://127.0.0.1:" + port + "/hit?v=1");
+      post.addHeader("X-Test", "yes");
+      post.setEntity(new org.apache.http.entity.StringEntity("payload", "UTF-8"));
+      org.apache.http.HttpResponse response = client.execute(post);
+      check(response.getStatusLine().getStatusCode() == 201, "legacy HttpClient reads the status");
+      check(org.apache.http.util.EntityUtils.toString(response.getEntity()).equals("POST v=1 yes payload"),
+          "legacy HttpClient sends method, query, headers and body");
+      var hit = new org.apache.http.message.BasicHttpEntityEnclosingRequest("GET", "/hit?v=2");
+      org.apache.http.HttpResponse second = client.execute(new org.apache.http.HttpHost("127.0.0.1", port), hit);
+      check(new org.apache.http.impl.client.BasicResponseHandler().handleResponse(second).equals("GET v=2 null "),
+          "legacy HttpClient sends a host-relative request");
+      client.getConnectionManager().shutdown();
+    } finally {
+      server.stop(0);
     }
   }
   private static void censusValues() {
@@ -260,6 +343,148 @@ public final class FrameworkTest {
     @Tagged(value = "x", numbers = {1, 2}, kind = java.lang.annotation.ElementType.METHOD)
     @dalvik.annotation.optimization.CriticalNative @Deprecated public static native long tagged(long value);
     public static native void plain();
+  }
+  private static String jsonWritten(java.util.function.Consumer<android.util.JsonWriter> body) {
+    var text = new java.io.StringWriter();
+    body.accept(new android.util.JsonWriter(text));
+    return text.toString();
+  }
+  private interface JsonStep { void run(android.util.JsonReader reader) throws java.io.IOException; }
+  private static Throwable jsonFailure(String json, boolean lenient, JsonStep step) {
+    var reader = new android.util.JsonReader(new java.io.StringReader(json));
+    reader.setLenient(lenient);
+    try { step.run(reader); return null; } catch (Throwable t) { return t; }
+  }
+  // android.util.JsonWriter/JsonReader (API 11): Firebase's JSON encoders write Crashlytics and
+  // session events with them, and Pets & Stuff quit at start on the missing class (issue 168).
+  // A public member of a class the reflecting app can see but the framework
+  // cannot (private here): ART judges only the member against the app caller.
+  private static final class HiddenAdapter {
+    public static int startupValue() { return 42; }
+    private static int secret() { return 7; }
+  }
+  private static void guestReflection() throws Exception {
+    var base = new android.content.Context();
+    var other = new android.content.Context();
+    var mutable = new android.content.MutableContextWrapper(base);
+    check(mutable.getBaseContext() == base, "MutableContextWrapper starts on its base");
+    mutable.setBaseContext(other);
+    check(mutable.getBaseContext() == other, "MutableContextWrapper.setBaseContext replaces the base");
+    var visible = HiddenAdapter.class.getDeclaredMethod("startupValue");
+    check(((Integer) NativeLoader.invoke(visible, null, new Object[0])) == 42,
+        "reflection through NativeLoader reaches a public static method of a class only the app can access");
+    @SuppressWarnings("deprecation") boolean opened = visible.isAccessible();
+    check(!opened, "the app's own Method object is not opened by the call");
+    var hidden = HiddenAdapter.class.getDeclaredMethod("secret");
+    boolean refused = false;
+    try {
+      NativeLoader.invoke(hidden, null, new Object[0]);
+    } catch (IllegalAccessException expected) {
+      refused = expected.getMessage().contains("FrameworkTest");
+    }
+    check(refused, "a private method of another class stays refused, naming the app caller");
+  }
+  private static void jsonStreams() throws Exception {
+    var text = new java.io.StringWriter();
+    var writer = new android.util.JsonWriter(text);
+    writer.beginObject().name("s").value("q\"b\\/\t\n\u0001 <")
+        .name("l").value(Long.MIN_VALUE).name("d").value(1.5).name("n").value((Number) 7)
+        .name("b").value(true).name("z").nullValue().name("x").value((String) null)
+        .name("a").beginArray().endArray().name("o").beginObject().endObject().endObject();
+    writer.close();
+    check(text.toString().equals("{\"s\":\"q\\\"b\\\\/\\t\\n\\u0001\\u2028<\",\"l\":-9223372036854775808,"
+            + "\"d\":1.5,\"n\":7,\"b\":true,\"z\":null,\"x\":null,\"a\":[],\"o\":{}}"),
+        "JsonWriter writes compact JSON with Android's escapes: " + text);
+    check(jsonWritten(w -> {
+            try {
+              w.setIndent("  ");
+              w.beginArray().value(1).beginObject().name("k").value("v").endObject().endArray();
+            } catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+          }).equals("[\n  1,\n  {\n    \"k\": \"v\"\n  }\n]"),
+        "JsonWriter indents nested values and separates names with ': '");
+    var strict = new android.util.JsonWriter(new java.io.StringWriter());
+    boolean bareValue = false, nan = false, nesting = false, incomplete = false, second = false;
+    try { strict.value("top"); } catch (IllegalStateException expected) { bareValue = true; }
+    strict.beginArray();
+    try { strict.value(Double.NaN); } catch (IllegalArgumentException expected) { nan = true; }
+    try { strict.name("k"); } catch (IllegalStateException expected) { nesting = true; }
+    try { strict.close(); } catch (java.io.IOException expected) { incomplete = true; }
+    var single = new android.util.JsonWriter(new java.io.StringWriter());
+    single.beginArray().endArray();
+    try { single.beginArray(); } catch (IllegalStateException expected) { second = true; }
+    check(bareValue && nan && nesting && incomplete && second,
+        "strict JsonWriter refuses bare values, NaN, misplaced names, unfinished documents and second values");
+    var lenientText = new java.io.StringWriter();
+    var lenientWriter = new android.util.JsonWriter(lenientText);
+    lenientWriter.setLenient(true);
+    lenientWriter.value(Double.POSITIVE_INFINITY);
+    check(lenientWriter.isLenient() && lenientText.toString().equals("Infinity"),
+        "lenient JsonWriter writes a bare non-finite top-level value");
+
+    var reader = new android.util.JsonReader(new java.io.StringReader(
+        " {\"s\":\"a\\u0041\\n\\/\\\"\", \"i\":42, \"big\":9007199254740993, \"d\":-1.25e1, \"t\":true,"
+        + " \"f\":false, \"z\":null, \"arr\":[1, \"2\", 3.0], \"skip\":{\"x\":[{}, []]}, \"q\":\"12\"} "));
+    reader.beginObject();
+    check(reader.nextName().equals("s") && reader.peek() == android.util.JsonToken.STRING
+            && reader.nextString().equals("aA\n/\""), "JsonReader decodes string escapes");
+    check(reader.nextName().equals("i") && reader.peek() == android.util.JsonToken.NUMBER && reader.nextInt() == 42,
+        "JsonReader reads ints");
+    check(reader.nextName().equals("big") && reader.nextLong() == 9007199254740993L, "JsonReader reads longs exactly");
+    reader.nextName();
+    boolean notLong = false;
+    try { reader.nextLong(); } catch (NumberFormatException expected) { notLong = true; }
+    check(notLong && reader.nextString().equals("-1.25e1"),
+        "a fractional number is not a long, stays current and reads as its literal");
+    check(reader.nextName().equals("t") && reader.nextBoolean() && reader.nextName().equals("f") && !reader.nextBoolean(),
+        "JsonReader reads booleans");
+    boolean wrongType = false;
+    check(reader.nextName().equals("z") && reader.peek() == android.util.JsonToken.NULL, "JsonReader peeks null");
+    try { reader.nextString(); } catch (IllegalStateException expected) { wrongType = true; }
+    reader.nextNull();
+    check(wrongType, "nextString on null throws IllegalStateException");
+    check(reader.nextName().equals("arr"), "array name");
+    reader.beginArray();
+    check(reader.nextInt() == 1 && reader.nextInt() == 2 && reader.nextLong() == 3 && !reader.hasNext(),
+        "quoted and integral double numbers read as ints and longs");
+    reader.endArray();
+    check(reader.nextName().equals("skip"), "skip name");
+    reader.skipValue();
+    check(reader.nextName().equals("q") && reader.nextDouble() == 12.0 && !reader.hasNext(),
+        "skipValue skips a nested value and a numeric string reads as a double");
+    reader.endObject();
+    check(reader.peek() == android.util.JsonToken.END_DOCUMENT, "the document ends");
+    reader.close();
+
+    check(jsonFailure("\"bare\"", false, r -> r.peek()) instanceof android.util.MalformedJsonException
+            && jsonFailure("{'a':1}", false, r -> { r.beginObject(); r.nextName(); }) instanceof android.util.MalformedJsonException
+            && jsonFailure("[1,]", false, r -> { r.beginArray(); r.nextInt(); r.peek(); }) instanceof android.util.MalformedJsonException
+            && jsonFailure("[] []", false, r -> { r.beginArray(); r.endArray(); r.peek(); }) instanceof android.util.MalformedJsonException
+            && jsonFailure("[NaN]", false, r -> { r.beginArray(); r.nextDouble(); }) instanceof android.util.MalformedJsonException
+            && jsonFailure("[\"NaN\"]", false, r -> { r.beginArray(); r.nextDouble(); }) instanceof android.util.MalformedJsonException
+            && jsonFailure("[\"01\"]", false, r -> { r.beginArray(); r.nextInt(); }) instanceof android.util.MalformedJsonException
+            && jsonFailure("[\"abc", false, r -> { r.beginArray(); r.nextString(); }) instanceof android.util.MalformedJsonException
+            && jsonFailure("[1", false, r -> { r.beginArray(); r.nextInt(); r.hasNext(); }) instanceof java.io.EOFException
+            && jsonFailure("", false, r -> r.peek()) instanceof java.io.EOFException
+            && jsonFailure("[1]", false, r -> r.beginObject()) instanceof IllegalStateException,
+        "strict JsonReader refuses lenient syntax, NaN, octal, unterminated input and wrong token kinds");
+    var loose = new android.util.JsonReader(new java.io.StringReader(
+        ")]}'\n{a=>1; 'b'=x # comment\n, c:[1,,2,] /* block */ // line\n, d:NaN} true"));
+    loose.setLenient(true);
+    loose.beginObject();
+    check(loose.nextName().equals("a") && loose.nextInt() == 1 && loose.nextName().equals("b")
+            && loose.peek() == android.util.JsonToken.STRING && loose.nextString().equals("x"),
+        "lenient JsonReader takes the non-execute prefix, unquoted and single-quoted names, => and ;");
+    check(loose.nextName().equals("c"), "lenient name c");
+    loose.beginArray();
+    loose.nextInt();
+    loose.nextNull();
+    loose.nextInt();
+    loose.nextNull();
+    loose.endArray();
+    check(loose.nextName().equals("d") && Double.isNaN(loose.nextDouble()), "lenient JsonReader reads NaN");
+    loose.endObject();
+    check(loose.nextBoolean() && loose.peek() == android.util.JsonToken.END_DOCUMENT,
+        "lenient JsonReader takes omitted array elements as null, comments and several top-level values");
   }
   private static BinaryResources.Node manifestNode(String tag, String... attributes) throws Exception {
     var constructor = BinaryResources.Node.class.getDeclaredConstructor(String.class);
@@ -571,6 +796,89 @@ public final class FrameworkTest {
       thread.join(5000);
     }
   }
+  // USB-MIDI libraries list USB and MIDI devices at start (a UE5 rhythm game's
+  // MIDI plugin stopped on NoClassDefFoundError UsbManager). No Android USB host
+  // or MIDI device is exposed, so both services answer as a device without them.
+  private static void usbAndMidi(android.content.Context context) throws Exception {
+    var usb = (android.hardware.usb.UsbManager) context.getSystemService(android.content.Context.USB_SERVICE);
+    check(usb != null && context.getSystemService(android.hardware.usb.UsbManager.class) == usb,
+        "the USB service is a cached context service, by name and by class");
+    var devices = usb.getDeviceList();
+    check(devices.isEmpty() && devices != usb.getDeviceList() && usb.getAccessoryList() == null,
+        "no USB device is attached (a fresh map each call) and no accessory is (null)");
+    var pm = context.getPackageManager();
+    check(!pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_USB_HOST)
+        && !pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_USB_ACCESSORY)
+        && !pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_MIDI), "no USB host, accessory or MIDI feature");
+    // Google VR's VrCoreUtils (Land's End) lists install sessions when VR Services is absent.
+    check(pm.getPackageInstaller() != null && pm.getPackageInstaller() == pm.getPackageInstaller()
+        && pm.getPackageInstaller().getAllSessions().isEmpty() && pm.getPackageInstaller().getMySessions().isEmpty(),
+        "the package installer has no install sessions");
+    var device = new android.hardware.usb.UsbDevice("/dev/bus/usb/001/002", 0x0499, 0x1000,
+        android.hardware.usb.UsbConstants.USB_CLASS_PER_INTERFACE, 0, 0, "Maker", "Keys", "1.00", null);
+    var configuration = new android.hardware.usb.UsbConfiguration(1, null, 0x80, 50);
+    var midiInterface = new android.hardware.usb.UsbInterface(1, 0, null, android.hardware.usb.UsbConstants.USB_CLASS_AUDIO, 3, 0);
+    midiInterface.setEndpoints(new android.os.Parcelable[] {new android.hardware.usb.UsbEndpoint(0x81,
+        android.hardware.usb.UsbConstants.USB_ENDPOINT_XFER_BULK, 64, 0)});
+    configuration.setInterfaces(new android.os.Parcelable[] {midiInterface});
+    device.setConfigurations(new android.os.Parcelable[] {configuration});
+    var endpoint = device.getInterface(0).getEndpoint(0);
+    check(device.getDeviceId() == 1002 && device.getInterfaceCount() == 1 && configuration.getMaxPower() == 100
+        && endpoint.getDirection() == android.hardware.usb.UsbConstants.USB_DIR_IN && endpoint.getEndpointNumber() == 1
+        && endpoint.getType() == android.hardware.usb.UsbConstants.USB_ENDPOINT_XFER_BULK,
+        "USB descriptors decode as AOSP's classes do");
+    check(!usb.hasPermission(device) && usb.openDevice(device) == null, "no USB device can be opened");
+    var thread = new HandlerThread("usb-permission");
+    thread.start();
+    try {
+      var answer = new CompletableFuture<android.content.Intent>();
+      var receiver = new android.content.BroadcastReceiver() {
+        public void onReceive(android.content.Context c, android.content.Intent intent) { answer.complete(intent); }
+      };
+      context.registerReceiver(receiver, new android.content.IntentFilter("test.USB_PERMISSION"), null,
+          new Handler(thread.getLooper()));
+      var request = new android.content.Intent("test.USB_PERMISSION").putExtra("mine", 1)
+          .putExtra(android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED, "kept");
+      usb.requestPermission(device, android.app.PendingIntent.getBroadcast(context, 0, request,
+          android.app.PendingIntent.FLAG_MUTABLE));
+      var result = answer.get(2, TimeUnit.SECONDS);
+      check("test.USB_PERMISSION".equals(result.getAction()) && result.getIntExtra("mine", 0) == 1
+          && "kept".equals(result.getStringExtra(android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED))
+          && device.equals(result.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE)),
+          "a mutable PendingIntent merges the fill-in extras under its own");
+      var denied = new CompletableFuture<android.content.Intent>();
+      var deniedReceiver = new android.content.BroadcastReceiver() {
+        public void onReceive(android.content.Context c, android.content.Intent intent) { denied.complete(intent); }
+      };
+      context.registerReceiver(deniedReceiver, new android.content.IntentFilter("test.USB_DENIED"), null,
+          new Handler(thread.getLooper()));
+      usb.requestPermission(device, android.app.PendingIntent.getBroadcast(context, 0,
+          new android.content.Intent("test.USB_DENIED"), android.app.PendingIntent.FLAG_MUTABLE));
+      check(!denied.get(2, TimeUnit.SECONDS).getBooleanExtra(android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED, true),
+          "a USB permission request is answered as denied");
+      context.unregisterReceiver(receiver);
+      context.unregisterReceiver(deniedReceiver);
+    } finally {
+      thread.quitSafely();
+      thread.join(5000);
+    }
+    var midi = (android.media.midi.MidiManager) context.getSystemService(android.content.Context.MIDI_SERVICE);
+    check(midi != null && context.getSystemService(android.media.midi.MidiManager.class) == midi,
+        "the MIDI service is a cached context service, by name and by class");
+    var added = new java.util.concurrent.atomic.AtomicInteger();
+    var callback = new android.media.midi.MidiManager.DeviceCallback() {
+      @Override public void onDeviceAdded(android.media.midi.MidiDeviceInfo info) { added.incrementAndGet(); }
+    };
+    midi.registerDeviceCallback(callback, null);
+    midi.registerDeviceCallback(android.media.midi.MidiManager.TRANSPORT_MIDI_BYTE_STREAM, Runnable::run, callback);
+    check(midi.getDevices().length == 0
+        && midi.getDevicesForTransport(android.media.midi.MidiManager.TRANSPORT_UNIVERSAL_MIDI_PACKETS).isEmpty()
+        && added.get() == 0, "no MIDI device is listed and callbacks register without one being reported");
+    midi.unregisterDeviceCallback(callback);
+    var opened = new java.util.concurrent.atomic.AtomicBoolean(true);
+    midi.openBluetoothDevice(null, d -> opened.set(d != null), null);
+    check(!opened.get(), "a Bluetooth MIDI device does not open");
+  }
   // Process-local system services: PendingIntent kinds, alarms, notifications, OBB storage.
   private static void platformServices(android.content.Context context) throws Exception {
     var thread = new HandlerThread("platform-services");
@@ -735,6 +1043,10 @@ public final class FrameworkTest {
     check(horizon.getPackageName().equals("com.oculus.horizon")
         && Class.forName("com.oculus.avatar.loader.EntryPoint", true, horizon.getClassLoader())
                .getMethod("loadGeneric", android.content.Context.class, android.content.Context.class,
+                          int.class, int.class, int.class, int.class, int.class).getReturnType() == long.class
+        // First Steps' 32-bit loader (build 46242) asks for load32 with five ints.
+        && Class.forName("com.oculus.avatar.loader.EntryPoint", true, horizon.getClassLoader())
+               .getMethod("load32", android.content.Context.class, android.content.Context.class,
                           int.class, int.class, int.class, int.class, int.class).getReturnType() == long.class,
         "Avatar SDK 1 loaders find Horizon's EntryPoint");
     var flagsDriver = android.content.Context.CONTEXT_INCLUDE_CODE | android.content.Context.CONTEXT_IGNORE_SECURITY;
@@ -769,6 +1081,43 @@ public final class FrameworkTest {
         && Arrays.stream(caps.profileLevels).anyMatch(level ->
             level.profile == android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
         && caps.getAudioCapabilities() == null, "MediaCodecList lists the host HEVC decoder");
+    {
+      var high = android.media.MediaCodecInfo.CodecCapabilities.createFromProfileLevel("video/avc",
+          android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel51);
+      var video = caps.getVideoCapabilities();
+      var big = android.media.MediaFormat.createVideoFormat("video/hevc", 16384, 16384);
+      var main = android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+      main.setInteger(android.media.MediaFormat.KEY_PROFILE, android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain);
+      var still = android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+      still.setInteger(android.media.MediaFormat.KEY_PROFILE, android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMainStill);
+      var aac = new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).findDecoderForFormat(
+          android.media.MediaFormat.createAudioFormat("audio/mp4a-latm", 48000, 2));
+      var aacType = Arrays.stream(android.media.MediaCodecList.getCodecInfoAt(5).getSupportedTypes()).findFirst().orElseThrow();
+      var audioCaps = android.media.MediaCodecList.getCodecInfoAt(5).getCapabilitiesForType(aacType).getAudioCapabilities();
+      var p1080 = new android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint(1920, 1080, 60);
+      check(high != null && high.profileLevels.length == 1
+          && high.profileLevels[0].level == android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel51
+          && android.media.MediaCodecInfo.CodecCapabilities.createFromProfileLevel("video/avc",
+              android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh444, 1) == null
+          && android.media.MediaCodecInfo.CodecCapabilities.createFromProfileLevel("video/mpeg2", 1, 1) == null
+          && Arrays.stream(caps.colorFormats).boxed().toList().equals(java.util.List.of(
+              android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
+              android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar,
+              android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,
+              android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420PackedPlanar,
+              android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420PackedSemiPlanar))
+          && caps.getEncoderCapabilities() == null && !caps.isFormatSupported(big) && caps.isFormatSupported(main)
+          && !caps.isFormatSupported(still) && video.getAchievableFrameRatesFor(1920, 1080) == null
+          && video.getSupportedPerformancePoints() == null
+          && p1080.covers(new android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint(1280, 720, 60))
+          && !p1080.covers(new android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint(3840, 2160, 30))
+          && p1080.covers(main) && "c2.android.aac.decoder".equals(aac)
+          && "audio/mp4a-latm".equals(aacType) && audioCaps.getInputChannelCountRanges()[0].getUpper() == 8,
+          "MediaCodecInfo answers capability queries for the host decoders");
+      boolean odd = false;
+      try { video.getAchievableFrameRatesFor(1919, 1080); } catch (IllegalArgumentException e) { odd = true; }
+      check(odd, "VideoCapabilities rejects sizes the decoder cannot output");
+    }
     var format = android.media.MediaFormat.createVideoFormat("video/hevc", 8192, 4096);
     format.setFeatureEnabled(android.media.MediaCodecInfo.CodecCapabilities.FEATURE_TunneledPlayback, false);
     check(!format.getFeatureEnabled(android.media.MediaCodecInfo.CodecCapabilities.FEATURE_TunneledPlayback)
@@ -1110,6 +1459,8 @@ public final class FrameworkTest {
       check(allStats && memoryInfo.getMemoryStat("summary.native-heap").equals("4096") && memoryInfo.getMemoryStat("summary.system").equals("1024")
           && memoryInfo.getMemoryStat("summary.total-pss").equals("5120") && memoryInfo.getMemoryStat("summary.unknown") == null,
           "memory info has every AOSP summary stat");
+      check(memoryInfo.getTotalPrivateDirty() == 4096 && memoryInfo.getTotalSharedDirty() == 0,
+          "unshared resident pages are the private dirty total");
       var audioManager = new android.media.AudioManager();
       check("48000".equals(audioManager.getProperty(android.media.AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE))
           && "240".equals(audioManager.getProperty(android.media.AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)),
@@ -1255,6 +1606,24 @@ public final class FrameworkTest {
     canvas.drawRect(0, 12, 2, 14, paint);
     canvas.setMatrix(null);
     check(target.getPixel(3, 26) == 0xffffffff, "Canvas.setMatrix scales drawing");
+    var fit = new android.graphics.Matrix();
+    var mapped = new android.graphics.RectF(0, 0, 100, 50);
+    check(fit.setRectToRect(new android.graphics.RectF(0, 0, 100, 50), new android.graphics.RectF(0, 0, 200, 200),
+              android.graphics.Matrix.ScaleToFit.CENTER) && fit.mapRect(mapped)
+              && mapped.left == 0 && mapped.top == 50 && mapped.right == 200 && mapped.bottom == 150,
+          "Matrix.setRectToRect CENTER keeps the aspect ratio and centres");
+    fit.setRectToRect(new android.graphics.RectF(0, 0, 100, 50), new android.graphics.RectF(10, 10, 210, 210),
+        android.graphics.Matrix.ScaleToFit.FILL);
+    mapped.set(0, 0, 100, 50);
+    fit.mapRect(mapped);
+    var undo = new android.graphics.Matrix();
+    var back = new android.graphics.RectF();
+    check(mapped.left == 10 && mapped.bottom == 210 && fit.invert(undo) && undo.mapRect(back, mapped)
+              && Math.abs(back.right - 100) < 1e-3 && Math.abs(back.bottom - 50) < 1e-3,
+          "Matrix FILL, mapRect and invert");
+    check(!fit.setRectToRect(new android.graphics.RectF(), new android.graphics.RectF(0, 0, 1, 1),
+              android.graphics.Matrix.ScaleToFit.START) && fit.isIdentity(),
+          "Matrix.setRectToRect from an empty rectangle resets and fails");
     canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
     check(target.getPixel(4, 4) == 0 && target.getPixel(28, 20) == 0, "PorterDuff CLEAR clears the bitmap");
     paint.setTextSize(24);
@@ -1393,39 +1762,13 @@ public final class FrameworkTest {
     }
     check(shortRadii, "RoundRectShape needs eight radii");
 
-    canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
-    var arcShape = new android.graphics.drawable.shapes.ArcShape(0, 90);
-    var arc = new android.graphics.drawable.ShapeDrawable(arcShape);
-    arc.setBounds(0, 0, 32, 32);
-    arc.draw(canvas);
-    check(inked(target, 24, 24) == 255 && inked(target, 8, 8) == 0 && inked(target, 24, 8) == 0
-        && inked(target, 8, 24) == 0, "ArcShape sweeps clockwise from 3 o'clock");
-    var arcOutline = new android.graphics.Outline();
-    arc.getOutline(arcOutline);
-    check(arcShape.getStartAngle() == 0 && arcShape.getSweepAngle() == 90 && arcOutline.isEmpty(),
-        "ArcShape keeps its angles and provides no outline");
-
-    canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
-    var triangle = new android.graphics.Path();
-    triangle.moveTo(0, 0);
-    triangle.lineTo(1, 0);
-    triangle.lineTo(0, 1);
-    triangle.close();
-    var pathShape = new android.graphics.drawable.shapes.PathShape(triangle, 1, 1);
-    var pathDrawable = new android.graphics.drawable.ShapeDrawable(pathShape);
-    pathDrawable.setBounds(0, 0, 32, 32);
-    pathDrawable.draw(canvas);
-    check(inked(target, 4, 4) == 255 && inked(target, 28, 28) == 0 && canvas.getSaveCount() == 1,
-        "PathShape scales its standard-size path to the bounds");
-
     var a = new android.graphics.drawable.shapes.RectShape();
     a.resize(10, 20);
     var copy = a.clone();
     check(copy != a && copy.equals(a) && copy.hashCode() == a.hashCode(), "a shape clone equals the original");
     copy.resize(5, 5);
     check(!copy.equals(a) && a.getWidth() == 10, "a resized clone leaves the original");
-    check(new android.graphics.drawable.shapes.ArcShape(0, 90).equals(new android.graphics.drawable.shapes.ArcShape(0, 90))
-        && !new android.graphics.drawable.shapes.ArcShape(0, 90).equals(new android.graphics.drawable.shapes.ArcShape(0, 45))
+    check(new android.graphics.drawable.shapes.OvalShape().equals(new android.graphics.drawable.shapes.OvalShape())
         && !new android.graphics.drawable.shapes.RectShape().equals(new android.graphics.drawable.shapes.OvalShape()),
         "shape equality compares class and geometry");
     var ringClone = (android.graphics.drawable.shapes.RoundRectShape) ring.getShape().clone();
@@ -1444,6 +1787,12 @@ public final class FrameworkTest {
     shaded.setBounds(0, 0, 7, 9);
     check(factorySize[0] == 7 && factorySize[1] == 9 && shaded.getPaint().getShader() == shader,
         "a ShaderFactory supplies the paint shader on resize");
+    var tiles = new android.graphics.BitmapShader(android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888),
+        android.graphics.Shader.TileMode.REPEAT, android.graphics.Shader.TileMode.CLAMP);
+    tiles.setFilterMode(android.graphics.BitmapShader.FILTER_MODE_LINEAR);
+    check(new android.graphics.Paint().setShader(tiles) == tiles &&
+        tiles.getFilterMode() == android.graphics.BitmapShader.FILTER_MODE_LINEAR,
+        "a BitmapShader is a paint shader");
 
     var tinted = new android.graphics.drawable.ShapeDrawable(new android.graphics.drawable.shapes.OvalShape());
     tinted.setTint(0xff00ff00);
@@ -1596,6 +1945,323 @@ public final class FrameworkTest {
   }
 
   // Rust android-activity binds KeyCharacterMap at startup (Starworn); maps follow Virtual.kcm.
+  // Issue 160: a text field opens Venture's system keyboard; its keys edit the
+  // field through the field's own InputConnection, as an Android input method.
+  // A picked file belongs to its drive's volume, which apps that scan volumes once already know.
+  private static void pickedFileVolume() throws Exception {
+    java.io.File file = java.io.File.createTempFile("venture-pick", ".cia").getCanonicalFile();
+    try {
+      String id = com.venture.runtime.HostDocuments.grantFile(file);
+      int colon = id.indexOf(':');
+      java.io.File drive = file.toPath().getRoot().toFile();
+      check(colon == 9 && id.charAt(4) == '-', "a picked file's document is on a volume");
+      check(drive.equals(com.venture.runtime.HostDocuments.roots().get(id.substring(0, colon))),
+          "the volume is the file's drive");
+      check(new java.io.File(drive, id.substring(colon + 1)).getCanonicalFile().equals(file),
+          "the document names the file below its drive");
+      check(com.venture.runtime.HostDocuments.grantFile(file).equals(id), "the same file has the same document");
+    } finally {
+      file.delete();
+    }
+  }
+
+  private static void systemKeyboard() throws Exception {
+    var context = new android.content.Context();
+    var input = (android.view.inputmethod.InputMethodManager) context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+    java.util.function.Consumer<String> tap = name -> {
+      int key = SystemKeyboard.keyIndex(name);
+      check(key >= 0, "the keyboard has a " + name + " key");
+      SystemKeyboard.onHostEvent(SystemKeyboard.PRESS, 1, key, SystemKeyboard.layout());
+      SystemKeyboard.onHostEvent(SystemKeyboard.RELEASE, 1, key, SystemKeyboard.layout());
+    };
+    check(!input.showSoftInput(new android.view.View(context), 0) && !SystemKeyboard.isShown() && !input.isActive(),
+        "a view without an input connection opens no keyboard");
+    var field = new android.widget.EditText(context);
+    field.setSingleLine(true);
+    var actions = new ArrayList<Integer>();
+    field.setOnEditorActionListener((view, id, event) -> { actions.add(id); return false; });
+    check(input.showSoftInput(field, 0) && SystemKeyboard.isShown() && input.isActive(field) && input.isAcceptingText(),
+        "showSoftInput on an EditText opens the keyboard");
+    tap.accept("h");
+    tap.accept("i");
+    check(field.getText().toString().equals("hi") && SystemKeyboard.preview().equals("hi"), "keys commit their text");
+    tap.accept("delete");
+    check(field.getText().toString().equals("h"), "backspace deletes one character");
+    tap.accept("shift");
+    tap.accept("a");
+    tap.accept("b");
+    check(field.getText().toString().equals("hAb"), "shift capitalizes the next letter only");
+    SystemKeyboard.onHostEvent(SystemKeyboard.PRESS, 0, SystemKeyboard.keyIndex("q"), SystemKeyboard.layout() - 1);
+    check(field.getText().toString().equals("hAb"), "a press on an earlier layout is dropped");
+    tap.accept("?123");
+    tap.accept("1");
+    tap.accept("ABC");
+    tap.accept("space");
+    check(field.getText().toString().equals("hAb1 "), "the symbols page types digits");
+    // The desktop mirror's PC keyboard: text by code point, and keys.
+    SystemKeyboard.onHostEvent(SystemKeyboard.TEXT, 'Z', 0, 0);
+    SystemKeyboard.onHostEvent(SystemKeyboard.TEXT, 0x1f600, 0, 0);
+    SystemKeyboard.onHostEvent(SystemKeyboard.KEY, android.view.KeyEvent.KEYCODE_DEL, 0, 0);
+    check(field.getText().toString().equals("hAb1 Z"), "typed text commits and Delete removes a whole code point");
+    tap.accept("action");
+    check(actions.equals(List.of(android.view.inputmethod.EditorInfo.IME_ACTION_DONE)) && !SystemKeyboard.isShown()
+        && !input.isActive(), "the action key sends Done to onEditorAction and closes the keyboard");
+    var secret = new android.widget.EditText(context);
+    secret.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    check(input.showSoftInput(secret, 0), "a password field opens the keyboard");
+    tap.accept("p");
+    tap.accept("w");
+    check(secret.getText().toString().equals("pw") && SystemKeyboard.preview().equals("••"),
+        "a password is masked in the keyboard's text line");
+    check(input.hideSoftInputFromWindow(secret.getWindowToken(), 0) && !SystemKeyboard.isShown(),
+        "hideSoftInputFromWindow closes the keyboard");
+    var backs = new ArrayList<Integer>();
+    var notes = new android.widget.EditText(context) {
+      @Override public boolean onKeyPreIme(int code, android.view.KeyEvent event) {
+        backs.add(code * 10 + event.getAction());
+        return false;
+      }
+    };
+    check(input.showSoftInput(notes, 0), "a multi-line field opens the keyboard");
+    tap.accept("a");
+    tap.accept("action");
+    check(notes.getText().toString().equals("a\n") && SystemKeyboard.isShown(), "Enter in a multi-line field is a newline");
+    tap.accept("close");
+    check(backs.equals(List.of(40, 41)) && !SystemKeyboard.isShown(), "the close key sends Back to the field, then closes");
+    // A game's own editor view (GameActivity's InputEnabledSurfaceView) and connection.
+    var events = new ArrayList<String>();
+    var surface = new android.view.View(context) {
+      @Override public boolean onCheckIsTextEditor() { return true; }
+      @Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo info) {
+        info.inputType = android.text.InputType.TYPE_CLASS_TEXT;
+        info.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO;
+        return new android.view.inputmethod.BaseInputConnection(this, false) {
+          @Override public boolean commitText(CharSequence text, int cursor) { events.add("commit:" + text); return super.commitText(text, cursor); }
+          @Override public boolean performEditorAction(int action) { events.add("action:" + action); return true; }
+        };
+      }
+    };
+    check(input.showSoftInput(surface, 0), "a game's editor view opens the keyboard");
+    tap.accept("x");
+    check(SystemKeyboard.preview().equals("x"), "the text line reads a connection without extracted text");
+    tap.accept("action");
+    check(events.equals(List.of("commit:x", "action:2")) && !SystemKeyboard.isShown(),
+        "a game's connection takes the text and its Go action, and the keyboard closes");
+    systemKeyboardWindows(context, tap);
+  }
+  // Windows that open the keyboard without showSoftInput: Unity's
+  // TouchScreenKeyboard dialog (a focused EditText, stateAlwaysVisible) and
+  // Unreal's virtual keyboard AlertDialog (an EditText with Ok and Cancel).
+  private static void systemKeyboardWindows(android.content.Context context, java.util.function.Consumer<String> tap)
+      throws Exception {
+    var hostField = RuntimeEnvironment.class.getDeclaredField("host");
+    hostField.setAccessible(true);
+    Object previousHost = hostField.get(null);
+    var logged = new CopyOnWriteArrayList<String>();
+    hostField.set(null, java.lang.reflect.Proxy.newProxyInstance(Host.class.getClassLoader(),
+        new Class<?>[]{Host.class}, (proxy, method, values) -> {
+          if (method.getName().equals("log")) { logged.add(values[1] + ": " + values[2]); return null; }
+          try { return method.invoke(previousHost, values); }
+          catch (java.lang.reflect.InvocationTargetException e) { throw e.getCause(); }
+        }));
+    try {
+      dialogKeyboards(context, tap, logged);
+    } finally {
+      hostField.set(null, previousHost);
+    }
+  }
+  private static void dialogKeyboards(android.content.Context context, java.util.function.Consumer<String> tap,
+      List<String> logged) {
+    var unity = new android.app.Dialog(context);
+    var layout = new android.widget.LinearLayout(context);
+    var field = new android.widget.EditText(context);
+    field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+    field.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+    var reported = new ArrayList<String>();
+    field.addTextChangedListener(new android.text.TextWatcher() {
+      @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+      @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+      @Override public void afterTextChanged(android.text.Editable s) { reported.add(s.toString()); }
+    });
+    field.setOnEditorActionListener((view, id, event) -> {
+      if (id != android.view.inputmethod.EditorInfo.IME_ACTION_DONE) return false;
+      reported.add("done");
+      unity.dismiss();
+      return true;
+    });
+    layout.addView(field);
+    unity.setContentView(layout);
+    unity.getWindow().setSoftInputMode(5);
+    field.requestFocus();
+    unity.show();
+    check(SystemKeyboard.isShown() && SystemKeyboard.servedView() == field,
+        "a dialog shown with stateAlwaysVisible opens the keyboard on its focused field");
+    tap.accept("a");
+    tap.accept("action");
+    check(reported.equals(List.of("a", "done")) && !unity.isShowing() && !SystemKeyboard.isShown(),
+        "the field reports its text and Done, and the dialog's dismissal leaves the keyboard closed");
+
+    var plain = new android.app.Dialog(context);
+    var other = new android.widget.EditText(context);
+    plain.setContentView(other);
+    other.requestFocus();
+    plain.show();
+    check(!SystemKeyboard.isShown(), "a dialog without a visible soft input mode opens no keyboard by itself");
+    var input = (android.view.inputmethod.InputMethodManager) context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+    check(input.showSoftInput(other, 0), "its field opens the keyboard on request");
+    plain.dismiss();
+    check(!SystemKeyboard.isShown(), "dismissing a dialog closes the keyboard on its field");
+
+    var typed = new android.widget.EditText(context);
+    typed.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+    var answers = new ArrayList<String>();
+    var unreal = new android.app.AlertDialog.Builder(context).setTitle("").setView(typed)
+        .setPositiveButton("Ok", (d, which) -> answers.add("ok:" + typed.getText()))
+        .setNegativeButton("Cancel", (d, which) -> answers.add("cancel"))
+        .create();
+    unreal.show();
+    check(unreal.isShowing() && SystemKeyboard.servedView() == typed,
+        "an AlertDialog with a text field waits for the keyboard instead of answering itself");
+    tap.accept("b");
+    tap.accept("o");
+    tap.accept("action");
+    check(answers.equals(List.of("ok:bo")) && !unreal.isShowing() && !SystemKeyboard.isShown(),
+        "the action key presses the dialog's positive button with the typed text");
+    unreal.show();
+    tap.accept("close");
+    check(answers.equals(List.of("ok:bo", "cancel")) && !unreal.isShowing() && !SystemKeyboard.isShown(),
+        "the close key presses its negative button");
+    check(logged.contains("dialog: Text field; the system keyboard answers"), "the text dialog is logged: " + logged);
+  }
+  // Host gamepads (com.venture.runtime.Gamepads) are Xbox-style Android input devices.
+  private static void gamepads() throws Exception {
+    var events = new java.util.ArrayList<android.view.InputEvent>();
+    var changes = new java.util.ArrayList<String>();
+    com.venture.runtime.Gamepads.Listener listener = (id, added) -> changes.add(id + (added ? "+" : "-"));
+    com.venture.runtime.Gamepads.addListener(listener);
+    com.venture.runtime.Gamepads.start(events::add);
+    check(android.view.InputDevice.getDeviceIds().length == 2, "only the virtual keyboard and the mouse without a gamepad");
+    String name = "Xbox", descriptor = "d1";
+    int[] add = new int[8 + name.length() + descriptor.length()];
+    int at = 0;
+    for (int v : new int[] {3, 10, 1, 0x045e, 0x0b12, 1, name.length()}) add[at++] = v;
+    for (char c : name.toCharArray()) add[at++] = c;
+    add[at++] = descriptor.length();
+    for (char c : descriptor.toCharArray()) add[at++] = c;
+    com.venture.runtime.Gamepads.dispatch(add);
+    check(changes.equals(java.util.List.of("10+")), "listeners hear of a new pad");
+    var ids = android.view.InputDevice.getDeviceIds();
+    check(ids.length == 3 && ids[2] == 10, "a connected pad is an input device");
+    var pad = android.view.InputDevice.getDevice(10);
+    check(pad != null && pad.getName().equals("Xbox") && pad.getDescriptor().equals("d1")
+        && pad.getVendorId() == 0x045e && pad.getProductId() == 0x0b12 && pad.getControllerNumber() == 1
+        && pad.isExternal() && !pad.isVirtual(), "a pad reports its identity");
+    check(pad.supportsSource(android.view.InputDevice.SOURCE_GAMEPAD)
+        && pad.supportsSource(android.view.InputDevice.SOURCE_JOYSTICK)
+        && pad.supportsSource(android.view.InputDevice.SOURCE_KEYBOARD)
+        && pad.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC,
+        "a pad is a keyboard, gamepad and joystick, as an Xbox pad on Android");
+    var hat = pad.getMotionRange(android.view.MotionEvent.AXIS_HAT_X, android.view.InputDevice.SOURCE_JOYSTICK);
+    var stick = pad.getMotionRange(android.view.MotionEvent.AXIS_X);
+    var trigger = pad.getMotionRange(android.view.MotionEvent.AXIS_RTRIGGER);
+    check(pad.getMotionRanges().size() == 10 && hat != null && hat.getMin() == -1 && hat.getMax() == 1
+        && stick.getFlat() > 0 && trigger.getMin() == 0 && trigger.getRange() == 1
+        && pad.getMotionRange(android.view.MotionEvent.AXIS_GAS) != null
+        && pad.getMotionRange(android.view.MotionEvent.AXIS_RX) == null,
+        "a pad has stick, trigger and hat axes");
+    boolean[] has = pad.hasKeys(96, 97, 104, 108, android.view.KeyEvent.KEYCODE_A);
+    check(has[0] && has[1] && has[2] && has[3] && !has[4], "a pad has its BUTTON_* keys");
+    check(android.hardware.input.InputManager.getInstance().deviceHasKeys(-1, new int[] {96, 29})[0]
+        && !android.hardware.input.InputManager.getInstance().deviceHasKeys(-1, new int[] {96, 29})[1],
+        "InputManager finds a pad's keys");
+
+    float[] axes = {0.5f, -1f, 0, 0, 0.25f, 0, 0.25f, 0, -1f, 0};
+    int[] batch = new int[4 + 2 + axes.length];
+    batch[0] = 1; batch[1] = 10; batch[2] = 0; batch[3] = 97;
+    batch[4] = 2; batch[5] = 10;
+    for (int i = 0; i < axes.length; ++i) batch[6 + i] = Float.floatToIntBits(axes[i]);
+    com.venture.runtime.Gamepads.dispatch(batch);
+    check(events.size() == 2 && events.get(0) instanceof android.view.KeyEvent key && key.getKeyCode() == 97
+        && key.getAction() == 0 && key.getDeviceId() == 10 && key.getSource() == 0x501,
+        "a button is a gamepad key event");
+    check(events.get(1) instanceof android.view.MotionEvent motion && motion.getDeviceId() == 10
+        && motion.getSource() == android.view.InputDevice.SOURCE_JOYSTICK
+        && motion.getAction() == android.view.MotionEvent.ACTION_MOVE
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_X) == 0.5f
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_Y) == -1f
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_LTRIGGER) == 0.25f
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_BRAKE) == 0.25f
+        && motion.getAxisValue(android.view.MotionEvent.AXIS_HAT_X) == -1f,
+        "sticks, triggers and the d-pad are joystick axes");
+
+    // An activity takes them as Android's dispatch gives them: the focused view, then its callbacks.
+    var seen = new java.util.ArrayList<String>();
+    var activity = new android.app.Activity() {
+      @Override public boolean onKeyDown(int code, android.view.KeyEvent e) { seen.add("down" + code); return true; }
+      @Override public boolean onKeyUp(int code, android.view.KeyEvent e) { seen.add("up" + code); return true; }
+      @Override public boolean onGenericMotionEvent(android.view.MotionEvent e) {
+        seen.add("axis" + e.getAxisValue(android.view.MotionEvent.AXIS_X));
+        return true;
+      }
+    };
+    check(activity.dispatchKeyEvent((android.view.KeyEvent) events.get(0))
+        && activity.dispatchGenericMotionEvent((android.view.MotionEvent) events.get(1))
+        && seen.equals(java.util.List.of("down97", "axis0.5")), "an activity receives gamepad keys and axes");
+
+    // Rumble: a pad's vibrators drive its motors through timed host commands.
+    var commands = new java.util.concurrent.LinkedBlockingQueue<int[]>();
+    com.venture.runtime.Gamepads.rumbleTrace = (id, low, high, ms) -> commands.add(new int[] {id, low, high, ms});
+    var vibrator = pad.getVibrator();
+    check(vibrator.hasVibrator() && vibrator.hasAmplitudeControl(), "a pad has a vibrator");
+    vibrator.vibrate(android.os.VibrationEffect.createOneShot(60, 128));
+    int[] c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[0] == 10 && c[1] == 128 && c[2] == 128 && c[3] >= 100 && c[3] <= 160,
+        "a one-shot drives both motors for its length");
+    c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[1] == 0 && c[2] == 0 && !vibrator.isVibrating(), "a one-shot stops when it ends");
+    var manager = pad.getVibratorManager();
+    check(java.util.Arrays.equals(manager.getVibratorIds(), new int[] {0, 1}), "a pad has two motors");
+    manager.getVibrator(1).vibrate(android.os.VibrationEffect.createWaveform(new long[] {0, 30, 30}, new int[] {0, 200, 0}, 1));
+    c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[1] == 0 && c[2] == 200, "one motor's waveform leaves the other still");
+    c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[2] == 0, "a waveform steps through its amplitudes");
+    c = commands.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+    check(c != null && c[2] == 200, "a waveform repeats");
+    manager.cancel();
+    long deadline = System.currentTimeMillis() + 2000;
+    int[] last = null;
+    while (System.currentTimeMillis() < deadline) {
+      int[] next = commands.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+      if (next == null) break;
+      last = next;
+    }
+    check(last != null && last[1] == 0 && last[2] == 0 && last[3] == 0 && !vibrator.isVibrating(),
+        "cancel stops the motors and the repeat");
+    com.venture.runtime.Gamepads.rumbleTrace = null;
+    check(!android.view.InputDevice.getDevice(-1).getVibrator().hasVibrator(), "the virtual keyboard has no vibrator");
+
+    com.venture.runtime.Gamepads.dispatch(new int[] {3, 10, 0, 0, 0, 0, 0, 0});
+    check(changes.equals(java.util.List.of("10+", "10-")) && android.view.InputDevice.getDevice(10) == null
+        && android.view.InputDevice.getDeviceIds().length == 2, "a disconnected pad is gone");
+    com.venture.runtime.Gamepads.removeListener(listener);
+  }
+
+  // NotificationCompat writes the custom-view fields and calls the API 24-30 builder methods.
+  private static void notificationCompatSurface() {
+    var views = new android.widget.RemoteViews("app", 7);
+    var bubble = new android.app.Notification.BubbleMetadata.Builder("shortcut").setDesiredHeight(40).build();
+    var input = new android.app.RemoteInput.Builder("reply").setLabel("Reply").build();
+    var action = new android.app.Notification.Action.Builder(0, "Reply", null).addRemoteInput(input).build();
+    var n = new android.app.Notification.Builder(new android.content.Context(), "c").setContent(views)
+        .setCustomBigContentView(views).setCustomHeadsUpContentView(views).setTicker("t", views)
+        .setBubbleMetadata(bubble).setLocusId(new android.content.LocusId("l")).addAction(action).build();
+    check(n.contentView == views && n.bigContentView == views && n.headsUpContentView == views
+        && n.getBubbleMetadata().getDesiredHeight() == 40 && n.getLocusId() != null
+        && "t".contentEquals(n.tickerText) && input.getResultKey().equals("reply"),
+        "notifications keep custom views, bubble metadata and remote inputs");
+  }
+
   private static void keyCharacterMap() throws Exception {
     var map = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD);
     check(map == android.view.KeyCharacterMap.load(7) && map.getKeyboardType() == android.view.KeyCharacterMap.FULL
@@ -1653,11 +2319,19 @@ public final class FrameworkTest {
     // Every Android device, a Quest included, has EventHub's virtual keyboard and lists it.
     var ids = android.view.InputDevice.getDeviceIds();
     var keyboard = android.view.InputDevice.getDevice(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD);
-    check(ids.length == 1 && ids[0] == -1 && keyboard != null && keyboard.getId() == -1
-        && android.view.InputDevice.getDevice(0) == null && android.view.InputDevice.getDevice(1) == null
+    check(ids.length == 2 && ids[0] == -1 && ids[1] == 1 && keyboard != null && keyboard.getId() == -1
+        && android.view.InputDevice.getDevice(0) == null
         && android.hardware.input.InputManager.getInstance().getInputDevice(-1) == keyboard
         && java.util.Arrays.equals(android.hardware.input.InputManager.getInstance().getInputDeviceIds(), ids),
-        "the virtual keyboard is the one listed input device");
+        "the virtual keyboard and the mouse are the listed input devices");
+    // A Quest lists a mouse (Unity's Input System makes Mouse.current from it); it reports nothing.
+    var mouse = android.view.InputDevice.getDevice(1);
+    check(mouse != null && mouse.getSources() == android.view.InputDevice.SOURCE_MOUSE
+        && mouse.supportsSource(android.view.InputDevice.SOURCE_MOUSE)
+        && !mouse.supportsSource(android.view.InputDevice.SOURCE_KEYBOARD)
+        && mouse.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_NONE
+        && !mouse.isVirtual() && !mouse.isExternal() && !mouse.getVibrator().hasVibrator()
+        && !mouse.hasKeys(96)[0], "the mouse is an internal pointer device");
     check("Virtual".equals(keyboard.getName()) && keyboard.isVirtual() && !keyboard.isExternal() && keyboard.isEnabled()
         && keyboard.getSources() == android.view.InputDevice.SOURCE_KEYBOARD
         && keyboard.supportsSource(android.view.InputDevice.SOURCE_KEYBOARD)
@@ -1788,7 +2462,7 @@ public final class FrameworkTest {
     var updated = android.app.ActivityOptions.makeBasic();
     updated.update(custom);
     check(updated.toBundle().getInt("android:activity.animEnterRes") == 11, "update takes the other options' animation");
-    window.setEnterTransition(new android.transition.Slide());
+    window.setEnterTransition(new android.transition.Fade());
     check(window.getReturnTransition() == window.getEnterTransition() && window.getReenterTransition() == null
         && window.getAllowEnterTransitionOverlap() && window.getTransitionBackgroundFadeDuration() == 300
         && window.getSharedElementsUseOverlay(),
@@ -1801,16 +2475,11 @@ public final class FrameworkTest {
     check(fade.getMode() == android.transition.Visibility.MODE_IN && fade.getDuration() == -1 && fade.getStartDelay() == -1
         && fade.getInterpolator() == null && fade.getEpicenter() == null && fade.getPathMotion() != null,
         "a transition starts with no duration, delay, interpolator or epicenter");
-    boolean badMode = false, badEdge = false, duplicateMatch = false;
+    boolean badMode = false, duplicateMatch = false;
     try { fade.setMode(4); } catch (IllegalArgumentException expected) { badMode = true; }
-    try { new android.transition.Slide(17); } catch (IllegalArgumentException expected) { badEdge = true; }
     try { fade.setMatchOrder(android.transition.Transition.MATCH_ID, android.transition.Transition.MATCH_ID); }
     catch (IllegalArgumentException expected) { duplicateMatch = true; }
-    check(badMode && badEdge && duplicateMatch, "invalid modes, slide edges and match orders are rejected");
-    check(new android.transition.Slide().getSlideEdge() == android.view.Gravity.BOTTOM
-        && new android.transition.Slide().getPropagation() instanceof android.transition.SidePropagation
-        && new android.transition.Explode().getPropagation() instanceof android.transition.CircularPropagation,
-        "slides propagate from their edge and explodes from the epicenter");
+    check(badMode && duplicateMatch, "invalid modes and match orders are rejected");
     var auto = new android.transition.AutoTransition();
     check(auto.getOrdering() == android.transition.TransitionSet.ORDERING_SEQUENTIAL && auto.getTransitionCount() == 3
         && ((android.transition.Fade) auto.getTransitionAt(0)).getMode() == android.transition.Fade.OUT
@@ -1902,11 +2571,18 @@ public final class FrameworkTest {
     check(AppMain.quitProgress() == 0 && AppMain.quitNativeCount() == 0,
         "default lifecycle has no menu termination admission state before a quit");
     questTlsClient();
+    legacyApacheHttp();
+    jsonStreams();
+    guestReflection();
     disabledTelemetry();
     androidCAStore();
     textToSpeech();
     attributionSource();
     keyCharacterMap();
+    gamepads();
+    notificationCompatSurface();
+    pickedFileVolume();
+    systemKeyboard();
     var power = new PowerManager();
     check(Float.isNaN(power.getThermalHeadroom(0)) && Float.isNaN(power.getThermalHeadroom(60)),
         "unavailable thermal prediction is NaN");
@@ -1972,7 +2648,9 @@ public final class FrameworkTest {
     styledEditor.setOnClickListener(view -> {});
     check(styledEditor.isClickable(), "installing a click listener sets the Android clickable flag");
     censusValues();
+    dateFormatAndContrast();
     sdkExtensions();
+    horizonOsVersion();
     intentMatching();
     manifestResolutionRegressions();
     lenientUris();
@@ -2158,6 +2836,7 @@ public final class FrameworkTest {
     filter.children.add(manifestNode("category", "name", "test.category"));
     declaredActivity.children.add(filter);
     app.children.add(declaredActivity);
+    app.children.add(manifestNode("receiver", "name", ".Measure"));
     manifest.children.add(app);
     var packageManager = new android.content.pm.PackageManager(new PackageModel(manifest));
     String bodyPermission = "com.oculus.permission.BODY_TRACKING";
@@ -2169,40 +2848,52 @@ public final class FrameworkTest {
     check(trackingPermissions.checkPermission(bodyPermission, "test.intent") == 0
         && trackingPermissions.checkPermission(bodyPermission, "other.package") == -1,
         "declared install-time body permission is granted only to its package");
-    check(trackingPermissions.checkPermission("com.oculus.permission.EYE_TRACKING", "test.intent") == -1,
-        "body install-time grant does not grant dangerous eye permission");
+    check(trackingPermissions.checkPermission("com.oculus.permission.EYE_TRACKING", "test.intent") == 0,
+        "a declared runtime (dangerous) eye permission is granted like any other");
+    // Unity enables the Quest system keyboard from the manifest's features (#160).
+    check(trackingPermissions.getPackageInfo("test.intent", 0).reqFeatures == null,
+        "a manifest without uses-feature has no requested features");
+    manifest.children.add(manifestNode("uses-feature", "name", "oculus.software.overlay_keyboard"));
+    var keyboard = new android.content.pm.PackageManager(new PackageModel(manifest))
+        .getPackageInfo("test.intent", 16384).reqFeatures;
+    check(keyboard != null && keyboard.length == 1 && keyboard[0].name.equals("oculus.software.overlay_keyboard")
+        && keyboard[0].flags == android.content.pm.FeatureInfo.FLAG_REQUIRED,
+        "uses-feature entries are the package's requested features");
     // Unity reads each requested permission's protection level (Dread Halls).
     check(packageManager.getPermissionInfo("android.permission.RECORD_AUDIO", 128).getProtection()
             == android.content.pm.PermissionInfo.PROTECTION_DANGEROUS
         && packageManager.getPermissionInfo("android.permission.INTERNET", 0).getProtection()
             == android.content.pm.PermissionInfo.PROTECTION_NORMAL,
         "platform permissions report Android's protection levels");
-    // RECORD_AUDIO follows a Quest's permission dialog (issue 89): denied until the app asks,
-    // then granted, and only when declared. Quest apps get no camera.
+    // Every declared permission is granted from install, runtime ones too (CitraVR's
+    // microphone and camera); an undeclared one is not.
     var micManifest = manifestNode("manifest", "package", "test.mic");
     micManifest.children.add(manifestNode("uses-permission", "name", "android.permission.RECORD_AUDIO"));
     micManifest.children.add(manifestNode("uses-permission", "name", "android.permission.CAMERA"));
+    micManifest.children.add(manifestNode("uses-permission", "name", "android.permission.READ_CONTACTS"));
+    micManifest.children.add(manifestNode("uses-permission", "name", "android.permission.READ_PHONE_STATE"));
     micManifest.children.add(manifestNode("application"));
     var micModel = new PackageModel(micManifest);
     micModel.info.applicationInfo.targetSdkVersion = 32;
     var micPackages = new android.content.pm.PackageManager(micModel);
-    check(micPackages.checkPermission("android.permission.RECORD_AUDIO", "test.mic") == -1,
-        "a declared microphone permission is denied before the app requests it");
-    com.venture.runtime.RuntimePermissions.request(micModel, new String[] {
-        "android.permission.RECORD_AUDIO", "android.permission.CAMERA", null});
     check(micPackages.checkPermission("android.permission.RECORD_AUDIO", "test.mic") == 0
-        && micPackages.checkPermission("android.permission.RECORD_AUDIO", "other.package") == -1
-        && micPackages.checkPermission("android.permission.CAMERA", "test.mic") == -1,
-        "the permission dialog grants the microphone, not the camera");
-    var undeclaredMic = new PackageModel(manifest);
-    undeclaredMic.info.applicationInfo.targetSdkVersion = 32;
-    com.venture.runtime.RuntimePermissions.request(undeclaredMic, new String[] {"android.permission.RECORD_AUDIO"});
-    check(new android.content.pm.PackageManager(undeclaredMic).checkPermission("android.permission.RECORD_AUDIO", "test.intent") == -1,
-        "an undeclared microphone permission cannot be granted");
-    var legacyMic = new PackageModel(micManifest);
-    legacyMic.info.applicationInfo.targetSdkVersion = 22;
-    check(new android.content.pm.PackageManager(legacyMic).checkPermission("android.permission.RECORD_AUDIO", "test.mic") == 0,
-        "an API 22 app holds its declared microphone permission from install");
+        && micPackages.checkPermission("android.permission.CAMERA", "test.mic") == 0
+        && micPackages.checkPermission("android.permission.RECORD_AUDIO", "other.package") == -1,
+        "declared runtime permissions are granted without a request");
+    check(micPackages.checkPermission("android.permission.READ_CONTACTS", "test.mic") == -1
+        && micPackages.checkPermission("android.permission.READ_PHONE_STATE", "test.mic") == -1,
+        "declared phone-only permissions (contacts, phone state) stay denied");
+    // WRITE_EXTERNAL_STORAGE implies READ_EXTERNAL_STORAGE (Android split permission, #198).
+    var storageManifest = manifestNode("manifest", "package", "test.storage");
+    storageManifest.children.add(manifestNode("uses-permission", "name", "android.permission.WRITE_EXTERNAL_STORAGE"));
+    storageManifest.children.add(manifestNode("application"));
+    var storagePackages = new android.content.pm.PackageManager(new PackageModel(storageManifest));
+    check(storagePackages.checkPermission("android.permission.READ_EXTERNAL_STORAGE", "test.storage") == 0
+        && micPackages.checkPermission("android.permission.READ_EXTERNAL_STORAGE", "test.mic") == -1,
+        "declaring storage write also grants storage read");
+    check(new android.content.pm.PackageManager(new PackageModel(manifest))
+            .checkPermission("android.permission.RECORD_AUDIO", "test.intent") == -1,
+        "an undeclared permission is not granted");
     check(packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_MICROPHONE),
         "a Quest reports a microphone");
     try {
@@ -2224,6 +2915,22 @@ public final class FrameworkTest {
           android.content.pm.PackageManager.VERSION_CODE_HIGHEST), 0);
       check(false, "an absent versioned package is not found");
     } catch (android.content.pm.PackageManager.NameNotFoundException expected) {}
+    // Google measurement reads its manifest receiver at start (Pets & Stuff, issue 168).
+    var receiverInfo = packageManager.getReceiverInfo(
+        new android.content.ComponentName("test.intent", "test.intent.Measure"), 0);
+    check(receiverInfo.name.equals("test.intent.Measure") && receiverInfo.packageName.equals("test.intent")
+            && receiverInfo.enabled && receiverInfo == packageManager.getReceiverInfo(
+                new android.content.ComponentName("test.intent", ".Measure"),
+                android.content.pm.PackageManager.ComponentInfoFlags.of(0)),
+        "getReceiverInfo answers a manifest receiver");
+    for (var absent : List.of(new android.content.ComponentName("test.intent", "test.intent.Main"),
+                              new android.content.ComponentName("test.intent", "test.intent.Absent"),
+                              new android.content.ComponentName("com.example.other", "test.intent.Measure"))) {
+      try {
+        packageManager.getReceiverInfo(absent, 0);
+        check(false, "getReceiverInfo finds no receiver " + absent);
+      } catch (android.content.pm.PackageManager.NameNotFoundException expected) {}
+    }
     // API 33's long-flag queries (AndroidX ProfileInstaller in Pinball FX VR).
     check(packageManager.getPackageInfo("test.intent",
               android.content.pm.PackageManager.PackageInfoFlags.of(0)).packageName.equals("test.intent")
@@ -2263,11 +2970,36 @@ public final class FrameworkTest {
     check(packageManager.resolveContentProvider("com.google.android.gms.chimera", 0) == null
         && packageManager.resolveContentProvider(null, 0) == null,
         "an authority no package provides resolves to null");
-    // Talsec asks for the install source at start (Yeeps): the same installer as getInstallerPackageName.
+    {
+      var dir = Files.createTempDirectory("os-rename");
+      var from = dir.resolve("probe.tmp"); var to = dir.resolve("probe.json");
+      Files.writeString(from, "new"); Files.writeString(to, "old");
+      android.system.Os.rename(from.toString(), to.toString());
+      check(!Files.exists(from) && Files.readString(to).equals("new"), "Os.rename replaces the target file");
+      try {
+        android.system.Os.rename(from.toString(), to.toString());
+        check(false, "Os.rename of a missing file fails");
+      } catch (android.system.ErrnoException e) {
+        check(e.errno == android.system.OsConstants.ENOENT, "Os.rename of a missing file reports ENOENT");
+      }
+    }
+    // AppGuard (This guy hates puppies) asks with API 28's hasSigningCertificate.
+    check(!packageManager.hasSigningCertificate("com.example.absent", new byte[32],
+        android.content.pm.PackageManager.CERT_INPUT_SHA256), "another package has no signing certificate here");
     try {
-      var source = packageManager.getInstallSourceInfo(packageManager.getInstalledPackages(0).get(0).packageName);
-      check(source.getInstallingPackageName() == null && source.getPackageSource() == 0, "install source of the game");
+      packageManager.hasSigningCertificate("com.example.absent", new byte[32], 7);
+      check(false, "an unknown certificate input type is rejected");
+    } catch (IllegalArgumentException expected) {}
+    // A game is installed by a Quest's store (Oculus Core Mobile Services), and Talsec asks for the
+    // install source at start (Yeeps): the same installer as getInstallerPackageName.
+    try {
+      String game = packageManager.getInstalledPackages(0).get(0).packageName;
+      check("com.oculus.ocms".equals(packageManager.getInstallerPackageName(game)), "installer of the game");
+      var source = packageManager.getInstallSourceInfo(game);
+      check("com.oculus.ocms".equals(source.getInstallingPackageName()) && source.getPackageSource() == 0,
+          "install source of the game");
     } catch (android.content.pm.PackageManager.NameNotFoundException e) { throw new AssertionError(e); }
+    check(packageManager.getInstallerPackageName("com.oculus.systemux") == null, "installer of a system package");
     try {
       packageManager.getInstallSourceInfo("com.example.absent");
       check(false, "install source of another package is not found");
@@ -3073,6 +3805,20 @@ public final class FrameworkTest {
     dispatcher.registerOnBackInvokedCallback(0, () -> back.add("low"));
     dispatcher.registerOnBackInvokedCallback(1000000, () -> back.add("overlay"));
     check(dispatcher.dispatch() && back.equals(List.of("overlay")), "OnBackInvokedDispatcher calls the top priority callback");
+    // androidx core-splashscreen on API 31 (RDR1's Quest port, issue 123): the
+    // activity's splash screen keeps an exit listener; no splash is shown, so it
+    // is never called.
+    var splash = activity.getSplashScreen();
+    var exits = new java.util.ArrayList<android.window.SplashScreenView>();
+    android.window.SplashScreen.OnExitAnimationListener exit = exits::add;
+    splash.setOnExitAnimationListener(exit);
+    splash.setSplashScreenTheme(0);
+    var kept = ((android.window.SplashScreen.Impl) splash).listener() == exit;
+    splash.clearOnExitAnimationListener();
+    check(splash == activity.getSplashScreen() && kept && exits.isEmpty()
+        && ((android.window.SplashScreen.Impl) splash).listener() == null
+        && new android.window.SplashScreenView(activity).getIconAnimationDuration().isZero(),
+        "Activity.getSplashScreen keeps and clears the exit listener (androidx core-splashscreen)");
     Path testRoot = Path.of("build/framework-tests");
     Files.createDirectories(testRoot);
     try (var loader = new dalvik.system.PathClassLoader("", FrameworkTest.class.getClassLoader())) {
@@ -3342,6 +4088,7 @@ public final class FrameworkTest {
     broadcasts();
     cancelledBroadcasts();
     platformServices(obbContext);
+    usbAndMidi(obbContext);
     // UE 5.4 BatteryReceiver/VolumeReceiver register with API 26 flags on the GameThread.
     var battery = obbContext.registerReceiver(null, new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED),
         android.content.Context.RECEIVER_EXPORTED);
@@ -3639,17 +4386,13 @@ public final class FrameworkTest {
       bluetoothApp.targetSdkVersion = 31;
       bluetoothPermissions.add("android.permission.BLUETOOTH_CONNECT");
       check(bluetooth.getAdapter().isEnabled(), "target 31 can read adapter power without CONNECT grant");
-      // Declaring a dangerous permission is not a runtime grant.
-      for (Runnable query : new Runnable[] {
-          () -> bluetooth.getConnectedDevices(android.bluetooth.BluetoothProfile.GATT),
-          () -> bluetooth.getDevicesMatchingConnectionStates(android.bluetooth.BluetoothProfile.GATT_SERVER, new int[] {2}),
-          () -> bluetooth.getConnectionState(null, android.bluetooth.BluetoothProfile.GATT),
-          () -> bluetooth.getAdapter().getBondedDevices(),
-          () -> bluetooth.getAdapter().getProfileConnectionState(android.bluetooth.BluetoothProfile.A2DP)}) {
-        boolean denied = false;
-        try { query.run(); } catch (SecurityException expected) { denied = true; }
-        check(denied, "target 31 device query enforces denied BLUETOOTH_CONNECT");
-      }
+      // A declared runtime (dangerous) permission is granted: the queries see the empty adapter.
+      check(bluetooth.getConnectedDevices(android.bluetooth.BluetoothProfile.GATT).isEmpty()
+          && bluetooth.getDevicesMatchingConnectionStates(android.bluetooth.BluetoothProfile.GATT_SERVER, new int[] {2}).isEmpty()
+          && bluetooth.getConnectionState(null, android.bluetooth.BluetoothProfile.GATT) == 0
+          && bluetooth.getAdapter().getBondedDevices().isEmpty()
+          && bluetooth.getAdapter().getProfileConnectionState(android.bluetooth.BluetoothProfile.A2DP) == 0,
+          "target 31 device queries work with a declared BLUETOOTH_CONNECT");
       Build.VERSION.SDK_INT = 30;
       check(bluetooth.getConnectedDevices(android.bluetooth.BluetoothProfile.GATT).isEmpty(),
           "pre-31 platform uses the legacy permission even for a newer target");
@@ -3674,24 +4417,19 @@ public final class FrameworkTest {
       bluetoothApp.targetSdkVersion = savedBluetoothTarget; Build.VERSION.SDK_INT = savedPlatformSdk;
       bluetoothPermissions.clear(); bluetoothPermissions.addAll(savedBluetoothPermissions);
     }
-    // The hosted app's microphone request (issue 89): Activity.requestPermissions answers as
-    // the Quest dialog's Allow, and the grant outlives the process beside the user's ANDROID_ID key.
+    // The hosted app's microphone (issue 89): a declared runtime permission is granted from the
+    // start, with no request or stored grant needed.
     var micApp = obbContext.getApplicationInfo();
     int savedMicTarget = micApp.targetSdkVersion;
     var micPermissions = RuntimeEnvironment.get().manifest.permissions;
     try {
       micApp.targetSdkVersion = 32;
       micPermissions.add("android.permission.RECORD_AUDIO");
-      check(obbContext.checkSelfPermission("android.permission.RECORD_AUDIO") == -1,
-          "the hosted app has no microphone before it asks");
+      check(obbContext.checkSelfPermission("android.permission.RECORD_AUDIO") == 0,
+          "the hosted app has its declared microphone before it asks");
       new android.app.Activity().requestPermissions(new String[] {"android.permission.RECORD_AUDIO"}, 7);
       check(obbContext.checkSelfPermission("android.permission.RECORD_AUDIO") == 0,
-          "the hosted app's microphone request is granted");
-      check(Files.readAllLines(obbRoot.resolve("runtime-permissions/test.game.txt"))
-              .equals(List.of("android.permission.RECORD_AUDIO")),
-          "the microphone grant is stored for later launches");
-      check(providerWarnings.remove("Granted android.permission.RECORD_AUDIO to test.game"),
-          "the microphone grant is logged");
+          "the hosted app's microphone stays granted after its request");
     } finally {
       micApp.targetSdkVersion = savedMicTarget;
       micPermissions.remove("android.permission.RECORD_AUDIO");
@@ -3926,8 +4664,8 @@ public final class FrameworkTest {
     AppMain.startActivity(new android.content.Intent().setComponent(
         new android.content.ComponentName(info.packageName, info.name)));
     handler.post(() -> {
-      check(("42 [android.permission.RECORD_AUDIO, android.permission.CAMERA] [0, -1]").equals(permissionResults.get()),
-          "the microphone request reports granted and the camera denied: " + permissionResults.get());
+      check(("42 [android.permission.RECORD_AUDIO, android.permission.CAMERA] [0, 0]").equals(permissionResults.get()),
+          "declared permissions report granted: " + permissionResults.get());
       check(HostQuitActivity.instance != null, "host quit activity launched");
       check(AppMain.requestTaskRemoval(), "menu quit task removal posted to main Looper");
       handler.post(() -> {

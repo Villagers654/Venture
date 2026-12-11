@@ -1,0 +1,4 @@
+// Generated from venture-steam-art's titles.json at the commit cmake/SatelliteData.cmake pins.
+#pragma once
+#include <string_view>
+inline constexpr std::string_view steam_portraits_json = R"VENTURE_JSON(@VENTURE_STEAM_PORTRAITS@)VENTURE_JSON";

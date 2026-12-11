@@ -4,7 +4,7 @@ package android.graphics;
 public class SurfaceTexture {
   private long handle,serial,timestamp;
   private int texture;
-  private boolean detached;
+  private boolean detached,singleBuffered;
   private volatile boolean released;
   // Producers must never acquire the public consumer monitor: release can
   // join a producer while its caller holds that monitor.
@@ -20,7 +20,7 @@ public class SurfaceTexture {
   private static native void nativeSize(long handle,int width,int height);
   private static native long[] nativeUpdate(long handle,int texture,long serial);
   public SurfaceTexture(int texture){this(texture,false);}
-  public SurfaceTexture(int texture,boolean singleBufferMode){this.texture=texture;handle=nativeCreate();if(handle==0)throw new IllegalStateException("SurfaceTexture creation failed");}
+  public SurfaceTexture(int texture,boolean singleBufferMode){this.texture=texture;this.singleBuffered=singleBufferMode;handle=nativeCreate();if(handle==0)throw new IllegalStateException("SurfaceTexture creation failed");}
   public SurfaceTexture(boolean singleBufferMode){this(0,singleBufferMode);detached=true;}
   private void live(){if(released)throw new IllegalStateException("SurfaceTexture released");}
   public synchronized long ventureAcquireWindow(){live();return nativeAcquire(handle);}
@@ -32,6 +32,7 @@ public class SurfaceTexture {
   public synchronized void attachToGLContext(int texture){live();if(!detached)throw new IllegalStateException("Already attached");this.texture=texture;detached=false;serial=0;}
   public synchronized void releaseTexImage(){live();}
   public synchronized boolean isReleased(){return released;}
+  public boolean isSingleBuffered(){return singleBuffered;}
   public synchronized void release(){if(released)return;synchronized(eventLock){released=true;listener=null;++listenerGeneration;}nativeRelease(handle);handle=0;}
   public void setOnFrameAvailableListener(OnFrameAvailableListener listener){setOnFrameAvailableListener(listener,null);}
   public synchronized void setOnFrameAvailableListener(OnFrameAvailableListener listener,android.os.Handler handler){
@@ -46,4 +47,9 @@ public class SurfaceTexture {
     target.post(()->{OnFrameAvailableListener callback;synchronized(eventLock){if(released || token!=listenerGeneration)return;callbackPending=false;callback=listener;}if(callback!=null)callback.onFrameAvailable(this);});
   }
   public interface OnFrameAvailableListener {void onFrameAvailable(SurfaceTexture surfaceTexture);}
+  // Hidden AOSP API (TextureView): told when the producer calls
+  // Surface.setFrameRate. Venture's producers' rate hints go nowhere (the XR
+  // runtime owns the display rate), so it is kept and never called.
+  public interface OnSetFrameRateListener {void onSetFrameRate(SurfaceTexture surfaceTexture,float frameRate,int compatibility,int changeFrameRateStrategy);}
+  public void setOnSetFrameRateListener(OnSetFrameRateListener listener,android.os.Handler handler){live();}
 }

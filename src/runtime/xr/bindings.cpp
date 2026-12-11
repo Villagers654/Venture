@@ -5,6 +5,7 @@
 #include "common/paths.h"
 #include "xr/host_xr.h"
 #include "xr/menu_chord.h"
+#include "xr/openvr_devices.h"
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -20,7 +21,14 @@ namespace venture::xr {
 namespace {
 struct Controls {
   std::uint64_t generation = ~0ull;
-  std::map<std::string, controls::Resolved, std::less<>> resolved;
+  std::map<std::string, std::shared_ptr<const controls::Resolved>, std::less<>> resolved;
+  // A Gear VR era app's (controls::gear_vr): its Gear VR controls by controller,
+  // else its Quest ones as the Gear VR controller (VENTURE_GEAR_VR_CONTROLS).
+  std::map<std::string, std::shared_ptr<const controls::Resolved>, std::less<>> gear_vr;
+  // By host profile, the controller whose player controls apply there: the host
+  // profile, or the controller the host's evidence names (evident_profile).
+  // Kept once known, so every binding of an instance follows one controller.
+  std::map<std::string, std::string, std::less<>> evident;
 };
 std::mutex controls_mutex;
 Controls& current() {
@@ -29,11 +37,18 @@ Controls& current() {
   if (controls.generation != generation) {
     controls.generation = generation;
     controls.resolved.clear();
+    controls.gear_vr.clear();
+    controls.evident.clear();
     const auto* text = venture::environment::getenv("VENTURE_CONTROLS");
     const auto config = controls::decode(text ? text : "");
+    const auto* gear_text = venture::environment::getenv("VENTURE_GEAR_VR_CONTROLS");
+    const auto gear = controls::decode(gear_text ? gear_text : "");
     for (const auto& p : controls::kProfiles) {
       const auto it = config.find(p.path);
-      controls.resolved.emplace(std::string(p.path), controls::resolve(p, it == config.end() ? nullptr : &it->second));
+      const auto* quest = it == config.end() ? nullptr : &it->second;
+      controls.resolved.emplace(std::string(p.path), std::make_shared<const controls::Resolved>(controls::resolve(p, quest)));
+      const auto own = gear.find(p.path);
+      controls.gear_vr.emplace(std::string(p.path), std::make_shared<const controls::Resolved>(controls::gear_vr(controls::resolve(p, own == gear.end() ? quest : &own->second))));
     }
     if (!config.empty()) log::info("xr", "Player controls for {} controller(s)", config.size());
   }
@@ -43,6 +58,22 @@ std::string path_string(XrInstance instance, XrPath path) {
   char value[XR_MAX_PATH_LENGTH]{};
   std::uint32_t size = 0;
   return path && XR_SUCCEEDED(::xrPathToString(instance, path, sizeof(value), &size, value)) ? value : "";
+}
+std::mutex models_mutex;
+std::optional<std::array<std::string, 2>> models_override;
+// The render models the host runtime gives the controllers (openvr_devices.h),
+// read at most every two seconds: a query may reach the runtime's server.
+std::array<std::string, 2> controller_models() {
+  static std::array<std::string, 2> models;
+  static std::chrono::steady_clock::time_point next{};
+  std::lock_guard lock(models_mutex);
+  if (models_override) return *models_override;
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= next) {
+    models = openvr_controller_render_models();
+    next = now + std::chrono::seconds(2);
+  }
+  return models;
 }
 // khr/simple_controller has no remap: select and the poses.
 std::optional<std::string> simple_binding(std::string_view path) {
@@ -67,11 +98,25 @@ bool host_dpad() {
   const auto& extensions = host_xr().enabled_extensions;
   return extensions.contains("XR_EXT_dpad_binding") && extensions.contains("XR_KHR_binding_modification");
 }
-std::optional<controls::Resolved> resolved_controls(std::string_view profile) {
+std::atomic<bool> gear_vr_controls{false};
+void set_gear_vr_controls(bool on) { gear_vr_controls = on; }
+std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view profile) {
   std::lock_guard lock(controls_mutex);
   auto& c = current();
-  const auto it = c.resolved.find(profile);
-  if (it == c.resolved.end()) return std::nullopt;
+  std::string_view key = profile;
+  if (const auto evident = c.evident.find(profile); evident != c.evident.end()) {
+    key = evident->second;
+  } else if (controls::find_profile(profile)) {
+    const auto models = controller_models();
+    const auto& model = models[0].empty() ? models[1] : models[0];
+    if (!model.empty()) {
+      key = c.evident.emplace(std::string(profile), std::string(controls::evident_profile(profile, model))).first->second;
+      if (key != profile) log::info("xr", "Player controls of {} apply on {} (render model {})", key, profile, model);
+    }
+  }
+  const auto& map = gear_vr_controls ? c.gear_vr : c.resolved;
+  const auto it = map.find(key);
+  if (it == map.end()) return nullptr;
   return it->second;
 }
 std::vector<std::string> touch_bindings(std::string_view path, std::string_view profile) {
@@ -84,6 +129,51 @@ std::vector<std::string> touch_bindings(std::string_view path, std::string_view 
   const auto r = resolved_controls(profile);
   if (!p || !r) return {};
   return controls::host_bindings(path, *p, *r, host_dpad());
+}
+std::vector<std::string> pad_bindings(std::string_view profile, int hand, bool press) {
+  std::vector<std::string> out;
+  if (host_dpad()) return out;
+  const auto* p = controls::find_profile(profile);
+  const auto r = resolved_controls(profile);
+  if (!p || !r) return out;
+  for (const auto& pad : controls::pads(*p, *r, hand))
+    out.push_back(std::string(controls::hand_root(hand)) + (press ? pad.press : pad.axes));
+  return out;
+}
+std::array<bool, controls::kQuestCount> split_pad(std::string_view profile, int hand, XrVector2f at, bool pressed) {
+  std::array<bool, controls::kQuestCount> out{};
+  if (!pressed || host_dpad()) return out;
+  const auto r = resolved_controls(profile);
+  if (!r) return out;
+  for (int q = 0; q < controls::kQuestCount; ++q)
+    for (const auto& host : r->rows[std::size_t(hand)][std::size_t(q)])
+      if (host.find("/dpad_", 7) != std::string::npos && controls::half_pressed(host, at.x, at.y)) out[std::size_t(q)] = true;
+  return out;
+}
+namespace {
+// `offset` placed before `pose` in an action space: the controller moved and turned, then `pose`.
+XrPosef place(const controls::Offset& offset, const XrPosef& pose) {
+  if (offset.zero()) return pose;
+  const auto q = controls::orientation(offset);
+  const XrQuaternionf a{q[0], q[1], q[2], q[3]}, b = pose.orientation;
+  // v + 2w(u x v) + 2u x (u x v), rotating the pose's position into the moved controller.
+  const XrVector3f u{a.x, a.y, a.z}, v = pose.position;
+  const XrVector3f t{2 * (u.y * v.z - u.z * v.y), 2 * (u.z * v.x - u.x * v.z), 2 * (u.x * v.y - u.y * v.x)};
+  const XrVector3f moved{v.x + a.w * t.x + (u.y * t.z - u.z * t.y), v.y + a.w * t.y + (u.z * t.x - u.x * t.z),
+                         v.z + a.w * t.z + (u.x * t.y - u.y * t.x)};
+  XrPosef out;
+  out.orientation = {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                     a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+  out.position = {offset.position[0] / 1000.f + moved.x, offset.position[1] / 1000.f + moved.y,
+                  offset.position[2] / 1000.f + moved.z};
+  return out;
+}
+}  // namespace
+XrPosef offset_pose(std::string_view profile, int hand, const XrPosef& pose, bool grip) {
+  const auto r = resolved_controls(profile);
+  if (!r || hand < 0 || hand > 1) return pose;
+  const auto placed = place(r->offsets[std::size_t(hand)], pose);
+  return grip ? place(r->quest_grip[std::size_t(hand)], placed) : placed;
 }
 std::vector<std::string> touch_targets() {
   std::vector<std::string> targets{"/interaction_profiles/oculus/touch_controller"};
@@ -132,19 +222,36 @@ XrResult suggest_translated(XrInstance instance, XrPath profile, std::vector<XrA
   return result;
 }
 
+void override_controller_models(std::optional<std::array<std::string, 2>> models) {
+  std::lock_guard lock(models_mutex);
+  models_override = std::move(models);
+}
+
 void report_controllers(XrInstance instance, XrPath left, XrPath right) {
   static std::mutex mutex;
   static std::string last;
+  const std::array<std::string, 2> host{path_string(instance, left), path_string(instance, right)};
+  // A runtime without a controller's own profile reports a general one; the
+  // runtime's render model for the device names the controller itself.
+  const auto models = host[0].empty() && host[1].empty() ? std::array<std::string, 2>{} : controller_models();
+  const std::array<std::string, 2> shown{std::string(controls::evident_profile(host[0], models[0])),
+                                         std::string(controls::evident_profile(host[1], models[1]))};
   {
     static std::string logged;
-    const auto now = path_string(instance, left) + " | " + path_string(instance, right);
+    // The render models always: a controller SteamVR presents under another
+    // controller's profile is named only by its model.
+    auto now = host[0] + " | " + host[1];
+    if (shown != host) now += " (reported as " + shown[0] + " | " + shown[1] + ")";
+    if (!models[0].empty() || !models[1].empty()) now += "; render models " + models[0] + " | " + models[1];
     std::lock_guard lock(mutex);
     if (std::exchange(logged, now) != now) log::info("xr", "Controllers: {}", now);
   }
   const auto* file = venture::environment::getenv("VENTURE_CONTROLLER_REPORT");
   if (!file || !*file) return;
-  const Json report{{"left", path_string(instance, left)},
-                    {"right", path_string(instance, right)},
+  // Venture's scripted mock runtime has no controller to report.
+  if (const auto* mode = venture::environment::getenv("VENTURE_XR_RUNTIME"); mode && std::string_view(mode) == "mock") return;
+  const Json report{{"left", shown[0]},
+                    {"right", shown[1]},
 #ifdef _WIN32
                     {"pid", _getpid()},
 #else

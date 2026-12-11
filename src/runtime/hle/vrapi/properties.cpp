@@ -1,10 +1,9 @@
 #include "core/wait.h"
-#include "core/process.h"
 #include "core/renderer_capabilities.h"
-#include "hle/openxr/state.h"
+#include "hle/vrapi/host.h"
+#include "xr/sanitize.h"
 #include "hle/vrapi/state.h"
 #include "common/log.h"
-#include "hle/vulkan/vulkan.h"
 #include "xr/vulkan_extensions.h"
 #include "xr/display_memory.h"
 #include "xr/display_override.h"
@@ -27,11 +26,19 @@ XrViewConfigurationView view() {
     return {XR_TYPE_VIEW_CONFIGURATION_VIEW};
   // Suggested eye texture sizes follow the Display settings (display_override.h).
   xr::apply_display_override(out, count);
+  // A Gear VR era app assumes a square eye (gear_vr_era()): it is told the
+  // longer side for both, the same pixels or more along each axis. With a
+  // non-square eye, Annie Amber divided its vertical frustum by the aspect
+  // twice and saw a wrong eye separation and stretched scenes.
+  if (gear_vr_era()) {
+    const auto side = std::max(out[0].recommendedImageRectWidth, out[0].recommendedImageRectHeight);
+    out[0].recommendedImageRectWidth = out[0].recommendedImageRectHeight = side;
+  }
   return out[0];
 }
 std::vector<float> rates() {
   float rate = 0;
-  if (XR_SUCCEEDED(hle::openxr::refresh_rate(session().handle, &rate)))
+  if (XR_SUCCEEDED(venture::xr::display_refresh_rate(session().handle, &rate)))
     return {rate};
   return {};
 }
@@ -45,28 +52,28 @@ XrResult bounds(XrExtent2Df &extent, XrPosef &stage) {
   XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
   r = ::xrLocateSpace(state().stage, state().app, time_from_seconds(0), &loc);
   if (XR_SUCCEEDED(r)) {
-    hle::openxr::sanitize(loc.locationFlags, loc.pose);
+    venture::xr::sanitize(loc.locationFlags, loc.pose);
     stage = loc.pose;
   }
   return r;
 }
 } // namespace
-std::int32_t vrapi_SetRemoteEmulation(Mobile *mobile, bool /*enabled*/) {
+std::int32_t vrapi_SetRemoteEmulation(Mobile *mobile, bool enabled) {
   std::lock_guard lock(state().mutex);
   if (!valid(mobile)) return invalid;
-  // VrApi_Input.h limits this switch to GearVR controller emulation of the
-  // headset buttons/touchpad. We expose Quest Touch controllers, never a
-  // ModelGearVR remote, so neither setting has an Android event producer to
-  // change. A valid session can toggle it without rejecting Touch input.
+  // VrApi_Input.h: the Gear VR controller also emulates the headset's touchpad
+  // and back button until the app turns that off. Venture emulates them for
+  // apps built before Quest support (remote_emulation.cpp).
+  state().remote_emulation = enabled;
   return success;
 }
 std::int32_t vrapi_GetSystemPropertyInt(const Java *, std::int32_t property) {
   std::lock_guard lock(state().mutex);
   switch (property) {
   case 0:
-    if (process_config().device_identity->vrapi_type < 0)
+    if (host::device_type() < 0)
       failure("GetSystemPropertyInt device type absent from public VrApi enum", unsupported);
-    return process_config().device_identity->vrapi_type;
+    return host::device_type();
   case 1:
     return int(view().maxSwapchainSampleCount);
   case 2:
@@ -103,11 +110,11 @@ std::int32_t vrapi_GetSystemPropertyInt(const Java *, std::int32_t property) {
     // Meta's Mobile SDK 1.33 release notes retire this query because it is
     // always supported on standalone devices. Our image bridge likewise
     // supports both layers of a stereo array, independently of the producer.
-    return host_xr().available && xr_images();
+    return host_xr().available && host::images_available();
   case 129:
     // Mobile SDK 1.30 SRGB_LAYER_SOURCE_AVAILABLE: the image bridge preserves
     // GL_SRGB8_ALPHA8 as VK_FORMAT_R8G8B8A8_SRGB through compositor submission.
-    return host_xr().available && xr_images();
+    return host_xr().available && host::images_available();
   case 130:
     return renderer_capabilities::vrapi_variable_rate_shading;
   default:
@@ -119,7 +126,7 @@ float vrapi_GetSystemPropertyFloat(const Java *, std::int32_t property) {
   std::lock_guard lock(state().mutex);
   if (property == 4) {
     float rate = 0;
-    return XR_SUCCEEDED(hle::openxr::refresh_rate(session().handle, &rate)) ? rate : 0;
+    return XR_SUCCEEDED(venture::xr::display_refresh_rate(session().handle, &rate)) ? rate : 0;
   }
   if ((property == 7 || property == 8) && state().initialized) {
     if (state().mobile) {
@@ -128,9 +135,15 @@ float vrapi_GetSystemPropertyFloat(const Java *, std::int32_t property) {
       // The symmetric frustum covering the eye's projection: a Quest 3 reports
       // 108 x 110 degrees for its -54/+40 by +44/-55 eye. A side's tangent is
       // (offset -+ 1) / scale, so the wider side is (1 + |offset|) / scale.
-      const float scale = property == 7 ? p.m[0][0] : p.m[1][1];
-      const float offset = property == 7 ? p.m[0][2] : p.m[1][2];
-      if (scale > 0) return 2 * std::atan((1 + std::abs(offset)) / scale) * 57.2957795f;
+      const auto degrees = [&](int axis) {
+        const float scale = p.m[axis][axis], offset = p.m[axis][2];
+        return scale > 0 ? 2 * std::atan((1 + std::abs(offset)) / scale) * 57.2957795f : 0.f;
+      };
+      // Gear VR and Go had one field of view for both axes, and apps of that
+      // era (gear_vr_era()) use either for both: report the wider for each.
+      const float x = degrees(0), y = degrees(1);
+      const float fov = gear_vr_era() ? std::max(x, y) : property == 7 ? x : y;
+      if (fov > 0) return fov;
     }
     // SUGGESTED_EYE_FOV_DEGREES is queried to construct cameras before
     // EnterVrMode (CryEngine's mobile plugin keeps it for the game camera).
@@ -139,8 +152,9 @@ float vrapi_GetSystemPropertyFloat(const Java *, std::int32_t property) {
     // creates a degenerate camera.
     if (const auto fov = venture::xr::remembered_eye_fov()) {
       const auto &f = (*fov)[0];
-      const float half = property == 7 ? std::max(std::abs(f.angleLeft), std::abs(f.angleRight))
-                                       : std::max(std::abs(f.angleUp), std::abs(f.angleDown));
+      const float x = std::max(std::abs(f.angleLeft), std::abs(f.angleRight));
+      const float y = std::max(std::abs(f.angleUp), std::abs(f.angleDown));
+      const float half = gear_vr_era() ? std::max(x, y) : property == 7 ? x : y;
       return 2 * half * 57.2957795f;
     }
     return 90.f;
@@ -235,8 +249,11 @@ bool vrapi_GetPropertyInt(const Java *, std::int32_t property, std::int32_t *out
 }
 void vrapi_SetPropertyInt(const Java *, std::int32_t property, std::int32_t value) {
   std::lock_guard lock(state().mutex);
-  if ((property == 15 && value >= 0 && value <= 3) ||
-      ((property == 20 || property == 30) && (value == 0 || value == 1))) {
+  // 15 VRAPI_FOVEATION_LEVEL (0 off to 4 high-top, VrApi 1.1.x); 0/1 switches: 18
+  // VRAPI_LATCH_BACK_BUTTON_ENTIRE_FRAME and 19 VRAPI_BLOCK_REMOTE_BUTTONS_WHEN_NOT_EMULATING_HMT
+  // (Gear VR input, set by OVRPlugin 1.24 at EnterVrMode), 20 VRAPI_EAT_NATIVE_GAMEPAD_EVENTS, 30.
+  if ((property == 15 && value >= 0 && value <= 4) ||
+      ((property == 18 || property == 19 || property == 20 || property == 30) && (value == 0 || value == 1))) {
     state().properties[property] = value;
     return;
   }
@@ -310,7 +327,7 @@ std::int32_t vrapi_GetInstanceExtensionsVulkan(char *names, std::uint32_t *lengt
   if (!length)
     return invalid;
   return result(xr::guest_vulkan_extensions(host_xr().instance, host_xr().system, false,
-                    names ? *length : 0, length, names, vulkan::extension_translatable),
+                    names ? *length : 0, length, names, host::vulkan_extension_usable),
                 "GetInstanceExtensionsVulkan");
 }
 std::int32_t vrapi_GetDeviceExtensionsVulkan(char *names, std::uint32_t *length) {
@@ -318,7 +335,7 @@ std::int32_t vrapi_GetDeviceExtensionsVulkan(char *names, std::uint32_t *length)
   if (!length)
     return invalid;
   return result(xr::guest_vulkan_extensions(host_xr().instance, host_xr().system, true,
-                    names ? *length : 0, length, names, vulkan::extension_translatable),
+                    names ? *length : 0, length, names, host::vulkan_extension_usable),
                 "GetDeviceExtensionsVulkan");
 }
 std::int32_t vrapi_GetBoundaryGeometry(Mobile *mobile, std::uint32_t capacity, std::uint32_t *count,

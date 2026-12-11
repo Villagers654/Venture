@@ -15,6 +15,7 @@
 #include <mutex>
 #include <bit>
 #include <map>
+#include <set>
 #include <tuple>
 
 namespace venture::xr {
@@ -65,6 +66,11 @@ class AngleImages final : public XrImages {
     vulkan::timing_xr_copy(s);
   }
   std::map<Key, ImageDesc> owned;
+  // Application textures accepted as copy sources (adopt_texture); never deleted here.
+  // owns_texture checks them on use; erased on a mismatch.
+  mutable std::map<Key, ImageDesc> adopted;
+  // Adopted with no storage yet (engines allocate after handing the name over): checked on first use.
+  mutable std::set<Key> unchecked;
   std::map<VkImage, Destination> targets;
   // Exported per-layer staging of OpenXR GLES slots (create_staging).
   struct Staging {
@@ -105,8 +111,65 @@ class AngleImages final : public XrImages {
     auto context = gfx::current_gl_state();
     return context ? context->textures : std::shared_ptr<gfx::TextureGroup>{};
   }
+  // A cube chain is a cube map (one cube; GLES 3.1 has no cube arrays without an extension).
   static GLenum target(const ImageDesc &d) {
-    return d.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+    return d.face_count == 6 ? GL_TEXTURE_CUBE_MAP : d.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+  }
+  static GLenum binding(GLenum type) {
+    return type == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D
+         : type == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_BINDING_CUBE_MAP : GL_TEXTURE_BINDING_2D_ARRAY;
+  }
+  // The images a chain image stages to: one per layer and face.
+  static std::uint32_t staged_images(const ImageDesc &d) { return d.layers * d.face_count; }
+  struct Level {
+    bool bound = false;
+    GLint width = 0, height = 0, depth = 0, format = 0;
+    bool fits(const ImageDesc &d) const {
+      return std::uint32_t(width) == d.width && std::uint32_t(height) == d.height &&
+             std::uint32_t(depth) == d.layers && format == d.gl_format;
+    }
+    void warn(std::uint32_t name, const ImageDesc &d) const {
+      log::warn("xr-angle", "Application texture {} ({}x{}x{}, format {:#x}) does not match its {}x{}x{} {:#x} swap chain",
+                name, width, height, depth, format, d.width, d.height, d.layers, d.gl_format);
+    }
+  };
+  // The base level of an application texture (copies read only that level), with its binding restored.
+  static Level base_level(std::uint32_t name, const ImageDesc &d) {
+    const auto type = target(d);
+    GLint previous = 0;
+    gfx::angle_function<PFNGLGETINTEGERVPROC>("glGetIntegerv")(
+        binding(type), &previous);
+    auto bind = gfx::angle_function<PFNGLBINDTEXTUREPROC>("glBindTexture");
+    auto query = gfx::angle_function<PFNGLGETTEXLEVELPARAMETERIVPROC>("glGetTexLevelParameteriv");
+    Level level;
+    bind(type, name);
+    // A texture of another target fails the bind; the queries would then read the previous binding.
+    level.bound = own_gl_error() == GL_NO_ERROR;
+    if (level.bound) {
+      const auto face = type == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X : type;
+      query(face, 0, GL_TEXTURE_WIDTH, &level.width);
+      query(face, 0, GL_TEXTURE_HEIGHT, &level.height);
+      query(face, 0, GL_TEXTURE_DEPTH, &level.depth);
+      query(face, 0, GL_TEXTURE_INTERNAL_FORMAT, &level.format);
+      // An unsized RGBA texture (glTexImage2D with GL_RGBA, GL_UNSIGNED_BYTE: Esper) is RGBA8,
+      // which copies to and from RGBA8 images.
+      if (level.format == GL_RGBA) level.format = GL_RGBA8;
+    }
+    bind(type, GLuint(previous));
+    level.bound = own_gl_error() == GL_NO_ERROR && level.bound;
+    return level;
+  }
+  // An adopted texture that had no storage is checked once it has some; until then it is not a source.
+  bool storage_fits(const Key &key, const ImageDesc &d) const {
+    if (!unchecked.contains(key)) return true;
+    gfx::preserve_gl_errors();
+    const auto level = base_level(key.second, d);
+    if (level.bound && level.width == 0 && level.height == 0) return false;
+    unchecked.erase(key);
+    if (level.bound && level.fits(d)) return true;
+    adopted.erase(key);
+    level.warn(key.second, d);
+    return false;
   }
   static XrResult error(const char *operation) {
     log::warn("xr-angle", "{}", operation);
@@ -140,7 +203,7 @@ public:
     auto param = gfx::angle_function<PFNGLTEXPARAMETERIPROC>("glTexParameteri");
     GLint previous = 0;
     gfx::angle_function<PFNGLGETINTEGERVPROC>("glGetIntegerv")(
-        type == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_2D_ARRAY, &previous);
+        binding(type), &previous);
     for (auto name : names) {
       bind(type, name);
       param(type, GL_TEXTURE_MIN_FILTER, s.minFilter);
@@ -204,7 +267,7 @@ public:
     if (!d.width || !d.height || !d.layers || !d.mip_count ||
         d.mip_count > std::uint32_t(std::bit_width(std::max(d.width, d.height))))
       return XR_ERROR_VALIDATION_FAILURE;
-    if (d.samples != 1 || d.face_count != 1 ||
+    if (d.samples != 1 || (d.face_count != 1 && (d.face_count != 6 || d.layers != 1 || d.width != d.height)) ||
         (d.gl_format != GL_RGBA8 && d.gl_format != GL_SRGB8_ALPHA8 && d.gl_format != GL_RGBA16F &&
          d.gl_format != GL_RGB10_A2))
       return XR_ERROR_FEATURE_UNSUPPORTED;
@@ -212,12 +275,12 @@ public:
     const auto type = target(d);
     GLint previous = 0;
     gfx::angle_function<PFNGLGETINTEGERVPROC>("glGetIntegerv")(
-        type == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_2D_ARRAY, &previous);
+        binding(type), &previous);
     auto bind = gfx::angle_function<PFNGLBINDTEXTUREPROC>("glBindTexture");
     gfx::angle_function<PFNGLGENTEXTURESPROC>("glGenTextures")(GLsizei(names.size()), names.data());
     for (auto name : names) {
       bind(type, name);
-      if (type == GL_TEXTURE_2D)
+      if (type != GL_TEXTURE_2D_ARRAY)
         gfx::angle_function<PFNGLTEXSTORAGE2DPROC>("glTexStorage2D")(type, d.mip_count, GLenum(d.gl_format),
                                                                      d.width, d.height);
       else
@@ -256,8 +319,8 @@ public:
       if (XR_FAILED(result)) break;
       auto &record = staging[&slot];
       record.group = current.get();
-      record.textures.resize(d.layers);
-      gfx::angle_function<PFNGLGENTEXTURESPROC>("glGenTextures")(GLsizei(d.layers), record.textures.data());
+      record.textures.resize(staged_images(d));
+      gfx::angle_function<PFNGLGENTEXTURESPROC>("glGenTextures")(GLsizei(record.textures.size()), record.textures.data());
       for (auto texture : record.textures) {
         bind(GL_TEXTURE_2D, texture);
         gfx::angle_function<PFNGLTEXSTORAGE2DPROC>("glTexStorage2D")(GL_TEXTURE_2D, 1, GLenum(d.gl_format),
@@ -311,7 +374,7 @@ public:
     auto current = group();
     auto it = staging.find(&slot);
     if (!current || it == staging.end() || it->second.group != current.get() || !owns_texture(name, d) ||
-        it->second.textures.size() != d.layers || slot.layers.size() != d.layers)
+        it->second.textures.size() != staged_images(d) || slot.layers.size() != staged_images(d))
       return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     auto &textures = it->second.textures;
     gfx::preserve_gl_errors();
@@ -323,10 +386,10 @@ public:
                                                                        layouts.data());
         slot.staged = false;
       }
-      // The base level, all layers; host presentation has one level.
-      for (std::uint32_t layer = 0; layer < d.layers; ++layer)
-        copy_image()(name, target(d), 0, 0, 0, d.layers > 1 ? GLint(layer) : 0, textures[layer], GL_TEXTURE_2D,
-                     0, 0, 0, 0, GLsizei(d.width), GLsizei(d.height), 1);
+      // The base level, all layers (a cube's faces, +X to -Z); host presentation has one level.
+      for (std::uint32_t layer = 0; layer < staged_images(d); ++layer)
+        copy_image()(name, target(d), 0, 0, 0, staged_images(d) > 1 ? GLint(layer) : 0, textures[layer],
+                     GL_TEXTURE_2D, 0, 0, 0, 0, GLsizei(d.width), GLsizei(d.height), 1);
       gfx::angle_function<TransferTextures>("glReleaseTexturesANGLE")(GLuint(textures.size()), textures.data(),
                                                                       layouts.data());
       for (std::size_t layer = 0; layer < layouts.size(); ++layer)
@@ -394,11 +457,130 @@ public:
     auto current = group();
     if (!current)
       return false;
-    auto it = owned.find({current.get(), name});
-    return it != owned.end() && it->second.width == d.width && it->second.height == d.height &&
-           it->second.layers == d.layers && it->second.gl_format == d.gl_format &&
-           it->second.mip_count == d.mip_count && it->second.samples == d.samples &&
-           it->second.face_count == d.face_count && it->second.vk_format == d.vk_format;
+    auto matches = [&](const std::map<Key, ImageDesc> &records) {
+      auto it = records.find({current.get(), name});
+      return it != records.end() && it->second.width == d.width && it->second.height == d.height &&
+             it->second.layers == d.layers && it->second.gl_format == d.gl_format &&
+             it->second.mip_count == d.mip_count && it->second.samples == d.samples &&
+             it->second.face_count == d.face_count && it->second.vk_format == d.vk_format;
+    };
+    return matches(owned) || (matches(adopted) && storage_fits({current.get(), name}, d));
+  }
+  bool texture_size(std::uint32_t name, const ImageDesc &d, std::uint32_t &width, std::uint32_t &height,
+                    std::int64_t &gl_format) override {
+    if (!group() || !name || d.samples != 1 || d.face_count != 1) return false;
+    gfx::preserve_gl_errors();
+    if (!gfx::angle_function<PFNGLISTEXTUREPROC>("glIsTexture")(name)) {
+      own_gl_error();
+      return false;
+    }
+    const auto level = base_level(name, d);
+    if (!level.bound || level.width <= 0 || level.height <= 0 || std::uint32_t(level.depth) != d.layers ||
+        level.format <= 0)
+      return false;
+    width = std::uint32_t(level.width);
+    height = std::uint32_t(level.height);
+    gl_format = level.format;
+    return true;
+  }
+  bool blit_format(std::int64_t format) const override {
+    return format == GL_RGB565 || format == GL_RGB8 || format == GL_RGBA4 || format == GL_RGB5_A1;
+  }
+  bool can_blit(std::uint32_t name, const ImageDesc &d) override {
+    if (!group() || !name || d.samples != 1 || d.face_count != 1 || d.mip_count != 1) return false;
+    gfx::preserve_gl_errors();
+    if (!gfx::angle_function<PFNGLISTEXTUREPROC>("glIsTexture")(name)) {
+      own_gl_error();
+      return false;
+    }
+    const auto level = base_level(name, d);
+    return level.bound && std::uint32_t(level.width) == d.width && std::uint32_t(level.height) == d.height &&
+           std::uint32_t(level.depth) == d.layers && blit_format(level.format);
+  }
+  bool blit_texture(std::uint32_t source, std::uint32_t target, const ImageDesc &d) override {
+    std::unique_lock queue(gfx::gpu_device().queue_lock);
+    if (!group() || !source || !target) return false;
+    gfx::preserve_gl_errors();
+    auto get = gfx::angle_function<PFNGLGETINTEGERVPROC>("glGetIntegerv");
+    auto bind = gfx::angle_function<PFNGLBINDFRAMEBUFFERPROC>("glBindFramebuffer");
+    auto layer_attach = gfx::angle_function<PFNGLFRAMEBUFFERTEXTURELAYERPROC>("glFramebufferTextureLayer");
+    auto attach = gfx::angle_function<PFNGLFRAMEBUFFERTEXTURE2DPROC>("glFramebufferTexture2D");
+    auto blit = gfx::angle_function<PFNGLBLITFRAMEBUFFERPROC>("glBlitFramebuffer");
+    auto enabled = gfx::angle_function<PFNGLISENABLEDPROC>("glIsEnabled");
+    auto enable = gfx::angle_function<PFNGLENABLEPROC>("glEnable");
+    auto disable = gfx::angle_function<PFNGLDISABLEPROC>("glDisable");
+    GLint read = 0, draw = 0;
+    get(GL_READ_FRAMEBUFFER_BINDING, &read);
+    get(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    // The scissor test and rasterizer discard apply to blits; the application's state stays.
+    const bool scissor = enabled(GL_SCISSOR_TEST), discard = enabled(GL_RASTERIZER_DISCARD);
+    if (scissor) disable(GL_SCISSOR_TEST);
+    if (discard) disable(GL_RASTERIZER_DISCARD);
+    GLuint framebuffers[2]{};
+    gfx::angle_function<PFNGLGENFRAMEBUFFERSPROC>("glGenFramebuffers")(2, framebuffers);
+    bind(GL_READ_FRAMEBUFFER, framebuffers[0]);
+    bind(GL_DRAW_FRAMEBUFFER, framebuffers[1]);
+    for (std::uint32_t layer = 0; layer < d.layers; ++layer) {
+      if (d.layers > 1) {
+        layer_attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, source, 0, GLint(layer));
+        layer_attach(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, 0, GLint(layer));
+      } else {
+        attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+        attach(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+      }
+      blit(0, 0, GLint(d.width), GLint(d.height), 0, 0, GLint(d.width), GLint(d.height), GL_COLOR_BUFFER_BIT,
+           GL_NEAREST);
+    }
+    bind(GL_READ_FRAMEBUFFER, GLuint(read));
+    bind(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+    gfx::angle_function<PFNGLDELETEFRAMEBUFFERSPROC>("glDeleteFramebuffers")(2, framebuffers);
+    if (scissor) enable(GL_SCISSOR_TEST);
+    if (discard) enable(GL_RASTERIZER_DISCARD);
+    if (const auto failed = own_gl_error()) {
+      static std::once_flag reported;
+      std::call_once(reported, [&] { log::warn("xr-angle", "Converting an application texture failed: GL error {:#x}", failed); });
+      return false;
+    }
+    return true;
+  }
+  bool adopt_texture(std::uint32_t name, const ImageDesc &d) override {
+    auto current = group();
+    if (!current || !name || owned.contains({current.get(), name}) || d.samples != 1 || d.face_count != 1)
+      return false;
+    const Key key{current.get(), name};
+    if (auto it = adopted.find(key); it != adopted.end())
+      return it->second.width == d.width && it->second.height == d.height && it->second.layers == d.layers &&
+             it->second.vk_format == d.vk_format && (unchecked.contains(key) || owns_texture(name, d));
+    gfx::preserve_gl_errors();
+    if (!gfx::angle_function<PFNGLISTEXTUREPROC>("glIsTexture")(name)) {
+      own_gl_error();
+      return false;
+    }
+    const auto level = base_level(name, d);
+    if (!level.bound) {
+      log::warn("xr-angle", "Application texture {} is not a {} texture like its swap chain", name,
+                d.layers > 1 ? "2D array" : "2D");
+      return false;
+    }
+    adopted[key] = d;
+    if (level.width == 0 && level.height == 0) {
+      unchecked.insert(key);
+      return true;
+    }
+    if (!level.fits(d)) {
+      adopted.erase(key);
+      level.warn(name, d);
+      return false;
+    }
+    return true;
+  }
+  void forget_textures(std::span<const std::uint32_t> names) override {
+    auto current = group();
+    if (!current) return;
+    for (auto name : names) {
+      adopted.erase({current.get(), name});
+      unchecked.erase({current.get(), name});
+    }
   }
   XrResult copy_to_image(std::uint32_t name, VkImage image, const ImageDesc &d,
                          std::uint64_t fence, bool bottom_up) override {
@@ -435,11 +617,12 @@ public:
       gfx::XrImageDescription desc;
       desc.width = d.width;
       desc.height = d.height;
-      desc.layers = d.layers;
+      desc.layers = staged_images(d);
       desc.mip_count = d.host_mip_count ? d.host_mip_count : d.mip_count;
       desc.format = d.vk_format;
       desc.images = std::span(&image, 1);
-      desc.external_subresources = d.layers > 1 || d.mip_count > 1;
+      desc.external_subresources = staged_images(d) > 1 || d.mip_count > 1;
+      if (d.face_count == 6) desc.source_target = GL_TEXTURE_CUBE_MAP;
       if (d.scaled()) {
         desc.target_width = d.host_width;
         desc.target_height = d.host_height;
@@ -494,7 +677,7 @@ public:
     // Persistent VrApi slots are unrelated to the host acquisition index.
     // Preserve authored mip contents, including levels rendered independently
     // by the application; generating them from level zero would lose data.
-    const bool direct_subresources = d.layers > 1 || d.mip_count > 1;
+    const bool direct_subresources = staged_images(d) > 1 || d.mip_count > 1;
     // The bridge extracts array layers and mip levels into exported 2D
     // images. Read the guest texture directly instead of first duplicating
     // its entire array/mip chain into the bridge's intermediate texture.

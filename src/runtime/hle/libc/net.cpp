@@ -1191,6 +1191,12 @@ GuestAddr getservbyname_fn(const char* name, const char* protocol) {
   else *g2h<Servent64>(base) = {service_name, aliases, value.port, 0, service_protocol};
   return base;
 }
+// bionic/libc/bionic/netdb.cpp: Android has no /etc/networks or /etc/protocols,
+// so these lookups always fail without setting errno.
+GuestAddr getnetbyname_fn(const char*) { return 0; }
+GuestAddr getnetbyaddr_fn(std::uint32_t, int) { return 0; }
+GuestAddr getprotobyname_fn(const char*) { return 0; }
+GuestAddr getprotobynumber_fn(int) { return 0; }
 void fd_set_fn(int fd, std::uint64_t* set, std::uint64_t size) {
   if (fd < 0 || fd >= 1024 || static_cast<unsigned>(fd) / 8 >= size) {
     failure(err::einval);
@@ -1442,6 +1448,8 @@ void register_net(HleLibrary& lib) {
     abi32::adapt<&getaddrinfo32>("getaddrinfo"); abi32::adapt<&freeaddrinfo32>("freeaddrinfo");
     abi32::adapt<&gethostbyname32>("gethostbyname"); abi32::adapt<&gethostbyaddr32>("gethostbyaddr");
     abi32::adapt<&getservbyname_fn>("getservbyname");
+    abi32::adapt<&getnetbyname_fn>("getnetbyname"); abi32::adapt<&getnetbyaddr_fn>("getnetbyaddr");
+    abi32::adapt<&getprotobyname_fn>("getprotobyname"); abi32::adapt<&getprotobynumber_fn>("getprotobynumber");
     abi32::adapt<&gai_strerror32>("gai_strerror"); abi32::adapt<&select32>("select");
     abi32::adapt<&sendmsg32>("sendmsg"); abi32::adapt<&recvmsg32>("recvmsg");
     abi32::adapt<&sendmmsg32>("sendmmsg"); abi32::adapt<&recvmmsg32>("recvmmsg");
@@ -1505,6 +1513,10 @@ void register_net(HleLibrary& lib) {
   B("if_nametoindex", if_nametoindex_fn);
   B("if_indextoname", if_indextoname_fn);
   B("getservbyname", getservbyname_fn);
+  B("getnetbyname", getnetbyname_fn);
+  B("getnetbyaddr", getnetbyaddr_fn);
+  B("getprotobyname", getprotobyname_fn);
+  B("getprotobynumber", getprotobynumber_fn);
   B("__get_h_errno", h_errno_fn);
   B("hstrerror", hstrerror_fn);
   B("__FD_SET_chk", fd_set_fn);

@@ -32,6 +32,9 @@ XrSpace located_space(XrSpace space);
 void destroy_space(XrSpace space);
 // The host reported an interaction profile change.
 void profiles_changed();
+// The host reports a controller, not tracked hands, as this hand's device (0
+// left, 1 right) at the last profile refresh. Called with state().mutex held.
+bool controller_held(int hand);
 void reset_session(XrSession session);
 // xrDestroyInstance: every host action set of the layer and the game's.
 XrResult destroy_instance();

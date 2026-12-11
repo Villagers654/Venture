@@ -27,6 +27,20 @@ public final class NetworkRequest {
       capabilities |= 1L << capability;
       return this;
     }
+    public Builder removeCapability(int capability) {
+      if (capability < 0 || capability > 32) throw new IllegalArgumentException("Invalid capability");
+      capabilities &= ~(1L << capability);
+      return this;
+    }
+    public Builder removeTransportType(int transport) {
+      if (transport < 0 || transport > 8) throw new IllegalArgumentException("Invalid transport");
+      transports &= ~(1 << transport);
+      return this;
+    }
+    public Builder clearCapabilities() {
+      capabilities = 0;
+      return this;
+    }
     public Builder addTransportType(int transport) {
       if (transport < 0 || transport > 8) throw new IllegalArgumentException("Invalid transport");
       transports |= 1 << transport;

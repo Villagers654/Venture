@@ -138,8 +138,6 @@ struct Context {
   }
 };
 
-std::atomic<std::uint64_t> next_image_id{1};
-
 // One RGBA8 conversion target, exportable when the device allows it.
 struct Slot {
   std::shared_ptr<Context> context;
@@ -190,7 +188,7 @@ struct Slot {
     view_info.format = info.format;
     view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (c.vkCreateImageView(c.device, &view_info, nullptr, &view) != VK_SUCCESS) return false;
-    shared.id = next_image_id.fetch_add(1);
+    shared.id = gfx::next_shared_image_id.fetch_add(1);
     shared.width = width;
     shared.height = height;
     shared.format = info.format;

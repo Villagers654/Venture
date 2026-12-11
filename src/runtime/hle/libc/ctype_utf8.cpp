@@ -77,7 +77,9 @@ std::uint64_t mbrtowc_impl(std::uint32_t* out, const char* input, std::uint64_t 
 std::uint64_t mbrlen_impl(const char* s, std::uint64_t n, MbState* state) {
   return mbrtowc_impl(nullptr, s, n, state);
 }
-int mbsinit_impl(const MbState* state) { return !state || !state->seq[0]; }
+int mbsinit_impl(const MbState* state) {
+  return !state || (!state->seq[0] && !state->reserved[2] && !state->reserved[3]);
+}
 std::uint64_t wcrtomb_impl(char* out, std::uint32_t cp, MbState* p) {
   auto& state = p ? *p : implicit_state;
   if (state.seq[0]) return invalid(state);
@@ -87,6 +89,52 @@ std::uint64_t wcrtomb_impl(char* out, std::uint32_t cp, MbState* p) {
   }
   auto n = encode_utf8(out, cp);
   return n < 0 ? UINT64_MAX : static_cast<std::uint64_t>(n);
+}
+// bionic uchar.cpp. A UTF-16 surrogate half waiting in the state lives in the
+// bytes UTF-8 decoding leaves alone: reserved[0..1] the unit, reserved[2] a
+// pending trail for mbrtoc16, reserved[3] a pending lead for c16rtomb.
+std::uint64_t mbrtoc16_impl(std::uint16_t* out, const char* input, std::uint64_t n, MbState* p) {
+  auto& state = p ? *p : implicit_state;
+  if (state.reserved[2]) {
+    if (out) *out = static_cast<std::uint16_t>(state.reserved[0] | state.reserved[1] << 8);
+    state = {};
+    return UINT64_MAX - 2;
+  }
+  std::uint32_t cp = 0;
+  auto used = mbrtowc_impl(&cp, input, n, &state);
+  if (used >= UINT64_MAX - 1) return used;
+  if (cp > 0xffff) {
+    cp -= 0x10000;
+    const auto trail = static_cast<std::uint16_t>(0xdc00 | (cp & 0x3ff));
+    if (out) *out = static_cast<std::uint16_t>(0xd800 | (cp >> 10));
+    state.reserved[0] = static_cast<unsigned char>(trail);
+    state.reserved[1] = static_cast<unsigned char>(trail >> 8);
+    state.reserved[2] = 1;
+    return used;
+  }
+  if (out) *out = static_cast<std::uint16_t>(cp);
+  return used;
+}
+std::uint64_t c16rtomb_impl(char* out, std::uint16_t unit, MbState* p) {
+  auto& state = p ? *p : implicit_state;
+  if (!out) {
+    state = {};
+    return 1;
+  }
+  if (!state.reserved[3]) {
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      state.reserved[0] = static_cast<unsigned char>(unit);
+      state.reserved[1] = static_cast<unsigned char>(unit >> 8);
+      state.reserved[3] = 1;
+      return 0;
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) return invalid(state);
+    return wcrtomb_impl(out, unit, &state);
+  }
+  if (unit < 0xdc00 || unit > 0xdfff) return invalid(state);
+  const std::uint32_t lead = state.reserved[0] | static_cast<std::uint32_t>(state.reserved[1]) << 8;
+  state = {};
+  return wcrtomb_impl(out, (((lead - 0xd800) << 10) | (unit - 0xdc00u)) + 0x10000, &state);
 }
 std::uint64_t mbsnrtowcs_impl(std::uint32_t* out, const char** source, std::uint64_t bytes,
                               std::uint64_t limit, MbState* p) {
@@ -235,6 +283,8 @@ void register_multibyte(HleLibrary& lib) {
   register_iconv(lib);
   bind<&mbrtowc_impl>(lib, "mbrtoc32");
   bind<&wcrtomb_impl>(lib, "c32rtomb");
+  bind<&mbrtoc16_impl>(lib, "mbrtoc16");
+  bind<&c16rtomb_impl>(lib, "c16rtomb");
   bind<&mbsrtowcs_impl>(lib, "mbsrtowcs_l");
   bind<&wcsrtombs_impl>(lib, "wcsrtombs_l");
 }

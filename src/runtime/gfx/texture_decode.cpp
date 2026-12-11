@@ -1,4 +1,5 @@
 #include "gfx/texture_decode.h"
+#include "platform/cpu_affinity.h"
 
 #include <astcenc.h>
 
@@ -6,7 +7,9 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <format>
 #include <condition_variable>
 #include <cstdio>
@@ -80,6 +83,15 @@ std::shared_ptr<Decoder> decoder(AstcFormat format, unsigned workers) {
   return result;
 }
 }  // namespace
+bool native_astc_setting(const char* value) noexcept {
+  if (!value) return true;
+  const std::string_view v(value);
+  return v != "0" && v != "off" && v != "false" && v != "never";
+}
+bool native_astc_allowed() noexcept {
+  static const bool allowed = native_astc_setting(std::getenv("VENTURE_NATIVE_ASTC"));
+  return allowed;
+}
 bool astc_format(std::uint32_t format, AstcFormat& out) {
   bool srgb = format >= 0x93D0 && format <= 0x93DD;
   const auto index = format - (srgb ? 0x93D0 : 0x93B0);
@@ -382,7 +394,7 @@ void parallel(unsigned workers, const std::function<void(unsigned)>& job) {
     return;
   }
   // Never destroyed: its threads outlive static destruction.
-  static auto* pool = new Pool(std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u) - 1);
+  static auto* pool = new Pool(std::clamp(platform::usable_cpu_count() / 2, 2u, 8u) - 1);
   std::latch done(workers - 1);
   {
     std::lock_guard held(pool->mutex);
@@ -410,7 +422,7 @@ void decode_into(std::uint32_t f, std::uint32_t w, std::uint32_t h,
   const unsigned workers =
       w * h <= 1024
           ? 1
-          : std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+          : std::clamp(platform::usable_cpu_count() / 2, 1u, 8u);
   auto context = decoder(format, workers);
   std::lock_guard decode_lock(context->lock);
   const astcenc_swizzle swizzle{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B,
@@ -668,7 +680,7 @@ std::vector<std::uint8_t> encode_bc7(std::uint32_t w, std::uint32_t h,
   const unsigned workers =
       std::uint64_t(columns) * total <= 256
           ? 1
-          : std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+          : std::clamp(platform::usable_cpu_count() / 2, 1u, 8u);
   std::atomic<unsigned> next{0};
   // Each worker takes the next row of blocks, across all slices.
   auto job = [&] {

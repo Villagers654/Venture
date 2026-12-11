@@ -11,6 +11,10 @@ struct Install {
   bool complete = false;
   uint64_t bytes = 0;
   std::string label;  // an imported app's own name (its APK label), when Meta has no listing
+  // Data files (OBB or asset files) whose size differs from the store's: the player
+  // replaced them (a mod, such as H3VR2's edited .hdog files), so they never make the
+  // install incomplete and are never downloaded over.
+  std::vector<std::string> replaced;
   // Its library id: the app id, or for a version pinned beside the game's own
   // install meta::version_id. Launches, Steam and settings use it.
   std::string id() const {
@@ -25,6 +29,13 @@ std::vector<Install> scan(const fs::path &root, bool* authoritative = nullptr);
 // Why an install is not complete: each required file that is missing, still
 // downloading, empty or not the size its manifest records. Empty when complete.
 std::vector<std::string> install_problems(const fs::path &directory, const meta::Plan &plan);
+// A base data file (any but the APK) present with a size other than the store's is
+// the player's replacement, never damage: a download only gives a file its final
+// name once it arrived whole, so a size that differs later is the player's change.
+// Launches use it and only a warning names it. An empty file is still damage.
+bool replaced_file(const meta::File &file, uint64_t size);
+// "<name> was replaced (<n> bytes; the store's file has <m>)" for each one.
+std::vector<std::string> replaced_files(const fs::path &directory, const meta::Plan &plan);
 // Only the current account may reconcile its own previously confirmed titles.
 void merge(std::vector<meta::Game> &games, const meta::Snapshot &snapshot,
            std::string_view account);
@@ -72,7 +83,10 @@ LaunchChoice launch_choice(const meta::AccountIndex &accounts,
 // "[runtime]" error line main() writes for a failed launch, found in the tail
 // of the runtime log; that the game stopped responding and was closed when a
 // frame-stall snapshot with no frame after it ends the log and no fatal signal
-// follows; else the exit code with the last error line as context.
+// follows and Venture did not end the app itself (a GPU device loss, whose
+// error line is then the context, after the capture or overlay programs the
+// runtime found injected into the game); else the exit code with the last
+// error line as context.
 std::string runtime_failure(std::string_view log_tail, int exit_code);
 // Whether a run's log shows the game asking Meta for its signed-in user or
 // entitlement and getting "not signed in" (no account, or an expired one).
@@ -91,6 +105,9 @@ std::vector<std::string> missing_expansions(const Install &install);
 // The expansion file (.obb) a run looked for and its install lacks, when the
 // game then never rendered past its first frames; empty otherwise.
 std::string missing_expansion(const fs::path &log);
+// A run whose game's Android main thread died on Android API only Android 2D
+// support has (java/app_launcher.cpp); its next launch has it.
+bool needed_android_2d(const fs::path &log);
 // A run whose game asked for Meta device attestation (an integrity token only
 // a real headset can produce), was refused, and closed within a minute.
 bool needed_device_attestation(const fs::path &log);
@@ -112,6 +129,13 @@ struct Settings {
   // The launcher asks GitHub for a newer release at start; "Not now" skips that version.
   bool check_updates = true;
   std::string dismissed_update;
+  // The update channel (Settings > Updates): experimental also offers
+  // pre-releases. Each new version that runs sets it from its own version
+  // (a "-suffix" pre-release is experimental), so installing either kind of
+  // build over the other switches it; a choice in Settings holds until then.
+  // `last_run_version` is the version that ran last.
+  bool experimental_updates = false;
+  std::string last_run_version;
   bool add_games_to_steam = true;
   // A newly installed game goes to Steam unless the user opts out: the
   // default, and whether installing asks (a checkbox in the GUI). Games left
@@ -122,9 +146,14 @@ struct Settings {
   // hidden game stays installed, launchable and in Steam; the library lists it
   // again while show_hidden is on (the library's "Show hidden" toggle).
   std::set<std::string> hidden;
+  // Installed games whose current build is pinned against updates (by app id),
+  // useful when mods depend on a specific game version.
+  std::set<std::string> pinned_updates;
   bool show_hidden = false;
   // The library shows installed games only (its "Installed" filter); remembered.
   bool installed_only = false;
+  // The launcher's left navigation sidebar collapsed to an icon rail; remembered.
+  bool sidebar_collapsed = false;
   // Whether the library lists `id`: not hidden, or hidden ones are shown.
   bool listed(std::string_view id) const { return show_hidden || !hidden.contains(std::string(id)); }
   // Starting a new game's install asks where it goes and whether it goes to
@@ -145,6 +174,9 @@ struct Settings {
   int texture_compression_threshold = 50;
   // Translated game code and pipelines kept between launches (Settings > Runtime).
   bool keep_translated_code = true;
+  // The OpenXR runtime games run on: a runtime manifest (XR_RUNTIME_JSON), or
+  // empty for the system's active runtime (Settings > VR runtime).
+  std::string xr_runtime;
   // Games that download at once (Settings > Library); one by default.
   int parallel_downloads = 1;
   // The language games see as the system language, a BCP-47 tag such as
@@ -168,6 +200,26 @@ struct Settings {
   std::map<std::string, controls::Config> game_controls;
   // The choices a game launches with: its own, else the player's.
   const controls::Config& controls_for(std::string_view app_id) const;
+  // Gear VR controls, for Gear VR and Go apps of VrApi before 1.16
+  // (controls::gear_vr): the player's, by controller, where they are not their
+  // Quest controls as the Gear VR controller; and the games that have their own.
+  // A controller without an entry takes its Quest controls as that controller.
+  controls::Config gear_controls;
+  std::map<std::string, controls::Config> game_gear_controls;
+  const controls::Config& gear_controls_for(std::string_view app_id) const;
+  // The headset and controllers games are told they run on (the Controls page,
+  // and a game's own over it): a DeviceIdentity name ("quest2") and a Touch
+  // controller ("touch", "touch_pro", "touch_plus"); empty is automatic.
+  struct Emulated {
+    std::string headset, controller;
+    bool operator==(const Emulated &) const = default;
+  };
+  Emulated emulated;
+  std::map<std::string, Emulated> game_emulated;
+  Emulated emulated_for(std::string_view app_id) const;
+  // The headset Venture tells the Meta store it is (meta::kStoreHeadsets);
+  // empty is Quest 3. Loading settings applies it (meta::set_store_headset).
+  std::string store_headset;
   // Whether a texture compression change, from one effective mode to another
   // (texture_compression_modes ids), warns first: from Always to Automatic or
   // Off, until the warning has been acknowledged.
@@ -189,6 +241,13 @@ struct Settings {
   static Settings load(const fs::path &data);
   void save(const fs::path &data) const;
 };
+// The Meta VR OS SDK version games are told the headset runs (VENTURE_METAVR_OS_SDK):
+// games that check it refuse an older OS. The newest <version> in Maven's listing of
+// Meta's VR OS Java SDK (0 when none parses); the newest seen, cached in the data
+// directory (0 before the first check); caching keeps the higher of the two.
+int metavr_os_sdk_from_maven(std::string_view metadata);
+int cached_metavr_os_sdk(const fs::path &data);
+void cache_metavr_os_sdk(const fs::path &data, int version);
 // The environment a launch of `app_id` takes from the settings, the game's own
 // choices over the global ones: VENTURE_LOG_LEVEL, passthrough, controls,
 // locale, kept Vulkan layers, texture compression, translated code and display.

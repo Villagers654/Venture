@@ -1,4 +1,5 @@
 #include "common/environment.h"
+#include "common/injected_modules.h"
 #include "core/thread_lifetime.h"
 #include "vulkan.h"
 
@@ -6,6 +7,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
 #include <future>
 #include <thread>
 #include <exception>
@@ -16,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -30,15 +33,19 @@
 #include "core/os_quit.h"
 #include "core/process.h"
 #include "core/signals.h"
+#include "core/stall_watch.h"
 #include "core/startup_stack.h"
 #include "core/thread.h"
 #include "core/thread_runtime.h"
 #include "core/wait.h"
+#include "gfx/foveation_vulkan.h"
+#include "gfx/multiview_resolve.h"
 #include "gfx/gpu_device.h"
 #include "gfx/pipeline_trace.h"
 #include "gfx/queue_sync.h"
 #include "gfx/shared_image.h"
 #include "gfx/vulkan_enumerate.h"
+#include "fault_markers.h"
 #include "internal.h"
 #include "timing.h"
 #include "external.h"
@@ -49,7 +56,9 @@
 #include "deferred_recording.h"
 #include "xr/api.h"
 #include "xr/vulkan_extensions.h"
+#include "xr/vulkan_layers.h"
 #include "xr/display_override.h"
+#include "gfx/queue_priority.h"
 
 namespace venture::vulkan {
 std::optional<std::pair<std::uint32_t, std::uint32_t>> private_texture_queue(
@@ -247,6 +256,12 @@ std::shared_ptr<DeferredQueueSubmissions> deferred_device(VkDevice device) {
   if (auto found = deferred_devices.find(device); found != deferred_devices.end()) return found->second;
   return {};
 }
+// A native queue behind facades: its submits come from the deferred dispatcher.
+bool facade_backend(VkQueue queue) {
+  if (!queue_facades_active.load(std::memory_order_acquire)) return false;
+  std::lock_guard lock(state_lock);
+  return std::ranges::any_of(queue_facades, [&](const auto& f) { return f.second->native == queue; });
+}
 VkResult VKAPI_CALL queue_submit(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence);
 VkResult VKAPI_CALL queue_submit2(VkQueue, std::uint32_t, const VkSubmitInfo2*, VkFence);
 
@@ -355,7 +370,11 @@ struct ResultObservation {
   ResultObservation() : previous(current) { current = this; }
   ~ResultObservation() { current = previous; }
   void report(const char* name, VkResult result) const {
-    if (result == VK_SUCCESS) return;
+    // Positive results are statuses (VK_NOT_READY from a fence poll, VK_TIMEOUT,
+    // VK_INCOMPLETE, VK_SUBOPTIMAL_KHR), not failures. A render thread polls
+    // its fences every frame, and taking the log's lock for each one made it
+    // wait on every log write another thread was doing.
+    if (result >= VK_SUCCESS) return;
     if (native_result == result)
       log::warn("vulkan-result", "{} returned VkResult={} source=host driver ({})", name,
                 static_cast<int>(result), native_function);
@@ -382,6 +401,7 @@ void report_device_fault(Scope scope, GuestAddr handle, const char* name) {
   }
   report_breadcrumbs(device, scope == Scope::queue ? native_queue(g2h<VkQueue_T>(handle)) : VK_NULL_HANDLE);
   report_device_fault_info(device);
+  report_fault_markers(device);
   // The loss is reported asynchronously to the call that observed it, but
   // that call's guest frames, and every guest thread's, show which engine
   // thread submitted or waited and what it was doing.
@@ -514,10 +534,74 @@ void report_device_fault_info(VkDevice device) {
     log::warn("vulkan-fault", "{} code={:#x} data={:#x}", v.description, v.vendorFaultCode, v.vendorFaultData);
   }
 }
+// The guest submission a queue_submit is handing down on this thread, so the
+// driver call's event names it (core/stall_watch.h).
+struct GuestSubmission { std::uint64_t fence = 0, id = 0; };
+thread_local GuestSubmission guest_submission;
+template <class F> constexpr stall_watch::Kind stall_kind() {
+  using K = stall_watch::Kind;
+  if constexpr (std::is_same_v<F, PFN_vkQueueSubmit> || std::is_same_v<F, PFN_vkQueueSubmit2>) return K::submit;
+  else if constexpr (std::is_same_v<F, PFN_vkWaitForFences> || std::is_same_v<F, PFN_vkWaitSemaphores> ||
+                     std::is_same_v<F, PFN_vkAcquireNextImageKHR>) return K::wait;
+  else if constexpr (std::is_same_v<F, PFN_vkQueuePresentKHR>) return K::present;
+  else if constexpr (std::is_same_v<F, PFN_vkQueueWaitIdle> || std::is_same_v<F, PFN_vkDeviceWaitIdle>) return K::idle;
+  else return K::none;
+}
+// Every native submit, wait, present and idle (the game's and Venture's own)
+// as a call in progress for the stall finder, and fence status checks as polls.
+// A clock read on entry and exit; status checks of the same fence only count.
+template <class F> struct StallScope {
+  static constexpr auto kind = stall_kind<F>();
+  std::optional<stall_watch::Op> op;
+  std::uint64_t queue = 0, object = 0;
+  template <class... A> explicit StallScope(const char* name, A... args) noexcept {
+    if constexpr (kind != stall_watch::Kind::none) {
+      const auto a = std::tuple(args...);
+      if constexpr (kind == stall_watch::Kind::submit || kind == stall_watch::Kind::present ||
+                    std::is_same_v<F, PFN_vkQueueWaitIdle>)
+        queue = sync_trace::handle(std::get<0>(a));
+      if constexpr (std::is_same_v<F, PFN_vkQueueSubmit> || std::is_same_v<F, PFN_vkQueueSubmit2>)
+        object = sync_trace::handle(std::get<3>(a));
+      else if constexpr (std::is_same_v<F, PFN_vkWaitForFences>)
+        object = std::get<1>(a) && std::get<2>(a) ? sync_trace::handle(std::get<2>(a)[0]) : 0;
+      else if constexpr (std::is_same_v<F, PFN_vkAcquireNextImageKHR>)
+        object = sync_trace::handle(std::get<1>(a));
+      op.emplace(kind, name, object ? object : queue);
+    }
+  }
+  template <class... A> void finish(const char* name, VkResult result, A... args) noexcept {
+    if constexpr (std::is_same_v<F, PFN_vkGetFenceStatus>) {
+      if (result == VK_SUCCESS || result == VK_NOT_READY)
+        stall_watch::fence_checked(sync_trace::handle(std::get<1>(std::tuple(args...))), result == VK_SUCCESS);
+    } else if constexpr (kind != stall_watch::Kind::none) {
+      const auto a = std::tuple(args...);
+      if constexpr (std::is_same_v<F, PFN_vkWaitForFences>) {
+        const auto count = std::get<1>(a);
+        const auto* fences = std::get<2>(a);
+        if (fences && count && result == VK_TIMEOUT) stall_watch::fence_checked(sync_trace::handle(fences[0]), false);
+        if (fences && result == VK_SUCCESS && (std::get<3>(a) || count == 1))
+          for (std::uint32_t i = 0; i < count; ++i) stall_watch::fence_checked(sync_trace::handle(fences[i]), true);
+      }
+      const auto start = op ? op->started() : 0;
+      const auto ns = stall_watch::now_ns() - start;
+      op.reset();
+      using E = stall_watch::Event;
+      if constexpr (kind == stall_watch::Kind::submit) {
+        const auto id = guest_submission.fence == object && object ? guest_submission.id : 0;
+        stall_watch::event(E::submit, name, queue, object, id, start, ns, int(result));
+      } else if (ns >= 1'000'000 || result != VK_SUCCESS) {
+        const auto event = kind == stall_watch::Kind::present ? E::present
+                           : kind == stall_watch::Kind::idle  ? E::idle : E::wait;
+        stall_watch::event(event, name, queue, object, 0, start, ns, int(result));
+      }
+    }
+  }
+};
 template <class F, std::size_t Slot, class... A>
 VkResult driver_result(const char* name, Scope scope, GuestAddr handle, A... args) {
   auto function = reinterpret_cast<F>(indexed_host_proc(scope, handle, Slot, name));
   if (!function) throw std::runtime_error("native Vulkan function disappeared");
+  StallScope<F> stall(name, args...);
   const auto trace = sync_trace::begin<F>(name, args...);
   std::unique_lock<std::recursive_mutex> physical_lock;
   auto unwrap = [&](auto value) {
@@ -533,6 +617,7 @@ VkResult driver_result(const char* name, Scope scope, GuestAddr handle, A... arg
     return value;
   });
   if constexpr (sync_trace::supported<F>) sync_trace::end<F>(trace, result, args...);
+  stall.finish(name, result, args...);
   if (ResultObservation::current) {
     ResultObservation::current->native_result = result;
     ResultObservation::current->native_function = name;
@@ -732,7 +817,10 @@ class Invocation {
           auto result = reinterpret_cast<F>(fast_function_)(args...);
           if constexpr (std::is_same_v<R, VkResult>) {
             trace.finish(result);
-            if (result != VK_SUCCESS) {
+            // Non-negative Vulkan statuses (VK_NOT_READY, VK_TIMEOUT, VK_INCOMPLETE,
+            // VK_SUBOPTIMAL_KHR) are not errors and ResultObservation::report ignores
+            // them; return them directly in-JIT instead of halting the JIT on every poll.
+            if (result < VK_SUCCESS) {
               pending_state() = {true, Slot, handle, result, true, {}};
               return false;
             }
@@ -1046,7 +1134,16 @@ VkResult create_instance_impl(const VkInstanceCreateInfo* info, const VkAllocati
                               VkInstance* out, bool xr) {
   if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
   *out = VK_NULL_HANDLE;
-  if (info->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
+  // A game's own layers are not available; under xrCreateVulkanInstanceKHR the
+  // list is also the host XR stack's additions, which Venture leaves out
+  // (xr/vulkan_layers.h).
+  if (info->enabledLayerCount && !xr) return VK_ERROR_LAYER_NOT_PRESENT;
+  auto layered = *info;
+  venture::xr::HostAddedVulkanLayers layers;
+  if (xr) {
+    layers = venture::xr::leave_out_host_added_vulkan_layers(layered, "the game's Vulkan instance");
+    info = &layered;
+  }
   if (!xr && !allowed_names(info->enabledExtensionCount, info->ppEnabledExtensionNames))
     return VK_ERROR_EXTENSION_NOT_PRESENT;
   std::vector<const char*> names;
@@ -1058,15 +1155,6 @@ VkResult create_instance_impl(const VkInstanceCreateInfo* info, const VkAllocati
   if (!native_xr_extensions(false, xr, required)) return VK_ERROR_INITIALIZATION_FAILED;
   for (const auto& name : required)
     if (std::ranges::find(names, std::string_view(name)) == names.end()) names.push_back(name.c_str());
-  // The desktop mirror window presents from the game's own device
-  // (xr/desktop_mirror.h); the guest still sees only emulated WSI.
-  const auto& mirror = venture::xr::mirror_instance_extensions();
-  const bool mirror_capable = !mirror.empty() && std::ranges::all_of(mirror, [](std::string_view name) {
-    return std::ranges::any_of(native_instance_extensions(), [&](const auto& e) { return name == e.extensionName; });
-  });
-  if (mirror_capable)
-    for (const char* name : mirror)
-      if (std::ranges::find(names, std::string_view(name)) == names.end()) names.push_back(name);
   auto copy = *info;
   // Host diagnostics also work for Vulkan 1.0 guests. Checkpoints require
   // properties2 even when verbose tracing is off. Keep the
@@ -1087,7 +1175,6 @@ VkResult create_instance_impl(const VkInstanceCreateInfo* info, const VkAllocati
   if (!f) return VK_ERROR_INITIALIZATION_FAILED;
   auto r = f(&copy, alloc, out);
   if (r == VK_SUCCESS) {
-    if (mirror_capable) venture::xr::note_mirror_capable(*out);
     address_log_attach(*out);
     adopt_instance(*out, *info, alloc != nullptr);
     std::lock_guard lock(state_lock);
@@ -1251,6 +1338,39 @@ VkResult VKAPI_CALL enumerate_groups(VkInstance instance, std::uint32_t* count,
   *count = written;
   return written < groups.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
+// Whether the GPU reads a one-layer shading-rate view layered in a multiview
+// pass (rate_layer_probe.cpp), on a GPU without layered rate attachments. Once
+// per driver: a result in the probe cache stands until the driver changes.
+bool rates_read_next_layer(VkPhysicalDevice physical, VkDevice device, const VkDeviceCreateInfo& info) try {
+  auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+      raw_physical_proc(physical, "vkGetPhysicalDeviceProperties2"));
+  if (!get) return false;
+  VkPhysicalDeviceFragmentShadingRatePropertiesKHR rates{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+  VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &rates};
+  get(physical, &properties);
+  if (rates.layeredShadingRateAttachments) return false;
+  const auto& p = properties.properties;
+  const auto directory = gpu_probe_cache_directory();
+  const auto file = directory.empty() ? std::filesystem::path{}
+                                      : rate_layer_probe_file(directory, p.vendorID, p.deviceID, p.driverVersion);
+  auto probe = file.empty() ? RateLayerProbe::unavailable : cached_rate_layer_probe(file);
+  const bool cached = probe != RateLayerProbe::unavailable;
+  double milliseconds = 0;
+  if (!cached) {
+    probe = probe_rate_layers(physical, device, std::span(info.pQueueCreateInfos, info.queueCreateInfoCount),
+                              gfx::foveation::rate_texel_size(rates), &milliseconds);
+    if (!file.empty()) cache_rate_layer_probe(file, probe);
+  }
+  if (probe != RateLayerProbe::unavailable)
+    log::info("vulkan", "Shading-rate layer probe ({}): view 1 read {} on {}",
+              cached ? std::string("cached") : std::format("{:.1f} ms", milliseconds),
+              probe == RateLayerProbe::next_layer ? "the one-layer view's next layer" : "the view's own layer",
+              p.deviceName);
+  return probe == RateLayerProbe::next_layer;
+} catch (...) {
+  return false;
+}
 VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                             const VkAllocationCallbacks* alloc, VkDevice* out, bool xr) {
   if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1287,16 +1407,6 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
         return std::string_view(e.extensionName) == VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
       }) && unique_names.insert(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME).second)
     names.push_back(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-  // The desktop mirror's swapchain (xr/desktop_mirror.h), on a mirror-capable instance.
-  const char* mirror_swapchain = venture::xr::mirror_device_extension();
-  const bool mirror_capable = !venture::xr::mirror_instance_extensions().empty() &&
-      venture::xr::mirror_capable([&] {
-        std::lock_guard lock(state_lock);
-        const auto it = physicals.find(physical);
-        return it != physicals.end() ? static_cast<const void*>(it->second) : nullptr;
-      }()) &&
-      std::ranges::any_of(host_extensions, [&](const auto& e) { return std::string_view(e.extensionName) == mirror_swapchain; });
-  if (mirror_capable && unique_names.insert(mirror_swapchain).second) names.push_back(mirror_swapchain);
   copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   copy.ppEnabledExtensionNames = names.data();
   VkPhysicalDeviceFeatures features{};
@@ -1523,10 +1633,12 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
   VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
   PFN_vkGetPhysicalDeviceFeatures2 query_features{};
   std::uint32_t instance_version{};
+  VkInstance host_instance{};
   {
     std::lock_guard lock(state_lock);
     auto pi = physicals.find(physical);
-    auto ii = instances.find(pi != physicals.end() ? pi->second : gfx::gpu_device().instance);
+    host_instance = pi != physicals.end() ? pi->second : gfx::gpu_device().instance;
+    auto ii = instances.find(host_instance);
     instance_version = ii != instances.end() ? ii->second.version : gfx::gpu_device().api_version;
     const bool core = ii != instances.end() ? ii->second.version >= VK_API_VERSION_1_1
                                            : gfx::gpu_device().api_version >= VK_API_VERSION_1_1;
@@ -1564,14 +1676,39 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       if (query_properties) query_properties(physical, &properties);
       if (!indexing.robustBufferAccessUpdateAfterBind) supported.robustBufferAccess = VK_FALSE;
     }
-    enabled.robustBufferAccess |= supported.robustBufferAccess;
-    if (!base_features) copy.pEnabledFeatures = &features;
     auto has_extension = [&](const char* name) {
       return std::ranges::any_of(host_extensions, [&](const auto& e) { return std::string_view(e.extensionName) == name; });
     };
-    const bool has_robust2 = query_features && has_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     VkPhysicalDeviceProperties properties{};
     host<PFN_vkGetPhysicalDeviceProperties>(physical, "vkGetPhysicalDeviceProperties")(physical, &properties);
+    // A GPU whose out-of-bounds accesses are already bounded without any
+    // robustness feature (VK_EXT_pipeline_robustness defaults: Turnip on the
+    // Steam Frame's Adreno) only pays for the features: robustBufferAccess2
+    // adds bounds checks to its shaders. Venture adds what the GPU lacks.
+    bool default_buffers = false, default_images = false;
+    if (query_features && (has_extension(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME) ||
+                           (instance_version >= VK_API_VERSION_1_4 && properties.apiVersion >= VK_API_VERSION_1_4))) {
+      VkPhysicalDevicePipelineRobustnessPropertiesEXT defaults{
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT};
+      VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &defaults};
+      auto query_properties = host<PFN_vkGetPhysicalDeviceProperties2>(physical,
+          instance_version >= VK_API_VERSION_1_1 ? "vkGetPhysicalDeviceProperties2" : "vkGetPhysicalDeviceProperties2KHR");
+      if (query_properties) {
+        query_properties(physical, &properties2);
+        const auto bounded = [](VkPipelineRobustnessBufferBehaviorEXT b) {
+          return b == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT ||
+                 b == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+        };
+        default_buffers = bounded(defaults.defaultRobustnessStorageBuffers) &&
+                          bounded(defaults.defaultRobustnessUniformBuffers) &&
+                          bounded(defaults.defaultRobustnessVertexInputs);
+        default_images = defaults.defaultRobustnessImages == VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT ||
+                         defaults.defaultRobustnessImages == VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT;
+      }
+    }
+    if (!default_buffers) enabled.robustBufferAccess |= supported.robustBufferAccess;
+    if (!base_features) copy.pEnabledFeatures = &features;
+    const bool has_robust2 = query_features && has_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     const bool has_image = query_features && (has_extension(VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME) ||
         (instance_version >= VK_API_VERSION_1_3 && properties.apiVersion >= VK_API_VERSION_1_3));
     VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -1583,6 +1720,11 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
     };
     // robustBufferAccess2 requires robustBufferAccess (VUID-04000).
     robust2.robustBufferAccess2 &= enabled.robustBufferAccess;
+    if (default_buffers) robust2.robustBufferAccess2 = VK_FALSE;
+    if (default_images) {
+      robust2.robustImageAccess2 = VK_FALSE;
+      image_robust.robustImageAccess = VK_FALSE;
+    }
     if (has_robust2 && (robust2.robustBufferAccess2 || robust2.robustImageAccess2)) {
       if (requested_robust2) {
         requested_robust2->robustBufferAccess2 |= robust2.robustBufferAccess2;
@@ -1604,9 +1746,11 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       if (has_extension(VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME))
         add_extension(VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME);
     }
-    log::info("vulkan-robustness", "GPU bounds checks enabled buffer={} buffer2={} image={} image2={}",
+    log::info("vulkan-robustness", "GPU bounds checks enabled buffer={} buffer2={} image={} image2={}{}{}",
         bool(enabled.robustBufferAccess), bool(robust2.robustBufferAccess2),
-        bool(image_robust.robustImageAccess), bool(robust2.robustImageAccess2));
+        bool(image_robust.robustImageAccess), bool(robust2.robustImageAccess2),
+        default_buffers ? "; the GPU bounds buffer accesses without them" : "",
+        default_images ? "; the GPU bounds image accesses without them" : "");
   }
   // Unbound vertex bindings read zero, as on Quest. Without this, AMD's Windows
   // driver fetches a binding the guest never bound through a 0xdeadbeef-poisoned
@@ -1668,17 +1812,26 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
     address_report.pNext = const_cast<void*>(copy.pNext);
     copy.pNext = &address_report;
   }
-  const bool checkpoints = breadcrumbs_enabled() && std::ranges::any_of(host_extensions, [](const auto& e) {
+  // GPU fault breadcrumbs (fault_markers.cpp) wherever the driver offers them;
+  // the opt-in per-draw breadcrumbs use every marker extension there is.
+  auto fault_markers = fault_markers_for(host_extensions);
+  bool checkpoints = breadcrumbs_enabled() && std::ranges::any_of(host_extensions, [](const auto& e) {
     return std::string_view(e.extensionName) == VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
   });
-  if (checkpoints && unique_names.insert(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME).second)
-    names.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
   // Per-draw markers that need no barriers, wherever the driver offers them.
-  const bool buffer_marker = breadcrumbs_enabled() && std::ranges::any_of(host_extensions, [](const auto& e) {
+  bool buffer_marker = breadcrumbs_enabled() && std::ranges::any_of(host_extensions, [](const auto& e) {
     return std::string_view(e.extensionName) == VK_AMD_BUFFER_MARKER_EXTENSION_NAME;
   });
-  if (buffer_marker && unique_names.insert(VK_AMD_BUFFER_MARKER_EXTENSION_NAME).second)
-    names.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+  // Marker extensions Venture added, dropped again if the driver refuses them.
+  std::vector<const char*> marker_names;
+  for (const char* name : {checkpoints || fault_markers == FaultMarkers::checkpoints
+                               ? VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME : nullptr,
+                           buffer_marker || fault_markers == FaultMarkers::buffer_marker
+                               ? VK_AMD_BUFFER_MARKER_EXTENSION_NAME : nullptr})
+    if (name && unique_names.insert(name).second) {
+      names.push_back(name);
+      marker_names.push_back(name);
+    }
   // XR Surface swapchains import decoded video pictures from the media
   // decoder's device on this GPU (gfx/shared_image.h). Host-only; enabling it
   // changes nothing else.
@@ -1701,10 +1854,38 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
                 copy.pQueueCreateInfos[i].queueCount, copy.pQueueCreateInfos[i].flags);
     log::info("vulkan-device", "Host allocator {}", alloc != nullptr);
   }
-  // The desktop mirror presents on a queue of its own, which the guest never sees.
-  venture::xr::MirrorQueueRequest mirror_queue;
-  if (mirror_capable) mirror_queue.add(families, copy);
-  auto r = f(physical, &copy, alloc, out);
+  // Global queue priority (gfx/queue_priority.h).
+  gfx::QueuePriority priority;
+  if (gfx::apply_queue_priority(copy, host_extensions, priority) &&
+      unique_names.insert(priority.extension).second) {
+    names.push_back(priority.extension);
+    copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
+    copy.ppEnabledExtensionNames = names.data();
+  }
+  // Foveated rendering's shading-rate attachments (gfx/foveation_vulkan.h).
+  gfx::foveation::DeviceAdditions foveated;
+  gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
+  auto r = f(physical, &foveated.info, alloc, out);
+  if (priority.applied && r != VK_SUCCESS) {
+    log::warn("vulkan-device", "Queue priority {}: vkCreateDevice returned {}; creating the device without it",
+              gfx::queue_priority_name(priority.level), int(r));
+    gfx::drop_queue_priority(copy, names, priority);
+    gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
+    r = f(physical, &foveated.info, alloc, out);
+  } else if (priority.applied && r == VK_SUCCESS)
+    log::info("vulkan-device", "Queue priority {} granted ({})", gfx::queue_priority_name(priority.level),
+              priority.extension);
+  if ((r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT) && !marker_names.empty()) {
+    // Diagnostics never cost the game its device.
+    log::warn("vulkan", "vkCreateDevice returned {} with GPU breadcrumb extensions; creating it without them", int(r));
+    std::erase_if(names, [&](const char* n) { return std::ranges::find(marker_names, n) != marker_names.end(); });
+    copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
+    copy.ppEnabledExtensionNames = names.data();
+    fault_markers = FaultMarkers::none;
+    checkpoints = buffer_marker = false;
+    gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
+    r = f(physical, &foveated.info, alloc, out);
+  }
   if (trace) log::info("vulkan-device", "Host vkCreateDevice returned {}", int(r));
   if (r != VK_SUCCESS) {
     guest_device_create_failure.store(int(r), std::memory_order_relaxed);
@@ -1715,10 +1896,6 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       log::error("vulkan", "Requested device feature structure: {}", int(next->sType));
   }
   if (r == VK_SUCCESS) {
-    if (mirror_capable) {
-      venture::xr::note_mirror_capable(*out);
-      mirror_queue.created(*out);
-    }
     try {
       adopt_device(physical, *out, *info, alloc != nullptr, shared_queues);
       choose_sampled_input_reads(physical, *out, *info, gpu_probe_cache_directory());
@@ -1775,10 +1952,28 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
     auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(loader()(device_instance(*out), "vkGetDeviceProcAddr"));
     gfx::register_pipeline_device(*out, gdpa, feedback, profile::PipelineSource::guest,
                                   gfx::async_pipeline_extensions_allowed(unique_names));
+    // Density-map eye passes keep their maps, which Venture fills, and every
+    // other pass takes a shading-rate attachment. Where shading-rate
+    // attachments are enabled too, the maps are kept only when Venture writes
+    // them from the CPU (host image copies): a driver may read a density map on
+    // the CPU while it records the pass (Turnip does), so a map rewritten on
+    // the GPU each frame was read mid-copy. A device foveating with density
+    // maps (a tiler's, foveated.density) has density maps whether or not the
+    // game asked for them, and no shading-rate attachments to probe.
+    gfx::foveation::register_device(*out, physical, loader(), device_instance(*out), gdpa, foveated.added,
+                                    (device_density_maps_enabled(*out) || foveated.density) &&
+                                        (!foveated.added || foveated.host_copy),
+                                    foveated.host_copy,
+                                    foveated.added && !foveated.density && rates_read_next_layer(physical, *out, *info),
+                                    foveated.density);
+    gfx::multiview_resolve::register_device(*out, physical, loader(), device_instance(*out), gdpa,
+                                            std::span(info->pQueueCreateInfos, info->queueCreateInfoCount));
+    invalidate_layer_procedures();
     if (trace) log::info("vulkan-device", "Guest device queue configured");
     prepare_texture_device(*out);
     if (trace) log::info("vulkan-device", "Guest device textures prepared");
     if (breadcrumbs_enabled()) prepare_breadcrumb_device(*out, checkpoints, buffer_marker);
+    prepare_fault_markers(*out, fault_markers);
     log::info("vulkan", "Guest device: {} (vendor=0x{:04x}, device=0x{:04x})",
               properties.deviceName, properties.vendorID, properties.deviceID);
   }
@@ -1800,11 +1995,15 @@ void release_device_resources(VkDevice device) {
   release_timing_device(device);
   release_texture_device(device);
   release_breadcrumb_device(device);
+  release_fault_markers(device);
   gfx::release_pipeline_device(device);
+  gfx::foveation::release_device(device);
+  gfx::multiview_resolve::release_device(device);
   release_sync_fd_device(device);
   release_hardware_buffer_device(device);
   release_external_device(device);
   release_wsi_device(device);
+  release_window_exports(device);
   release_deferred_free_device(device);
   release_descriptor_fill_device(device);
   forget_queue_facades(device);
@@ -1873,14 +2072,47 @@ void VKAPI_CALL get_queue2(VkDevice device, const VkDeviceQueueInfo2* guest, VkQ
   if (out && *out && !info->flags) timing_queue(device, *out, info->queueFamilyIndex);
   if (out && *out) gfx::register_queue(device, *out);
 }
+// The stall finder's record of a guest submission: held by the deferred
+// dispatcher (a facade queue), given to the driver by it (its native queue),
+// or straight from the game. Names the submission for the driver call's event.
+struct NoteGuestSubmission {
+  GuestSubmission previous = guest_submission;
+  NoteGuestSubmission(VkQueue queue, VkFence fence) {
+    const auto f = sync_trace::handle(fence), q = sync_trace::handle(queue);
+    guest_submission = {f, facade_backend(queue) ? stall_watch::native_submit(q, f) : stall_watch::guest_submit(q, f, false)};
+  }
+  ~NoteGuestSubmission() { guest_submission = previous; }
+};
+// Set while a deferred queue dispatcher issues facade work to its native queue
+// through queue_submit/queue_submit2: that is not the game's own call.
+static thread_local bool facade_dispatch = false;
+static VkResult VKAPI_CALL dispatch_submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+  facade_dispatch = true;
+  const auto result = queue_submit(queue, count, submits, fence);
+  facade_dispatch = false;
+  return result;
+}
+static VkResult VKAPI_CALL dispatch_submit2(VkQueue queue, std::uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
+  facade_dispatch = true;
+  const auto result = queue_submit2(queue, count, submits, fence);
+  facade_dispatch = false;
+  return result;
+}
 VkResult VKAPI_CALL queue_submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+  if (!facade_dispatch) guest_submitting_layouts(count, submits);
+  // The dispatcher's issue of facade work was filtered when the game submitted
+  // it; filtering again would see that signal as a repeat and drop it.
   BinarySignalStorage filtered;
-  submits = filter_binary_signals(queue, count, submits, filtered);
-  if (auto facade = queue_facade(queue))
+  if (!facade_dispatch) submits = filter_binary_signals(queue, count, submits, filtered);
+  if (auto facade = queue_facade(queue)) {
+    stall_watch::guest_submit(sync_trace::handle(queue), sync_trace::handle(fence), true);
     return facade->deferred->submit(facade->deferred_index, count, submits, fence);
+  }
+  NoteGuestSubmission noted(queue, fence);
   // Facade work is noted when the dispatcher submits it here to its native
   // queue, in that queue's execution order.
   note_breadcrumb_submits(queue, count, submits);
+  fault_markers_submit(queue, count, submits);
   deferred_free_submitting(queue);
   auto r = texture_submit(queue, count, submits, fence, host<PFN_vkQueueSubmit>(queue, "vkQueueSubmit"));
   if (r == VK_SUCCESS) sync_fd_submitted(queue, count, submits);
@@ -1888,11 +2120,18 @@ VkResult VKAPI_CALL queue_submit(VkQueue queue, std::uint32_t count, const VkSub
   return r;
 }
 VkResult VKAPI_CALL queue_submit2(VkQueue queue, std::uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
+  if (!facade_dispatch) guest_submitting_layouts(count, submits);
+  // The dispatcher's issue of facade work was filtered when the game submitted
+  // it; filtering again would see that signal as a repeat and drop it.
   BinarySignalStorage filtered;
-  submits = filter_binary_signals(queue, count, submits, filtered);
-  if (auto facade = queue_facade(queue))
+  if (!facade_dispatch) submits = filter_binary_signals(queue, count, submits, filtered);
+  if (auto facade = queue_facade(queue)) {
+    stall_watch::guest_submit(sync_trace::handle(queue), sync_trace::handle(fence), true);
     return facade->deferred->submit2(facade->deferred_index, count, submits, fence);
+  }
+  NoteGuestSubmission noted(queue, fence);
   note_breadcrumb_submits(queue, count, submits);
+  fault_markers_submit(queue, count, submits);
   auto fn = host<PFN_vkQueueSubmit2>(queue, "vkQueueSubmit2");
   if (!fn) fn = host<PFN_vkQueueSubmit2>(queue, "vkQueueSubmit2KHR");
   if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -2049,6 +2288,7 @@ void VKAPI_CALL free_commands(VkDevice device, VkCommandPool pool, std::uint32_t
   for (std::uint32_t i = 0; i < count; ++i) {
     release_texture_commands(device, cmds[i]);
     release_render_commands(cmds[i]);
+    fault_markers_free(cmds[i]);
   }
   std::lock_guard lock(state_lock);
   for (std::uint32_t i = 0; i < count; ++i) {
@@ -2105,6 +2345,7 @@ void VKAPI_CALL destroy_pool(VkDevice device, VkCommandPool pool, const VkAlloca
   for (auto command : removed) {
     release_texture_commands(device, command);
     release_render_commands(command);
+    fault_markers_free(command);
   }
   trim_texture_pool(device, pool);
 }
@@ -2341,6 +2582,11 @@ constexpr std::pair<Layer, PFN_vkVoidFunction (*)(std::string_view)> layer_chain
     {Layer::pipeline, gfx::pipeline_proc},
     {Layer::deferred_free, deferred_free_proc},
     {Layer::descriptor_fill, descriptor_fill_proc},
+    // Explicit resolves of multiview passes on drivers that resolve only view 0.
+    {Layer::multiview_resolve, gfx::multiview_resolve::proc},
+    // Lowest: adds foveation's attachment to the host's render passes, after
+    // every layer above has translated them, and calls the driver.
+    {Layer::foveation, gfx::foveation::proc},
 };
 // Layer functions that run in the JIT: host bookkeeping under a short lock
 // (never across a GPU wait) around the next call, no guest callbacks, no
@@ -2645,7 +2891,7 @@ void install_queue_facades(VkDevice device, const VkDeviceCreateInfo& info,
     return VK_ERROR_FEATURE_NOT_PRESENT;
   };
   auto dispatcher = std::make_shared<DeferredQueueSubmissions>(device, std::move(bindings),
-      queue_submit, counter, queue_submit2);
+      dispatch_submit, counter, dispatch_submit2);
   for (auto& facade : facades) facade->deferred = dispatcher;
   {
     std::lock_guard lock(state_lock);
@@ -2852,6 +3098,15 @@ VkCommandPool command_pool(VkCommandBuffer command) {
   if (it == command_pools.end()) throw std::runtime_error("untracked Vulkan command buffer");
   return it->second;
 }
+bool with_live_physical(VkPhysicalDevice physical, const std::function<void()>& use) {
+  std::lock_guard lock(state_lock);
+  for (const auto& [device, record] : devices)
+    if (record.physical == physical) {
+      use();
+      return true;
+    }
+  return false;
+}
 VkPhysicalDevice device_physical(VkDevice device) {
   std::lock_guard lock(state_lock);
   auto it = devices.find(device);
@@ -2887,12 +3142,15 @@ std::uint32_t command_null_vertex_bindings(VkCommandBuffer command) {
   auto bindings = pool_null_vertex_bindings.find(it->second);
   return bindings == pool_null_vertex_bindings.end() ? 0 : bindings->second;
 }
-bool command_supports_compute(VkCommandBuffer command) {
+VkQueueFlags command_queue_flags(VkCommandBuffer command) {
   std::lock_guard lock(state_lock);
   auto it = command_pools.find(command);
-  if (it == command_pools.end()) return false;
+  if (it == command_pools.end()) return 0;
   auto flags = pool_flags.find(it->second);
-  return flags != pool_flags.end() && (flags->second & VK_QUEUE_COMPUTE_BIT);
+  return flags != pool_flags.end() ? flags->second : 0;
+}
+bool command_supports_compute(VkCommandBuffer command) {
+  return command_queue_flags(command) & VK_QUEUE_COMPUTE_BIT;
 }
 
 // XR invokes host ABI functions. Unlike generated guest handlers, these need
@@ -2947,6 +3205,16 @@ XrResolverScope::XrResolverScope(GuestAddr resolver) : previous_(current_), reso
   current_ = this;
 }
 XrResolverScope::~XrResolverScope() { current_ = previous_; }
+const VkAllocationCallbacks* XrResolverScope::allocator(const VkAllocationCallbacks* guest) {
+  guest_allocator_ = guest;
+  try {
+    host_allocator_ = translate_allocator(guest);
+  } catch (const std::exception& e) {
+    log::warn("vulkan", "The game's XR Vulkan allocator is unusable ({}); the runtime allocates for itself", e.what());
+    host_allocator_ = nullptr;
+  }
+  return host_allocator_;
+}
 bool XrResolverScope::active() { return current_ != nullptr; }
 PFN_vkVoidFunction VKAPI_CALL XrResolverScope::proc(VkInstance instance, const char* name) {
   if (!name) return nullptr;
@@ -2977,7 +3245,7 @@ VkResult VKAPI_CALL XrResolverScope::create_instance_callback(const VkInstanceCr
   if (!current_ || !current_->instance_create_) return VK_ERROR_INITIALIZATION_FAILED;
   try {
     return static_cast<VkResult>(GuestThread::adopt_current().call(
-        current_->instance_create_, {h2g(info), h2g(alloc), h2g(out)}));
+        current_->instance_create_, {h2g(info), h2g(current_->guest_allocator(alloc)), h2g(out)}));
   } catch (const std::exception& e) {
     log::error("vulkan", "XR guest vkCreateInstance callback failed: {}", e.what());
     return VK_ERROR_INITIALIZATION_FAILED;
@@ -2989,7 +3257,7 @@ VkResult VKAPI_CALL XrResolverScope::create_device_callback(VkPhysicalDevice phy
   ++current_->device_calls_;
   try {
     return static_cast<VkResult>(GuestThread::adopt_current().call(
-        current_->device_create_, {h2g(physical), h2g(info), h2g(alloc), h2g(out)}));
+        current_->device_create_, {h2g(physical), h2g(info), h2g(current_->guest_allocator(alloc)), h2g(out)}));
   } catch (const std::exception& e) {
     log::error("vulkan", "XR guest vkCreateDevice callback failed: {}", e.what());
     return VK_ERROR_INITIALIZATION_FAILED;
@@ -3002,12 +3270,65 @@ void end_app_after_device_loss() {
   // Embedded fixtures keep exception control of their simulated losses.
   auto* thread = GuestThread::current();
   if (!thread || os_quit::requested() || !terminal_guest_process_exit()) return;
+  // Injected capture and overlay tools are a known cause; the launcher names them.
+  injected_modules::log_loaded(true);
   log::error("vulkan-fault", "Native Vulkan device lost on guest tid {}; ending the app as a fatal error", thread->tid());
   record_guest_process_failure(1);
   exit_guest_process(1);
 }
+stall_finder::GpuEvidence stall_evidence() {
+  stall_finder::GpuEvidence e;
+  e.summary = live_fault_markers(e.lines);
+  std::vector<std::pair<VkQueue, std::shared_ptr<QueueFacade>>> facades;
+  {
+    std::unique_lock lock(state_lock, std::try_to_lock);
+    if (!lock.owns_lock()) e.lines.push_back("Vulkan state lock busy: Venture's queue dispatcher not read");
+    else for (const auto& [queue, facade] : queue_facades) facades.emplace_back(queue, facade);
+  }
+  for (const auto& [queue, facade] : facades) {
+    if (!facade->deferred) continue;
+    const auto held = facade->deferred->try_pending(facade->deferred_index);
+    if (!held) e.lines.push_back(std::format("queue {:#x}: Venture's queue dispatcher busy (a thread is inside it)",
+                                             sync_trace::handle(queue)));
+    else if (*held)
+      e.lines.push_back(std::format("queue {:#x}: Venture's queue dispatcher holds {} submissions until the "
+                                    "semaphores they wait for are signalled", sync_trace::handle(queue), *held));
+  }
+  for (const auto& [queue, owner] : gfx::held_queue_locks()) e.held_queue_locks.emplace_back(sync_trace::handle(queue), owner);
+  return e;
+}
 static std::atomic<bool> quit_device_lost{false};
 bool os_quit_device_lost() { return quit_device_lost.load(); }
+namespace {
+// One thread, started early, that runs the quit's bounded wait (see vulkan.h).
+struct OsQuitWorker {
+  std::mutex mutex;
+  std::condition_variable ready;
+  std::function<void()> job;
+  bool started = false, taken = false;
+};
+OsQuitWorker& os_quit_worker() {
+  static auto* worker = new OsQuitWorker;  // a detached thread may outlive exit
+  return *worker;
+}
+}  // namespace
+void prestart_os_quit_worker() {
+  auto& w = os_quit_worker();
+  std::lock_guard lock(w.mutex);
+  if (w.started) return;
+  try {
+    std::thread([&w] {
+      std::unique_lock lock(w.mutex);
+      w.ready.wait(lock, [&] { return bool(w.job); });
+      auto job = std::move(w.job);
+      lock.unlock();
+      job();
+    }).detach();
+    w.started = true;
+  } catch (const std::system_error& error) {
+    log::warn("launch", "OS quit Vulkan worker not started early: {}", error.what());
+  }
+}
 bool wait_devices_for_os_quit(std::chrono::milliseconds bound) {
   // Guest execution must already be stopped. Snapshot the dispatch pointers;
   // never retain the registry lock while acquiring queue locks or in a driver.
@@ -3061,13 +3382,28 @@ bool wait_devices_for_os_quit(std::chrono::milliseconds bound) {
     return true;
   });
   auto complete = task->get_future();
-  std::thread worker([task] { (*task)(); });
+  std::thread worker;
+  {
+    auto& w = os_quit_worker();
+    std::unique_lock lock(w.mutex);
+    if (w.started && !w.taken) {
+      w.taken = true;
+      w.job = [task] { (*task)(); };
+      lock.unlock();
+      w.ready.notify_one();
+    } else {
+      lock.unlock();
+      worker = std::thread([task] { (*task)(); });
+    }
+  }
   if (complete.wait_for(bound) != std::future_status::ready) {
-    worker.detach();
+    if (worker.joinable()) worker.detach();
     log::error("launch", "OS quit Vulkan queue/device idle timed out after {} ms (P1)", bound.count());
+    for (const auto& [queue, owner] : gfx::held_queue_locks())
+      log::error("launch", "OS quit Vulkan queue={} lock still held by thread {}", sync_trace::handle(queue), owner);
     return false;
   }
-  worker.join();
+  if (worker.joinable()) worker.join();
   try { return complete.get(); }
   catch (const std::exception& error) {
     log::error("launch", "OS quit Vulkan idle exception: {}", error.what());

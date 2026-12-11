@@ -341,6 +341,27 @@ TEST_CASE("A32 pthread wire sizes, static types and live owner indices") {
   CHECK(call("pthread_rwlock_unlock", {p}) == 0);
   CHECK(words[10] == 0xdeadbeef);
 }
+TEST_CASE("A32 pthread_create with an explicit real-time policy starts the thread as 32-bit bionic does") {
+  // FMOD (Unity 5 games such as CubeyTube) starts its mixer with SCHED_FIFO; 32-bit bionic only warns.
+  test::LowMemory32 memory, code(false, true);
+  // ARM: ldr r1,[r0]; add r1,r1,#1; str r1,[r0]; mov r0,#0; bx lr.
+  const std::uint32_t body[]{0xe5901000, 0xe2811001, 0xe5801000, 0xe3a00000, 0xe12fff1e};
+  std::memcpy(code.at<void>(), body, sizeof(body));
+  auto p = h2g32(memory.at<void>());
+  auto* words = memory.at<std::uint32_t>();
+  const auto attr = p, handle = p + 64, param = p + 96, counter = p + 128;
+  words[32] = 0;
+  REQUIRE(call("pthread_attr_init", {attr}) == 0);
+  REQUIRE(call("pthread_attr_setinheritsched", {attr, 0}) == 0);
+  REQUIRE(call("pthread_attr_setschedpolicy", {attr, 1}) == 0);
+  words[24] = 94;
+  REQUIRE(call("pthread_attr_setschedparam", {attr, param}) == 0);
+  REQUIRE(call("pthread_create", {handle, attr, std::uint32_t(code.address), counter}) == 0);
+  CHECK(call("pthread_join", {words[16], 0}) == 0);
+  CHECK(words[32] == 1);
+  REQUIRE(call("pthread_attr_setschedpolicy", {attr, 0}) == 0);
+  CHECK(call("pthread_create", {handle, attr, std::uint32_t(code.address), counter}) == err::kEINVAL);
+}
 TEST_CASE("A32 LP32-only relative condition waits time out and reacquire the mutex") {
   test::LowMemory32 memory;
   auto base = h2g32(memory.at<void>());
@@ -452,6 +473,7 @@ TEST_CASE("A32 libc process, numeric, inet, syslog and mremap adapters keep ARM 
   // struct rusage: two 32-bit timevals and 14 longs, 72 bytes.
   CHECK(call("getrusage", {0, p}) == 0);
   CHECK(words[1] < 1000000); CHECK(words[2] == 0); CHECK(words[17] == 0); CHECK(words[18] == 0xa5a5a5a5);
+  CHECK(call("getdtablesize", {}) == 32768);  // RLIMIT_NOFILE's soft limit (CubeyTube)
   std::strcpy(memory.at<char>(256), "inet");
   const auto group = call("getgrnam", {p + 256});
   REQUIRE(group != 0);
@@ -512,6 +534,12 @@ TEST_CASE("A32 libc process, numeric, inet, syslog and mremap adapters keep ARM 
   const auto text = call("inet_ntoa", {0x04030201});
   REQUIRE(text != 0);
   CHECK(std::strcmp(g2h<char>(text), "1.2.3.4") == 0);
+  // bionic has no /etc/protocols or /etc/networks: these fail, never the ABI trap.
+  std::strcpy(memory.at<char>(768), "tcp");
+  CHECK(call("getprotobyname", {p + 768}) == 0);
+  CHECK(call("getprotobynumber", {6}) == 0);
+  CHECK(call("getnetbyname", {p + 768}) == 0);
+  CHECK(call("getnetbyaddr", {0x7f000000, 2}) == 0);
   CHECK(call("setlogmask", {0}) == 255);
   std::strcpy(memory.at<char>(832), "venture");
   std::strcpy(memory.at<char>(848), "a32 syslog %d %s");

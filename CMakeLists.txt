@@ -6,20 +6,47 @@ if(POLICY CMP0168)
   endif()
   cmake_policy(SET CMP0168 "${CMAKE_POLICY_DEFAULT_CMP0168}")
 endif()
-project(Venture VERSION 0.2.5.1 LANGUAGES C CXX)
+project(Venture VERSION 0.3.0 LANGUAGES C CXX)
+# A pre-release label ("alpha.1" makes 0.3.0-alpha.1). It shows in the launcher and
+# its update check; packages keep the plain numbers, which their formats need.
+set(VENTURE_VERSION_SUFFIX "rc.1")
+if(VENTURE_VERSION_SUFFIX)
+  set(VENTURE_VERSION_FULL "${PROJECT_VERSION}-${VENTURE_VERSION_SUFFIX}")
+else()
+  set(VENTURE_VERSION_FULL "${PROJECT_VERSION}")
+endif()
 # All owned generators share this interpreter and its imported target.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 option(VENTURE_BUILD_LAUNCHER "Build the native launcher" ON)
 option(VENTURE_BUILD_RUNTIME "Build the game runtime" ON)
 option(VENTURE_BUILD_TESTS "Build tests" ON)
+# The diagnostic build: the session capture (src/runtime/core/capture.h) on by default.
+option(VENTURE_DIAG_BUILD "Build the diagnostic build" OFF)
+if(VENTURE_DIAG_BUILD)
+  add_compile_definitions(VENTURE_DIAG_BUILD=1)
+endif()
+# The sign-in diagnostic build: sign_in_diag.h's logging and self-tests on.
+option(VENTURE_SIGN_IN_DIAG_BUILD "Build the sign-in diagnostic build" OFF)
+if(VENTURE_SIGN_IN_DIAG_BUILD)
+  add_compile_definitions(VENTURE_SIGN_IN_DIAG_BUILD=1)
+endif()
 option(VENTURE_INSTALLED_GAME_TESTS "Register optional tests that scan installed games" OFF)
 option(VENTURE_BUILD_ANGLE_SMOKE "Build the native ANGLE Vulkan callback/render smoke test" OFF)
+# Android only: just the libraries installed games get (src/android_game), for
+# the APK's 32-bit (armeabi-v7a) sub-build.
+option(VENTURE_ANDROID_GAME_LIBRARIES "Build only the Android game libraries" OFF)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# No source here (or in a dependency) is a C++20 module. With C++23 and CMake 3.28+,
+# Ninja would otherwise run clang-scan-deps on every C++ source and collate the
+# results per target (*.ddi -> CXX.dd) before compiling: ~730 CPU-seconds in a fresh
+# Windows tree, and one empty .ddi stopped the whole target ("Syntax error: value,
+# object or array expected"). Set before any target, dependencies included.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
@@ -37,6 +64,23 @@ else()
   check_pie_supported(LANGUAGES C CXX)
 endif()
 
+# Smaller binaries at no cost to speed: each function and object in its own
+# section, unreferenced ones dropped at link time, and identical functions whose
+# address is never taken folded into one (safe ICF keeps address identity).
+# Set before dependency targets so they get it as well.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections>" "$<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>")
+  include(CheckLinkerFlag)
+  check_linker_flag(CXX "-Wl,--gc-sections" VENTURE_LINK_GC_SECTIONS)
+  if(VENTURE_LINK_GC_SECTIONS)
+    add_link_options("-Wl,--gc-sections")
+  endif()
+  check_linker_flag(CXX "-Wl,--icf=safe" VENTURE_LINK_ICF_SAFE)
+  if(VENTURE_LINK_ICF_SAFE)
+    add_link_options("-Wl,--icf=safe")
+  endif()
+endif()
+
 # Keep compiler-generated file names relocatable, including linked dependencies.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,ASM>:-ffile-prefix-map=${PROJECT_SOURCE_DIR}=.>"
@@ -51,7 +95,7 @@ include(cmake/ProbeCache.cmake)
 include(cmake/Dependencies.cmake)
 
 add_subdirectory(src/common)
-if(VENTURE_BUILD_RUNTIME OR VENTURE_BUILD_TESTS)
+if(VENTURE_BUILD_RUNTIME OR VENTURE_BUILD_TESTS OR VENTURE_BUILD_LAUNCHER OR VENTURE_ANDROID_GAME_LIBRARIES)
   add_subdirectory(src/runtime/hle/ovrplatform)
 endif()
 if(VENTURE_BUILD_RUNTIME)
@@ -59,6 +103,19 @@ if(VENTURE_BUILD_RUNTIME)
 endif()
 if(VENTURE_BUILD_LAUNCHER)
   add_subdirectory(src/launcher)
+endif()
+# The Quest compatibility OpenXR layer: shipped in the Android APK, built on
+# desktop hosts for its tests against the mock runtime.
+if(ANDROID OR (VENTURE_BUILD_TESTS AND VENTURE_BUILD_RUNTIME))
+  add_subdirectory(src/quest_layer)
+endif()
+# The one Venture APK for Android headsets: the launcher plus the pieces
+# installed games get (docs/design/native-headsets.md, section 5).
+if(ANDROID AND (VENTURE_BUILD_LAUNCHER OR VENTURE_ANDROID_GAME_LIBRARIES))
+  add_subdirectory(src/android_game)
+endif()
+if(ANDROID AND VENTURE_BUILD_LAUNCHER)
+  add_subdirectory(src/android_app)
 endif()
 if(VENTURE_BUILD_TESTS)
   enable_testing()

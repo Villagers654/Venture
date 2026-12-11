@@ -3,6 +3,7 @@
 #include "core/address_space.h"
 #include "core/guest_storage.h"
 #include "core/linker.h"
+#include "core/elf.h"
 #include "common/log.h"
 #include "core/process.h"
 #include "core/thread.h"
@@ -282,7 +283,9 @@ struct Il2Cpp::Impl {
     }
     if (op == "method_map") {
       // Diagnostic: the code address of every method with compiled code, to
-      // name sampled guest return addresses (MethodInfo starts with it).
+      // name sampled guest return addresses (MethodInfo starts with it), and
+      // the library's load bias, which "[hot]" offsets are relative to
+      // (tools/hot_spots.py).
       Json out = Json::array(); GuestStorage iter; iter.resize(width);
       for (auto image : images()) {
         auto count = call("image_get_class_count", {image}); if (count > 200000) throw std::runtime_error("type count exceeds limit");
@@ -296,7 +299,9 @@ struct Il2Cpp::Impl {
           }
         }
       }
-      return out;
+      const auto* image = dynamic_cast<const elf::Image*>(library);
+      return {{"library", image ? image->soname() : std::string()}, {"base", image ? image->load_bias : 0},
+              {"methods", std::move(out)}};
     }
     if (op == "fields") {
       Json out = Json::array(); GuestStorage iter; iter.resize(width); put_pointer(iter.address(), 0); auto c = klass(command);

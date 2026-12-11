@@ -10,7 +10,10 @@
 
 namespace venture::launcher::sign_in_link {
 // Makes this program the oculus:// handler until restore(); false when the
-// system has no place for one (the Flatpak sandbox, or no xdg-mime).
+// system has no place for one (no xdg-mime). In the Flatpak the package's own
+// desktop entry (org.venture_emu.Venture.SignIn.desktop, exported to the host)
+// is the handler, and it runs `venture --sign-in-callback <address>` with the
+// sandbox's data folder; true when the package has it.
 bool take_over(const fs::path &data);
 // Puts back the handler there was before take_over().
 void restore(const fs::path &data);

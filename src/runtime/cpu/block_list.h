@@ -33,6 +33,7 @@ class JitBlockList {
     return queued_.size() - queued_next_ + (loading_ && loading_->ready.load(std::memory_order_acquire) ? loading_->descriptors.size() : 0);
   }
   // A copy for the background writer, only after new records: 5 s after a burst, else every 30 s.
+  bool has_unsaved() const noexcept { return !file_.empty() && recorded_ != snapshotted_; }
   bool snapshot_due(std::int64_t now_ns) const noexcept;
   JitBlockList snapshot(std::int64_t now_ns);
   // Merges and writes now, under the directory's cross-process lock.

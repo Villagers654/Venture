@@ -29,6 +29,8 @@ public class Notification implements Parcelable, Cloneable {
   public int audioStreamType = STREAM_DEFAULT, ledARGB, ledOnMS, ledOffMS;
   public Action[] actions;
   public Notification publicVersion;
+  // Custom layouts (NotificationCompat writes them); there is no shade to inflate them in.
+  public android.widget.RemoteViews contentView, bigContentView, headsUpContentView;
   private String channelId, category, group, sortKey, shortcutId;
   private Icon smallIcon, largeIcon;
   private int badgeIcon, groupAlertBehavior, foregroundServiceBehavior;
@@ -124,6 +126,12 @@ public class Notification implements Parcelable, Cloneable {
       }
       public Builder addExtras(Bundle extras) { if (extras != null) this.extras.putAll(extras); return this; }
       public Bundle getExtras() { return extras; }
+      private final java.util.List<RemoteInput> remoteInputs = new java.util.ArrayList<>();
+      public Builder addRemoteInput(RemoteInput input) {
+        if (input == null) throw new NullPointerException("remoteInput must not be null");
+        remoteInputs.add(input);
+        return this;
+      }
       public Builder setAllowGeneratedReplies(boolean allow) { allowGeneratedReplies = allow; return this; }
       public Builder setSemanticAction(int action) { semanticAction = action; return this; }
       public Builder setContextual(boolean contextual) { this.contextual = contextual; return this; }
@@ -135,6 +143,46 @@ public class Notification implements Parcelable, Cloneable {
       }
     }
   }
+  /** How a notification shows as a bubble; there are no bubbles here, so it is only kept. */
+  public static final class BubbleMetadata {
+    private final PendingIntent intent, deleteIntent;
+    private final Icon icon;
+    private final String shortcutId;
+    private final int height, flags;
+    private BubbleMetadata(PendingIntent intent, PendingIntent deleteIntent, Icon icon, String shortcutId, int height,
+        int flags) {
+      this.intent = intent;
+      this.deleteIntent = deleteIntent;
+      this.icon = icon;
+      this.shortcutId = shortcutId;
+      this.height = height;
+      this.flags = flags;
+    }
+    public PendingIntent getIntent() { return intent; }
+    public PendingIntent getDeleteIntent() { return deleteIntent; }
+    public Icon getIcon() { return icon; }
+    public String getShortcutId() { return shortcutId; }
+    public int getDesiredHeight() { return height; }
+    public boolean getAutoExpandBubble() { return (flags & 1) != 0; }
+    public boolean isNotificationSuppressed() { return (flags & 2) != 0; }
+    public static final class Builder {
+      private PendingIntent intent, deleteIntent;
+      private Icon icon;
+      private String shortcutId;
+      private int height, flags;
+      public Builder(String shortcutId) { this.shortcutId = shortcutId; }
+      public Builder(PendingIntent intent, Icon icon) { this.intent = intent; this.icon = icon; }
+      public Builder setDesiredHeight(int height) { this.height = height; return this; }
+      public Builder setDeleteIntent(PendingIntent intent) { deleteIntent = intent; return this; }
+      public Builder setAutoExpandBubble(boolean expand) { flags = expand ? flags | 1 : flags & ~1; return this; }
+      public Builder setSuppressNotification(boolean suppress) { flags = suppress ? flags | 2 : flags & ~2; return this; }
+      public BubbleMetadata build() { return new BubbleMetadata(intent, deleteIntent, icon, shortcutId, height, flags); }
+    }
+  }
+  private BubbleMetadata bubbleMetadata;
+  private android.content.LocusId locusId;
+  public BubbleMetadata getBubbleMetadata() { return bubbleMetadata; }
+  public android.content.LocusId getLocusId() { return locusId; }
   public abstract static class Style {
     protected Builder mBuilder;
     protected CharSequence bigContentTitle, summaryText;
@@ -163,6 +211,15 @@ public class Notification implements Parcelable, Cloneable {
     public Builder(Context context) {}
     public Builder(Context context, String channelId) { value.channelId = channelId; }
     public Builder setWhen(long when) { value.when = when; return this; }
+    @Deprecated public Builder setContent(android.widget.RemoteViews views) { value.contentView = views; return this; }
+    public Builder setCustomContentView(android.widget.RemoteViews views) { value.contentView = views; return this; }
+    public Builder setCustomBigContentView(android.widget.RemoteViews views) { value.bigContentView = views; return this; }
+    public Builder setCustomHeadsUpContentView(android.widget.RemoteViews views) {
+      value.headsUpContentView = views;
+      return this;
+    }
+    public Builder setBubbleMetadata(BubbleMetadata data) { value.bubbleMetadata = data; return this; }
+    public Builder setLocusId(android.content.LocusId locusId) { value.locusId = locusId; return this; }
     public Builder setShowWhen(boolean show) { value.extras.putBoolean("android.showWhen", show); return this; }
     public Builder setSmallIcon(int icon) { value.icon = icon; return this; }
     public Builder setSmallIcon(int icon, int level) { value.icon = icon; value.iconLevel = level; return this; }
@@ -181,6 +238,7 @@ public class Notification implements Parcelable, Cloneable {
     public Builder setContentInfo(CharSequence text) { value.extras.putCharSequence("android.infoText", text); return this; }
     public Builder setSettingsText(CharSequence text) { value.settingsText = text; return this; }
     public Builder setTicker(CharSequence text) { value.tickerText = text; return this; }
+    @Deprecated public Builder setTicker(CharSequence text, android.widget.RemoteViews views) { return setTicker(text); }
     public Builder setContentIntent(PendingIntent intent) { value.contentIntent = intent; return this; }
     public Builder setDeleteIntent(PendingIntent intent) { value.deleteIntent = intent; return this; }
     public Builder setFullScreenIntent(PendingIntent intent, boolean highPriority) {

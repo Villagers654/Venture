@@ -1,5 +1,10 @@
+#include <atomic>
+#include <cstddef>
+#include <format>
+#include <string>
 #include "common/log.h"
 #include "core/a32_abi.h"
+#include "core/linker.h"
 #include "core/token32.h"
 #include "gfx/a32_handles.h"
 #include "hle/vrapi/abi32.h"
@@ -7,6 +12,7 @@
 #include "hle/vrapi/state.h"
 #include "hle/vrapi/vrapi.h"
 #include "xr/haptic_output.h"
+#include <mutex>
 #include <variant>
 
 namespace venture::hle::vrapi {
@@ -144,6 +150,8 @@ template <auto F> void guarded(CallContext &ctx) {
   }
 }
 template <auto F> void forward(CallContext &ctx) { invoke(F, ctx); }
+// The VrApi minor version the game initialized with (major 1; 0 for older).
+std::atomic<std::int32_t> client_minor{21};
 void initialize(CallContext &ctx) {
   if (!ctx.x(0)) {
     ctx.return_x(abi::invalid);
@@ -153,6 +161,7 @@ void initialize(CallContext &ctx) {
   abi::Init n{w.type,  w.product,      w.major,     w.minor,
               w.patch, w.graphics_api, java(w.java)};
   auto r = guest::vrapi_Initialize(&n);
+  if (r == abi::success) client_minor = n.major == 1 ? n.minor : 0;
   log::info("vrapi", "A32 Initialize {}.{}.{} -> {}", n.major, n.minor, n.patch,
             r);
   ctx.return_x(r);
@@ -227,8 +236,11 @@ void input_state(CallContext &ctx) {
                                              ctx.x(1), &value.header);
   // FC MapControllerState4 @0x32fc0 clears 0x48 bytes at sp+0x38;
   // RemoteState contains no pointers and double alignment is unchanged.
+  // Before 1.16 the struct ended after the recenter count (no triggers,
+  // touches or sticks), as the capabilities below do.
+  const auto size = client_minor >= 16 ? sizeof(value) : offsetof(abi::RemoteState, trigger);
   if (r == abi::success)
-    store(out, value);
+    a32::write_bytes(out, &value, size);
   ctx.return_x(r);
 }
 void input_capabilities(CallContext &ctx) {
@@ -246,8 +258,12 @@ void input_capabilities(CallContext &ctx) {
   value.header = header;
   auto r = guest::vrapi_GetInputDeviceCapabilities(
       resolve<abi::Mobile>(ctx.x(0)), &value.header);
+  // VrApi before 1.16 ended ovrInputTrackedRemoteCapabilities after the
+  // trackpad size; the haptic and touch fields came with Quest support. A 1.13
+  // game (Relic Seeker: Hypogeum) keeps the shorter struct on its stack.
+  const auto size = client_minor >= 16 ? sizeof(value) : offsetof(abi::RemoteCapabilities, haptic_max);
   if (r == abi::success)
-    store(out, value);
+    a32::write_bytes(out, &value, size);
   ctx.return_x(r);
 }
 void enumerate_input(CallContext &ctx) {
@@ -340,6 +356,9 @@ void submit(CallContext &ctx) {
       storage[i] = layer<abi32::Projection, abi::Projection>(p);
       break;
     case 3:
+    // OVRPlugin's quad (17) has the cylinder layout (layers.cpp): UE4's stereo
+    // layers, such as Relic Seeker's cursor and menus.
+    case 17:
       storage[i] = layer<abi32::Cylinder, abi::Cylinder>(p);
       break;
     case 4:
@@ -380,6 +399,23 @@ void legacy_submit(CallContext &ctx) {
     return;
   }
   auto w = load<abi32::LegacyFrame>(ctx.x(1));
+  // OVRPlugin's VrApi 1.13 path (Darknet, Land's End, Space Time) passes a type 0x10000001
+  // record whose second word points to the ovrFrameParms; it lies just before the record.
+  // What sits in the record's layer-count slot is not a count: it can read 0..4 (Art Plunge,
+  // Esper, Claro), so the record is followed whatever that slot holds.
+  if (std::uint32_t(w.type) == 0x10000001u) {
+    if (const auto inner = load<std::uint32_t>(ctx.x(1) + 4)) {
+      const auto frame = load<abi32::LegacyFrame>(inner);
+      if (frame.layer_count >= 0 && frame.layer_count <= 4) {
+        static std::once_flag followed;
+        std::call_once(followed, [&] {
+          log::info("vrapi", "SubmitFrame: A32 frame type {:#x} at {:#x} refers to its ovrFrameParms at {:#x}",
+                    std::uint32_t(w.type), std::uint32_t(ctx.x(1)), inner);
+        });
+        w = frame;
+      }
+    }
+  }
   abi::LegacyFrame n{};
   n.type = w.type;
   n.layer_count = w.layer_count;
@@ -391,9 +427,28 @@ void legacy_submit(CallContext &ctx) {
   n.reserved1 = w.reserved1;
   n.performance = w.performance;
   n.java = java(w.java);
-  if (w.layer_count < 0 || w.layer_count > 4) {
-    log::warn("vrapi", "SubmitFrame: invalid A32 layer count");
-    return;
+  const bool bad_count = w.layer_count < 0 || w.layer_count > 4;
+  if (bad_count || w.type != 3) {
+    // The words a report needs to place the game's ovrFrameParms layout (type, the count's slot, the tail).
+    static std::once_flag described;
+    std::call_once(described, [&] {
+      const auto words = [&](std::uint32_t from, std::uint32_t to) {
+        std::string out;
+        for (auto offset = from; offset < to; offset += 4)
+          out += std::format(" {:x}", load<std::uint32_t>(ctx.x(1) + offset));
+        return out;
+      };
+      const auto lr = ctx.cpu().lr();
+      const auto *caller = Linker::get().library_at(lr);
+      log::warn("vrapi", "SubmitFrame: A32 frame at {:#x} type={:#x} count={} from {}+{:#x}; words 0x0:{}; 0x6a0:{}; 0x720:{}",
+                std::uint32_t(ctx.x(1)), std::uint32_t(w.type), w.layer_count, caller ? caller->soname() : "?",
+                std::uint64_t(lr - (caller ? caller->load_bias : 0)),
+                words(0, 0x80), words(0x6a0, 0x6f0), words(0x720, 0x760));
+    });
+    if (bad_count) {
+      log::warn("vrapi", "SubmitFrame: invalid A32 layer count");
+      return;
+    }
   }
   for (int i = 0; i < w.layer_count; ++i) {
     auto &d = n.layers[i];

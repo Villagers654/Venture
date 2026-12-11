@@ -22,7 +22,7 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
   REQUIRE(java::start_jvm({VENTURE_TEST_JAVA_HOME, {VENTURE_TEST_FRAMEWORK_JAR},
       {"-Xcheck:jni", "-Xverify:all"}}, &error));
   auto* env = java::host_env();
-  const char* extensions[]{"XR_KHR_vulkan_enable2", "XR_KHR_android_surface_swapchain"};
+  const char* extensions[]{"XR_KHR_vulkan_enable2", "XR_KHR_android_surface_swapchain", "XR_FB_composition_layer_image_layout"};
   XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
   ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
   ci.enabledExtensionCount = std::size(extensions);
@@ -119,7 +119,10 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
     bytes[i*4] = 63; bytes[i*4+1] = 127; bytes[i*4+2] = 191; bytes[i*4+3] = 255;
   }
   REQUIRE(android::unlock_window(window.get()) == 0);
-  XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  // As CitraVR on a Quest: a Surface chain shows upright with VERTICAL_FLIP.
+  XrCompositionLayerImageLayoutFB flip{XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB};
+  flip.flags = XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
+  XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD, &flip};
   quad.space = space;
   quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
   quad.subImage = {chain, {{0, 1}, {4, 1}}, 0};
@@ -153,7 +156,7 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
   INFO("xrEndFrame result=", submitted, " queue guard expired=", guard_expired.load());
   REQUIRE(submitted == XR_SUCCESS);
   CHECK(independent); // Submission completed while the unrelated queue stayed locked.
-  // Surface swapchains are not GLES-bridged images: rects reach the host as submitted.
+  // With VERTICAL_FLIP, rects reach the host as submitted and rows as written.
   XrSwapchainSubImage host{};
   CHECK(ventureMockXrLastSubImages(&host, 1) == 1);
   CHECK(host.imageRect.offset.y == 1);
@@ -181,6 +184,23 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
     reader.last_destination=hle::openxr::state().swapchains.at(chain).host_images.at(hle::openxr::state().swapchains.at(chain).host_index).image;
     const std::array<std::uint8_t,4> expected{std::uint8_t((3*width/4)*17),std::uint8_t((height/2)*31),77,255};
     CHECK(reader.read_pixel(3,1)==expected);
+  }
+  // Without it, a Quest samples the buffer bottom row first: the rows reverse
+  // and the rect is mirrored to name the same pixels.
+  {
+    quad.next = nullptr;
+    REQUIRE(xg::xrWaitFrame(session,nullptr,&frame)==XR_SUCCESS);
+    REQUIRE(xg::xrBeginFrame(session,nullptr)==XR_SUCCESS);end.displayTime=frame.predictedDisplayTime;
+    REQUIRE(xg::xrEndFrame(session,&end)==XR_SUCCESS);
+    XrSwapchainSubImage unflipped{};
+    CHECK(ventureMockXrLastSubImages(&unflipped, 1) == 1);
+    CHECK(unflipped.imageRect.offset.y == 0);
+    test::XrImageFixture reader(producer_gpu);
+    reader.last_destination=hle::openxr::state().swapchains.at(chain).host_images.at(hle::openxr::state().swapchains.at(chain).host_index).image;
+    // The last buffer was 3x6: host row 1 is the copy's row 0, source row 0.
+    const std::array<std::uint8_t,4> expected{std::uint8_t((3*3/4)*17),0,77,255};
+    CHECK(reader.read_pixel(3,1)==expected);
+    quad.next = &flip;
   }
   // A decoder's GPU picture: imported from another device on this GPU and
   // copied into the swapchain image, with no pixels through system memory.

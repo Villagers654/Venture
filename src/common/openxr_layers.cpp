@@ -1,7 +1,9 @@
 #include "common/openxr_layers.h"
 #include "common/json.h"
 #include "common/paths.h"
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -22,6 +24,42 @@ std::string text_of(const Json &node, const char *key) {
   return it != node.end() && it->is_string() ? it->get<std::string>() : std::string();
 }
 }  // namespace
+
+std::string runtime_name(const std::filesystem::path &manifest) {
+  std::ifstream in(paths::io_path(manifest), std::ios::binary);
+  std::stringstream text;
+  text << in.rdbuf();
+  const Json j = Json::parse(text.str(), nullptr, false);
+  if (j.is_object())
+    if (const auto runtime = j.find("runtime"); runtime != j.end() && runtime->is_object())
+      if (auto name = text_of(*runtime, "name"); !name.empty()) return name;
+  return paths::utf8(manifest.stem());
+}
+std::vector<Runtime> installed_runtimes() {
+  std::vector<Runtime> out;
+  std::error_code ec;
+  auto same = [&](const std::filesystem::path &a, const std::filesystem::path &b) {
+    std::error_code e;
+    return std::filesystem::equivalent(a, b, e);
+  };
+  auto add = [&](const std::filesystem::path &manifest, bool active) {
+    if (manifest.empty() || !std::filesystem::is_regular_file(manifest, ec)) return;
+    for (auto &r : out)
+      if (same(r.manifest, manifest)) return void(r.active |= active);
+    // A runtime manifest names its library; layer and other files in the same folders do not.
+    std::ifstream in(paths::io_path(manifest), std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    const Json j = Json::parse(text.str(), nullptr, false);
+    const auto runtime = j.is_object() ? j.find("runtime") : j.end();
+    if (!j.is_object() || runtime == j.end() || !runtime->is_object() || text_of(*runtime, "library_path").empty())
+      return;
+    out.push_back({manifest, runtime_name(manifest), active});
+  };
+  add(active_runtime(), true);
+  for (const auto &manifest : runtime_manifests()) add(manifest, false);
+  return out;
+}
 
 std::string library_problem(const std::filesystem::path &library) {
   std::error_code ec;
@@ -129,5 +167,39 @@ Manifest read(const std::filesystem::path &path) {
 bool enabled(const Manifest &layer) {
   if (!layer.disable_environment.empty() && environment_set(layer.disable_environment.c_str())) return false;
   return layer.enable_environment.empty() || environment_set(layer.enable_environment.c_str());
+}
+std::string crashed_module(std::string_view text) {
+  constexpr std::string_view marker = "Host exception ";
+  const auto at = text.rfind(marker);
+  if (at == text.npos) return {};
+  auto line = text.substr(at + marker.size());
+  line = line.substr(0, line.find('\n'));
+  const auto from = line.find(" at ");
+  if (from == line.npos) return {};
+  line.remove_prefix(from + 4);
+  const auto plus = line.find("+0x");
+  return plus == line.npos || plus == 0 ? std::string{} : std::string(line.substr(0, plus));
+}
+std::optional<Manifest> layer_with_library(std::string_view module, const std::vector<Manifest> &layers) {
+  if (module.empty()) return std::nullopt;
+  const auto same = [&](const std::string &file) {
+#ifdef _WIN32
+    return std::ranges::equal(file, module, [](char a, char b) {
+      return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+    });
+#else
+    return file == module;
+#endif
+  };
+  for (const auto &layer : layers)
+    if (!layer.library.empty() && same(paths::utf8(layer.library.filename()))) return layer;
+  return std::nullopt;
+}
+std::optional<Manifest> crashed_layer(std::string_view text) {
+  const auto module = crashed_module(text);
+  if (module.empty()) return std::nullopt;
+  std::vector<Manifest> layers;
+  for (const auto &path : implicit_manifests()) layers.push_back(read(path));
+  return layer_with_library(module, layers);
 }
 }  // namespace venture::openxr_layers

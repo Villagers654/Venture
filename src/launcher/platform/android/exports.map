@@ -1,0 +1,12 @@
+/* What libventure.so exports: the entry points Java and SDL look up by name.
+   SDL's activity finds SDL_main with dlsym; Java resolves Java_* natives by name;
+   JNI_OnLoad registers SDL's own natives. Everything else stays local, which
+   drops the symbol tables and lets the linker remove unreferenced code. */
+{
+  global:
+    JNI_On*;
+    Java_*;
+    SDL_main;
+  local:
+    *;
+};

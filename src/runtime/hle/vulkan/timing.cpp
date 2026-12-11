@@ -1,4 +1,5 @@
 #include "core/frame_cpu.h"
+#include "core/gpu_frames.h"
 #include "platform/thread_priority.h"
 #include "common/json.h"
 #include <chrono>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 
 #include "common/log.h"
@@ -343,15 +345,273 @@ template<class Submit> VkResult measure(VkQueue handle, VkFence guest_fence, Sub
     return vk<PFN_vkQueueSubmit>(q.device, "vkQueueSubmit")(handle, 0, nullptr, guest_fence);
   return result;
 }
+
+// Every session: two timestamps per guest submission for core/gpu_frames.h,
+// written inside the guest's own batches (after their semaphore waits, before
+// their signals) with no barrier and no fence of Venture's. Results are read
+// once the queue has reached them, oldest first, as later submissions come
+// and when the frame-ending thread or the slow-frame tracer asks.
+constexpr std::uint32_t kLightSlots = 256;
+struct LightQueue {
+  VkDevice device{};
+  std::uint32_t family{}, valid_bits{};
+  float period{};
+  VkCommandPool pool{};
+  VkQueryPool queries{};
+  std::array<VkCommandBuffer, kLightSlots * 2> commands{};
+  std::array<std::uint64_t, kLightSlots> frames{};  // 0: free
+  std::uint32_t next = 0, oldest = 0;
+  std::uint64_t last_end = 0;  // ticks: the latest submission end read
+  bool initialized = false, available = false;
+  std::mutex mutex;
+};
+std::mutex light_mutex;
+std::map<VkQueue, std::shared_ptr<LightQueue>> light_queues;
+
+std::shared_ptr<LightQueue> light_queue(VkQueue queue) {
+  std::lock_guard lock(light_mutex);
+  const auto it = light_queues.find(queue);
+  return it == light_queues.end() ? nullptr : it->second;
+}
+
+bool light_initialize(LightQueue& q) {
+  q.initialized = true;
+  auto physical = device_physical(q.device);
+  auto families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+      raw_physical_proc(physical, "vkGetPhysicalDeviceQueueFamilyProperties"));
+  std::uint32_t count = 0;
+  families(physical, &count, nullptr);
+  std::vector<VkQueueFamilyProperties> values(count);
+  families(physical, &count, values.data());
+  if (q.family >= count || !(q.valid_bits = values[q.family].timestampValidBits)) return false;
+  VkPhysicalDeviceProperties properties{};
+  reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(raw_physical_proc(physical, "vkGetPhysicalDeviceProperties"))(
+      physical, &properties);
+  q.period = properties.limits.timestampPeriod;
+  VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pool.queueFamilyIndex = q.family;
+  if (vk<PFN_vkCreateCommandPool>(q.device, "vkCreateCommandPool")(q.device, &pool, nullptr, &q.pool) != VK_SUCCESS)
+    return false;
+  VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+  query.queryType = VK_QUERY_TYPE_TIMESTAMP;
+  query.queryCount = kLightSlots * 2;
+  if (vk<PFN_vkCreateQueryPool>(q.device, "vkCreateQueryPool")(q.device, &query, nullptr, &q.queries) != VK_SUCCESS)
+    return false;
+  VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  allocate.commandPool = q.pool;
+  allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  allocate.commandBufferCount = kLightSlots * 2;
+  if (vk<PFN_vkAllocateCommandBuffers>(q.device, "vkAllocateCommandBuffers")(q.device, &allocate, q.commands.data()) !=
+      VK_SUCCESS)
+    return false;
+  const auto begin_buffer = vk<PFN_vkBeginCommandBuffer>(q.device, "vkBeginCommandBuffer");
+  const auto end_buffer = vk<PFN_vkEndCommandBuffer>(q.device, "vkEndCommandBuffer");
+  const auto reset = vk<PFN_vkCmdResetQueryPool>(q.device, "vkCmdResetQueryPool");
+  const auto stamp = vk<PFN_vkCmdWriteTimestamp>(q.device, "vkCmdWriteTimestamp");
+  for (std::uint32_t i = 0; i < kLightSlots; ++i)
+    for (std::uint32_t end = 0; end < 2; ++end) {
+      auto command = q.commands[2 * i + end];
+      VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      // Reused once its timestamp is read, which may be a moment before the
+      // batch holding it completes.
+      begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      if (begin_buffer(command, &begin) != VK_SUCCESS) return false;
+      if (!end) {
+        reset(command, q.queries, 2 * i, 2);
+        // When the GPU takes up the batch's first command buffer.
+        stamp(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q.queries, 2 * i);
+      } else {
+        // When everything before it in the queue has finished.
+        stamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q.queries, 2 * i + 1);
+      }
+      if (end_buffer(command) != VK_SUCCESS) return false;
+    }
+  return true;
+}
+
+// The queue's lock held. Oldest first: the queue finishes them in order.
+void light_collect(LightQueue& q) {
+  if (!q.available) return;
+  const auto results = vk<PFN_vkGetQueryPoolResults>(q.device, "vkGetQueryPoolResults");
+  const auto mask = q.valid_bits >= 64 ? UINT64_MAX : (std::uint64_t{1} << q.valid_bits) - 1;
+  while (q.oldest != q.next || q.frames[q.oldest]) {
+    const auto slot = q.oldest;
+    if (!q.frames[slot]) break;
+    std::uint64_t data[4]{};  // start, its availability, end, its availability
+    const auto r = results(q.device, q.queries, 2 * slot, 2, sizeof(data), data, 2 * sizeof(std::uint64_t),
+                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if ((r != VK_SUCCESS && r != VK_NOT_READY) || !data[1] || !data[3]) {
+      if (r == VK_ERROR_DEVICE_LOST) q.available = false;
+      break;
+    }
+    std::uint64_t ticks;
+    if (q.valid_bits >= 64) {
+      // Overlap with the previous submission counts once.
+      const auto start = std::max(data[0], q.last_end);
+      ticks = data[2] > start ? data[2] - start : 0;
+      q.last_end = std::max(q.last_end, data[2]);
+    } else {
+      ticks = (data[2] - data[0]) & mask;
+    }
+    gpu_frames::submission_timed(q.frames[slot], std::int64_t(double(ticks) * q.period));
+    q.frames[slot] = 0;
+    q.oldest = (slot + 1) % kLightSlots;
+  }
+}
+
+void light_collect_all() {
+  std::vector<std::shared_ptr<LightQueue>> all;
+  {
+    std::lock_guard lock(light_mutex);
+    for (const auto& [handle, q] : light_queues) all.push_back(q);
+  }
+  for (const auto& q : all) {
+    std::lock_guard lock(q->mutex);
+    light_collect(*q);
+  }
+}
+
+void light_register(VkDevice device, VkQueue queue, std::uint32_t family) {
+  if (!gpu_frames::enabled()) return;
+  std::lock_guard lock(light_mutex);
+  auto& q = light_queues[queue];
+  if (q) return;
+  q = std::make_shared<LightQueue>();
+  q->device = device;
+  q->family = family;
+  static std::once_flag once;
+  std::call_once(once, [] { gpu_frames::set_collector(&light_collect_all); });
+}
+
+// A slot for a submission on this queue, or false (unavailable, the ring full).
+bool light_slot(LightQueue& q, std::uint32_t& slot, std::uint64_t& frame) {
+  std::lock_guard lock(q.mutex);
+  if (!q.initialized) {
+    q.available = light_initialize(q);
+    if (!q.available) log::info("vulkan", "GPU frame times unavailable on queue family {}", q.family);
+  }
+  if (!q.available) return false;
+  light_collect(q);
+  if (q.frames[q.next]) return false;  // the GPU is 256 submissions behind
+  slot = q.next;
+  q.next = (q.next + 1) % kLightSlots;
+  frame = q.frames[slot] = gpu_frames::submission_begins();
+  return true;
+}
+
+void light_unslot(LightQueue& q, std::uint32_t slot) {
+  std::lock_guard lock(q.mutex);
+  gpu_frames::submission_dropped(q.frames[slot]);
+  q.frames[slot] = 0;
+  // Only the latest slot can be taken back; an older one stays a gap that
+  // light_collect waits on, so stop timing this queue.
+  if ((slot + 1) % kLightSlots == q.next) q.next = slot;
+  else q.available = false;
+}
+
+template<class Info, class Native>
+VkResult light_submit(VkQueue queue, std::uint32_t count, const Info* submits, VkFence fence, Native native) {
+  auto q = light_queue(queue);
+  if (!q) return native(queue, count, submits, fence);
+  // The batches holding command buffers: the first takes the start, the last the end.
+  std::uint32_t first = count, last = count;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    std::uint32_t buffers;
+    if constexpr (std::is_same_v<Info, VkSubmitInfo>) buffers = submits[i].commandBufferCount;
+    else {
+      if (submits[i].flags) return native(queue, count, submits, fence);  // protected
+      buffers = submits[i].commandBufferInfoCount;
+      for (std::uint32_t c = 0; c < buffers; ++c)
+        if (submits[i].pCommandBufferInfos[c].deviceMask > 1) return native(queue, count, submits, fence);
+    }
+    for (auto* p = static_cast<const VkBaseInStructure*>(submits[i].pNext); p; p = p->pNext)
+      if (p->sType == VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO || p->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO)
+        return native(queue, count, submits, fence);
+    if (!buffers) continue;
+    if (first == count) first = i;
+    last = i;
+  }
+  std::uint32_t slot = 0;
+  std::uint64_t frame = 0;
+  if (first == count || !light_slot(*q, slot, frame)) return native(queue, count, submits, fence);
+  const auto begin = q->commands[2 * slot], end = q->commands[2 * slot + 1];
+  std::vector<Info> batch(submits, submits + count);
+  VkResult result = VK_ERROR_UNKNOWN;
+  try {
+  if constexpr (std::is_same_v<Info, VkSubmitInfo>) {
+    std::vector<VkCommandBuffer> head, tail;
+    auto& f = batch[first];
+    head.push_back(begin);
+    head.insert(head.end(), f.pCommandBuffers, f.pCommandBuffers + f.commandBufferCount);
+    if (first == last) head.push_back(end);
+    f.pCommandBuffers = head.data();
+    f.commandBufferCount = std::uint32_t(head.size());
+    if (first != last) {
+      auto& l = batch[last];
+      tail.assign(l.pCommandBuffers, l.pCommandBuffers + l.commandBufferCount);
+      tail.push_back(end);
+      l.pCommandBuffers = tail.data();
+      l.commandBufferCount = std::uint32_t(tail.size());
+    }
+    result = native(queue, count, batch.data(), fence);
+  } else {
+    std::vector<VkCommandBufferSubmitInfo> head, tail;
+    const VkCommandBufferSubmitInfo start_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, begin, 0};
+    const VkCommandBufferSubmitInfo end_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, end, 0};
+    auto& f = batch[first];
+    head.push_back(start_info);
+    head.insert(head.end(), f.pCommandBufferInfos, f.pCommandBufferInfos + f.commandBufferInfoCount);
+    if (first == last) head.push_back(end_info);
+    f.pCommandBufferInfos = head.data();
+    f.commandBufferInfoCount = std::uint32_t(head.size());
+    if (first != last) {
+      auto& l = batch[last];
+      tail.assign(l.pCommandBufferInfos, l.pCommandBufferInfos + l.commandBufferInfoCount);
+      tail.push_back(end_info);
+      l.pCommandBufferInfos = tail.data();
+      l.commandBufferInfoCount = std::uint32_t(tail.size());
+    }
+    result = native(queue, count, batch.data(), fence);
+  }
+  } catch (...) {
+    // Building the batch failed before anything was submitted.
+    light_unslot(*q, slot);
+    throw;
+  }
+  if (result != VK_SUCCESS) light_unslot(*q, slot);
+  return result;
+}
+
+void light_release(VkDevice device) {
+  std::vector<std::shared_ptr<LightQueue>> gone;
+  {
+    std::lock_guard lock(light_mutex);
+    for (auto it = light_queues.begin(); it != light_queues.end();) {
+      if (it->second->device != device) { ++it; continue; }
+      gone.push_back(it->second);
+      it = light_queues.erase(it);
+    }
+  }
+  // The guest finished all of the device's queue work before destroying it.
+  for (const auto& q : gone) {
+    std::lock_guard lock(q->mutex);
+    light_collect(*q);
+    for (auto frame : q->frames)
+      if (frame) gpu_frames::submission_dropped(frame);
+    if (q->pool) vk<PFN_vkDestroyCommandPool>(device, "vkDestroyCommandPool")(device, q->pool, nullptr);
+    if (q->queries) vk<PFN_vkDestroyQueryPool>(device, "vkDestroyQueryPool")(device, q->queries, nullptr);
+  }
+}
 }
 void timing_queue(VkDevice device, VkQueue queue, std::uint32_t family) try {
-  if (!enabled()) return;
+  if (!enabled()) return light_register(device, queue, family);
   std::lock_guard lock(mutex);
   if (!enabled()) return;
   (void)output(); // Allocate the bounded ring before queue/frame producers start.
   queues.try_emplace(queue, Queue{.device=device, .family=family});
 } catch (...) { telemetry_failure(); }
 void release_timing_device(VkDevice device) try {
+  light_release(device);
   if (!enabled()) return;
   // Device destruction excludes this device's queue users, but another device
   // may still need to submit. Do not hold profiling's cross-device mutex here.
@@ -469,7 +729,8 @@ VkResult timed_submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* su
     return result;
   };
   try {
-    if (!enabled() || !count) return native(queue, count, submits, fence);
+    if (!count) return native(queue, count, submits, fence);
+    if (!enabled()) return light_submit(queue, count, submits, fence, native);
     for (std::uint32_t i = 0; i < count; ++i)
       for (auto* p = static_cast<const VkBaseInStructure*>(submits[i].pNext); p; p = p->pNext)
         if (p->sType == VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO || p->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO)
@@ -500,7 +761,8 @@ VkResult timed_submit2(VkQueue queue, std::uint32_t count, const VkSubmitInfo2* 
     return result;
   };
   try {
-    if (!enabled() || !count) return native(queue, count, submits, fence);
+    if (!count) return native(queue, count, submits, fence);
+    if (!enabled()) return light_submit(queue, count, submits, fence, native);
     for (std::uint32_t i = 0; i < count; ++i) {
       if (submits[i].flags) return native(queue, count, submits, fence);
       for (std::uint32_t c = 0; c < submits[i].commandBufferInfoCount; ++c)

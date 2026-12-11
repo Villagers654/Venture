@@ -1,3 +1,4 @@
+#include "core/capture.h"
 #include "core/pc_trace.h"
 #include "core/thread_lifetime.h"
 #include "platform/runtime_child.h"
@@ -11,6 +12,7 @@
 #include <xmmintrin.h>
 #endif
 #include "core/profile.h"
+#include "core/hot_spots.h"
 #include "core/invalidation_stats.h"
 #include "core/xr_call_trace.h"
 #include "core/thread_api.h"
@@ -31,12 +33,15 @@
 #include "core/wait.h"
 #include "cpu/state.h"
 #include "cpu/block_list.h"
+#include "cpu/a32_backend.h"
 #include "cpu/pretranslate.h"
+#include <dynarmic/interface/profiling.h>
 #include "core/guest_call32.h"
 #include "common/log.h"
 #include "common/environment.h"
 #include "common/first_frame_progress.h"
 #include "platform/memory.h"
+#include "platform/profile.h"
 #include "platform/crash_report.h"
 #include "platform/thread_priority.h"
 #include "platform/timed_wait.h"
@@ -128,6 +133,7 @@ GuestThread::GuestThread(std::int32_t tid)
   RegistryLock lock(registry_mutex); resources.emplace(this, Resources{});
 }
 GuestThread::~GuestThread() {
+  hot_spots::detach(*this);
   process_image::thread_detached(*this);
   if (current_thread == this && cpu_) {
     try { finish_guest_thread(*this); }
@@ -136,6 +142,7 @@ GuestThread::~GuestThread() {
   }
   frame_cpu::detach(tid_);
   profile::detach(*this);
+  hot_spots::detach(*this);
   RegistryLock lock(registry_mutex);
   if (mutex_owner_index_) mutex_owner_indices.reset(mutex_owner_index_);
   clear_tid(*this);
@@ -197,9 +204,12 @@ void GuestThread::attach_locked() {
   if (!r.name.empty()) platform::name_native_thread(tid_, r.name);  // named before it ran
   r.previous = current_thread;
   current_thread = this;
+  Dynarmic::SetCompileMarker(&jit_compiling);
+  host_tid.store(platform::profile_thread_id(), std::memory_order_relaxed);
   live_threads.emplace(tid_, this);
   frame_cpu::attach(tid_);
   profile::attach(*this);
+  hot_spots::attach(*this);
   hle::census_guest_threads(live_threads.size());
 }
 GuestThread::ConditionWaitCleanup::~ConditionWaitCleanup() {
@@ -226,11 +236,13 @@ void GuestThread::detach_from_current_host_thread() {
     if (current_thread != this) throw std::runtime_error("guest detach on wrong host thread");
     frame_cpu::detach(tid_);
     profile::detach(*this);
+    hot_spots::detach(*this);
     live_threads.erase(tid_);
     platform::unbind_thread_priority(tid_);
     current_thread = resources.at(this).previous;
+    Dynarmic::SetCompileMarker(current_thread ? &current_thread->jit_compiling : nullptr);
     if (cpu_) retired_hints = cpu_->detach_jit_hints();
-    cpu_.reset();
+    cpu_backend().retire_cpu(std::move(cpu_));
     if (mutex_owner_index_) {
       mutex_owner_indices.reset(mutex_owner_index_);
       mutex_owner_index_ = 0;
@@ -331,6 +343,17 @@ void GuestThread::run_until_return(int depth) {
   try { (this->*run_impl_)(depth); }
   catch (...) { _mm_setcsr(host_mxcsr); throw; }
   _mm_setcsr(host_mxcsr);
+#elif defined(__aarch64__)
+  // FPCR holds the controls and FPSR the sticky flags. Engines load the guest
+  // FPCR while guest code runs and accumulate the guest flags in the CPU state,
+  // but leave them in the hardware FPSR on exit; the host gets both back.
+  std::uint64_t host_fpcr, host_fpsr;
+  __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr" : "=r"(host_fpcr), "=r"(host_fpsr));
+  __asm__ volatile("msr fpsr, xzr");
+  const auto restore = [&] { __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" : : "r"(host_fpcr), "r"(host_fpsr)); };
+  try { (this->*run_impl_)(depth); }
+  catch (...) { restore(); throw; }
+  restore();
 #else
   (this->*run_impl_)(depth);
 #endif
@@ -634,11 +657,15 @@ void flush_guest_process_files(int status) {
   }
   platform::notify_runtime_exit_wait(platform::RuntimeExitWait::profiler_flush, status);
   hle::write_census();
+  write_jit_code_stats();
   // A terminal exit ends the process without atexit: write the profile and
   // invalidation reports here, so a fatal exit keeps its diagnostics.
   api_result_trace::flush();
   pc_trace::flush();
   xr_call_trace::flush();
+  // The session capture's last minute and open windows: its atexit flush does
+  // not run on this path (H3VR2's capture lost a session's last 53 s).
+  capture::flush();
   pretranslate::stop();
   profile::stop();
   if (profile::invalidation_tracing) profile::report_invalidation_at_exit();
@@ -767,6 +794,13 @@ std::vector<std::pair<std::int32_t, std::string>> list() {
   std::vector<std::pair<std::int32_t, std::string>> out;
   for (auto [tid, thread] : live_threads) out.emplace_back(tid, resources.at(thread).name);
   return out;
+}
+bool try_list(std::vector<std::pair<std::int32_t, std::string>>& out) {
+  RegistryLock lock(registry_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return false;
+  out.clear();
+  for (auto [tid, thread] : live_threads) out.emplace_back(tid, resources.at(thread).name);
+  return true;
 }
 std::size_t count() {
   RegistryLock lock(registry_mutex);

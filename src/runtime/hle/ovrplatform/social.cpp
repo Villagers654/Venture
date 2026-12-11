@@ -7,12 +7,8 @@
 namespace venture::ovrplatform {
 namespace {
 using Json = nlohmann::json;
-// Signed Meta Platform 1.205: USER literal RVA 0x896880, current_room
-// appended by initializer 0x70980; DESTINATION literal RVA 0x896d30.
-constexpr auto user_fields =
-    "id,alias,display_name,presence,presence_deeplink_message,"
-    "presence_destination_api_name,presence_lobby_session_id,"
-    "presence_match_session_id,presence_status,profile_url,profile_url_small,current_room";
+// Signed Meta Platform 1.205: DESTINATION literal RVA 0x896d30 (user_fields
+// is model.h's USER literal).
 constexpr auto destination_fields = "api_name,display_name,deeplink_message,shareable_uri";
 std::string text(const Json& j, const char* key) {
   const auto it = j.find(key);
@@ -206,5 +202,27 @@ void register_social_handlers(Session& session) {
                                           route.kind});
   // Meta's standalone push parser (0xdcc30) has no GroupPresence join/leave
   // intent or InvitationsSent source. Do not infer notifications from REST.
+
+  // The invite, roster, rejoin and multiplayer-error panels are Horizon OS
+  // system UI that this device does not have (candidates for a Venture system
+  // dialog). Each completes as on a headset where the user closes the panel
+  // without acting: no invites sent, rejoin not chosen, nothing else.
+  struct Panel {
+    const char* name;
+    Model result;
+  };
+  const Panel panels[] = {
+      {"ovr_GroupPresence_LaunchInvitePanel", {"InvitePanelResultInfo", {{"InvitesSent", false}}}},
+      {"ovr_GroupPresence_LaunchRejoinDialog", {"RejoinDialogResult", {{"RejoinSelected", false}}}},
+      {"ovr_GroupPresence_LaunchRosterPanel", {}},
+      {"ovr_GroupPresence_LaunchMultiplayerErrorDialog", {}},
+  };
+  for (const auto& panel : panels)
+    session.register_handler(panel.name, {[result = panel.result](Provider&, const RequestArgs& args,
+                                                                  std::stop_token) -> Result {
+                               if (args.error) return {args.error};
+                               return {{}, {}, {}, result};
+                             },
+                             panel.result.kind});
 }
 }  // namespace venture::ovrplatform

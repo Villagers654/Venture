@@ -9,19 +9,19 @@ robin-map and, for tests, Catch2 and oaknut) are unmodified and pinned by commit
 and archive SHA256 in `cmake/Dependencies.cmake` like every other fetched
 dependency; release packages ship their license files under `licenses/<name>`.
 
-The launcher's controller pictures (`src/launcher/assets/controllers/*.png`)
-and turnable models (`src/launcher/assets/controllers/*.glb`, the original
-models reduced to their meshes, node tree and base color textures) are made
-by `tools/controller_art/build_controller_art.py` from the glTF
-models of the WebXR Input Profiles project
-(`@webxr-input-profiles/assets` 1.0.20, https://github.com/immersive-web/webxr-input-profiles,
-models pinned by SHA256 in the script): valve-index, meta-quest-touch-plus,
-htc-vive, hp-mixed-reality, pico-4, htc-vive-cosmos, htc-vive-focus-3 and
-generic-trigger-squeeze-thumbstick. They are the fallback: when the player has
-SteamVR render models installed, the launcher draws those at run time from the
+The launcher's Controls page draws the glTF models of the WebXR Input
+Profiles project (`@webxr-input-profiles/assets` 1.0.20,
+https://github.com/immersive-web/webxr-input-profiles): valve-index,
+meta-quest-touch-plus, htc-vive, hp-mixed-reality, pico-4, htc-vive-cosmos,
+htc-vive-focus-3 and generic-trigger-squeeze-thumbstick. They are not in the
+repository or the packages: the launcher downloads the one it shows from
+jsDelivr the first time, checked against the SHA256 in
+`src/launcher/assets/controllers/models.txt`. The views and input positions
+beside them are made by `tools/controller_art/build_controller_art.py`. When the
+player has SteamVR render models installed, the launcher draws those from the
 player's own installation and caches only the drawing; no SteamVR or vendor
-model is copied into the repository or the package. The bundled pictures and
-models are used under the MIT License:
+model is copied into the repository or the package. The WebXR models are used
+under the MIT License:
 
     MIT License
 
@@ -102,3 +102,51 @@ built by `tools/make_icon_font.py` from lucide-static 1.66.0) holds icons from
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
+
+## apksig
+
+The Android app signs the games it adapts for a headset with apksig, the
+Android Open Source Project's APK signing library (`com.android.apksig`),
+taken unmodified from the pinned build-tools' `lib/apksigner.jar` and dexed
+into the app (`tools/android/build_apk.py --jar-classes`). It is used under
+the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`):
+
+> Copyright (C) 2016 The Android Open Source Project
+>
+> Licensed under the Apache License, Version 2.0 (the "License"); you may not
+> use this file except in compliance with the License. Unless required by
+> applicable law or agreed to in writing, software distributed under the
+> License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+> CONDITIONS OF ANY KIND, either express or implied. See the License for the
+> specific language governing permissions and limitations under the License.
+
+## layoutlib
+
+On Windows and Linux x86_64, Android apps without a VR launch activity run on
+layoutlib, Android Studio's layout renderer from the Android Open Source
+Project (`com.android.tools.layoutlib:layoutlib` and `layoutlib-runtime`
+17.0.4 from Google's Maven repository, pinned by SHA256 in
+`cmake/Layoutlib.cmake`; docs/design/layoutlib.md). Release packages ship it
+in `layoutlib/`: its Android framework classes, rewritten at build time by
+`tools/layoutlib/ProcessLayoutlib.java` (`layoutlib/layoutlib.jar`), the
+framework resources compiled from the SDK platform's sources
+(`layoutlib/framework-res.apk`), and its native libraries, fonts, ICU and
+hyphenation data and keyboard maps unmodified. `venture-framework-2d.jar`
+holds Venture's framework classes compiled against it, with AOSP's NOTICE.
+layoutlib and the Android framework code are used under the Apache License,
+Version 2.0 (`LICENSES/Apache-2.0.txt`, also `layoutlib/LICENSE`):
+
+> Copyright (C) The Android Open Source Project
+>
+> Licensed under the Apache License, Version 2.0 (the "License"); you may not
+> use this file except in compliance with the License. Unless required by
+> applicable law or agreed to in writing, software distributed under the
+> License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+> CONDITIONS OF ANY KIND, either express or implied. See the License for the
+> specific language governing permissions and limitations under the License.
+
+Its native library includes Skia (BSD-3-Clause, `LICENSES/BSD-3-Clause.txt`),
+FreeType, HarfBuzz, ICU, libpng, libjpeg-turbo, libwebp, zlib, Expat, SQLite
+and other components; Google's notices for every one of them ship unmodified
+in `layoutlib/licenses/<os>/` beside the libraries, and ICU's data notice in
+`layoutlib/licenses/icu/`. layoutlib is never part of Venture's Android app.

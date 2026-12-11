@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "core/hle.h"
+#include "core/stall_finder.h"
 
 namespace venture {
 class HleLibrary;
@@ -50,11 +51,19 @@ class XrResolverScope {
   static PFN_vkVoidFunction VKAPI_CALL proc(VkInstance instance, const char* name);
   // Whether the runtime called the application's vkCreateDevice in this scope.
   bool device_created() const { return device_calls_ != 0; }
+  // The runtime may keep the allocator for objects it later makes on the
+  // game's instance or device (Virtual Desktop in xrCreateSession), so it gets
+  // host callbacks. The game's own create hooks get its original pointer back.
+  const VkAllocationCallbacks* allocator(const VkAllocationCallbacks* guest);
  private:
   static thread_local XrResolverScope* current_;
   XrResolverScope* previous_;
   GuestAddr resolver_, instance_create_ = 0, device_create_ = 0;
   unsigned device_calls_ = 0;
+  const VkAllocationCallbacks *guest_allocator_ = nullptr, *host_allocator_ = nullptr;
+  const VkAllocationCallbacks* guest_allocator(const VkAllocationCallbacks* alloc) const {
+    return alloc && alloc == host_allocator_ ? guest_allocator_ : alloc;
+  }
   static VkResult VKAPI_CALL create_instance_callback(const VkInstanceCreateInfo*,
       const VkAllocationCallbacks*, VkInstance*);
   static VkResult VKAPI_CALL create_device_callback(VkPhysicalDevice, const VkDeviceCreateInfo*,
@@ -114,6 +123,10 @@ std::uint32_t android_hardware_version();
 // Accepts and records device loss. Does not destroy guest devices or children;
 // on false the worker must terminate nonzero, without further graphics cleanup.
 bool wait_devices_for_os_quit(std::chrono::milliseconds bound);
+// Starts, at launch, the idle thread wait_devices_for_os_quit runs its bounded
+// wait on. Windows starts no thread while another holds the loader lock, and an
+// exiting driver thread held it for seconds when the app's window closed.
+void prestart_os_quit_worker();
 // A device reported VK_ERROR_DEVICE_LOST while waiting for OS quit; its native objects are left to process exit.
 bool os_quit_device_lost();
 void release_os_device_resources(VkDevice);
@@ -126,5 +139,8 @@ void end_app_after_device_loss();
 // Logs the device-local memory in use against the driver's budget (frame
 // stall captures: GPU memory past the budget stalls frames).
 void log_gpu_memory();
+// The stall finder's GPU evidence (core/stall_finder.h): breadcrumb position,
+// submissions Venture's queue dispatcher holds, held queue locks. Try-locks only.
+stall_finder::GpuEvidence stall_evidence();
 
 }  // namespace venture::vulkan

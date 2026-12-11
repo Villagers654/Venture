@@ -8,10 +8,23 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <bit>
 #include <string>
 #include <vector>
 
 namespace venture::platform {
+std::uint64_t host_user_address_limit() {
+  static const std::uint64_t limit = [] {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto top = reinterpret_cast<std::uint64_t>(info.lpMaximumApplicationAddress);
+    return top ? std::bit_ceil(top + 1) : std::uint64_t{1} << 47;
+  }();
+  return limit;
+}
 #include "platform/native_memory.inc"
 namespace {
 int native_memory_filter(EXCEPTION_POINTERS* exception, NativeMemoryCall& call) {
@@ -98,6 +111,21 @@ std::string first_mapping(GuestAddr address, std::uint64_t size) {
   }
   return {};
 }
+std::vector<std::pair<GuestAddr, GuestAddr>> free_ranges(GuestAddr address, std::uint64_t size) {
+  std::vector<std::pair<GuestAddr, GuestAddr>> ranges;
+  const auto end = address + size;
+  for (GuestAddr p = address; p < end;) {
+    MEMORY_BASIC_INFORMATION m{};
+    if (!VirtualQuery(g2h(p), &m, sizeof(m))) return {};
+    const auto next = std::min(end, h2g(m.BaseAddress) + m.RegionSize);
+    if (m.State == MEM_FREE) {
+      if (!ranges.empty() && ranges.back().second == p) ranges.back().second = next;
+      else ranges.push_back({p, next});
+    }
+    p = next;
+  }
+  return ranges;
+}
 std::optional<std::uint64_t> committed_bytes(GuestAddr address, std::uint64_t size) {
   if (address + size < address) return std::nullopt;
   const auto end = address + size;
@@ -119,7 +147,31 @@ bool user_shadow_stack_active() {
   return GetProcessMitigationPolicy(GetCurrentProcess(), ProcessUserShadowStackPolicy, &policy, sizeof(policy)) &&
          policy.EnableUserShadowStack;
 }
-std::string mutex_owner_thread(std::recursive_mutex&) { return "unknown"; }
+std::string mutex_owner_thread(std::recursive_mutex& m) {
+  // libc++'s Windows recursive_mutex is a CRITICAL_SECTION; OwningThread holds
+  // the owner's thread id. A racy read is fine for a diagnostic.
+  static_assert(sizeof(*m.native_handle()) >= sizeof(CRITICAL_SECTION));
+  const auto* section = reinterpret_cast<const CRITICAL_SECTION*>(m.native_handle());
+  const auto tid = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(
+      reinterpret_cast<const volatile HANDLE&>(section->OwningThread)));
+  if (!tid) return "none";
+  std::string name;
+  using Description = HRESULT (WINAPI*)(HANDLE, PWSTR*);
+  static const auto describe = reinterpret_cast<Description>(
+      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
+  if (HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid)) {
+    PWSTR wide = nullptr;
+    if (describe && SUCCEEDED(describe(thread, &wide)) && wide) {
+      if (const int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr); n > 1) {
+        name.resize(n - 1);
+        WideCharToMultiByte(CP_UTF8, 0, wide, -1, name.data(), n, nullptr, nullptr);
+      }
+      LocalFree(wide);
+    }
+    CloseHandle(thread);
+  }
+  return std::to_string(tid) + " (" + name + ")";
+}
 bool process_resident_memory(ProcessResidentMemory& out) {
   PROCESS_MEMORY_COUNTERS counters{};
   counters.cb = sizeof(counters);
@@ -277,6 +329,96 @@ bool commit_charge(CommitCharge& out) {
          counters.PrivateUsage, true};
   return true;
 }
+namespace {
+// SYSTEM_PROCESS_INFORMATION.HardFaultCount (Windows 7+), which winternl.h keeps in
+// Reserved1 after WorkingSetPrivateSize: the only per-process count of page-ins.
+std::int64_t hard_faults() {
+  using Query = LONG(WINAPI*)(int, PVOID, ULONG, PULONG);
+  constexpr int kSystemProcessInformation = 5;
+  static const auto query = reinterpret_cast<Query>(
+      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
+  if (!query) return -1;
+  // One buffer for every caller (the session timeline, the stall finder and the
+  // capture writer ask from their own threads): a second query filling or
+  // growing it under a walk sent the walk through freed or torn records.
+  static std::mutex lock;
+  std::lock_guard hold(lock);
+  static std::vector<std::uint64_t> buffer(1 << 17);  // grows to what the system needs; stall diagnostics only
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    ULONG needed = 0;
+    const auto bytes = static_cast<ULONG>(buffer.size() * sizeof(buffer[0]));
+    const auto status = query(kSystemProcessInformation, buffer.data(), bytes, &needed);
+    if (status == LONG(0xC0000004)) {  // STATUS_INFO_LENGTH_MISMATCH
+      buffer.resize(std::max<std::size_t>(needed, bytes) / sizeof(buffer[0]) * 2);
+      continue;
+    }
+    if (status < 0) return -1;
+    // x64 layout, read by offset: SDK headers disagree on the member names.
+    constexpr std::size_t kHardFaults = 16, kProcessId = 80;
+    static_assert(sizeof(void*) == 8);
+    const auto self = static_cast<ULONG_PTR>(GetCurrentProcessId());
+    const auto* at = reinterpret_cast<const unsigned char*>(buffer.data());
+    for (;;) {
+      ULONG next = 0, count = 0;
+      ULONG_PTR id = 0;
+      std::memcpy(&next, at, sizeof(next));
+      std::memcpy(&id, at + kProcessId, sizeof(id));
+      if (id == self) {
+        std::memcpy(&count, at + kHardFaults, sizeof(count));
+        return count;
+      }
+      if (!next) return -1;
+      at += next;
+    }
+  }
+  return -1;
+}
+}
+bool process_activity(ProcessActivity& out) {
+  FILETIME created, exited, kernel, user;
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return false;
+  const auto ticks = [](FILETIME t) { return std::uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime; };
+  out = {};
+  out.cpu_ns = (ticks(kernel) + ticks(user)) * 100;
+  PROCESS_MEMORY_COUNTERS memory{};
+  memory.cb = sizeof(memory);
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory))) out.faults = memory.PageFaultCount;
+  IO_COUNTERS io{};
+  if (GetProcessIoCounters(GetCurrentProcess(), &io)) out.read_bytes = io.ReadTransferCount;
+  out.hard_faults = hard_faults();
+  return true;
+}
+bool cpu_clock(CpuClock& out) {
+  // PROCESSOR_POWER_INFORMATION (powerbase.h), from powrprof.dll, loaded here.
+  struct Info { ULONG number, max_mhz, current_mhz, limit_mhz, max_idle_state, current_idle_state; };
+  using Query = LONG(WINAPI*)(int, PVOID, ULONG, PVOID, ULONG);
+  static const auto query = [] {
+    const auto module = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return module ? reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(module, "CallNtPowerInformation"))) : nullptr;
+  }();
+  if (!query) return false;
+  SYSTEM_INFO system{};
+  GetSystemInfo(&system);
+  std::vector<Info> cpus(system.dwNumberOfProcessors ? system.dwNumberOfProcessors : 1);
+  constexpr int kProcessorInformation = 11;
+  if (query(kProcessorInformation, nullptr, 0, cpus.data(), ULONG(cpus.size() * sizeof(Info))) != 0) return false;
+  std::uint64_t sum = 0;
+  out = {};
+  for (const auto& cpu : cpus) {
+    sum += cpu.current_mhz;
+    out.max_mhz = std::max<std::uint64_t>(out.max_mhz, cpu.max_mhz);
+  }
+  out.mean_mhz = sum / cpus.size();
+  return out.mean_mhz != 0;
+}
+bool system_cpu_times(std::uint64_t& busy_ns, std::uint64_t& total_ns) {
+  FILETIME idle, kernel, user;
+  if (!GetSystemTimes(&idle, &kernel, &user)) return false;
+  const auto ticks = [](FILETIME t) { return std::uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime; };
+  total_ns = (ticks(kernel) + ticks(user)) * 100;  // kernel time includes idle time
+  busy_ns = total_ns - std::min(total_ns, ticks(idle) * 100);
+  return true;
+}
 bool process_memory(ProcessMemory& out) {
   // PSAPI_WORKING_SET_INFORMATION/PSAPI_WORKING_SET_BLOCK (psapi.h).
   // ShareCount is capped at 7 by Windows; proportional shared residency is
@@ -316,6 +458,99 @@ DWORD protection(std::uint32_t prot) {
   if (prot & (kProtRead | kProtExec)) return PAGE_READONLY;
   return PAGE_NOACCESS;
 }
+// Lazily committed ranges (commit_lazy): reserved pages that take their guest
+// protection and get committed on first touch, as Linux backs an overcommitted
+// anonymous mapping. The table holds non-overlapping [start, end) ranges with the
+// protection their committed pages have. Committing on a fault happens under the
+// shared lock, so a protection change (exclusive) never races a commit with a
+// stale protection.
+struct LazyRange { GuestAddr end; std::uint32_t prot; };
+SRWLOCK lazy_lock = SRWLOCK_INIT;
+std::map<GuestAddr, LazyRange> lazy_ranges;
+std::atomic<bool> lazy_any{false};
+constexpr std::uint64_t kLazyChunk = 64 * 1024;
+// Splits so that no range crosses `at`. Exclusive lock held.
+void lazy_split(GuestAddr at) {
+  auto it = lazy_ranges.upper_bound(at);
+  if (it == lazy_ranges.begin()) return;
+  --it;
+  if (it->first < at && at < it->second.end) {
+    lazy_ranges.emplace(at, it->second);
+    it->second.end = at;
+  }
+}
+// Calls f(start, end, range) for each lazy piece of [a, b), after splitting at
+// a and b. Exclusive lock held.
+template <class F> void lazy_each(GuestAddr a, GuestAddr b, F&& f) {
+  lazy_split(a); lazy_split(b);
+  for (auto it = lazy_ranges.lower_bound(a); it != lazy_ranges.end() && it->first < b; ++it)
+    f(it->first, it->second.end, it->second);
+}
+bool lazy_overlaps(GuestAddr a, GuestAddr b) {
+  auto it = lazy_ranges.upper_bound(a);
+  if (it != lazy_ranges.begin() && std::prev(it)->second.end > a) return true;
+  return it != lazy_ranges.end() && it->first < b;
+}
+// VirtualProtect only the committed blocks of [a, b); reserved pages have no protection to change.
+bool protect_committed(GuestAddr a, GuestAddr b, std::uint32_t prot) {
+  MEMORY_BASIC_INFORMATION region{};
+  for (auto pos = a; pos < b;) {
+    if (!VirtualQuery(g2h(pos), &region, sizeof(region))) return false;
+    const auto end = std::min<GuestAddr>(b, h2g(region.BaseAddress) + region.RegionSize);
+    DWORD previous;
+    if (region.State == MEM_COMMIT && !VirtualProtect(g2h(pos), end - pos, protection(prot), &previous)) return false;
+    pos = end;
+  }
+  return true;
+}
+bool access_allowed(std::uint32_t prot, bool write, bool execute) {
+  return write ? (prot & kProtWrite) : execute ? (prot & kProtExec) : (prot & (kProtRead | kProtWrite | kProtExec));
+}
+// Commits the chunk of a lazy range around `address` when the range allows the
+// access. False when the address is not lazy, the access is refused, or the
+// system commit limit refuses it too (then the fault stays a fault).
+bool lazy_fault(GuestAddr address, bool write, bool execute) {
+  if (!lazy_any.load(std::memory_order_acquire)) return false;
+  AcquireSRWLockShared(&lazy_lock);
+  bool committed = false;
+  auto it = lazy_ranges.upper_bound(address);
+  if (it != lazy_ranges.begin()) {
+    --it;
+    if (address < it->second.end && access_allowed(it->second.prot, write, execute)) {
+      const auto start = std::max<GuestAddr>(it->first, address & ~(kLazyChunk - 1));
+      const auto end = std::min<GuestAddr>(it->second.end, (address & ~(kLazyChunk - 1)) + kLazyChunk);
+      committed = VirtualAlloc(g2h(start), end - start, MEM_COMMIT, protection(it->second.prot)) != nullptr;
+    }
+  }
+  ReleaseSRWLockShared(&lazy_lock);
+  return committed;
+}
+// Commits every lazy page of [address, address + size) that allows the access,
+// so callers that query page state first (memory_accessible) see them.
+void lazy_touch(GuestAddr address, std::size_t size, bool write) {
+  if (!lazy_any.load(std::memory_order_acquire) || !size) return;
+  for (auto pos = address & ~(kLazyChunk - 1); pos < address + size; pos += kLazyChunk)
+    lazy_fault(std::max(pos, address), write, false);
+}
+bool guarded_access_ready();
+}
+bool commit_lazy(GuestAddr address, std::uint64_t size, std::uint32_t prot) {
+  if (!guarded_access_ready()) return false;
+  AcquireSRWLockExclusive(&lazy_lock);
+  lazy_each(address, address + size, [](GuestAddr, GuestAddr, LazyRange&) {});
+  lazy_ranges.erase(lazy_ranges.lower_bound(address), lazy_ranges.lower_bound(address + size));
+  lazy_ranges.emplace(address, LazyRange{address + size, prot});
+  const bool ok = protect_committed(address, address + size, prot);
+  lazy_any.store(true, std::memory_order_release);
+  ReleaseSRWLockExclusive(&lazy_lock);
+  return ok;
+}
+void forget_lazy(GuestAddr address, std::uint64_t size) {
+  if (!lazy_any.load(std::memory_order_acquire)) return;
+  AcquireSRWLockExclusive(&lazy_lock);
+  lazy_split(address); lazy_split(address + size);
+  lazy_ranges.erase(lazy_ranges.lower_bound(address), lazy_ranges.lower_bound(address + size));
+  ReleaseSRWLockExclusive(&lazy_lock);
 }
 std::uint64_t reservation_granularity() { return 65536; }
 GuestAddr reserve(GuestAddr address, std::uint64_t size, bool exact) {
@@ -324,17 +559,53 @@ GuestAddr reserve(GuestAddr address, std::uint64_t size, bool exact) {
   return h2g(p);
 }
 void release(GuestAddr address, std::uint64_t) { VirtualFree(g2h(address), 0, MEM_RELEASE); }
-bool commit(GuestAddr address, std::uint64_t size, std::uint32_t prot) {
-  return VirtualAlloc(g2h(address), size, MEM_COMMIT, protection(prot)) != nullptr;
+namespace {
+// Applies a commit or protection change to [a, b) where lazy ranges overlap it:
+// their pages take the new protection (committed ones now, reserved ones on
+// first touch), the rest goes to `other`. Exclusive lock held.
+template <class F> bool lazy_apply(GuestAddr a, GuestAddr b, std::uint32_t prot, F&& other) {
+  bool ok = true;
+  GuestAddr pos = a;
+  lazy_each(a, b, [&](GuestAddr start, GuestAddr end, LazyRange& range) {
+    if (pos < start) ok = ok && other(pos, start);
+    range.prot = prot;
+    ok = ok && protect_committed(start, end, prot);
+    pos = end;
+  });
+  if (pos < b) ok = ok && other(pos, b);
+  return ok;
 }
+}
+bool commit(GuestAddr address, std::uint64_t size, std::uint32_t prot) {
+  const auto direct = [prot](GuestAddr a, GuestAddr b) {
+    return VirtualAlloc(g2h(a), b - a, MEM_COMMIT, protection(prot)) != nullptr;
+  };
+  if (!lazy_any.load(std::memory_order_acquire)) return direct(address, address + size);
+  AcquireSRWLockExclusive(&lazy_lock);
+  const bool ok = lazy_overlaps(address, address + size) ? lazy_apply(address, address + size, prot, direct)
+                                                         : direct(address, address + size);
+  ReleaseSRWLockExclusive(&lazy_lock);
+  return ok;
+}
+// Decommitted lazy pages stay lazy: the next touch commits fresh zero pages, as
+// after MADV_DONTNEED. Unmapping forgets them (forget_lazy).
 bool decommit(GuestAddr address, std::uint64_t size) {
   return VirtualFree(g2h(address), size, MEM_DECOMMIT) != 0;
 }
 bool protect(GuestAddr address, std::uint64_t size, std::uint32_t prot) {
-  DWORD previous;
-  return VirtualProtect(g2h(address), size, protection(prot), &previous) != 0;
+  const auto direct = [prot](GuestAddr a, GuestAddr b) {
+    DWORD previous;
+    return VirtualProtect(g2h(a), b - a, protection(prot), &previous) != 0;
+  };
+  if (!lazy_any.load(std::memory_order_acquire)) return direct(address, address + size);
+  AcquireSRWLockExclusive(&lazy_lock);
+  const bool ok = lazy_overlaps(address, address + size) ? lazy_apply(address, address + size, prot, direct)
+                                                         : direct(address, address + size);
+  ReleaseSRWLockExclusive(&lazy_lock);
+  return ok;
 }
-int map_shared_file(int fd, std::uint64_t offset, std::uint64_t size, std::uint32_t prot, FileMapping& out) {
+int map_shared_file(int fd, std::uint64_t offset, std::uint64_t size, std::uint32_t prot, FileMapping& out, GuestAddr at) {
+  if (at) return -err::kENOMEM;
   const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
   if (handle == INVALID_HANDLE_VALUE) return -err::kEBADF;
   LARGE_INTEGER length;
@@ -373,6 +644,7 @@ bool write_memory(GuestAddr address, const void* data, std::size_t size) {
 }
 bool memory_accessible(GuestAddr address, std::size_t size, bool write) {
   if (address + size < address) return false;
+  lazy_touch(address, size, write);
   MEMORY_BASIC_INFORMATION region{};
   for (auto pos = address; pos < address + size;) {
     if (!VirtualQuery(g2h(pos), &region, sizeof(region)) || region.State != MEM_COMMIT ||
@@ -384,6 +656,7 @@ bool memory_accessible(GuestAddr address, std::size_t size, bool write) {
 }
 bool compare_exchange(GuestAddr address, const void* value, void* expected, std::size_t size) {
   MEMORY_BASIC_INFORMATION region{};
+  lazy_touch(address, size, true);
   if ((address & (size - 1)) || !VirtualQuery(g2h(address), &region, sizeof(region)) ||
       region.State != MEM_COMMIT || region.Protect != PAGE_READWRITE ||
       address + size > h2g(region.BaseAddress) + region.RegionSize) return false;
@@ -415,6 +688,13 @@ namespace {
 // Guard-page and other exceptions are left to the rest of the chain.
 LONG CALLBACK guarded_fault(EXCEPTION_POINTERS* exception) {
   const auto code = exception->ExceptionRecord->ExceptionCode;
+  // A lazily committed page gets committed and the access retried, from guest
+  // code, the JIT or host code alike.
+  if (code == EXCEPTION_ACCESS_VIOLATION && exception->ExceptionRecord->NumberParameters >= 2 &&
+      lazy_fault(h2g(reinterpret_cast<void*>(exception->ExceptionRecord->ExceptionInformation[1])),
+                 exception->ExceptionRecord->ExceptionInformation[0] == 1,
+                 exception->ExceptionRecord->ExceptionInformation[0] == 8))
+    return EXCEPTION_CONTINUE_EXECUTION;
   if ((code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR &&
        code != EXCEPTION_GUARD_PAGE) ||
       !guarded_ip(exception->ContextRecord->Rip))

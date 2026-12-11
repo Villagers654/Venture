@@ -98,7 +98,6 @@
 {"libc.so", "tcflush", "Bionic extension has no audited ILP32 signature/layout adapter."},
 {"libc.so", "tcgetattr", "Bionic extension has no audited ILP32 signature/layout adapter."},
 {"libc.so", "tcsetattr", "Bionic extension has no audited ILP32 signature/layout adapter."},
-{"libc.so", "tkill", "Bionic extension has no audited ILP32 signature/layout adapter."},
 {"libc.so", "valloc", "Bionic extension has no audited ILP32 signature/layout adapter."},
 {"libcamera2ndk.so", "ACameraCaptureSession_close", "Camera NDK handles and callback layouts have no A32 adapters."},
 {"libcamera2ndk.so", "ACameraCaptureSession_setRepeatingRequest", "Camera NDK handles and callback layouts have no A32 adapters."},

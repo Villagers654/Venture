@@ -38,6 +38,25 @@ public final class GuestFiles {
     return path == null ? file.exists()
         : RuntimeEnvironment.host().virtualFileExists(path.getBytes(StandardCharsets.UTF_8));
   }
+  /**
+   * File.renameTo with Android's rename(2) semantics: an existing target file (or empty
+   * directory) is replaced atomically. Windows' renameTo fails instead, which broke every
+   * write-temp-then-rename store (YouTube VR's account data, Firebase installations).
+   */
+  public static boolean renameTo(File from, File to) {
+    java.util.Objects.requireNonNull(to);
+    if (from.renameTo(to)) return true;
+    if (!from.exists() || !to.exists()) return false;
+    try {
+      java.nio.file.Files.move(from.toPath(), to.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+      return true;
+    } catch (java.nio.file.AtomicMoveNotSupportedException crossVolume) {
+      try {
+        java.nio.file.Files.move(from.toPath(), to.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        return true;
+      } catch (java.io.IOException | RuntimeException failed) { return false; }
+    } catch (java.io.IOException | RuntimeException failed) { return false; }
+  }
   /** Android's synthesized directories (/system/fonts, /system/etc) are directories here too. */
   public static boolean isDirectory(File file) {
     String path = virtualPath(file);

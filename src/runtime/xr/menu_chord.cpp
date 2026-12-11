@@ -1,5 +1,6 @@
 #include "common/environment.h"
 #include "xr/menu_chord.h"
+#include "xr/eye_gaze.h"
 #include "xr/grip_toggle.h"
 #include "xr/haptic_output.h"
 #include "xr/bindings.h"
@@ -54,8 +55,14 @@ struct Snapshot {
   bool synthesized = false;  // the current profile's menu comes from its sources
   unsigned source_count = 2;
   std::map<XrAction, unsigned> unbound_menus;
-  std::map<XrActionSet, unsigned> active_sets;
+  std::vector<std::pair<XrActionSet, unsigned>> active_sets;
+  std::vector<XrActiveActionSet> sync_sets;
   std::map<std::pair<XrAction, XrPath>, Merged> states;
+  unsigned active_set_mask(XrActionSet set) const noexcept {
+    for (const auto& [entry, bits] : active_sets)
+      if (entry == set) return bits;
+    return 0u;
+  }
 };
 std::map<XrSession, Snapshot> sessions;
 std::string path_string(XrInstance instance, XrPath path) {
@@ -226,6 +233,8 @@ XrResult suggest(XrInstance instance, const XrInteractionProfileSuggestedBinding
         break;
       }
     }
+  // Venture's gaze (eye-tracked foveation) joins a game's own eye gaze bindings.
+  eye_gaze::add_binding(instance, profile, bindings);
   auto copy = *info;
   copy.countSuggestedBindings = static_cast<std::uint32_t>(bindings.size()); copy.suggestedBindings = bindings.data();
   return ::xrSuggestInteractionProfileBindings(instance, &copy);
@@ -243,9 +252,15 @@ XrResult attach_with_menu_chord(XrSession session, const XrSessionActionSetsAtta
   std::vector<XrActionSet> sets;
   if (info->countActionSets) sets.assign(info->actionSets, info->actionSets + info->countActionSets);
   sets.push_back(chord_set);
+  // Venture's gaze (eye-tracked foveation) is attached with the game's sets.
+  eye_gaze::before_attach(host_xr().instance);
+  if (const auto gaze = eye_gaze::action_set(host_xr().instance)) sets.push_back(gaze);
   auto copy = *info; copy.countActionSets = static_cast<std::uint32_t>(sets.size()); copy.actionSets = sets.data();
   result = host_call<PFN_xrAttachSessionActionSets, "xrAttachSessionActionSets">(session, &copy);
-  if (XR_SUCCEEDED(result)) sessions[session].attached = true;
+  if (XR_SUCCEEDED(result)) {
+    sessions[session].attached = true;
+    eye_gaze::attached(session);
+  }
   return result;
 }
 XrResult sync_with_menu_chord(XrSession session, const XrActionsSyncInfo* info) {
@@ -253,16 +268,29 @@ XrResult sync_with_menu_chord(XrSession session, const XrActionsSyncInfo* info) 
   std::lock_guard lock(mutex);
   auto& snapshot = sessions[session];
   if (!snapshot.attached) return host_call<PFN_xrSyncActions, "xrSyncActions">(session, info);
-  std::vector<XrActiveActionSet> sets;
+  auto& sets = snapshot.sync_sets;
+  sets.clear();
   if (info->countActiveActionSets) sets.assign(info->activeActionSets, info->activeActionSets + info->countActiveActionSets);
   sets.push_back({chord_set, XR_NULL_PATH});
+  if (const auto gaze = eye_gaze::action_set(host_xr().instance)) sets.push_back({gaze, XR_NULL_PATH});
   auto copy = *info; copy.countActiveActionSets = static_cast<std::uint32_t>(sets.size()); copy.activeActionSets = sets.data();
   auto result = host_call<PFN_xrSyncActions, "xrSyncActions">(session, &copy);
   if (XR_FAILED(result)) return result;
   ++snapshot.sync;
   snapshot.active_sets.clear();
-  for (std::uint32_t i = 0; i < info->countActiveActionSets; ++i)
-    snapshot.active_sets[info->activeActionSets[i].actionSet] |= mask(info->activeActionSets[i].subactionPath);
+  for (std::uint32_t i = 0; i < info->countActiveActionSets; ++i) {
+    const auto set = info->activeActionSets[i].actionSet;
+    const auto bits = mask(info->activeActionSets[i].subactionPath);
+    bool found = false;
+    for (auto& entry : snapshot.active_sets) {
+      if (entry.first == set) {
+        entry.second |= bits;
+        found = true;
+        break;
+      }
+    }
+    if (!found) snapshot.active_sets.emplace_back(set, bits);
+  }
   const bool refresh = result == XR_SUCCESS && (snapshot.profiles_stale || snapshot.sync % profile_refresh_syncs == 1);
   if (refresh) {
     snapshot.profiles_stale = false;
@@ -365,7 +393,11 @@ void forget_menu_action(XrAction action) {
 void forget_menu_action_set(XrActionSet set) {
   forget_menu_actions([&](XrAction, XrActionSet s) { return s == set; });
 }
-void reset_menu_session(XrSession session) { std::lock_guard lock(mutex); sessions.erase(session); }
+void reset_menu_session(XrSession session) {
+  eye_gaze::forget_session(session);
+  std::lock_guard lock(mutex);
+  sessions.erase(session);
+}
 bool menu_chord_pulse(XrSession session) {
   std::lock_guard lock(mutex); auto it = sessions.find(session);
   return it != sessions.end() && it->second.active && it->second.pulse &&
@@ -384,7 +416,7 @@ void menu_action_state(XrSession session, const XrActionStateGetInfo* info, XrAc
     auto action = profile->second.find(info->action);
     if (action != profile->second.end()) eligible |= action->second & (1u << hand);
   }
-  eligible &= mask(info->subactionPath) & snapshot.active_sets[parent->second];
+  eligible &= mask(info->subactionPath) & snapshot.active_set_mask(parent->second);
   if (!eligible) { snapshot.states.erase({info->action, info->subactionPath}); return; }
   auto& merged = snapshot.states[{info->action, info->subactionPath}];
   if (!snapshot.active && !value->isActive) {

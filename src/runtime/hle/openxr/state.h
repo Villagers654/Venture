@@ -1,6 +1,7 @@
 #pragma once
 #include "hle/openxr/openxr.h"
 #include "xr/session.h"
+#include "xr/sanitize.h"
 #include "xr/sampler.h"
 #include "xr/xr_images.h"
 #include "xr/color_images.h"
@@ -19,6 +20,9 @@
 #include <unordered_map>
 #include <vector>
 
+namespace venture::vulkan {
+struct ImageOwnership;
+}
 namespace venture::hle::openxr {
 using namespace venture::xr;
 struct Object {
@@ -48,6 +52,11 @@ VENTURE_XR_HANDLE_TYPE(XrTriangleMeshFB)
 VENTURE_XR_HANDLE_TYPE(XrDebugUtilsMessengerEXT)
 #undef VENTURE_XR_HANDLE_TYPE
 struct AndroidSurface;
+struct Foveation {
+  XrFoveationLevelFB level;
+  float vertical;
+  XrFoveationDynamicFB dynamic;
+};
 struct Swapchain {
   XrSwapchain handle{}; // stable, guest-only identity
   std::unique_ptr<std::uint64_t> identity;
@@ -90,12 +99,31 @@ struct Swapchain {
   bool sampler_updated = false;
   XrFoveationProfileFB profile{};
   XrSwapchainStateFoveationFlagsFB foveation_flags = 0;
+  Foveation foveation_requested{XR_FOVEATION_LEVEL_NONE_FB, 0, XR_FOVEATION_DYNAMIC_DISABLED_FB};
   std::shared_ptr<AndroidSurface> android_surface;
-};
-struct Foveation {
-  XrFoveationLevelFB level;
-  float vertical;
-  XrFoveationDynamicFB dynamic;
+  // Zero-copy (docs/design/zero-copy-eyes.md): the host chain whose images are
+  // `images`, which the game renders into directly. Its acquire, wait and
+  // release map onto the host's; host_handle above is then only a presentation
+  // chain for frames that need a copy (flip, alpha pass, scaling).
+  XrSwapchain direct_handle{};
+  // Host images acquired by the game or Venture, in host acquisition order.
+  // The host releases its oldest waited image, so a held image is the front.
+  std::deque<std::uint32_t> host_acquired;
+  std::vector<std::uint8_t> host_unwaited, initialized;  // per image
+  // The game's latest released image, still Venture's: given back to the host
+  // at the end of the frame that presents it, when the next one replaces it,
+  // or before the game's next wait (OpenXR waits one image at a time).
+  std::optional<std::uint32_t> held;
+  // Every frame presents through host_handle with a copy, so direct_handle is
+  // never composited: after the game used an image that was the host's
+  // (ImageOwnership), or a consumer needed one after it went back.
+  bool copy_always = false;
+  // This frame: the layer names direct_handle (no copy), and the held image is
+  // released when the frame is handed to the host (release_direct_images).
+  bool present_direct = false, release_direct = false;
+  bool eye_observed = false;
+  std::uint64_t direct_frames = 0;  // releases presented without a copy
+  std::vector<std::shared_ptr<vulkan::ImageOwnership>> ownership;  // per image
 };
 struct State {
   std::recursive_mutex mutex;
@@ -128,6 +156,8 @@ struct State {
   };
   std::map<XrAction, Action> actions;
   std::map<XrSession, std::set<std::uintptr_t>> attached_sets;
+  // XR_META_performance_metrics answered without the host: whether each session enabled it.
+  std::map<XrSession, bool> performance_metrics;
   struct Hand {
     bool left;
     std::array<bool, 4> pinching{};
@@ -142,9 +172,22 @@ struct State {
   struct SpatialAnchor {
     XrSession session{};
     XrUuidEXT uuid{};
-    XrPosef pose{};  // in host LOCAL
+    XrPosef pose{};  // in host LOCAL (a room entity's: in host STAGE)
     bool locatable = true, storable = true;
+    int scene = -1;  // index in `room` for a room entity's anchor
   };
+  // XR_FB_scene without the host: the room a scene capture sets up, as a Quest's
+  // Space Setup leaves one. A room anchor contains a floor, a ceiling and four
+  // walls around the host's play area (spatial.cpp). Empty until a capture.
+  struct SceneEntity {
+    // mesh: the room's global mesh, at the floor's centre, Y up.
+    enum class Kind { room, floor, ceiling, wall, mesh } kind = Kind::room;
+    std::array<std::uint8_t, XR_UUID_SIZE_EXT> uuid{};
+    XrPosef pose{};       // in host STAGE: the plane is the XY plane, +Z its normal into the room
+    XrRect2Df bounds{};   // a plane's rectangle in its XY plane; the mesh's floor (X, Z)
+    std::vector<XrVector2f> boundary;  // a plane's outline, counterclockwise about +Z
+  };
+  std::vector<SceneEntity> room;
   // Spaces the guest destroyed while a session ran. A Quest compositor still accepts
   // them in the frame in flight (Unity's render thread submits on the app space its
   // main thread just replaced at a recenter); the host copy goes once no frame uses it.
@@ -183,10 +226,9 @@ template <class E> void queue_event(const E& event) {
   std::memcpy(&buffer, &event, sizeof(event));
   state().events.push_back(buffer);
 }
-// Undefined or non-finite host poses, velocities and views become neutral values (spaces.cpp).
-void sanitize(XrSpaceLocationFlags& flags, XrPosef& pose);
-void sanitize(XrSpaceVelocityFlags& flags, XrVector3f& linear, XrVector3f& angular);
-void sanitize_views(XrViewState& state, std::uint32_t count, XrView* views);
+// Undefined or non-finite host poses, velocities and views become neutral values.
+using venture::xr::sanitize;
+using venture::xr::sanitize_views;
 void cancel_object_haptics(const ObjectKey&);
 template <class H> void forget_handle(H h) { forget_object({handle_type<H>(), key(h)}); }
 template <class H> void cancel_handle_haptics(H h) { cancel_object_haptics({handle_type<H>(), key(h)}); }
@@ -241,6 +283,11 @@ struct MirrorEye {
 // The first projection layer's view `eye` (0 left, 1 right; a mono projection's
 // only view), if a layer is one.
 std::optional<MirrorEye> mirror_eye(std::span<const XrCompositionLayerBaseHeader* const> layers, std::uint32_t eye);
+// Venture's foveation (gfx/foveation_vulkan.h): a Vulkan chain that may hold
+// eyes gets a foveation map, and each frame's projection views fill it.
+void register_foveation(const Swapchain& chain);
+void forget_foveation(const Swapchain& chain);
+void foveate_eye_views(std::span<const XrCompositionLayerBaseHeader* const> layers, XrTime time);
 // `eye_rects`: the largest projection-view rect this frame of each color chain
 // a projection layer shows; a new host chain for one is sized to the eye size
 // the game was told (xr/presentation.h eye_presentation_extent).
@@ -248,6 +295,13 @@ XrResult prepare_swapchains(const std::set<XrSwapchain>& submitted, bool force_o
                             const UnderlayAlpha* underlay = nullptr, const MirrorEye* mirror = nullptr,
                             const std::map<XrSwapchain, VkExtent2D>* eye_rects = nullptr);
 XrResult destroy_host_swapchain(Swapchain&);
+// Gives the host the held images of the zero-copy chains prepare_swapchains
+// presented directly; just before the frame goes to the host.
+XrResult release_direct_images(const std::set<XrSwapchain>& submitted);
+// The host chain a layer names for this guest chain this frame.
+inline XrSwapchain presented_handle(const Swapchain& r) { return r.present_direct ? r.direct_handle : r.host_handle; }
+// Zero-copy setting: on unless VENTURE_XR_ZERO_COPY=0, which keeps every chain private (copy).
+bool zero_copy_enabled();
 XrResult convert_color_image(Swapchain&, std::uint32_t index, XrColorSpaceFB, bool external_queue_held = false,
                              bool force_opaque = false, float underlay_opacity = 1, bool premultiply = false,
                              const std::array<float, 3>* key = nullptr);

@@ -1,6 +1,7 @@
 #pragma once
 #include "common/environment.h"
 #include <cstdint>
+#include <span>
 #include <string_view>
 namespace venture::platform {
 // Measurement switch: VENTURE_THREAD_HINTS=0 keeps the earlier advisory-only
@@ -44,6 +45,10 @@ const char* thread_cycles_method();
 void apply_pending_thread_priority();
 // For a dedicated background worker only; its lowered priority lasts until exit.
 void lower_background_thread_priority();
+// The whole process, before it starts threads or child processes (both inherit it): the
+// OS's idle CPU priority, with background I/O and memory priority where the host has them.
+// For work nobody waits for (venture-runtime --prepare).
+void enter_background_process_mode();
 // For a worker whose output is usually not awaited yet: below normal, so game
 // threads run first, without background mode's I/O and memory priority.
 void lower_worker_thread_priority();
@@ -66,6 +71,10 @@ void unbind_thread_priority(std::int32_t tid);
 // Linux nice range [-20,19]; returns zero or a negative Linux errno.
 int set_thread_priority(std::int32_t tid, int nice);
 int get_thread_priority(std::int32_t tid, int* nice);
+// Restrict a bound guest thread to these host logical CPUs (indices as
+// host_cpus() reports them); an empty list or every CPU lifts the restriction.
+// Zero or a negative Linux errno.
+int set_thread_affinity(std::int32_t tid, std::span<const std::uint32_t> host_cpus);
 // A guest thread stopped for process exit or OS quit must run to leave its host
 // call. A lowered (background) priority goes back to normal, as far as the host
 // permits, and stays there: on Windows a thread below normal priority waits for

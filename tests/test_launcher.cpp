@@ -1,3 +1,4 @@
+#include "common/standalone.h"
 #include "common/environment.h"
 #include "launcher/exit_report.h"
 #include "launcher/debug_report.h"
@@ -5,6 +6,8 @@
 #include "launcher/updater.h"
 #include "common/library/library.h"
 #include "common/library/save_import.h"
+#include "common/library/trial.h"
+#include "common/meta/accounts.h"
 #include "common/download/manager.h"
 #include "launcher/options.h"
 #include "http_loopback.h"
@@ -12,6 +15,9 @@
 #include "common/meta/store.h"
 #include "common/process.h"
 #include "common/secret_store.h"
+#include "common/openxr_layers.h"
+#include "common/injected_modules.h"
+#include "common/log.h"
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -93,18 +99,6 @@ TEST_CASE("auth navigation accepts only HTTPS Meta domain boundaries") {
     CHECK_FALSE(meta::auth_navigation_allowed(url));
   CHECK(meta::auth_navigation_allowed("https://www.fbsbx.com/captcha/recaptcha/iframe/"));
 }
-TEST_CASE("auth frames accept any plain HTTPS origin, the page stays on Meta") {
-  for (auto url : {"https://www.google.com/recaptcha/api2/anchor",
-                   "https://client-api.arkoselabs.com/fc/gc/", "about:blank",
-                   "https://facebook.com/"})
-    CHECK(meta::auth_frame_allowed(url));
-  for (auto url : {"http://example.com/", "https://user@example.com/",
-                   "https://example.com:8443/", "file:///test",
-                   "javascript:alert(1)", "oculus://success?token=x",
-                   "data:text/html,x"})
-    CHECK_FALSE(meta::auth_frame_allowed(url));
-  CHECK_FALSE(meta::auth_navigation_allowed("https://www.google.com/recaptcha/"));
-}
 TEST_CASE("entitlements support nodes and edges while retaining completeness") {
   auto j = library_response(Json::array({Json{{"item", title()}}}));
   auto s = meta::parse_library(j);
@@ -122,6 +116,19 @@ TEST_CASE("entitlements support nodes and edges while retaining completeness") {
   CHECK_FALSE(meta::parse_library(j).complete);
   c["page_info"] = {{"has_next_page", "false"}};
   CHECK_THROWS(meta::parse_library(j));
+}
+TEST_CASE("the library lists Gear VR and Go apps, never Rift ones") {
+  auto gear = Json{{"id", "1091161604315290"}, {"display_name", "Gear"}, {"platform", "ANDROID"},
+                   {"latest_supported_binary", {{"__typename", "AndroidBinary"}, {"package_name", "com.example.gear"}, {"id", "1172913769473406"}}}};
+  auto go = Json{{"id", "929143807179080"}, {"display_name", "Go"}, {"platform", "ANDROID_3DOF"}};
+  auto rift = Json{{"id", "1368187813209608"}, {"display_name", "Rift"}, {"platform", "PC"},
+                   {"latest_supported_binary", {{"__typename", "PCBinary"}}}};
+  auto s = meta::parse_library(library_response(Json::array({Json{{"item", gear}}, Json{{"item", go}}, Json{{"item", rift}}})));
+  REQUIRE(s.games.size() == 2);
+  CHECK(s.games[0].package == "com.example.gear");
+  CHECK(s.games[0].live_id == "1172913769473406");
+  CHECK(s.games[1].id == "929143807179080");
+  CHECK(s.complete);
 }
 TEST_CASE("malformed entitlements reject the whole snapshot") {
   for (auto items :
@@ -428,6 +435,104 @@ TEST_CASE("a library Meta keeps failing is listed a page at a time from the head
   CHECK(snapshot.games[2].id == "345678");
 }
 
+TEST_CASE("free trials come from the headset's library and end as a Quest ends them") {
+  // The library query has no trial grants; the headset's lists them with each
+  // app's allowed play time.
+  unsigned headset_queries = 0;
+  meta::Store store("fixture", {}, [&](std::string_view url, const http::Fields& fields) -> Json {
+    std::map<std::string, std::string> f(fields.begin(), fields.end());
+    if (http::parse_url(url).path == "/me") return Json{{"id", "777777"}, {"alias", "fixture"}};
+    if (f["doc_id"] == "4850747515044496")
+      return library_response(Json::array({Json{{"item", title("123456")}}, Json{{"item", title("234567")}}}));
+    CHECK(f["client_doc_id"] == "412097616712440770934752951129");
+    CHECK(parse_json(f["variables"])["fetchAchievementBasedTrialInfo"] == true);
+    ++headset_queries;
+    auto node = [](std::string id, Json extra, Json item_extra) {
+      Json item{{"id", id}, {"display_name", "Game " + id}, {"platform", "ANDROID_6DOF"},
+                {"package_name", "com.example.g" + id}};
+      item.update(item_extra);
+      Json n{{"item", item}};
+      n.update(extra);
+      return Json{{"node", n}};
+    };
+    Json edges = Json::array({node("123456", {{"grant_reason", "TRIAL_OFFER"}, {"expiration_time", 1900000000}},
+                                   {{"allowed_play_time", 1800}}),
+                              node("234567", {{"grant_reason", "PAID_OFFER"}}, Json::object())});
+    return Json{{"data",
+                 {{"entitlements",
+                   {{"active_android_entitlements",
+                     {{"edges", edges}, {"page_info", {{"has_next_page", false}}}}}}}}}};
+  });
+  auto snapshot = store.library();
+  CHECK(headset_queries == 1);
+  CHECK(snapshot.trials_known);
+  REQUIRE(snapshot.games.size() == 2);
+  const auto trial = std::ranges::find(snapshot.games, std::string("123456"), &meta::Game::id);
+  const auto bought = std::ranges::find(snapshot.games, std::string("234567"), &meta::Game::id);
+  REQUIRE(trial != snapshot.games.end());
+  REQUIRE(bought != snapshot.games.end());
+  CHECK(trial->trial_seconds == 1800);
+  CHECK(trial->trial_expires == 1900000000);
+  CHECK(bought->trial_seconds == 0);
+
+  // library.json keeps them, and a listing without trial grants keeps the known ones.
+  Directory d;
+  std::vector<meta::Game> games;
+  library::merge(games, snapshot, "777777");
+  library::save(d.root / "library.json", games);
+  games = library::load(d.root / "library.json");
+  auto saved = std::ranges::find(games, std::string("123456"), &meta::Game::id);
+  REQUIRE(saved != games.end());
+  CHECK(saved->trial_seconds == 1800);
+  auto unknown = snapshot;
+  for (auto& g : unknown.games) g.trial_seconds = 0, g.trial_expires = 0;
+  unknown.trials_known = false;
+  library::merge(games, unknown, "777777");
+  CHECK(std::ranges::find(games, std::string("123456"), &meta::Game::id)->trial_seconds == 1800);
+  // Bought since: Meta lists it without a trial.
+  unknown.trials_known = true;
+  library::merge(games, unknown, "777777");
+  CHECK(std::ranges::find(games, std::string("123456"), &meta::Game::id)->trial_seconds == 0);
+
+  // A purchase on another account is played before a trial.
+  meta::AccountIndex accounts;
+  accounts.accounts = {meta::Account{}, meta::Account{}};
+  accounts.accounts[0].key = "aaaaaaaaaaaa";
+  accounts.accounts[0].account_id = "111";
+  accounts.accounts[1].key = "bbbbbbbbbbbb";
+  accounts.accounts[1].account_id = "222";
+  auto held = meta::card(title("123456"));
+  held.owned = true;
+  held.ownership_account = "111";
+  held.trial_seconds = 1800;
+  auto purchase = held;
+  purchase.ownership_account = "222";
+  purchase.trial_seconds = 0;
+  CHECK(library::owning_accounts({held, purchase}, accounts, "123456") ==
+        std::vector<std::string>{"bbbbbbbbbbbb", "aaaaaaaaaaaa"});
+
+  // The trial ends with its play time, 30 days after its first launch, or with Meta's grant.
+  const std::uint64_t now = 1800000000;
+  CHECK_FALSE(library::trial_status(purchase, {}, now).trial);
+  auto fresh = library::trial_status(held, {}, now);
+  CHECK(fresh.trial);
+  CHECK_FALSE(fresh.ended);
+  CHECK(fresh.seconds_left == 1800);
+  CHECK(library::trial_status(held, {now - 60, 1799001}, now).seconds_left == 1);
+  CHECK(library::trial_status(held, {now - 60, 1800000}, now).ended);
+  CHECK(library::trial_status(held, {now - library::kTrialWindowSeconds, 0}, now).ended);
+  held.trial_expires = now;
+  CHECK(library::trial_status(held, {}, now).ended);
+
+  const auto file = library::trial_file(d.root, "aaaaaaaaaaaa", "123456");
+  CHECK(library::read_trial(file).started == 0);
+  library::write_trial(file, {now, 4242});
+  CHECK(library::read_trial(file).played_ms == 4242);
+  CHECK(library::read_trial(file).started == now);
+  CHECK_THROWS(library::trial_file(d.root, "../escape", "123456"));
+  CHECK_THROWS(library::trial_file(d.root, "aaaaaaaaaaaa", "../1"));
+}
+
 TEST_CASE("plans reject collisions with manifests and partial files") {
   for (auto name :
        {"plan.json", "PLAN.JSON", "plan.json.tmp", "payload.part"}) {
@@ -475,6 +580,8 @@ TEST_CASE("resume checks restart on 200 and validate range and total on 206") {
   CHECK(http::refusal(404).find("came with the headset") != std::string::npos);
   CHECK(http::refusal(404).find("Sign in again") == std::string::npos);
   CHECK(http::refusal(401).find("Sign in again") != std::string::npos);
+  // A 404 from Venture's releases (the 2D component of a diagnostic build) is not Meta's refusal.
+  CHECK(http::refusal(404, false).find("Meta") == std::string::npos);
 }
 TEST_CASE("cross platform filenames and path containment") {
   for (auto name : {"../escape", "a/b", "a\\b", "C:drive", "CON", "aux.txt",
@@ -524,8 +631,41 @@ TEST_CASE(
   result = library::scan(d.root);
   CHECK(result[0].complete);
   CHECK(result[0].bytes == 9);
-  paths::atomic_write(dir / p.files[2].name, "X");
+  paths::atomic_write(dir / p.files[2].name, "");
   CHECK_FALSE(library::scan(d.root)[0].complete);
+}
+TEST_CASE("replaced OBB and asset files keep the install complete and are named, the APK is still size-checked") {
+  Directory d;
+  auto p = meta::build_plan("123456", binary());
+  auto dir = paths::game_dir(d.root, p.package, p.version_code);
+  paths::atomic_write(dir / "plan.json", p.json().dump());
+  REQUIRE(p.files[1].kind == "obb");
+  paths::atomic_write(dir / p.files[0].name, "ABCD");
+  paths::atomic_write(dir / p.files[1].name, "MODDED OBB");
+  paths::atomic_write(dir / p.files[2].name, "AB");
+  auto result = library::scan(d.root);
+  REQUIRE(result.size() == 1);
+  CHECK(result[0].complete);
+  CHECK(result[0].replaced == std::vector<std::string>{p.files[1].name});
+  CHECK(library::install_problems(dir, p).empty());
+  const auto replaced = library::replaced_files(dir, p);
+  REQUIRE(replaced.size() == 1);
+  CHECK(replaced[0] == p.files[1].name + " was replaced (10 bytes; the store's file has 3)");
+  // An empty OBB is damage, not a replacement.
+  paths::atomic_write(dir / p.files[1].name, "");
+  CHECK_FALSE(library::scan(d.root)[0].complete);
+  CHECK(library::replaced_files(dir, p).empty());
+  // An asset file the player edited (H3VR2's .hdog files) is a replacement too.
+  paths::atomic_write(dir / p.files[1].name, "OBB");
+  REQUIRE(p.files[2].kind == "asset");
+  paths::atomic_write(dir / p.files[2].name, "MODDED ASSET");
+  CHECK(library::scan(d.root)[0].complete);
+  CHECK(library::scan(d.root)[0].replaced == std::vector<std::string>{p.files[2].name});
+  paths::atomic_write(dir / p.files[2].name, "AB");
+  // The APK keeps its size check.
+  paths::atomic_write(dir / p.files[0].name, "ABCDE");
+  CHECK_FALSE(library::scan(d.root)[0].complete);
+  CHECK(library::scan(d.root)[0].replaced.empty());
 }
 TEST_CASE("the runtime is never a setting: a saved runtimeExecutable is ignored and dropped") {
   Directory d;
@@ -639,8 +779,9 @@ TEST_CASE("display settings save globally and per game, migrate unknown values a
 TEST_CASE("the desktop mirror is on by default, opt out globally or per game") {
   Directory d;
   auto settings = library::Settings::defaults(d.root);
-  CHECK(settings.display.mirror == "cropped");
-  CHECK(library::mirror_environment(settings.display) == "cropped");
+  // Automatic: cropped on a PC (and in this test, which has no headset panel).
+  CHECK(settings.display.mirror == "auto");
+  CHECK(library::mirror_environment(settings.display) == library::automatic_mirror());
   settings.display.mirror = "full";
   auto off = library::game_display_defaults();
   off.mirror = "off";
@@ -658,8 +799,32 @@ TEST_CASE("the desktop mirror is on by default, opt out globally or per game") {
   json["gameDisplay"] = {{"1", {{"resolution", "go"}}}};
   paths::atomic_write(d.root / "settings.json", json.dump());
   loaded = library::Settings::load(d.root);
-  CHECK(loaded.display.mirror == "cropped");
+  CHECK(loaded.display.mirror == "auto");
   CHECK(loaded.game_display["1"].mirror.empty());
+  // "cropped" saved before "auto" existed was the old default: automatic now.
+  // Once saved again, a chosen "cropped" stays.
+  json["display"] = {{"resolution", "runtime"}, {"mirror", "cropped"}};
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  loaded = library::Settings::load(d.root);
+  CHECK(loaded.display.mirror == "auto");
+  loaded.display.mirror = "cropped";
+  loaded.save(d.root);
+  CHECK(library::Settings::load(d.root).display.mirror == "cropped");
+}
+TEST_CASE("a standalone headset is one whose only displays are built-in DSI panels") {
+  using standalone::classify;
+  CHECK(classify({{"DSI-1", true}, {"DSI-2", true}, {"HDMI-A-1", false}}).standalone);
+  // The Steam Frame: its panel and a writeback (capture) connector, which is no display.
+  CHECK(classify({{"DSI-1", true}, {"Writeback-1", true}}).standalone);
+  CHECK_FALSE(classify({{"Writeback-1", true}}).standalone);
+  // An Arm or x86 laptop's own panel is eDP; any external monitor rules it out.
+  CHECK_FALSE(classify({{"eDP-1", true}}).standalone);
+  CHECK_FALSE(classify({{"DSI-1", true}, {"DP-1", true}}).standalone);
+  CHECK_FALSE(classify({{"HDMI-A-1", true}}).standalone);
+  // Nothing visible: not a headset.
+  CHECK_FALSE(classify({}).standalone);
+  CHECK_FALSE(classify({{"DSI-1", false}}).standalone);
+  CHECK(classify({{"DSI-1", true}}).reason.find("DSI-1") != std::string::npos);
 }
 TEST_CASE("the desktop mirror shows the left eye by default, the right globally or per game") {
   Directory d;
@@ -693,6 +858,98 @@ TEST_CASE("the desktop mirror shows the left eye by default, the right globally 
   CHECK(loaded.display.mirror_eye == "left");
   REQUIRE(loaded.game_display.contains("1"));
   CHECK(loaded.game_display["1"].mirror_eye.empty());
+}
+TEST_CASE("anisotropic filtering is 16x by default on a PC and off on a standalone headset, off or a level globally or per game") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  // This machine is a PC; a standalone headset's default is the game's own.
+  REQUIRE_FALSE(venture::standalone::detect().standalone);
+  CHECK(library::automatic_anisotropy() == "16");
+  CHECK(settings.display.anisotropy == "16");
+  CHECK(library::anisotropy_environment(settings.display) == "16");
+  CHECK_FALSE(library::valid_anisotropy("auto"));
+  CHECK(library::game_display_defaults().anisotropy.empty());
+  settings.display.anisotropy = "8";
+  auto off = library::game_display_defaults();
+  off.anisotropy = "off";
+  settings.game_display["1"] = off;
+  settings.save(d.root);
+  auto json = paths::read_json(d.root / "settings.json");
+  CHECK(json["display"]["anisotropy"] == "8");
+  CHECK(json["display"]["anisotropyChosen"] == true);
+  CHECK(json["gameDisplay"]["1"]["anisotropy"] == "off");
+  auto loaded = library::Settings::load(d.root);
+  CHECK(library::anisotropy_environment(library::effective_display(loaded.display, nullptr)) == "8");
+  CHECK(library::anisotropy_environment(library::effective_display(loaded.display, &loaded.game_display["1"])) == "off");
+  // Unknown values (and the former "auto") load as 16x globally and as the
+  // global choice per game.
+  json["display"]["anisotropy"] = "auto";
+  json["gameDisplay"] = {{"1", {{"anisotropy", "on"}, {"mirror", "full"}}}};
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  loaded = library::Settings::load(d.root);
+  CHECK(loaded.display.anisotropy == "16");
+  CHECK(loaded.game_display["1"].anisotropy.empty());
+}
+TEST_CASE("the sidebar starts expanded") {
+  Directory d;
+  CHECK_FALSE(library::Settings::defaults(d.root).sidebar_collapsed);
+  // Settings saved without the key (older versions) load it expanded too.
+  paths::atomic_write(d.root / "settings.json", "{}");
+  CHECK_FALSE(library::Settings::load(d.root).sidebar_collapsed);
+}
+TEST_CASE("foveation strength is kept for fixed and dynamic apart, globally or per game") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  CHECK(library::foveation_fixed_level_environment(settings.display) == "medium");
+  CHECK(library::foveation_dynamic_level_environment(settings.display) == "high");
+  CHECK(library::game_display_defaults().foveation_fixed_level.empty());
+  CHECK(library::game_display_defaults().foveation_dynamic_level.empty());
+  settings.display.foveation_fixed_level = "low";
+  auto game = library::game_display_defaults();
+  game.foveation_dynamic_level = "medium";
+  settings.game_display["1"] = game;
+  settings.save(d.root);
+  auto json = paths::read_json(d.root / "settings.json");
+  CHECK(json["display"]["foveationFixedLevel"] == "low");
+  CHECK(json["display"]["foveationDynamicLevel"] == "high");
+  CHECK(json["gameDisplay"]["1"]["foveationDynamicLevel"] == "medium");
+  auto loaded = library::Settings::load(d.root);
+  const auto own = library::effective_display(loaded.display, &loaded.game_display["1"]);
+  CHECK(library::foveation_fixed_level_environment(own) == "low");
+  CHECK(library::foveation_dynamic_level_environment(own) == "medium");
+  // Unknown values load as the default: the mode's own globally, the global choice per game.
+  json["display"]["foveationFixedLevel"] = "max";
+  json["gameDisplay"]["1"]["foveationDynamicLevel"] = "auto";
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  loaded = library::Settings::load(d.root);
+  CHECK(loaded.display.foveation_fixed_level == "medium");
+  // Nothing valid left for the game, so it keeps no entry of its own.
+  CHECK(!loaded.game_display.contains("1"));
+}
+TEST_CASE("foveated rendering is dynamic by default, fixed or off globally or per game") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  CHECK(settings.display.foveation == "dynamic");
+  CHECK(library::foveation_environment(settings.display) == "dynamic");
+  CHECK(library::game_display_defaults().foveation.empty());
+  settings.display.foveation = "fixed";
+  auto off = library::game_display_defaults();
+  off.foveation = "off";
+  settings.game_display["1"] = off;
+  settings.save(d.root);
+  auto json = paths::read_json(d.root / "settings.json");
+  CHECK(json["display"]["foveation"] == "fixed");
+  CHECK(json["gameDisplay"]["1"]["foveation"] == "off");
+  auto loaded = library::Settings::load(d.root);
+  CHECK(library::foveation_environment(library::effective_display(loaded.display, nullptr)) == "fixed");
+  CHECK(library::foveation_environment(library::effective_display(loaded.display, &loaded.game_display["1"])) == "off");
+  // Unknown values load as the default: dynamic globally, the global choice per game.
+  json["display"]["foveation"] = "eye";
+  json["gameDisplay"] = {{"1", {{"foveation", "on"}}}};
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  loaded = library::Settings::load(d.root);
+  CHECK(loaded.display.foveation == "dynamic");
+  CHECK_FALSE(loaded.game_display.contains("1"));  // nothing of its own left: it follows the global setting
 }
 TEST_CASE("the game's audio on the PC is off by default, on globally or per game") {
   Directory d;
@@ -767,6 +1024,42 @@ TEST_CASE("a game's advanced switches pass only the variables it changed") {
   paths::atomic_write(d.root / "settings.json", json.dump());
   auto loaded = library::Settings::load(d.root);
   CHECK(loaded.game_display["1"] == game);
+}
+TEST_CASE("the performance overlay is off by default, on globally or per game") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  CHECK(settings.display.overlay == "off");
+  CHECK(library::overlay_environment(settings.display) == "off");
+  CHECK(library::game_display_defaults().overlay.empty());
+  settings.display.overlay = "on";
+  auto off = library::game_display_defaults();
+  off.overlay = "off";
+  settings.game_display["1"] = off;
+  settings.game_display["2"] = library::game_display_defaults();
+  settings.save(d.root);
+  auto json = paths::read_json(d.root / "settings.json");
+  CHECK(json["display"]["overlay"] == "on");
+  CHECK(json["gameDisplay"]["1"]["overlay"] == "off");
+  auto loaded = library::Settings::load(d.root);
+  CHECK(library::overlay_environment(library::effective_display(loaded.display, nullptr)) == "on");
+  CHECK(library::overlay_environment(library::effective_display(loaded.display, &loaded.game_display["1"])) == "off");
+  CHECK_FALSE(loaded.game_display.contains("2"));
+  // Globally off, one game on.
+  loaded.display.overlay = "off";
+  auto on = library::game_display_defaults();
+  on.overlay = "on";
+  CHECK(library::overlay_environment(library::effective_display(loaded.display, &on)) == "on");
+  // Settings from before the choice, and unknown values, load as off.
+  json["display"] = {{"mirror", "full"}};
+  json["gameDisplay"] = {{"3", {{"overlay", "maybe"}, {"mirror", "full"}}}};
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  loaded = library::Settings::load(d.root);
+  CHECK(loaded.display.overlay == "off");
+  REQUIRE(loaded.game_display.contains("3"));
+  CHECK(loaded.game_display["3"].overlay.empty());
+  json["display"] = {{"overlay", true}};
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  CHECK(library::Settings::load(d.root).display.overlay == "off");
 }
 TEST_CASE("a game's texture compression follows the global one unless it picks its own") {
   Directory d;
@@ -974,7 +1267,8 @@ TEST_CASE("debug reports keep the last launch and leave out names, folders and t
   std::ifstream in(file, std::ios::binary);
   std::string report((std::istreambuf_iterator<char>(in)), {});
   CHECK(file.parent_path() == data / "reports");
-  CHECK(report.find("Venture: 9.9.9") != std::string::npos);
+  CHECK(report.find("Venture: 9.9.9 (stable build)") != std::string::npos);
+  CHECK(report.find("Update channel: stable\n") != std::string::npos);
   CHECK(report.find("Game: com.example.game") != std::string::npos);
   CHECK(report.find("started from ~") != std::string::npos);
   CHECK(report.find("runtime-com.example.game-20260101-000000-1-2.dmp") != std::string::npos);
@@ -1150,6 +1444,10 @@ TEST_CASE("a game that asked Meta for its user without a sign-in is recognised f
   CHECK(library::missing_expansion(write("obb.log", missing_line + unity_error)) == "patch.42.com.example.game.obb");
   CHECK(library::missing_expansion(write("obb-error-first.log", unity_error + missing_line)) ==
         "patch.42.com.example.game.obb");
+  CHECK(library::needed_android_2d(write("android-2d.log", "  3.0 1 E [launch] Needs Android 2D support: the game "
+                                         "uses android/widget/Switch, which only Android 2D support has\n")));
+  CHECK_FALSE(library::needed_android_2d(write("android-2d-other.log", unity_error)));
+  CHECK_FALSE(library::needed_android_2d(dir / "missing.log"));
   // A probe for an optional file the game never complains about is not the cause.
   CHECK(library::missing_expansion(write("obb-probe.log", missing_line)).empty());
   CHECK(library::missing_expansion(write("obb-played.log", missing_line + unity_error +
@@ -1231,6 +1529,35 @@ TEST_CASE("a runtime that ends on a fatal signal reports the signal and its trap
         "(SI_QUEUE) in tid 1001");
 }
 
+TEST_CASE("an optional library probe is never the stop reason; a fail-fast stop names its record") {
+  // A user report (H3VR2, 0.2.5): the launcher blamed Unity's probe for
+  // liblibhaptics_sdk.so, which it follows by loading libhaptics_sdk.so. The
+  // runtime logs an absent requested library as a warning, as Android logs nothing.
+  const std::string probe = "  12202.583 13404 I [java] Loading guest library liblibhaptics_sdk.so\n"
+                            "  12202.583 13404 W [linker] library not found: liblibhaptics_sdk.so\n"
+                            "  12202.583 13404 W [java] load_guest_library: library not found: liblibhaptics_sdk.so\n"
+                            "  12202.584 13404 I [java] Loading guest library libhaptics_sdk.so\n"
+                            "  12202.661 13404 I [xr] Guest instance created for com.rustltd.h3vr2 on SteamVR/OpenXR\n";
+  constexpr int fail_fast = -1073740791;  // 0xC0000409
+  CHECK(library::runtime_failure(probe, fail_fast) == "The runtime stopped unexpectedly (exit code 0xC0000409).");
+  // A __fastfail in a host library: the supervisor quotes Windows Error Reporting's record.
+  const std::string wer = "  12211.283 30416 E [runtime] The app process ended with status 0xC0000409 (a fail-fast "
+                          "stop, which no crash handler sees). Windows Error Reporting: exception 0xc0000409 in "
+                          "vrclient_x64.dll+0x1a2b3\n";
+  CHECK(library::runtime_failure(probe + wer, fail_fast) ==
+        "The app process ended with status 0xC0000409 (a fail-fast stop, which no crash handler sees). Windows "
+        "Error Reporting: exception 0xc0000409 in vrclient_x64.dll+0x1a2b3");
+  // Venture's own deliberate stop (a failed JIT assertion, then std::terminate) names its cause and dump.
+  const std::string abort = "  12205.1 428 E [jit] JIT assertion failed: false (Unreachable code!)\n"
+                            " E [runtime] Host abort: std::terminate was called: JIT assertion failed: false "
+                            "(Unreachable code!) (thread 428)\n"
+                            " E [host-stack]   #0 venture-runtime.exe+0x1234\n"
+                            " I [runtime] Crash dump: C:\\logs\\runtime-com.rustltd.h3vr2.dmp\n";
+  CHECK(library::runtime_failure(probe + abort, fail_fast) ==
+        "Host abort: std::terminate was called: JIT assertion failed: false (Unreachable code!) (thread 428) "
+        "Crash dump: C:\\logs\\runtime-com.rustltd.h3vr2.dmp");
+}
+
 TEST_CASE("an uncaught Java exception that closed the app is the stop reason, not a later error line") {
   // Pinball FX VR: ProfileInstaller's NoClassDefFoundError closed the app; the
   // report quoted an unrelated error line logged before it, then ones logged after.
@@ -1277,6 +1604,159 @@ TEST_CASE("a game closed while hung reports that it stopped responding, not a st
                                                                        "(SEGV_MAPERR), fault addr 0x0 in tid 1003"));
 }
 
+TEST_CASE("a GPU device loss is reported as the reason, not as a hang") {
+  // A Pavlov report (0.2.5, RX 6750 XT): the device-loss path logs every guest
+  // thread's stack as a snapshot before ending the app, so the launcher said the
+  // game stopped responding, and a repeated error summary came after the loss.
+  const std::string lost =
+      "  537.552 3 W [vulkan-fault] lost device: AMD Radeon RX 6750 XT (vendor=0x1002, device=0x73df)\n"
+      "  537.557 3 E [signal] guest tid 1024: vkQueueSubmit returned VK_ERROR_DEVICE_LOST; guest registers and "
+      "frames:\n"
+      "  537.574 3 E [startup-snapshot] raw guest stacks reason=vulkan-device-lost registry_available=true "
+      "dropped=0 state=last-saved\n"
+      "  537.575 3 E [startup-snapshot] guest tid=1000 pc=0x100000009f28 (host call libc.so!usleep) lr=0x0 "
+      "sp=0x1000044045f0\n"
+      "  537.696 3 E [vulkan-fault] Native Vulkan device lost on guest tid 1024; ending the app as a fatal error\n"
+      "  537.704 5 E [bhaptics] getBondedDevices: Need android.permission.BLUETOOTH_CONNECT permission (3 times "
+      "in the last 9.5 s)\n";
+  CHECK(library::runtime_failure(lost, 1) ==
+        "The runtime stopped unexpectedly (exit code 1). Last error: Native Vulkan device lost on guest tid 1024; "
+        "ending the app as a fatal error");
+  // ANGLE's GL_CONTEXT_LOST ends the app the same way.
+  const std::string angle =
+      "  12.0 3 E [startup-snapshot] guest tid=1000 pc=0x0 lr=0x0 sp=0x0\n"
+      "  12.1 3 E [gfx] ANGLE: GL_CONTEXT_LOST (glGetError); the GPU device was lost, ending the app as a fatal "
+      "error\n";
+  CHECK(library::runtime_failure(angle, 1).ends_with(
+      "Last error: ANGLE: GL_CONTEXT_LOST (glGetError); the GPU device was lost, ending the app as a fatal error"));
+
+  // A capture tool injected into the game (Medal on an AMD RX 6750 XT): the
+  // launcher names it before the device loss, from the runtime's last check.
+  const std::string medal =
+      "  2.0 1 W [modules] Injected modules: Medal\n"
+      "  500.0 3 I [modules] Injected module: C:\\Users\\u\\AppData\\Local\\Medal\\MedalHook_x64.dll (product "
+      "\"Medal\")\n"
+      "  537.0 3 W [modules] Injected modules: Medal, OBS Studio\n";
+  CHECK(library::runtime_failure(medal + lost, 1) ==
+        "The runtime stopped unexpectedly (exit code 1). Capture or overlay programs (Medal, OBS Studio) were loaded "
+        "into the game. Close them fully, then try again. Last error: Native Vulkan device lost on guest tid 1024; "
+        "ending the app as a fatal error");
+  CHECK(library::runtime_failure("  2.0 1 W [modules] Injected modules: Medal\n" + angle, 1)
+            .starts_with("The runtime stopped unexpectedly (exit code 1). A capture or overlay program (Medal) was "
+                         "loaded into the game. Close it fully, then try again. Last error: ANGLE: GL_CONTEXT_LOST"));
+  // The last check found none: nothing to name.
+  CHECK(library::runtime_failure(medal + "  537.5 3 I [modules] Injected modules: none\n" + lost, 1) ==
+        "The runtime stopped unexpectedly (exit code 1). Last error: Native Vulkan device lost on guest tid 1024; "
+        "ending the app as a fatal error");
+  // A crash that is not a device loss is not blamed on them.
+  const std::string segv = "  700.0 3 E [libc] Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 3\n";
+  CHECK(library::runtime_failure(medal + segv, 139).find("overlay") == std::string::npos);
+}
+
+TEST_CASE("injected modules: what counts as injected, its program name and the log lines") {
+  using namespace venture::injected_modules;
+  const std::vector<std::string> roots = {"C:\\Windows\\System32", "C:\\Windows\\SysWOW64", "C:\\Windows\\WinSxS",
+                                          "C:\\Program Files\\Venture\\", "D:\\Steam\\steamapps\\common\\SteamVR"};
+  // Windows' folders (the DriverStore is in System32), Venture's install and the runtime: case and separators aside.
+  CHECK(inside("C:\\WINDOWS\\system32\\kernel32.dll", roots, true));
+  CHECK(inside("c:/windows/System32/DriverStore/FileRepository/u0401234.inf_amd64/B401/amdvlk64.dll", roots, true));
+  CHECK(inside("C:\\Windows\\WinSxS\\amd64_microsoft.windows.common-controls\\comctl32.dll", roots, true));
+  CHECK(inside("C:\\Program Files\\Venture\\java\\bin\\server\\jvm.dll", roots, true));
+  CHECK(inside("C:\\Program Files\\Venture\\libEGL.dll", roots, true));
+  CHECK(inside("D:\\Steam\\steamapps\\common\\SteamVR\\bin\\win64\\vrclient_x64.dll", roots, true));
+  // Not a prefix of a different folder, and not elsewhere.
+  CHECK_FALSE(inside("C:\\Program Files\\Venture Tools\\hook.dll", roots, true));
+  CHECK_FALSE(inside("C:\\Windows\\System32", roots, true));
+  CHECK_FALSE(inside("C:\\Users\\u\\AppData\\Local\\Medal\\app-4.2\\MedalHook_x64.dll", roots, true));
+  CHECK_FALSE(inside("C:\\Windows\\Temp\\hook.dll", roots, true));
+  // Linux paths compare exactly.
+  const std::vector<std::string> posix = {"/usr/lib"};
+  CHECK(inside("/usr/lib/libc.so.6", posix, false));
+  CHECK_FALSE(inside("/USR/lib/libc.so.6", posix, false));
+
+  // The program a user knows: product, else description, else file name.
+  const Module medal{"C:\\Users\\u\\AppData\\Local\\Medal\\MedalHook_x64.dll", "Medal", "Medal B.V.", "Medal hook",
+                     "4.2.0.0"};
+  const Module described{"C:\\Tools\\capture64.dll", "", "Example Co", "Example Capture Hook", ""};
+  const Module bare{"C:\\Tools\\inject64.dll"};
+  const Module comma{"/opt/x/libhook.so", "Hook, Inc. Overlay"};
+  CHECK(program_name(medal) == "Medal");
+  CHECK(program_name(described) == "Example Capture Hook");
+  CHECK(program_name(bare) == "inject64.dll");
+  CHECK(program_name(comma) == "Hook Inc. Overlay");
+  const Module medal_overlay{"C:\\Users\\u\\AppData\\Local\\Medal\\MedalOverlay.dll", "Medal"};
+  CHECK(summary(std::vector<Module>{medal, medal_overlay, bare}) == "Medal, inject64.dll");
+  CHECK(summary(std::vector<Module>{}) == "none");
+  CHECK(detail(medal) == "C:\\Users\\u\\AppData\\Local\\Medal\\MedalHook_x64.dll (product \"Medal\", company "
+                         "\"Medal B.V.\", version \"4.2.0.0\")");
+  CHECK(detail(described) == "C:\\Tools\\capture64.dll (company \"Example Co\", description \"Example Capture Hook\")");
+  CHECK(detail(bare) == "C:\\Tools\\inject64.dll");
+
+  // Read back from a runtime log: the last summary, every detail once.
+  const std::string log = "  1.0 1 I [modules] Injected module: C:\\a.dll\r\n"
+                          "  1.0 1 W [modules] Injected modules: A\r\n"
+                          "  2.0 1 I [other] Injected modules: not a module line\n"
+                          "  3.0 1 I [modules] Injected module: C:\\b.dll (product \"B\")\n"
+                          "  3.0 1 I [modules] Injected module: C:\\a.dll\n"
+                          "  3.0 1 W [modules] Injected modules: A, B\n";
+  CHECK(last_programs(log) == "A, B");
+  CHECK(details(log) == std::vector<std::string>{"C:\\a.dll", "C:\\b.dll (product \"B\")"});
+  CHECK(last_programs(log + "  4.0 1 I [modules] Injected modules: none\n").empty());
+  CHECK(last_programs("").empty());
+  // The program that started Venture (Steam, from a library shortcut): the folders of its
+  // ancestors, not the system's or Venture's own, and its modules listed but never named.
+  const std::vector<std::string> ancestors = {"C:\\Program Files\\Venture\\venture.exe",
+                                              "D:\\Steam\\steam.exe", "C:\\WINDOWS\\explorer.exe",
+                                              "C:\\Windows\\System32\\svchost.exe", "d:/steam/steamwebhelper.exe"};
+  const std::vector<std::string> excluded = {"C:\\Windows", "C:\\Program Files\\Venture"};
+  CHECK(starter_folders(ancestors, excluded, true) == std::vector<std::string>{"D:\\Steam"});
+  CHECK(starter_folders(std::vector<std::string>{"/usr/bin/bash", "/home/u/.steam/steam/ubuntu12_32/steam"},
+                        std::vector<std::string>{"/usr"}, false) ==
+        std::vector<std::string>{"/home/u/.steam/steam/ubuntu12_32"});
+  CHECK(starter_folders(std::vector<std::string>{"steam.exe", "/init"}, excluded, true).empty());
+  Module overlay{"D:\\Steam\\gameoverlayrenderer64.dll", "Steam", "Valve Corporation"};
+  overlay.from_starter = inside(overlay.path, starter_folders(ancestors, excluded, true), true);
+  CHECK(overlay.from_starter);
+  CHECK(summary(std::vector<Module>{overlay}) == "none");
+  CHECK(summary(std::vector<Module>{overlay, medal}) == "Medal");
+  CHECK(detail(overlay) == "D:\\Steam\\gameoverlayrenderer64.dll (product \"Steam\", company \"Valve Corporation\", "
+                           "from the program that started Venture)");
+  CHECK(detail(Module{"D:\\Steam\\x.dll", "", "", "", "", true}) ==
+        "D:\\Steam\\x.dll (from the program that started Venture)");
+  CHECK(device_loss_advice("Medal") ==
+        "A capture or overlay program (Medal) was loaded into the game. Close it fully, then try again.");
+
+  // A forced check is logged, also when it finds nothing (the runtime tests in this
+  // process may have made the first check already).
+  {
+    const auto path = fs::temp_directory_path() / ("venture-modules-log-" + std::to_string(current_process_id()));
+    const auto level = log::level();  // other tests may have raised it
+    log::set_level(log::Level::info);
+    log::set_file(paths::utf8(path));
+    log_loaded(true);
+    log::set_file("");
+    log::set_level(level);
+    std::ifstream in(path, std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    in.close();
+    fs::remove(path);
+    CHECK(text.find("[modules] Injected modules: ") != std::string::npos);
+  }
+
+  // This process: whatever is listed comes from none of the system's folders.
+  const auto modules = scan();
+  for (const auto &module : modules) {
+    INFO(module.path);
+    CHECK_FALSE(module.path.empty());
+#ifdef _WIN32
+    std::string low = module.path;
+    for (auto &c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+    CHECK(low.find("\\system32\\") == std::string::npos);
+    CHECK(low.find("\\winsxs\\") == std::string::npos);
+#endif
+  }
+}
+
 TEST_CASE("a HotSpot fatal error report names the native crash like Venture's crash reporter") {
   // AC Nexus on AMD: a crash in the Vulkan loader on Unity's Java render thread
   // went to HotSpot's handler, which exits 1; the launcher showed a missing
@@ -1314,7 +1794,11 @@ TEST_CASE("updates pick this platform's release file and its checksum") {
     {"name": "SHA256SUMS", "size": 300, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/SHA256SUMS"},
     {"name": "Venture-9-linux-x86_64.AppImage", "size": 7, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/Venture-9-linux-x86_64.AppImage"},
     {"name": "Venture-windows64-setup.exe", "size": 9, "browser_download_url": "https://evil.example/Venture-windows64-setup.exe"},
-    {"name": "Venture-windows64.zip", "size": 8, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/Venture-windows64.zip"}]})");
+    {"name": "Venture-windows64.zip", "size": 8, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/Venture-windows64.zip"},
+    {"name": "venture-9-android-arm64.apk", "size": 6, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/venture-9-android-arm64.apk"}]})");
+  const auto apk = update::pick(release, update::Method::apk);
+  REQUIRE(apk);
+  CHECK(apk->name == "venture-9-android-arm64.apk");
   const auto image = update::pick(release, update::Method::appimage);
   REQUIRE(image);
   CHECK(image->name == "Venture-9-linux-x86_64.AppImage");
@@ -1328,6 +1812,216 @@ TEST_CASE("updates pick this platform's release file and its checksum") {
   CHECK(update::expected_sum(text, "Venture-windows64-setup.exe") == std::string(64, 'a'));
   CHECK(update::expected_sum(text, "Venture-9-linux-x86_64.AppImage") == b);
   CHECK(update::expected_sum(text, "Venture-windows64.zip").empty());
+}
+
+TEST_CASE("update check compares versions, pre-releases before their release") {
+  using namespace venture::launcher;
+  CHECK(update::newer_version("v0.3.0", "0.2.5"));
+  CHECK(update::newer_version("v0.2.5.1", "0.2.5"));
+  CHECK_FALSE(update::newer_version("v0.2.5", "0.2.5"));
+  CHECK_FALSE(update::newer_version("v0.2.5", "0.3.0-alpha"));
+  // A pre-release moves on to its release and later ones, never back.
+  CHECK(update::newer_version("v0.3.0", "0.3.0-alpha.1"));
+  CHECK(update::newer_version("v0.3.1", "0.3.0-alpha"));
+  CHECK_FALSE(update::newer_version("v0.3.0-alpha", "0.3.0"));
+  // Pre-releases of one version in semantic versioning's order: numbers
+  // numerically, below words, and a longer suffix after its prefix.
+  CHECK(update::newer_version("v0.3.0-alpha.2", "0.3.0-alpha.1"));
+  CHECK(update::newer_version("v0.3.0-alpha.10", "0.3.0-alpha.9"));
+  CHECK(update::newer_version("v0.3.0-alpha.1", "0.3.0-alpha"));
+  CHECK(update::newer_version("v0.3.0-alpha.beta", "0.3.0-alpha.1"));
+  CHECK(update::newer_version("v0.3.0-beta", "0.3.0-alpha.7"));
+  CHECK(update::newer_version("v0.3.0-rc.1", "0.3.0-beta.2"));
+  CHECK_FALSE(update::newer_version("v0.3.0-alpha.2", "0.3.0-alpha.2"));
+  CHECK_FALSE(update::newer_version("v0.3.0-alpha.1", "0.3.0-alpha.2"));
+  CHECK(update::compare_versions("0.3.0-alpha.02", "0.3.0-alpha.2") == 0);
+  CHECK(update::compare_versions("v0.3", "0.3.0.0") == 0);
+  CHECK(update::newer_version("v0.3.0-alpha.1", "0.2.5.1"));
+  CHECK_FALSE(update::newer_version("v0.3.x", "0.2.5"));
+  CHECK_FALSE(update::newer_version("v0..3", "0.2.5"));
+  CHECK_FALSE(update::newer_version("v0.3.0-", "0.2.5"));
+  CHECK_FALSE(update::newer_version("v0.3.0-alpha..1", "0.2.5"));
+  CHECK_FALSE(update::newer_version("", "0.2.5"));
+  CHECK_FALSE(update::compare_versions("0.3.0", "nightly"));
+  CHECK(update::prerelease("0.3.0-alpha.2"));
+  CHECK(update::prerelease("v0.3.0-rc"));
+  CHECK_FALSE(update::prerelease("0.2.5.1"));
+  CHECK_FALSE(update::prerelease("0.3.0-"));
+}
+
+TEST_CASE("update channels: what each offers, and when Stable goes back") {
+  using namespace venture::launcher;
+  using update::Channel;
+  // Stable: full releases that are later; never a pre-release.
+  CHECK(update::offered("v0.2.5.1", "0.2.5", Channel::stable));
+  CHECK_FALSE(update::offered("v0.3.0-alpha.2", "0.2.5.1", Channel::stable));
+  // A release build is never offered an older or the same release.
+  CHECK_FALSE(update::offered("v0.2.5", "0.2.5.1", Channel::stable));
+  CHECK_FALSE(update::offered("v0.2.5.1", "0.2.5.1", Channel::stable));
+  // Experimental: anything later, pre-release or not; never older.
+  CHECK(update::offered("v0.3.0-alpha.2", "0.2.5.1", Channel::experimental));
+  CHECK(update::offered("v0.3.0-alpha.3", "0.3.0-alpha.2", Channel::experimental));
+  CHECK(update::offered("v0.3.0", "0.3.0-alpha.3", Channel::experimental));
+  CHECK_FALSE(update::offered("v0.2.5.1", "0.3.0-alpha.2", Channel::experimental));
+  CHECK_FALSE(update::offered("v0.3.0-alpha.1", "0.3.0-alpha.2", Channel::experimental));
+  // A pre-release build on Stable is offered the latest stable release, older or newer.
+  CHECK(update::offered("v0.2.5.1", "0.3.0-alpha.2", Channel::stable));
+  CHECK(update::offered("v0.3.0", "0.3.0-alpha.2", Channel::stable));
+  CHECK(update::offered("v0.3.1", "0.3.0-alpha.2", Channel::stable));
+  CHECK_FALSE(update::offered("v0.3.0-alpha.3", "0.3.0-alpha.2", Channel::stable));
+  CHECK_FALSE(update::offered("nightly", "0.3.0-alpha.2", Channel::stable));
+  // Android refuses an APK whose version code (major.minor.patch) is lower.
+  CHECK(update::android_refuses("v0.2.5.1", "0.3.0-alpha.2"));
+  CHECK_FALSE(update::android_refuses("v0.3.0", "0.3.0-alpha.2"));  // same code
+  CHECK_FALSE(update::android_refuses("v0.3.1", "0.3.0-alpha.2"));
+  CHECK_FALSE(update::android_refuses("v0.2.5.1", "0.2.5"));
+}
+
+TEST_CASE("a new version takes its own build's update channel; a choice holds until then") {
+  using namespace venture::launcher;
+  using update::Channel;
+  CHECK(update::channel_of("0.3.0-alpha.2") == Channel::experimental);
+  CHECK(update::channel_of("0.3.0") == Channel::stable);
+  CHECK(update::channel_for_run("", "0.2.5") == Channel::stable);
+  CHECK(update::channel_for_run("0.2.5", "0.3.0-alpha.1") == Channel::experimental);
+  CHECK_FALSE(update::channel_for_run("0.3.0-alpha.1", "0.3.0-alpha.1"));
+
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  CHECK_FALSE(settings.experimental_updates);
+  // A first run (or an upgrade from a version that kept no record) of a pre-release.
+  CHECK(update::adopt_build_channel(settings, "0.3.0-alpha.1"));
+  CHECK(settings.experimental_updates);
+  CHECK(settings.last_run_version == "0.3.0-alpha.1");
+  // The user picks Stable; running the same build again keeps that choice.
+  settings.experimental_updates = false;
+  settings.save(d.root);
+  settings = library::Settings::load(d.root);
+  CHECK_FALSE(settings.experimental_updates);
+  CHECK(settings.last_run_version == "0.3.0-alpha.1");
+  CHECK_FALSE(update::adopt_build_channel(settings, "0.3.0-alpha.1"));
+  CHECK_FALSE(settings.experimental_updates);
+  // Another pre-release (an update, another AppImage file) sets experimental again.
+  CHECK(update::adopt_build_channel(settings, "0.3.0-alpha.2"));
+  CHECK(settings.experimental_updates);
+  // A stable build installed over it switches back to stable.
+  CHECK(update::adopt_build_channel(settings, "0.3.0"));
+  CHECK_FALSE(settings.experimental_updates);
+  // The user picks Experimental on a stable build; it holds for that build.
+  settings.experimental_updates = true;
+  CHECK_FALSE(update::adopt_build_channel(settings, "0.3.0"));
+  CHECK(settings.experimental_updates);
+  settings.save(d.root);
+  CHECK(paths::read_json(d.root / "settings.json").value("updateChannel", "") == "experimental");
+  CHECK(library::Settings::load(d.root).experimental_updates);
+}
+
+TEST_CASE("the experimental channel takes the newest non-draft release of a release list") {
+  using namespace venture::launcher;
+  using update::Channel;
+  // GitHub's /releases, newest first by date, which is not trusted for order.
+  const auto list = Json::parse(R"([
+    {"tag_name": "v0.3.1-alpha.1", "draft": true, "prerelease": true},
+    {"tag_name": "v0.3.0-alpha.3", "draft": false, "prerelease": true},
+    {"tag_name": "v0.2.5.1", "draft": false, "prerelease": false},
+    {"tag_name": "v0.3.0-alpha.10", "draft": false, "prerelease": true},
+    {"tag_name": "nightly", "draft": false, "prerelease": true},
+    {"tag_name": "v0.2.5", "draft": false, "prerelease": false},
+    "junk"])");
+  const Json* newest = update::newest_release(list, Channel::experimental);
+  REQUIRE(newest);
+  CHECK(newest->value("tag_name", "") == "v0.3.0-alpha.10");
+  const Json* stable = update::newest_release(list, Channel::stable);
+  REQUIRE(stable);
+  CHECK(stable->value("tag_name", "") == "v0.2.5.1");
+  // A full release that overtakes the pre-releases is the newest.
+  auto later = list;
+  later.push_back(Json{{"tag_name", "v0.3.0"}, {"draft", false}, {"prerelease", false}});
+  CHECK(update::newest_release(later, Channel::experimental)->value("tag_name", "") == "v0.3.0");
+  // GitHub's flag marks a pre-release even without a suffix.
+  const auto flagged = Json::parse(R"([{"tag_name": "v0.4.0", "draft": false, "prerelease": true}])");
+  CHECK(update::newest_release(flagged, Channel::experimental));
+  CHECK_FALSE(update::newest_release(flagged, Channel::stable));
+  CHECK_FALSE(update::newest_release(Json::parse(R"([{"tag_name": "v1.0.0", "draft": true}])"), Channel::experimental));
+  CHECK_FALSE(update::newest_release(Json::parse("[]"), Channel::experimental));
+  CHECK_FALSE(update::newest_release(Json::parse("{}"), Channel::experimental));
+}
+
+TEST_CASE("pre-release assets are picked for each update method and processor") {
+  using namespace venture::launcher;
+  const std::string base = "https://github.com/Villagers654/Venture/releases/download/v0.3.0-alpha.2/";
+  auto asset = [&](std::string name) {
+    return Json{{"name", name}, {"size", 5}, {"browser_download_url", base + name}};
+  };
+  // Packages carry the plain numbers; a suffix in a name is accepted too.
+  const Json release{{"tag_name", "v0.3.0-alpha.2"}, {"prerelease", true},
+                     {"assets", Json::array({asset("SHA256SUMS"), asset("Venture-windows64-setup.exe"),
+                                             asset("Venture-0.3.0-linux-x86_64.AppImage"),
+                                             asset("Venture-0.3.0-alpha.2-linux-aarch64.AppImage"),
+                                             asset("Venture-0.3.0-linux-aarch64.tar.gz"),
+                                             asset("venture-0.3.0-android-arm64.apk")})}};
+  CHECK(update::pick(release, update::Method::installer)->name == "Venture-windows64-setup.exe");
+  CHECK(update::pick(release, update::Method::apk)->name == "venture-0.3.0-android-arm64.apk");
+  CHECK(update::pick(release, update::Method::appimage, "x86_64")->name == "Venture-0.3.0-linux-x86_64.AppImage");
+  CHECK(update::pick(release, update::Method::appimage, "aarch64")->name ==
+        "Venture-0.3.0-alpha.2-linux-aarch64.AppImage");
+  CHECK_FALSE(update::pick(release, update::Method::page));
+  CHECK(update::sums(release));
+#ifndef _WIN32
+  // An extracted tarball updates from this processor's tarball.
+  CHECK(update::pick(release, update::Method::folder, "aarch64")->name == "Venture-0.3.0-linux-aarch64.tar.gz");
+  CHECK_FALSE(update::pick(release, update::Method::folder, "x86_64"));
+#endif
+  // A release without this processor's AppImage falls back to the page (no file).
+  const Json x86_only{{"assets", Json::array({asset("Venture-0.3.0-linux-x86_64.AppImage")})}};
+  CHECK_FALSE(update::pick(x86_only, update::Method::appimage, "aarch64"));
+}
+
+TEST_CASE("a zip copy's update swaps in the new release's files and removes the old ones at the next start") {
+  using namespace venture::launcher;
+  const std::string base = "https://github.com/Villagers654/Venture/releases/download/v0.3.0-alpha.19/";
+  const Json release{{"assets", Json::array({Json{{"name", "Venture-windows64.zip"}, {"size", 5},
+                                                  {"browser_download_url", base + "Venture-windows64.zip"}}})}};
+#ifdef _WIN32
+  CHECK(update::pick(release, update::Method::folder)->name == "Venture-windows64.zip");
+#endif
+  const auto dir = fs::temp_directory_path() / ("venture-folder-update-" + std::to_string(current_process_id()));
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const auto root = dir / "Venture", staged = dir / "staged";
+  auto write = [](const fs::path &file, std::string_view text) {
+    fs::create_directories(file.parent_path());
+    std::ofstream(file, std::ios::binary) << text;
+  };
+  auto read = [](const fs::path &file) { return venture::paths::read(file); };
+  write(root / "release-files.json", R"({"files":["venture.exe","lib/old.dll","lib/kept.dll"]})");
+  write(root / "venture.exe", "old exe");
+  write(root / "lib/old.dll", "dropped");
+  write(root / "lib/kept.dll", "old kept");
+  write(root / "settings-of-the-user.txt", "mine");
+  write(staged / "release-files.json", R"({"files":["venture.exe","lib/kept.dll","lib/new/added.dll"]})");
+  write(staged / "venture.exe", "new exe");
+  write(staged / "lib/kept.dll", "new kept");
+  write(staged / "lib/new/added.dll", "added");
+  update::swap_folder(staged, root);
+  CHECK(read(root / "venture.exe") == "new exe");
+  CHECK(read(root / "lib/kept.dll") == "new kept");
+  CHECK(read(root / "lib/new/added.dll") == "added");
+  CHECK(read(root / "release-files.json").find("added.dll") != std::string::npos);
+  CHECK_FALSE(fs::exists(root / "lib/old.dll"));
+  // The replaced files wait aside (a running one cannot be deleted) until the next start.
+  CHECK(read(root / "venture.exe.old-update") == "old exe");
+  CHECK(read(root / "lib/old.dll.old-update") == "dropped");
+  update::finish_folder_update(root);
+  CHECK_FALSE(fs::exists(root / "venture.exe.old-update"));
+  CHECK_FALSE(fs::exists(root / "lib/old.dll.old-update"));
+  CHECK_FALSE(fs::exists(root / "lib/kept.dll.old-update"));
+  CHECK(read(root / "settings-of-the-user.txt") == "mine");
+  // A layout naming a file outside its folder is refused, and nothing changes.
+  write(staged / "release-files.json", R"({"files":["../escape.dll"]})");
+  CHECK_THROWS(update::swap_folder(staged, root));
+  CHECK(read(root / "venture.exe") == "new exe");
+  fs::remove_all(dir, ec);
 }
 
 TEST_CASE("store catalogs keep Meta's asset type and name language packs by file") {
@@ -1349,4 +2043,67 @@ TEST_CASE("store catalogs keep Meta's asset type and name language packs by file
   CHECK(file("voices_all.pak").language_tag.empty());
   auto saved = meta::parse_plan(plan.json());
   CHECK(std::ranges::find(saved.files, "ko.lang", &meta::File::name)->language_tag == "ko");
+}
+TEST_CASE("the newest published Meta VR OS SDK is read from Maven and cached, never lower") {
+  // Maven Central's listing of com.meta.metavr:metavr-os-jsdk, a later release added.
+  CHECK(library::metavr_os_sdk_from_maven(R"(<metadata><versioning><latest>207</latest><release>207</release>
+    <versions><version>207</version><version>v208</version><version>209.1</version><version>x</version></versions>
+    </versioning></metadata>)") == 209);
+  CHECK(library::metavr_os_sdk_from_maven("<html>not found</html>") == 0);
+  Directory d;
+  CHECK(library::cached_metavr_os_sdk(d.root) == 0);
+  library::cache_metavr_os_sdk(d.root, 209);
+  library::cache_metavr_os_sdk(d.root, 207);
+  CHECK(library::cached_metavr_os_sdk(d.root) == 209);
+}
+TEST_CASE("a crash inside a registered OpenXR layer names that layer") {
+  // Venture's crash reporter on both platforms; the last one counts.
+  const std::string tail =
+      "  12.0 1 E [runtime] Host exception 0xc0000005 at venture-runtime.exe+0x3de439 (thread 7)\n"
+      "  13.0 1 E [runtime] Host exception 0xc0000005 at XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll+0x31c54 "
+      "(thread 4908)\n"
+      "  13.0 1 E [host-stack]   #0 XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll+0x31c54\n";
+  CHECK(openxr_layers::crashed_module(tail) == "XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll");
+  CHECK(openxr_layers::crashed_module("Host exception 0xb at libfoo.so+0x1f (thread 3)") == "libfoo.so");
+  CHECK(openxr_layers::crashed_module("Host abort: assertion (thread 3)").empty());
+  CHECK(openxr_layers::crashed_module("no crash here").empty());
+
+  openxr_layers::Manifest metrics, other, bare;
+  metrics.name = "XR_APILAYER_FREDEMMOTT_d3d11_metrics";
+  metrics.library = std::filesystem::path("tools") / "XRFrameTools" / "lib" / "XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll";
+  other.name = "XR_APILAYER_OTHER";
+  other.library = std::filesystem::path("tools") / "other.dll";
+  const std::vector layers{bare, other, metrics};
+  const auto found = openxr_layers::layer_with_library("XR_APILAYER_FREDEMMOTT_d3d11_metrics64.dll", layers);
+  REQUIRE(found);
+  CHECK(found->name == metrics.name);
+#ifdef _WIN32
+  // Windows file names ignore case.
+  CHECK(openxr_layers::layer_with_library("xr_apilayer_fredemmott_d3d11_metrics64.DLL", layers));
+#endif
+  // Venture's own module, or no module, is no layer's.
+  CHECK_FALSE(openxr_layers::layer_with_library("venture-runtime.exe", layers));
+  CHECK_FALSE(openxr_layers::layer_with_library("", layers));
+}
+TEST_CASE("the chosen VR runtime reaches the game as XR_RUNTIME_JSON while it is installed") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  auto runtime = [&] {
+    for (const auto& [key, value] : library::launch_environment(settings, "1"))
+      if (key == "XR_RUNTIME_JSON") return value;
+    return std::string("(unset)");
+  };
+  // The system's active runtime: nothing set, so the loader's own choice applies.
+  CHECK(runtime() == "(unset)");
+  const auto manifest = d.root / "openxr" / "steamxr_win64.json";
+  std::filesystem::create_directories(manifest.parent_path());
+  paths::atomic_write(manifest, R"({"file_format_version":"1.0.0","runtime":{"name":"SteamVR","library_path":"vrclient.dll"}})");
+  settings.xr_runtime = paths::utf8(manifest);
+  CHECK(runtime() == paths::utf8(manifest));
+  settings.save(d.root);
+  CHECK(library::Settings::load(d.root).xr_runtime == paths::utf8(manifest));
+  CHECK(openxr_layers::runtime_name(manifest) == "SteamVR");
+  // Uninstalled since: the active runtime again.
+  std::filesystem::remove(manifest);
+  CHECK(runtime() == "(unset)");
 }

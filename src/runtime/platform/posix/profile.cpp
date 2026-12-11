@@ -35,7 +35,7 @@ enum : std::uint32_t { idle, requested, captured, released, done };
 struct Slot {
   std::atomic<std::uint32_t> state{idle};
   std::atomic<pid_t> target{0};
-  std::uintptr_t rip = 0, rbp = 0;
+  std::uintptr_t rip = 0, rbp = 0, rsp = 0, lr = 0;
 };
 Slot slot;
 std::mutex sampler_mutex;  // samplers only; never taken by a parked target
@@ -62,8 +62,17 @@ void park(int, siginfo_t*, void* raw) {
   if (slot.target.load(std::memory_order_acquire) == gettid_raw() &&
       slot.state.compare_exchange_strong(expected, captured, std::memory_order_acq_rel)) {
     const auto& context = static_cast<ucontext_t*>(raw)->uc_mcontext;
+#if defined(__aarch64__)
+    // The program counter and frame pointer (x29) play rip's and rbp's part.
+    slot.rip = static_cast<std::uintptr_t>(context.pc);
+    slot.rbp = static_cast<std::uintptr_t>(context.regs[29]);
+    slot.rsp = static_cast<std::uintptr_t>(context.sp);
+    slot.lr = static_cast<std::uintptr_t>(context.regs[30]);
+#else
     slot.rip = static_cast<std::uintptr_t>(context.gregs[REG_RIP]);
     slot.rbp = static_cast<std::uintptr_t>(context.gregs[REG_RBP]);
+    slot.rsp = static_cast<std::uintptr_t>(context.gregs[REG_RSP]);
+#endif
     futex(slot.state, FUTEX_WAKE, 1);
     // Bounded: a sampler that vanished must not wedge the target.
     wait_change(slot.state, captured, 2'000'000'000);
@@ -242,6 +251,23 @@ bool profile_sample(const ProfileThread& t, const Cpu* cpu, const std::atomic<st
     const auto snapshot = cpu->profile_snapshot(out.ip);
     out.guest_pc = snapshot.pc; out.translated = snapshot.translated;
     out.outlined_atomics = snapshot.outlined_atomics; out.outlined_counts = snapshot.outlined_counts;
+    if (out.frames_only && !out.inspect_state && cpu->isa() == GuestIsa::a64) {
+#if defined(__aarch64__)
+      // A guest running natively (no translated-code snapshot): its own x29 and
+      // x30, or, when the chain from there is short (host code without frame
+      // records), the guest's state as it last entered Venture.
+      if (!snapshot.pc) {
+        out.guest_lr = slot.lr;
+        out.host_rbp = slot.rbp;
+        out.stack_words[0] = cpu->x(29);
+        out.stack_words[1] = cpu->x(30);
+      } else
+#endif
+      {
+        out.guest_lr = cpu->x(30);
+        out.host_rbp = cpu->x(29);
+      }
+    }
     if (out.inspect_state) {
       out.spilled_register_count = cpu->isa() == GuestIsa::a64 ? 31 : 16;
       for (unsigned i = 0; i < out.spilled_register_count; ++i) out.spilled_registers[i] = cpu->x(i);
@@ -274,7 +300,62 @@ bool profile_sample(const ProfileThread& t, const Cpu* cpu, const std::atomic<st
   wait_change(slot.state, released, 2'000'000'000);
   slot.target.store(0, std::memory_order_release);
   slot.state.store(idle, std::memory_order_release);
+  if (out.frames_only && !out.inspect_state) {
+    const auto walk = [&](std::uint64_t fp) {
+      while (out.frame_count < out.frame_returns.size() && fp && !(fp & 7)) {
+        std::array<std::uint64_t, 2> record{};
+        if (!read_self(fp, record.data(), sizeof(record))) break;
+        out.frame_returns[out.frame_count++] = record[1];
+        if (record[0] <= fp || record[0] - fp > (1u << 20)) break;
+        fp = record[0];
+      }
+    };
+    walk(std::exchange(out.host_rbp, 0));
+    if (out.frame_count <= 2 && out.stack_words[0]) {
+      out.frame_count = 0;
+      out.guest_lr = out.stack_words[1];
+      walk(out.stack_words[0]);
+    }
+    out.stack_words[0] = out.stack_words[1] = 0;
+  }
   profile_cpu_time(t, out.cpu_ns);
+  return true;
+}
+bool profile_host_stack(const ProfileThread& t, std::span<std::uintptr_t> words, std::uintptr_t& ip,
+                        std::size_t& count) noexcept {
+  count = 0;
+  ip = 0;
+  if (!install_handler() || t.id == profile_thread_id()) return false;
+  std::lock_guard lock(sampler_mutex);
+  slot.target.store(static_cast<pid_t>(t.id), std::memory_order_release);
+  slot.state.store(requested, std::memory_order_release);
+  if (syscall(SYS_tgkill, getpid(), static_cast<pid_t>(t.id), sample_signal())) {
+    slot.state.store(idle, std::memory_order_release);
+    return false;
+  }
+  if (!wait_change(slot.state, requested, 50'000'000)) {
+    std::uint32_t expected = requested;
+    if (slot.state.compare_exchange_strong(expected, idle, std::memory_order_acq_rel)) {
+      slot.target.store(0, std::memory_order_release);
+      return false;
+    }
+  }
+  ip = slot.rip;
+  // Page by page, from the interrupted stack pointer (the handler's frame is
+  // below it); the first unreadable page ends the copy.
+  std::uintptr_t at = slot.rsp;
+  while (at && count < words.size()) {
+    const auto page_end = (at | 4095) + 1;
+    const auto n = std::min<std::size_t>((page_end - at) / sizeof(std::uintptr_t), words.size() - count);
+    if (!n || !read_self(at, words.data() + count, n * sizeof(std::uintptr_t))) break;
+    count += n;
+    at += n * sizeof(std::uintptr_t);
+  }
+  slot.state.store(released, std::memory_order_release);
+  futex(slot.state, FUTEX_WAKE, 1);
+  wait_change(slot.state, released, 2'000'000'000);
+  slot.target.store(0, std::memory_order_release);
+  slot.state.store(idle, std::memory_order_release);
   return true;
 }
 std::vector<ProfileModule> profile_modules() {

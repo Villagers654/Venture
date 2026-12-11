@@ -6,6 +6,7 @@
 #include "android/native_activity.h"
 #include "android/package_assets.h"
 #include "core/process.h"
+#include "platform/cpu_affinity.h"
 #include <filesystem>
 #include <map>
 #include <limits>
@@ -173,7 +174,7 @@ const char* mounted_path(Storage* p, const char* name) {
   return it == s->mounted.end() ? nullptr : it->second.c_str();
 }
 int cpu_family() { return 4; }  // cpu-features.h ANDROID_CPU_FAMILY_ARM64
-int cpu_count() { return static_cast<int>(std::max(1u, std::thread::hardware_concurrency())); }
+int cpu_count() { return static_cast<int>(platform::usable_cpu_count()); }
 // WindowManager.LayoutParams flags (KEEP_SCREEN_ON, FULLSCREEN...) shape a
 // phone window; the headset view is the host's, so they have no effect here.
 void set_window_flags(GuestAddr, std::uint32_t, std::uint32_t) {}

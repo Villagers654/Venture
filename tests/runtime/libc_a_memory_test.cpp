@@ -1,8 +1,12 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <latch>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include "core/address_space.h"
 #include "core/guest_heap.h"
@@ -73,4 +77,39 @@ TEST_CASE("libc A free leaves a small block's bytes intact through later allocat
     REQUIRE(p);
     f.invoke("free", {p});
   }
+}
+
+TEST_CASE("libc A per-thread byte accounting reports exact mallinfo across live and exited threads") {
+  test::LibcFixture f;
+  auto mallinfo_bytes = [&] {
+    alignas(8) std::array<std::uint64_t, 10> out{};
+    f.cpu.set_x(8, h2g(out.data()));
+    f.invoke("mallinfo2");
+    CHECK(out[0] == out[7]);
+    return out[0];
+  };
+  const auto baseline = mallinfo_bytes();
+  std::vector<void*> kept(4, nullptr);
+  std::latch allocated(4);
+  std::latch release(1);
+  std::vector<std::thread> workers;
+  for (std::size_t i = 0; i < kept.size(); ++i)
+    workers.emplace_back([&, i] {
+      void* temp = hle::libc::allocate(256);
+      REQUIRE(temp);
+      hle::libc::deallocate(temp);
+      kept[i] = hle::libc::allocate(4096 + i * 64);
+      REQUIRE(kept[i]);
+      allocated.count_down();
+      release.wait();
+    });
+  allocated.wait();
+  std::uint64_t expected_delta = 0;
+  for (void* p : kept) expected_delta += hle::libc::usable_size(p);
+  CHECK(mallinfo_bytes() == baseline + expected_delta);
+  release.count_down();
+  for (auto& w : workers) w.join();
+  CHECK(mallinfo_bytes() == baseline + expected_delta);
+  for (void* p : kept) hle::libc::deallocate(p);
+  CHECK(mallinfo_bytes() == baseline);
 }

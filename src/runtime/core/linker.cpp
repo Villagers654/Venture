@@ -102,6 +102,18 @@ void HleLibrary::set_backing(std::shared_ptr<elf::Image> image) {
   path_ = image ? image->path() : process_config().guest_system_lib_dir() + "/" + soname_;
   impl_->backing = std::move(image);
 }
+void HleLibrary::set_unbacked_path(std::string path) {
+  std::lock_guard lock(impl_->mutex);
+  if (!impl_->backing) path_ = std::move(path);
+}
+std::uint64_t guest_load_order(const Library& library, std::string_view path) {
+  for (std::string_view prefix : {"/system/", "/apex/", "/vendor/", "/product/", "/odm/", "["})
+    if (path.starts_with(prefix)) return 0;
+  std::uint64_t order = library.guest_order;
+  if (const auto* image = dynamic_cast<const elf::Image*>(&library); !order && image && image->owner)
+    order = image->owner->guest_order;
+  return order ? order : UINT64_MAX;
+}
 namespace {
 class MainLibrary final : public Library {
  public:
@@ -119,15 +131,22 @@ struct State {
   bool inspect = false;
   ImportCoverageHook import_coverage;
   std::map<HleLibrary*, std::filesystem::path> backing_files;
+  std::map<std::string, std::filesystem::path> registered_files;  // register_file
   std::map<std::pair<std::filesystem::path, std::string>, std::set<std::string>> exports;
   std::vector<elf::Image*> exidx_images; // sorted by map_start, under mutex
+  std::uint64_t guest_loads = 0;          // the last Library::guest_order handed out
 };
+// Linker::preload in progress on this thread.
+bool& runtime_preload() { static thread_local bool active = false; return active; }
 State& state() { static auto* s = new State; return *s; }
 void promote(State& s, Library* lib) {
   if (std::find(s.globals.begin(), s.globals.end(), lib) == s.globals.end()) s.globals.push_back(lib);
   lib->global = true;
 }
 std::string& last_error() { return thread_lifetime::local<std::string, struct LinkerLastError>(); }
+// The last failed open on this thread found no file for the requested library
+// itself (a probe), rather than a library that exists but cannot load.
+bool& last_error_absent() { static thread_local bool absent = false; return absent; }
 // Venture replaces app_process and its basic startup providers. These HLE
 // definitions exist before any app dlopen, independently of APK DT_NEEDED lists.
 // app_process lists libdl/liblog, then the default libc/libm dependencies.
@@ -144,10 +163,17 @@ bool system_library(std::string_view name) {
   if (name == "libvulkan.so" && process_config().isa() == GuestIsa::a32) return false;
   return names.contains(name);
 }
+// Quest runtime loaders that apps bundle. They are not NDK public libraries,
+// so bionic loads the APK's own copy from the app's library directory, and
+// the guest sees that path (Skybox VR counts its loaded app libraries, #198).
+bool bundled_runtime_library(std::string_view name) {
+  return name == "libopenxr_loader.so" || name == "libvrapi.so";
+}
 std::filesystem::path library_file(State& s, std::string_view name, std::string_view base) {
   // Like bionic's dlopen, a name without a slash is only searched for, never
   // taken as a path (which would find a host file in the working directory).
   if (name.find_first_of("/\\") != std::string_view::npos) {
+    if (auto it = s.registered_files.find(std::string(name)); it != s.registered_files.end()) return it->second;
     auto path = resolve_guest_path(name);
     if (!path.empty() && std::filesystem::is_regular_file(path)) return path;
   }
@@ -206,7 +232,13 @@ std::shared_ptr<Library> load(State& s, std::string_view name, int flags, bool b
   if (auto it = s.names.find(key); it != s.names.end()) lib = it->second;
   else if (auto it = s.names.find(base); it != s.names.end()) lib = it->second;
   if (auto* slot = dynamic_cast<HleLibrary*>(lib.get()); slot && !(flags & kRtldNoLoad) &&
-      (!s.backing_files.contains(slot) || key != base)) s.backing_files[slot] = library_file(s, name, base);
+      (!s.backing_files.contains(slot) || key != base)) {
+    const auto file = s.backing_files[slot] = library_file(s, name, base);
+    std::error_code error;
+    if (!file.empty() && bundled_runtime_library(base) &&
+        std::filesystem::equivalent(file.parent_path(), process_config().native_lib_dir, error))
+      slot->set_unbacked_path(guest_library_path(name, file, base));
+  }
   if (lib && (!backing || !lib->is_hle() || lib->mapped_image() || (flags & kRtldNoLoad))) return lib;
   if (!lib && (flags & kRtldNoLoad)) throw std::runtime_error("RTLD_NOLOAD: library is not loaded: " + key);
   const bool registered = bool(lib);
@@ -301,6 +333,23 @@ Definition resolve(State& s, elf::Image* requester, const std::vector<Library*>&
     if (const auto provider = requester->version_provider(version); !provider.empty())
       if (auto it = s.names.find(std::string(provider)); it != s.names.end() && !it->second->is_hle()) registered = false;
   if (requester && requester->symbolic && !skip_self) {
+    auto d = lookup_one(requester->owner, name, version, hide_absent, registered); if (d.library) return d;
+  }
+  // Android loads an app's libraries in the app's linker namespace, whose
+  // global group holds none of the system libraries, so a lookup starts at the
+  // group's root (the library System.loadLibrary or dlopen opened) and then
+  // its dependencies: the root's own exports bind its references ahead of
+  // libc's. GeckoView's mozglue interposes pthread_create, finds libc's with
+  // dlsym and stops on purpose when its own references reached libc's.
+  // App libraries flagged DF_1_GLOBAL still come first: they are the global
+  // group.
+  if (requester && relocation && !skip_self && requester->owner && !requester->owner->is_hle() && !local.empty() &&
+      local.front() == requester->owner) {
+    for (auto* lib : s.globals) {
+      if (lib->is_hle()) continue;
+      if (auto* image = lib->mapped_image(); !image || !(image->dynamic(0x6ffffffb) & 2)) continue;
+      auto d = lookup_one(lib, name, version, hide_absent, registered); if (d.library) return d;
+    }
     auto d = lookup_one(requester->owner, name, version, hide_absent, registered); if (d.library) return d;
   }
   // The host executable substitutes for app_process: its startup HLE APIs
@@ -583,6 +632,10 @@ void Linker::register_hle_library(std::shared_ptr<HleLibrary> lib) {
   for (const auto& alias : lib->aliases()) s.names[alias] = lib;
 }
 void Linker::set_search_paths(std::vector<std::string> paths) { auto& s = state(); std::lock_guard lock(s.mutex); s.search_paths = std::move(paths); s.exports.clear(); s.backing_files.clear(); }
+void Linker::register_file(std::string guest_path, std::filesystem::path host_file) {
+  auto& s = state(); std::lock_guard lock(s.mutex);
+  s.registered_files[std::move(guest_path)] = std::move(host_file);
+}
 Library* Linker::open_main(int flags) {
   // bionic accepts these flag bits even when no filename is supplied.
   if (flags & ~(kRtldNow | kRtldLazy | kRtldGlobal | kRtldNoDelete | kRtldNoLoad)) {
@@ -596,6 +649,13 @@ Library* Linker::open(std::string_view name, int flags, Library*, const elf::Pla
   // bionic matches the executable by realpath, like any other loaded object.
   if (process_image::published() && name == process_image::program_path()) return open_main(flags);
   return open_impl(name, flags, false, placement);
+}
+Library* Linker::preload(std::string_view name, int flags) {
+  struct Scope {
+    Scope() { runtime_preload() = true; }
+    ~Scope() { runtime_preload() = false; }
+  } scope;
+  return open_impl(name, flags, false, nullptr);
 }
 void Linker::publish_process_view() {
   auto& s = state(); auto lock = guest_loader_lock();
@@ -679,6 +739,8 @@ Library* Linker::open_impl(std::string_view name, int flags, bool backing, const
     if (!backing) ++root->references;
     root->global |= (flags & kRtldGlobal) != 0; root->nodelete |= (flags & kRtldNoDelete) != 0;
     const bool initialize = !s.inspect;
+    if (!(flags & kRtldNoLoad) && !runtime_preload())
+      for (auto* library : queue) if (!library->guest_order) library->guest_order = ++s.guest_loads;
     // bionic publishes new objects to the debugger interface before running
     // their constructors (notify_gdb_of_load in find_libraries).
     process_image::sync(s.libraries);
@@ -690,7 +752,8 @@ Library* Linker::open_impl(std::string_view name, int flags, bool backing, const
     last_error() = e.what();
     // An absent requested library is an expected probe result (bionic logs
     // nothing); a missing dependency of a library that exists stays an error.
-    if (!root && dynamic_cast<const LibraryNotFound*>(&e)) log::warn("linker", "{}", last_error());
+    last_error_absent() = !root && dynamic_cast<const LibraryNotFound*>(&e);
+    if (last_error_absent()) log::warn("linker", "{}", last_error());
     else log::error("linker", "{}", last_error());
     // Roll back every newly introduced object after a failed load; retain previously live images.
     std::set<Library*> removed;
@@ -835,6 +898,15 @@ Library* Linker::library_at(GuestAddr p) {
     if (lib->mapped_image() && p >= lib->map_start && p - lib->map_start < lib->map_size) return lib.get();
   return nullptr;
 }
+Library* Linker::retain_thread_dtor(GuestAddr p) {
+  auto& s = state(); auto lock = guest_loader_lock();
+  for (auto& lib : s.libraries)
+    if (lib->mapped_image() && p >= lib->map_start && p - lib->map_start < lib->map_size) {
+      ++lib->references;
+      return lib.get();
+    }
+  return nullptr;
+}
 bool Linker::address_info(GuestAddr p, DlInfo* out) {
   auto& s = state(); auto lock = guest_loader_lock();
   for (auto& lib : s.libraries) if (lib->mapped_image() && p >= lib->map_start && p - lib->map_start < lib->map_size) {
@@ -864,6 +936,7 @@ GuestAddr Linker::try_find_exidx(GuestAddr pc, std::int32_t* count) {
   return lock.owns_lock() ? find_exidx(pc, count) : 0;
 }
 std::string Linker::take_error() { auto text = std::move(last_error()); last_error().clear(); return text; }
+bool Linker::error_is_absent_library() const { return last_error_absent(); }
 std::vector<std::shared_ptr<const HleLibrary>> Linker::hle_libraries() const {
   auto& s = state(); std::lock_guard lock(s.mutex);
   std::vector<std::shared_ptr<const HleLibrary>> result;

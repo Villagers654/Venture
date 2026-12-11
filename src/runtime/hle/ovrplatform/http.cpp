@@ -10,6 +10,9 @@
 #include <nlohmann/json.hpp>
 
 #include "common/http/client.h"
+#ifdef __ANDROID__
+#include "common/platform/android/http_transfer.h"
+#endif
 #include "common/log.h"
 #include "hle/ovrplatform/provider.h"
 #include "hle/ovrplatform/identity_iap.h"
@@ -112,7 +115,8 @@ bool graph_190(const Json& body) {
 }
 class CurlTransport final : public HttpTransport {
  public:
-  explicit CurlTransport(std::string base) : base_(std::move(base)) {
+  explicit CurlTransport(std::string base, std::chrono::milliseconds backoff_unit = std::chrono::milliseconds(250))
+      : base_(std::move(base)), backoff_unit_(backoff_unit) {
     register_endpoint({"presence.heartbeat", HttpMethod::post, "/user_heartbeat",
         {"current_status", "in_vr", "push_token", "rich_presence_options", "app_id_override"},
         HttpShape::unversioned_query});
@@ -246,7 +250,7 @@ class CurlTransport final : public HttpTransport {
         std::lock_guard lock(mutex_);
         auto& b = backoff_[key];
         b.failures = std::min(b.failures + 1, 5u);
-        b.until = Clock::now() + std::chrono::milliseconds(250 * (1u << (b.failures - 1)));
+        b.until = Clock::now() + backoff_unit_ * (1u << (b.failures - 1));
       }
       log::debug("ovrplatform", "HTTP backoff status={} attempt={}", response.status, attempt + 1);
     }
@@ -299,6 +303,25 @@ class CurlTransport final : public HttpTransport {
     }
     if (!form_body && !form.empty()) url += (url.find('?') == url.npos ? '?' : '&') + form;
     Transfer transfer{{}, stop};
+#ifdef __ANDROID__
+    // The device's own network stack; libcurl has no TLS on Android.
+    http::android::Request request{.url = url};
+    request.method = method == HttpMethod::post ? "POST" : method == HttpMethod::erase ? "DELETE" : "GET";
+    request.connect_seconds = 5;
+    request.read_seconds = 15;
+    if (!bearer.empty()) request.headers.emplace_back("Authorization", "Bearer " + bearer);
+    if (method == HttpMethod::post) {
+      request.body = form_body ? form : std::string();
+      request.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
+    }
+    auto ignore_header = +[](char*, std::size_t size, std::size_t count, void*) { return size * count; };
+    auto result = http::android::perform(request, stop, ignore_header, nullptr, receive, &transfer);
+    if (result.failure != http::android::Failure::none)
+      return {static_cast<std::int32_t>(result.status),
+              {},
+              failure(stop.stop_requested() ? ErrorCode::cancelled : ErrorCode::unavailable)};
+    return {static_cast<std::int32_t>(result.status), std::move(transfer.body), {}};
+#else
     curl_slist* raw = nullptr;
     if (!bearer.empty()) {
       raw = curl_slist_append(nullptr, ("Authorization: Bearer " + bearer).c_str());
@@ -336,12 +359,14 @@ class CurlTransport final : public HttpTransport {
               {},
               failure(stop.stop_requested() ? ErrorCode::cancelled : ErrorCode::unavailable)};
     return {static_cast<std::int32_t>(status), std::move(transfer.body), {}};
+#endif
   }
   struct Backoff {
     unsigned failures = 0;
     Clock::time_point until{};
   };
   std::string base_;
+  std::chrono::milliseconds backoff_unit_;
   std::mutex mutex_;
   std::map<std::string, Endpoint, std::less<>> endpoints_;
   std::map<std::string, Backoff, std::less<>> backoff_;
@@ -389,7 +414,7 @@ std::shared_ptr<HttpTransport> meta_http_transport() {
   register_progression_endpoints(*http);
   return http;
 }
-std::shared_ptr<HttpTransport> loopback_http_transport(std::uint16_t port) {
-  return std::make_shared<CurlTransport>("http://127.0.0.1:" + std::to_string(port));
+std::shared_ptr<HttpTransport> loopback_http_transport(std::uint16_t port, std::chrono::milliseconds backoff_unit) {
+  return std::make_shared<CurlTransport>("http://127.0.0.1:" + std::to_string(port), backoff_unit);
 }
 }  // namespace venture::ovrplatform

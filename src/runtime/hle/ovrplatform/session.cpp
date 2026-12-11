@@ -161,6 +161,18 @@ std::string_view message_type_name(std::uint32_t type) {
   return "Unknown";
 }
 
+namespace {
+// The launch's details, for the synchronous C getter and Horizon's request.
+Model launch_model(const LaunchDetails& info) {
+  return {"LaunchDetails",
+          {{"LaunchType", info.type},
+           {"RoomID", info.room},
+           {"LaunchSource", info.source},
+           {"DeeplinkMessage", info.deeplink}, {"DestinationApiName", info.destination},
+           {"LobbySessionID", info.lobby}, {"MatchSessionID", info.match},
+           {"Users", std::make_shared<const Model>(Model{"UserArray"})}}};
+}
+}  // namespace
 struct Session::Impl {
   using Clock = std::chrono::steady_clock;
   enum class State { uninitialized, initializing, ready, failed, shutdown };
@@ -242,10 +254,14 @@ struct Session::Impl {
   Handle locale = 0;
   std::map<std::string, Handle, std::less<>> borrowed_strings;
   LaunchDetails launch_info;
+  bool join_intent_posted = false;
   std::string session_key;
   nlohmann::json presence = nlohmann::json::object();
   std::deque<std::string> heartbeats;
   Clock::time_point heartbeat_due = Clock::time_point::max();
+  // report_playing: the heartbeat runs without a presence call from the game,
+  // once the account's session is loaded (prepare).
+  bool playing = false, prepared = false;
   std::jthread presence_worker;
   std::vector<std::jthread> workers;
 
@@ -290,11 +306,31 @@ struct Session::Impl {
         name == "ovr_GroupPresence_SetMatchSession" || name == "ovr_GroupPresence_SetIsJoinable" ||
         name == "ovr_GroupPresence_SetDeeplinkMessageOverride" || name == "ovr_AbuseReport_ReportRequestHandled" ||
         name == "ovr_Application_GetVersion" || name == "ovr_ApplicationLifecycle_GetSessionKey" ||
-        name == "ovr_ApplicationLifecycle_RegisterSessionKey" || name == "ovr_ApplicationLifecycle_GetRegisteredPIDs";
+        name == "ovr_ApplicationLifecycle_RegisterSessionKey" || name == "ovr_ApplicationLifecycle_GetRegisteredPIDs" ||
+        name == "ovr_ApplicationLifecycle_GetLaunchDetails" || name.starts_with("ovr_RichPresence_Set") ||
+        name == "ovr_RichPresence_Clear";
   }
-  Result local_request(const Job& job) { // caller holds mutex; never does I/O
+  // The deprecated RichPresence calls are the same presence state under their
+  // old names (OVR_Requests_RichPresence.h): RichPresenceOptions' ApiName is
+  // GroupPresenceOptions' DestinationApiName.
+  static std::optional<Job> group_presence(const Job& job) {
+    if (!job.name.starts_with("ovr_RichPresence_")) return {};
+    Job alias = job;
+    alias.name = "ovr_GroupPresence_" + job.name.substr(17);
+    if (alias.name == "ovr_GroupPresence_Set" && !alias.args.values.empty())
+      if (auto* options = std::get_if<OptionsSnapshot>(&alias.args.values[0]))
+        if (auto it = options->fields.find("ApiName"); it != options->fields.end()) {
+          options->fields["DestinationApiName"] = it->second;
+          options->fields.erase("ApiName");
+        }
+    return alias;
+  }
+  Result local_request(const Job& request) { // caller holds mutex; never does I/O
+    const auto alias = group_presence(request);
+    const auto& job = alias ? *alias : request;
     const auto& name = job.name;
     const auto& args = job.args.values;
+    if (name == "ovr_ApplicationLifecycle_GetLaunchDetails") return {{}, {}, {}, launch_model(launch_info)};
     if (name.starts_with("ovr_GroupPresence_")) {
       auto next = presence;
       if (name == "ovr_GroupPresence_Clear") next = nlohmann::json::object();
@@ -365,12 +401,30 @@ struct Session::Impl {
         heartbeat_due = Clock::time_point::max();
       }
       Result result;
+      bool prepare_now = false;
+      { std::lock_guard lock(mutex); prepare_now = playing && !prepared; }
+      if (prepare_now) {
+        // A game that never initializes the platform SDK has no loaded session yet.
+        Error error;
+        try { error = provider->prepare(); }
+        catch (...) { error = failure(ErrorCode::unauthenticated); }
+        if (error) {
+          // No signed-in account (an offline or local launch) or no app id: nothing to report.
+          log::info("ovrplatform", "Playtime not reported to Meta error={}", static_cast<int>(error.code));
+          continue;
+        }
+        std::lock_guard lock(mutex);
+        prepared = true;
+      }
       try { result = provider->heartbeat(current, stop); }
       catch (...) { result.error = failure(ErrorCode::unavailable); }
       std::lock_guard lock(mutex);
       if (stop.stop_requested()) return;
       if (result.error) {
         log::warn("ovrplatform", "Presence heartbeat failed error={}", static_cast<int>(result.error.code));
+        // While playing, a failed call (offline, a server error) is tried again later.
+        if (playing && result.error.code != ErrorCode::identity_mismatch)
+          heartbeat_due = Clock::now() + std::chrono::minutes(1);
       } else {
         try { heartbeat_due = Clock::now() + std::chrono::seconds(std::stoi(result.text)); }
         catch (...) { log::warn("ovrplatform", "Presence heartbeat invalid interval"); }
@@ -397,6 +451,26 @@ struct Session::Impl {
     }
     return {};
   }
+  // A launch from an accepted invite or a join (LaunchType Invite with a
+  // destination, lobby or match) reaches the game twice on a headset: in the
+  // launch details and, once the platform is up (cold or warm start), as a
+  // Notification_GroupPresence_JoinIntentReceived carrying the same fields.
+  // Called under mutex when initialization succeeds.
+  void post_join_intent() {
+    const auto& info = launch_info;
+    if (join_intent_posted || info.type != 2 ||
+        (info.destination.empty() && info.lobby.empty() && info.match.empty()))
+      return;
+    join_intent_posted = true;
+    Result intent;
+    intent.model = {"GroupPresenceJoinIntent",
+                    {{"DeeplinkMessage", info.deeplink},
+                     {"DestinationApiName", info.destination},
+                     {"LobbySessionId", info.lobby},
+                     {"MatchSessionId", info.match}}};
+    completed.push_back({0, 0x773889f6, std::move(intent)});
+    log::info("ovrplatform", "Group presence join intent queued for the invite launch");
+  }
   void finish(const Job& job, Result result) {
     startup_received(job, static_cast<int>(result.error.code));
     if (job.generation != generation || !pending.erase(job.id)) return;
@@ -409,7 +483,8 @@ struct Session::Impl {
     if (result.error)
       log::warn("ovrplatform", "{} request={} type={:#x} error={}", job.name, job.id, job.type,
                 static_cast<int>(result.error.code));
-    else if (job.name.starts_with("ovr_GroupPresence_Set") || job.name == "ovr_GroupPresence_Clear")
+    else if (job.name.starts_with("ovr_GroupPresence_Set") || job.name == "ovr_GroupPresence_Clear" ||
+             job.name.starts_with("ovr_RichPresence_"))
       log::info("ovrplatform", "{} request={} type={:#x} completed", job.name, job.id, job.type);
     else
       log::debug("ovrplatform", "{} request={} type={:#x} completed", job.name,
@@ -421,8 +496,10 @@ struct Session::Impl {
                     Clock::now() - job.requested_at).count(),
                 static_cast<int>(result.error.code));
     }
+    const bool ready = job.init && state == State::ready;
     completed.push_back({job.id, job.type, std::move(result), job.init, Clock::now(), polls, job.host});
     startup_message(job.id, false);
+    if (ready) post_join_intent();
   }
   void run(std::stop_token stop) {
     for (;;) {
@@ -577,6 +654,15 @@ void Session::log_startup_snapshot() const {
     log::info("startup-snapshot", "request id={} type={:#x} host={} received={} queued={} popped={} taken_by_host={} error={}",
               r.id, r.type, r.host, r.received, r.queued, r.popped, r.taken_by_host, r.error);
 }
+void Session::report_playing() {
+  std::lock_guard lock(impl_->mutex);
+  if (impl_->playing) return;
+  impl_->playing = true;
+  // The current presence (none yet: an empty state, as a clear sends) starts it.
+  if (impl_->heartbeats.empty())
+    impl_->heartbeats.push_back(impl_->presence.empty() ? std::string{} : impl_->presence.dump());
+  impl_->wake.notify_all();
+}
 void Session::set_microphone_mute(VoipMuteState value) {
   std::lock_guard lock(impl_->mutex);
   if (value == VoipMuteState::unknown || value == VoipMuteState::muted ||
@@ -612,6 +698,8 @@ InitResult Session::initialize(std::string_view app_id) {
   impl_->wake.notify_all();
   if (error)
     log::warn("ovrplatform", "initialization failed error={}", static_cast<int>(error.code));
+  else
+    impl_->post_join_intent();
   return init_error(error);
 }
 Request Session::initialize_async(std::string_view app_id, std::uint32_t type) {
@@ -881,15 +969,7 @@ Handle Session::launch_details() {
   if (impl_->state == Impl::State::shutdown) return 0;
   if (impl_->launch) return impl_->launch;
   auto graph = std::make_unique<Graph>(impl_->memory);
-  const auto& info = impl_->launch_info;
-  Model launch{"LaunchDetails",
-               {{"LaunchType", info.type},
-                {"RoomID", info.room},
-                {"LaunchSource", info.source},
-                {"DeeplinkMessage", info.deeplink}, {"DestinationApiName", info.destination},
-                {"LobbySessionID", info.lobby}, {"MatchSessionID", info.match},
-                {"Users", std::make_shared<const Model>(Model{"UserArray"})}}};
-  auto root = graph->model(launch, impl_->serial);
+  auto root = graph->model(launch_model(impl_->launch_info), impl_->serial);
   impl_->launch = impl_->publish(std::move(graph), root);
   return root;
 }

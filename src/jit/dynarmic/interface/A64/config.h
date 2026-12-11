@@ -283,6 +283,10 @@ struct UserConfig {
     /// When set to false, ISB will be treated as a NOP instruction.
     bool hook_isb = false;
 
+    /// Venture: with hook_isb, a DSB also calls UserCallbacks::InstructionSynchronizationBarrierRaised
+    /// and ends its block with a halt check.
+    bool hook_dsb = false;
+
     /// When set to true, UserCallbacks::ExceptionRaised will be called when any hint
     /// instruction is executed.
     bool hook_hint_instructions = false;
@@ -482,7 +486,8 @@ struct UserConfig {
         }
         return (f & optimizations) != no_optimizations;
     }
-    // Diagnostic JIT feature mask (Backend::X64::HostFeature bits). Only disables detected features.
+    // Diagnostic JIT feature mask (Backend::X64::HostFeature or Backend::Arm64::HostFeature
+    // bits, by host). Only disables detected features.
     std::uint32_t disabled_host_features = 0;
 };
 

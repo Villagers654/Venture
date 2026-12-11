@@ -16,9 +16,51 @@
 namespace venture::controls {
 
 // The Quest inputs a player can move, per hand. Touch sensors follow the button
-// they belong to (X touch follows X), so they are not listed separately.
-enum class Quest : int { primary, secondary, menu, stick, stick_click, trigger, grip, thumbrest, count };
+// they belong to (X touch follows X), so they are not listed separately. The
+// rows from Stick touch on are extras that take buttons and are empty by default:
+// Stick touch, X/A touch, Y/B touch and Trigger touch add buttons that touch that
+// input beside its own sensor, and Stick up, down, left and right push the stick
+// all the way that way while one of their buttons is held (push_stick). The last
+// seven are the Touch Pro and Touch Plus sensors an OpenXR game may read (VrApi
+// has no place for them): a host with them gives the game its own, and these rows
+// add inputs beside them (a button gives a full value, an analog input its value).
+enum class Quest : int {
+  primary, secondary, menu, stick, stick_click, trigger, grip, thumbrest,
+  stick_touch, stick_up, stick_down, stick_left, stick_right, primary_touch, secondary_touch, trigger_touch,
+  thumb_proximity, trigger_proximity, trigger_curl, trigger_slide, trigger_force, thumbrest_force, stylus_force, count
+};
 inline constexpr int kQuestCount = int(Quest::count);
+// A row that pushes the stick one way.
+inline constexpr bool is_direction(Quest q) { return q >= Quest::stick_up && q <= Quest::stick_right; }
+// An extra row: empty by default, its inputs added beside the Touch input's own.
+inline constexpr bool is_extra(Quest q) { return q >= Quest::stick_touch; }
+// A Touch Pro or Touch Plus sensor's row.
+inline constexpr bool is_pro_plus(Quest q) { return q >= Quest::thumb_proximity; }
+// The extra row whose buttons also touch a Touch input (stick, X/A, Y/B, trigger), or Quest::count.
+inline constexpr Quest touch_row(Quest q) {
+  return q == Quest::stick ? Quest::stick_touch
+         : q == Quest::primary ? Quest::primary_touch
+         : q == Quest::secondary ? Quest::secondary_touch
+         : q == Quest::trigger ? Quest::trigger_touch
+                               : Quest::count;
+}
+
+// The headsets and controllers a game can be told it runs on (VENTURE_HEADSET,
+// VENTURE_CONTROLLER): the runtime's DeviceIdentity names and the Touch
+// controller profiles, with their product names.
+struct Emulated {
+  std::string_view name, label;
+};
+inline constexpr std::array<Emulated, 4> kHeadsets{{
+    {"quest", "Meta Quest"}, {"quest2", "Meta Quest 2"}, {"questpro", "Meta Quest Pro"}, {"quest3", "Meta Quest 3"}}};
+inline constexpr std::array<Emulated, 3> kControllers{{{"touch", "Meta Quest Touch"},
+                                                       {"touch_pro", "Meta Quest Touch Pro"},
+                                                       {"touch_plus", "Meta Quest Touch Plus"}}};
+inline bool emulated_known(std::span<const Emulated> list, std::string_view name) {
+  for (const auto& e : list)
+    if (e.name == name) return true;
+  return false;
+}
 
 struct QuestInput {
   Quest id;
@@ -34,7 +76,37 @@ inline constexpr std::array<QuestInput, kQuestCount> kQuestInputs{{
     {Quest::trigger, "Trigger", "Trigger", "/input/trigger/value", "/input/trigger/value"},
     {Quest::grip, "Grip", "Grip", "/input/squeeze/value", "/input/squeeze/value"},
     {Quest::thumbrest, "Thumbrest", "Thumbrest", "/input/thumbrest/touch", "/input/thumbrest/touch"},
+    {Quest::stick_touch, "Stick touch", "Stick touch", "/input/thumbstick/touch", "/input/thumbstick/touch"},
+    // The stick's halves as Touch paths: what host_bindings answers for a direction row.
+    {Quest::stick_up, "Stick up", "Stick up", "/input/thumbstick/dpad_up", "/input/thumbstick/dpad_up"},
+    {Quest::stick_down, "Stick down", "Stick down", "/input/thumbstick/dpad_down", "/input/thumbstick/dpad_down"},
+    {Quest::stick_left, "Stick left", "Stick left", "/input/thumbstick/dpad_left", "/input/thumbstick/dpad_left"},
+    {Quest::stick_right, "Stick right", "Stick right", "/input/thumbstick/dpad_right", "/input/thumbstick/dpad_right"},
+    {Quest::primary_touch, "X touch", "A touch", "/input/x/touch", "/input/a/touch"},
+    {Quest::secondary_touch, "Y touch", "B touch", "/input/y/touch", "/input/b/touch"},
+    {Quest::trigger_touch, "Trigger touch", "Trigger touch", "/input/trigger/touch", "/input/trigger/touch"},
+    // Touch Pro paths; host_bindings also answers the Touch Plus ones (proximity_meta, curl_meta, slide_meta).
+    {Quest::thumb_proximity, "Thumb proximity", "Thumb proximity", "/input/thumb_fb/proximity_fb", "/input/thumb_fb/proximity_fb"},
+    {Quest::trigger_proximity, "Trigger proximity", "Trigger proximity", "/input/trigger/proximity_fb", "/input/trigger/proximity_fb"},
+    {Quest::trigger_curl, "Trigger curl", "Trigger curl", "/input/trigger/curl_fb", "/input/trigger/curl_fb"},
+    {Quest::trigger_slide, "Trigger slide", "Trigger slide", "/input/trigger/slide_fb", "/input/trigger/slide_fb"},
+    {Quest::trigger_force, "Trigger force", "Trigger force", "/input/trigger/force", "/input/trigger/force"},
+    {Quest::thumbrest_force, "Thumbrest force", "Thumbrest force", "/input/thumbrest/force", "/input/thumbrest/force"},
+    {Quest::stylus_force, "Stylus force", "Stylus force", "/input/stylus_fb/force", "/input/stylus_fb/force"},
 }};
+
+// Where the game sees a controller in the hand: a shift in millimetres and a turn
+// in degrees, in the controller's own frame (x right, y up, z toward the player's
+// wrist). The turn is tilt (about x), turn (about y) and roll (about z), applied
+// as turn, then tilt, then roll. It moves every pose of that hand the game reads
+// (grip, aim, palm), as SteamVR's pose offsets do.
+inline constexpr float kMaxShiftMm = 200, kMaxTurnDeg = 180;
+struct Offset {
+  std::array<float, 3> position{};  // mm
+  std::array<float, 3> rotation{};  // degrees: tilt, turn, roll
+  bool operator==(const Offset&) const = default;
+  bool zero() const { return *this == Offset{}; }
+};
 
 // One physical input of a host controller.
 struct HostInput {
@@ -49,8 +121,8 @@ enum class MenuMode : int { automatic, button, hold, chord, off };
 struct Profile {
   std::string_view path, name;
   std::string_view aliases;      // extra search words
-  std::string_view art;          // bundled fallback picture (launcher/assets/controllers/<art>-<hand>.png), or ""
-  std::string_view render_model; // installed SteamVR render model: "<name>_left/_right", or "<name>" for both hands
+  std::string_view art;          // WebXR model (launcher/assets/controllers/models.txt) when none is installed, or ""
+  std::string_view render_model; // installed SteamVR render models, first found wins: "<name>_left/_right", or "<name>" for both hands
   std::span<const HostInput> inputs;
   // Default host input per Quest input and hand ("" = not assigned).
   std::array<std::array<std::string_view, kQuestCount>, 2> defaults;
@@ -64,6 +136,12 @@ struct Profile {
   std::string_view touches = "";
   // The host extension that defines the profile on an OpenXR 1.0 instance ("" = core).
   std::string_view extension = "";
+  // Where a Quest's grip pose sits within this controller's host grip pose, for
+  // the right hand (the left is mirrored), when the two differ in the hand.
+  // OpenXR leaves the grip's exact pitch to each runtime and controller; Quest
+  // games are made for Meta's. Applied to the grip only (aim and palm keep the
+  // host's), under the player's offset. Zero: the host's grip is a Quest's.
+  Offset quest_grip{};
 };
 
 namespace detail {
@@ -93,13 +171,22 @@ inline constexpr Row cosmos_right{"/input/a/click", "/input/b/click", "", "/inpu
 inline constexpr HostInput kIndexInputs[]{
     {"/input/a/click", "A"},
     {"/input/b/click", "B"},
+    {"/input/a/touch", "A touch"},
+    {"/input/b/touch", "B touch"},
     {"/input/thumbstick", "Thumbstick"},
     {"/input/thumbstick/click", "Thumbstick click"},
+    {"/input/thumbstick/touch", "Thumbstick touch"},
     {"/input/trackpad", "Trackpad (swipe)"},
     {"/input/trackpad/force", "Trackpad press"},
     {"/input/trackpad/touch", "Trackpad touch"},
+    {"/input/trackpad/dpad_up", "Trackpad top"},
+    {"/input/trackpad/dpad_down", "Trackpad bottom"},
+    {"/input/trackpad/dpad_left", "Trackpad left"},
+    {"/input/trackpad/dpad_right", "Trackpad right"},
+    {"/input/trackpad/dpad_center", "Trackpad center"},
     {"/input/trigger/value", "Trigger"},
     {"/input/trigger/click", "Trigger click"},
+    {"/input/trigger/touch", "Trigger touch"},
     {"/input/squeeze/value", "Grip"},
     {"/input/squeeze/force", "Grip squeeze (hard)"},
     {"/input/system/click", "System", true},
@@ -109,10 +196,16 @@ inline constexpr HostInput kTouchInputs[]{
     {"/input/y/click", "Y", false, 1},
     {"/input/a/click", "A", false, 2},
     {"/input/b/click", "B", false, 2},
+    {"/input/x/touch", "X touch", false, 1},
+    {"/input/y/touch", "Y touch", false, 1},
+    {"/input/a/touch", "A touch", false, 2},
+    {"/input/b/touch", "B touch", false, 2},
     {"/input/menu/click", "Menu", false, 1},
     {"/input/thumbstick", "Thumbstick"},
     {"/input/thumbstick/click", "Thumbstick click"},
+    {"/input/thumbstick/touch", "Thumbstick touch"},
     {"/input/trigger/value", "Trigger"},
+    {"/input/trigger/touch", "Trigger touch"},
     {"/input/squeeze/value", "Grip"},
     {"/input/thumbrest/touch", "Thumbrest"},
     {"/input/system/click", "Meta button", true, 2},
@@ -125,6 +218,8 @@ inline constexpr HostInput kViveInputs[]{
     {"/input/trackpad/click", "Trackpad click"},
     {"/input/trackpad/dpad_up", "Trackpad top"},
     {"/input/trackpad/dpad_down", "Trackpad bottom"},
+    {"/input/trackpad/dpad_left", "Trackpad left"},
+    {"/input/trackpad/dpad_right", "Trackpad right"},
     {"/input/trackpad/dpad_center", "Trackpad center"},
     {"/input/trackpad/touch", "Trackpad touch"},
     {"/input/trigger/value", "Trigger"},
@@ -139,10 +234,16 @@ inline constexpr HostInput kPico4Inputs[]{
     {"/input/y/click", "Y", false, 1},
     {"/input/a/click", "A", false, 2},
     {"/input/b/click", "B", false, 2},
+    {"/input/x/touch", "X touch", false, 1},
+    {"/input/y/touch", "Y touch", false, 1},
+    {"/input/a/touch", "A touch", false, 2},
+    {"/input/b/touch", "B touch", false, 2},
     {"/input/menu/click", "Menu", false, 1},
     {"/input/thumbstick", "Thumbstick"},
     {"/input/thumbstick/click", "Thumbstick click"},
+    {"/input/thumbstick/touch", "Thumbstick touch"},
     {"/input/trigger/value", "Trigger"},
+    {"/input/trigger/touch", "Trigger touch"},
     {"/input/squeeze/value", "Grip"},
     {"/input/system/click", "System", true},
 };
@@ -152,10 +253,16 @@ inline constexpr HostInput kPicoNeo3Inputs[]{
     {"/input/y/click", "Y", false, 1},
     {"/input/a/click", "A", false, 2},
     {"/input/b/click", "B", false, 2},
+    {"/input/x/touch", "X touch", false, 1},
+    {"/input/y/touch", "Y touch", false, 1},
+    {"/input/a/touch", "A touch", false, 2},
+    {"/input/b/touch", "B touch", false, 2},
     {"/input/menu/click", "Menu"},
     {"/input/thumbstick", "Thumbstick"},
     {"/input/thumbstick/click", "Thumbstick click"},
+    {"/input/thumbstick/touch", "Thumbstick touch"},
     {"/input/trigger/value", "Trigger"},
+    {"/input/trigger/touch", "Trigger touch"},
     {"/input/squeeze/value", "Grip"},
     {"/input/system/click", "System", true},
 };
@@ -178,8 +285,13 @@ inline constexpr HostInput kFocus3Inputs[]{
     {"/input/menu/click", "Menu", false, 1},
     {"/input/thumbstick", "Thumbstick"},
     {"/input/thumbstick/click", "Thumbstick click"},
+    {"/input/thumbstick/touch", "Thumbstick touch"},
     {"/input/trigger/value", "Trigger"},
+    {"/input/trigger/click", "Trigger click"},
+    {"/input/trigger/touch", "Trigger touch"},
     {"/input/squeeze/value", "Grip"},
+    {"/input/squeeze/click", "Grip click"},
+    {"/input/squeeze/touch", "Grip touch"},
     {"/input/thumbrest/touch", "Thumbrest"},
     {"/input/system/click", "System", true, 2},
 };
@@ -192,7 +304,9 @@ inline constexpr HostInput kCosmosInputs[]{
     {"/input/shoulder/click", "Bumper"},
     {"/input/thumbstick", "Thumbstick"},
     {"/input/thumbstick/click", "Thumbstick click"},
+    {"/input/thumbstick/touch", "Thumbstick touch"},
     {"/input/trigger/value", "Trigger"},
+    {"/input/trigger/click", "Trigger click"},
     {"/input/squeeze/click", "Grip"},
     {"/input/system/click", "System", true, 2},
 };
@@ -204,6 +318,9 @@ inline constexpr HostInput kWmrInputs[]{
     {"/input/trackpad/click", "Trackpad click"},
     {"/input/trackpad/dpad_up", "Trackpad top"},
     {"/input/trackpad/dpad_down", "Trackpad bottom"},
+    {"/input/trackpad/dpad_left", "Trackpad left"},
+    {"/input/trackpad/dpad_right", "Trackpad right"},
+    {"/input/trackpad/dpad_center", "Trackpad center"},
     {"/input/trackpad/touch", "Trackpad touch"},
     {"/input/trigger/value", "Trigger"},
     {"/input/squeeze/click", "Grip"},
@@ -214,12 +331,19 @@ inline constexpr HostInput kSenseInputs[]{
     {"/input/triangle_mndx/click", "Triangle", false, 1},
     {"/input/cross_mndx/click", "Cross", false, 2},
     {"/input/circle_mndx/click", "Circle", false, 2},
+    {"/input/square_mndx/touch", "Square touch", false, 1},
+    {"/input/triangle_mndx/touch", "Triangle touch", false, 1},
+    {"/input/cross_mndx/touch", "Cross touch", false, 2},
+    {"/input/circle_mndx/touch", "Circle touch", false, 2},
     {"/input/share_mndx/click", "Create", false, 1},
     {"/input/options_mndx/click", "Options", false, 2},
     {"/input/thumbstick", "Thumbstick"},
     {"/input/thumbstick/click", "Thumbstick click"},
+    {"/input/thumbstick/touch", "Thumbstick touch"},
     {"/input/trigger/value", "Trigger"},
+    {"/input/trigger/touch", "Trigger touch"},
     {"/input/squeeze/click", "Grip"},
+    {"/input/squeeze/touch", "Grip touch"},
     {"/input/system/click", "PS button", true},
 };
 inline constexpr HostInput kFrameInputs[]{
@@ -227,20 +351,31 @@ inline constexpr HostInput kFrameInputs[]{
     {"/input/b/click", "B", false, 2},
     {"/input/x/click", "X", false, 2},
     {"/input/y/click", "Y", false, 2},
+    {"/input/a/touch", "A touch", false, 2},
+    {"/input/b/touch", "B touch", false, 2},
+    {"/input/x/touch", "X touch", false, 2},
+    {"/input/y/touch", "Y touch", false, 2},
     {"/input/dpad_up/click", "D-pad up", false, 1},
     {"/input/dpad_down/click", "D-pad down", false, 1},
     {"/input/dpad_left/click", "D-pad left", false, 1},
     {"/input/dpad_right/click", "D-pad right", false, 1},
+    {"/input/dpad_up/touch", "D-pad up touch", false, 1},
+    {"/input/dpad_down/touch", "D-pad down touch", false, 1},
+    {"/input/dpad_left/touch", "D-pad left touch", false, 1},
+    {"/input/dpad_right/touch", "D-pad right touch", false, 1},
     {"/input/view/click", "View", false, 1},
     {"/input/menu/click", "Menu", false, 2},
+    {"/input/view/touch", "View touch", false, 1},
+    {"/input/menu/touch", "Menu touch", false, 2},
     {"/input/bumper/click", "Bumper"},
+    {"/input/bumper/touch", "Bumper touch"},
     {"/input/thumbstick", "Thumbstick"},
     {"/input/thumbstick/click", "Thumbstick click"},
-    // Valve's profile has no thumbrest sensor; a player can give the game's
-    // Thumbrest the stick's touch sensor instead.
     {"/input/thumbstick/touch", "Thumbstick touch"},
     {"/input/trigger/value", "Trigger"},
+    {"/input/trigger/touch", "Trigger touch"},
     {"/input/squeeze/value", "Grip"},
+    {"/input/squeeze/touch", "Grip touch"},
     {"/input/system/click", "Steam button", true},
 };
 inline constexpr HostInput kGenericInputs[]{
@@ -253,20 +388,21 @@ inline constexpr HostInput kGenericInputs[]{
 };
 
 inline constexpr Profile kProfiles[]{
-    {"/interaction_profiles/valve/index_controller", "Valve Index", "knuckles bigscreen beyond", "index", "valve_controller_knu_1_0",
+    {"/interaction_profiles/valve/index_controller", "Valve Index", "knuckles bigscreen beyond", "index", "valve_controller_knu_1_0 valve_controller_knu_ev2_0",
      kIndexInputs,
      {{{"/input/a/click", "/input/b/click", "", "/input/thumbstick", "/input/thumbstick/click", "/input/trigger/value",
         "/input/squeeze/value", "/input/trackpad/touch"},
        {"/input/a/click", "/input/b/click", "", "/input/thumbstick", "/input/thumbstick/click", "/input/trigger/value",
         "/input/squeeze/value", "/input/trackpad/touch"}}},
      "/input/trackpad/force", "Left trackpad press", "a b trigger thumbstick trackpad"},
-    {"/interaction_profiles/oculus/touch_controller", "Meta Quest Touch", "quest 2 oculus rift", "touch", "oculus_quest2_controller",
+    {"/interaction_profiles/oculus/touch_controller", "Meta Quest Touch", "quest 2 oculus rift", "quest2",
+     "oculus_quest2_controller oculus_quest_controller oculus_rifts_controller oculus_cv1_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", ""},
     {"/interaction_profiles/meta/touch_controller_plus", "Meta Quest Touch Plus", "quest 3 3s oculus", "touch", "oculus_quest_plus_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", "XR_META_touch_controller_plus"},
-    {"/interaction_profiles/facebook/touch_controller_pro", "Meta Quest Touch Pro", "quest pro oculus", "touch", "oculus_quest_pro_controller",
+    {"/interaction_profiles/facebook/touch_controller_pro", "Meta Quest Touch Pro", "quest pro oculus", "touchpro", "oculus_quest_pro_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", "XR_FB_touch_controller_pro"},
-    {"/interaction_profiles/htc/vive_controller", "HTC Vive wand", "vive pro wands", "vive", "vr_controller_vive_1_5", kViveInputs,
+    {"/interaction_profiles/htc/vive_controller", "HTC Vive wand", "vive pro wands", "vive", "vr_controller_vive_1_5 vr_controller_05_wireless_b", kViveInputs,
      {{{"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "/input/menu/click", "/input/trackpad",
         "/input/trackpad/dpad_center", "/input/trigger/value", "/input/squeeze/click", ""},
        {"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "", "/input/trackpad", "/input/trackpad/dpad_center",
@@ -279,16 +415,16 @@ inline constexpr Profile kProfiles[]{
     {"/interaction_profiles/hp/mixed_reality_controller", "HP Reverb G2", "wmr windows mixed reality", "wmr", "",
      kHpInputs, {{detail::hp_left, detail::face_right}}, "/input/menu/click", "Left menu button", "", "XR_EXT_hp_mixed_reality_controller"},
     {"/interaction_profiles/microsoft/motion_controller", "Windows Mixed Reality", "wmr samsung odyssey acer dell lenovo",
-     "", "", kWmrInputs,
+     "mixedreality", "", kWmrInputs,
      {{{"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "/input/menu/click", "/input/thumbstick",
         "/input/thumbstick/click", "/input/trigger/value", "/input/squeeze/click", ""},
        {"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "", "/input/thumbstick", "/input/thumbstick/click",
         "/input/trigger/value", "/input/squeeze/click", ""}}},
      "/input/menu/click", "Left menu button", "trackpad"},
-    {"/interaction_profiles/bytedance/pico4_controller", "Pico 4", "pico 4 ultra", "pico4", "pico_4_controller", kPico4Inputs,
+    {"/interaction_profiles/bytedance/pico4_controller", "Pico 4", "pico 4 ultra", "pico4", "pico_4_controller pico_4_ultra_controller", kPico4Inputs,
      {{detail::face_left, detail::face_right}}, "/input/menu/click", "Left menu button",
      "x y a b trigger thumbstick", "XR_BD_controller_interaction"},
-    {"/interaction_profiles/bytedance/pico_neo3_controller", "Pico Neo 3", "pico neo 3 link pro eye", "", "", kPicoNeo3Inputs,
+    {"/interaction_profiles/bytedance/pico_neo3_controller", "Pico Neo 3", "pico neo 3 link pro eye", "neo3", "", kPicoNeo3Inputs,
      {{detail::face_left, detail::face_right}}, "/input/menu/click", "Left menu button",
      "x y a b trigger thumbstick", "XR_BD_controller_interaction"},
     {"/interaction_profiles/mndx/pssense_controller_mndx", "PlayStation VR2 Sense", "psvr2 ps5 sony", "",
@@ -301,11 +437,21 @@ inline constexpr Profile kProfiles[]{
      "square_mndx triangle_mndx cross_mndx circle_mndx trigger thumbstick squeeze", "XR_MNDX_psvr2_interaction"},
     {"/interaction_profiles/valve/frame_controller_valve", "Steam Frame", "valve frame steam link", "",
      "frame_controller", kFrameInputs,
+     // No thumb rest: a thumb resting on the face of the controller rests on the
+     // X/A button (the left d-pad's down, the right A), whose touch stands in.
      {{{"/input/dpad_down/click", "/input/dpad_up/click", "/input/view/click", "/input/thumbstick",
-        "/input/thumbstick/click", "/input/trigger/value", "/input/squeeze/value", ""},
+        "/input/thumbstick/click", "/input/trigger/value", "/input/squeeze/value", "/input/dpad_down/touch"},
        {"/input/a/click", "/input/b/click", "", "/input/thumbstick", "/input/thumbstick/click",
-        "/input/trigger/value", "/input/squeeze/value", ""}}},
-     "/input/view/click", "Left View button", "thumbstick trigger", "XR_VALVE_frame_controller_interaction"},
+        "/input/trigger/value", "/input/squeeze/value", "/input/a/touch"}}},
+     "/input/view/click", "Left View button",
+     "a b x y dpad_up dpad_down dpad_left dpad_right view menu bumper thumbstick trigger squeeze",
+     "XR_VALVE_frame_controller_interaction",
+     // SteamVR's render models put the Frame and Touch Plus in the same hand-aligned
+     // device frame (same hand model pose, aim within 0.6 degrees, handles along the
+     // same axis), but the Frame's openxr_grip is pitched 2.8 degrees where Touch
+     // Plus's is 20.6 (Meta's grip): a Quest game's held objects would point 17.8
+     // degrees low. Touch Plus's openxr_grip expressed in the Frame's.
+     {{-10.12f, 2.56f, 2.32f}, {17.79f, 0, 0}}},
     {"/interaction_profiles/khr/generic_controller", "Generic controller", "khr other unknown", "", "", kGenericInputs,
      {{{"/input/primary/click", "/input/secondary/click", "", "/input/thumbstick", "/input/thumbstick/click",
         "/input/trigger/value", "/input/squeeze/value", ""},
@@ -334,8 +480,44 @@ struct MenuChoice {
 };
 // A row's host inputs (component paths), in the player's order.
 using Inputs = std::vector<std::string>;
+// The same offset for the other hand: mirrored left to right.
+Offset mirrored(const Offset& offset);
+// How one hand's analog inputs and vibration reach the game, as SteamVR's binding
+// modes tune them (joystick dead zone and inversion, click thresholds, haptics).
+inline constexpr int kMaxDeadzone = 60, kMinPress = 5, kMaxPress = 95;
+struct Tuning {
+  int deadzone = 0;  // % of the stick's travel ignored around its centre; the rest is stretched to full travel
+  bool invert_x = false, invert_y = false;
+  int trigger_press = 0;  // % pulled that presses the trigger; 0: the runtime's own point
+  int grip_press = 0;     // % squeezed that presses the grip; 0: the runtime's own point
+  bool vibration = true;
+  int strength = 100;  // vibration strength, %
+  bool operator==(const Tuning&) const = default;
+};
+Tuning clamped(Tuning tuning);
+// The stick as the game sees it: inverted as chosen, then the dead zone.
+std::array<float, 2> shape_stick(const Tuning& tuning, float x, float y);
+// The stick with the direction rows' buttons held: an axis one of its two
+// directions holds goes all the way that way (both: centred), the other keeps
+// the stick's own value, and the result stays within the stick's round travel.
+std::array<float, 2> push_stick(float x, float y, bool up, bool down, bool left, bool right);
+// An analog input pressed at `percent` (0: 50 %), let go a little below it, so a
+// value resting at the point does not flicker.
+bool analog_press(float value, bool was_pressed, int percent);
+// How strongly the game's vibration reaches the controller, 0 to 1.
+inline float vibration_scale(const Tuning& t) { return t.vibration ? float(t.strength) / 100.f : 0.f; }
+// The rows a Toggle can latch: each press flips held and released.
+inline bool can_toggle(Quest q) {
+  return q == Quest::primary || q == Quest::secondary || q == Quest::stick_click || q == Quest::trigger || q == Quest::grip;
+}
+// The offset's turn as a quaternion (x, y, z, w).
+std::array<float, 4> orientation(const Offset& offset);
 struct Choice {
   std::array<std::array<std::optional<Inputs>, kQuestCount>, 2> rows{};
+  std::array<Offset, 2> offsets{};  // per hand
+  std::array<Tuning, 2> tuning{};   // per hand
+  // Toggle per row (both hands) for A/X, B/Y, stick click and trigger; the grip's is grip_toggle.
+  std::array<bool, kQuestCount> toggles{};
   MenuChoice menu;
   // Grip toggle: each press of a grip flips the game's grip between held and
   // released (both hands). Unset: the controller's default (needs_grip_toggle).
@@ -346,6 +528,13 @@ struct Choice {
 using Config = std::map<std::string, Choice, std::less<>>;
 
 const Profile* find_profile(std::string_view path);
+// The controller in one hand, from the host's evidence: `host_profile`, the
+// host's current interaction profile, unless the host runtime names the device's
+// installed render model (`render_model`, "oculus_quest_plus_controller_left")
+// and that model is another listed controller with the same physical inputs.
+// A runtime without a controller's own profile reports a more general one with
+// the same inputs (SteamVR reports Touch for a Quest 3's Touch Plus).
+std::string_view evident_profile(std::string_view host_profile, std::string_view render_model);
 // The controller's grip is a side button on a wand (Vive wands, Windows Mixed Reality),
 // tiring to hold the whole time a Quest game expects a grab held. The grip toggle
 // defaults on for these. Click grips under the fingers (Cosmos, PS VR2 Sense) hold
@@ -377,20 +566,56 @@ struct Resolved {
   std::array<std::array<Inputs, kQuestCount>, 2> rows{};
   Menu menu;
   bool grip_toggle = false;  // the game's grip latches: one press holds, the next lets go
+  std::array<Offset, 2> offsets{};  // per hand, within the limits
+  // Per hand, the controller's quest_grip (the left mirrored): placed under the
+  // player's offset on the grip pose only.
+  std::array<Offset, 2> quest_grip{};
+  std::array<Tuning, 2> tuning{};   // per hand, within the limits
+  std::array<bool, kQuestCount> toggles{};  // rows other than the grip that latch
 };
 // The choices in effect: the defaults with `choice` (may be null) applied.
 // Inputs the controller cannot take (another hand's button, a reserved input,
 // a stick on a button) and repeats are dropped from a row; a row left with none
 // of the player's inputs falls back to the default.
 Resolved resolve(const Profile& profile, const Choice* choice);
+// Gear VR and Go apps of VrApi before 1.16 know one controller, the Gear VR
+// controller: a trigger, a touchpad whose click is their Select, and Back. Their
+// controls come from the player's Quest ones: the trigger stays, the stick is the
+// touchpad (with its touch and direction rows), X/A and the stick click are the
+// touchpad's click, Y/B and the menu input are Back. The other rows and the menu
+// get no input. Applying it again changes nothing, so a game's own Gear VR
+// controls, saved as gear_vr_choice gives them, pass through as they are.
+inline constexpr bool gear_vr_row(Quest q) {
+  return q == Quest::trigger || q == Quest::stick || q == Quest::primary || q == Quest::secondary ||
+         q == Quest::stick_touch || is_direction(q);
+}
+Resolved gear_vr(Resolved quest);
+// gear_vr of `choice` (may be null) on `profile`, as a choice with every row set.
+Choice gear_vr_choice(const Profile& profile, const Choice* choice);
 // The host paths a game's Touch path reaches ("/user/hand/left/input/x/click" ->
 // "/user/hand/left/input/trackpad/dpad_down"), one per host input of its row, or
-// none. Touch sensors follow their button where the host has a sensor there.
+// none. Touch sensors follow their button where the host has a sensor there;
+// the stick's touch also takes the Stick touch and direction rows' buttons, and
+// X/A, Y/B and the trigger's touch the buttons of their touch rows. A Touch Pro
+// or Touch Plus sensor names its row's inputs (the layer adds the host's own). The
+// stick's halves ("/user/hand/left/input/thumbstick/dpad_up") name a direction
+// row's host inputs, which the runtime merges into the stick (push_stick).
 // `dpad`: the host binds trackpad and stick halves (XR_EXT_dpad_binding); without
-// it the first half on a pad, in row order (and within a row, in its order),
-// gets the whole pad's press and the others stay unbound.
+// it halves are left out here and Venture splits the pad itself (pads()).
 std::vector<std::string> host_bindings(std::string_view guest_path, const Profile& profile,
                                        const Resolved& resolved, bool dpad);
+// Without XR_EXT_dpad_binding the host binds no halves: Venture reads the whole
+// pad and its press and decides the half itself. The pads one hand's rows use
+// halves of (component paths: "/input/trackpad", "/input/trackpad/click").
+struct Pad {
+  std::string axes, press;
+  bool operator==(const Pad&) const = default;
+};
+std::vector<Pad> pads(const Profile& profile, const Resolved& resolved, int hand);
+// Whether the half `component` names ("/input/trackpad/dpad_up") is where the
+// pad is pressed, at (x, y): the center within half the pad's radius, the four
+// halves as quarters beyond it.
+bool half_pressed(std::string_view component, float x, float y);
 // A menu source or direct menu input as the host can bind it (the dpad fallback), or "".
 std::string bindable(std::string_view hand_qualified, const Profile& profile, bool dpad);
 // Two Quest inputs of one hand on one host input. A held menu shares on purpose
@@ -404,9 +629,14 @@ std::vector<Conflict> conflicts(const Resolved& resolved, MenuMode mode);
 
 // VENTURE_CONTROLS and settings.json: {"<profile>": {"left": {"primary": "/input/a/click", ...},
 // "right": {...}, "menu": {"mode": "hold", "first": "...", "second": "...", "holdMs": 1000},
-// "gripToggle": true}} (gripToggle only when the player set it).
+// "gripToggle": true, "offsets": {"left": {"position": [0, 0, 0], "rotation": [-30, 0, 0]}}}
+// (gripToggle only when the player set it, offsets only for a hand that has one).
 // A row is a string ("" for none), or a list of strings when it has several
 // inputs ("stickClick": ["/input/thumbstick/click", "/input/shoulder/click"]).
+// Row keys: primary, secondary, stick, stickClick, trigger, grip, thumbrest,
+// stickTouch, stickUp, stickDown, stickLeft, stickRight, primaryTouch, secondaryTouch,
+// triggerTouch, thumbProximity, triggerProximity, triggerCurl, triggerSlide,
+// triggerForce, thumbrestForce, stylusForce.
 std::string encode(const Config& config);
 // Malformed text or entries are ignored, never fatal.
 Config decode(std::string_view text);

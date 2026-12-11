@@ -557,7 +557,7 @@ void notify(State& s, int transition) {
 }
 // bionic: start_routine(arg) on the new thread, then pthread_exit(result).
 // Tools locate the start routine's offset from the load pair and the
-// register call after it (Frida: LDP/BLR on arm64, LDRD/BLX on ARM).
+// register call after it (LDP/BLR on arm64, LDRD/BLX on ARM).
 GuestAddr pthread_start_stub(GuestAddr pthread_exit) {
   static_assert(kStartRoutineOffset == 0x20);
   if (wide())
@@ -766,24 +766,27 @@ void sync(const std::vector<std::shared_ptr<Library>>& libraries) {
   // Desired order: linker, program, then libraries as loaded.
   std::vector<GuestAddr> order{s.linker_soinfo, s.program_soinfo};
   std::vector<SyntheticModule> synthetic;
-  auto append_image = [&](const Image& image) {
-    synthetic.push_back({image.path, image.base, image.base + image.layout.phdr,
-                         static_cast<std::uint16_t>(image.layout.phnum)});
+  auto append_image = [&](const Image& image, const std::string& path, std::uint64_t rank) {
+    synthetic.push_back({path, image.base, image.base + image.layout.phdr,
+                         static_cast<std::uint16_t>(image.layout.phnum), rank});
   };
-  append_image(s.program);
-  append_image(s.linker);
+  append_image(s.program, s.program.path, 0);
+  append_image(s.linker, s.linker.path, 0);
   std::unordered_map<const Library*, Node> live;
   bool added = false;
   for (auto& l : libraries) {
     if (l->soname() == kLoaderSoname) continue;
     const Image* image = image_for(s, *l);
     if (!image && !l->mapped_image()) continue;  // virtual placeholder without definitions
-    if (image) append_image(*image);
+    // An unbacked slot keeps its image's path unless the guest loaded the APK's
+    // own copy of that library (linker.cpp bundled_runtime_library).
+    const bool app_path = image && l->path() != process_config().guest_system_lib_dir() + "/" + l->soname();
+    const auto path = image && !app_path ? image->path : l->path();
+    if (image) append_image(*image, path, guest_load_order(*l, path));
     auto it = s.nodes.find(l.get());
     Node node;
     if (it != s.nodes.end() && !it->second.library.expired() && it->second.library.lock() == l) node = it->second;
     else { node.library = l; node.soinfo = new_soinfo(s); added = true; }
-    const auto path = image ? image->path : l->path();
     if (node.path != path) { store_word(realpath_data(node.soinfo), 0); node.path = path; }
     const auto rtld = l->global ? 0x100u : 0u;
     if (image) fill_soinfo(s, node.soinfo, path, image->base, image->layout.size, image->base, image->base + image->layout.phdr,
@@ -857,6 +860,19 @@ std::optional<std::string> file(std::string_view path) {
 bool has_file(std::string_view path) {
   auto& s = state(); std::lock_guard lock(s.mutex);
   return s.files.find(canonical(path)) != s.files.end();
+}
+std::optional<std::string> copied_library(std::string_view bytes) {
+  auto& s = state(); std::lock_guard lock(s.mutex);
+  for (const auto& [soname, image] : s.images) {
+    const std::string_view file = image.bytes;
+    if (file.size() != bytes.size()) continue;
+    auto first = std::mismatch(file.begin(), file.end(), bytes.begin()).first;
+    if (first == file.end()) return soname;
+    auto last = std::mismatch(file.rbegin(), file.rend(), bytes.rbegin()).first;
+    // A soname is at most a few dozen bytes; anything wider is another file.
+    if (static_cast<std::size_t>(std::distance(first, last.base())) <= 255) return soname;
+  }
+  return std::nullopt;
 }
 bool auxval(std::uint64_t type, std::uint64_t* value) {
   auto& s = state(); std::lock_guard lock(s.mutex);

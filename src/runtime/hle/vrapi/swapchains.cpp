@@ -3,10 +3,13 @@
 #include "common/log.h"
 #include "core/wait.h"
 #include "gfx/gpu_device.h"
+#include "gfx/xr_images.h"
 #include "hle/openxr/state.h"
 #include "hle/vrapi/drawn_layers.h"
 #include "hle/vrapi/layers.h"
+#include "hle/vrapi/remote_emulation.h"
 #include "hle/vrapi/state.h"
+#include "hle/vrapi/submit.h"
 #include "hle/vrapi/vulkan_images.h"
 #include "xr/queue.h"
 #include "xr/desktop_mirror.h"
@@ -19,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <utility>
 #if defined(VENTURE_XR_HAS_ANGLE)
 #include "gfx/angle.h"
@@ -54,34 +58,7 @@ XrResult destroy_host_chains() {
   return XR_SUCCESS;
 }
 namespace {
-using FenceMap = std::map<std::pair<TextureSwapChain *, int>, std::vector<std::uint64_t>>;
-struct FrameCleanup {
-  ~FrameCleanup() {
-    auto &s = session();
-    if (s.phase != Session::Phase::begun)
-      return;
-    // A rejected VrApi layer must not strand an xrBeginFrame on its producer
-    // thread. End without layers, retaining the submission's original error.
-    XrFrameEndInfo discard{XR_TYPE_FRAME_END_INFO};
-    discard.displayTime = s.frame.predictedDisplayTime;
-    discard.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    auto r = s.end(&discard);
-    if (XR_SUCCEEDED(r)) {
-      complete_frame();
-    } else
-      failure("SubmitFrame2 discard", r);
-  }
-};
-bool valid_sampler(const TextureSamplerState &s) {
-  return s.min_filter >= TextureFilter::nearest && s.min_filter <= TextureFilter::cubic_mipmap_linear &&
-      (s.mag_filter == TextureFilter::nearest || s.mag_filter == TextureFilter::linear ||
-       s.mag_filter == TextureFilter::cubic) &&
-      s.wrap_s >= TextureWrap::repeat && s.wrap_s <= TextureWrap::clamp_border &&
-      s.wrap_t >= TextureWrap::repeat && s.wrap_t <= TextureWrap::clamp_border &&
-      std::isfinite(s.max_anisotropy) && s.max_anisotropy >= 1 &&
-      std::all_of(std::begin(s.border_color), std::end(s.border_color),
-                  [](float f) { return std::isfinite(f); });
-}
+bool fit_ring_to_texture(Ring &ring, std::uint32_t handle);
 XrResult apply_gles_sampler(const Ring &ring, const TextureSamplerState &s) {
 #if defined(VENTURE_XR_HAS_ANGLE)
   // VrApi.h also updates the application's GLES textures. The Vulkan-only
@@ -108,9 +85,16 @@ XrResult apply_gles_sampler(const Ring &ring, const TextureSamplerState &s) {
     });
   }
   constexpr GLint wraps[]{GL_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER_EXT};
-  const GLenum target = ring.desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+  // A cube ring is a cube map (Unity's Gear VR integration makes a 1x1 one): binding it
+  // to GL_TEXTURE_2D fails, and the chain with it.
+  const GLenum target = ring.desc.face_count == 6 ? GL_TEXTURE_CUBE_MAP
+                        : ring.desc.layers > 1   ? GL_TEXTURE_2D_ARRAY
+                                                 : GL_TEXTURE_2D;
   GLint previous = 0;
-  get(target == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_2D_ARRAY, &previous);
+  get(target == GL_TEXTURE_2D         ? GL_TEXTURE_BINDING_2D
+      : target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_BINDING_CUBE_MAP
+                                      : GL_TEXTURE_BINDING_2D_ARRAY,
+      &previous);
   const bool anisotropy = gfx::has_extension(extensions, "GL_EXT_texture_filter_anisotropic");
   GLfloat max_anisotropy = 1;
   if (anisotropy)
@@ -295,6 +279,10 @@ struct Submission {
       copy_desc.host_height = h.height;
     }
     const auto fence_key = std::make_pair(token, slot);
+    if (ring.converted[slot] && !xr_images()->blit_texture(ring.converted[slot], ring.textures[slot], ring.desc)) {
+      copied = XR_ERROR_RUNTIME_FAILURE;
+      return XR_SUCCESS;
+    }
     if (fences && fences->contains(fence_key)) {
       // Consume all producers, then transfer this slot only once.
       for (auto completion : fences->at(fence_key)) {
@@ -363,7 +351,18 @@ struct Submission {
         !std::isfinite(rect.height) || rect.x < 0 || rect.y < 0 || rect.width <= 0 ||
         rect.height <= 0 || rect.x + rect.width > 1.00001f || rect.y + rect.height > 1.00001f)
       return XR_ERROR_SWAPCHAIN_RECT_INVALID;
-    if (!ring.present.width) ring.present = presentation_size(ring, rect, projection);
+    if (!ring.present.width) {
+      // A texture handed over before it had storage is sized only now (Cerevrum's 1024x1024 RGBA8
+      // eye textures in a 1x1 sRGB ring): the ring takes its size before reaching the host.
+      if (state().init.graphics_api != vulkan_api)
+        for (std::size_t i = 0; i < ring.textures.size(); ++i)
+          if (ring.adopted[i] && !xr_images()->owns_texture(ring.textures[i], ring.desc)) {
+            std::unique_lock queue(gfx::gpu_device().queue_lock);
+            fit_ring_to_texture(ring, ring.textures[i]);
+            break;
+          }
+      ring.present = presentation_size(ring, rect, projection);
+    }
     // A slot shown with both row orders needs one host chain for each.
     const auto chain = Ring::host_chain(slot, bottom_up);
     auto r = ensure_host_chain(ring, chain);
@@ -417,6 +416,124 @@ struct Submission {
     return XR_SUCCESS;
   }
 };
+// The PC runtime's images for one submission (hle/vrapi/submit.h): ring
+// slots copied into host chains through Venture's renderer, drawn layers on
+// the shared GPU, and the desktop mirror's eye.
+class PcImages {
+ public:
+  PcImages(const Submit &frame, const FenceMap *fences) : completion_fence_(frame.completion_fence) {
+    // ANGLE image operations lock the queue locally, after destination waits.
+    prepared_ = prepare_vulkan_submission();
+    if (XR_FAILED(prepared_)) return;
+    guest_queue_ = vulkan_submission_lock();
+    submission_.emplace();
+    submission_->fences = fences;
+  }
+  XrResult ready() const { return prepared_; }
+  int begin_layer(const LayerHeader &header, const XrView *eyes) {
+    submission_->mirror_layer = header.type == 1;
+    submission_->projection = header.type == 1;
+    submission_->mirror_eye = venture::xr::mirror_mode() == venture::xr::MirrorMode::off ? 0 : int(venture::xr::mirror_eye());
+    submission_->mirror_fov = eyes[submission_->mirror_eye].fov;
+    return submission_->mirror_eye;
+  }
+  XrResult image(TextureSwapChain *token, int slot, Rect rect, int eye, bool bottom_up, XrSwapchainSubImage &out) {
+    return submission_->image(token, slot, rect, eye, bottom_up, completion_fence_, out);
+  }
+  DrawnLayers *drawn() { return &drawn_; }
+  XrResult gather(std::vector<const XrCompositionLayerBaseHeader *> &layers) {
+    if (drawn_.empty()) return XR_SUCCESS;
+    return drawn_.gather([&](TextureSwapChain *token, int slot, DrawnLayers::Source &out) {
+      return submission_->source(token, slot, completion_fence_, out);
+    }, layers);
+  }
+  XrResult finish(std::vector<const XrCompositionLayerBaseHeader *> &layers) {
+    return submission_->finish([&] { return drawn_.present(layers); });
+  }
+  // After finish(), with no queue lock held: the GPU work the frame's End must
+  // wait for. A runtime may show a GLES frame (drawn through ANGLE) before that
+  // work has completed: earlier image content at the new pose. Vulkan frames
+  // were not seen to.
+  XrResult completion(std::function<void()> &out) {
+    if (!xr_images()->application_uses_gles()) return XR_SUCCESS;
+    try {
+      out = [marker = gfx::QueueMarker::submit()] { marker->wait(); };
+    } catch (const std::exception &e) {
+      log::warn("vrapi", "Frame completion marker failed: {}", e.what());
+      return XR_ERROR_RUNTIME_FAILURE;
+    }
+    return XR_SUCCESS;
+  }
+  // What the frame's layers point into besides the caller's storage: the drawn
+  // runs, moved out (their elements stay where they are).
+  std::shared_ptr<const void> retained() { return std::make_shared<const DrawnLayers>(std::move(drawn_)); }
+
+ private:
+  std::uint64_t completion_fence_;
+  XrResult prepared_ = XR_SUCCESS;
+  std::unique_lock<std::recursive_mutex> guest_queue_;
+  std::optional<Submission> submission_;
+  DrawnLayers drawn_;
+};
+// An adopted application texture leaving `slot`: XrImages stops copying from
+// it unless another slot still holds it.
+void forget_adopted(std::uint32_t texture, const Ring *ring, int slot) {
+  for (const auto &[token, other] : state().rings)
+    for (std::size_t i = 0; i < other->textures.size(); ++i)
+      if ((other.get() != ring || int(i) != slot) && other->adopted[i] && other->textures[i] == texture)
+        return;
+  xr_images()->forget_textures(std::span(&texture, 1));
+}
+// VrApi takes a texture of any size and format in SetTextureSwapChainHandle: Unity's Gear VR
+// integration (VrApi 1.0) creates 1x1 rings and hands over its eye textures, which Unity 5.4
+// makes RGBA8 for an sRGB ring (Cerevrum). Before the ring reaches the host, it takes the
+// texture's size and format: its own slots are made again, and the application's textures in
+// other slots are adopted again at the new size. The caller holds the GPU queue lock.
+bool fit_ring_to_texture(Ring &ring, std::uint32_t handle) {
+  if (ring.present.width ||
+      std::any_of(ring.host.begin(), ring.host.end(), [](const HostChain &h) { return h.handle != XR_NULL_HANDLE; }))
+    return false;
+  std::uint32_t width = 0, height = 0;
+  std::int64_t gl_format = 0;
+  if (!xr_images()->texture_size(handle, ring.desc, width, height, gl_format)) return false;
+  auto vk_format = hle::openxr::gl_to_vk(gl_format);
+  // A format no host image takes is converted into an RGBA8 ring by a blit each frame.
+  if (vk_format == VK_FORMAT_UNDEFINED && xr_images()->blit_format(gl_format)) {
+    gl_format = 0x8058;  // GL_RGBA8
+    vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+  }
+  if (vk_format == VK_FORMAT_UNDEFINED ||
+      (width == ring.desc.width && height == ring.desc.height && gl_format == ring.desc.gl_format))
+    return false;
+  auto desc = ring.desc;
+  desc.width = width;
+  desc.height = height;
+  desc.mip_count = 1;
+  desc.gl_format = gl_format;
+  desc.vk_format = vk_format;
+  std::vector<std::uint32_t> fresh(ring.textures.size());
+  if (XR_FAILED(xr_images()->create_ring(desc, fresh))) return false;
+  log::info("vrapi", "Swap chain {}x{} {:#x} takes the size and format of the application's texture: {}x{} {:#x}",
+            ring.desc.width, ring.desc.height, ring.desc.gl_format, width, height, gl_format);
+  for (std::size_t i = 0; i < ring.textures.size(); ++i) {
+    if (ring.owned[i]) {
+      xr_images()->destroy_ring(std::span(&ring.textures[i], 1));
+      ring.textures[i] = std::exchange(fresh[i], 0u);
+    } else if (ring.adopted[i]) {
+      forget_adopted(ring.textures[i], &ring, std::int32_t(i));
+      if (!xr_images()->adopt_texture(ring.textures[i], desc)) {
+        ring.textures[i] = std::exchange(fresh[i], 0u);
+        ring.owned[i] = true;
+        ring.adopted[i] = false;
+      }
+    }
+  }
+  std::erase(fresh, 0u);
+  xr_images()->destroy_ring(fresh);
+  ring.desc = desc;
+  apply_gles_sampler(ring, ring.sampler);
+  return true;
+}
 } // namespace
 namespace guest {
 TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
@@ -425,12 +542,12 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
     failure("CreateTextureSwapChain4", not_initialized);
     return nullptr;
   }
-  if (ci->width <= 0 || ci->height <= 0 || ci->levels <= 0 || ci->count <= 0 || ci->count > 16 ||
-      ci->array_size < 1 || ci->array_size > 2 || (ci->faces != 1 && ci->faces != 6) ||
-      ci->create_flags || ci->usage_flags != 1) {
+  const auto normalized = normalized_swapchain_create(*ci);
+  if (!valid_swapchain_create(normalized)) {
     failure("CreateTextureSwapChain4", invalid);
     return nullptr;
   }
+  ci = &normalized;
   const bool vulkan = state().init.graphics_api == vulkan_api;
   auto format = vulkan ? (ci->format > 0 && ci->format <= std::numeric_limits<std::int32_t>::max()
         ? static_cast<VkFormat>(ci->format) : VK_FORMAT_UNDEFINED) : hle::openxr::gl_to_vk(ci->format);
@@ -449,6 +566,8 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
                 std::uint32_t(ci->faces)};
   ring->textures.resize(ci->count);
   ring->owned.assign(ci->count, true);
+  ring->adopted.assign(ci->count, false);
+  ring->converted.assign(ci->count, 0);
   ring->host.resize(4 * std::size_t(ci->count));  // Ring::host_chain
   std::unique_lock queue(gfx::gpu_device().queue_lock, std::defer_lock);
   if (state().init.graphics_api != vulkan_api) queue.lock();
@@ -464,32 +583,6 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
   state().rings[token] = std::move(ring);
   return token;
 }
-TextureSwapChain *vrapi_CreateTextureSwapChain3(std::int32_t type, std::int64_t format,
-                                                std::int32_t width, std::int32_t height,
-                                                std::int32_t levels, std::int32_t count) {
-  if (type != 0 && type != 2 && type != 3) {
-    failure("CreateTextureSwapChain3 type", unsupported);
-    return nullptr;
-  }
-  SwapChainCreate ci{format, width, height, levels, type == 3 ? 6 : 1, type == 2 ? 2 : 1,
-                     count,  0,     1};
-  return vrapi_CreateTextureSwapChain4(&ci);
-}
-// VrApi 1.0 to 1.1 creators take ovrTextureFormat (VRAPI_TEXTURE_FORMAT_*), not GL formats.
-TextureSwapChain *vrapi_CreateTextureSwapChain2(std::int32_t type, std::int32_t format,
-                                                std::int32_t width, std::int32_t height,
-                                                std::int32_t levels, std::int32_t count) {
-  constexpr std::int64_t formats[]{0,      0x8d62, 0x8057, 0x8056, 0x8058, 0x8c43,
-                                   0x881a, 0x81a5, 0x81a6, 0x88f0, 0x822c};
-  if (format < 0 || std::size_t(format) >= std::size(formats))
-    return nullptr;
-  return vrapi_CreateTextureSwapChain3(type, formats[format], width, height, levels, count);
-}
-TextureSwapChain *vrapi_CreateTextureSwapChain(std::int32_t type, std::int32_t format,
-                                               std::int32_t width, std::int32_t height,
-                                               std::int32_t levels, bool buffered) {
-  return vrapi_CreateTextureSwapChain2(type, format, width, height, levels, buffered ? 3 : 1);
-}
 void vrapi_DestroyTextureSwapChain(TextureSwapChain *token) {
   std::lock_guard lock(state().mutex);
   auto it = state().rings.find(token);
@@ -497,6 +590,7 @@ void vrapi_DestroyTextureSwapChain(TextureSwapChain *token) {
     failure("DestroyTextureSwapChain", invalid);
     return;
   }
+  session().finish_host_end();  // an End in flight may still use its host chains
   std::unique_lock queue(gfx::gpu_device().queue_lock, std::defer_lock);
   if (state().init.graphics_api != vulkan_api) queue.lock();
   auto guest_queue = vulkan_submission_lock();
@@ -528,6 +622,8 @@ void vrapi_DestroyTextureSwapChain(TextureSwapChain *token) {
   for (std::size_t i = 0; i < it->second->textures.size(); ++i)
     if (it->second->owned[i])
       owned.push_back(it->second->textures[i]);
+    else if (it->second->adopted[i])
+      forget_adopted(it->second->textures[i], it->second.get(), int(i));
   xr_images()->destroy_ring(owned);
   state().rings.erase(it);
 }
@@ -561,20 +657,59 @@ void vrapi_SetTextureSwapChainHandle(TextureSwapChain *token, std::int32_t index
     return;
   }
   auto it = state().rings.find(token);
-  if (it == state().rings.end() || index < 0 || std::size_t(index) >= it->second->textures.size() ||
-      !xr_images()->owns_texture(handle, it->second->desc)) {
-    failure("SetTextureSwapChainHandle", invalid);
+  if (it == state().rings.end() || index < 0 || std::size_t(index) >= it->second->textures.size()) {
+    failure(it == state().rings.end() ? "SetTextureSwapChainHandle chain" : "SetTextureSwapChainHandle index", invalid);
     return;
   }
   auto &ring = *it->second;
-  if (ring.textures[index] == handle)
+  if (ring.textures[index] == handle || ring.converted[index] == handle)
     return;
-  std::unique_lock queue(gfx::gpu_device().queue_lock, std::defer_lock);
-  if (state().init.graphics_api != vulkan_api) queue.lock();
+  // Texture 0 takes the slot's image away (Unity's Gear VR integration clears the slots it does not
+  // draw): the slot keeps its own image, which nothing draws into.
+  if (!handle)
+    return;
+  std::unique_lock queue(gfx::gpu_device().queue_lock);
+  // Gear VR era integrations render into their own GL textures and hand them
+  // over here; each frame copies from the texture like from a ring texture.
+  bool ring_texture = false;
+  for (const auto &[other_token, other] : state().rings)
+    for (std::size_t i = 0; i < other->textures.size(); ++i)
+      ring_texture = ring_texture || (other->owned[i] && other->textures[i] == handle);
+  if (!ring_texture && !xr_images()->owns_texture(handle, ring.desc))
+    fit_ring_to_texture(ring, handle);
+  const bool adopted = !ring_texture && (xr_images()->owns_texture(handle, ring.desc) ||
+                                         xr_images()->adopt_texture(handle, ring.desc));
+  if (!adopted && !ring_texture && xr_images()->can_blit(handle, ring.desc)) {
+    // The slot keeps (or gets back) a ring texture of its own, converted into each frame.
+    if (!ring.owned[index]) {
+      std::uint32_t own = 0;
+      if (XR_FAILED(xr_images()->create_ring(ring.desc, std::span(&own, 1)))) {
+        failure("SetTextureSwapChainHandle converted texture", invalid);
+        return;
+      }
+      if (ring.adopted[index]) forget_adopted(ring.textures[index], &ring, index);
+      ring.textures[index] = own;
+      ring.owned[index] = true;
+      ring.adopted[index] = false;
+      apply_gles_sampler(ring, ring.sampler);
+    }
+    ring.converted[index] = handle;
+    static std::once_flag logged;
+    std::call_once(logged, [] { log::info("vrapi", "Application textures in a format no host image takes are converted to RGBA8 each frame"); });
+    return;
+  }
+  if (!adopted && !(ring_texture && xr_images()->owns_texture(handle, ring.desc))) {
+    failure(ring_texture ? "SetTextureSwapChainHandle ring texture" : "SetTextureSwapChainHandle texture", invalid);
+    return;
+  }
   if (ring.owned[index])
     xr_images()->destroy_ring(std::span(&ring.textures[index], 1));
+  else if (ring.adopted[index])
+    forget_adopted(ring.textures[index], &ring, index);
   ring.textures[index] = handle;
   ring.owned[index] = false;
+  ring.adopted[index] = adopted;
+  ring.converted[index] = 0;
 }
 std::int32_t vrapi_GetTextureSwapChainSamplerState(TextureSwapChain *token,
                                                  TextureSamplerState *out) {
@@ -623,170 +758,13 @@ std::int32_t vrapi_SetTextureSwapChainSamplerState(TextureSwapChain *token,
   }
   return success;
 }
-static std::int32_t submit_frame(Mobile *mobile, const Submit *frame, const FenceMap *fences) {
-  if (!mobile || !frame) return invalid;
-  auto r = ensure_frame(frame->frame_index, mobile);
-  if (XR_FAILED(r)) return result(r, "SubmitFrame2 wait");
-  std::unique_lock lock(state().mutex);
-  std::unique_lock sl(session().mutex);
-  if (!valid(mobile))
-    return invalid;
-  if (state().final_frame)
-    return invalid_operation;
-  if (!state().token || state().frame_index != frame->frame_index)
-    return invalid_operation;
-  if (session().phase == Session::Phase::waited) {
-    XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
-    r = session().begin(&bi);
-    if (XR_FAILED(r))
-      return result(r, "SubmitFrame2 begin");
-    wake_frame_waiters();
-  }
-  FrameCleanup cleanup;
-  if ((frame->layer_count && !frame->layers) || frame->layer_count > 16 ||
-      frame->swap_interval < 1 || frame->swap_interval > 4 ||
-      !std::isfinite(frame->display_time) || frame->display_time < 0)
-    return invalid;
-  // FLUSH is satisfied by synchronous image copying/submission. FINAL closes
-  // submission until Leave/Enter; no process-wide shutdown is implied.
-  if (frame->flags & ~(2u | 4u | 64u))
-    return unsupported;
-  // The host runtime sets the frame rate, as it does for any PC OpenXR
-  // application: a larger VrApi swap interval (a Quest half-rate budget) still
-  // renders every host frame instead of repeating content.
-  if (session().logged_swap_interval != frame->swap_interval) {
-    session().logged_swap_interval = frame->swap_interval;
-    log::info("vrapi", "Swap interval={} requested; guest cadence follows the host display={} Hz",
-        frame->swap_interval, session().display_timing.rate());
-  }
-  std::unique_lock queue(gfx::gpu_device().queue_lock, std::defer_lock);
-  // ANGLE image operations lock the queue locally, after destination waits.
-  if (auto prepared = prepare_vulkan_submission(); XR_FAILED(prepared)) return result(prepared, "SubmitFrame queue");
-  auto guest_queue = vulkan_submission_lock();
-  Submission submission;
-  submission.fences = fences;
-  std::vector<LayerStorage> storage(frame->layer_count);
-  std::vector<const XrCompositionLayerBaseHeader *> layers;
-  DrawnLayers drawn;
-  XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO, nullptr,
-                          XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-                          session().frame.predictedDisplayTime, state().view};
-  XrViewState vs{XR_TYPE_VIEW_STATE};
-  XrView eye_offsets[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
-  std::uint32_t count = 0;
-  r = ::xrLocateViews(session().handle, &locate, &vs, 2, &count, eye_offsets);
-  if (XR_FAILED(r) || count != 2)
-    return result(XR_FAILED(r) ? r : XR_ERROR_RUNTIME_FAILURE, "SubmitFrame2 eyes");
-  for (std::uint32_t i = 0; i < frame->layer_count && session().frame.shouldRender; ++i) {
-    const auto *header = frame->layers[i];
-    if (!header)
-      return invalid;
-    auto copy = [&](TextureSwapChain *token, int slot, Rect rect, int eye, bool bottom_up,
-                    XrSwapchainSubImage &out) {
-      return submission.image(token, slot, rect, eye, bottom_up, frame->completion_fence, out);
-    };
-    const auto translated = layers.size();
-    submission.mirror_layer = header->type == 1;
-    submission.projection = header->type == 1;
-    submission.mirror_eye = venture::xr::mirror_mode() == venture::xr::MirrorMode::off ? 0 : int(venture::xr::mirror_eye());
-    submission.mirror_fov = eye_offsets[submission.mirror_eye].fov;
-    r = translate_layer(*header, eye_offsets, copy, storage[i], layers, submission.mirror_eye, &drawn);
-    if (XR_FAILED(r)) {
-      {
-        // Once per process: debug reports carry the rejected layer's shape.
-        static std::once_flag reported;
-        std::call_once(reported, [&] {
-          log::warn("vrapi", "Rejected layer type={} flags={:#x} blend={}/{} completion_fence_present={} result={} reason={}",
-                    header->type, header->flags, header->src_blend, header->dst_blend,
-                    frame->completion_fence != 0, int(r), storage[i].reason ? storage[i].reason : "none");
-          log_layer_shape(*header);
-        });
-      }
-      // A layer the host cannot show is left out; the frame's other layers
-      // still display instead of the whole frame being discarded.
-      if (r == XR_ERROR_FEATURE_UNSUPPORTED) {
-        layers.resize(translated);
-        failure("SubmitFrame2 layer (skipped)", r);
-        continue;
-      }
-      return result(r, "SubmitFrame2 layer");
-    }
-  }
-  if (!drawn.empty()) {
-    r = drawn.gather([&](TextureSwapChain *token, int slot, DrawnLayers::Source &out) {
-      return submission.source(token, slot, frame->completion_fence, out);
-    }, layers);
-    if (XR_FAILED(r)) return result(r, "SubmitFrame2 drawn layer");
-  }
-  r = submission.finish([&] { return drawn.present(layers); });
-  if (XR_FAILED(r)) return result(r, "SubmitFrame2 handoff batch");
-  XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
-  // Legacy VrApi predicts before rendering; the native wait occurs here in
-  // submission and may already target a later display after a load or stall.
-  // Submit this native frame at its waited target, not an older Quest target
-  // (or a queued future prediction). Preserve the guest's poses and storage.
-  end.displayTime = session().frame.predictedDisplayTime;
-  end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-  end.layerCount = std::uint32_t(layers.size());
-  end.layers = layers.data();
-  r = session().end(&end);
-  if (XR_SUCCEEDED(r)) {
-    state().final_frame = (frame->flags & 4) != 0;
-    auto now = monotonic_ns();
-    state().submissions.push_back(now);
-    while (state().submissions.size() > 1 && state().submissions.front() < now - 1'000'000'000)
-      state().submissions.pop_front();
-  }
-  if (session().phase != Session::Phase::begun) complete_frame();
-  return result(r, "SubmitFrame2 end");
-}
 std::int32_t vrapi_SubmitFrame2(Mobile *mobile, const Submit *frame) {
-  return submit_frame(mobile, frame, nullptr);
+  remote_emulation::frame(mobile);
+  return submit_frame<PcImages>(mobile, frame, nullptr);
 }
 void vrapi_SubmitFrame(Mobile *mobile, const LegacyFrame *legacy) {
-  if (!legacy || legacy->type != 3 || legacy->layer_count < 0 || legacy->layer_count > 4) {
-    failure("SubmitFrame", invalid);
-    return;
-  }
-  Projection storage[4]{};
-  const LayerHeader *layers[4]{};
-  FenceMap fences;
-  for (int i = 0; i < legacy->layer_count; ++i) {
-    auto &p = storage[i];
-    auto &l = legacy->layers[i];
-    p.header = {1,
-                std::uint32_t(l.flags),
-                {l.color_scale, l.color_scale, l.color_scale, l.color_scale},
-                l.src_blend,
-                l.dst_blend,
-                0};
-    p.head = l.textures[0].head;
-    if (std::memcmp(&l.textures[0].head.pose, &l.textures[1].head.pose, sizeof(Pose)) != 0) {
-      failure("SubmitFrame per-eye render pose", unsupported);
-      return;
-    }
-    for (int eye = 0; eye < 2; ++eye) {
-      auto &t = l.textures[eye];
-      if (t.depth) {
-        failure("SubmitFrame depth", unsupported);
-        return;
-      }
-      p.textures[eye] = {t.color, t.index, t.tan_angles, t.rect};
-      if (t.completion_fence)
-        fences[{t.color, t.index}].push_back(t.completion_fence);
-    }
-    layers[i] = &p.header;
-  }
-  Submit frame{std::uint32_t(legacy->flags),
-               std::uint32_t(legacy->swap_interval),
-               std::uint64_t(legacy->frame_index),
-               0,
-               0,
-               std::uint32_t(legacy->layer_count),
-               layers};
-  auto r = submit_frame(mobile, &frame, &fences);
-  if (r < 0)
-    failure("SubmitFrame", r);
+  remote_emulation::frame(mobile);
+  submit_legacy_frame<PcImages>(mobile, legacy);
 }
 } // namespace guest
 } // namespace venture::hle::vrapi

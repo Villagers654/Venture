@@ -17,7 +17,7 @@
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/block_of_code.h"
-#include "dynarmic/backend/x64/exclusive_monitor_friend.h"
+#include "dynarmic/backend/exclusive_monitor_friend.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 
@@ -259,14 +259,10 @@ void A64EmitX64::FinishCapture(const IR::LocationDescriptor& descriptor, CodePtr
     code.unwind_observer = nullptr;
     if (capture.failure)
         return PortableStat(capture.failure);
-    for (const u64 value : capture.unclassified) {
-        char text[48];
-        if ((value >> 40) < 0xf)
-            std::snprintf(text, sizeof(text), "raw imm %llx", static_cast<unsigned long long>(value));
-        else
-            std::snprintf(text, sizeof(text), "raw imm %llx TiB", static_cast<unsigned long long>(value >> 40));
-        PortableStat(text);
-    }
+    // Counted by kind, not by value: one key per value grew the periodic cache report
+    // without bound (a line of megabytes every 10 seconds in long sessions).
+    for (const u64 value : capture.unclassified)
+        PortableStat((value >> 40) < 0xf ? "raw imm" : "raw imm high");
     const u8* const base = code.getCode();
     const size_t hot_begin = static_cast<const u8*>(entrypoint) - base, hot_end = hot_begin + size;
     PortableBlock block;
@@ -276,9 +272,22 @@ void A64EmitX64::FinishCapture(const IR::LocationDescriptor& descriptor, CodePtr
     block.cold.assign(base + cold_begin, base + cold_end);
     block.ranges = ranges;
     {
+        // Hash the words as they are now, and keep the record only if they are the ones translated.
+        std::sort(code_reads.begin(), code_reads.end());
         PortableCodeHash hash;
-        for (const auto& [begin, end] : ranges)
-            HashGuestCode(hash, begin, end);
+        u32 words[256];
+        for (const auto& [begin, end] : ranges) {
+            for (u64 pc = begin & ~u64(3); pc <= end;) {
+                const size_t n = std::min<u64>(std::size(words), (end - pc) / 4 + 1);
+                conf.callbacks->MemoryReadCodeWords(pc, words, n);
+                for (size_t i = 0; i < n; ++i, pc += 4) {
+                    const auto read = std::lower_bound(code_reads.begin(), code_reads.end(), std::pair<u64, u32>{pc, 0});
+                    if (read != code_reads.end() && read->first == pc && read->second != words[i])
+                        return PortableStat("code changed during translation");
+                    hash.Add(words[i]);
+                }
+            }
+        }
         block.code_hash = hash.state;
     }
 
@@ -481,7 +490,7 @@ std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const P
         case PortableRefKind::SiteSlot: {
             auto it = std::find_if(slots.begin(), slots.end(), [&](const auto& s) { return s.first == ref.value >> 8; });
             if (it == slots.end()) {
-                slots.emplace_back(ref.value >> 8, u64(next_dispatch_site++ & (dispatch_site_count - 1)));
+                slots.emplace_back(ref.value >> 8, u64(AllocDispatchSite()));
                 it = slots.end() - 1;
             }
             return reinterpret_cast<u64>(dispatch_sites->data() + it->second) + (ref.value & 0xff);

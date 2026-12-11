@@ -4,6 +4,7 @@
 using EGLenum = unsigned int;
 #include "common/environment.h"
 #include "common/log.h"
+#include <deque>
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
@@ -30,7 +31,9 @@ using EGLenum = unsigned int;
 #include "common/paths.h"
 #include "xr/hands.h"
 #include "xr/host_xr.h"
+#include "xr/host_teardown.h"
 #include "xr/math.h"
+#include "xr/haptic_output.h"
 #include "xr/haptic_sequence.h"
 #include "platform/thread_priority.h"
 #include "xr_images_fixture.h"
@@ -38,8 +41,12 @@ using EGLenum = unsigned int;
 #include "vulkan_test_support.h"
 #include "hle/vulkan/internal.h"
 #include "hle/vulkan/chain.h"
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <span>
+#include <thread>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -49,6 +56,7 @@ using EGLenum = unsigned int;
 #include <numbers>
 #include <cstdio>
 #include <doctest/doctest.h>
+#include "xr_zero_copy_setting.h"
 
 static_assert(sizeof(venture::xr::SamplerOpenGLES) == sizeof(XrSwapchainStateSamplerOpenGLESFB));
 static_assert(offsetof(venture::xr::SamplerOpenGLES, borderColor) == offsetof(XrSwapchainStateSamplerOpenGLESFB, borderColor));
@@ -60,6 +68,7 @@ struct XrForwardingFixture {
   inline static XrForwardingFixture* active = nullptr;
   std::atomic<unsigned> bounds_resolves{0}, sync_resolves{0}, missing_resolves{0};
   bool second = false, missing = false, transient = false;
+  int bounds_type = -1;
   XrInstance instance{};
   XrSession session = reinterpret_cast<XrSession>(0x3330);
   XrForwardingFixture() {
@@ -80,7 +89,8 @@ struct XrForwardingFixture {
     if (XR_SUCCEEDED(result)) venture::hle::openxr::track_handle(session, "XrSession", instance);
     return result;
   }
-  static XrResult XRAPI_CALL first(XrSession, XrReferenceSpaceType, XrExtent2Df* out) {
+  static XrResult XRAPI_CALL first(XrSession, XrReferenceSpaceType type, XrExtent2Df* out) {
+    active->bounds_type = int(type);
     *out = {1234, 1}; return XR_SUCCESS;
   }
   static XrResult XRAPI_CALL next(XrSession, XrReferenceSpaceType, XrExtent2Df* out) {
@@ -219,6 +229,24 @@ TEST_CASE("XR forwarding slots retain results and refresh after instance recreat
   REQUIRE(xg::xrGetReferenceSpaceBoundsRect(fixture.session, stage, &bounds) == XR_SUCCESS);
   CHECK(bounds.width == 4321); CHECK(bounds.height == 0);
   CHECK(fixture.bounds_resolves == 2);
+}
+TEST_CASE("XR play area bounds of the floor spaces built from STAGE are STAGE's") {
+  namespace xg = venture::hle::openxr::guest;
+  XrForwardingFixture fixture;
+  REQUIRE(fixture.create() == XR_SUCCESS);
+  // The legacy raw and floor types of XR_OCULUS_common_reference_spaces and
+  // LOCAL_FLOOR share the STAGE play area; a game that asks with them must not
+  // read a host refusal as no play area (issue 175: room scale greyed out).
+  for (int type : {1000043000, 1000043001, int(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR), int(XR_REFERENCE_SPACE_TYPE_STAGE)}) {
+    XrExtent2Df bounds{};
+    fixture.bounds_type = -1;
+    REQUIRE(xg::xrGetReferenceSpaceBoundsRect(fixture.session, XrReferenceSpaceType(type), &bounds) == XR_SUCCESS);
+    CHECK(fixture.bounds_type == int(XR_REFERENCE_SPACE_TYPE_STAGE));
+    CHECK(bounds.width == 1234);
+  }
+  XrExtent2Df bounds{};
+  REQUIRE(xg::xrGetReferenceSpaceBoundsRect(fixture.session, XR_REFERENCE_SPACE_TYPE_LOCAL, &bounds) == XR_SUCCESS);
+  CHECK(fixture.bounds_type == int(XR_REFERENCE_SPACE_TYPE_LOCAL));
 }
 TEST_CASE("XR forwarding caches missing procedures but retries transient lookup errors") {
   namespace xg = venture::hle::openxr::guest;
@@ -484,8 +512,12 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&zero)) == XR_ERROR_VALIDATION_FAILURE);
   CHECK(ventureMockXrStats().haptic_pulses == before);
   zero.amplitude = 0;
+  // Amplitude 0 is a stop at the host (SteamVR ignores a silent vibration and kept the last one).
+  const auto silent_stops = ventureMockXrStats().haptic_stops;
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&zero)) == XR_SUCCESS);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_pulses == before);
+  CHECK(ventureMockXrStats().haptic_stops == silent_stops + 1);
   XrBaseInStructure unknown{static_cast<XrStructureType>(0x7ffffffe), nullptr};
   request.next = &unknown;
   zero.next = &unknown;
@@ -503,10 +535,12 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
   zero.amplitude = 1;
   zero.duration = 0; // A valid no-op must not count as controller output.
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&zero)) == XR_SUCCESS);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_pulses == before);
   zero.duration = 10'000'000;
   zero.amplitude = 2.5f; // Captured finite overdrive from a grip interaction.
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&zero)) == XR_SUCCESS);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_pulses == before + 1);
   CHECK(zero.amplitude == 2.5f);
   ++before;
@@ -514,8 +548,10 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
   wildcard.subactionPath = XR_NULL_PATH;
   const auto stops = ventureMockXrStats().haptic_stops;
   REQUIRE(xg::xrApplyHapticFeedback(session, &wildcard, reinterpret_cast<XrHapticBaseHeader *>(&zero)) == XR_SUCCESS);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_pulses == before + 2);
   REQUIRE(xg::xrStopHapticFeedback(session, &wildcard) == XR_SUCCESS);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_stops == stops + 1);
   before += 2;
   request.action = unbound;
@@ -523,6 +559,7 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
   CHECK(rate.sampleRate == 0);
   zero.amplitude = 1;
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&zero)) == XR_SUCCESS);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_pulses == before);
   request.action = action;
   float first[]{-0.5f};
@@ -536,7 +573,8 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
   REQUIRE(ventureMockXrAwaitHaptics(before + 1, 1000));
   pcm.append = XR_TRUE;
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&pcm)) == XR_SUCCESS);
-  CHECK(consumed == 1);
+  // The first sample plays for 500 ms, past the backlog a host keeps: the append waits.
+  CHECK(consumed == 0);
   CHECK_FALSE(ventureMockXrAwaitHaptics(before + 2, 30));
   pcm.append = XR_FALSE;
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&pcm)) == XR_SUCCESS);
@@ -548,7 +586,8 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
   XrHapticAmplitudeEnvelopeVibrationFB env{XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB,
       nullptr, 16'000'000, 2, amplitudes};
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&env)) == XR_SUCCESS);
-  REQUIRE(ventureMockXrAwaitHaptics(before + 4, 1000));
+  // Two 8 ms steps reach the host as one 16 ms pulse: host pulses are at least 20 ms apart.
+  REQUIRE(ventureMockXrAwaitHaptics(before + 3, 1000));
   REQUIRE(xg::xrStopHapticFeedback(session, &request) == XR_SUCCESS);
   // Appending PCM must replace an overlapping non-PCM all-hands effect.
   auto overlap = ventureMockXrStats().haptic_pulses;
@@ -574,6 +613,17 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
   REQUIRE(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&pcm)) == XR_SUCCESS);
   CHECK(consumed == 180);
   REQUIRE(ventureMockXrAwaitHaptics(dense + 2, 1000));
+  // Emulated PCM is paced as a host paces it: a whole clip when nothing waits, and an
+  // appended one only while less than native_pcm_backlog waits (not a second of buzz).
+  std::array<float, 2000> long_clip;
+  long_clip.fill(0.5f);
+  pcm.buffer = long_clip.data(); pcm.bufferSize = long_clip.size();
+  REQUIRE(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&pcm)) == XR_SUCCESS);
+  CHECK(consumed == 2000);
+  pcm.append = XR_TRUE;
+  REQUIRE(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&pcm)) == XR_SUCCESS);
+  CHECK(consumed == 0);
+  pcm.append = XR_FALSE;
   CHECK(xg::xrStopHapticFeedback(session, &request) == XR_SUCCESS);
   pcm.sampleRate = 0;
   consumed = 99;
@@ -603,6 +653,17 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
     CHECK(xg::xrEndSession(session) == XR_SUCCESS);
     poll();
     CHECK(venture::xr::session().state == XR_SESSION_STATE_EXITING);
+    CHECK_FALSE(venture::xr::session().host_ended.load());
+  }
+  SUBCASE("A quit from the host runtime's menu stops at IDLE without guest EXITING and starts the host quit") {
+    CHECK_FALSE(venture::xr::session().host_ended.load());
+    ventureMockXrEndSession();
+    poll();
+    CHECK(venture::xr::session().state == XR_SESSION_STATE_STOPPING);
+    CHECK(xg::xrEndSession(session) == XR_SUCCESS);
+    poll();
+    CHECK(venture::xr::session().state == XR_SESSION_STATE_IDLE);
+    CHECK(venture::xr::session().host_ended.load());
   }
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
@@ -742,6 +803,339 @@ TEST_CASE("XR PCM haptics use core vibration when the host's PCM sample rate is 
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
   venture::xr::install_xr_images(nullptr);
+}
+
+// A session with one vibration action bound to both Touch controllers' outputs. A
+// positive pcm_rate makes the mock a host that plays XR_FB_haptic_pcm itself.
+struct HapticSession {
+  struct Env {
+    explicit Env(const char* rate) { set(rate); }
+    ~Env() { set(""); }
+    static void set(const char* value) {
+#ifdef _WIN32
+      _putenv_s("VENTURE_MOCK_PCM_RATE", value);
+#else
+      if (*value) setenv("VENTURE_MOCK_PCM_RATE", value, 1); else unsetenv("VENTURE_MOCK_PCM_RATE");
+#endif
+      venture::environment::refresh();
+      ventureMockXrRefreshEnvironment();
+    }
+  } env;
+  bool had_pcm = venture::xr::host_xr().enabled_extensions.contains("XR_FB_haptic_pcm");
+  venture::test::XrImageFixture interop;
+  XrInstance instance{};
+  XrSession session{};
+  XrAction action{};
+  XrPath hands[2]{};
+  MockXrScript script{};
+  explicit HapticSession(const char* pcm_rate = "") : env(pcm_rate) {
+    if (*pcm_rate) venture::xr::host_xr().enabled_extensions.insert("XR_FB_haptic_pcm");
+    venture::xr::install_xr_images(&interop);
+    const char *extensions[]{"XR_KHR_opengl_es_enable", "XR_FB_haptic_pcm", "XR_FB_haptic_amplitude_envelope"};
+    XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+    create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+    create.enabledExtensionCount = 3;
+    create.enabledExtensionNames = extensions;
+    REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+    xg::GlesBinding graphics{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+    XrSessionCreateInfo ci{XR_TYPE_SESSION_CREATE_INFO, &graphics, 0, 1};
+    REQUIRE(xg::xrCreateSession(instance, &ci, &session) == XR_SUCCESS);
+    XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::strcpy(set_info.actionSetName, "haptic_timing");
+    std::strcpy(set_info.localizedActionSetName, "Haptic timing");
+    XrActionSet set{};
+    REQUIRE(xg::xrCreateActionSet(instance, &set_info, &set) == XR_SUCCESS);
+    XrPath outputs[2]{}, profile{};
+    REQUIRE(xg::xrStringToPath(instance, "/user/hand/left", &hands[0]) == XR_SUCCESS);
+    REQUIRE(xg::xrStringToPath(instance, "/user/hand/right", &hands[1]) == XR_SUCCESS);
+    REQUIRE(xg::xrStringToPath(instance, "/user/hand/left/output/haptic", &outputs[0]) == XR_SUCCESS);
+    REQUIRE(xg::xrStringToPath(instance, "/user/hand/right/output/haptic", &outputs[1]) == XR_SUCCESS);
+    REQUIRE(xg::xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &profile) == XR_SUCCESS);
+    XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+    ai.actionType = XR_ACTION_TYPE_VIBRATION_OUTPUT;
+    ai.countSubactionPaths = 2;
+    ai.subactionPaths = hands;
+    std::strcpy(ai.actionName, "vibration");
+    std::strcpy(ai.localizedActionName, "Vibration");
+    REQUIRE(xg::xrCreateAction(set, &ai, &action) == XR_SUCCESS);
+    XrActionSuggestedBinding bindings[]{{action, outputs[0]}, {action, outputs[1]}};
+    XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
+        nullptr, profile, 2, bindings};
+    REQUIRE(xg::xrSuggestInteractionProfileBindings(instance, &suggestion) == XR_SUCCESS);
+    XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr, 1, &set};
+    REQUIRE(xg::xrAttachSessionActionSets(session, &attach) == XR_SUCCESS);
+    poll();
+    XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+    REQUIRE(xg::xrBeginSession(session, &begin) == XR_SUCCESS);
+    poll();
+    ventureMockXrSetScript(&script);
+    ventureMockXrClearHapticLog();
+  }
+  ~HapticSession() {
+    ventureMockXrGateHaptics(false);
+    ventureMockXrSetHapticDelay(-1);
+    CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+    CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+    venture::xr::install_xr_images(nullptr);
+    if (!had_pcm) venture::xr::host_xr().enabled_extensions.erase("XR_FB_haptic_pcm");
+  }
+  void poll() {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xg::xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  }
+  XrHapticActionInfo hand(int index) const { return {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, action, hands[index]}; }
+  XrResult pcm(int index, std::span<const float> samples, float rate, bool append, std::uint32_t& consumed) {
+    const auto info = hand(index);
+    XrHapticPcmVibrationFB p{XR_TYPE_HAPTIC_PCM_VIBRATION_FB, nullptr, std::uint32_t(samples.size()), samples.data(),
+                             rate, XrBool32(append ? XR_TRUE : XR_FALSE), &consumed};
+    return xg::xrApplyHapticFeedback(session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&p));
+  }
+  static std::vector<MockXrHapticRecord> log() {
+    std::vector<MockXrHapticRecord> out(ventureMockXrHapticLog(nullptr, 0));
+    out.resize(ventureMockXrHapticLog(out.data(), std::uint32_t(out.size())));
+    return out;
+  }
+};
+
+// A host whose haptic calls are slow (a runtime's IPC to its compositor, a wireless
+// controller link) must never hold up the guest's OpenXR calls: the game's frame calls
+// (xrEndFrame and the rest) take the same lock its haptic calls do.
+TEST_CASE("XR haptics on a slow host never block the guest's OpenXR calls") {
+  HapticSession s;
+  using clock = std::chrono::steady_clock;
+  auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+  SUBCASE("Streamed PCM on both hands, 50 ms per host call") {
+    // Meta's Haptics SDK: 72-sample batches at 2000 Hz per controller, appended, as long
+    // as the runtime consumes them, on its own thread.
+    ventureMockXrSetHapticDelay(50'000);
+    std::atomic<bool> done{false};
+    double worst_call = 0, worst_lock = 0;
+    std::uint64_t calls = 0;
+    std::thread game([&] {
+      std::array<float, 72> batch;
+      for (std::size_t i = 0; i < batch.size(); ++i) batch[i] = (i % 2 ? -0.6f : 0.6f);
+      const auto end = clock::now() + std::chrono::milliseconds(1500);
+      bool append = false;
+      while (clock::now() < end) {
+        for (int h = 0; h < 2; ++h) {
+          std::uint32_t consumed = 0;
+          const auto start = clock::now();
+          CHECK(s.pcm(h, batch, 2000, append, consumed) == XR_SUCCESS);
+          worst_call = std::max(worst_call, ms(clock::now() - start));
+          ++calls;
+        }
+        append = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(36));
+      }
+      done = true;
+    });
+    // The render thread: each frame takes the guest API lock as xrEndFrame does.
+    while (!done) {
+      const auto start = clock::now();
+      { std::lock_guard lock(ox::state().mutex); }
+      worst_lock = std::max(worst_lock, ms(clock::now() - start));
+      std::this_thread::sleep_for(std::chrono::milliseconds(11));
+    }
+    game.join();
+    MESSAGE("slow host PCM: worst guest call " << worst_call << " ms, worst frame lock wait " << worst_lock
+            << " ms over " << calls << " calls");
+    // Waiting on the host would cost its whole 50 ms; a busy runner preempts a thread for tens of ms.
+    CHECK(worst_call < 40);
+    CHECK(worst_lock < 40);
+    CHECK(ventureMockXrStats().haptic_pulses > 0);
+  }
+  SUBCASE("Core vibration and stops, 300 ms per host call") {
+    ventureMockXrSetHapticDelay(300'000);
+    XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr, 50'000'000, XR_FREQUENCY_UNSPECIFIED, 0.7f};
+    const auto before = ventureMockXrStats();
+    // The worker is held inside the host call for the first pulse (left) until every later
+    // request is queued, so what it finds waiting is fixed.
+    ventureMockXrGateHaptics(true);
+    double worst = 0;
+    for (int i = 0; i < 6; ++i) {
+      const auto info = s.hand(i % 2);
+      const auto start = clock::now();
+      CHECK(xg::xrApplyHapticFeedback(s.session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&pulse)) == XR_SUCCESS);
+      if (i == 5) CHECK(xg::xrStopHapticFeedback(s.session, &info) == XR_SUCCESS);
+      worst = std::max(worst, ms(clock::now() - start));
+      if (i == 0) REQUIRE(ventureMockXrAwaitGatedHaptic(5000));
+    }
+    MESSAGE("slow host core: worst guest call " << worst << " ms");
+    CHECK(worst < 20);
+    ventureMockXrGateHaptics(false);
+    // Waiting requests are replaced by newer ones for their hand (the third pulse by the
+    // fifth, the second and fourth by the sixth) and the stop withdraws the right hand's:
+    // the host gets the first and fifth pulses, both left, and the stop.
+    CHECK(ventureMockXrAwaitHapticStops(before.haptic_stops + 1, 5000));
+    REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(5)));
+    CHECK(ventureMockXrStats().haptic_stops == before.haptic_stops + 1);
+    const auto log = HapticSession::log();
+    REQUIRE(log.size() == 2);
+    for (const auto &record : log) {
+      CHECK(record.hand == 0);
+      CHECK(record.amplitude == doctest::Approx(0.7f));
+      CHECK(record.duration_ns == 50'000'000);
+      CHECK(record.pcm_samples == 0);
+    }
+  }
+}
+
+// XR_MIN_HAPTIC_DURATION is a tap (Unity's haptic impulse of duration 0; H3VR2's hover and slot taps).
+// SteamVR plays it as 250 ms at 200 Hz, so the host gets an explicit short pulse; explicit durations
+// pass unchanged.
+TEST_CASE("XR minimum-duration haptics reach the host as a short explicit pulse") {
+  HapticSession s;
+  auto apply = [&](int hand, XrDuration duration) {
+    XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr, duration, XR_FREQUENCY_UNSPECIFIED, 0.5f};
+    const auto info = s.hand(hand);
+    REQUIRE(xg::xrApplyHapticFeedback(s.session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&pulse)) == XR_SUCCESS);
+    REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
+  };
+  apply(0, XR_MIN_HAPTIC_DURATION);
+  apply(1, 50'000'000);
+  const auto log = HapticSession::log();
+  REQUIRE(log.size() == 2);
+  CHECK(log[0].hand == 0);
+  CHECK(log[0].duration_ns == venture::xr::min_haptic_pulse);
+  CHECK(log[0].duration_ns == 20'000'000);
+  CHECK(log[0].amplitude == doctest::Approx(0.5f));
+  CHECK(log[1].hand == 1);
+  CHECK(log[1].duration_ns == 50'000'000);
+}
+
+// The emulated PCM path (hosts without XR_FB_haptic_pcm, such as SteamVR) plays a clip as
+// core pulses at the emulation rate: one per 4 ms of samples, equal neighbours merged,
+// each starting where the previous one ends.
+TEST_CASE("XR emulated PCM haptics keep their pulse amplitudes and timing") {
+  HapticSession s;
+  std::vector<float> clip;
+  const float levels[]{0.9f, 0.9f, 0.3f, 0.6f, 0.6f, 0.6f, 0.1f, 1.0f};
+  for (auto level : levels)
+    for (int i = 0; i < 8; ++i) clip.push_back(i % 2 ? -level : level);  // 8 samples = 4 ms at 2000 Hz
+  std::uint32_t consumed = 0;
+  REQUIRE(s.pcm(1, clip, 2000, false, consumed) == XR_SUCCESS);
+  CHECK(consumed == clip.size());
+  // Appended while the first part plays: continues it without a gap.
+  REQUIRE(s.pcm(1, clip, 2000, true, consumed) == XR_SUCCESS);
+  // The host gets the stream as next_host_pulse shapes it (its own test case below).
+  std::deque<venture::xr::HapticSample> stream;
+  for (int pass = 0; pass < 2; ++pass)
+    for (auto level : levels) stream.push_back({level, 4'000'000});
+  std::vector<std::pair<float, std::int64_t>> expected;  // amplitude, duration
+  std::vector<std::int64_t> spans;
+  while (!stream.empty()) {
+    const auto pulse = venture::xr::next_host_pulse(stream);
+    if (pulse.amplitude > 0) expected.push_back({pulse.amplitude, pulse.duration});
+    spans.push_back(pulse.span);
+  }
+  REQUIRE(ventureMockXrAwaitHaptics(std::uint32_t(expected.size()), 2000));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto log = HapticSession::log();
+  REQUIRE(log.size() == expected.size());
+  std::int64_t offset = 0;
+  for (std::size_t i = 0; i < log.size(); ++i) {
+    CAPTURE(i);
+    CHECK(log[i].hand == 1);
+    CHECK(log[i].amplitude == doctest::Approx(expected[i].first).epsilon(0.001));
+    CHECK(log[i].duration_ns == expected[i].second);
+    // Each pulse starts when the previous one ends (scheduling jitter allowed).
+    const auto at = std::int64_t(log[i].time_ns - log[0].time_ns);
+    CHECK(std::abs(at - offset) < 20'000'000);
+    offset += spans[i];
+  }
+}
+
+TEST_CASE("XR emulated haptics follow the stream's shape at most 50 host pulses a second") {
+  using venture::xr::HapticSample;
+  using venture::xr::next_host_pulse;
+  const auto stream = [](std::initializer_list<float> levels) {
+    std::deque<HapticSample> out;
+    for (auto level : levels) out.push_back({level, 4'000'000});
+    return out;
+  };
+  // A steady buzz is one pulse however long it lasts.
+  auto steady = stream({0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f});
+  auto pulse = next_host_pulse(steady);
+  CHECK(pulse.amplitude == doctest::Approx(0.5f));
+  CHECK(pulse.duration == 40'000'000);
+  CHECK(steady.empty());
+  // A 4 ms hit followed by silence: a short full-strength pulse, then nothing for the gap.
+  auto hit = stream({1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+  pulse = next_host_pulse(hit);
+  CHECK(pulse.amplitude == doctest::Approx(1.0f));
+  CHECK(pulse.duration == 4'000'000);
+  CHECK(pulse.span == 20'000'000);
+  pulse = next_host_pulse(hit);
+  CHECK(pulse.amplitude == 0);
+  CHECK(pulse.span == 20'000'000);
+  // A hit with a weak tail keeps most of its peak, and the tail is a pulse of its own.
+  auto tail = stream({1.0f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f});
+  pulse = next_host_pulse(tail);
+  CHECK(pulse.amplitude == doctest::Approx(0.7f));
+  CHECK(pulse.duration == 20'000'000);
+  pulse = next_host_pulse(tail);
+  CHECK(pulse.amplitude == doctest::Approx(0.2f));
+  CHECK(pulse.duration == 20'000'000);
+  // A ramp arrives as rising steps.
+  auto ramp = stream({0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f});
+  const auto low = next_host_pulse(ramp), high = next_host_pulse(ramp);
+  CHECK(low.amplitude < high.amplitude);
+  CHECK(low.duration == 20'000'000);
+  CHECK(high.duration == 20'000'000);
+  CHECK(ramp.empty());
+  // A stream that changes every sample still makes host calls at least 20 ms apart.
+  std::deque<HapticSample> rough;
+  for (int i = 0; i < 250; ++i) rough.push_back({i % 2 ? 0.1f : 0.9f, 4'000'000});
+  std::int64_t at = 0, last_call = -20'000'000;
+  while (!rough.empty()) {
+    pulse = next_host_pulse(rough);
+    if (pulse.amplitude > 0) {
+      CHECK(at - last_call >= 20'000'000);
+      last_call = at;
+    }
+    at += pulse.span;
+  }
+}
+
+// On a host with XR_FB_haptic_pcm the samples go to the host as the game sent them, in order,
+// scaled only by the player's vibration strength, and a new clip replaces the old one.
+TEST_CASE("XR native PCM haptics reach the host in order and keep their samples") {
+  HapticSession s("2000");
+  std::array<float, 72> batch;
+  for (std::size_t i = 0; i < batch.size(); ++i) batch[i] = (i % 2 ? -0.5f : 0.5f) * float(i + 1) / batch.size();
+  std::uint32_t total = 0;
+  for (int i = 0; i < 10; ++i) {
+    std::uint32_t consumed = 0;
+    REQUIRE(s.pcm(0, batch, 2000, i > 0, consumed) == XR_SUCCESS);
+    CHECK(consumed == batch.size());
+    total += consumed;
+    std::this_thread::sleep_for(std::chrono::milliseconds(36));
+  }
+  REQUIRE(ventureMockXrAwaitHaptics(1, 2000));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  auto log = HapticSession::log();
+  REQUIRE_FALSE(log.empty());
+  std::uint32_t played = 0;
+  for (std::size_t i = 0; i < log.size(); ++i) {
+    CAPTURE(i);
+    CHECK(log[i].hand == 0);
+    CHECK(log[i].pcm_samples > 0);
+    CHECK(log[i].pcm_rate == 2000);
+    CHECK(log[i].append == (i > 0 ? 1u : 0u));
+    CHECK(log[i].amplitude == doctest::Approx(0.5f));
+    played += log[i].pcm_samples;
+  }
+  CHECK(played == total);
+  // A new clip (append false) is sent as one, replacing what plays.
+  ventureMockXrClearHapticLog();
+  std::uint32_t consumed = 0;
+  REQUIRE(s.pcm(0, batch, 2000, false, consumed) == XR_SUCCESS);
+  CHECK(consumed == batch.size());
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  log = HapticSession::log();
+  REQUIRE(log.size() == 1);
+  CHECK(log[0].append == 0);
+  CHECK(log[0].pcm_samples == batch.size());
 }
 
 TEST_CASE("XR boundary visibility is negotiable and stays visible without passthrough") {
@@ -954,13 +1348,6 @@ TEST_CASE("XR spatial entities work in process as a Quest without a room setup")
   query.filter = reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&by_uuid);
   CHECK(run_query().empty());
 
-  // Scene capture completes without a room.
-  XrSceneCaptureRequestInfoFB capture{XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB, nullptr, 0, nullptr};
-  REQUIRE(xg::xrRequestSceneCaptureFB(session, &capture, &request) == XR_SUCCESS);
-  auto captured = as_event<XrEventDataSceneCaptureCompleteFB>(next_event(instance));
-  CHECK(captured.type == XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB);
-  CHECK(captured.requestId == request);
-  CHECK(XR_FAILED(captured.result));
 
   // Destroying the anchor space ends it as an anchor; the extension gates its functions.
   REQUIRE(xg::xrDestroySpace(anchor) == XR_SUCCESS);
@@ -974,6 +1361,254 @@ TEST_CASE("XR spatial entities work in process as a Quest without a room setup")
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
   ox::state().saved_anchors.clear();
+  venture::xr::install_xr_images(nullptr);
+}
+
+TEST_CASE("XR scene capture sets up a room around the play area that queries and discovery find") {
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char* const extensions[]{"XR_KHR_opengl_es_enable", "XR_FB_spatial_entity", "XR_FB_spatial_entity_query",
+                                 "XR_FB_spatial_entity_container", "XR_FB_scene", "XR_FB_scene_capture",
+                                 "XR_META_spatial_entity_discovery"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = extensions;
+  create.enabledExtensionCount = std::uint32_t(std::size(extensions));
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  XrSystemSpaceDiscoveryPropertiesMETA discovery{XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META};
+  XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES, &discovery};
+  REQUIRE(xg::xrGetSystemProperties(instance, venture::xr::host_xr().system, &properties) == XR_SUCCESS);
+  CHECK(discovery.supportsSpaceDiscovery == XR_TRUE);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrReferenceSpaceCreateInfo ri{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_STAGE,
+                                {{0, 0, 0, 1}, {0, 0, 0}}};
+  XrSpace stage{};
+  REQUIRE(xg::xrCreateReferenceSpace(session, &ri, &stage) == XR_SUCCESS);
+  const XrTime time = 1'000'000;
+  XrSpaceFilterComponentMETA by_room{XR_TYPE_SPACE_FILTER_COMPONENT_META, nullptr,
+                                     XR_SPACE_COMPONENT_TYPE_ROOM_LAYOUT_FB};
+  const XrSpaceFilterBaseHeaderMETA* room_filter[]{reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_room)};
+  const auto discover = [&](std::uint32_t count, const XrSpaceFilterBaseHeaderMETA* const* filters) {
+    XrSpaceDiscoveryInfoMETA info{XR_TYPE_SPACE_DISCOVERY_INFO_META, nullptr, count, filters};
+    XrAsyncRequestIdFB id{};
+    REQUIRE(xg::xrDiscoverSpacesMETA(session, &info, &id) == XR_SUCCESS);
+    auto available = as_event<XrEventDataSpaceDiscoveryResultsAvailableMETA>(next_event(instance));
+    CHECK(available.type == XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META);
+    CHECK(available.requestId == id);
+    auto complete = as_event<XrEventDataSpaceDiscoveryCompleteMETA>(next_event(instance));
+    CHECK(complete.type == XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META);
+    CHECK(complete.result == XR_SUCCESS);
+    XrSpaceDiscoveryResultsMETA results{XR_TYPE_SPACE_DISCOVERY_RESULTS_META};
+    REQUIRE(xg::xrRetrieveSpaceDiscoveryResultsMETA(session, id, &results) == XR_SUCCESS);
+    std::vector<XrSpaceDiscoveryResultMETA> list(results.resultCountOutput);
+    results.resultCapacityInput = std::uint32_t(list.size());
+    results.results = list.data();
+    if (!list.empty()) REQUIRE(xg::xrRetrieveSpaceDiscoveryResultsMETA(session, id, &results) == XR_SUCCESS);
+    return list;
+  };
+
+  // No room before a capture.
+  CHECK(discover(1, room_filter).empty());
+  XrSceneCaptureRequestInfoFB capture{XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB, nullptr, 0, nullptr};
+  XrAsyncRequestIdFB request{};
+  REQUIRE(xg::xrRequestSceneCaptureFB(session, &capture, &request) == XR_SUCCESS);
+  auto captured = as_event<XrEventDataSceneCaptureCompleteFB>(next_event(instance));
+  CHECK(captured.type == XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB);
+  CHECK(captured.requestId == request);
+  CHECK(captured.result == XR_SUCCESS);
+
+  // The room: a layout naming a floor, a ceiling and four walls, and a container holding all six.
+  const auto rooms = discover(1, room_filter);
+  REQUIRE(rooms.size() == 1);
+  const XrSpace room = rooms[0].space;
+  CHECK(discover(1, room_filter)[0].space == room);  // the same space each time
+  XrUuidEXT walls[4]{};
+  XrRoomLayoutFB layout{XR_TYPE_ROOM_LAYOUT_FB};
+  REQUIRE(xg::xrGetSpaceRoomLayoutFB(session, room, &layout) == XR_SUCCESS);
+  CHECK(layout.wallUuidCountOutput == 4);
+  layout.wallUuidCapacityInput = 4;
+  layout.wallUuids = walls;
+  REQUIRE(xg::xrGetSpaceRoomLayoutFB(session, room, &layout) == XR_SUCCESS);
+  XrUuidEXT children[6]{};
+  XrSpaceContainerFB container{XR_TYPE_SPACE_CONTAINER_FB, nullptr, 0, 0, nullptr};
+  REQUIRE(xg::xrGetSpaceContainerFB(session, room, &container) == XR_SUCCESS);
+  CHECK(container.uuidCountOutput == 6);
+  container.uuidCapacityInput = 6;
+  container.uuids = children;
+  REQUIRE(xg::xrGetSpaceContainerFB(session, room, &container) == XR_SUCCESS);
+  XrRect2Df rect{};
+  CHECK(xg::xrGetSpaceBoundingBox2DFB(session, room, &rect) == XR_ERROR_SPACE_COMPONENT_NOT_ENABLED_FB);
+
+  // The planes come back by UUID, through a query or discovery.
+  XrSpaceFilterUuidMETA by_uuid{XR_TYPE_SPACE_FILTER_UUID_META, nullptr, 6, children};
+  const XrSpaceFilterBaseHeaderMETA* uuid_filter[]{reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_uuid)};
+  CHECK(discover(1, uuid_filter).size() == 6);
+  CHECK(discover(0, nullptr).size() == 7);
+  XrSpaceUuidFilterInfoFB floor_filter{XR_TYPE_SPACE_UUID_FILTER_INFO_FB, nullptr, 1, &layout.floorUuid};
+  XrSpaceQueryInfoFB query{XR_TYPE_SPACE_QUERY_INFO_FB, nullptr, XR_SPACE_QUERY_ACTION_LOAD_FB, 8, 0,
+                           reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&floor_filter), nullptr};
+  REQUIRE(xg::xrQuerySpacesFB(session, reinterpret_cast<const XrSpaceQueryInfoBaseHeaderFB*>(&query), &request) ==
+          XR_SUCCESS);
+  CHECK(next_event(instance).type == XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB);
+  CHECK(next_event(instance).type == XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB);
+  XrSpaceQueryResultFB found[2]{};
+  XrSpaceQueryResultsFB results{XR_TYPE_SPACE_QUERY_RESULTS_FB, nullptr, 2, 0, found};
+  REQUIRE(xg::xrRetrieveSpaceQueryResultsFB(session, request, &results) == XR_SUCCESS);
+  REQUIRE(results.resultCountOutput == 1);
+  const XrSpace floor = found[0].space;
+
+  // The floor: on the stage floor, its +Z out of the room (down) as on a Quest, labeled, bounded by its outline.
+  XrSpaceLocation where{XR_TYPE_SPACE_LOCATION};
+  REQUIRE(xg::xrLocateSpace(floor, stage, time, &where) == XR_SUCCESS);
+  CHECK(where.pose.position.y == doctest::Approx(0));
+  const auto out = venture::xr::rotate(where.pose.orientation, {0, 0, 1});
+  CHECK(out.y == doctest::Approx(-1));
+  char label[16]{};
+  XrSemanticLabelsFB labels{XR_TYPE_SEMANTIC_LABELS_FB, nullptr, 0, 0, nullptr};
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, floor, &labels) == XR_SUCCESS);
+  // No counted null: OVRPlugin makes the string from the count (MRUK knows no "FLOOR ").
+  CHECK(labels.bufferCountOutput == 5);
+  labels.bufferCapacityInput = sizeof(label);
+  labels.buffer = label;
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, floor, &labels) == XR_SUCCESS);
+  CHECK(std::string(label, labels.bufferCountOutput) == "FLOOR");
+  CHECK(std::string(label) == "FLOOR");
+  char exact[5]{};
+  labels.bufferCapacityInput = sizeof(exact);
+  labels.buffer = exact;
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, floor, &labels) == XR_SUCCESS);
+  CHECK(std::string(exact, sizeof(exact)) == "FLOOR");
+  labels.buffer = label;
+  REQUIRE(xg::xrGetSpaceBoundingBox2DFB(session, floor, &rect) == XR_SUCCESS);
+  CHECK(rect.extent.width >= 1);
+  CHECK(rect.offset.x == doctest::Approx(-rect.extent.width / 2));
+  XrVector2f outline[4]{};
+  XrBoundary2DFB boundary{XR_TYPE_BOUNDARY_2D_FB, nullptr, 0, 0, nullptr};
+  REQUIRE(xg::xrGetSpaceBoundary2DFB(session, floor, &boundary) == XR_SUCCESS);
+  CHECK(boundary.vertexCountOutput == 4);
+  boundary.vertexCapacityInput = 4;
+  boundary.vertices = outline;
+  REQUIRE(xg::xrGetSpaceBoundary2DFB(session, floor, &boundary) == XR_SUCCESS);
+  CHECK(outline[2].x == doctest::Approx(rect.extent.width / 2));
+  std::uint32_t count = 0;
+  REQUIRE(xg::xrEnumerateSpaceSupportedComponentsFB(floor, 0, &count, nullptr) == XR_SUCCESS);
+  CHECK(count == 3);  // locatable, bounded 2D (with its outline), semantic labels
+  XrSpaceComponentStatusFB status{XR_TYPE_SPACE_COMPONENT_STATUS_FB};
+  REQUIRE(xg::xrGetSpaceComponentStatusFB(floor, XR_SPACE_COMPONENT_TYPE_BOUNDED_2D_FB, &status) == XR_SUCCESS);
+  CHECK(status.enabled == XR_TRUE);
+
+  // A wall stands on the floor at the room's edge, its +Z out of the room, labeled WALL_FACE.
+  XrSpaceFilterUuidMETA by_wall{XR_TYPE_SPACE_FILTER_UUID_META, nullptr, 1, &walls[0]};
+  const XrSpaceFilterBaseHeaderMETA* wall_filter[]{reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_wall)};
+  const auto wall_found = discover(1, wall_filter);
+  REQUIRE(wall_found.size() == 1);
+  const XrSpace wall = wall_found[0].space;
+  REQUIRE(xg::xrLocateSpace(wall, stage, time, &where) == XR_SUCCESS);
+  XrRect2Df wall_rect{};
+  REQUIRE(xg::xrGetSpaceBoundingBox2DFB(session, wall, &wall_rect) == XR_SUCCESS);
+  CHECK(wall_rect.extent.height == doctest::Approx(2.5f));
+  CHECK(where.pose.position.y == doctest::Approx(1.25f));
+  const auto outward = venture::xr::rotate(where.pose.orientation, {0, 0, 1});
+  CHECK(outward.x * where.pose.position.x + outward.z * where.pose.position.z > 0);
+  labels.bufferCapacityInput = sizeof(label);
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, wall, &labels) == XR_SUCCESS);
+  CHECK(std::string(label) == "WALL_FACE");
+  REQUIRE(xg::xrGetSpaceBoundary2DFB(session, wall, &boundary) == XR_SUCCESS);
+  CHECK(outline[2].y == doctest::Approx(1.25f));
+
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(ox::state().anchors.empty());
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  ox::state().room.clear();
+  venture::xr::install_xr_images(nullptr);
+}
+
+TEST_CASE("XR scene capture gives the room a global mesh: its box, facing in") {
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char* const extensions[]{"XR_KHR_opengl_es_enable", "XR_FB_spatial_entity", "XR_FB_spatial_entity_container",
+                                 "XR_FB_scene", "XR_FB_scene_capture", "XR_META_spatial_entity_discovery",
+                                 "XR_META_spatial_entity_mesh"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = extensions;
+  create.enabledExtensionCount = std::uint32_t(std::size(extensions));
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrSceneCaptureRequestInfoFB capture{XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB, nullptr, 0, nullptr};
+  XrAsyncRequestIdFB request{};
+  REQUIRE(xg::xrRequestSceneCaptureFB(session, &capture, &request) == XR_SUCCESS);
+  CHECK(as_event<XrEventDataSceneCaptureCompleteFB>(next_event(instance)).result == XR_SUCCESS);
+  // Discovery by the mesh component finds the one global mesh.
+  XrSpaceFilterComponentMETA by_mesh{XR_TYPE_SPACE_FILTER_COMPONENT_META, nullptr,
+                                     XR_SPACE_COMPONENT_TYPE_TRIANGLE_MESH_META};
+  const XrSpaceFilterBaseHeaderMETA* filters[]{reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_mesh)};
+  XrSpaceDiscoveryInfoMETA info{XR_TYPE_SPACE_DISCOVERY_INFO_META, nullptr, 1, filters};
+  REQUIRE(xg::xrDiscoverSpacesMETA(session, &info, &request) == XR_SUCCESS);
+  next_event(instance);
+  next_event(instance);
+  XrSpaceDiscoveryResultMETA found[2]{};
+  XrSpaceDiscoveryResultsMETA results{XR_TYPE_SPACE_DISCOVERY_RESULTS_META, nullptr, 2, 0, found};
+  REQUIRE(xg::xrRetrieveSpaceDiscoveryResultsMETA(session, request, &results) == XR_SUCCESS);
+  REQUIRE(results.resultCountOutput == 1);
+  const XrSpace mesh = found[0].space;
+  char label[16]{};
+  XrSemanticLabelsFB labels{XR_TYPE_SEMANTIC_LABELS_FB, nullptr, sizeof(label), 0, label};
+  REQUIRE(xg::xrGetSpaceSemanticLabelsFB(session, mesh, &labels) == XR_SUCCESS);
+  CHECK(std::string(label, labels.bufferCountOutput) == "GLOBAL_MESH");
+  XrSpaceTriangleMeshGetInfoMETA get{XR_TYPE_SPACE_TRIANGLE_MESH_GET_INFO_META};
+  XrSpaceTriangleMeshMETA out{XR_TYPE_SPACE_TRIANGLE_MESH_META};
+  REQUIRE(xg::xrGetSpaceTriangleMeshMETA(mesh, &get, &out) == XR_SUCCESS);
+  REQUIRE(out.vertexCountOutput == 8);
+  REQUIRE(out.indexCountOutput == 36);
+  std::vector<XrVector3f> vertices(8);
+  std::vector<std::uint32_t> indices(36);
+  out.vertexCapacityInput = 8;
+  out.vertices = vertices.data();
+  out.indexCapacityInput = 35;
+  out.indices = indices.data();
+  CHECK(xg::xrGetSpaceTriangleMeshMETA(mesh, &get, &out) == XR_ERROR_SIZE_INSUFFICIENT);
+  out.indexCapacityInput = 36;
+  REQUIRE(xg::xrGetSpaceTriangleMeshMETA(mesh, &get, &out) == XR_SUCCESS);
+  // The mock's 2 x 2 m play area, 2.5 m high, from the floor up.
+  float top = 0;
+  for (const auto& v : vertices) {
+    CHECK(std::abs(v.x) == doctest::Approx(1));
+    CHECK(std::abs(v.z) == doctest::Approx(1));
+    top = std::max(top, v.y);
+  }
+  CHECK(top == doctest::Approx(2.5f));
+  // Every triangle counterclockwise seen from the room's centre.
+  for (std::size_t i = 0; i < indices.size(); i += 3) {
+    const auto &a = vertices[indices[i]], &b = vertices[indices[i + 1]], &c = vertices[indices[i + 2]];
+    const XrVector3f u{b.x - a.x, b.y - a.y, b.z - a.z}, v{c.x - a.x, c.y - a.y, c.z - a.z};
+    const XrVector3f n{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+    CHECK(n.x * -a.x + n.y * (1.25f - a.y) + n.z * -a.z > 0);
+  }
+  // The room's container holds the mesh beside the six planes; a plane has no mesh.
+  XrSpaceContainerFB container{XR_TYPE_SPACE_CONTAINER_FB, nullptr, 0, 0, nullptr};
+  XrSpaceFilterComponentMETA by_room{XR_TYPE_SPACE_FILTER_COMPONENT_META, nullptr,
+                                     XR_SPACE_COMPONENT_TYPE_ROOM_LAYOUT_FB};
+  filters[0] = reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&by_room);
+  REQUIRE(xg::xrDiscoverSpacesMETA(session, &info, &request) == XR_SUCCESS);
+  next_event(instance);
+  next_event(instance);
+  results.resultCapacityInput = 2;
+  REQUIRE(xg::xrRetrieveSpaceDiscoveryResultsMETA(session, request, &results) == XR_SUCCESS);
+  REQUIRE(results.resultCountOutput == 1);
+  REQUIRE(xg::xrGetSpaceContainerFB(session, found[0].space, &container) == XR_SUCCESS);
+  CHECK(container.uuidCountOutput == 7);
+  CHECK(xg::xrGetSpaceTriangleMeshMETA(found[0].space, &get, &out) == XR_ERROR_SPACE_COMPONENT_NOT_ENABLED_FB);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  ox::state().room.clear();
   venture::xr::install_xr_images(nullptr);
 }
 
@@ -1068,6 +1703,94 @@ TEST_CASE("XR hand tracking data source is reported as a Quest reports it on a h
         XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT);
   source_of({}, XR_ERROR_VALIDATION_FAILURE);
   source_of({XrHandTrackingDataSourceEXT(7)}, XR_ERROR_VALIDATION_FAILURE);
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  venture::xr::install_xr_images(nullptr);
+}
+
+TEST_CASE("XR hand trackers requesting controller data stay active while holding controllers on hosts with the extension") {
+  struct DataSourceHost {
+    bool enabled = venture::xr::host_xr().enabled_extensions.contains("XR_EXT_hand_tracking_data_source");
+    DataSourceHost() { venture::xr::host_xr().enabled_extensions.insert("XR_EXT_hand_tracking_data_source"); }
+    ~DataSourceHost() {
+      if (!enabled) venture::xr::host_xr().enabled_extensions.erase("XR_EXT_hand_tracking_data_source");
+    }
+  } host;
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = kCivExtensions;
+  create.enabledExtensionCount = 9;
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+  std::strcpy(set_info.actionSetName, "hand_source_test");
+  std::strcpy(set_info.localizedActionSetName, "Hand source test");
+  XrActionSet set{};
+  REQUIRE(xg::xrCreateActionSet(instance, &set_info, &set) == XR_SUCCESS);
+  XrPath right_hand{}, trigger_path{}, touch_profile{};
+  REQUIRE(xg::xrStringToPath(instance, "/user/hand/right", &right_hand) == XR_SUCCESS);
+  REQUIRE(xg::xrStringToPath(instance, "/user/hand/right/input/trigger/value", &trigger_path) == XR_SUCCESS);
+  REQUIRE(xg::xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &touch_profile) == XR_SUCCESS);
+  XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+  ai.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
+  ai.countSubactionPaths = 1;
+  ai.subactionPaths = &right_hand;
+  std::strcpy(ai.actionName, "trigger");
+  std::strcpy(ai.localizedActionName, "Trigger");
+  XrAction trigger{};
+  REQUIRE(xg::xrCreateAction(set, &ai, &trigger) == XR_SUCCESS);
+  XrActionSuggestedBinding suggested{trigger, trigger_path};
+  XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, nullptr,
+                                                  touch_profile, 1, &suggested};
+  REQUIRE(xg::xrSuggestInteractionProfileBindings(instance, &suggestion) == XR_SUCCESS);
+  XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr, 1, &set};
+  REQUIRE(xg::xrAttachSessionActionSets(session, &attach) == XR_SUCCESS);
+  auto poll = [&] {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xg::xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  };
+  poll();
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  REQUIRE(xg::xrBeginSession(session, &begin) == XR_SUCCESS);
+  poll();
+  MockXrScript script{};
+  ventureMockXrSetScript(&script);
+  XrActiveActionSet active_set{set, XR_NULL_PATH};
+  XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO, nullptr, 1, &active_set};
+  REQUIRE(xg::xrSyncActions(session, &sync) == XR_SUCCESS);
+  XrReferenceSpaceCreateInfo ri{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_LOCAL,
+                                {{0, 0, 0, 1}, {0, 0, 0}}};
+  XrSpace local{};
+  REQUIRE(xg::xrCreateReferenceSpace(session, &ri, &local) == XR_SUCCESS);
+  const auto active_for = [&](std::vector<XrHandTrackingDataSourceEXT> sources) {
+    XrHandTrackingDataSourceInfoEXT request{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT, nullptr,
+                                            std::uint32_t(sources.size()), sources.data()};
+    XrHandTrackerCreateInfoEXT hi{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT,
+                                  sources.empty() ? nullptr : &request,
+                                  XR_HAND_RIGHT_EXT, XR_HAND_JOINT_SET_DEFAULT_EXT};
+    XrHandTrackerEXT tracker{};
+    REQUIRE(xg::xrCreateHandTrackerEXT(session, &hi, &tracker) == XR_SUCCESS);
+    XrHandJointLocationEXT joints[26]{};
+    XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE, 26, joints};
+    XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT, nullptr, local, 1'000'000};
+    REQUIRE(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
+    CHECK(xg::xrDestroyHandTrackerEXT(tracker) == XR_SUCCESS);
+    return locations.isActive == XR_TRUE;
+  };
+  // While a Touch controller is active, only trackers that opted into controller-held
+  // hand data may query host joints; default/unobstructed trackers stay inactive.
+  CHECK(active_for({XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT}));
+  CHECK(active_for({XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT, XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT}));
+  CHECK_FALSE(active_for({XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT}));
+  CHECK_FALSE(active_for({}));
+  CHECK(xg::xrDestroySpace(local) == XR_SUCCESS);
+  CHECK(xg::xrDestroyActionSet(set) == XR_SUCCESS);
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
   venture::xr::install_xr_images(nullptr);
@@ -1635,6 +2358,30 @@ TEST_CASE("XR GLES subimage rects reach the host in the bridged image's row orde
     CHECK(host[1].imageRect.extent.height == 23);
     CHECK(views[1].subImage.imageRect.extent.width == 30);
   }
+  // Unity's OVRPlugin with a swapchain narrower than its eye starts the right
+  // eye's rect left of the image (Hell Horde: x=-32): clipped on that side too.
+  views[1].subImage.imageRect = {{-3, 0}, {20, 24}};
+  {
+    XrFrameState timing{XR_TYPE_FRAME_STATE};
+    REQUIRE(xg::xrWaitFrame(session, nullptr, &timing) == XR_SUCCESS);
+    REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+    for (auto chain : {eyes, overlay}) {
+      std::uint32_t index{};
+      REQUIRE(xg::xrAcquireSwapchainImage(chain, nullptr, &index) == XR_SUCCESS);
+      XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+      REQUIRE(xg::xrWaitSwapchainImage(chain, &wait) == XR_SUCCESS);
+      REQUIRE(xg::xrReleaseSwapchainImage(chain, nullptr) == XR_SUCCESS);
+    }
+    XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, timing.predictedDisplayTime,
+                       XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 3, layers};
+    REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+    XrSwapchainSubImage host[5]{};
+    REQUIRE(ventureMockXrLastSubImages(host, 5) == 4);
+    CHECK(host[1].imageRect.offset.x == 0);
+    CHECK(host[1].imageRect.offset.y == 0);
+    CHECK(host[1].imageRect.extent.width == 17);
+    CHECK(host[1].imageRect.extent.height == 24);
+  }
   REQUIRE(xg::xrRequestExitSession(session) == XR_SUCCESS);
   poll();
   CHECK(xg::xrEndSession(session) == XR_SUCCESS);
@@ -1794,7 +2541,8 @@ TEST_CASE("XR layer arrangements are described once, when they change, with chai
       [](const char*) { return false; }};
   std::array<XrCompositionLayerProjectionView, 2> views{};
   for (std::uint32_t i = 0; i < 2; ++i)
-    views[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, nullptr, {}, {}, {eyes, {{0, 0}, {100, 90}}, i}};
+    views[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, nullptr, {}, {-0.9075712f, 0.7853982f, 0.8377580f, -0.8726646f},
+                {eyes, {{0, 0}, {100, 90}}, i}};
   XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION, nullptr, 0, space, 2, views.data()};
   XrCompositionLayerColorScaleBiasKHR fade{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
   XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD, &fade, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
@@ -1810,7 +2558,8 @@ TEST_CASE("XR layer arrangements are described once, when they change, with chai
   const auto first = layouts.change(game, queries);
   REQUIRE(first);
   CHECK(*first == "layers arrangement #1: 1 layer, blend mode 1; [0] projection flags=0x0 space=77 "
-                  "view 0 chain 100x90 slice 0 rect 100x90 view 1 chain 100x90 slice 1 rect 100x90");
+                  "view 0 chain 100x90 slice 0 rect 100x90 fov -52.0/45.0/48.0/-50.0 "
+                  "view 1 chain 100x90 slice 1 rect 100x90 fov -52.0/45.0/48.0/-50.0");
   CHECK_FALSE(layouts.change(game, queries));
   // Dynamic resolution is not a change.
   views[0].subImage.imageRect.extent.width = views[1].subImage.imageRect.extent.width = 80;
@@ -1970,6 +2719,160 @@ TEST_CASE("XR draws guest cylinders a host cannot compose at their true arc, hon
   poll();
   CHECK(xg::xrEndSession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroySpace(space) == XR_SUCCESS);
+  CHECK(xg::xrDestroySwapchain(panel) == XR_SUCCESS);
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+}
+
+TEST_CASE("XR draws quads under a source-alpha projection with it, so they show through its alpha holes") {
+  // Behemoth's menu (#120): two quads under a projection layer whose alpha is
+  // 0 where they show (flags 0x7). SteamVR's OpenVR compositor has no layer
+  // under its scene, and the menu was black. The host gets one drawn
+  // projection layer: the quad where the eye image is transparent, the eye
+  // image where it is opaque.
+  venture::test::XrImageFixture interop;
+  interop.staging = true;
+  venture::xr::install_xr_images(&interop);
+  struct Restore {
+    ~Restore() {
+      MockXrScript defaults{};
+      ventureMockXrSetScript(&defaults);
+      venture::xr::install_xr_images(nullptr);
+    }
+  } restore;
+  MockXrScript script{};
+  const float quarter = std::numbers::pi_v<float> / 4;
+  script.view_fov = std::array{-quarter, quarter, quarter, -quarter};
+  ventureMockXrSetScript(&script);
+  const char* extensions[]{"XR_KHR_opengl_es_enable"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = extensions;
+  create.enabledExtensionCount = 1;
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrReferenceSpaceCreateInfo space_info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr,
+      XR_REFERENCE_SPACE_TYPE_VIEW, {{0, 0, 0, 1}, {0, 0, 0}}};
+  XrSpace space{};
+  REQUIRE(xg::xrCreateReferenceSpace(session, &space_info, &space) == XR_SUCCESS);
+  XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  info.format = 0x8058;  // GL_RGBA8
+  info.width = info.height = 16;
+  info.arraySize = info.sampleCount = info.mipCount = info.faceCount = 1;
+  info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+  XrSwapchain panel{};
+  REQUIRE(xg::xrCreateSwapchain(session, &info, &panel) == XR_SUCCESS);
+  info.arraySize = 2;
+  XrSwapchain eyes{};
+  REQUIRE(xg::xrCreateSwapchain(session, &info, &eyes) == XR_SUCCESS);
+  auto& chains = venture::hle::openxr::state().swapchains;
+  auto poll = [&] {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xg::xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  };
+  poll();
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  REQUIRE(xg::xrBeginSession(session, &begin) == XR_SUCCESS);
+  poll();
+  using Pixel = std::array<std::uint8_t, 4>;
+  const Pixel red{255, 0, 0, 255}, green{0, 255, 0, 255}, clear{0, 0, 0, 0};
+  // A 1 m red quad 1 m ahead: view tangents -0.5 to 0.5.
+  XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  quad.layerFlags = 7;
+  quad.space = space;
+  quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+  quad.subImage = {panel, {{0, 0}, {16, 16}}, 0};
+  quad.pose = {{0, 0, 0, 1}, {0, 0, -1}};
+  quad.size = {1, 1};
+  // Each eye's image: transparent on the left half, opaque green on the right.
+  std::array<XrCompositionLayerProjectionView, 2> views{};
+  for (std::uint32_t eye = 0; eye < 2; ++eye)
+    views[eye] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, nullptr, {{0, 0, 0, 1}, {0, 0, 0}},
+                  {-quarter, quarter, quarter, -quarter}, {eyes, {{0, 0}, {16, 16}}, eye}};
+  XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION, nullptr, 7, space, 2, views.data()};
+  const auto* quad_layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+  const auto* projection_layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+  auto submit = [&](std::array<const XrCompositionLayerBaseHeader*, 2> layers) {
+    XrFrameState timing{XR_TYPE_FRAME_STATE};
+    REQUIRE(xg::xrWaitFrame(session, nullptr, &timing) == XR_SUCCESS);
+    REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+    for (auto chain : {panel, eyes}) {
+      std::uint32_t index{};
+      REQUIRE(xg::xrAcquireSwapchainImage(chain, nullptr, &index) == XR_SUCCESS);
+      XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+      REQUIRE(xg::xrWaitSwapchainImage(chain, &wait) == XR_SUCCESS);
+      interop.paint(chains.at(chain).textures[index], [&](std::uint32_t, std::uint32_t x, std::uint32_t) {
+        return chain == panel ? red : x < 8 ? clear : green;
+      });
+      REQUIRE(xg::xrReleaseSwapchainImage(chain, nullptr) == XR_SUCCESS);
+    }
+    XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, timing.predictedDisplayTime,
+                       XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 2, layers.data()};
+    REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+  };
+  auto pixel = [&](std::uint32_t eye, float x, float y) {
+    std::array<XrSwapchainSubImage, 2> drawn{};
+    REQUIRE(ventureMockXrLastSubImages(drawn.data(), 2) == 2);
+    CHECK(drawn[eye].swapchain != chains.at(eyes).host_handle);
+    const auto image = reinterpret_cast<VkImage>(ventureMockXrReleasedImage(drawn[eye].swapchain));
+    REQUIRE(image);
+    const auto size = drawn[eye].imageRect.extent;
+    const auto px = std::int32_t((x + 1) / 2 * float(size.width)), py = std::int32_t((1 - y) / 2 * float(size.height));
+    return interop.read_pixel(px, py, std::uint32_t(drawn[eye].imageArrayIndex), image);
+  };
+  submit({quad_layer, projection_layer});
+  CHECK(ventureMockXrLastQuads(nullptr, 0) == 0);
+  for (std::uint32_t eye = 0; eye < 2; ++eye) {
+    CAPTURE(eye);
+    CHECK(pixel(eye, -0.25f, 0.2f) == red);    // the quad through the hole
+    CHECK(pixel(eye, -0.75f, 0.2f) == clear);  // the hole, past the quad
+    CHECK(pixel(eye, 0.25f, 0.2f) == green);   // the eye image over the quad
+    CHECK(pixel(eye, 0.75f, -0.2f) == green);
+    CHECK(pixel(eye, -0.25f, 0.75f) == clear);  // above the quad
+  }
+  // The same images again (a paused game): nothing is drawn, and the host
+  // shows the image it has.
+  std::array<XrSwapchainSubImage, 2> before{};
+  REQUIRE(ventureMockXrLastSubImages(before.data(), 2) == 2);
+  const auto acquired = ventureMockXrStats().acquired;
+  {
+    XrFrameState timing{XR_TYPE_FRAME_STATE};
+    REQUIRE(xg::xrWaitFrame(session, nullptr, &timing) == XR_SUCCESS);
+    REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+    std::array layers{quad_layer, projection_layer};
+    XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, timing.predictedDisplayTime,
+                       XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 2, layers.data()};
+    REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+  }
+  CHECK(ventureMockXrStats().acquired == acquired);
+  std::array<XrSwapchainSubImage, 2> after{};
+  REQUIRE(ventureMockXrLastSubImages(after.data(), 2) == 2);
+  CHECK(after[0].swapchain == before[0].swapchain);
+  CHECK(pixel(0, -0.25f, 0.2f) == red);
+  // A moved quad is drawn again.
+  quad.pose.position.x = 0.5f;
+  submit({quad_layer, projection_layer});
+  CHECK(ventureMockXrStats().acquired > acquired);
+  CHECK(pixel(0, -0.25f, 0.2f) == clear);  // left of the moved quad, in the hole
+  CHECK(pixel(0, 0.25f, 0.2f) == green);
+  quad.pose.position.x = 0;
+  // A quad over the projection, or under an opaque one, reaches the host as submitted.
+  submit({projection_layer, quad_layer});
+  CHECK(ventureMockXrLastQuads(nullptr, 0) == 1);
+  projection.layerFlags = 0;
+  submit({quad_layer, projection_layer});
+  CHECK(ventureMockXrLastQuads(nullptr, 0) == 1);
+  std::array<XrSwapchainSubImage, 3> forwarded{};
+  CHECK(ventureMockXrLastSubImages(forwarded.data(), 3) == 3);
+  REQUIRE(xg::xrRequestExitSession(session) == XR_SUCCESS);
+  poll();
+  CHECK(xg::xrEndSession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroySpace(space) == XR_SUCCESS);
+  CHECK(xg::xrDestroySwapchain(eyes) == XR_SUCCESS);
   CHECK(xg::xrDestroySwapchain(panel) == XR_SUCCESS);
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
@@ -2135,6 +3038,84 @@ TEST_CASE("XR leaves out the smallest layers when the host takes fewer than the 
   CHECK(xg::xrDestroySpace(space) == XR_SUCCESS);
   CHECK(xg::xrDestroySwapchain(overlay) == XR_SUCCESS);
   CHECK(xg::xrDestroySwapchain(eyes) == XR_SUCCESS);
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  venture::xr::install_xr_images(nullptr);
+}
+
+TEST_CASE("XR moves a later quad on an earlier quad's plane toward the viewer") {
+  // CitraVR puts its bottom screen on its panel's plane; SteamVR's overlays dithered them together.
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char* extensions[]{"XR_KHR_opengl_es_enable"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = extensions;
+  create.enabledExtensionCount = 1;
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrReferenceSpaceCreateInfo space_info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr,
+      XR_REFERENCE_SPACE_TYPE_LOCAL, {{0, 0, 0, 1}, {0, 0, 0}}};
+  XrSpace space{};
+  REQUIRE(xg::xrCreateReferenceSpace(session, &space_info, &space) == XR_SUCCESS);
+  XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  info.format = 0x8058;  // GL_RGBA8
+  info.width = 16;
+  info.height = 8;
+  info.arraySize = info.sampleCount = info.mipCount = info.faceCount = 1;
+  info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+  XrSwapchain chain{};
+  REQUIRE(xg::xrCreateSwapchain(session, &info, &chain) == XR_SUCCESS);
+  auto poll = [&] {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xg::xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  };
+  poll();
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  REQUIRE(xg::xrBeginSession(session, &begin) == XR_SUCCESS);
+  poll();
+  // Tilted back like CitraVR's panel; the screen on the same plane, the third quad elsewhere.
+  const XrPosef tilted{{-0.38268343f, 0, 0, 0.92387953f}, {0, -0.75f, -1.5f}};
+  XrCompositionLayerQuad panel{XR_TYPE_COMPOSITION_LAYER_QUAD, nullptr, 0, space, XR_EYE_VISIBILITY_BOTH,
+      {chain, {{0, 0}, {16, 8}}, 0}, tilted, {1.09f, 0.67f}};
+  XrCompositionLayerQuad screen = panel;
+  screen.size = {0.75f, 0.56f};
+  XrCompositionLayerQuad apart = panel;
+  apart.pose.position = {0, 0, -2};
+  const XrCompositionLayerBaseHeader* layers[]{reinterpret_cast<const XrCompositionLayerBaseHeader*>(&panel),
+                                               reinterpret_cast<const XrCompositionLayerBaseHeader*>(&screen),
+                                               reinterpret_cast<const XrCompositionLayerBaseHeader*>(&apart)};
+  XrFrameState timing{XR_TYPE_FRAME_STATE};
+  REQUIRE(xg::xrWaitFrame(session, nullptr, &timing) == XR_SUCCESS);
+  REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+  std::uint32_t index{};
+  REQUIRE(xg::xrAcquireSwapchainImage(chain, nullptr, &index) == XR_SUCCESS);
+  XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+  REQUIRE(xg::xrWaitSwapchainImage(chain, &wait) == XR_SUCCESS);
+  REQUIRE(xg::xrReleaseSwapchainImage(chain, nullptr) == XR_SUCCESS);
+  XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, timing.predictedDisplayTime,
+                     XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 3, layers};
+  CHECK(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+  XrCompositionLayerQuad host[3]{};
+  REQUIRE(ventureMockXrLastQuads(host, 3) == 3);
+  // The panel stays; the screen is 1 mm in front of it, along the panel's normal (0, 0.71, 0.71).
+  CHECK(host[0].pose.position.y == doctest::Approx(-0.75f));
+  CHECK(host[0].pose.position.z == doctest::Approx(-1.5f));
+  CHECK(host[1].pose.position.y == doctest::Approx(-0.75f + 0.000707f).epsilon(1e-5));
+  CHECK(host[1].pose.position.z == doctest::Approx(-1.5f + 0.000707f).epsilon(1e-5));
+  CHECK(host[1].size.width == doctest::Approx(0.75f));
+  CHECK(host[2].pose.position.z == doctest::Approx(-2.f));
+  // The game's own layer is left as it was.
+  CHECK(screen.pose.position.z == -1.5f);
+  REQUIRE(xg::xrRequestExitSession(session) == XR_SUCCESS);
+  poll();
+  CHECK(xg::xrEndSession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroySpace(space) == XR_SUCCESS);
+  CHECK(xg::xrDestroySwapchain(chain) == XR_SUCCESS);
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
   venture::xr::install_xr_images(nullptr);
@@ -2845,9 +3826,11 @@ TEST_CASE("XR enable2 creates tracked guest Vulkan objects with feature chains")
   CHECK(dci.pNext == &features);
   CHECK(features.features.textureCompressionASTC_LDR == VK_TRUE);
   CHECK(features.features.textureCompressionETC2 == VK_TRUE);
-  struct DeviceHook { VkDevice device; venture::GuestAddr thunk{}; unsigned resolves{}, creates{}; } hook{device};
+  struct DeviceHook { VkDevice device; venture::GuestAddr thunk{}, allocator{}; unsigned resolves{}, creates{}; } hook{device};
   hook.thunk = venture::hle::make_thunk("xr-test", "existing device", [](venture::hle::CallContext& ctx) {
     auto& hook = *static_cast<DeviceHook*>(ctx.user());
+    // The game's own vkCreateDevice gets back the allocator it passed.
+    CHECK(ctx.x(2) == hook.allocator);
     *venture::g2h<VkDevice>(ctx.x(3)) = hook.device;
     ++hook.creates;
     ctx.return_x(VK_SUCCESS);
@@ -2859,9 +3842,24 @@ TEST_CASE("XR enable2 creates tracked guest Vulkan objects with feature chains")
     ctx.return_x(hook.thunk);
   }, &hook);
   deviceInfo.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(resolve);
+  // A game allocator is guest code. A runtime may keep it for objects it makes
+  // on the device later (Virtual Desktop in xrCreateSession, Lumenoir), so it
+  // must receive host callbacks, never the guest functions.
+  const auto guest_fn = hook.thunk;
+  VkAllocationCallbacks game_allocator{reinterpret_cast<void*>(0x5150),
+      reinterpret_cast<PFN_vkAllocationFunction>(guest_fn), reinterpret_cast<PFN_vkReallocationFunction>(guest_fn),
+      reinterpret_cast<PFN_vkFreeFunction>(guest_fn), nullptr, nullptr};
+  deviceInfo.vulkanAllocator = &game_allocator;
+  hook.allocator = venture::h2g(&game_allocator);
   VkDevice reused{};
   REQUIRE(xg::xrCreateVulkanDeviceKHR(instance, &deviceInfo, &reused, &result) == XR_SUCCESS);
   REQUIRE(result == VK_SUCCESS);
+  const auto* runtime_allocator = static_cast<const VkAllocationCallbacks*>(ventureMockXrLastVulkanAllocator());
+  REQUIRE(runtime_allocator);
+  CHECK(runtime_allocator != &game_allocator);
+  CHECK(reinterpret_cast<venture::GuestAddr>(runtime_allocator->pfnAllocation) != guest_fn);
+  CHECK(reinterpret_cast<venture::GuestAddr>(runtime_allocator->pfnFree) != guest_fn);
+  deviceInfo.vulkanAllocator = nullptr;
   CHECK(reused == device);
   CHECK(hook.resolves == 1);
   CHECK(hook.creates == 1);
@@ -3069,6 +4067,7 @@ TEST_CASE("XR full-resolution startup resources enumerate real Vulkan images") {
 }
 
 TEST_CASE("XR guest lifecycle and real Vulkan swapchain through mock loader") {
+  venture::test::ZeroCopySetting copies("0");  // the copy path (lazy host chains)
   REQUIRE(venture::xr::host_xr().available);
   CHECK(venture::xr::host_xr().runtime_name == "Venture Mock OpenXR");
   const char *extensions[]{
@@ -4192,6 +5191,10 @@ TEST_CASE("XR Android chains, GLES image copies, host-clock conversion and hands
   mesh.vertexBlendIndices = blends.data(); mesh.vertexBlendWeights = weights.data(); mesh.indices = mesh_indices.data();
   CHECK(xg::xrGetHandMeshFB(tracker, &mesh) == XR_SUCCESS);
   CHECK(bind[XR_HAND_JOINT_WRIST_EXT].orientation.w == doctest::Approx(1));
+  // Every blend slot names a joint, weighted or not, as on Quest (Meta Spatial SDK reads all four).
+  for (std::uint32_t v = 0; v < mesh.vertexCountOutput; ++v)
+    for (auto index : {blends[v].x, blends[v].y, blends[v].z, blends[v].w})
+      CHECK((index >= 0 && index < std::int16_t(mesh.jointCountOutput)));
   CHECK(future.untouched == 0x123456789abcdef0ull);
   MockXrScript lost{};
   lost.active = false;
@@ -4377,7 +5380,7 @@ TEST_CASE("XR sampler states match session bindings with base-only acceptance") 
       REQUIRE(xg::xrGetSwapchainStateFB(chain, header(got)) == XR_SUCCESS);
       CHECK(fields(got) == fields(sampler));
       XrSwapchainStateSamplerVulkanFB native{XR_TYPE_SWAPCHAIN_STATE_SAMPLER_VULKAN_FB};
-      REQUIRE(venture::xr::host_call<PFN_xrGetSwapchainStateFB, "xrGetSwapchainStateFB">(venture::hle::openxr::state().swapchains.at(chain).host_handle, header(native)) == XR_SUCCESS);
+      REQUIRE(venture::xr::host_call<PFN_xrGetSwapchainStateFB, "xrGetSwapchainStateFB">(venture::hle::openxr::presented_handle(venture::hle::openxr::state().swapchains.at(chain)), header(native)) == XR_SUCCESS);
       CHECK(native.maxAnisotropy == (forward ? 8 : 1));
       if (forward) {
         CHECK(native.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
@@ -4385,7 +5388,7 @@ TEST_CASE("XR sampler states match session bindings with base-only acceptance") 
         CHECK(native.swizzleRed == VK_COMPONENT_SWIZZLE_ONE);
         CHECK(native.swizzleAlpha == VK_COMPONENT_SWIZZLE_R);
         CHECK(native.borderColor.a == sampler.borderColor.a);
-        REQUIRE(venture::xr::host_call<PFN_xrGetSwapchainStateFB, "xrGetSwapchainStateFB">(venture::hle::openxr::state().swapchains.at(second).host_handle, header(native)) == XR_SUCCESS);
+        REQUIRE(venture::xr::host_call<PFN_xrGetSwapchainStateFB, "xrGetSwapchainStateFB">(venture::hle::openxr::presented_handle(venture::hle::openxr::state().swapchains.at(second)), header(native)) == XR_SUCCESS);
         CHECK(native.maxAnisotropy == 1); // unrelated swapchain retains its own sampler
         MockXrScript script{}; script.sampler_update_result = XR_ERROR_RUNTIME_FAILURE;
         ventureMockXrSetScript(&script);
@@ -5123,58 +6126,6 @@ TEST_CASE("the desktop mirror shows the chosen eye of the first projection layer
   CHECK(hx::mirror_eye(layers, 1)->sub.swapchain == left_chain);
   CHECK_FALSE(hx::mirror_eye(std::span(layers, 1), 0));
 }
-TEST_CASE("the desktop mirror gets a low-priority queue of its own beside the game's") {
-  using venture::xr::MirrorQueueRequest;
-  const float one = 1.0f;
-  VkDeviceQueueCreateInfo graphics{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-  graphics.queueFamilyIndex = 0;
-  graphics.queueCount = 1;
-  graphics.pQueuePriorities = &one;
-  VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-  info.queueCreateInfoCount = 1;
-  info.pQueueCreateInfos = &graphics;
-  const auto device = reinterpret_cast<VkDevice>(std::uintptr_t{0x1000});
-  // A graphics family with queues to spare (NVIDIA): the next queue there.
-  {
-    const VkQueueFamilyProperties families[] = {{VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 16}};
-    auto copy = info;
-    MirrorQueueRequest request;
-    request.add(families, copy);
-    REQUIRE(copy.queueCreateInfoCount == 1);
-    CHECK(copy.pQueueCreateInfos[0].queueCount == 2);
-    CHECK(copy.pQueueCreateInfos[0].pQueuePriorities[0] == 1.0f);
-    CHECK(copy.pQueueCreateInfos[0].pQueuePriorities[1] == 0.0f);
-    request.created(device);
-    CHECK(venture::xr::mirror_queue(device) == std::pair{0u, 1u});
-  }
-  // One graphics queue (RADV): a compute family's queue.
-  {
-    const VkQueueFamilyProperties families[] = {{VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 1},
-                                                {VK_QUEUE_COMPUTE_BIT, 4}, {VK_QUEUE_TRANSFER_BIT, 2}};
-    auto copy = info;
-    MirrorQueueRequest request;
-    request.add(families, copy);
-    REQUIRE(copy.queueCreateInfoCount == 2);
-    CHECK(copy.pQueueCreateInfos[0].queueCount == 1);
-    CHECK(copy.pQueueCreateInfos[1].queueFamilyIndex == 1);
-    CHECK(copy.pQueueCreateInfos[1].queueCount == 1);
-    CHECK(copy.pQueueCreateInfos[1].pQueuePriorities[0] == 0.0f);
-    request.created(device);
-    CHECK(venture::xr::mirror_queue(device) == std::pair{1u, 0u});
-  }
-  // Nothing to spare: the device is created as asked and has no mirror.
-  {
-    const VkQueueFamilyProperties families[] = {{VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 1},
-                                                {VK_QUEUE_TRANSFER_BIT, 2}};
-    auto copy = info;
-    MirrorQueueRequest request;
-    request.add(families, copy);
-    CHECK(copy.pQueueCreateInfos == &graphics);
-    request.created(device);
-    CHECK_FALSE(venture::xr::mirror_queue(device));
-  }
-  venture::xr::forget_mirror_queue(device);
-}
 TEST_CASE("XR Android display covers both eyes with a Quest's panel headroom") {
   using venture::xr::android_display_size;
   // Quest 3: 1680x1760 eyes on 2064x2208 panels (4128x2208 display); close to 5/4.
@@ -5566,3 +6517,134 @@ TEST_CASE("Frame hitches separate one stall from scattered misses per report win
   CHECK(hitches.worst_ns == 0);
   CHECK(hitches.long_frames == 0);
 }
+
+TEST_CASE("Brief host focus dips stay hidden from the game; long ones and session ends reach it in order") {
+  using venture::xr::FocusDips;
+  const auto session = reinterpret_cast<XrSession>(std::uintptr_t{0x51});
+  const auto other = reinterpret_cast<XrSession>(std::uintptr_t{0x52});
+  std::deque<XrEventDataBuffer> host;
+  auto state = [](XrSession s, XrSessionState st) {
+    XrEventDataBuffer e{XR_TYPE_EVENT_DATA_BUFFER};
+    auto& c = reinterpret_cast<XrEventDataSessionStateChanged&>(e);
+    c = {XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED, nullptr, s, st, 0};
+    return e;
+  };
+  auto state_of = [](const XrEventDataBuffer& e) {
+    return reinterpret_cast<const XrEventDataSessionStateChanged&>(e).state;
+  };
+  auto pull = [&](XrEventDataBuffer& e) {
+    if (host.empty()) return XR_EVENT_UNAVAILABLE;
+    e = host.front();
+    host.pop_front();
+    return XR_SUCCESS;
+  };
+  FocusDips dips;
+  XrEventDataBuffer out{};
+  std::int64_t now = 1'000'000'000;
+  // Start-up transitions always pass, focus included.
+  for (auto st : {XR_SESSION_STATE_READY, XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED})
+    host.push_back(state(session, st));
+  for (auto st : {XR_SESSION_STATE_READY, XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED}) {
+    REQUIRE(dips.poll(session, now, out, pull) == XR_SUCCESS);
+    CHECK(state_of(out) == st);
+  }
+  // A dip in the first second of focus still reaches the game.
+  host.push_back(state(session, XR_SESSION_STATE_VISIBLE));
+  REQUIRE(dips.poll(session, now += 500'000'000, out, pull) == XR_SUCCESS);
+  CHECK(state_of(out) == XR_SESSION_STATE_VISIBLE);
+  host.push_back(state(session, XR_SESSION_STATE_FOCUSED));
+  REQUIRE(dips.poll(session, now, out, pull) == XR_SUCCESS);
+  CHECK(state_of(out) == XR_SESSION_STATE_FOCUSED);
+  // Focused for a while: a 523 ms dip through SYNCHRONIZED is hidden whole.
+  now += 2'000'000'000;
+  host.push_back(state(session, XR_SESSION_STATE_VISIBLE));
+  host.push_back(state(session, XR_SESSION_STATE_SYNCHRONIZED));
+  CHECK(dips.poll(session, now, out, pull) == XR_EVENT_UNAVAILABLE);
+  CHECK(dips.holding());
+  host.push_back(state(session, XR_SESSION_STATE_VISIBLE));
+  host.push_back(state(session, XR_SESSION_STATE_FOCUSED));
+  FocusDips::Hidden hidden;
+  CHECK(dips.poll(session, now + 523'000'000, out, pull, &hidden) == XR_EVENT_UNAVAILABLE);
+  CHECK_FALSE(dips.holding());
+  CHECK(hidden.ns == 523'000'000);
+  CHECK(hidden.changes == 4);
+  // Other events and other sessions' states pass during a dip.
+  now += 2'000'000'000;
+  host.push_back(state(session, XR_SESSION_STATE_VISIBLE));
+  host.push_back(state(other, XR_SESSION_STATE_STOPPING));
+  REQUIRE(dips.poll(session, now, out, pull) == XR_SUCCESS);
+  CHECK(reinterpret_cast<XrEventDataSessionStateChanged&>(out).session == other);
+  CHECK(dips.holding());
+  // Away past the limit: the game sees it late, in order.
+  bool late = false;
+  CHECK(dips.poll(session, now + FocusDips::kMaxDipNs - 1, out, pull, nullptr, &late) == XR_EVENT_UNAVAILABLE);
+  CHECK_FALSE(late);
+  REQUIRE(dips.poll(session, now + FocusDips::kMaxDipNs + 1, out, pull, nullptr, &late) == XR_SUCCESS);
+  CHECK(late);
+  CHECK(state_of(out) == XR_SESSION_STATE_VISIBLE);
+  host.push_back(state(session, XR_SESSION_STATE_FOCUSED));
+  REQUIRE(dips.poll(session, now += 3'000'000'000, out, pull) == XR_SUCCESS);
+  CHECK(state_of(out) == XR_SESSION_STATE_FOCUSED);
+  // Stopping during a dip delivers everything at once.
+  now += 2'000'000'000;
+  host.push_back(state(session, XR_SESSION_STATE_VISIBLE));
+  host.push_back(state(session, XR_SESSION_STATE_SYNCHRONIZED));
+  host.push_back(state(session, XR_SESSION_STATE_STOPPING));
+  for (auto st : {XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_STOPPING}) {
+    REQUIRE(dips.poll(session, now, out, pull) == XR_SUCCESS);
+    CHECK(state_of(out) == st);
+  }
+  CHECK_FALSE(dips.holding());
+}
+
+TEST_CASE("A vibration renewed every frame is cut to a few frames; a one-off rumble keeps its length") {
+  using venture::xr::RenewalCap;
+  RenewalCap cap;
+  std::int64_t now = 5'000'000'000;
+  constexpr XrDuration two_s = 2'000'000'000;
+  CHECK(cap.duration(two_s, now) == two_s);  // first request
+  CHECK(cap.duration(two_s, now += 11'111'111) == two_s);
+  CHECK(cap.duration(two_s, now += 11'111'111) == two_s);
+  // The third renewal in a row: cut to the 100 ms floor (4 frames at 90 Hz are less).
+  CHECK(cap.duration(two_s, now += 11'111'111) == RenewalCap::kCapMinNs);
+  CHECK(cap.duration(50'000'000, now += 11'111'111) == 50'000'000);  // short requests pass
+  CHECK(cap.duration(XR_MIN_HAPTIC_DURATION, now += 11'111'111) == XR_MIN_HAPTIC_DURATION);
+  // Renewed every 200 ms: about four intervals (the interval is smoothed).
+  for (int i = 0; i < 12; ++i) cap.duration(two_s, now += 200'000'000);
+  const auto slow = cap.duration(two_s, now += 200'000'000);
+  CHECK(slow > 780'000'000);
+  CHECK(slow <= 800'000'000);
+  // After a gap the streak starts over: a one-off rumble plays whole.
+  CHECK(cap.duration(two_s, now += 1'000'000'000) == two_s);
+  CHECK(cap.duration(1'500'000'000, now += 400'000'000) == 1'500'000'000);
+}
+#ifdef _WIN32
+TEST_CASE("XR a VR runtime that faults inside xrDestroySession ends the session, not the game") {
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char *extensions[]{"XR_KHR_opengl_es_enable"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionCount = 1;
+  create.enabledExtensionNames = extensions;
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding graphics{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo ci{XR_TYPE_SESSION_CREATE_INFO, &graphics, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &ci, &session) == XR_SUCCESS);
+  // Dead and Buried on Meta Horizon 1.208: the runtime's menu quit, then a null call inside its xrDestroySession.
+  const auto host = venture::xr::session().handle;
+  ventureMockXrFaultNextDestroySession();
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(venture::xr::host_teardown_faulted());
+  CHECK(venture::xr::session().handle == XR_NULL_HANDLE);
+  CHECK(venture::xr::session().owner == venture::xr::SessionOwner::none);
+  CHECK(venture::xr::guarded_host_teardown("xrDestroySwapchain", [] { return XR_SUCCESS; }) == XR_ERROR_RUNTIME_FAILURE);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  venture::xr::reset_host_teardown_fault();
+  // The mock never got past its fault; later cases need its session slot.
+  CHECK(::xrDestroySession(host) == XR_SUCCESS);
+  venture::xr::install_xr_images(nullptr);
+}
+#endif

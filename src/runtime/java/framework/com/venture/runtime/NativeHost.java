@@ -15,6 +15,9 @@ public final class NativeHost implements Host {
   public native int activeNetworkType();
   public native boolean hasInternetConnectivity();
   public native long[] processMemory();
+  public native int openDocumentFd(String hostPath, int flags);
+  public native int closeGuestFd(int fd);
+  public native boolean mountDocumentRoot(String id, String hostPath);
   public native boolean debuggerConnected();
   public native byte[] systemProperty(String key);
   public native android.media.AudioDeviceInfo[] audioDevices();
@@ -22,6 +25,8 @@ public final class NativeHost implements Host {
   public native int[] audioOutputProperties();
   private static boolean nativeLoopersAvailable;
   public static boolean hasNativeLoopers() { return nativeLoopersAvailable; }
+  // Runs an app native library's NativeAllocationRegistry free function; false for host code.
+  public static native boolean freeGuestAllocation(long function, long pointer);
   public static native long prepareLooper();
   public static native void pollLooper(long handle, int timeoutMillis);
   public static native void wakeLooper(long handle);
@@ -43,9 +48,19 @@ public final class NativeHost implements Host {
   public native void releaseSurface(long handle);
   public static native int copySurfacePixels(long handle, int left, int top, int right, int bottom,
       int width, int height, int[] argb);
+  // A software frame posted to a Surface's window (unpremultiplied ARGB, top row first); 0 or -errno.
+  public static native int publishSurfacePixels(long handle, int width, int height, int[] argb);
+  // A window whose producers publish finished frames for the 2D panel to composite (SurfaceView).
+  public static native long createPanelSurface(int width, int height);
+  public static native void resizeSurface(long handle, int width, int height);
+  // {width, height, serial low, serial high, ARGB...} of the newest frame after a serial, or null.
+  public static native int[] surfaceFrame(long handle, long afterSerial);
+  // {width, height} of the window's next buffers, or null.
+  public static native int[] surfaceSize(long handle);
   public native long createNativeActivity(
       android.app.NativeActivity activity, String library, String entry);
   public native void nativeActivityEvent(long handle, int event, long surface);
+  public native boolean nativeActivityInput(long handle, int[] fields, float[] axes, long downNanos, long eventNanos);
   public native byte[] readAsset(String path);
   private static native long openAssetStream(String path) throws java.io.IOException;
   private static native long assetStreamLength(long handle);

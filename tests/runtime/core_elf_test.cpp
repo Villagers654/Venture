@@ -195,6 +195,28 @@ TEST_CASE("core an import versioned by an app library binds that library's defin
   CHECK(*g2h<GuestAddr>(consumer->find_symbol("bound")) == own);
   CHECK(linker.close(consumer) == 0); CHECK(linker.close(provider) == 0);
 }
+TEST_CASE("core a library the app opens binds its own exports ahead of libc's") {
+  // Android opens an app's libraries in the app's linker namespace, where the
+  // global group has no system libraries: lookups start at the opened library.
+  // GeckoView's mozglue defines pthread_create, finds libc's through dlsym and
+  // stops on purpose when its own references bound libc's (Interplay Learning).
+  register_all_hle_libraries();
+  auto directory = std::filesystem::current_path() / "build/core-fixtures";
+  std::filesystem::create_directories(directory);
+  struct RestoreInspection { ~RestoreInspection() { linker_set_inspection(false); } } restore;
+  linker_set_inspection(true);
+  auto& linker = Linker::get();
+  auto* libc = linker.open("libc.so", kRtldNow, nullptr);
+  INFO(linker.take_error()); REQUIRE(libc);
+  auto* interposer = linker.open(scope_fixture(directory, "libinterposer.so", "pthread_create", false).string(),
+                                 kRtldNow, nullptr);
+  INFO(linker.take_error()); REQUIRE(interposer);
+  const auto own = interposer->load_bias + 0x900;
+  CHECK(interposer->find_symbol("pthread_create") == own);
+  CHECK(*g2h<GuestAddr>(interposer->find_symbol("bound")) == own);
+  CHECK(linker.symbol(libc, "pthread_create") != own);
+  CHECK(linker.close(interposer) == 0);
+}
 TEST_CASE("core a relocation may name a dynsym entry past the hash table's chain count") {
   // GeckoView's libnss3 (Aim XR's Vuplex 3D WebView): Mozilla's post-link step
   // appends an undefined mprotect to dynsym without adding it to DT_HASH, and
@@ -474,15 +496,15 @@ TEST_CASE("core APK extraction supports long native cache and source paths") {
     REQUIRE(mz_zip_writer_add_mem(&zip, member.c_str(), header.data(), header.size(), MZ_BEST_COMPRESSION));
     // A non-ELF member (a loader's config) is copied as data, as Android does.
     const auto config_member = "lib/" + config.abi + "/libfixture.config.so";
-    const std::string gadget_config = R"({"interaction": {"type": "script", "path": "libscript.so"}})";
-    REQUIRE(mz_zip_writer_add_mem(&zip, config_member.c_str(), gadget_config.data(), gadget_config.size(), MZ_BEST_COMPRESSION));
+    const std::string script_config = R"({"interaction": {"type": "script", "path": "libscript.so"}})";
+    REQUIRE(mz_zip_writer_add_mem(&zip, config_member.c_str(), script_config.data(), script_config.size(), MZ_BEST_COMPRESSION));
     void* archive = nullptr; std::size_t bytes = 0;
     REQUIRE(mz_zip_writer_finalize_heap_archive(&zip, &archive, &bytes));
     std::unique_ptr<void, decltype(&mz_free)> storage(archive, mz_free);
     mz_zip_writer_end(&zip);
     paths::atomic_write(paths::io_path(config.apk), std::string_view(static_cast<const char*>(archive), bytes));
     auto all = extract_native_libraries(); REQUIRE(all.size() == 2);
-    CHECK(paths::read(all[0]) == gadget_config);
+    CHECK(paths::read(all[0]) == script_config);
     std::vector files{all[1]};
     CHECK(paths::read(files[0]) == std::string(reinterpret_cast<const char*>(header.data()), header.size()));
     // A valid-size but corrupted cached file must still be repaired at length.
@@ -490,14 +512,14 @@ TEST_CASE("core APK extraction supports long native cache and source paths") {
     paths::atomic_write(files[0], std::string_view(reinterpret_cast<const char*>(corrupted.data()), corrupted.size()));
     CHECK(extract_native_libraries() == all);
     CHECK(paths::read(files[0]) == std::string(reinterpret_cast<const char*>(header.data()), header.size()));
-    // A cached launch still names the gadget configuration in its log.
+    // A cached launch still names the JSON configuration in its log.
     const auto previous_log = log::file();
-    const auto log_path = root / "gadget.log";
+    const auto log_path = root / "config.log";
     fs::remove(log_path);
     log::set_file(paths::utf8(log_path));
     CHECK(extract_native_libraries() == all);
     log::flush();
     log::set_file(previous_log);
-    CHECK(paths::read(log_path).find(config_member + " is a Frida gadget configuration") != std::string::npos);
+    CHECK(paths::read(log_path).find(config_member + " is a JSON configuration with an interaction, not a library") != std::string::npos);
   }
 }

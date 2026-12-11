@@ -32,6 +32,10 @@ public final class QueuedWork {
   /** No work/finishers pending and the last write attempt completed at least quietMs ago.
    * With no writes yet, an idle queue is quiet. This reports timing, not success;
    * callers requiring durability must also check finishPendingWrites(). */
+  /** No work or finisher accepted and unfinished, regardless of how recently one completed. */
+  public static boolean writesIdle() {
+    synchronized (lock) { return failures == 0 && pending == 0 && finishing == 0 && finishers.isEmpty(); }
+  }
   public static boolean writesQuiet(long quietMs) {
     if (quietMs < 0) throw new IllegalArgumentException("Negative quiet interval");
     synchronized (lock) {

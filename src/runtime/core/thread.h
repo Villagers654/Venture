@@ -130,6 +130,18 @@ class GuestThread {
   // HLE function id + 1 while its handler runs, else 0: stall snapshots name a
   // blocking host call. Relaxed, owner-written; observers only report it.
   std::atomic<std::uint32_t> host_call{0};
+  // In libc's syscall(): its number + 1, and a futex call's operation + 1 in
+  // bits 16-23 (core/hot_spots names samples by it). Relaxed, owner-written.
+  std::atomic<std::uint32_t> syscall_detail{0};
+  // True while a futex wait lends the thread to the JIT's idle work (installing
+  // translation hints, saving the block list): core/hot_spots names it.
+  std::atomic<bool> idle_working{false};
+  // Guest PC | 1 of the block the JIT is compiling on this thread, else 0
+  // (Dynarmic::SetCompileMarker): stall snapshots name a translation stall.
+  std::atomic<std::uint64_t> jit_compiling{0};
+  // The OS thread id of the host thread it is attached to (0 before): stall
+  // snapshots pair its guest stack with its host stack.
+  std::atomic<std::uint32_t> host_tid{0};
   void request_shutdown_sample();
 
   explicit GuestThread(std::int32_t tid);

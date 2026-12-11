@@ -16,6 +16,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read  # earlier runs' artifacts (.github/actions/earlier-result)
 
 jobs:
   windows:
@@ -25,3 +26,20 @@ jobs:
   linux:
     if: github.repository == 'Villagers654/Venture'
     uses: ./.github/workflows/linux.yml
+  linux-arm64:
+    # The Steam Frame stand-in: shared code and its tests on a native arm64 runner.
+    if: github.repository == 'Villagers654/Venture'
+    uses: ./.github/workflows/linux-arm64.yml
+  android:
+    # The Android headset APK: built, checked, and started in an emulator.
+    if: github.repository == 'Villagers654/Venture'
+    uses: ./.github/workflows/android.yml
+
+  # Last: drop superseded caches so the next run's toolchain and compiler caches are not evicted.
+  cache-cleanup:
+    needs: [windows, linux, linux-arm64, android]
+    if: always() && github.repository == 'Villagers654/Venture'
+    permissions:
+      actions: write
+      pull-requests: read
+    uses: ./.github/workflows/cache-cleanup.yml

@@ -3,6 +3,7 @@
 #include "control.h"
 #include "xr/sampler.h"
 #include "configuration.h"
+#include "headsets.h"
 #include "capture.h"
 #include "terminal_capture.h"
 #include "projection_selection.h"
@@ -49,6 +50,8 @@ std::condition_variable_any frame_changed;
 MockXrScript script;
 MockXrStats stats{};
 std::uint64_t haptic_per_hand[2]{};
+std::deque<MockXrHapticRecord> haptic_log;
+std::atomic<std::int64_t> haptic_delay_override_us{-1};
 std::uintptr_t next_id = 0x10000;
 template <class H> H token() {
   // VENTURE_MOCK_TYPED_HANDLES numbers each handle type from 1, as Virtual Desktop's VDXR does:
@@ -75,6 +78,8 @@ bool pending_frame = false;
 bool gate_wait = false, gated_wait = false;
 // ventureMockXrGateEnd: xrEndFrame blocks; host objects destroyed meanwhile are counted.
 bool gate_end = false, gated_end = false;
+// ventureMockXrGateHaptics: haptic output calls block until released.
+bool gate_haptics = false, gated_haptics = false;
 std::uint32_t destroys_during_end = 0;
 bool restart_pending = false; // Runtime-initiated stop that returns to READY.
 bool exit_pending = false;
@@ -83,6 +88,28 @@ XrTime begun_time = 0;
 XrTime predicted = 0;
 std::map<std::string, XrPath> paths;
 std::map<XrPath, std::string> path_names;
+// VENTURE_MOCK_EYE_GAZE: a headset with eye tracking (XR_EXT_eye_gaze_interaction).
+// "yaw,pitch" in degrees (right and up positive) holds the gaze there; "sweep"
+// moves it round a 15-degree circle every 4 seconds.
+const char* mock_eye_gaze() {
+  static const char* value = venture::environment::getenv("VENTURE_MOCK_EYE_GAZE");
+  return value && *value ? value : nullptr;
+}
+XrQuaternionf mock_gaze_rotation(XrTime time) {
+  float yaw = 0, pitch = 0;
+  const std::string_view text = mock_eye_gaze() ? mock_eye_gaze() : "";
+  if (text == "sweep") {
+    const double turn = double(time % 4'000'000'000) / 4e9 * 2 * 3.14159265358979;
+    yaw = float(15 * std::cos(turn));
+    pitch = float(15 * std::sin(turn));
+  } else if (std::sscanf(std::string(text).c_str(), "%f,%f", &yaw, &pitch) != 2) {
+    yaw = pitch = 0;
+  }
+  // Yaw about +y (a right turn is negative), then pitch about +x.
+  const float y = -yaw * 3.14159265358979f / 360, x = pitch * 3.14159265358979f / 360;
+  const XrQuaternionf turn{0, std::sin(y), 0, std::cos(y)}, tilt{std::sin(x), 0, 0, std::cos(x)};
+  return venture::xr::multiply(turn, tilt);
+}
 struct Space {
   XrReferenceSpaceType type;
   XrPosef offset;
@@ -95,6 +122,7 @@ struct Space {
 };
 std::map<XrSpace, Space> spaces;
 XrPosef local_origin{{0, 0, 0, 1}, {0, 1.6f, 0}};
+XrTime located_time = 0;  // the time of the space being located (m_xrLocateSpace)
 XrPosef world_pose(XrSpace space);
 bool space_active(XrSpace space);
 std::set<XrActionSet> action_sets;
@@ -165,6 +193,29 @@ bool trace_input() { return venture::environment::getenv("VENTURE_MOCK_TRACE_INP
 // runtime): the extension, its system properties and the motion-vector and
 // depth swapchain formats. Off by default so titles keep their usual path.
 bool space_warp() { return venture::environment::getenv("VENTURE_MOCK_SPACE_WARP") != nullptr; }
+// VENTURE_MOCK_COLOR_SPACE models a host with XR_FB_color_space: it lists the
+// color spaces and accepts any of them (the mock composites nothing). Off by
+// default, so Venture converts a game's color space itself as on SteamVR.
+bool color_space() { return venture::environment::getenv("VENTURE_MOCK_COLOR_SPACE") != nullptr; }
+XrColorSpaceFB current_color_space = XR_COLOR_SPACE_RIFT_CV1_FB;
+XrResult XRAPI_CALL enumerate_color_spaces(XrSession, std::uint32_t capacity, std::uint32_t* count,
+                                           XrColorSpaceFB* out) {
+  static constexpr XrColorSpaceFB spaces[]{XR_COLOR_SPACE_UNMANAGED_FB, XR_COLOR_SPACE_REC2020_FB,
+                                           XR_COLOR_SPACE_REC709_FB,   XR_COLOR_SPACE_RIFT_CV1_FB,
+                                           XR_COLOR_SPACE_RIFT_S_FB,   XR_COLOR_SPACE_QUEST_FB,
+                                           XR_COLOR_SPACE_P3_FB,       XR_COLOR_SPACE_ADOBE_RGB_FB};
+  if (!count || (capacity && !out)) return XR_ERROR_VALIDATION_FAILURE;
+  *count = std::uint32_t(std::size(spaces));
+  if (!capacity) return XR_SUCCESS;
+  if (capacity < *count) return XR_ERROR_SIZE_INSUFFICIENT;
+  std::copy(std::begin(spaces), std::end(spaces), out);
+  return XR_SUCCESS;
+}
+XrResult XRAPI_CALL set_color_space(XrSession, XrColorSpaceFB space) {
+  if (space < XR_COLOR_SPACE_UNMANAGED_FB || space > XR_COLOR_SPACE_ADOBE_RGB_FB) return XR_ERROR_COLOR_SPACE_UNSUPPORTED_FB;
+  current_color_space = space;
+  return XR_SUCCESS;
+}
 // VENTURE_MOCK_PASSTHROUGH: comma-separated host passthrough capabilities, any of
 // fb (XR_FB_passthrough reporting support), fb-unsupported (the extension
 // without support), htc (XR_HTC_passthrough), alpha_blend and additive (blend modes).
@@ -203,6 +254,7 @@ struct Chain {
   std::uint32_t sequence = 0;
   std::uint32_t last_released = UINT32_MAX;
 };
+void destroy_images(Chain &c);
 std::map<XrSwapchain, Chain> chains;
 std::int64_t last_end_ns = 0;
 XrTime last_display_time = 0;
@@ -210,6 +262,8 @@ XrTime last_display_time = 0;
 std::vector<XrSwapchainSubImage> last_subimages;
 // Quad layers of the last accepted xrEndFrame, in submission order.
 std::vector<XrCompositionLayerQuad> last_quads;
+// Projection view fields of view of the last accepted xrEndFrame, in submission order.
+std::vector<XrFovf> last_projection_fov;
 // Compositor pacing. A compositor cannot show a frame before the GPU finishes
 // its images, and it lets the app pipeline one frame: xrWaitFrame for frame
 // N+1 returns once frame N-1 is GPU-complete, while N may still render. Each
@@ -929,6 +983,41 @@ XrResult enumerate(std::uint32_t cap, std::uint32_t *count, T *out, const std::v
   std::copy(values.begin(), values.end(), out);
   return XR_SUCCESS;
 }
+// VENTURE_MOCK_HEADSET: a headset runtime's API version and extensions (headsets.h).
+const HeadsetProfile* headset() {
+  const char* name = venture::environment::getenv("VENTURE_MOCK_HEADSET");
+  return name && *name ? headset_profile(name) : nullptr;
+}
+bool unknown_headset() {
+  const char* name = venture::environment::getenv("VENTURE_MOCK_HEADSET");
+  return name && *name && !headset_profile(name);
+}
+float headset_refresh_rate = 0;
+XrResult XRAPI_CALL headset_enumerate_refresh_rates(XrSession s, std::uint32_t cap, std::uint32_t* count, float* out) {
+  std::lock_guard lock(mutex);
+  const auto* profile = headset();
+  if (!profile || s != session) return XR_ERROR_HANDLE_INVALID;
+  return enumerate(cap, count, out, std::vector<float>(profile->refresh_rates.begin(), profile->refresh_rates.end()));
+}
+XrResult XRAPI_CALL headset_get_refresh_rate(XrSession s, float* rate) {
+  std::lock_guard lock(mutex);
+  const auto* profile = headset();
+  if (!profile || s != session) return XR_ERROR_HANDLE_INVALID;
+  if (!rate) return XR_ERROR_VALIDATION_FAILURE;
+  *rate = headset_refresh_rate ? headset_refresh_rate : profile->refresh_rates.front();
+  return XR_SUCCESS;
+}
+XrResult XRAPI_CALL headset_request_refresh_rate(XrSession s, float rate) {
+  std::lock_guard lock(mutex);
+  const auto* profile = headset();
+  if (!profile || s != session) return XR_ERROR_HANDLE_INVALID;
+  if (rate == 0.0f) return XR_SUCCESS;
+  if (profile->refuses_refresh_requests) return XR_ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB;
+  if (std::ranges::find(profile->refresh_rates, rate) == profile->refresh_rates.end())
+    return XR_ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB;
+  headset_refresh_rate = rate;
+  return XR_SUCCESS;
+}
 XrResult m_xrEnumerateInstanceExtensionProperties(const char *, std::uint32_t cap,
                                                   std::uint32_t *count,
                                                   XrExtensionProperties *out) {
@@ -937,6 +1026,12 @@ XrResult m_xrEnumerateInstanceExtensionProperties(const char *, std::uint32_t ca
     XrExtensionProperties e{XR_TYPE_EXTENSION_PROPERTIES};
     std::strcpy(e.extensionName, "XR_KHR_D3D11_enable");
     e.extensionVersion = 9;
+    extensions.push_back(e);
+  }
+  if (mock_eye_gaze()) {
+    XrExtensionProperties e{XR_TYPE_EXTENSION_PROPERTIES};
+    std::strcpy(e.extensionName, "XR_EXT_eye_gaze_interaction");
+    e.extensionVersion = 2;
     extensions.push_back(e);
   }
   for (auto name : {"XR_KHR_vulkan_enable", "XR_KHR_vulkan_enable2", "XR_EXT_hand_tracking", "XR_EXT_local_floor",
@@ -952,6 +1047,12 @@ XrResult m_xrEnumerateInstanceExtensionProperties(const char *, std::uint32_t ca
     XrExtensionProperties e{XR_TYPE_EXTENSION_PROPERTIES};
     std::strcpy(e.extensionName, name);
     e.extensionVersion = 1;
+    extensions.push_back(e);
+  }
+  if (color_space()) {
+    XrExtensionProperties e{XR_TYPE_EXTENSION_PROPERTIES};
+    std::strcpy(e.extensionName, "XR_FB_color_space");
+    e.extensionVersion = 3;
     extensions.push_back(e);
   }
   if (space_warp()) {
@@ -1003,11 +1104,26 @@ XrResult m_xrEnumerateInstanceExtensionProperties(const char *, std::uint32_t ca
     e.extensionVersion = 1;
     extensions.push_back(e);
   }
+  if (const auto* profile = headset())
+    for (const auto name : profile->extensions) {
+      XrExtensionProperties e{XR_TYPE_EXTENSION_PROPERTIES};
+      std::memcpy(e.extensionName, name.data(), name.size());
+      e.extensionVersion = 1;
+      extensions.push_back(e);
+    }
   return enumerate(cap, count, out, extensions);
 }
 XrResult m_xrCreateInstance(const XrInstanceCreateInfo *info, XrInstance *out) {
   if (!info || !out || info->type != XR_TYPE_INSTANCE_CREATE_INFO || info->next)
     return XR_ERROR_VALIDATION_FAILURE;
+  if (unknown_headset()) {
+    std::cerr << "[mock-xr] unknown VENTURE_MOCK_HEADSET\n";
+    return XR_ERROR_INITIALIZATION_FAILED;
+  }
+  if (const auto* profile = headset(); profile && (XR_VERSION_MAJOR(info->applicationInfo.apiVersion) != 1 ||
+      XR_VERSION_MINOR(info->applicationInfo.apiVersion) > profile->api_minor))
+    return XR_ERROR_API_VERSION_UNSUPPORTED;
+  headset_refresh_rate = 0;
   input_attachment_usage = false;
   for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i)
     if (std::string_view(info->enabledExtensionNames[i]) == "XR_KHR_swapchain_usage_input_attachment_bit")
@@ -1081,6 +1197,9 @@ XrResult m_xrGetSystemProperties(XrInstance, XrSystemId id, XrSystemProperties *
       reinterpret_cast<XrSystemHandTrackingPropertiesEXT*>(node)->supportsHandTracking = XR_TRUE;
       hand_written = true;
     }
+    if (node->type == XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT)
+      reinterpret_cast<XrSystemEyeGazeInteractionPropertiesEXT*>(node)->supportsEyeGazeInteraction =
+          mock_eye_gaze() ? XR_TRUE : XR_FALSE;
     if (node->type == XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB)
       reinterpret_cast<XrSystemPassthroughPropertiesFB*>(node)->supportsPassthrough = passthrough("fb");
     if (node->type == XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES2_FB)
@@ -1270,10 +1389,12 @@ XrResult m_xrGetVulkanGraphicsDeviceKHR(XrInstance, XrSystemId, VkInstance v, Vk
   }
   return graphics_device(v, out);  // XR_KHR_vulkan_enable: application-created instances
 }
+const VkAllocationCallbacks *last_vulkan_allocator = nullptr;
 XrResult m_xrCreateVulkanDeviceKHR(XrInstance, const XrVulkanDeviceCreateInfoKHR *info,
                                    VkDevice *out, VkResult *result) {
   // XR_KHR_vulkan_enable2 requires using the supplied resolver. It can wrap
   // allocation callbacks and feature requests before the native driver call.
+  last_vulkan_allocator = info->vulkanAllocator;
   if (script.refuse_vulkan_devices) return XR_ERROR_HANDLE_INVALID;
   auto create = reinterpret_cast<PFN_vkCreateDevice>(
       info->pfnGetInstanceProcAddr(vulkan_instance, "vkCreateDevice"));
@@ -1329,14 +1450,18 @@ XrResult m_xrCreateSession(XrInstance, const XrSessionCreateInfo *info, XrSessio
   events = {XR_SESSION_STATE_IDLE, XR_SESSION_STATE_READY};
   return XR_SUCCESS;
 }
+std::atomic<bool> fault_next_destroy_session{false};
 XrResult m_xrDestroySession(XrSession s) {
   std::lock_guard lock(mutex);
   if (gated_end) ++destroys_during_end;
   if (s != session)
     return XR_ERROR_HANDLE_INVALID;
-  if (!chains.empty())
-    return XR_ERROR_CALL_ORDER_INVALID;
   capture_writer.drain();
+  // OpenXR: destroying a session destroys its child handles, swapchains included.
+  if (!chains.empty()) vulkan_content.finish();
+  for (auto& [handle, chain] : chains) destroy_images(chain);
+  chains.clear();
+  stats.live_swapchains = 0;
   vulkan_content.release();
   release_frame_fences();
   d3d11::unbind();
@@ -1482,6 +1607,7 @@ XrResult m_xrLocateSpace(XrSpace space, XrSpace base, XrTime time, XrSpaceLocati
     return XR_ERROR_HANDLE_INVALID;
   if (time <= 0)
     return XR_ERROR_TIME_INVALID;
+  located_time = time;
   const bool active = space_active(space) && space_active(base);
   out->locationFlags = active ? 15 : 0;
   out->pose = venture::xr::compose(venture::xr::inverse(world_pose(base)), world_pose(space));
@@ -1677,6 +1803,7 @@ XrResult m_xrEndFrame(XrSession, const XrFrameEndInfo *info) {
   }
   std::vector<XrSwapchainSubImage> submitted;
   std::vector<XrCompositionLayerQuad> quads;
+  std::vector<XrFovf> projection_fov;
   std::uint32_t passthrough_fb = 0, passthrough_htc_layers = 0;
   float htc_alpha = 0;
   for (std::uint32_t i = 0; i < info->layerCount; ++i) {
@@ -1722,8 +1849,10 @@ XrResult m_xrEndFrame(XrSession, const XrFrameEndInfo *info) {
             return invalid_layer(layer->type, "space-warp info");
           ++stats.space_warp;
         }
-      for (std::uint32_t eye = 0; eye < p.viewCount; ++eye)
+      for (std::uint32_t eye = 0; eye < p.viewCount; ++eye) {
         submitted.push_back(p.views[eye].subImage);
+        projection_fov.push_back(p.views[eye].fov);
+      }
       ++stats.projection;
       break;
     }
@@ -1804,6 +1933,7 @@ XrResult m_xrEndFrame(XrSession, const XrFrameEndInfo *info) {
   fence_frame();
   last_subimages = std::move(submitted);
   last_quads = std::move(quads);
+  last_projection_fov = std::move(projection_fov);
   stats.passthrough_fb = passthrough_fb;
   stats.passthrough_htc = passthrough_htc_layers;
   stats.passthrough_htc_alpha = htc_alpha;
@@ -1990,6 +2120,7 @@ XrResult m_xrDestroySwapchain(XrSwapchain h) {
   auto it = chains.find(h);
   if (it == chains.end())
     return XR_ERROR_HANDLE_INVALID;
+  ++stats.swapchain_destroys;
   capture_writer.drain();
   vulkan_content.finish();
   destroy_images(it->second);
@@ -2388,10 +2519,24 @@ XrResult get_action_state(XrSession s, const XrActionStateGetInfo* info, XrActio
   if (session_state != XR_SESSION_STATE_FOCUSED) out = {};
   return XR_SUCCESS;
 }
+// Whether `action` is bound to the eye gaze pose (XR_EXT_eye_gaze_interaction).
+bool gaze_action(XrAction action) {
+  if (!mock_eye_gaze()) return false;
+  for (const auto& [profile, list] : bindings) {
+    const auto name = path_names.find(profile);
+    if (name == path_names.end() || name->second != "/interaction_profiles/ext/eye_gaze_interaction") continue;
+    for (const auto& binding : list)
+      if (binding.action == action) return true;
+  }
+  return false;
+}
 XrPosef world_pose(XrSpace space) {
   const auto& s = spaces.at(space);
   XrPosef pose{{0, 0, 0, 1}, {0, 0, 0}};
-  if (s.action) {
+  if (s.action && gaze_action(s.action)) {
+    // The gaze from between the eyes, turned with the head.
+    pose = {venture::xr::multiply(script.head.orientation, mock_gaze_rotation(located_time)), script.head.position};
+  } else if (s.action) {
     auto it = action_states.find({s.action, s.hand});
     if (it != action_states.end() && it->second.source) {
       const auto& source = path_names.at(it->second.source);
@@ -2411,7 +2556,7 @@ XrPosef world_pose(XrSpace space) {
 bool space_active(XrSpace space) {
   const auto& s = spaces.at(space);
   if (!script.active) return false;
-  if (!s.action) return true;
+  if (!s.action || gaze_action(s.action)) return true;
   auto it = action_states.find({s.action, s.hand});
   return it != action_states.end() && it->second.active;
 }
@@ -2494,8 +2639,62 @@ XrResult m_xrGetDeviceSampleRateFB(XrSession s, const XrHapticActionInfo *info, 
   out->sampleRate = *rate;
   return XR_SUCCESS;
 }
+// A slow runtime's haptic call: the delay runs without the mock's lock (taken once
+// by the dispatch wrapper), so frames and other calls proceed meanwhile.
+void haptic_host_delay() {
+  if (gate_haptics) {
+    // Held once, by the dispatch wrapper; the wait releases it.
+    std::unique_lock lock(mutex, std::adopt_lock);
+    gated_haptics = true;
+    haptic_changed.notify_all();
+    haptic_changed.wait(lock, [] { return !gate_haptics; });
+    gated_haptics = false;
+    lock.release();
+  }
+  auto us = haptic_delay_override_us.load();
+  if (us < 0) {
+    const char* text = venture::environment::getenv("VENTURE_MOCK_HAPTIC_DELAY_MS");
+    us = text && *text ? std::int64_t(std::strtod(text, nullptr) * 1000) : 0;
+  }
+  if (us <= 0) return;
+  mutex.unlock();
+  std::this_thread::sleep_for(std::chrono::microseconds(us));
+  mutex.lock();
+}
+// The hands of the current profile `info` reaches through bindings to */output/haptic, where
+// the script has that controller active.
+std::vector<int> haptic_hands(const XrHapticActionInfo *info) {
+  std::vector<int> out;
+  if (!script.active) return out;
+  auto profile = paths.find(current_profile());
+  if (profile == paths.end()) return out;
+  bool counted[2]{};
+  for (const auto &binding : bindings[profile->second]) {
+    if (binding.action != info->action) continue;
+    const auto &name = path_names.at(binding.binding);
+    if (!name.ends_with("/output/haptic")) continue;
+    if (!name.starts_with("/user/hand/left/") && !name.starts_with("/user/hand/right/")) continue;
+    int hand = name.starts_with("/user/hand/left/") ? 0 : 1;
+    auto root = hand ? "/user/hand/right" : "/user/hand/left";
+    if (info->subactionPath && path_names.at(info->subactionPath) != root) continue;
+    if (!(hand ? script.right.active : script.left.active) || counted[hand]) continue;
+    counted[hand] = true;
+    out.push_back(hand);
+  }
+  return out;
+}
+void record_haptic(int hand, float amplitude, std::int64_t duration, std::uint32_t samples = 0, float rate = 0,
+                   bool append = false) {
+  ++stats.haptic_pulses;
+  ++haptic_per_hand[hand];
+  const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  haptic_log.push_back({std::uint64_t(now), std::uint32_t(hand), amplitude, duration, samples, rate, append ? 1u : 0u});
+  if (haptic_log.size() > 65536) haptic_log.pop_front();
+}
 XrResult m_xrApplyHapticFeedback(XrSession s, const XrHapticActionInfo *info,
                                  const XrHapticBaseHeader *header) {
+  haptic_host_delay();
   if (!info || info->type != XR_TYPE_HAPTIC_ACTION_INFO || info->next)
     return XR_ERROR_VALIDATION_FAILURE;
   if (s != session || !actions.contains(info->action))
@@ -2508,6 +2707,22 @@ XrResult m_xrApplyHapticFeedback(XrSession s, const XrHapticActionInfo *info,
     return XR_ERROR_ACTION_TYPE_MISMATCH;
   if (!attached_sets.contains(action_parents.at(info->action))) return XR_ERROR_ACTIONSET_NOT_ATTACHED;
   if (session_state != XR_SESSION_STATE_FOCUSED) return XR_SESSION_NOT_FOCUSED;
+  // With a positive VENTURE_MOCK_PCM_RATE the mock plays PCM buffers itself (XR_FB_haptic_pcm).
+  if (header && header->type == XR_TYPE_HAPTIC_PCM_VIBRATION_FB && pcm_rate() && *pcm_rate() > 0) {
+    auto &p = *reinterpret_cast<const XrHapticPcmVibrationFB *>(header);
+    if (p.next || !p.samplesConsumed || !p.buffer || !p.bufferSize || !(p.sampleRate > 0)) return XR_ERROR_VALIDATION_FAILURE;
+    float peak = 0;
+    for (std::uint32_t i = 0; i < p.bufferSize; ++i) {
+      if (!std::isfinite(p.buffer[i]) || p.buffer[i] < -1 || p.buffer[i] > 1) return XR_ERROR_VALIDATION_FAILURE;
+      peak = std::max(peak, std::abs(p.buffer[i]));
+    }
+    const auto count = std::min<std::uint32_t>(p.bufferSize, XR_MAX_HAPTIC_PCM_BUFFER_SIZE_FB);
+    *p.samplesConsumed = count;
+    for (auto hand : haptic_hands(info))
+      record_haptic(hand, peak, std::int64_t(double(count) * 1e9 / p.sampleRate), count, p.sampleRate, p.append != XR_FALSE);
+    haptic_changed.notify_all();
+    return XR_SUCCESS;
+  }
   if (!header || header->type != XR_TYPE_HAPTIC_VIBRATION || header->next)
     return XR_ERROR_VALIDATION_FAILURE;
   auto &v = *reinterpret_cast<const XrHapticVibration *>(header);
@@ -2517,29 +2732,13 @@ XrResult m_xrApplyHapticFeedback(XrSession s, const XrHapticActionInfo *info,
       !std::isfinite(v.frequency) || v.frequency < 0 ||
       (v.duration < 0 && v.duration != XR_MIN_HAPTIC_DURATION))
     return XR_ERROR_VALIDATION_FAILURE;
-  if (v.amplitude > 0 && v.duration != 0 && script.active) {
-    auto profile = paths.find(current_profile());
-    if (profile != paths.end()) {
-      bool counted[2]{};
-      for (const auto &binding : bindings[profile->second]) {
-        if (binding.action != info->action) continue;
-        const auto &name = path_names.at(binding.binding);
-        if (!name.ends_with("/output/haptic")) continue;
-        if (!name.starts_with("/user/hand/left/") && !name.starts_with("/user/hand/right/")) continue;
-        int hand = name.starts_with("/user/hand/left/") ? 0 : 1;
-        auto root = hand ? "/user/hand/right" : "/user/hand/left";
-        if (info->subactionPath && path_names.at(info->subactionPath) != root) continue;
-        if (!(hand ? script.right.active : script.left.active) || counted[hand]) continue;
-        counted[hand] = true;
-        ++stats.haptic_pulses;
-        ++haptic_per_hand[hand];
-      }
-    }
-  }
+  if (v.amplitude > 0 && v.duration != 0)
+    for (auto hand : haptic_hands(info)) record_haptic(hand, v.amplitude, v.duration);
   haptic_changed.notify_all();
   return XR_SUCCESS;
 }
 XrResult m_xrStopHapticFeedback(XrSession s, const XrHapticActionInfo *info) {
+  haptic_host_delay();
   if (!info || info->type != XR_TYPE_HAPTIC_ACTION_INFO || info->next)
     return XR_ERROR_VALIDATION_FAILURE;
   if (s != session || !actions.contains(info->action))
@@ -2553,6 +2752,7 @@ XrResult m_xrStopHapticFeedback(XrSession s, const XrHapticActionInfo *info) {
   if (!attached_sets.contains(action_parents.at(info->action))) return XR_ERROR_ACTIONSET_NOT_ATTACHED;
   if (session_state != XR_SESSION_STATE_FOCUSED) return XR_SESSION_NOT_FOCUSED;
   ++stats.haptic_stops;
+  haptic_changed.notify_all();
   return XR_SUCCESS;
 }
 XrResult m_xrCreateHandTrackerEXT(XrSession, const XrHandTrackerCreateInfoEXT *info,
@@ -2646,6 +2846,15 @@ XrResult XRAPI_CALL d3d11_requirements(XrInstance instance, XrSystemId system, v
   return d3d11::requirements(instance, system, out);
 }
 #include "dispatch.inc"
+// The Oculus PC runtime called through a null pointer in xrDestroySession after its menu quit a
+// game. The fault comes before the dispatch lock: nothing unwinds a lock the fault skips past.
+XrResult XRAPI_CALL faulting_destroy_session(XrSession session) {
+  if (fault_next_destroy_session.exchange(false)) {
+    static void (*volatile null_call)() = nullptr;
+    null_call();
+  }
+  return dispatch_xrDestroySession(session);
+}
 XrResult m_xrGetInstanceProcAddr(XrInstance, const char *name, PFN_xrVoidFunction *out) {
   if (!out || !name)
     return XR_ERROR_VALIDATION_FAILURE;
@@ -2672,6 +2881,20 @@ XrResult m_xrGetInstanceProcAddr(XrInstance, const char *name, PFN_xrVoidFunctio
   for (const auto &entry : dispatch)
     if (std::strcmp(name, entry.name) == 0)
       *out = entry.function;
+  if (std::strcmp(name, "xrDestroySession") == 0)
+    *out = reinterpret_cast<PFN_xrVoidFunction>(&faulting_destroy_session);
+  if (color_space() && std::strcmp(name, "xrEnumerateColorSpacesFB") == 0)
+    *out = reinterpret_cast<PFN_xrVoidFunction>(&enumerate_color_spaces);
+  if (color_space() && std::strcmp(name, "xrSetColorSpaceFB") == 0)
+    *out = reinterpret_cast<PFN_xrVoidFunction>(&set_color_space);
+  if (const auto* profile = headset(); profile && !profile->refresh_rates.empty()) {
+    if (std::strcmp(name, "xrEnumerateDisplayRefreshRatesFB") == 0)
+      *out = reinterpret_cast<PFN_xrVoidFunction>(&headset_enumerate_refresh_rates);
+    if (std::strcmp(name, "xrGetDisplayRefreshRateFB") == 0)
+      *out = reinterpret_cast<PFN_xrVoidFunction>(&headset_get_refresh_rate);
+    if (std::strcmp(name, "xrRequestDisplayRefreshRateFB") == 0)
+      *out = reinterpret_cast<PFN_xrVoidFunction>(&headset_request_refresh_rate);
+  }
   return *out ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 } // namespace mock
@@ -2682,15 +2905,34 @@ extern "C" VENTURE_MOCK_EXPORT XrResult XRAPI_CALL xrNegotiateLoaderRuntimeInter
       request->structSize != sizeof(XrNegotiateRuntimeRequest))
     return XR_ERROR_INITIALIZATION_FAILED;
   request->runtimeInterfaceVersion = 1;
-  request->runtimeApiVersion = XR_MAKE_VERSION(1, 0, 0);
+  const auto* profile = mock::headset();
+  request->runtimeApiVersion = XR_MAKE_VERSION(1, profile ? profile->api_minor : 0, 0);
   request->getInstanceProcAddr = &mock::m_xrGetInstanceProcAddr;
   return XR_SUCCESS;
 }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrRefreshEnvironment() { venture::environment::refresh(); }
+extern "C" VENTURE_MOCK_EXPORT const void *ventureMockXrLastVulkanAllocator() { return mock::last_vulkan_allocator; }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetProfile(const char *profile) {
   std::lock_guard lock(mock::mutex);
   mock::profile_override = profile ? profile : "";
   mock::profile_changed = true;
+}
+extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrSuggestedBindings(const char *profile, char *out,
+                                                                          std::uint32_t capacity) {
+  std::lock_guard lock(mock::mutex);
+  std::string text;
+  for (const auto &[path, bindings] : mock::bindings) {
+    const auto name = mock::path_names.find(path);
+    if (name == mock::path_names.end() || name->second != profile) continue;
+    for (const auto &binding : bindings)
+      if (const auto it = mock::path_names.find(binding.binding); it != mock::path_names.end()) text += it->second + '\n';
+  }
+  if (out && capacity) {
+    const auto size = std::min<std::size_t>(text.size(), capacity - 1);
+    std::memcpy(out, text.data(), size);
+    out[size] = 0;
+  }
+  return static_cast<std::uint32_t>(text.size() + 1);
 }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetScript(const MockXrScript *s) {
   std::lock_guard lock(mock::mutex);
@@ -2701,6 +2943,15 @@ extern "C" VENTURE_MOCK_EXPORT void ventureMockXrRestartSession() {
   std::lock_guard lock(mock::mutex);
   mock::restart_pending = true;
   mock::events.push_back(XR_SESSION_STATE_STOPPING);
+}
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrEndSession() {
+  std::lock_guard lock(mock::mutex);
+  if (!mock::exit_pending && mock::session_state != XR_SESSION_STATE_STOPPING)
+    mock::events.push_back(XR_SESSION_STATE_STOPPING);
+  mock::exit_pending = true;
+}
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrFaultNextDestroySession() {
+  mock::fault_next_destroy_session = true;
 }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrLoseSession() {
   std::lock_guard lock(mock::mutex);
@@ -2735,6 +2986,13 @@ extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrLastSubImages(XrSwapch
     out[i] = mock::last_subimages[i];
   return count;
 }
+extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrLastProjectionFov(XrFovf *out, std::uint32_t capacity) {
+  std::lock_guard lock(mock::mutex);
+  const auto count = static_cast<std::uint32_t>(mock::last_projection_fov.size());
+  for (std::uint32_t i = 0; out && i < count && i < capacity; ++i)
+    out[i] = mock::last_projection_fov[i];
+  return count;
+}
 extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrLastQuads(XrCompositionLayerQuad *out,
                                                          std::uint32_t capacity) {
   std::lock_guard lock(mock::mutex);
@@ -2754,6 +3012,35 @@ extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitHaptics(std::uint32_t coun
   std::unique_lock lock(mock::mutex);
   return mock::haptic_changed.wait_for(lock, std::chrono::milliseconds(milliseconds),
                                        [&] { return mock::stats.haptic_pulses >= count; });
+}
+extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitHapticStops(std::uint32_t count,
+                                                        std::uint32_t milliseconds) {
+  std::unique_lock lock(mock::mutex);
+  return mock::haptic_changed.wait_for(lock, std::chrono::milliseconds(milliseconds),
+                                       [&] { return mock::stats.haptic_stops >= count; });
+}
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetHapticDelay(std::int64_t microseconds) {
+  mock::haptic_delay_override_us = microseconds;
+}
+extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrHapticLog(MockXrHapticRecord *out, std::uint32_t capacity) {
+  std::lock_guard lock(mock::mutex);
+  const auto count = static_cast<std::uint32_t>(mock::haptic_log.size());
+  for (std::uint32_t i = 0; out && i < count && i < capacity; ++i) out[i] = mock::haptic_log[i];
+  return count;
+}
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrClearHapticLog() {
+  std::lock_guard lock(mock::mutex);
+  mock::haptic_log.clear();
+}
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrGateHaptics(bool hold) {
+  std::lock_guard lock(mock::mutex);
+  mock::gate_haptics = hold;
+  mock::haptic_changed.notify_all();
+}
+extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitGatedHaptic(std::uint32_t milliseconds) {
+  std::unique_lock lock(mock::mutex);
+  return mock::haptic_changed.wait_for(lock, std::chrono::milliseconds(milliseconds),
+                                       [] { return mock::gated_haptics; });
 }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrGateEnd(bool hold) {
   std::lock_guard lock(mock::mutex);

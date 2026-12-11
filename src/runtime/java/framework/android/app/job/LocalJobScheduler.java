@@ -186,7 +186,8 @@ final class LocalJobScheduler extends JobScheduler {
     entry.service = null;
     if (entry.bound) {
       entry.bound = false;
-      context.unbindService(entry);
+      // Process shutdown already detached every connection; a cancel queued behind it finds none.
+      try { context.unbindService(entry); } catch (IllegalArgumentException alreadyUnbound) {}
     }
   }
 }

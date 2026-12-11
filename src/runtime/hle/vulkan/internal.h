@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <array>
 #include <stdexcept>
@@ -181,6 +182,9 @@ PFN_vkVoidFunction raw_physical_proc(VkPhysicalDevice physical, const char* name
 VkDevice command_device(VkCommandBuffer command);
 VkCommandPool command_pool(VkCommandBuffer command);
 VkPhysicalDevice device_physical(VkDevice device);
+// Runs `use` while a device of `physical` is alive (and none can be destroyed);
+// false, without running it, when none is.
+bool with_live_physical(VkPhysicalDevice physical, const std::function<void()>& use);
 bool device_density_maps_enabled(VkDevice device);
 // Quest devices always have VK_EXT_fragment_density_map. On a host without it the
 // guest is offered it anyway (VENTURE_VULKAN_QUEST_DENSITY_MAPS=0 opts out); its
@@ -190,6 +194,8 @@ inline constexpr VkExtent2D emulated_density_texel_min{8, 8}, emulated_density_t
 std::uint32_t device_api_version(VkDevice device);
 VkInstance device_instance(VkDevice device);
 bool command_supports_compute(VkCommandBuffer command);
+// The queue flags of the family of the command buffer's pool (0: unknown).
+VkQueueFlags command_queue_flags(VkCommandBuffer command);
 // Vertex bindings a guest graphics command buffer starts with bound to VK_NULL_HANDLE
 // (nullDescriptor), so a binding the guest never binds reads zero as on Quest; 0 when
 // the device lacks nullDescriptor or the buffer's pool has no graphics.
@@ -198,7 +204,7 @@ std::uint32_t command_null_vertex_bindings(VkCommandBuffer command);
 // The pass-through layers between the guest's dispatch and the host, top first.
 // A layer forwards a command it intercepts to the next layer below it that also
 // intercepts it, else to the host, so every layer sees every call it hooks.
-enum class Layer { dispatch, breadcrumbs, render_check, render_area, multiview, hardware_buffer, sync_fd, external, wsi, shader, bound_sets, texture, pipeline, deferred_free, descriptor_fill };
+enum class Layer { dispatch, breadcrumbs, render_check, render_area, multiview, hardware_buffer, sync_fd, external, wsi, shader, bound_sets, texture, pipeline, deferred_free, descriptor_fill, multiview_resolve, foveation };
 // Whether the device has nullDescriptor enabled (VENTURE_VULKAN_NULL_DESCRIPTORS).
 bool device_null_descriptor(VkDevice device);
 // New descriptor sets start with null descriptors (descriptor_fill.cpp).
@@ -358,6 +364,22 @@ std::filesystem::path subpass_input_probe_file(const std::filesystem::path& dire
 SubpassInputProbe cached_subpass_input_probe(const std::filesystem::path& file);
 // Stores a conclusive result (unavailable is not stored). Never throws.
 void cache_subpass_input_probe(const std::filesystem::path& file, SubpassInputProbe result);
+// Whether a single-layer shading-rate view in a two-view pass gives view 1 the
+// rates of the view's next layer, as a render on the device shows
+// (rate_layer_probe.cpp): next_layer on a GPU that reads rate images layered
+// though it reports no layered rate attachments, same_layer as the
+// specification has it.
+enum class RateLayerProbe { next_layer, same_layer, unavailable };
+// Renders the two-view pass with `texel`-pixel rate texels on a graphics queue
+// the device was created with, before anything else submits to it. Never
+// throws: unavailable on any failure.
+RateLayerProbe probe_rate_layers(VkPhysicalDevice physical, VkDevice device,
+                                 std::span<const VkDeviceQueueCreateInfo> queues, std::uint32_t texel,
+                                 double* milliseconds = nullptr);
+std::filesystem::path rate_layer_probe_file(const std::filesystem::path& directory, std::uint32_t vendor_id,
+                                            std::uint32_t device_id, std::uint32_t driver_version);
+RateLayerProbe cached_rate_layer_probe(const std::filesystem::path& file);
+void cache_rate_layer_probe(const std::filesystem::path& file, RateLayerProbe result);
 // Subpass inputs read as sampled images (input_attachments.cpp): on when the
 // probe shows a multiview subpass input reading another view's layer (AMD's
 // and Intel's Windows drivers read the first view's), or, when the probe
@@ -378,6 +400,17 @@ VkDescriptorType sampled_input_type(VkDescriptorType type);
 // The module with its subpass inputs read as sampled 2D array layers at
 // ViewIndex; empty when it has none or cannot be rewritten.
 std::vector<std::uint32_t> sample_subpass_inputs(std::span<const std::uint32_t> code);
+// The module with each multisampled subpass input (subpassInputMS) whose input
+// attachment index is set in `single_sampled` read as single-sampled: its image
+// type loses MS and its subpassLoad its Sample operand. Empty when no such input
+// can be changed. A one-sample attachment read through an MS type is invalid
+// (VUID-RuntimeSpirv-samples-08726 once read as a sampled image).
+std::vector<std::uint32_t> single_sample_subpass_inputs(std::span<const std::uint32_t> code,
+                                                        std::uint32_t single_sampled);
+// The input attachments of a render pass's subpass that have one sample, as a
+// mask of input attachment indices below 32 (render_area.cpp); 0 when none or
+// the render pass is unknown.
+std::uint32_t single_sampled_subpass_inputs(VkRenderPass pass, std::uint32_t subpass);
 // The one-layer 2D array view standing in for a 2D view written to an input
 // attachment descriptor (render_area.cpp), else the view itself.
 VkImageView sampled_input_view(VkImageView view);
@@ -389,6 +422,36 @@ std::vector<VkSubpassDependency2> missing_subpass_dependencies(const VkRenderPas
 // Preserve constant per-view shader values across rasterizer interpolation.
 PFN_vkVoidFunction multiview_proc(std::string_view name);
 void release_render_commands(VkCommandBuffer command);
+// Images whose current layout Venture needs where it records its own work
+// after the guest's on a queue (VrApi eye images; tracked_layouts.cpp). The
+// guest's layout transitions (barriers, render pass final layouts) are noted per
+// command buffer as recorded and take effect when a submission is accepted.
+void track_layouts(VkImage image, std::uint32_t mips, std::uint32_t layers, VkImageLayout layout);
+void untrack_layouts(VkImage image);
+bool layouts_tracked(VkImage image);
+void note_layout(VkCommandBuffer command, VkImage image, const VkImageSubresourceRange& range, VkImageLayout layout);
+void note_layouts(VkCommandBuffer command, std::uint32_t count, const VkImageMemoryBarrier* barriers);
+void note_layouts(VkCommandBuffer command, const VkDependencyInfo* info);
+void note_executed_layouts(VkCommandBuffer primary, std::uint32_t count, const VkCommandBuffer* secondaries);
+void forget_command_layouts(VkCommandBuffer command);
+void submitted_layouts(std::uint32_t count, const VkSubmitInfo* submits);
+void submitted_layouts(std::uint32_t count, const VkSubmitInfo2* submits);
+// The game's own vkQueueSubmit call (before any deferral): checks watched
+// zero-copy images against their ImageOwnership.
+void guest_submitting_layouts(std::uint32_t count, const VkSubmitInfo* submits);
+void guest_submitting_layouts(std::uint32_t count, const VkSubmitInfo2* submits);
+// Per subresource, mip-major ([mip * layers + layer]); empty if untracked.
+std::vector<VkImageLayout> tracked_layouts(VkImage image);
+// A tracked image that alternates between the game and an XR runtime (OpenXR
+// zero-copy eye images). `guest` is false while the XR runtime has it; a
+// submission that changes its layout or ends a render pass on it then sets
+// `violated` and records the layout. untrack_layouts also unwatches.
+struct ImageOwnership {
+  std::atomic<bool> guest{false};
+  std::atomic<bool> violated{false};
+  std::atomic<int> violation_layout{0};
+};
+void watch_ownership(VkImage image, std::shared_ptr<ImageOwnership> owner);
 // Attachment images created outside the guest's vkCreateImage (XR eye images).
 void note_image(VkImage image, const VkImageCreateInfo& info);
 void forget_image(VkImage image);
@@ -414,6 +477,9 @@ void trim_texture_pool(VkDevice device, VkCommandPool pool);
 void texture_extensions(VkPhysicalDevice physical, std::vector<VkExtensionProperties>& extensions);
 void guest_texture_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures& features);
 VkResult host_texture_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures& requested);
+// The anisotropy Venture gives the game's samplers on this GPU, or 0 for the
+// game's own (gfx/anisotropy.h); host_texture_features enables samplerAnisotropy for it.
+float guest_anisotropy(VkPhysicalDevice physical);
 // VK_EXT_texture_compression_astc_hdr, reported like a Quest's Adreno and decoded
 // to FP16 where the host lacks it; host_astc_hdr clears the guest's request.
 bool guest_astc_hdr(VkPhysicalDevice physical);
@@ -422,6 +488,9 @@ void host_astc_hdr_features(VkPhysicalDevice physical, const void* chain);
 // Tests: decode compressed formats even where the host samples them natively
 // (SwiftShader has ASTC and ETC2), so suites exercise the emulated path.
 void force_texture_emulation(bool forced);
+// Tests: the host is taken to refuse every LINEAR image of a compressed format it
+// samples (SwiftShader accepts them; most GPUs do not), so those images are decoded.
+void force_linear_compressed_refusal(bool forced);
 // Tests: 1 stores every eligible decoded texture as BC7, 0 never, 2 by GPU memory threshold, -1 as configured.
 void force_texture_compression(int mode);
 // Install an idle test queue only when the host has no private texture queue.

@@ -1,11 +1,14 @@
-// Display settings: resolution and frame rate overrides, the desktop mirror and
-// the game's audio on the PC, for every game (Settings > Display) and per game
-// (a game's Settings tab), and a game's own texture compression over the global
-// one (Settings > Runtime). The launcher passes the effective choice to the
-// runtime as VENTURE_RESOLUTION, VENTURE_FRAME_RATE, VENTURE_MIRROR and
-// VENTURE_MIRROR_EYE (src/runtime/xr/display_override.h), VENTURE_EYE_SCALE
-// (src/runtime/xr/eye_scale.h), VENTURE_PC_AUDIO
-// (src/runtime/audio/output_mirror.h) and VENTURE_TEXTURE_COMPRESSION(_THRESHOLD)
+// Display settings: resolution and frame rate overrides, the desktop mirror,
+// the game's audio on the PC, foveated rendering and the performance overlay,
+// for every game (Settings > Display) and per game (a game's Settings tab), and
+// a game's own texture compression over the global one (Settings > Runtime).
+// The launcher passes the effective choice to the runtime as
+// VENTURE_RESOLUTION, VENTURE_FRAME_RATE, VENTURE_MIRROR and VENTURE_MIRROR_EYE
+// (src/runtime/xr/display_override.h), VENTURE_EYE_SCALE
+// (src/runtime/xr/eye_scale.h), VENTURE_ANISOTROPY (src/runtime/gfx/anisotropy.h),
+// VENTURE_FOVEATION (src/runtime/gfx/foveation.h), VENTURE_PC_AUDIO
+// (src/runtime/audio/output_mirror.h), VENTURE_STATS_OVERLAY
+// (src/runtime/xr/stats_overlay.h) and VENTURE_TEXTURE_COMPRESSION(_THRESHOLD)
 // (src/runtime/hle/vulkan/texture.cpp).
 #pragma once
 #include "common/json.h"
@@ -71,17 +74,45 @@ struct DisplaySettings {
   int custom_rate = 90;  // for "custom"
   // The desktop mirror window: "cropped" (the left eye filling the window, as
   // native PC VR games show it), "full" (the whole left eye) or "off"; ""
-  // follows the global setting.
-  std::string mirror = "cropped";
+  // follows the global setting. The global default "auto" is "cropped", or
+  // "off" on a standalone headset (common/standalone.h), which has no monitor
+  // to show it on.
+  std::string mirror = "auto";
   // The eye the mirror shows: "left" or "right"; "" follows the global setting.
   std::string mirror_eye = "left";
+  // The mirror opens fullscreen: "on" or "off"; "" follows the global setting.
+  std::string mirror_fullscreen = "off";
   // The game's audio also on the PC's own output (the system default) while it
   // plays on the headset: "on" or "off"; "" follows the global setting.
   std::string pc_audio = "off";
+  // The microphone games record from (global only): "default" for the system
+  // default input, "headset" for the one the XR runtime names, or an input
+  // device's name.
+  std::string microphone = "default";
   // Match game resolution: "auto" asks a game that multiplies the eye size it
   // is told for less, so it renders at the resolution above; "off" tells every
   // game that resolution. "" follows the global setting.
   std::string match_resolution = "auto";
+  // Anisotropic filtering of the game's textures (runtime gfx/anisotropy.h):
+  // "off" (the game's own) or a level "2", "4", "8" or "16" (the default on a
+  // PC; a standalone headset defaults to "off", automatic_anisotropy); ""
+  // follows the global setting.
+  std::string anisotropy = "16";
+  // Foveated rendering (runtime gfx/foveation.h): "dynamic" (eye-tracked on a
+  // headset with eye tracking, else off), "fixed" or "off"; "" follows the
+  // global setting.
+  std::string foveation = "dynamic";
+  // How strongly each mode foveates (runtime gfx/foveation.h Level): "low",
+  // "medium" or "high", kept for Fixed and Dynamic apart; "" follows the
+  // global setting. Dynamic's pattern follows the gaze, so it defaults to
+  // High (Meta's eye-tracked level); Fixed's sits around the lens centre,
+  // which the eye moves across, so Medium. Dynamic without a known gaze uses
+  // the fixed pattern, at Fixed's strength.
+  std::string foveation_fixed_level = "medium";
+  std::string foveation_dynamic_level = "high";
+  // The in-headset performance overlay (frame rates and times, the game's CPU,
+  // GPU and memory use): "on" or "off"; "" follows the global setting.
+  std::string overlay = "off";
   // A game's decoded textures stored as BC7: a texture_compression_modes id;
   // "" follows the global setting, which Settings::texture_compression keeps
   // (empty here in the global settings).
@@ -109,12 +140,32 @@ std::string resolution_environment(const DisplaySettings &d);
 std::string frame_rate_environment(const DisplaySettings &d);
 // VENTURE_MIRROR for effective settings.
 std::string mirror_environment(const DisplaySettings &d);
+// What "auto" means on this machine: "off" on a standalone headset, else "cropped".
+std::string automatic_mirror();
 // VENTURE_MIRROR_EYE for effective settings.
 std::string mirror_eye_environment(const DisplaySettings &d);
+// VENTURE_MIRROR_FULLSCREEN for effective settings: "on" or "off".
+std::string mirror_fullscreen_environment(const DisplaySettings &d);
 // VENTURE_PC_AUDIO for effective settings: "on" or "off".
 std::string pc_audio_environment(const DisplaySettings &d);
+// VENTURE_MICROPHONE for effective settings: "default", "headset" or a device name.
+std::string microphone_environment(const DisplaySettings &d);
 // VENTURE_EYE_SCALE for effective settings: "auto" or "off".
 std::string eye_scale_environment(const DisplaySettings &d);
+// VENTURE_ANISOTROPY for effective settings: "off", "2", "4", "8" or "16".
+std::string anisotropy_environment(const DisplaySettings &d);
+std::string automatic_anisotropy();
+// True for the values above.
+bool valid_anisotropy(std::string_view value);
+// VENTURE_FOVEATION for effective settings: "dynamic", "fixed" or "off".
+std::string foveation_environment(const DisplaySettings &d);
+// VENTURE_FOVEATION_FIXED_LEVEL and VENTURE_FOVEATION_DYNAMIC_LEVEL for
+// effective settings: "low", "medium" or "high".
+std::string foveation_fixed_level_environment(const DisplaySettings &d);
+std::string foveation_dynamic_level_environment(const DisplaySettings &d);
+bool valid_foveation_level(std::string_view value);
+// VENTURE_STATS_OVERLAY for effective settings: "on" or "off".
+std::string overlay_environment(const DisplaySettings &d);
 // VENTURE_TEXTURE_COMPRESSION for a game, its own choice over the global one
 // (Settings::texture_compression and _threshold): "always", "auto" or "never",
 // and for "auto" its VENTURE_TEXTURE_COMPRESSION_THRESHOLD percent (0 otherwise).

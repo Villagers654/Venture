@@ -1,4 +1,5 @@
 #include "hle/openxr/controller_layer.h"
+#include "common/environment.h"
 #include "common/log.h"
 #include "core/wait.h"
 #include "core/xr_call_trace.h"
@@ -8,6 +9,7 @@
 #include "xr/haptic_output.h"
 #include "xr/haptic_sequence.h"
 #include "xr/menu_chord.h"
+#include "xr/system_keyboard.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +17,9 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace venture::hle::openxr::controls {
 namespace {
@@ -26,6 +31,11 @@ enum Input : std::uint8_t {
   grip_pose, aim_pose, palm_pose, trigger, trigger_press, trigger_touch, squeeze, squeeze_press,
   stick, stick_click, stick_touch, primary, primary_touch, secondary, secondary_touch, menu,
   thumbrest_touch, haptic, unbound_pose,
+  // The player's buttons for the stick's directions, merged into the stick (push_stick).
+  stick_up, stick_down, stick_left, stick_right,
+  // A pad and its press, read where the host has no XR_EXT_dpad_binding: Venture
+  // splits it into the halves the player's controls use (split_pads).
+  pad, pad_press,
   // Touch Pro and Touch Plus sensors: bound on the host only where the host
   // controller has them, and only for a game that binds them.
   pro_thumbrest_force, pro_stylus_force, pro_trigger_curl, pro_trigger_slide, pro_thumb_proximity,
@@ -35,7 +45,8 @@ enum Input : std::uint8_t {
 // How an input reaches the host. translated: touch_bindings (the player's
 // controls); profile: the same path, only on that host profile; palm: the
 // host's palm pose (XR_KHR_maintenance1 grip_surface, else XR_EXT_palm_pose).
-enum class Host : std::uint8_t { translated, pro, plus, proximity, palm, none };
+// pad: the pads controls::pads lists, without XR_EXT_dpad_binding.
+enum class Host : std::uint8_t { translated, pro, plus, proximity, palm, pad, none };
 struct Fixed {
   const char* name;
   const char* label;
@@ -67,6 +78,12 @@ constexpr Fixed kInputs[input_count]{
     {"thumbrest_touch", "Thumb rest touch", kBool, "/input/thumbrest/touch", "/input/thumbrest/touch"},
     {"haptic", "Vibration", kVibration, "/output/haptic", "/output/haptic"},
     {"unbound_pose", "Unbound pose", kPose, "", "", Host::none},
+    {"thumbstick_up", "Thumbstick up", kBool, "/input/thumbstick/dpad_up", "/input/thumbstick/dpad_up"},
+    {"thumbstick_down", "Thumbstick down", kBool, "/input/thumbstick/dpad_down", "/input/thumbstick/dpad_down"},
+    {"thumbstick_left", "Thumbstick left", kBool, "/input/thumbstick/dpad_left", "/input/thumbstick/dpad_left"},
+    {"thumbstick_right", "Thumbstick right", kBool, "/input/thumbstick/dpad_right", "/input/thumbstick/dpad_right"},
+    {"trackpad", "Trackpad", kVector, "/input/trackpad", "/input/trackpad", Host::pad},
+    {"trackpad_press", "Trackpad press", kBool, "/input/trackpad/click", "/input/trackpad/click", Host::pad},
     {"pro_thumbrest_force", "Thumb rest force (Touch Pro)", kFloat, "/input/thumbrest/force", "/input/thumbrest/force", Host::pro},
     {"pro_stylus_force", "Stylus force (Touch Pro)", kFloat, "/input/stylus_fb/force", "/input/stylus_fb/force", Host::pro},
     {"pro_trigger_curl", "Trigger curl (Touch Pro)", kFloat, "/input/trigger/curl_fb", "/input/trigger/curl_fb", Host::pro},
@@ -87,16 +104,25 @@ constexpr std::string_view kPro = "/interaction_profiles/facebook/touch_controll
 constexpr std::string_view kSimple = "/interaction_profiles/khr/simple_controller";
 constexpr const char* kHandRoots[2]{"/user/hand/left", "/user/hand/right"};
 
+// The Touch controller the player chose for the game (VENTURE_CONTROLLER), or
+// empty for a Quest 3's Touch Plus.
+std::string_view chosen_controller() {
+  static const std::string_view chosen = [] {
+    const char* name = venture::environment::getenv("VENTURE_CONTROLLER");
+    const std::string_view n = name ? name : "";
+    return n == "touch" ? kTouch : n == "touch_pro" ? kPro : n == "touch_plus" ? kPlus : std::string_view{};
+  }();
+  return chosen;
+}
 // The order a Quest 3 answers in for its Touch Plus controllers: Touch Plus where
 // the game binds it, else Touch, which every Touch controller also answers to;
 // Pro, which a Quest 3's controllers never report, and the simple controller
-// last. -1: not a Quest controller profile.
+// last. The player's chosen controller goes first. -1: not a Quest controller profile.
 int quest_rank(std::string_view profile) {
-  if (profile == kPlus) return 0;
-  if (profile == kTouch) return 1;
-  if (profile == kPro) return 2;
-  if (profile == kSimple) return 3;
-  return -1;
+  const int rank = profile == kPlus ? 0 : profile == kTouch ? 1 : profile == kPro ? 2 : profile == kSimple ? 3 : -1;
+  const auto chosen = chosen_controller();
+  if (rank < 0 || chosen.empty()) return rank;
+  return profile == chosen ? 0 : rank + 1;
 }
 
 // ---- Guest objects ------------------------------------------------------------
@@ -115,30 +141,47 @@ struct GuestSet {
   XrActionSet host{};  // the game's own set on the host, where one of its actions needs it
   std::vector<XrAction> actions;
 };
+struct Value {
+  bool active = false, changed = false;
+  float value = 0;
+  XrVector2f vector{};
+  XrTime time = 0;
+};
+// The guest sets the game made active this sync: hands (bit per hand) and priority.
+struct ActiveSet {
+  unsigned hands = 0;
+  std::uint32_t priority = 0;
+};
+struct ActiveEntry {
+  XrActionSet set{};
+  ActiveSet state{};
+};
 struct GuestAction {
   XrActionSet set{};
   XrActionType type{};
   std::string name, localized;
   std::vector<XrPath> subactions;
+  std::vector<Value> values;  // [0] = XR_NULL_PATH, [1 + i] = subactions[i]
   XrAction host{};  // the game's own action on the host (a profile Venture does not translate)
+  std::size_t value_index(XrPath subaction) const noexcept {
+    if (!subaction) return 0;
+    for (std::size_t i = 0; i < subactions.size(); ++i)
+      if (subactions[i] == subaction) return i + 1;
+    return static_cast<std::size_t>(-1);
+  }
+  void reset_values() { values.assign(1 + subactions.size(), Value{}); }
 };
 // The game's bindings on one host controller profile.
 struct Plan {
   XrPath reported{};          // the profile the game is told is current there
-  std::set<XrAction> covered;  // read from the game's own host action (its own bindings for this profile)
-  std::map<XrAction, std::vector<Source>> sources;
+  std::unordered_set<XrAction> covered;  // read from the game's own host action (its own bindings for this profile)
+  std::unordered_map<XrAction, std::vector<Source>> sources;
 };
 struct InputState {
   bool active = false;
   float value = 0;
   XrVector2f vector{};
   XrTime changed = 0;
-};
-struct Value {
-  bool active = false, changed = false;
-  float value = 0;
-  XrVector2f vector{};
-  XrTime time = 0;
 };
 // A guest action space: located only while its action is active, as on a Quest,
 // at the input the game's bindings give it at that time. The guest handle is a
@@ -148,7 +191,8 @@ struct ActionSpace {
   XrAction action{};
   XrPath subaction{};
   XrPosef pose{};
-  std::map<std::pair<std::uint8_t, Input>, XrSpace> fixed;  // by hand and fixed pose input
+  // By hand, fixed pose input and host profile (the player's offset for that controller).
+  std::map<std::tuple<std::uint8_t, Input, XrPath>, XrSpace> fixed;
   XrSpace own{};  // on the game's own host action
 };
 
@@ -157,7 +201,7 @@ struct Layer {
   std::array<XrAction, input_count> host{};
   std::array<XrPath, 2> hands{};
   std::map<XrActionSet, std::unique_ptr<GuestSet>> sets;
-  std::map<XrAction, std::unique_ptr<GuestAction>> actions;
+  std::unordered_map<XrAction, std::unique_ptr<GuestAction>> actions;
   // Each guest suggestion as the game made it, by profile (OpenXR replaces per profile).
   std::map<XrPath, std::vector<XrActionSuggestedBinding>> suggestions;
   std::map<XrPath, std::string> names;  // path strings of the profiles and bindings above
@@ -175,8 +219,17 @@ struct Layer {
   bool profiles_stale = true;
   std::uint64_t syncs = 0;
   std::array<std::array<InputState, input_count>, 2> inputs{};
-  std::map<std::pair<XrAction, XrPath>, Value> values;
-  std::map<XrSpace, ActionSpace> spaces;
+  // The player's tuning (shape_inputs): toggles by hand and Quest row, and the
+  // trigger and grip pressed at the player's point.
+  std::array<std::array<venture::xr::GripLatch, venture::controls::kQuestCount>, 2> toggles{};
+  std::array<bool, 2> trigger_down{}, grip_down{};
+  std::unordered_map<XrSpace, ActionSpace> spaces;
+  // Reusable per-sync scratch buffers (zero steady-state heap allocations in xrSyncActions).
+  std::vector<ActiveEntry> sync_active;
+  std::vector<XrActiveActionSet> sync_host_sets;
+  std::vector<XrActiveActionSetPriorityEXT> sync_overrides;
+  // The system keyboard's pointers: the host aim pose of each hand.
+  std::array<XrSpace, 2> keyboard_aim{};
 };
 Layer& layer() {
   static Layer value;
@@ -285,7 +338,7 @@ Plan make_plan(std::string_view host, XrPath host_path) {
   for (const auto& [profile, bindings] : L.suggestions)
     if (const int rank = quest_rank(name_of(profile)); rank >= 0) quest.emplace_back(rank, profile, &bindings);
   std::sort(quest.begin(), quest.end(), [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
-  std::set<XrAction> covered;
+  std::unordered_set<XrAction> covered;
   const auto native = host_path ? L.suggestions.find(host_path) : L.suggestions.end();
   if (native != L.suggestions.end() && quest_rank(host) < 0) {
     // The game's own bindings for the host's controller decide each action they bind.
@@ -332,6 +385,13 @@ void build_plans() {
   };
   use(L.quest);
   for (const auto& [path, plan] : L.plans) use(plan);
+  L.used[pad] = L.used[pad_press] = !venture::xr::host_dpad();
+  // The direction buttons push a stick the game reads.
+  for (const auto direction : {stick_up, stick_down, stick_left, stick_right})
+    L.used[direction] = L.used[stick];
+  // The player's press point reads the analog twin, a toggle the boolean one.
+  L.used[trigger] = L.used[trigger_press] = L.used[trigger] || L.used[trigger_press];
+  L.used[squeeze] = L.used[squeeze_press] = L.used[squeeze] || L.used[squeeze_press];
   L.plans_valid = true;
 }
 const Plan& plan_for(int hand) {
@@ -441,7 +501,7 @@ std::vector<XrActionSuggestedBinding> fixed_bindings(const std::string& target, 
                      : extensions.contains("XR_EXT_palm_pose") ? "/input/palm_ext/pose" : nullptr;
   for (int i = 0; i < input_count; ++i) {
     const auto& fixed = kInputs[i];
-    if (fixed.host != Host::translated && !(with_optional && L.optional.contains(Input(i)))) continue;
+    if (fixed.host != Host::translated && fixed.host != Host::pad && !(with_optional && L.optional.contains(Input(i)))) continue;
     for (int hand = 0; hand < 2; ++hand) {
       const char* suffix = hand ? fixed.right : fixed.left;
       if (!*suffix) continue;
@@ -456,8 +516,13 @@ std::vector<XrActionSuggestedBinding> fixed_bindings(const std::string& target, 
             paths.push_back(root + suffix);
           break;
         case Host::palm: if (palm) paths.push_back(root + palm); break;
+        case Host::pad: paths = venture::xr::pad_bindings(target, hand, i == pad_press); break;
         case Host::none: break;
       }
+      // A Pro or Plus sensor also takes the inputs of the player's row for it, on any host.
+      if (fixed.host == Host::pro || fixed.host == Host::plus || fixed.host == Host::proximity)
+        for (auto& path : touch_bindings(root + suffix, target))
+          if (std::ranges::find(paths, path) == paths.end()) paths.push_back(std::move(path));
       for (const auto& path : paths)
         if (const auto host = to_path(path)) bindings.push_back({L.host[std::size_t(i)], host});
     }
@@ -566,11 +631,18 @@ float dpad(XrVector2f v, Part part) {
 }
 void read_inputs(XrSession session) {
   auto& L = layer();
-  for (int hand = 0; hand < 2; ++hand)
+  for (int hand = 0; hand < 2; ++hand) {
+    const auto profile = L.profiles[std::size_t(hand)];
+    const auto bound_it = profile ? L.bound.find(profile) : L.bound.end();
+    const auto* bound = bound_it != L.bound.end() ? &bound_it->second : nullptr;
+    const auto hand_bit = static_cast<std::uint8_t>(1u << hand);
     for (int i = 0; i < input_count; ++i) {
       auto& out = L.inputs[std::size_t(hand)][std::size_t(i)];
       out = {};
-      if (!L.used[std::size_t(i)]) continue;
+      if (!L.used[std::size_t(i)] || kInputs[i].type == kVibration) continue;
+      // Skip host inputs not bound on the active profile for this hand, except
+      // left menu which menu_action_state() may synthesize from a chord.
+      if (bound && !((*bound)[std::size_t(i)] & hand_bit) && !(i == menu && hand == 0)) continue;
       XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, L.host[std::size_t(i)], L.hands[std::size_t(hand)]};
       switch (kInputs[i].type) {
         case kBool: {
@@ -602,6 +674,112 @@ void read_inputs(XrSession session) {
         default: break;
       }
     }
+  }
+}
+// Without XR_EXT_dpad_binding: each row's pad halves pressed where the pad is
+// pressed, merged into the row's fixed inputs beside its other host inputs.
+void split_pads() {
+  if (venture::xr::host_dpad()) return;
+  auto& L = layer();
+  using venture::controls::Quest;
+  for (int hand = 0; hand < 2; ++hand) {
+    const auto& in = L.inputs[std::size_t(hand)];
+    if (!in[pad].active || !in[pad_press].active) continue;
+    const auto& name = name_of(L.profiles[std::size_t(hand)]);
+    const auto r = venture::xr::resolved_controls(name);
+    if (!r) continue;
+    const auto pressed = venture::xr::split_pad(name, hand, in[pad].vector, in[pad_press].value > 0.5f);
+    for (int q = 0; q < venture::controls::kQuestCount; ++q) {
+      std::vector<Input> targets;
+      switch (Quest(q)) {
+        case Quest::primary: targets = {primary}; break;
+        case Quest::secondary: targets = {secondary}; break;
+        case Quest::stick_click: targets = {stick_click}; break;
+        case Quest::trigger: targets = {trigger, trigger_press}; break;
+        case Quest::grip: targets = {squeeze, squeeze_press}; break;
+        case Quest::thumbrest: targets = {thumbrest_touch}; break;
+        case Quest::stick_touch: targets = {stick_touch}; break;
+        case Quest::stick_up: targets = {stick_up, stick_touch}; break;
+        case Quest::stick_down: targets = {stick_down, stick_touch}; break;
+        case Quest::stick_left: targets = {stick_left, stick_touch}; break;
+        case Quest::stick_right: targets = {stick_right, stick_touch}; break;
+        case Quest::primary_touch: targets = {primary_touch}; break;
+        case Quest::secondary_touch: targets = {secondary_touch}; break;
+        case Quest::trigger_touch: targets = {trigger_touch}; break;
+        case Quest::thumb_proximity: targets = {pro_thumb_proximity, plus_thumb_proximity}; break;
+        case Quest::trigger_proximity: targets = {pro_trigger_proximity, plus_trigger_proximity}; break;
+        case Quest::trigger_curl: targets = {pro_trigger_curl, plus_trigger_curl}; break;
+        case Quest::trigger_slide: targets = {pro_trigger_slide, plus_trigger_slide}; break;
+        case Quest::trigger_force: targets = {plus_trigger_force}; break;
+        case Quest::thumbrest_force: targets = {pro_thumbrest_force}; break;
+        case Quest::stylus_force: targets = {pro_stylus_force}; break;
+        default: continue;  // the stick takes no half; the menu has its own fallback
+      }
+      const auto& row = r->rows[std::size_t(hand)][std::size_t(q)];
+      if (std::ranges::none_of(row, [](const std::string& h) { return h.find("/dpad_", 7) != std::string::npos; }))
+        continue;
+      for (const auto target : targets) {
+        auto& out = L.inputs[std::size_t(hand)][target];
+        out.active = true;
+        if (pressed[std::size_t(q)]) out.value = 1.f;
+        out.changed = std::max(out.changed, in[pad_press].changed);
+      }
+    }
+  }
+}
+// The player's tuning of each hand's controller (controls::Tuning) and toggles,
+// once per sync, after the host's values and the pad halves are in.
+void shape_inputs(XrTime now) {
+  auto& L = layer();
+  using venture::controls::Quest;
+  for (int hand = 0; hand < 2; ++hand) {
+    auto& in = L.inputs[std::size_t(hand)];
+    const auto r = venture::xr::resolved_controls(name_of(L.profiles[std::size_t(hand)]));
+    if (!r) continue;
+    const auto& t = r->tuning[std::size_t(hand)];
+    if (in[stick].active) {
+      const auto v = venture::controls::shape_stick(t, in[stick].vector.x, in[stick].vector.y);
+      in[stick].vector = {v[0], v[1]};
+    }
+    // The direction rows' buttons push the stick all the way (after the dead zone:
+    // a button is already all the way). A stick the host leaves unbound becomes
+    // active through them.
+    auto held = [&](Input direction) { return in[direction].active && in[direction].value > 0.5f; };
+    if (std::ranges::any_of(std::array{stick_up, stick_down, stick_left, stick_right}, [&](Input d) { return in[d].active; })) {
+      const auto v = venture::controls::push_stick(in[stick].vector.x, in[stick].vector.y, held(stick_up), held(stick_down),
+                                                   held(stick_left), held(stick_right));
+      in[stick].active = true;
+      in[stick].vector = {v[0], v[1]};
+      for (const auto d : {stick_up, stick_down, stick_left, stick_right})
+        if (in[d].active) in[stick].changed = std::max(in[stick].changed, in[d].changed);
+    }
+    // A press point of the player's: the boolean twin follows the analog value.
+    auto press_at = [&](Input analog, Input boolean, int percent, bool& down) {
+      if (!percent || !in[analog].active) return void(down = false);
+      const bool pressed = venture::controls::analog_press(in[analog].value, down, percent);
+      if (pressed != down) in[boolean].changed = now;
+      down = pressed;
+      in[boolean].active = true;
+      in[boolean].value = pressed ? 1.f : 0.f;
+    };
+    press_at(trigger, trigger_press, t.trigger_press, L.trigger_down[std::size_t(hand)]);
+    // With grip toggle the grip latches on the host's press (grip_toggle.h).
+    if (!r->grip_toggle) press_at(squeeze, squeeze_press, t.grip_press, L.grip_down[std::size_t(hand)]);
+    for (const auto q : {Quest::primary, Quest::secondary, Quest::stick_click, Quest::trigger}) {
+      auto& latch = L.toggles[std::size_t(hand)][std::size_t(q)];
+      if (!r->toggles[std::size_t(q)]) {
+        latch = {};
+        continue;
+      }
+      const Input button = q == Quest::primary ? primary : q == Quest::secondary ? secondary
+                           : q == Quest::stick_click ? stick_click : trigger_press;
+      const bool held = latch.update(L.syncs, in[button].value, in[button].active, now);
+      for (const auto target : {button, q == Quest::trigger ? trigger : button}) {
+        in[target].value = held ? 1.f : 0.f;
+        if (latch.time) in[target].changed = latch.time;
+      }
+    }
+  }
 }
 // OpenXR's combination of several bound inputs: a boolean is pressed by any, a
 // float takes the largest magnitude, a vector the longest, a pose any live one.
@@ -620,46 +798,60 @@ struct Combined {
     changed = std::max(changed, time);
   }
 };
-// The guest sets the game made active this sync: hands (bit per hand) and priority.
-struct ActiveSet {
-  unsigned hands = 0;
-  std::uint32_t priority = 0;
-};
-void compute_values(XrSession session, const std::map<XrActionSet, ActiveSet>& active, XrTime now) {
+const ActiveSet* find_active(const std::vector<ActiveEntry>& active, XrActionSet set) noexcept {
+  for (const auto& entry : active)
+    if (entry.set == set) return &entry.state;
+  return nullptr;
+}
+ActiveSet& upsert_active(std::vector<ActiveEntry>& active, XrActionSet set) {
+  for (auto& entry : active)
+    if (entry.set == set) return entry.state;
+  return active.emplace_back(ActiveEntry{set, {}}).state;
+}
+void compute_values(XrSession session, const std::vector<ActiveEntry>& active, XrTime now) {
   auto& L = layer();
+  const Plan* plans[2]{&plan_for(0), &plan_for(1)};
   // Each fixed input goes to the actions of the highest-priority active sets binding it.
   std::array<std::array<std::int64_t, input_count>, 2> top;
   for (auto& row : top) row.fill(-1);
   for (int hand = 0; hand < 2; ++hand) {
-    const auto& plan = plan_for(hand);
+    const auto& plan = *plans[hand];
     for (const auto& [action, sources] : plan.sources) {
       const auto a = L.actions.find(action);
       if (a == L.actions.end() || plan.covered.contains(action)) continue;
-      const auto set = active.find(a->second->set);
-      if (set == active.end() || !(set->second.hands & (1u << hand))) continue;
+      const auto* set = find_active(active, a->second->set);
+      if (!set || !(set->hands & (1u << hand))) continue;
       for (const auto& source : sources)
         if (source.hand == hand)
-          top[std::size_t(hand)][source.input] = std::max<std::int64_t>(top[std::size_t(hand)][source.input], set->second.priority);
+          top[std::size_t(hand)][source.input] = std::max<std::int64_t>(top[std::size_t(hand)][source.input], set->priority);
     }
   }
-  for (const auto& [handle, action] : L.actions) {
-    const auto set = active.find(action->set);
-    std::vector<XrPath> queries{XR_NULL_PATH};
-    queries.insert(queries.end(), action->subactions.begin(), action->subactions.end());
-    for (const auto query : queries) {
-      auto& value = L.values[{handle, query}];
+  for (auto& [handle, action] : L.actions) {
+    const auto* set = find_active(active, action->set);
+    const std::size_t qcount = 1 + action->subactions.size();
+    if (action->values.size() != qcount) action->reset_values();
+    // Look up per-hand sources once per action instead of per subaction query.
+    std::array<const std::vector<Source>*, 2> hand_sources{};
+    if (set && action->type != kVibration) {
+      for (int hand = 0; hand < 2; ++hand) {
+        if (!(set->hands & (1u << hand))) continue;
+        const auto& plan = *plans[hand];
+        if (plan.covered.contains(handle)) continue;
+        if (const auto sources = plan.sources.find(handle); sources != plan.sources.end())
+          hand_sources[std::size_t(hand)] = &sources->second;
+      }
+    }
+    for (std::size_t qi = 0; qi < qcount; ++qi) {
+      const XrPath query = qi == 0 ? XR_NULL_PATH : action->subactions[qi - 1];
+      auto& value = action->values[qi];
       Combined out;
-      if (set != active.end() && action->type != kVibration) {
+      if (set && action->type != kVibration) {
         const int only = hand_of(query);
         for (int hand = 0; hand < 2; ++hand) {
-          if ((only >= 0 && only != hand) || only == -2 || !(set->second.hands & (1u << hand))) continue;
-          const auto& plan = plan_for(hand);
-          if (plan.covered.contains(handle)) continue;
-          const auto sources = plan.sources.find(handle);
-          if (sources == plan.sources.end()) continue;
-          for (const auto& source : sources->second) {
+          if ((only >= 0 && only != hand) || only == -2 || !hand_sources[std::size_t(hand)]) continue;
+          for (const auto& source : *hand_sources[std::size_t(hand)]) {
             if (source.hand != hand) continue;
-            if (top[std::size_t(hand)][source.input] > std::int64_t(set->second.priority)) continue;
+            if (top[std::size_t(hand)][source.input] > std::int64_t(set->priority)) continue;
             const auto& in = L.inputs[std::size_t(hand)][source.input];
             if (!in.active) continue;
             float f = in.value;
@@ -741,11 +933,24 @@ const Value* stored(XrSession session, const XrActionStateGetInfo* info, XrActio
   if (!valid_handle(info->action, "XrAction") || action == L.actions.end()) return result = XR_ERROR_HANDLE_INVALID, nullptr;
   if (action->second->type != type) return result = XR_ERROR_ACTION_TYPE_MISMATCH, nullptr;
   if (!state().attached_sets[session].contains(key(action->second->set))) return result = XR_ERROR_ACTIONSET_NOT_ATTACHED, nullptr;
-  if (info->subactionPath && std::ranges::find(action->second->subactions, info->subactionPath) == action->second->subactions.end())
+  // An action declared without subaction paths, read with one: the core
+  // specification answers XR_ERROR_PATH_UNSUPPORTED, but Quest's runtime gives
+  // the action's state, and games written for it (CitraVR's per-hand triggers)
+  // stop on the error. Such a read gets the action's state, as there.
+  auto subaction = info->subactionPath;
+  if (subaction && action->second->subactions.empty()) {
+    static bool reported = false;
+    if (!std::exchange(reported, true))
+      log::info("xr", "Action {} has no subaction paths and is read with {}; answering its state, as Quest's runtime does",
+                action->second->name, name_of(subaction));
+    subaction = XR_NULL_PATH;
+  }
+  if (subaction && std::ranges::find(action->second->subactions, subaction) == action->second->subactions.end())
     return result = XR_ERROR_PATH_UNSUPPORTED, nullptr;
   static const Value inactive{};
-  const auto it = L.values.find({info->action, info->subactionPath});
-  return it == L.values.end() ? &inactive : &it->second;
+  const auto qi = action->second->value_index(subaction);
+  if (qi >= action->second->values.size()) return &inactive;
+  return &action->second->values[qi];
 }
 bool valid_name(std::string_view name) {
   if (name.empty()) return false;
@@ -771,7 +976,6 @@ void forget_action(XrAction handle) {
     ::xrDestroyAction(action.host);
   }
   if (auto set = L.sets.find(action.set); set != L.sets.end()) std::erase(set->second->actions, handle);
-  std::erase_if(L.values, [&](const auto& entry) { return entry.first.first == handle; });
   for (auto& [profile, bindings] : L.suggestions)
     std::erase_if(bindings, [&](const XrActionSuggestedBinding& b) { return b.action == handle; });
   L.actions.erase(it);
@@ -849,13 +1053,17 @@ XrSpace located_space(XrSpace space) {
   if (it == L.spaces.end()) return space;
   auto& entry = it->second;
   // Not active since the last sync (its set not synced, nothing bound): not located.
-  const auto value = L.values.find({entry.action, entry.subaction});
-  if (value == L.values.end() || !value->second.active) return space;  // its own host space is never located
   const auto action = L.actions.find(entry.action);
   if (action == L.actions.end()) return space;
-  auto make = [&](XrAction host, XrPath subaction, XrSpace& out) {
+  const auto qi = action->second->value_index(entry.subaction);
+  if (qi >= action->second->values.size() || !action->second->values[qi].active)
+    return space;  // its own host space is never located
+  auto make = [&](XrAction host, XrPath subaction, XrSpace& out, int hand = -1, bool grip = false) {
     if (out) return out;
-    XrActionSpaceCreateInfo ci{XR_TYPE_ACTION_SPACE_CREATE_INFO, nullptr, host, subaction, entry.pose};
+    const XrPosef pose =
+        hand >= 0 ? venture::xr::offset_pose(name_of(L.profiles[std::size_t(hand)]), hand, entry.pose, grip)
+                  : entry.pose;
+    XrActionSpaceCreateInfo ci{XR_TYPE_ACTION_SPACE_CREATE_INFO, nullptr, host, subaction, pose};
     if (XR_FAILED(::xrCreateActionSpace(entry.session, &ci, &out))) out = {};
     return out;
   };
@@ -868,7 +1076,9 @@ XrSpace located_space(XrSpace space) {
     if (sources == plan.sources.end()) continue;
     for (const auto& source : sources->second)
       if (source.hand == hand && kInputs[source.input].type == kPose && L.inputs[std::size_t(hand)][source.input].active)
-        if (auto found = make(L.host[source.input], L.hands[std::size_t(hand)], entry.fixed[{source.hand, source.input}]))
+        if (auto found = make(L.host[source.input], L.hands[std::size_t(hand)],
+                              entry.fixed[{source.hand, source.input, L.profiles[std::size_t(hand)]}], hand,
+                              source.input == grip_pose))
           return found;
   }
   if (action->second->host)
@@ -885,6 +1095,13 @@ void destroy_space(XrSpace space) {
   }
 }
 void profiles_changed() { layer().profiles_stale = true; }
+bool controller_held(int hand) {
+  if (hand < 0 || hand > 1) return false;
+  const auto path = layer().profiles[std::size_t(hand)];
+  if (!path) return false;
+  const std::string name(name_of(path));
+  return !name.empty() && name.find("hand_interaction") == std::string::npos;
+}
 void reset_session(XrSession session) {
   auto& L = layer();
   // The session's action spaces go with it, whether or not it attached actions.
@@ -899,8 +1116,10 @@ void reset_session(XrSession session) {
     it = L.spaces.erase(it);
   }
   if (L.session != session) return;
+  for (auto& space : L.keyboard_aim)
+    if (space) ::xrDestroySpace(std::exchange(space, XrSpace{}));
   L.session = {};
-  L.values.clear();
+  for (auto& [_, action] : L.actions) action->reset_values();
   L.inputs = {};
   L.profiles = {};
   L.profiles_stale = true;
@@ -1007,6 +1226,7 @@ XrResult xrCreateAction(XrActionSet set, const XrActionCreateInfo* info, XrActio
   record->name = name;
   record->localized = localized;
   record->subactions = subactions;
+  record->reset_values();
   *out = reinterpret_cast<XrAction>(record.get());
   L.actions[*out] = std::move(record);
   parent->second->actions.push_back(*out);
@@ -1127,11 +1347,32 @@ XrResult xrAttachSessionActionSets(XrSession session, const XrSessionActionSetsA
   for (std::uint32_t i = 0; i < info->countActionSets; ++i) state().attached_sets[session].insert(key(info->actionSets[i]));
   L.ever_attached = true;
   L.session = session;
-  L.values.clear();
+  for (auto& [_, action] : L.actions) action->reset_values();
   L.profiles_stale = true;
   L.plans_valid = false;
   build_plans();
   return result;
+}
+// The system keyboard takes the controllers while it is open: each hand's aim
+// ray and trigger work its keys, and the game's actions read inactive, as on a
+// Quest where the keyboard has input focus.
+void point_keyboard(XrSession session, XrTime now) {
+  auto& L = layer();
+  if (!L.set || !L.host[aim_pose] || !L.host[trigger]) return;
+  for (int hand = 0; hand < 2; ++hand) {
+    auto& aim = L.keyboard_aim[std::size_t(hand)];
+    if (!aim) {
+      XrActionSpaceCreateInfo ci{XR_TYPE_ACTION_SPACE_CREATE_INFO, nullptr, L.host[aim_pose],
+                                 L.hands[std::size_t(hand)], {{0, 0, 0, 1}, {0, 0, 0}}};
+      if (XR_FAILED(::xrCreateActionSpace(session, &ci, &aim))) aim = {};
+    }
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, L.host[trigger], L.hands[std::size_t(hand)]};
+    XrActionStateFloat value{XR_TYPE_ACTION_STATE_FLOAT};
+    const float pulled = XR_SUCCEEDED(::xrGetActionStateFloat(session, &gi, &value)) && value.isActive
+                             ? value.currentState : 0.f;
+    if (venture::xr::keyboard::point(hand, aim, pulled, now))
+      venture::xr::keyboard::tick("xr_core", session, L.host[haptic], L.hands[std::size_t(hand)]);
+  }
 }
 XrResult xrSyncActions(XrSession session, const XrActionsSyncInfo* info) {
   xr_call_trace::Call trace("guest.xrSyncActions");
@@ -1143,8 +1384,12 @@ XrResult xrSyncActions(XrSession session, const XrActionsSyncInfo* info) {
       return XR_ERROR_VALIDATION_FAILURE;
     auto& L = layer();
     auto& attached = state().attached_sets[session];
-    std::map<XrActionSet, ActiveSet> active;
-    std::vector<XrActiveActionSet> host_sets;
+    auto& active = L.sync_active;
+    auto& host_sets = L.sync_host_sets;
+    auto& overrides = L.sync_overrides;
+    active.clear();
+    host_sets.clear();
+    overrides.clear();
     if (L.set) host_sets.push_back({L.set, XR_NULL_PATH});
     for (std::uint32_t i = 0; i < info->countActiveActionSets; ++i) {
       const auto& entry = info->activeActionSets[i];
@@ -1162,21 +1407,21 @@ XrResult xrSyncActions(XrSession session, const XrActionsSyncInfo* info) {
         const int hand = hand_of(entry.subactionPath);
         hands = hand >= 0 ? 1u << hand : 0u;
       }
-      auto& a = active[entry.actionSet];
+      auto& a = upsert_active(active, entry.actionSet);
       a.hands |= hands;
       a.priority = set->second->priority;
       if (set->second->host) host_sets.push_back({set->second->host, entry.subactionPath});
     }
     // XR_EXT_active_action_set_priority: the game's overrides for its sets, here and on the host.
     XrActiveActionSetPrioritiesEXT host_priorities{XR_TYPE_ACTIVE_ACTION_SET_PRIORITIES_EXT};
-    std::vector<XrActiveActionSetPriorityEXT> overrides;
     if (enabled("XR_EXT_active_action_set_priority"))
       for (auto* node = static_cast<const XrBaseInStructure*>(info->next); node; node = node->next)
         if (node->type == XR_TYPE_ACTIVE_ACTION_SET_PRIORITIES_EXT) {
           const auto* p = reinterpret_cast<const XrActiveActionSetPrioritiesEXT*>(node);
           for (std::uint32_t i = 0; p->actionSetPriorities && i < p->actionSetPriorityCount; ++i) {
             const auto& o = p->actionSetPriorities[i];
-            if (auto a = active.find(o.actionSet); a != active.end()) a->second.priority = o.priorityOverride;
+            for (auto& a : active)
+              if (a.set == o.actionSet) a.state.priority = o.priorityOverride;
             if (auto set = L.sets.find(o.actionSet); set != L.sets.end() && set->second->host)
               overrides.push_back({set->second->host, o.priorityOverride});
           }
@@ -1195,10 +1440,18 @@ XrResult xrSyncActions(XrSession session, const XrActionsSyncInfo* info) {
       L.profiles_stale = false;
       refresh_profiles(session);
     }
-    if (result == XR_SUCCESS) read_inputs(session);
-    else L.inputs = {};
     XrTime now = 0;
     if (XR_FAILED(venture::xr::monotonic_to_time(venture::monotonic_ns(), &now))) now = 0;
+    if (result == XR_SUCCESS) {
+      read_inputs(session);
+      split_pads();
+      shape_inputs(now);
+    }
+    else L.inputs = {};
+    if (venture::xr::keyboard::shown()) [[unlikely]] {
+      if (result == XR_SUCCESS) point_keyboard(session, now);
+      active.clear();
+    }
     compute_values(session, active, now);
     return result;
   }());

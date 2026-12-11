@@ -3,6 +3,8 @@
 #pragma once
 #include "gfx/gpu_device.h"
 #include "gfx/shared_image.h"
+#include "gfx/shared_image_import.h"
+#include <array>
 #include <cstring>
 #include <vector>
 #include <doctest/doctest.h>
@@ -121,7 +123,7 @@ struct ExportedImage {
     REQUIRE(vk<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
     REQUIRE(vk<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(queue) == VK_SUCCESS);
     vk<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(device, pool, nullptr);
-    shared.id = 1;
+    shared.id = venture::gfx::next_shared_image_id.fetch_add(1);
     shared.width = width;
     shared.height = height;
     shared.format = info.format;
@@ -153,4 +155,88 @@ struct ExportedImage {
     vk<PFN_vkDestroyDevice>("vkDestroyDevice")(device, nullptr);
   }
 };
+// Reads pixels of a gfx::SharedImage the way a consumer does: imported on a
+// device of its own, acquired from VK_QUEUE_FAMILY_EXTERNAL and copied out.
+inline std::array<std::uint8_t, 4> read_shared_pixel(venture::gfx::GpuDevice& gpu, const venture::gfx::SharedImage& shared,
+                                                     std::int32_t x, std::int32_t y) {
+  auto vk = [&]<class F>(F*, const char* name) { return reinterpret_cast<F>(gpu.get_instance_proc_addr(gpu.instance, name)); };
+#define VK(name) vk(static_cast<PFN_##name*>(nullptr), #name)
+  float priority = 1;
+  VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+  queue_info.queueFamilyIndex = gpu.queue_family;
+  queue_info.queueCount = 1;
+  queue_info.pQueuePriorities = &priority;
+  const char* extensions[]{venture::gfx::shared_image_extension};
+  VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  device_info.queueCreateInfoCount = 1;
+  device_info.pQueueCreateInfos = &queue_info;
+  device_info.enabledExtensionCount = 1;
+  device_info.ppEnabledExtensionNames = extensions;
+  VkDevice device{};
+  REQUIRE(VK(vkCreateDevice)(gpu.physical_device, &device_info, nullptr, &device) == VK_SUCCESS);
+  std::array<std::uint8_t, 4> pixel{};
+  {
+    venture::gfx::SharedImageImports imports(device, [&](const char* name) { return gpu.get_instance_proc_addr(gpu.instance, name); });
+    const VkImage image = imports.import(shared);
+    REQUIRE(image);
+    VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer_info.size = 4;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buffer{};
+    REQUIRE(VK(vkCreateBuffer)(device, &buffer_info, nullptr, &buffer) == VK_SUCCESS);
+    VkMemoryRequirements requirements{};
+    VK(vkGetBufferMemoryRequirements)(device, buffer, &requirements);
+    VkPhysicalDeviceMemoryProperties properties{};
+    VK(vkGetPhysicalDeviceMemoryProperties)(gpu.physical_device, &properties);
+    std::uint32_t type = 0;
+    constexpr auto host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    while (!(requirements.memoryTypeBits & (1u << type)) || (properties.memoryTypes[type].propertyFlags & host) != host) ++type;
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, type};
+    VkDeviceMemory memory{};
+    REQUIRE(VK(vkAllocateMemory)(device, &allocate, nullptr, &memory) == VK_SUCCESS);
+    REQUIRE(VK(vkBindBufferMemory)(device, buffer, memory, 0) == VK_SUCCESS);
+    VkQueue queue{};
+    VK(vkGetDeviceQueue)(device, gpu.queue_family, 0, &queue);
+    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool_info.queueFamilyIndex = gpu.queue_family;
+    VkCommandPool pool{};
+    REQUIRE(VK(vkCreateCommandPool)(device, &pool_info, nullptr, &pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo command_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
+                                             VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBuffer command{};
+    REQUIRE(VK(vkAllocateCommandBuffers)(device, &command_info, &command) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK(vkBeginCommandBuffer)(command, &begin);
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+    barrier.dstQueueFamilyIndex = gpu.queue_family;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VK(vkCmdPipelineBarrier)(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {x, y, 0};
+    copy.imageExtent = {1, 1, 1};
+    VK(vkCmdCopyImageToBuffer)(command, image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &copy);
+    VK(vkEndCommandBuffer)(command);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &command;
+    REQUIRE(VK(vkQueueSubmit)(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    REQUIRE(VK(vkQueueWaitIdle)(queue) == VK_SUCCESS);
+    void* mapped{};
+    REQUIRE(VK(vkMapMemory)(device, memory, 0, 4, 0, &mapped) == VK_SUCCESS);
+    std::memcpy(pixel.data(), mapped, 4);
+    VK(vkUnmapMemory)(device, memory);
+    VK(vkDestroyCommandPool)(device, pool, nullptr);
+    VK(vkDestroyBuffer)(device, buffer, nullptr);
+    VK(vkFreeMemory)(device, memory, nullptr);
+  }
+  VK(vkDestroyDevice)(device, nullptr);
+#undef VK
+  return pixel;
+}
 }  // namespace venture::test

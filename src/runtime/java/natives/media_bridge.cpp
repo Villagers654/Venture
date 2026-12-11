@@ -8,6 +8,7 @@
 #include "java/natives/surface_bridge.h"
 #include "common/paths.h"
 #include "common/log.h"
+#include <algorithm>
 #include <climits>
 #include <map>
 #include <mutex>
@@ -172,6 +173,57 @@ jlong JNICALL extractor_open(JNIEnv* env,jclass,jstring path,jobject fd,jlong of
     auto id=next++;extractors.emplace(id,std::move(value));return id;
   });
 }
+// An android.media.MediaDataSource read on demand, as Android's extractor reads
+// it: the app's readAt runs on the thread that called into the extractor
+// (setDataSource, advance, seekTo), which is attached to the JVM. 4XVR's
+// MediaDataSource streams multi-GB movies from network shares; copying the
+// whole source first took seconds and ended early.
+std::optional<media::Input> java_source(JNIEnv* env,jobject source,jlong size) {
+  if(!source || size<=0)return {};
+  struct Source {
+    JavaVM* vm=nullptr;jobject object=nullptr;jmethodID read=nullptr;
+    ~Source() {
+      JNIEnv* env=nullptr;
+      if(object && vm && vm->GetEnv(reinterpret_cast<void**>(&env),JNI_VERSION_1_8)==JNI_OK)env->DeleteGlobalRef(object);
+    }
+  };
+  auto s=std::make_shared<Source>();
+  if(env->GetJavaVM(&s->vm)!=JNI_OK)return {};
+  auto cls=env->GetObjectClass(source);
+  s->read=cls?env->GetMethodID(cls,"readAt","(J[BII)I"):nullptr;
+  if(cls)env->DeleteLocalRef(cls);
+  if(!s->read || env->ExceptionCheck()){env->ExceptionClear();return {};}
+  s->object=env->NewGlobalRef(source);if(!s->object)return {};
+  media::Input input;input.length=size;input.streamed=true;
+  input.read_at=[s](void* out,std::uint64_t count,std::int64_t offset)->std::int64_t {
+    JNIEnv* env=nullptr;
+    if(s->vm->GetEnv(reinterpret_cast<void**>(&env),JNI_VERSION_1_8)!=JNI_OK || offset<0)return -1;
+    std::uint64_t done=0;
+    // MediaDataSource.readAt may return fewer bytes than asked; Android's
+    // extractor asks again from the new position until it has them or EOF.
+    while(done<count) {
+      const auto want=static_cast<jint>(std::min<std::uint64_t>(count-done,1<<20));
+      auto array=env->NewByteArray(want);if(!array){env->ExceptionClear();return done?static_cast<std::int64_t>(done):-1;}
+      auto got=env->CallIntMethod(s->object,s->read,static_cast<jlong>(offset+done),array,0,want);
+      if(env->ExceptionCheck()){env->ExceptionClear();got=-1;}
+      if(got>0 && got<=want)env->GetByteArrayRegion(array,0,got,static_cast<jbyte*>(out)+done);
+      env->DeleteLocalRef(array);
+      if(got<=0 || got>want)break;
+      done+=static_cast<std::uint64_t>(got);
+    }
+    return done || count==0?static_cast<std::int64_t>(done):-1;
+  };
+  return input;
+}
+jlong JNICALL extractor_open_source(JNIEnv* env,jclass,jobject source,jlong size) {
+  return guard(env,[&]()->jlong {
+    if(!media::Library::get()->available())return 0;
+    auto input=java_source(env,source,size);if(!input)return 0;
+    auto value=std::make_shared<JavaExtractor>();if(value->backend.open(std::move(*input)))return 0;
+    std::lock_guard lock(mutex);if(closing)return 0;
+    auto id=next++;extractors.emplace(id,std::move(value));return id;
+  });
+}
 jstring JNICALL extractor_track(JNIEnv* env,jclass,jlong id,jint index,jlongArray values) {
   return guard(env,[&]()->jstring {
     auto e=extractor(id);if(!e)return nullptr;std::lock_guard lock(e->mutex);
@@ -306,6 +358,7 @@ void register_media_players(JNIEnv* env) {
   cls=env->FindClass("android/media/MediaExtractor");if(!cls)return;
   const JNINativeMethod extractor_methods[]{
     METHOD("nativeOpen","(Ljava/lang/String;Ljava/io/FileDescriptor;JJ)J",extractor_open),
+    METHOD("nativeOpenSource","(Landroid/media/MediaDataSource;J)J",extractor_open_source),
     METHOD("nativeTrack","(JI[J)Ljava/lang/String;",extractor_track),METHOD("nativeConfig","(JI)[B",extractor_config),
     METHOD("nativeControl","(JIJI)J",extractor_control),METHOD("nativeRead","(J[BI)I",extractor_read),
     METHOD("nativeRelease","(J)V",extractor_release)

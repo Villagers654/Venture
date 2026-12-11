@@ -94,11 +94,14 @@ public class BaseDexClassLoader extends java.net.URLClassLoader {
   }
   // Optional SDK contracts exist only to link signatures retained by Unity
   // callbacks and by SDKs that probe for androidx.lifecycle. Prefer the APK's
-  // own SDK implementation whenever it ships one.
+  // own SDK implementation whenever it ships one. Android's legacy Apache
+  // HttpClient (org.apache.http) is the framework's only for apps that bring
+  // no copy of their own; one that bundles a newer HttpClient keeps it whole.
+  // The converter's verifier (tools/dex/rewriter/Verify.java) keeps the same list.
   private static final String[] APK_FIRST = {
     "com.google.android.gms.tasks.", "com.google.android.play.core.tasks.",
     "com.google.android.play.core.assetpacks.", "com.google.android.play.core.listener.",
-    "androidx.lifecycle.",
+    "androidx.lifecycle.", "org.apache.http.",
   };
   private static boolean apkFirst(String binaryName) {
     for (String prefix : APK_FIRST)
@@ -106,9 +109,17 @@ public class BaseDexClassLoader extends java.net.URLClassLoader {
         return true;
     return false;
   }
+  // An array class by descriptor ("[B", "[Ljava.lang.String;"): ART's BootClassLoader
+  // answers these through Class.classForName for every app loader, where the JDK's
+  // ClassLoader.loadClass looks for a class file. Cronet's JNI resolves "[B" this way.
+  protected final Class<?> arrayClass(String name) throws ClassNotFoundException {
+    return Class.forName(name, false, this);
+  }
   @Override
   protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
     name = binaryName(name);
+    if (name.startsWith("["))
+      return arrayClass(name);
     if (!apkFirst(name))
       return super.loadClass(name, resolve);
     synchronized (getClassLoadingLock(name)) {

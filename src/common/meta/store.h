@@ -1,5 +1,6 @@
 #pragma once
 #include "common/meta/auth.h"
+#include <map>
 #include <set>
 namespace venture::meta {
 struct Game {
@@ -14,11 +15,24 @@ struct Game {
   bool owned = false;
   bool system = false; // a Quest OS component or home environment
   uint64_t recent = 0;
+  // A timed free trial (Meta's TRIAL_OFFER grant, "Try before you buy"): this
+  // many seconds of play, 0 for a game the account owns outright. A Quest
+  // counts the time itself and ends the game when it runs out (library/trial.h).
+  uint32_t trial_seconds = 0;
+  // The trial entitlement's end as Meta sets it (Unix seconds; 0: none).
+  uint64_t trial_expires = 0;
 };
 struct Snapshot {
   std::vector<Game> games;
   std::string account_id, alias, display_name, warning;
   bool complete = false;
+  // The games' trial fields came from Meta; false keeps the ones known before.
+  bool trials_known = false;
+};
+// A trial grant of the account's library (Game::trial_seconds, trial_expires).
+struct Trial {
+  uint32_t seconds = 0;
+  uint64_t expires = 0;
 };
 struct File {
   std::string id, name, uri, kind;
@@ -101,6 +115,22 @@ struct Details {
   uint64_t size = 0;
   Plan plan;
 };
+// A public Meta Store developer post (changelog / update announcement).
+struct DeveloperPost {
+  std::string id;
+  std::string title;
+  std::string body_markdown;
+  std::string image_url;
+  std::string author;
+  uint64_t publish_time = 0;  // Unix seconds
+  std::string url() const {
+    return "https://www.meta.com/experiences/app/developer-post/" + id + "/";
+  }
+};
+// Extracts the developer post stubs embedded in a public Meta Store app page.
+std::vector<DeveloperPost> parse_developer_posts_from_page(std::string_view html);
+// Parses a single post reply from Meta's public ocapi/graphql post query.
+DeveloperPost parse_developer_post_response(const Json &response);
 inline constexpr const char *catalog_unavailable =
     "Meta's asset catalog is temporarily unavailable. Try again later.";
 // Throws catalog_unavailable for a plan without its asset catalog.
@@ -120,6 +150,21 @@ Snapshot parse_library(const Json &response);
 std::string cover_from_page(std::string_view html);
 Plan build_plan(std::string_view app_id, const Json &binary);
 Plan parse_plan(const Json &json);
+// The headset Venture tells the Meta store it is, by Meta's hmdType name:
+// Meta offers the build made for that headset. Quest 3 unless set.
+struct StoreHeadset {
+  std::string_view hmd, label;
+};
+inline constexpr StoreHeadset kStoreHeadsets[] = {{"MONTEREY", "Meta Quest"},
+                                                  {"HOLLYWOOD", "Meta Quest 2"},
+                                                  {"SEACLIFF", "Meta Quest Pro"},
+                                                  {"EUREKA", "Meta Quest 3"},
+                                                  {"PANTHER", "Meta Quest 3S"}};
+inline constexpr std::string_view kDefaultStoreHeadset = "EUREKA";
+bool store_headset_known(std::string_view hmd);
+// Process-wide, for every Store; an unknown or empty name is Quest 3.
+void set_store_headset(std::string_view hmd);
+std::string store_headset();
 class Store {
 public:
   using Transport = std::function<Json(std::string_view, const http::Fields &)>;
@@ -143,6 +188,9 @@ public:
   // The landscape cover from the public store page. Graph only offers the
   // wide hero banner and the square icon.
   std::string cover(std::string_view id) const;
+  // Public Meta Store developer posts (changelogs / patch notes) for an app.
+  // Fetched anonymously from www.meta.com; no account token is sent.
+  std::vector<DeveloperPost> developer_posts(std::string_view id) const;
   Json builds(std::string_view id) const;
   // Every published build of an owned app (release_builds), newest first.
   std::vector<Build> all_builds(std::string_view id) const;
@@ -161,7 +209,11 @@ public:
   std::string download_url(const File &file) const;
 
 private:
-  Snapshot headset_library() const;
+  // The library query a Quest runs; `trials` gets its trial grants, which
+  // only this query lists.
+  Snapshot headset_library(std::map<std::string, Trial> *trials = nullptr) const;
+  // The account's trial grants by app id; throws when the list is incomplete.
+  std::map<std::string, Trial> trials() const;
   Json binary_details(std::string_view id) const;
   Json fallback_assets(std::string_view id) const;
   std::string token_;

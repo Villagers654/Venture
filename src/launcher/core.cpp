@@ -1,14 +1,25 @@
 #include "launcher/core.h"
+#ifdef __ANDROID__
+#include "launcher/headset_play.h"
+#endif
 #include "launcher/debug_report.h"
 #include "launcher/i18n/i18n.h"
+#include "launcher/sign_in_diag.h"
 #include "launcher/sign_in_link.h"
 #include "launcher/store_link.h"
+#include "launcher/updater.h"
+#include "common/standalone.h"
 #include "common/android/manifest.h"
+#include "common/layoutlib_component.h"
 #include "common/download/asset_files.h"
 #include "common/file_ops.h"
+#include "common/injected_modules.h"
+#include "common/first_launch.h"
 #include "common/http/client.h"
 #include "common/library/import.h"
+#include "common/library/trial.h"
 #include "common/log.h"
+#include "common/openxr_layers.h"
 #include "common/process.h"
 #include "common/saves_migration.h"
 #include "hle/ovrplatform/broker.h"
@@ -21,25 +32,43 @@ uint64_t now_ms() {
                       std::chrono::steady_clock::now().time_since_epoch())
                       .count());
 }
+// A game, its first-launch preparation and the host check run as apps of their
+// own to Steam and SteamVR, not as this Venture (steam_library::launch_identity).
+// That holds for a game its own Steam shortcut started too: SteamVR keeps controller
+// bindings per app, and a game that ran as its shortcut's Steam app got that app's
+// empty bindings, not the ones the player set, while Steam still shows the shortcut
+// as playing (it follows the process it started). Adds the replaced variables to
+// `environment` and returns the removed ones.
+std::vector<std::string> own_identity(Environment &environment) {
+  auto identity = steam_library::launch_identity([](const char *name) { return std::getenv(name); });
+  for (auto &variable : identity.replaced) environment.push_back(std::move(variable));
+  return identity.removed;
+}
 } // namespace
 std::string exception_text() {
   try {
     throw;
   } catch (const Json::exception &) {
-    return "Unexpected response data. Refresh and try again.";
+    return i18n::tr("Unexpected response data. Refresh and try again.");
   } catch (const fs::filesystem_error &) {
-    return "Could not access local files. Check the selected folder and "
-           "permissions.";
+    return i18n::tr("Could not access local files. Check the selected folder and "
+                    "permissions.");
   } catch (const std::exception &e) {
     return e.what();
   } catch (...) {
-    return "An unexpected operation failed. Try again.";
+    return i18n::tr("An unexpected operation failed. Try again.");
   }
 }
 Core::Core(Options options)
-    : options_(std::move(options)), data_(paths::data_dir()), secrets_(data_),
+    : options_(std::move(options)),
+      version_(options_.automation && !options_.smoke_version.empty() ? options_.smoke_version
+                                                                       : std::string(VENTURE_VERSION)),
+      data_(paths::data_dir()), secrets_(data_),
       vault_(data_), settings_(library::Settings::defaults(data_)) {
   fs::create_directories(data_ / "logs");
+#ifdef __ANDROID__
+  if (!options_.smoke_headset.empty()) headset::use_runtime(options_.smoke_headset);
+#endif
   log::set_file(paths::utf8(data_ / "logs" / (options_.launch_requested ?
       "launcher-direct-" + std::to_string(current_process_id()) + ".log" :
       options_.cli ? "cli-" + std::to_string(current_process_id()) + ".log" : "launcher.log")));
@@ -47,12 +76,37 @@ Core::Core(Options options)
     log::info("launcher", "Venture command line starting.");
   else
     log::info("launcher", "Venture native launcher starting.");
-  steam_sync_allowed_ = options_.interactive() && steam_library::profile_sync_allowed();
+  log::info("launcher", "Standalone headset: {}", standalone::detect().reason);
+  // The runtimes it starts inherit them: modules from the program that started
+  // Venture (Steam's overlay) are not named as a cause of a device loss.
+  injected_modules::record_starters();
+  steam_sync_allowed_ = options_.interactive() && shows(Feature::steam) && steam_library::profile_sync_allowed();
   if (!options_.interactive())
     log::info("steam", "Steam sync disabled for non-interactive launcher mode.");
+  else if (!shows(Feature::steam))
+    log::info("steam", "Steam sync off: games here are the device's own apps.");
   else if (!steam_sync_allowed_)
     log::info("steam", "Steam sync disabled: redirected data profile has no Steam root override.");
-  action([&] { settings_ = library::Settings::load(data_); });
+  bool settings_read = false;
+  action([&] {
+    settings_ = library::Settings::load(data_);
+    settings_read = true;
+  });
+  // A version that has not run before (a new install, an update, another
+  // AppImage file) takes the update channel of its own build: installing a
+  // pre-release over a release switches to experimental, and back. Only the
+  // window saves it; a smoke run's stand-in version applies in memory.
+  if (auto adopted = settings_; update::adopt_build_channel(adopted, version_)) {
+    if (options_.interactive() && settings_read) {  // an unreadable settings.json is not replaced
+      log::info("launcher", "Venture {} runs for the first time (last {}): update channel {}", version_,
+                settings_.last_run_version.empty() ? std::string("none") : settings_.last_run_version,
+                adopted.experimental_updates ? "experimental" : "stable");
+      settings_ = std::move(adopted);
+      action([&] { settings_.save(data_); });
+    } else if (!options_.smoke_version.empty()) {
+      settings_.experimental_updates = adopted.experimental_updates;
+    }
+  }
   log::set_level(static_cast<log::Level>(settings_.log_level));
   i18n::set_language(options_.language.empty() ? settings_.interface_language : options_.language);
   log::info("launcher", "Interface language: {}", i18n::language());
@@ -74,26 +128,27 @@ Core::Core(Options options)
       session_ = vault_.load(account_key_);
     if (migration == meta::Migration::needs_identity) {
       session_ = secrets_.load();
-      warning_ = "Legacy account mode: connect to Meta to finish account "
-                 "migration. Your original credentials are retained.";
+      warning_ = i18n::tr("Legacy account mode: connect to Meta to finish account "
+                          "migration. Your original credentials are retained.");
     } else {
       auto saves = migrate_saves(data_, account_index_.primary,
                                  !account_index_.primary.empty());
       if (saves.conflicts)
-        warning_ = "Save migration found conflicts; both copies were retained. "
-                   "Review the account migration status.";
+        warning_ = i18n::tr("Save migration found conflicts; both copies were retained. "
+                            "Review the account migration status.");
       if (saves.deferred)
         warning_ =
-            "Some saves are busy; migration will retry on the next start.";
+            i18n::tr("Some saves are busy; migration will retry on the next start.");
       if (migration == meta::Migration::migrated)
-        notice_ = "Account and saves migrated. Older Venture builds will "
-                  "show signed out.";
+        notice_ = i18n::tr("Account and saves migrated. Older Venture builds will "
+                           "show signed out.");
     }
     if (session_)
       account_scope_ = session_->account_id;
-    // The old persistent WebView cookie store is never reused by InPrivate
-    // sign-in.
+    // The embedded sign-in window's WebView2 profiles (sign-in now uses the
+    // default browser).
     remove_tree(data_, data_ / "auth-webview");
+    remove_tree(data_, data_ / "auth-private-webview");
   });
   action([&] {
     games_ = library::load(data_ / "library.json");
@@ -113,8 +168,10 @@ void Core::start(bool refresh_library) {
     } catch (const std::exception &e) {
       log::warn("auth", "The previous oculus:// handler could not be put back: {}", e.what());
     }
+  if (!options_.cli && !options_.automation) sign_in_diag::survey(data_, "start");
   worker_ = std::make_unique<Worker>([this] { wake(); });
   import_worker_ = std::make_unique<Worker>([this] { wake(); });
+  headset_worker_ = std::make_unique<Worker>([this] { wake(); });
   download::Manager::Services services;
   // Imports reopen their source with the adb set in Settings (or found).
   services.open_source = [this](std::string_view spec, std::string_view package,
@@ -142,14 +199,13 @@ void Core::start(bool refresh_library) {
   if (refresh_library && session_ && !options_.offline && !options_.launch_requested)
     refresh();
 }
-bool Core::update_available(std::string_view id) const {
+bool Core::newer_build_available(std::string_view id) const {
   const auto *local = installed(id);
-  if (!local)
+  if (!local || !meta::version_binary(id).empty())
     return false;
   auto detail = details_.find(std::string(id));
   if (detail == details_.end()) {
     // Until the details are read: a newer version code in the library listing.
-    // Pinned versions have their own id, so they never match a listing here.
     const auto current = number(Json(local->plan.version_code));
     uint64_t live = 0;
     for (const auto &g : games_)
@@ -160,6 +216,9 @@ bool Core::update_available(std::string_view id) const {
   auto live = number(Json(detail->second.version_code)), current = number(Json(local->plan.version_code));
   return live && current ? live > current
                          : (!detail->second.live_id.empty() && detail->second.live_id != local->plan.binary_id);
+}
+bool Core::update_available(std::string_view id) const {
+  return !update_pinned(id) && newer_build_available(id);
 }
 void Core::shutdown() {
   if (stopped_)
@@ -173,7 +232,6 @@ void Core::shutdown() {
     launch_queue_->pending.clear();
   }
   ++epoch_;
-  browser_.close();
   if (link_handler_ == 1)
     try {
       sign_in_link::restore(data_);
@@ -182,20 +240,25 @@ void Core::shutdown() {
   running_.clear();  // Join IPC handlers before destroying the download manager.
   downloads_.reset();
   queue_lock_.reset();
+  if (headset_worker_)
+    headset_worker_->stop();
   if (import_worker_)
     import_worker_->stop();
   if (worker_)
     worker_->stop();
   worker_.reset();
   import_worker_.reset();
+  headset_worker_.reset();
 }
 void Core::uninstall(const library::Install &install) {
   std::unique_ptr<FileLock> lock;
   try {
     lock = std::make_unique<FileLock>(data_ / "locks" / ("game-" + install.plan.package + ".lock"), false);
   } catch (...) {
-    throw std::runtime_error("Close this game before uninstalling it.");
+    throw std::runtime_error(i18n::tr("Close this game before uninstalling it."));
   }
+  // Its preparation reads the files that go.
+  if (auto preparation = stop_preparation(install.plan.package)) finish_preparation(*preparation);
   // Every version of the game goes, not only the newest: an older folder an
   // update left behind would otherwise keep the game installed (Pinball FX VR:
   // "uninstall removed the update but not the game").
@@ -273,7 +336,7 @@ void Core::apply_settings(library::Settings next, bool announce) {
   }
   log::set_level(static_cast<log::Level>(settings_.log_level));
   if (announce)
-    notice_ = "Settings saved.";
+    notice_ = i18n::tr("Settings saved.");
   rescan();
 }
 void Core::action(const std::function<void()> &fn) {
@@ -663,14 +726,14 @@ void Core::resolve_store_links() {
 }
 void Core::write_store_link(const std::string &package, const std::string &store_id, bool removed) {
   if (!paths::safe_package(package) || (!store_id.empty() && !digits(store_id, 5)))
-    throw std::runtime_error("Invalid store link.");
+    throw std::runtime_error(i18n::tr("Invalid store link."));
   const auto jobs = downloads_ ? downloads_->snapshot() : std::vector<download::Job>{};
   bool changed = false;
   for (auto &i : installs_) {
     if (!i.plan.local || i.plan.package != package || digits(i.plan.app_id, 5))
       continue;
     if (plan_busy(jobs, i.id()))
-      throw std::runtime_error("Wait for this game's download to finish.");
+      throw std::runtime_error(i18n::tr("Wait for this game's download to finish."));
     const auto file = i.directory / "plan.json";
     auto plan = meta::parse_plan(paths::read_json(file));
     plan.store_app_id = store_id;
@@ -775,6 +838,32 @@ std::vector<std::string> Core::game_owners(std::string_view app_id) const {
   // A pinned version belongs to whoever owns the game.
   return library::owning_accounts(games_, account_index_, meta::base_app(app_id));
 }
+const meta::Game *Core::account_game(std::string_view app_id, std::string_view key) const {
+  const auto *account = key.empty() ? nullptr : account_index_.find(key);
+  if (!account) return nullptr;
+  const auto base = meta::base_app(app_id);
+  for (const auto &g : games_)
+    if (g.id == base && g.owned && g.ownership_account == account->account_id) return &g;
+  return nullptr;
+}
+library::TrialStatus Core::trial(std::string_view app_id) const {
+  const auto now = std::chrono::steady_clock::now();
+  if (auto seen = trials_seen_.find(app_id);
+      seen != trials_seen_.end() && now - seen->second.read < std::chrono::seconds(3))
+    return seen->second.status;
+  library::TrialStatus status;
+  const auto key = launch_choice(app_id, play_key(app_id)).account_key;
+  if (const auto *g = account_game(app_id, key); g && g->trial_seconds) {
+    try {
+      status = library::trial_status(
+          *g, library::read_trial(library::trial_file(data_, key, g->id)),
+          std::uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+    } catch (const std::exception &) {
+    }
+  }
+  trials_seen_[std::string(app_id)] = {status, now};
+  return status;
+}
 library::LaunchChoice Core::launch_choice(std::string_view app_id,
                                          std::string_view account) const {
   return library::launch_choice(account_index_, game_owners(app_id), account);
@@ -783,16 +872,15 @@ void Core::add_account() {
   if (std::ranges::count(account_index_.accounts, true,
                          &meta::Account::signed_in) >= 4)
     throw std::runtime_error(
-        "Sign out an account before adding another (maximum four).");
+        i18n::tr("Sign out an account before adding another (maximum four)."));
   sign_in();
 }
 void Core::switch_account(std::string_view key) {
   auto loaded = vault_.load(key);
   if (!loaded)
-    throw std::runtime_error("Reconnect this account before switching.");
+    throw std::runtime_error(i18n::tr("Reconnect this account before switching."));
   vault_.set_active(key);
   ++epoch_;
-  browser_.close();
   auth_.reset();
   signing_in_ = verifying_ = refreshing_ = false;
   details_.clear();
@@ -811,14 +899,13 @@ void Core::switch_account(std::string_view key) {
 }
 void Core::sign_out_account(std::string_view key) {
   if (!meta::valid_account_key(key))
-    throw std::runtime_error("Invalid account key.");
+    throw std::runtime_error(i18n::tr("Invalid account key."));
   const bool active = account_key_ == key;
   downloads_->cancel_account(key);
   vault_.sign_out(key);
   if (active) {
     ++epoch_;
-    browser_.close();
-    auth_.reset();
+      auth_.reset();
     session_.reset();
     account_key_.clear();
     account_scope_.clear();
@@ -833,16 +920,16 @@ void Core::sign_out_account(std::string_view key) {
   }
   reload_accounts();
   notice_ =
-      "Account signed out. Its installed games and saves remain on this PC.";
+      i18n::tr("Account signed out. Its installed games and saves remain on this device.");
 }
 void Core::remove_account(std::string_view key, bool delete_saves) {
   std::string selected(key);
   if (!meta::valid_account_key(selected))
-    throw std::runtime_error("Invalid account key.");
+    throw std::runtime_error(i18n::tr("Invalid account key."));
   for (const auto &[id, running] : running_)
     if (running.process.active())
       throw std::runtime_error(
-          "Close running games before removing an account.");
+          i18n::tr("Close running games before removing an account."));
   sign_out_account(selected);
   vault_.remove(selected);
   if (delete_saves)
@@ -1029,7 +1116,7 @@ void Core::add_owned() {
   // the last run of digits long enough to be an app id.
   std::string id = store_link::id_from_link(owned_link_);
   if (id.empty()) {
-    error("Paste the game's Meta store link, like meta.com/experiences/1234567890123456.");
+    error(i18n::tr("Paste the game's Meta store link, like meta.com/experiences/1234567890123456."));
     return;
   }
   adding_ = true;
@@ -1044,14 +1131,15 @@ void Core::add_owned() {
         adding_ = false;
         action([&] {
           if (snapshot.games.empty())
-            throw std::runtime_error("Meta says this account does not own that game.");
+            throw std::runtime_error(i18n::tr("Meta says this account does not own that game."));
           if (session_ && !session_->account_id.empty() && session_->account_id != snapshot.account_id)
-            throw std::runtime_error("Meta returned a different account. Sign out and reconnect.");
+            throw std::runtime_error(i18n::tr("Meta returned a different account. Sign out and reconnect."));
           library::merge(games_, snapshot, account_scope_);
           save_library();
           owned_link_.clear();
           log::info("library", "Added {} from its store listing", snapshot.games.front().id);
-          notice_ = snapshot.games.front().name + " is in your library.";
+          // i18n: {0} is the game's name, just added to the library from its store link.
+          notice_ = i18n::trf("{0} is in your library.", snapshot.games.front().name);
           fill_metadata();
         });
       };
@@ -1068,7 +1156,7 @@ void Core::add_owned() {
 }
 void Core::refresh() {
   if (options_.offline) {
-    notice_ = "Offline mode. Restart without --offline to connect to Meta.";
+    notice_ = i18n::tr("Offline mode. Restart without --offline to connect to Meta.");
     return;
   }
   if (refreshing_ || !session_)
@@ -1093,7 +1181,7 @@ void Core::refresh() {
             if (session_ && !session_->account_id.empty() &&
                 session_->account_id != snapshot.account_id)
               throw std::runtime_error(
-                  "Meta returned a different account. Sign out and reconnect.");
+                  i18n::tr("Meta returned a different account. Sign out and reconnect."));
             account_scope_ = snapshot.account_id;
             if (session_)
               session_->account_id = snapshot.account_id;
@@ -1186,14 +1274,16 @@ void Core::select(std::string id) {
 }
 void Core::sign_in() {
   if (options_.offline) {
-    notice_ = "Sign-in needs a connection. Restart without --offline.";
+    notice_ = i18n::tr("Sign-in needs a connection. Restart without --offline.");
     return;
   }
   if (signing_in_)
     return;
   signing_in_ = true;
   verifying_ = false;
-  auth_status_ = "Opening secure Meta sign-in...";
+  auth_status_ = i18n::tr("Opening secure Meta sign-in...");
+  log::info("auth", "Sign-in started.");
+  sign_in_diag::begin(data_);
   notice_.clear();
   auto epoch = ++epoch_;
   refreshing_ = false;
@@ -1209,18 +1299,34 @@ void Core::sign_in() {
       return [this, epoch, auth, url] {
         if (epoch != epoch_)
           return;
+        log::info("auth", "Meta's sign-in link: {}", url_for_log(url));
         auth_ = auth;
         auth_url_ = url;
-        auth_manual_ = false;
         auth_paste_error_.clear();
-        if (auth_window_)
-          action([&] { browser_.open(url, data_); });
-        auth_status_ = auth_window_ ? "Complete sign-in in the Meta window." : "Waiting for the sign-in address.";
+        // Sign-in happens in the user's own browser, which has their saved
+        // passwords and passkeys; Meta's Continue button hands the oculus://
+        // address back through sign_in_link (or the user pastes it). The command
+        // line prints the link and reads the address.
+        auth_manual_ = true;
+        if (options_.cli || options_.automation) {
+          auth_status_ = i18n::tr("Waiting for the sign-in address.");
+          return;
+        }
+        try {
+          if (!meta::auth_navigation_allowed(url)) throw std::runtime_error("the address is outside Meta's domains");
+          open_url(url);
+          auth_status_ = i18n::tr("Meta's sign-in opened in your browser. Sign in there; the steps are below.");
+        } catch (const std::exception &e) {
+          log::warn("auth", "The sign-in link could not open in a browser: {}", e.what());
+          auth_status_ = i18n::tr("Open the sign-in link below in a browser.");
+        }
       };
     } catch (...) {
       auto e = exception_text();
       return [this, epoch, e] {
         if (epoch == epoch_) {
+          log::warn("auth", "Sign-in could not start: {}", e);
+          sign_in_diag::end("could not start");
           signing_in_ = false;
           auth_status_.clear();
           error(e);
@@ -1235,7 +1341,6 @@ void Core::sign_out() {
     return;
   }
   ++epoch_;
-  browser_.close();
   auth_.reset();
   downloads_->cancel_all();
   session_.reset();
@@ -1251,17 +1356,17 @@ void Core::sign_out() {
   library_partial_ = false;
   auth_status_.clear();
   secrets_.clear();
-  notice_ = "Signed out. Installed games remain on this PC.";
+  notice_ = i18n::tr("Signed out. Installed games remain on this device.");
 }
 void Core::install(const meta::Game &g, const fs::path &root) {
   if (options_.offline)
-    throw std::runtime_error("Downloads are unavailable in offline mode.");
+    throw std::runtime_error(i18n::tr("Downloads are unavailable in offline mode."));
   if (!session_)
-    throw std::runtime_error("Sign in to install or update this game.");
+    throw std::runtime_error(i18n::tr("Sign in to install or update this game."));
   const auto *current = installed(g.id, false);
   auto target = current ? root_of(*current) : root.empty() ? settings_.games : root.lexically_normal();
   if (!target.is_absolute())
-    throw std::runtime_error("Choose an absolute folder to install to.");
+    throw std::runtime_error(i18n::tr("Choose an absolute folder to install to."));
   if (!std::ranges::contains(settings_.roots(), target)) {
     fs::create_directories(target);
     auto next = settings_;
@@ -1315,22 +1420,22 @@ const library::Install *Core::installed_build(std::string_view app_id, std::stri
 }
 size_t Core::install_versions(const meta::Game &g, const std::vector<meta::Build> &chosen, const fs::path &root) {
   if (options_.offline)
-    throw std::runtime_error("Downloads are unavailable in offline mode.");
+    throw std::runtime_error(i18n::tr("Downloads are unavailable in offline mode."));
   if (!digits(g.id, 5))
-    throw std::runtime_error("Only games from the Meta store have other versions.");
+    throw std::runtime_error(i18n::tr("Only games from the Meta store have other versions."));
   const auto game_copy = g;
   const auto owner = owner_for(game_copy.id);
   if (!owner.empty() && owner != account_key_) {
     auto other = account(owner);
     if (!other || !other->signed_in || other->needs_reauth)
-      throw std::runtime_error("Reconnect the owning account before installing.");
+      throw std::runtime_error(i18n::tr("Reconnect the owning account before installing."));
     switch_account(owner);
   }
   if (!session_)
-    throw std::runtime_error("Sign in to install this game.");
+    throw std::runtime_error(i18n::tr("Sign in to install this game."));
   auto target = root.empty() ? settings_.games : root.lexically_normal();
   if (!target.is_absolute())
-    throw std::runtime_error("Choose an absolute folder to install to.");
+    throw std::runtime_error(i18n::tr("Choose an absolute folder to install to."));
   if (!std::ranges::contains(settings_.roots(), target)) {
     fs::create_directories(target);
     auto next = settings_;
@@ -1364,6 +1469,42 @@ void Core::set_in_steam(std::string_view app_id, bool in) {
   settings_.save(data_);
   sync_steam();
 }
+void Core::set_update_pinned(std::string_view app_id, bool pinned) {
+  if (!meta::version_binary(app_id).empty()) return;
+  const std::string id(app_id);
+  if (pinned == settings_.pinned_updates.contains(id)) return;
+  if (pinned) settings_.pinned_updates.insert(id);
+  else settings_.pinned_updates.erase(id);
+  settings_.save(data_);
+}
+void Core::request_developer_posts(std::string_view app_id, bool force) {
+  const std::string store_id = store_id_of(app_id);
+  if (options_.offline || !digits(store_id, 5)) return;
+  if (!force && (dev_posts_.contains(store_id) || dev_posts_error_.contains(store_id))) return;
+  if (!dev_posts_pending_.insert(store_id).second) return;
+  dev_posts_error_.erase(store_id);
+  const auto epoch = epoch_;
+  worker_->submit([this, epoch, store_id](std::stop_token stop) -> Worker::Completion {
+    std::vector<meta::DeveloperPost> posts;
+    std::string failure;
+    try {
+      // Anonymous public storefront request: never sends account credentials.
+      posts = meta::Store({}, stop).developer_posts(store_id);
+    } catch (...) {
+      failure = exception_text();
+    }
+    return [this, epoch, store_id, posts = std::move(posts), failure = std::move(failure)] {
+      dev_posts_pending_.erase(store_id);
+      if (epoch != epoch_) return;
+      if (failure.empty()) {
+        dev_posts_[store_id] = std::move(posts);
+        dev_posts_error_.erase(store_id);
+      } else {
+        dev_posts_error_[store_id] = failure;
+      }
+    };
+  });
+}
 void Core::set_hidden(std::string_view app_id, bool hidden) {
   const std::string id(app_id);
   if (hidden == settings_.hidden.contains(id)) return;
@@ -1393,7 +1534,7 @@ void Core::install_for_owner(const meta::Game &g, const fs::path &root) {
   if (!owner.empty() && owner != account_key_) {
     auto other = account(owner);
     if (!other || !other->signed_in || other->needs_reauth)
-      throw std::runtime_error("Reconnect the owning account before installing.");
+      throw std::runtime_error(i18n::tr("Reconnect the owning account before installing."));
     switch_account(owner);
   }
   install(game_copy, root);
@@ -1416,7 +1557,7 @@ std::vector<meta::Addon> Core::addons(std::string_view app) const {
       addon.installed =
           install && library::addon_installed(*install, addon.sku);
     } catch (const fs::filesystem_error &) {
-      addon.error = "Could not verify installed add-on files. Rescan to retry.";
+      addon.error = i18n::tr("Could not verify installed add-on files. Rescan to retry.");
     }
     if (auto error = addon_errors_.find(std::string(app));
         error != addon_errors_.end())
@@ -1495,15 +1636,15 @@ void Core::refresh_addons(std::string app) {
 }
 void Core::install_addon(std::string_view app, std::string_view sku) {
   if (options_.offline || !session_)
-    throw std::runtime_error("Sign in to install add-ons.");
+    throw std::runtime_error(i18n::tr("Sign in to install add-ons."));
   auto current = installed(app);
   if (!current)
-    throw std::runtime_error("Install the base game before its add-ons.");
+    throw std::runtime_error(i18n::tr("Install the base game before its add-ons."));
   auto list = addons(app);
   auto addon = std::ranges::find(list, sku, &meta::Addon::sku);
   if (addon == list.end() || !addon->owned)
     throw std::runtime_error(
-        "Refresh add-ons to confirm ownership before installing.");
+        i18n::tr("Refresh add-ons to confirm ownership before installing."));
   downloads_->enqueue_addon(std::string(app), addon->name, root_of(*current),
                             current->plan.binary_id, std::string(sku),
                             session_->access_token);
@@ -1511,10 +1652,10 @@ void Core::install_addon(std::string_view app, std::string_view sku) {
 void Core::uninstall_addon(std::string_view app, std::string_view sku) {
   auto current = installed(app, false);
   if (!current)
-    throw std::runtime_error("Installed game was not found.");
+    throw std::runtime_error(i18n::tr("Installed game was not found."));
   auto running = running_.find(std::string(app));
   if (running != running_.end() && !running->second.exit)
-    throw std::runtime_error("Close this game before removing an add-on.");
+    throw std::runtime_error(i18n::tr("Close this game before removing an add-on."));
   FileLock lock(data_ / "locks" / ("game-" + current->plan.package + ".lock"), false);
   downloads_->uninstall_addon(app, root_of(*current), current->plan.binary_id,
                               sku);
@@ -1522,22 +1663,22 @@ void Core::uninstall_addon(std::string_view app, std::string_view sku) {
 }
 // The game's lock, held while its saves are imported or sent; another import or
 // export, or the game running from another launcher, holds it already.
-static std::shared_ptr<FileLock> save_lock(const fs::path &data, const std::string &package) {
+std::shared_ptr<FileLock> save_lock(const fs::path &data, const std::string &package) {
   try {
     return std::make_shared<FileLock>(data / "locks" / ("game-" + package + ".lock"), false);
   } catch (...) {
-    throw std::runtime_error("This game's saves are in use: another save import or export is still running, "
-                             "or the game is open in another Venture window.");
+    throw std::runtime_error(i18n::tr("This game's saves are in use: another save import or export is still running, "
+                                      "or the game is open in another Venture window."));
   }
 }
 Core::SaveImport Core::import_saves(std::string_view app_id, const fs::path &folder, std::string serial) {
   auto current = installed(app_id, false);
-  if (!current) throw std::runtime_error("Install this game before importing its save data.");
-  if (current->plan.pinned) throw std::runtime_error("Save data imports go to the game's own install.");
+  if (!current) throw std::runtime_error(i18n::tr("Install this game before importing its save data."));
+  if (current->plan.pinned) throw std::runtime_error(i18n::tr("Save data imports go to the game's own install."));
   const auto package = current->plan.package;
   auto running = running_.find(std::string(app_id));
   if (running != running_.end() && !running->second.exit)
-    throw std::runtime_error("Close this game before importing its save data.");
+    throw std::runtime_error(i18n::tr("Close this game before importing its save data."));
   // Also keeps the game from starting until the import is done.
   auto lock = save_lock(data_, package);
   auto key = launch_choice(app_id, play_key(app_id)).account_key;
@@ -1546,12 +1687,13 @@ Core::SaveImport Core::import_saves(std::string_view app_id, const fs::path &fol
     return [data = data_, key, package, folder, lock](std::stop_token stop) {
       auto found = saves::find_local(folder, package);
       if (!found)
-        throw std::runtime_error("No save data for " + package + " was found there. Pick a copy of the game's "
-                                 "Android/data/" + package + " folder, or of its files folder.");
+        // i18n: {0} is the game's Android package name (com.studio.game); Android/data/{0} is a folder on the headset.
+        throw std::runtime_error(i18n::trf("No save data for {0} was found there. Pick a copy of the game's "
+                                           "Android/data/{0} folder, or of its files folder.", package));
       return saves::import_local(data, key, package, *found, stop);
     };
   const auto adb = adb_path();
-  if (adb.empty()) throw std::runtime_error("adb was not found. Install Android platform-tools, or set adb's location in Settings.");
+  if (adb.empty()) throw std::runtime_error(i18n::tr("adb was not found. Install Android platform-tools, or set adb's location in Settings."));
   return [data = data_, key, package, adb, serial, lock](std::stop_token stop) {
     return saves::import_headset(data, key, package, headset(adb, serial, stop), stop);
   };
@@ -1561,8 +1703,8 @@ android::adb::Client Core::headset(const fs::path &adb, std::string serial, std:
     auto devices = android::adb::Client(adb).devices(stop);
     auto ready = std::ranges::find_if(devices, &android::adb::Device::ready);
     if (ready == devices.end())
-      throw std::runtime_error(devices.empty() ? "No headset found. Connect it with a USB cable (or turn on Wi-Fi "
-                                                 "debugging) and enable developer mode in the Meta Horizon app."
+      throw std::runtime_error(devices.empty() ? i18n::tr("No headset found. Connect it with a USB cable (or turn on Wi-Fi "
+                                                          "debugging) and enable developer mode in the Meta Horizon app.")
                                                : android::adb::state_message(devices.front()));
     serial = ready->serial;
   }
@@ -1570,41 +1712,44 @@ android::adb::Client Core::headset(const fs::path &adb, std::string serial, std:
 }
 Core::SaveExport Core::export_saves(std::string_view app_id, std::string serial) {
   auto current = installed(app_id, false);
-  if (!current) throw std::runtime_error("Install this game before sending its save data.");
-  if (current->plan.pinned) throw std::runtime_error("Save data exports come from the game's own install.");
+  if (!current) throw std::runtime_error(i18n::tr("Install this game before sending its save data."));
+  if (current->plan.pinned) throw std::runtime_error(i18n::tr("Save data exports come from the game's own install."));
   const auto package = current->plan.package;
   auto running = running_.find(std::string(app_id));
   if (running != running_.end() && !running->second.exit)
-    throw std::runtime_error("Close this game before sending its save data.");
+    throw std::runtime_error(i18n::tr("Close this game before sending its save data."));
   // Keeps the game from starting (and changing its saves) while they are sent.
   auto lock = save_lock(data_, package);
   auto key = launch_choice(app_id, play_key(app_id)).account_key;
   if (key.empty()) key = "local";
   const auto adb = adb_path();
-  if (adb.empty()) throw std::runtime_error("adb was not found. Install Android platform-tools, or set adb's location in Settings.");
+  if (adb.empty()) throw std::runtime_error(i18n::tr("adb was not found. Install Android platform-tools, or set adb's location in Settings."));
   return [data = data_, key, package, adb, serial, lock](std::stop_token stop) {
     return saves::export_headset(data, key, package, headset(adb, serial, stop), stop);
   };
 }
 void Core::export_saves_later(std::string_view app_id) {
   auto task = export_saves(app_id);
-  notice_ = "Sending save data to the headset...";
+  notice_ = i18n::tr("Sending save data to the headset...");
   import_worker_->submit([this, task = std::move(task)](std::stop_token stop) -> Worker::Completion {
     std::string message;
     bool sent = false;
     try {
       auto n = task(stop);
-      message = std::format("Sent {} save file{} to the headset.{}{}{}{}", n.files, n.files == 1 ? "" : "s",
-                            n.kept ? std::format(" {} {} the headset would not back up {} left unchanged (see the log).",
-                                                 n.kept, n.kept == 1 ? "file" : "files", n.kept == 1 ? "was" : "were")
-                                   : "",
-                            n.removed ? std::format(" Removed {} {} from the headset that Venture's copy doesn't have.",
-                                                    n.removed, n.removed == 1 ? "file" : "files")
-                                      : "",
-                            n.backup.empty() ? "" : " The headset's previous saves are kept in a backup.",
-                            n.has_private ? " Settings and saves the game keeps in private storage stay as they are "
-                                            "on the headset."
-                                          : "");
+      // i18n: Notice after a game's saves were sent to the headset; the sentences below may follow it.
+      message = i18n::trn("Sent {0} save file to the headset.", "Sent {0} save files to the headset.", n.files);
+      if (n.kept)
+        message += " " + i18n::trn("{0} file the headset would not back up was left unchanged (see the log).",
+                                   "{0} files the headset would not back up were left unchanged (see the log).",
+                                   n.kept);
+      if (n.removed)
+        message += " " + i18n::trn("Removed {0} file from the headset that Venture's copy doesn't have.",
+                                   "Removed {0} files from the headset that Venture's copy doesn't have.", n.removed);
+      if (!n.backup.empty())
+        message += std::string(" ") + i18n::tr("The headset's previous saves are kept in a backup.");
+      if (n.has_private)
+        message += std::string(" ") + i18n::tr("Settings and saves the game keeps in private storage stay as they are "
+                                               "on the headset.");
       sent = true;
     } catch (...) {
       message = exception_text();
@@ -1617,17 +1762,19 @@ void Core::export_saves_later(std::string_view app_id) {
 }
 void Core::import_saves_later(std::string_view app_id, const fs::path &folder) {
   auto task = import_saves(app_id, folder);
-  notice_ = "Importing save data...";
+  notice_ = i18n::tr("Importing save data...");
   import_worker_->submit([this, task = std::move(task)](std::stop_token stop) -> Worker::Completion {
     std::string message;
     bool imported = false;
     try {
       auto n = task(stop);
-      message = std::format("Imported {} save file{}.{}{}", n.files, n.files == 1 ? "" : "s",
-                            n.skipped ? std::format(" {} the headset would not send {} skipped (see the log).", n.skipped,
-                                                    n.skipped == 1 ? "file" : "files")
-                                      : "",
-                            n.backup.empty() ? "" : " The save data it replaced is kept in a backup.");
+      // i18n: Notice after a game's saves were imported; the sentences below may follow it.
+      message = i18n::trn("Imported {0} save file.", "Imported {0} save files.", n.files);
+      if (n.skipped)
+        message += " " + i18n::trn("{0} file the headset would not send was skipped (see the log).",
+                                   "{0} files the headset would not send were skipped (see the log).", n.skipped);
+      if (!n.backup.empty())
+        message += std::string(" ") + i18n::tr("The save data it replaced is kept in a backup.");
       imported = true;
     } catch (...) {
       message = exception_text();
@@ -1641,7 +1788,7 @@ void Core::import_saves_later(std::string_view app_id, const fs::path &folder) {
 void Core::install_all_owned_addons(std::string_view app) {
   if (!addons_.contains(std::string(app)))
     throw std::runtime_error(
-        "Refresh add-ons to confirm ownership before installing.");
+        i18n::tr("Refresh add-ons to confirm ownership before installing."));
   for (auto &addon : addons(app))
     if (addon.owned && !addon.installed && !addon.downloading)
       install_addon(app, addon.sku);
@@ -1709,6 +1856,30 @@ Json Core::request_launch(const std::shared_ptr<LaunchQueue>& queue,
     request->cancel();
   return {{"success", result.get()}};
 }
+std::optional<std::uint64_t> Core::android_2d_download(std::string_view id) const {
+  const auto bin = paths::executable().parent_path();
+  const auto component = layoutlib_component::manifest(bin);
+  if (!component || !layoutlib_component::find(bin, data_).empty()) return std::nullopt;
+  const auto *install = installed(id);
+  if (!install) return std::nullopt;
+  for (const auto &f : install->plan.files) {
+    if (f.kind != "apk" || !f.base()) continue;
+    try {
+      // The runtime's rule (core/process.cpp): a 2D launch activity, an
+      // immersive app whose own code draws Android views, or a game that died
+      // on Android API only the component has.
+      const auto apk = install->directory / paths::from_utf8(f.name);
+      const auto manifest = android::read_apk(apk);
+      if (android::launches_2d(manifest) || android::uses_android_views(apk, manifest.package) ||
+          layoutlib_component::needs_2d(data_, manifest.package))
+        return component->size;
+    } catch (const std::exception &e) {
+      log::warn("launch", "Could not read {}'s manifest: {}", f.name, e.what());
+    }
+    break;
+  }
+  return std::nullopt;
+}
 void Core::launch_game(std::string_view id, std::string_view requested,
                        const LaunchDetails& details, std::shared_ptr<LaunchRequest> reply) {
   // Any installed game launches; the account only decides whose platform
@@ -1716,7 +1887,7 @@ void Core::launch_game(std::string_view id, std::string_view requested,
   auto choice = requested == "local" ? library::LaunchChoice{}
                                      : launch_choice(id, requested);
   if (choice.status == library::LaunchStatus::reconnect)
-    throw std::runtime_error("Reconnect that account before playing, or choose another.");
+    throw std::runtime_error(i18n::tr("Reconnect that account before playing, or choose another."));
   const std::string game_id(id);
   auto i = installed(game_id);
   if (!i) {
@@ -1725,17 +1896,72 @@ void Core::launch_game(std::string_view id, std::string_view requested,
     if (auto partial = installed(game_id, false)) {
       auto missing = library::missing_expansions(*partial);
       if (!missing.empty() && partial->plan.local)
-        throw std::runtime_error(std::format(
-            "Its install lacks the expansion file {}. Import the game again together with that file (it is in "
-            "Android/obb/{} on the headset).", missing.front(), partial->plan.package));
+        // i18n: {0} is an expansion (OBB) file name, {1} the game's Android package name.
+        throw std::runtime_error(i18n::trf(
+            "Its install lacks the expansion file {0}. Import the game again together with that file (it is in "
+            "Android/obb/{1} on the headset).", missing.front(), partial->plan.package));
       if (!missing.empty())
-        throw std::runtime_error(std::format(
-            "This game is not completely installed: its expansion file {} is missing. Resume its download first.",
+        // i18n: {0} is an expansion (OBB) file name.
+        throw std::runtime_error(i18n::trf(
+            "This game is not completely installed: its expansion file {0} is missing. Resume its download first.",
             missing.front()));
     }
     throw std::runtime_error(
-        "This game is not completely installed. Resume its download first.");
+        i18n::tr("This game is not completely installed. Resume its download first."));
   }
+  // A free trial the account holds ends as on a Quest: once its play time,
+  // its 30 days or Meta's grant is used up the game no longer starts, and its
+  // saves stay for when it is bought. The runtime counts the play time.
+  [[maybe_unused]] std::string trial_path;
+  [[maybe_unused]] std::uint32_t trial_seconds = 0;
+  if (const auto *g = account_game(game_id, choice.account_key); g && g->trial_seconds) {
+    const auto file = library::trial_file(data_, choice.account_key, g->id);
+    const auto now = std::uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+    if (library::trial_status(*g, library::read_trial(file), now).ended)
+      throw std::runtime_error(i18n::tr(
+          "The free trial of this game has ended. Buy it on the Meta Horizon Store to keep playing; your progress "
+          "is kept."));
+    trial_path = paths::utf8(file);
+    trial_seconds = g->trial_seconds;
+  }
+#ifdef __ANDROID__
+  // On a headset a game runs as its own app, adapted and installed on the
+  // device (headset_play.h), not through venture-runtime.
+  if (launch_pending_.contains(game_id))
+    throw std::runtime_error(i18n::tr("This game is already starting."));
+  launch_pending_.insert(game_id);
+  notice_ = i18n::tr("Preparing the game for this headset\xE2\x80\xA6");
+  // The asset files the game downloads while it runs, as the PC runtime's pipe gets them.
+  PipeChannel::Handler assets;
+  if (!i->plan.local && !choice.account_key.empty()) {
+    try {
+      assets = download::asset_launcher_handler(*downloads_, data_, root_of(*i), i->directory, choice.account_key);
+    } catch (const std::exception& e) {
+      log::warn("launcher", "{} gets no asset downloads: {}", game_id, e.what());
+    }
+  }
+  headset_worker_->submit([this, install = *i, account = choice.account_key, game_id,
+                           assets = std::move(assets)](std::stop_token stop) mutable -> Worker::Completion {
+    std::string failure;
+    try {
+      headset::play(install, account, data_, std::move(assets), stop, [this](std::string step) {
+        std::lock_guard lock(headset_status_mutex_);
+        headset_status_ = std::move(step);
+        wake();
+      });
+    } catch (...) {
+      failure = exception_text();
+    }
+    return [this, game_id, failure] {
+      launch_pending_.erase(game_id);
+      if (failure.empty())
+        notice_.clear();
+      else
+        error(failure);
+    };
+  });
+  return;
+#endif
   // A manifest another installer wrote (the legacy CLI) lacks the launcher's
   // catalog record. With an account, Play upgrades it from Meta's same-build
   // catalog before the runtime reads it, as selecting the game would.
@@ -1756,14 +1982,14 @@ void Core::launch_game(std::string_view id, std::string_view requested,
       catalog_token = owner->access_token;
   if ((running_.contains(game_id) && running_[game_id].process.active()) ||
       launch_pending_.contains(game_id))
-    throw std::runtime_error("This game is already running or starting.");
+    throw std::runtime_error(i18n::tr("This game is already running or starting."));
   // Versions of one game share its package, as on a headset: one at a time.
   for (const auto &other : launch_pending_)
     if (auto o = installed(other, false); o && o->plan.package == i->plan.package)
-      throw std::runtime_error("Another version of this game is starting.");
+      throw std::runtime_error(i18n::tr("Another version of this game is starting."));
   for (const auto &[other, r] : running_)
     if (auto o = installed(other, false); o && other != game_id && r.process.active() && o->plan.package == i->plan.package)
-      throw std::runtime_error("Another version of this game is running. Quit it first.");
+      throw std::runtime_error(i18n::tr("Another version of this game is running. Quit it first."));
   launch_pending_.insert(game_id);
   const auto install = *i;
   try {
@@ -1771,7 +1997,7 @@ void Core::launch_game(std::string_view id, std::string_view requested,
         data_ / "locks" / ("game-" + install.plan.package + ".lock"), false);
   } catch (...) {
     launch_pending_.erase(game_id);
-    throw std::runtime_error("This game is already running in another Venture launcher.");
+    throw std::runtime_error(i18n::tr("This game is already running in another Venture launcher."));
   }
   const auto app_id = game_id;
   // The runtime's account for saves and platform calls; "local" is none.
@@ -1783,11 +2009,16 @@ void Core::launch_game(std::string_view id, std::string_view requested,
     log::warn("launcher", "Using the runtime set by VENTURE_RUNTIME: {}",
               paths::utf8(runtime));
   notice_ = catalog_token.empty()
-                ? "Preparing application credentials..."
-                : "Updating the installation manifest from Meta...";
+                ? i18n::tr("Preparing application credentials...")
+                : i18n::tr("Updating the installation manifest from Meta...");
+  // A preparation running now would hold the caches the game writes; it stops at once
+  // and the game starts once it is gone.
+  auto preparation = stop_preparation();
   worker_->submit([this, install, app_id, key, runtime, root, details, reply,
-                   console, catalog_token](std::stop_token stop) -> Worker::Completion {
+                   console, catalog_token, preparation, trial_path,
+                   trial_seconds](std::stop_token stop) -> Worker::Completion {
     try {
+      if (preparation) finish_preparation(*preparation);
       if (reply) {
         std::lock_guard lock(reply->mutex);
         if (reply->done) return [this, app_id] {
@@ -1831,9 +2062,9 @@ void Core::launch_game(std::string_view id, std::string_view requested,
       if (error)
         throw std::runtime_error(error.message);
       if (stop.stop_requested())
-        throw std::runtime_error("Game launch cancelled.");
+        throw std::runtime_error(i18n::tr("Game launch cancelled."));
       return [this, install, app_id, key, runtime, root, console, broker,
-              details, reply, catalog = std::move(catalog)] {
+              details, reply, catalog = std::move(catalog), trial_path, trial_seconds] {
         launch_pending_.erase(app_id);
         if (reply && !reply->begin()) {
           game_locks_.erase(app_id);
@@ -1844,17 +2075,17 @@ void Core::launch_game(std::string_view id, std::string_view requested,
           auto valid = broker->handle(Json{{"op", "validate"}});
           if (number(valid, "error") != 0)
             throw std::runtime_error(
-                "Account changed while the game was starting. Try again.");
+                i18n::tr("Account changed while the game was starting. Try again."));
           if (catalog) {
             if (!std::ranges::contains(settings_.roots(), root) ||
                 paths::game_dir(root, catalog->package, catalog->folder()) !=
                     install.directory)
               throw std::runtime_error(
-                  "The library folders changed while the game was starting. Try "
-                  "again.");
+                  i18n::tr("The library folders changed while the game was starting. Try "
+                           "again."));
             if (!downloads_->refresh_catalog(root, *catalog))
               throw std::runtime_error(
-                  "Wait for this game's downloads to finish, then play again.");
+                  i18n::tr("Wait for this game's downloads to finish, then play again."));
             log::info("launcher",
                       "Upgraded the installation manifest of {} from Meta's "
                       "catalog before launch.",
@@ -1894,6 +2125,17 @@ void Core::launch_game(std::string_view id, std::string_view requested,
           // page. Smoke and automation runs open no mirror window.
           Environment environment = library::launch_environment(settings_, app_id, options_.automation);
           environment.push_back({"VENTURE_CONTROLLER_REPORT", paths::utf8(data_ / "controllers.json")});
+          // Which controller the game knows (Touch, or a Gear VR era app's Gear VR controller).
+          environment.push_back({"VENTURE_APP_FACTS", paths::utf8(app_facts_file(app_id))});
+          // The newest Meta VR OS SDK seen; the runtime's own floor without one.
+          if (const int sdk = library::cached_metavr_os_sdk(data_))
+            environment.push_back({"VENTURE_METAVR_OS_SDK", std::to_string(sdk)});
+          // A trial's play time, which the runtime counts into its record.
+          if (trial_seconds) {
+            environment.push_back({"VENTURE_TRIAL_FILE", trial_path});
+            environment.push_back({"VENTURE_TRIAL_SECONDS", std::to_string(trial_seconds)});
+          }
+          const auto removed = own_identity(environment);
           r.process.spawn(runtime, args, r.console, console,
                           [broker, routes = std::move(routes), details, key, queue = launch_queue_](const Json &request) {
                             const auto op = str(request, "op");
@@ -1906,7 +2148,7 @@ void Core::launch_game(std::string_view id, std::string_view requested,
                             for (const auto &[prefix, handler] : routes)
                               if (op.starts_with(prefix)) return handler(request);
                             return broker->handle(request);
-                          }, environment);
+                          }, environment, removed);
           success = true; // the process is running, even if cache bookkeeping fails
           r.exit.reset();
           r.tail.clear();
@@ -1938,23 +2180,142 @@ void Core::launch_game(std::string_view id, std::string_view requested,
     }
   });
 }
+// A complete install not launched since it was installed (no cache folder yet; installed in
+// the last two weeks, so older libraries never all start preparing at once), or one whose
+// preparation by this runtime build stopped before it finished.
+bool Core::needs_preparation(const library::Install &install) const {
+  if (!install.complete) return false;
+  const auto cache = data_ / "cache" / install.plan.package /
+      (install.plan.pinned ? install.directory.filename() : paths::from_utf8(install.plan.version_code));
+  switch (first_launch::stamp_state(cache, settings_.runtime)) {
+  case first_launch::State::complete: return false;
+  case first_launch::State::started: return true;
+  case first_launch::State::none: break;
+  }
+  std::error_code error;
+  if (fs::exists(cache, error) || error) return false;
+  const auto installed = fs::last_write_time(install.directory / "plan.json", error);
+  return !error && fs::file_time_type::clock::now() - installed < std::chrono::days(14);
+}
+std::shared_ptr<Core::Preparation> Core::stop_preparation(std::string_view package) {
+  if (!preparing_ || (!package.empty() && preparing_->package != package)) return nullptr;
+  preparing_->stopped = true;
+  preparing_->process.request_stop();
+  log::info("launcher", "Stopping the first-launch preparation of {}.", preparing_->app_id);
+  return std::exchange(preparing_, nullptr);
+}
+void Core::finish_preparation(Preparation &preparation) {
+  // Native translation stops within milliseconds; a Java conversion in progress finishes first
+  // (the game would wait for it anyway).
+  if (preparation.process.wait(20000)) return;
+  log::warn("launcher", "The first-launch preparation of {} did not stop; ending it.", preparation.app_id);
+  preparation.process.terminate();
+  preparation.process.wait(5000);
+}
+// Prepares the first launch of new installs while the launcher is open and no game runs:
+// the work every first launch does before it can start (native libraries, Java conversion,
+// translated code) is then done before the player presses Play.
+void Core::prepare_tick() {
+  if (!options_.interactive()) return;
+  const bool game_busy = !launch_pending_.empty() ||
+      std::ranges::any_of(running_, [](const auto &r) { return r.second.process.active(); });
+  if (preparing_) {
+    if (auto code = preparing_->process.poll()) {
+      const auto install = installed(preparing_->app_id);
+      if (install && needs_preparation(*install) && ++prepare_failures_[preparing_->app_id] == 2)
+        log::warn("launcher", "First-launch preparation of {} stopped twice (exit {}); its first launch does the work.",
+                  preparing_->app_id, *code);
+      else
+        log::info("launcher", "First-launch preparation of {} ended (exit {}).", preparing_->app_id, *code);
+      preparing_.reset();
+    } else if (game_busy && !preparing_->stopped) {
+      // A game started some other way (a Steam shortcut): the runtime stops it too.
+      stop_preparation();
+    }
+    return;
+  }
+  if (game_busy || scanning_ || now_ms() - prepare_poll_ < 5000) return;
+  prepare_poll_ = now_ms();
+  for (const auto &install : installs_) {
+    const auto id = install.id();
+    if (prepare_failures_[id] >= 2 || !needs_preparation(install)) continue;
+    auto preparation = std::make_shared<Preparation>();
+    preparation->app_id = id;
+    preparation->package = install.plan.package;
+    const auto log_file = data_ / "logs" / ("prepare-" + install.plan.package + ".log");
+    // Never in the player's way: a failure is only logged, and the first launch does the work.
+    try {
+      library::rotate_log(log_file);
+      // The game's own launch settings: the translated code is only valid for the same options.
+      auto environment = library::launch_environment(settings_, id, true);
+      const auto removed = own_identity(environment);
+      preparation->process.spawn(settings_.runtime,
+                                 {"--game", paths::utf8(install.directory), "--package", install.plan.package,
+                                  "--account", play_key(id).empty() ? "local" : play_key(id), "--prepare",
+                                  "--log", paths::utf8(log_file), "--parent-pid", std::to_string(current_process_id())},
+                                 data_ / "logs" / ("prepare-" + install.plan.package + ".console.log"), false, {},
+                                 environment, removed);
+      log::info("launcher", "Preparing the first launch of {} in the background.", id);
+      preparing_ = preparation;
+    } catch (const std::exception &e) {
+      log::warn("launcher", "Could not prepare the first launch of {}: {}", id, e.what());
+      ++prepare_failures_[id];
+    }
+    return;
+  }
+}
 fs::path Core::save_debug_report(std::string_view app_id, std::string_view version) const {
   DebugReport request{.data = data_, .version = std::string(version)};
+  request.runtime = host_.runtime;
+  // No game asked for: the most recent launch, with its installation (the
+  // game's own over a pinned version) so its settings and files are reported.
   // A game no longer installed falls back to the most recent launch.
+  const std::string latest = app_id.empty() ? latest_launched_package(data_) : std::string();
+  const library::Install *found = nullptr;
   for (const auto &install : installs_)
-    if (!app_id.empty() && install.id() == app_id) {
-      request.package = install.plan.package;
-      request.app_id = std::string(app_id);
-      request.plan = install.directory / "plan.json";
-      if (auto g = std::ranges::find(games_, install.plan.app_id, &meta::Game::id); g != games_.end())
-        request.game = g->name + (install.plan.pinned ? " (" + install.plan.version + ")" : "");
-    }
+    if (app_id.empty() ? !latest.empty() && install.plan.package == latest && (!found || found->plan.pinned)
+                       : install.id() == app_id)
+      found = &install;
+  if (found) {
+    request.package = found->plan.package;
+    request.app_id = found->id();
+    request.plan = found->directory / "plan.json";
+    if (auto g = std::ranges::find(games_, found->plan.app_id, &meta::Game::id); g != games_.end())
+      request.game = g->name + (found->plan.pinned ? " (" + found->plan.version + ")" : "");
+  }
+#if VENTURE_HEADSET_CHECK
+#ifdef __ANDROID__
+  if (request.package.empty() && !app_id.empty())
+    if (auto i = std::ranges::find(installs_, app_id, &library::Install::id); i != installs_.end())
+      request.package = i->plan.package;
+#endif
+  auto check = headset_check(request.package);
+  request.headset = std::move(check.text);
+  request.headset_logs = std::move(check.logs);
+#endif
   for (const auto &account : account_index_.accounts)
     request.private_text.insert(request.private_text.end(), {account.key, account.account_id});
   for (const auto &account : accounts_)
     request.private_text.insert(request.private_text.end(), {account.alias, account.display_name});
   return write_debug_report(request);
 }
+#ifdef __ANDROID__
+headset::Check Core::headset_check(std::string_view package) const {
+  return headset::check(
+      installs_,
+      [this](const library::Install &install) {
+        auto g = std::ranges::find(games_, install.plan.app_id, &meta::Game::id);
+        return g != games_.end() ? g->name : install.label;
+      },
+      package, data_);
+}
+#elif VENTURE_HEADSET_CHECK
+headset::Check Core::headset_check(std::string_view) const {
+  // The debug report's: never loads the VR runtime (headset_play.h).
+  return headset::check_linux(settings_.runtime, library::launch_environment(settings_, {}, options_.automation),
+                              data_, false);
+}
+#endif
 void Core::share_debug_report(fs::path file, std::function<void(std::string url, std::string error)> done) {
   worker_->submit([file = std::move(file), done = std::move(done)](std::stop_token stop) -> Worker::Completion {
     std::string url, error;
@@ -1975,18 +2336,25 @@ void Core::sync_steam() {
   if (scanning_) return;  // the scan in flight syncs when it finishes
   if (!steam_scan_reliable_) {
     steam_pending_ = false;
+    steam_pending_games_ = 0;
+    steam_pending_reason_.clear();
     if (!steam_unreliable_reported_)
       log::warn("steam", "Steam sync waits for a complete installation scan; shortcuts stay as they are.");
     steam_unreliable_reported_ = true;
     if (steam_restart_ && !steam_library::running()) { // Steam closed for a restart; bring it back regardless.
       steam_restart_ = false;
-      action([&] { steam_library::start_client(steam_library::discover_root()); });
+      start_steam_again();
     }
     return;
   }
   steam_unreliable_reported_ = false;
   if (options_.launch_requested || steam_busy_) return;
-  if (!settings_.add_games_to_steam) { steam_pending_ = false; return; }
+  if (!settings_.add_games_to_steam) {
+    steam_pending_ = false;
+    steam_pending_games_ = 0;
+    steam_pending_reason_.clear();
+    return;
+  }
   steam_busy_ = true;
   const auto generation = steam_generation_.load();
   std::vector<steam_library::Game> titles;
@@ -2008,6 +2376,11 @@ void Core::sync_steam() {
   auto art = data_ / "cache/art";
   auto roots = settings_.roots();
   const bool online = !options_.offline;
+  // Steam's live add, where this system has it (steam_library::LiveAdd).
+  if (!steam_live_checked_) {
+    steam_live_checked_ = true;
+    steam_live_ = steam_library::live_add(steam_library::discover_root());
+  }
   worker_->submit([this, titles, art, roots, generation, online, icon_sources](std::stop_token stop) -> Worker::Completion {
     try {
       // Steam's library sidebar wants the square app icon; fetch each listing's once.
@@ -2030,20 +2403,26 @@ void Core::sync_steam() {
         if (!fs::is_directory(root)) throw std::runtime_error("Games root is unavailable.");
         (void)fs::directory_iterator(root); // Do not suppress permission errors.
       }
-      auto result = steam_library::sync(steam_library::discover_root(), paths::executable(), art, titles,
-          [this, generation] { return steam_generation_.load() != generation || steam_library::running(); });
-      return [this, result, generation] {
+      // The AppImage file, not its mount: shortcuts must outlast this run.
+      // One sync at a time (steam_busy_) uses steam_live_.
+      auto result = steam_library::sync(steam_library::discover_root(), paths::launch_program(), art, titles,
+          [this, generation] { return steam_generation_.load() != generation || steam_library::running(); },
+          steam_live_ ? &*steam_live_ : nullptr);
+      return [this, result, generation, titles] {
         steam_busy_ = false;
         steam_pending_ = result.pending;
         steam_games_ = result.games;
+        steam_pending_games_ = result.pending_games;
+        steam_pending_reason_ = result.reason;
+        steam_titles_ = titles;
         if (result.pending)
-          log::info("steam", "{} games wait for Steam to close.", result.games);
+          log::info("steam", "{} games wait for Steam to close ({}).", result.pending_games, result.reason);
         else
           log::info("steam", "Steam has {} Venture games.", result.games);
         if (generation != steam_generation_) { sync_steam(); return; }
         if (!steam_pending_ && steam_restart_) {
           steam_restart_ = false;
-          action([&] { steam_library::start_client(steam_library::discover_root()); });
+          start_steam_again();
         }
       };
     } catch (const std::exception& e) {
@@ -2053,10 +2432,12 @@ void Core::sync_steam() {
         // Retrying every poll cannot fix it (an ambiguous Steam profile, an
         // unreadable root); the next scan or install tries again.
         steam_pending_ = false;
+        steam_pending_games_ = 0;
+        steam_pending_reason_.clear();
         log::warn("steam", "Steam sync skipped: {}", message);
         if (steam_restart_) {
           steam_restart_ = false;
-          action([&] { steam_library::start_client(steam_library::discover_root()); });
+          start_steam_again();
         }
         if (generation != steam_generation_) sync_steam();
       };
@@ -2065,17 +2446,40 @@ void Core::sync_steam() {
 }
 void Core::restart_steam() {
   if (steam_restart_ || !steam_pending_) return;
-  if (steam_library::vr_running()) return error("Close SteamVR first: Steam does not quit while SteamVR is running.");
+  if (const auto blocker = steam_library::restart_blocker(); !blocker.empty()) return error(blocker);
   action([&] {
-    steam_library::request_shutdown(steam_library::discover_root());
+    const auto root = steam_library::discover_root();
+    if (steam_library::started_by_steam()) {
+      // Steam closes Venture when it quits (a start from Steam's library, as in
+      // SteamOS's game mode): a helper outside Steam's processes syncs once
+      // Steam has closed and brings it back.
+      const auto file = data_ / "steam-handoff.json";
+      paths::atomic_write(file, steam_library::write_handoff({root, paths::launch_program(), data_ / "cache/art",
+                                                              steam_titles_, steam_library::session_environment()}));
+      if (!steam_library::start_handoff(paths::launch_program(), file)) {
+        std::error_code ec;
+        fs::remove(file, ec);
+        throw std::runtime_error(
+            i18n::tr("Steam started Venture and would close it before the games were added. Quit Steam (or switch to "
+                     "Desktop Mode), then start Venture from the desktop."));
+      }
+      log::info("steam", "A helper adds the games once Steam closes, then starts Steam again.");
+      steam_handed_off_ = true;
+    }
+    steam_library::request_shutdown(root);
     steam_restart_ = true; // Start only after the observed close and safe sync.
   });
+}
+void Core::start_steam_again() {
+  // The helper does it when Steam's close ends this Venture too.
+  if (steam_handed_off_) return;
+  action([&] { steam_library::start_client(steam_library::discover_root()); });
 }
 void Core::complete_sign_in(std::string callback) {
   if (!auth_ || !signing_in_ || verifying_)
     return;
   verifying_ = true;
-  auth_status_ = "Verifying your Quest account...";
+  auth_status_ = i18n::tr("Verifying your Quest account...");
   auto auth = auth_;
   auto epoch = epoch_;
   worker_->submit([this, auth, callback,
@@ -2103,8 +2507,8 @@ void Core::complete_sign_in(std::string callback) {
         action([&] {
           if (!digits(session.account_id))
             throw std::runtime_error(
-                "Meta did not return a numeric account identity. Sign-in "
-                "was not saved.");
+                i18n::tr("Meta did not return a numeric account identity. Sign-in "
+                         "was not saved."));
           const bool first = vault_.index().accounts.empty();
           account_key_ = vault_.upsert(session);
           session_ = session;
@@ -2116,7 +2520,7 @@ void Core::complete_sign_in(std::string callback) {
               migrate_saves(data_, account_index_.primary, first);
           if (migrated.moved && first)
             notice_ =
-                "Existing local saves were attached to your first account.";
+                i18n::tr("Existing local saves were attached to your first account.");
           if (snapshot) {
             library::merge(games_, *snapshot, account_scope_);
             warning_ = snapshot->warning;
@@ -2130,11 +2534,15 @@ void Core::complete_sign_in(std::string callback) {
         signing_in_ = verifying_ = false;
         auth_.reset();
         auth_status_.clear();
+        log::info("auth", "Signed in.");
+        sign_in_diag::end("signed in");
       };
     } catch (...) {
       auto e = exception_text();
       return [this, epoch, e] {
         if (epoch == epoch_) {
+          log::warn("auth", "Sign-in failed: {}", e);
+          sign_in_diag::end("failed");
           signing_in_ = verifying_ = false;
           auth_.reset();
           auth_status_.clear();
@@ -2145,21 +2553,26 @@ void Core::complete_sign_in(std::string callback) {
   });
 }
 void Core::cancel_sign_in() {
+  log::info("auth", "Sign-in cancelled.");
+  sign_in_diag::end("cancelled");
   ++epoch_;
-  browser_.close();
   auth_.reset();
   signing_in_ = verifying_ = false;
-  auth_status_ = "Sign-in cancelled.";
+  auth_status_ = i18n::tr("Sign-in cancelled.");
 }
 void Core::paste_sign_in(std::string_view text) {
   if (!auth_ || !signing_in_ || verifying_)
     return;
   auto callback = meta::find_callback(text);
+  log::info("auth", "Sign-in address offered ({} characters): {}", text.size(),
+            callback.empty() ? "no oculus:// address in it" : url_for_log(callback));
   if (callback.empty())
-    auth_paste_error_ = "That has no oculus:// address. Copy the whole console message or the address itself.";
-  else if (!auth_->accepts(callback))
-    auth_paste_error_ = "That address is from an earlier sign-in. Copy the one Meta gave for this sign-in.";
-  else {
+    auth_paste_error_ = i18n::tr("That has no oculus:// address. Copy the whole console message or the address itself.");
+  else if (!auth_->accepts(callback)) {
+    log::info("auth", "The address belongs to another sign-in.");
+    auth_paste_error_ = i18n::tr("That address is from an earlier sign-in. Copy the one Meta gave for this sign-in.");
+  } else {
+    log::info("auth", "The address matches this sign-in; verifying.");
     auth_paste_error_.clear();
     complete_sign_in(std::move(callback));
   }
@@ -2167,12 +2580,19 @@ void Core::paste_sign_in(std::string_view text) {
 void Core::tick() {
   worker_->drain();
   import_worker_->drain();
+  {
+    // Steps first: a finished install's own notice (or error) comes after them.
+    std::lock_guard lock(headset_status_mutex_);
+    if (!headset_status_.empty())
+      notice_ = std::exchange(headset_status_, {});
+  }
+  headset_worker_->drain();
   if ((steam_pending_ || steam_restart_) && !steam_busy_ && now_ms() - steam_poll_ > 2000) {
     steam_poll_ = now_ms();
     if (!steam_library::running()) {
       if (!settings_.add_games_to_steam && steam_restart_) {
         steam_restart_ = false;
-        action([&] { steam_library::start_client(steam_library::discover_root()); });
+        start_steam_again();
       } else sync_steam();
     }
   }
@@ -2193,53 +2613,19 @@ void Core::tick() {
       launch_game(request->target, request->account, request->details, request);
     } catch (...) { request->finish(false); }
   }
-  while (auto event = browser_.poll()) {
-    if (event->kind == AuthBrowser::Kind::ready) {
-      auth_page_loaded_ = true;
-      auth_status_ = "Meta sign-in is ready.";
-      log::info("auth", "Meta sign-in page loaded.");
-    }
-    if (event->kind == AuthBrowser::Kind::error) {
-      log::warn("auth", "Meta's sign-in window could not open: {}", event->value);
-      if (signing_in_ && auth_ && !verifying_) {
-        // The sign-in still works in any browser: open it in the default one
-        // (no WebKitGTK or WebView2 here) and keep waiting for its address.
-        auth_manual_ = true;
-        auth_status_ = "Meta's sign-in window could not open. Sign in manually below.";
-        if (!options_.cli && !options_.automation)
-          try {
-            open_url(auth_url_);
-            auth_status_ = "Meta's sign-in opened in your browser. Sign in there; the steps are below.";
-          } catch (const std::exception &e) {
-            log::warn("auth", "The sign-in link could not open in a browser: {}", e.what());
-          }
-      } else {
-        signing_in_ = false;
-        auth_status_.clear();
-        error(event->value);
-      }
-    }
-    // The window a failed WebView2 start closes is not a cancel once the sign-in
-    // moved to the browser (Windows sends closed right after the error).
-    if (event->kind == AuthBrowser::Kind::closed && signing_in_ &&
-        !verifying_ && !auth_manual_) {
-      ++epoch_;
-      signing_in_ = false;
-      auth_.reset();
-      auth_status_ = "Sign-in cancelled.";
-    }
-    if (event->kind == AuthBrowser::Kind::callback)
-      complete_sign_in(std::move(event->value));
-  }
   // Only for a window: the command line keeps asking for the address.
   if (!options_.cli && !options_.automation) {
     const bool wanted = signing_in_ && auth_manual_;
     if (wanted && link_handler_ == 0) {
       link_handler_ = -1;
+      sign_in_diag::survey(data_, "sign-in");
       try {
-        if (sign_in_link::take_over(data_)) {
+        if (!sign_in_link::take_over(data_)) {
+          log::info("auth", "Venture cannot open oculus:// links here; the address is pasted back.");
+        } else {
           link_handler_ = 1;
           log::info("auth", "Venture opens oculus:// links until this sign-in ends.");
+          sign_in_diag::self_test(data_);
         }
       } catch (const std::exception &e) {
         log::warn("auth", "Venture could not open oculus:// links: {}", e.what());
@@ -2275,41 +2661,68 @@ void Core::tick() {
         game_locks_.erase(id);
         log::info("runtime", "Quest application {} exited with code {}.", id,
                   *r.exit);
-        if (auto obb = library::missing_expansion(r.log); !obb.empty()) {
+        if (library::needed_android_2d(r.log)) {
+          // i18n: Why a game closed, on its card in the library.
+          r.failure = i18n::tr("It needs Android 2D support. Start it again.");
+          log::info("runtime", "{} needs Android 2D support from its next launch on.", id);
+          on_needs_android_2d(id);
+        } else if (auto obb = library::missing_expansion(r.log); !obb.empty()) {
           auto entry = game(id);
-          r.failure = std::format("Its install lacks the expansion file {}. Import the game again together with "
-                                  "that file (it is in Android/obb/{} on the headset).", obb,
-                                  entry && !entry->package.empty() ? entry->package : "<package>");
-          error(std::format("{} closed: {}", entry ? entry->name : id, r.failure));
+          r.failure = i18n::trf("Its install lacks the expansion file {0}. Import the game again together with "
+                                "that file (it is in Android/obb/{1} on the headset).", obb,
+                                entry && !entry->package.empty() ? entry->package : "<package>");
+          // i18n: A game closed on its own; {0} is its name, {1} why (a sentence such as "It needs a Meta account...").
+          error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
         } else if (library::needed_meta_sign_in(r.log)) {
           auto entry = game(id);
-          r.failure = "It needs a Meta account. Use Sign in at the bottom left with the account that owns it, then "
-                      "start it again.";
-          error(std::format("{} closed: {}", entry ? entry->name : id, r.failure));
+          // i18n: Why a game closed, on its card in the library. "Sign in" is the sidebar's button.
+          r.failure = i18n::tr("It needs a Meta account. Use Sign in at the bottom left with the account that owns it, "
+                               "then start it again.");
+          error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
         } else if (library::refused_entitlement(r.log)) {
           auto entry = game(id);
-          r.failure = "Meta says the signed-in account does not own it, and the game closed. Sign in with the "
-                      "account that bought it, then start it again.";
-          error(std::format("{} closed: {}", entry ? entry->name : id, r.failure));
+          // i18n: Why a game closed, on its card in the library.
+          r.failure = i18n::tr("Meta says the signed-in account does not own it, and the game closed. Sign in with the "
+                               "account that bought it, then start it again.");
+          error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
         } else if (library::needed_device_attestation(r.log)) {
           auto entry = game(id);
-          r.failure = "It requires Meta device attestation, which only a real Quest headset can provide, so it "
-                      "cannot run in Venture.";
-          error(std::format("{} closed: {}", entry ? entry->name : id, r.failure));
+          // i18n: Why a game closed, on its card in the library.
+          r.failure = i18n::tr("It requires Meta device attestation, which only a real Quest headset can provide, so "
+                               "it cannot run in Venture.");
+          error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
         } else if (auto dialog = library::game_dialog(r.log); !dialog.empty()) {
           auto entry = game(id);
-          r.failure = std::format("It showed the message \"{}\" and then quit.", dialog);
-          error(std::format("{} closed: {}", entry ? entry->name : id, r.failure));
+          // i18n: Why a game closed, on its card in the library; {0} is the game's own message, as it wrote it.
+          r.failure = i18n::trf("It showed the message \"{0}\" and then quit.", dialog);
+          error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
         } else if (*r.exit != 0) {
           // A runtime that failed before opening its log still wrote stderr.
-          r.failure = library::runtime_failure(
-              r.tail.empty() ? tail_log(r.console) : r.tail, *r.exit);
+          const auto tail = r.tail.empty() ? tail_log(r.console) : r.tail;
+          r.failure = library::runtime_failure(tail, *r.exit);
           auto entry = game(id);
-          error(std::format("{} stopped: {}", entry ? entry->name : id,
-                            r.failure));
+          // A crash inside an implicit OpenXR layer another program registered
+          // (XRFrameTools' D3D11 layer in every Vulkan game): Venture cannot fix
+          // it, so the player learns which layer and where its files are.
+          if (const auto layer = openxr_layers::crashed_layer(tail)) {
+            const auto name = layer->name.empty() ? paths::utf8(layer->library.filename()) : layer->name;
+            const auto folder = layer->library.has_parent_path() ? paths::utf8(layer->library.parent_path())
+                                                                 : paths::utf8(layer->manifest.parent_path());
+            log::warn("launcher", "{} crashed inside the OpenXR layer {} ({}): {}", entry ? entry->name : id, name,
+                      paths::utf8(layer->manifest), r.failure);
+            // i18n: Why a game closed, on its card in the library. {0} is an OpenXR layer's name (such as
+            // XR_APILAYER_FREDEMMOTT_d3d11_metrics), {1} the folder of its files, which names the program.
+            r.failure = i18n::trf("It crashed inside the OpenXR layer {0}, installed by another program (files in "
+                                  "{1}). Update or uninstall that program, then try again.",
+                                  name, folder);
+            error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
+          } else {
+            error(std::format("{} stopped: {}", entry ? entry->name : id, r.failure));
+          }
         }
       }
     }
+    prepare_tick();
     auto jobs = downloads_->snapshot();
     auto complete = std::ranges::count_if(
         jobs, [](auto &j) { return j.state == download::State::complete; });
@@ -2321,8 +2734,9 @@ void Core::tick() {
       for (const auto &j : jobs)
         if (j.state == download::State::complete && j.saves_kept &&
             saves_kept_notified_.insert(j.app_id + '/' + std::to_string(j.generation)).second)
-          notice_ = std::format("{} is installed with the saves already on this PC. To use the headset's saves "
-                                "instead, choose Import save data in its menu.", j.name);
+          // i18n: {0} is the game's name. "Import save data" is the item in the game's menu.
+          notice_ = i18n::trf("{0} is installed with the saves already on this PC. To use the headset's saves "
+                              "instead, choose Import save data in its menu.", j.name);
     }
   }
 }

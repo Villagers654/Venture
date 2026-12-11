@@ -1,4 +1,5 @@
 #include "media/media.h"
+#include "platform/cpu_affinity.h"
 #include "audio/audio.h"
 #include "common/log.h"
 #include "common/paths.h"
@@ -58,9 +59,10 @@ Library::Impl::~Impl() { for(auto i=modules.rbegin();i!=modules.rend();++i) unlo
 Library::Library(const std::filesystem::path& dir):impl(std::make_unique<Impl>()) {
   if(!dir.is_absolute()) return;
 #ifdef _WIN32
-  const char* names[] = {"avutil-60.dll","avcodec-62.dll","avformat-62.dll","swscale-9.dll"};
+  // Dependencies first: avcodec imports swresample (the Opus decoder resamples with it).
+  const char* names[] = {"avutil-60.dll","swresample-6.dll","avcodec-62.dll","avformat-62.dll","swscale-9.dll"};
 #else
-  const char* names[] = {"libavutil.so.60","libavcodec.so.62","libavformat.so.62","libswscale.so.9"};
+  const char* names[] = {"libavutil.so.60","libswresample.so.6","libavcodec.so.62","libavformat.so.62","libswscale.so.9"};
 #endif
   for(auto name:names) {
     auto module=load(dir/name);
@@ -268,9 +270,10 @@ int Extractor::open(Input input) {
   auto& a=s.api();
   // The source's identity for logs and the AV harness: SHA-256 of the whole source, or for one over
   // 512 MiB (a long movie inside an OBB: Bulletstorm VR) of its size and first and last 4 MiB, so
-  // opening it does not read it all. Android plays sources of any size.
+  // opening it does not read it all. Android plays sources of any size. An app's streamed source
+  // (4XVR's network shares) is always sampled: Android reads only what the extractor needs.
   constexpr std::int64_t whole_limit=512LL*1024*1024, sample=4LL*1024*1024;
-  const bool sampled=s.input.length>whole_limit;
+  const bool sampled=s.input.length>whole_limit || s.input.streamed;
   auto sha=a.av_sha_alloc();if(!sha)return unsupported;
   a.av_sha_init(sha,256);
   if(sampled) {
@@ -289,7 +292,7 @@ int Extractor::open(Input input) {
     }
     return true;
   };
-  if(!(sampled ? hash_range(0,sample) && hash_range(s.input.length-sample,s.input.length)
+  if(!(sampled ? hash_range(0,std::min(sample,s.input.length)) && hash_range(std::max<std::int64_t>(0,s.input.length-sample),s.input.length)
                : hash_range(0,s.input.length))) {a.av_free(sha);return unsupported;}
   std::array<std::uint8_t,32> digest{};a.av_sha_final(sha,digest.data());a.av_free(sha);
   const char* hex="0123456789abcdef";
@@ -323,6 +326,11 @@ int Extractor::open(Input input) {
     else if(p->codec_id==AV_CODEC_ID_HEVC) track.mime="video/hevc";
     else if(p->codec_id==AV_CODEC_ID_VP8) track.mime="video/x-vnd.on2.vp8";
     else if(p->codec_id==AV_CODEC_ID_VP9) track.mime="video/x-vnd.on2.vp9";
+    else if(p->codec_id==AV_CODEC_ID_AV1) track.mime="video/av01";
+    else if(p->codec_id==AV_CODEC_ID_OPUS) track.mime="audio/opus";
+    else if(p->codec_id==AV_CODEC_ID_AC3) track.mime="audio/ac3";
+    else if(p->codec_id==AV_CODEC_ID_EAC3) track.mime="audio/eac3";
+    else if(p->codec_id==AV_CODEC_ID_FLAC) track.mime="audio/flac";
     else track.mime="application/octet-stream";
     track.rate=p->sample_rate;track.channels=p->ch_layout.nb_channels;
     if(p->width<0 || p->height<0 || p->width>16384 || p->height>16384){s.close();return unsupported;}
@@ -419,6 +427,11 @@ AVCodecID codec_id(std::string_view mime) {
   if(mime=="video/hevc")return AV_CODEC_ID_HEVC;
   if(mime=="video/x-vnd.on2.vp8")return AV_CODEC_ID_VP8;
   if(mime=="video/x-vnd.on2.vp9")return AV_CODEC_ID_VP9;
+  if(mime=="video/av01")return AV_CODEC_ID_AV1;
+  if(mime=="audio/opus")return AV_CODEC_ID_OPUS;
+  if(mime=="audio/ac3")return AV_CODEC_ID_AC3;
+  if(mime=="audio/eac3")return AV_CODEC_ID_EAC3;
+  if(mime=="audio/flac")return AV_CODEC_ID_FLAC;
   return AV_CODEC_ID_NONE;
 }
 }
@@ -440,13 +453,15 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
   }
   if(!s.library->available() || codec_id(t.mime)==AV_CODEC_ID_NONE || t.config.size()>65536) return unsupported;
   if(video ? (t.width<=0 || t.height<=0 || t.width>8192 || t.height>8192) :
-     (t.channels<1 || t.channels>2 || t.rate<8000 || t.rate>192000))return unsupported;
+     (t.channels<1 || t.channels>8 || t.rate<8000 || t.rate>192000))return unsupported;
   auto& a=s.api();if(s.codec)a.avcodec_free_context(&s.codec);
   auto codec=a.avcodec_find_decoder(codec_id(t.mime));
   if(!codec || !(s.codec=a.avcodec_alloc_context3(codec))) return unsupported;
   if(!video) {
-    s.codec->sample_rate=t.rate;s.codec->ch_layout.order=AV_CHANNEL_ORDER_NATIVE;
-    s.codec->ch_layout.nb_channels=t.channels;s.codec->ch_layout.u.mask=t.channels==1?AV_CH_LAYOUT_MONO:AV_CH_LAYOUT_STEREO;
+    s.codec->sample_rate=t.rate;s.codec->ch_layout.nb_channels=t.channels;
+    // Surround streams carry their own layout; the decoder reports it per frame.
+    if(t.channels<=2){s.codec->ch_layout.order=AV_CHANNEL_ORDER_NATIVE;s.codec->ch_layout.u.mask=t.channels==1?AV_CH_LAYOUT_MONO:AV_CH_LAYOUT_STEREO;}
+    else s.codec->ch_layout.order=AV_CHANNEL_ORDER_UNSPEC;
   }
   s.codec->max_pixels=8192LL*8192;
   s.codec->pkt_timebase=microseconds;
@@ -468,7 +483,9 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
   // decoding for stream profiles or sizes the hardware does not support.
   const auto pixels=std::int64_t(t.width)*t.height;
   const bool large=pixels>4096LL*2160,gpu_consumer=surface && shared_images && pixels>=1280LL*720;
-  if(video && (large || gpu_consumer) && hardware_video_allowed()) {
+  // FFmpeg's AV1 decoder only drives hardware: it decodes on the GPU or not at all.
+  const bool hardware_only=video && codec_id(t.mime)==AV_CODEC_ID_AV1;
+  if(video && (large || gpu_consumer || hardware_only) && hardware_video_allowed()) {
     auto offers=[&](AVHWDeviceType type) {
       for(int index=0;auto config=a.avcodec_get_hw_config(codec,index);++index)
         if(config->device_type==type && (config->methods&AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))return true;
@@ -484,7 +501,7 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
     };
     auto try_d3d11=[&] {
 #ifdef _WIN32
-      if(s.codec->hw_device_ctx || !large || !offers(AV_HWDEVICE_TYPE_D3D11VA))return;
+      if(s.codec->hw_device_ctx || !(large || hardware_only) || !offers(AV_HWDEVICE_TYPE_D3D11VA))return;
       if(a.av_hwdevice_ctx_create(&s.codec->hw_device_ctx,AV_HWDEVICE_TYPE_D3D11VA,nullptr,nullptr,0)<0)
         log::info("media","D3D11VA device unavailable; retaining software video decoder");
       else log::info("media","D3D11VA device created for {}",t.mime);
@@ -495,6 +512,10 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
     // Surface codec output holds decoded surfaces: four output buffers,
     // four scheduled releases and the one being converted.
     if(s.codec->hw_device_ctx)s.codec->extra_hw_frames=9;
+  }
+  if(hardware_only && !s.codec->hw_device_ctx) {
+    log::warn("media","{} needs a GPU video decoder, and none is available",t.mime);
+    return unsupported;
   }
   // FFmpeg selects the Vulkan hwaccel only with a Vulkan device context, so
   // this covers every Vulkan decode. One decoding context submits
@@ -558,13 +579,44 @@ int Decoder::receive(Pcm* out) {
   auto& a=s.api();auto f=s.frame;a.av_frame_unref(f);
   auto result=a.avcodec_receive_frame(s.codec,f);
   if(result==AVERROR(EAGAIN))return 0;if(result==AVERROR_EOF)return -1;if(result<0)return unsupported;
-  int channels=f->ch_layout.nb_channels;
-  if(channels<1 || channels>2 || f->nb_samples<0 || f->nb_samples>8192 || f->sample_rate<8000 || f->sample_rate>192000)return unsupported;
+  const int channels=f->ch_layout.nb_channels;
+  if(channels<1 || channels>8 || f->nb_samples<0 || f->nb_samples>8192 || f->sample_rate<8000 || f->sample_rate>192000)return unsupported;
   auto format=static_cast<AVSampleFormat>(f->format);
   bool planar=a.av_sample_fmt_is_planar(format);int bytes=a.av_get_bytes_per_sample(format);
   if(bytes<=0)return unsupported;
-  out->rate=f->sample_rate;out->channels=channels;out->time_us=f->pts==AV_NOPTS_VALUE?0:f->pts;
-  out->samples.resize(static_cast<std::size_t>(f->nb_samples)*channels);
+  // Venture's audio output is mono or stereo; surround (AC-3, E-AC-3, Opus,
+  // AAC 5.1) is folded down as Android's downmixer does (ITU-R BS.775 gains,
+  // LFE dropped), scaled so a full-scale centre plus surround cannot clip.
+  const int out_channels=std::min(channels,2);
+  std::array<float,8> left{},right{};
+  if(channels<=2) {left[0]=1;right[channels-1]=1;}
+  else {
+    const float half=0.70710678f;
+    float sum_left=0;
+    for(int c=0;c<channels;++c) {
+      std::uint64_t bit=0;
+      if(f->ch_layout.order==AV_CHANNEL_ORDER_NATIVE) {
+        // The c-th set bit of the native mask is the c-th channel.
+        std::uint64_t mask=f->ch_layout.u.mask;
+        for(int k=0;k<=c && mask;++k){bit=mask&(~mask+1);mask&=mask-1;}
+      } else {
+        // Without a layout, use the default order for the count (FL FR FC LFE BL BR SL SR).
+        constexpr std::uint64_t order[8]={AV_CH_FRONT_LEFT,AV_CH_FRONT_RIGHT,AV_CH_FRONT_CENTER,AV_CH_LOW_FREQUENCY,
+                                          AV_CH_BACK_LEFT,AV_CH_BACK_RIGHT,AV_CH_SIDE_LEFT,AV_CH_SIDE_RIGHT};
+        bit=order[c];
+      }
+      if(bit&(AV_CH_FRONT_LEFT|AV_CH_FRONT_LEFT_OF_CENTER|AV_CH_WIDE_LEFT)) left[c]=1;
+      else if(bit&(AV_CH_FRONT_RIGHT|AV_CH_FRONT_RIGHT_OF_CENTER|AV_CH_WIDE_RIGHT)) right[c]=1;
+      else if(bit&(AV_CH_FRONT_CENTER|AV_CH_BACK_CENTER|AV_CH_TOP_CENTER)) left[c]=right[c]=half;
+      else if(bit&(AV_CH_BACK_LEFT|AV_CH_SIDE_LEFT|AV_CH_TOP_FRONT_LEFT|AV_CH_TOP_BACK_LEFT)) left[c]=half;
+      else if(bit&(AV_CH_BACK_RIGHT|AV_CH_SIDE_RIGHT|AV_CH_TOP_FRONT_RIGHT|AV_CH_TOP_BACK_RIGHT)) right[c]=half;
+      sum_left+=left[c];
+    }
+    const float scale=sum_left>1?1/sum_left:1;
+    for(int c=0;c<channels;++c){left[c]*=scale;right[c]*=scale;}
+  }
+  out->rate=f->sample_rate;out->channels=out_channels;out->time_us=f->pts==AV_NOPTS_VALUE?0:f->pts;
+  out->samples.assign(static_cast<std::size_t>(f->nb_samples)*out_channels,0.0f);
   for(int i=0;i<f->nb_samples;++i)for(int c=0;c<channels;++c) {
     auto p=f->extended_data[planar?c:0]+(planar?i:i*channels+c)*bytes;float value;
     if(format==AV_SAMPLE_FMT_FLTP || format==AV_SAMPLE_FMT_FLT)std::memcpy(&value,p,4);
@@ -573,7 +625,10 @@ int Decoder::receive(Pcm* out) {
     else return unsupported;
     // AAC float decoding can legitimately overshoot full scale. Preserve the
     // decoder's PCM; the existing mixer clips only its final device output.
-    out->samples[static_cast<std::size_t>(i)*channels+c]=std::isfinite(value)?value:0.0f;
+    if(!std::isfinite(value))value=0.0f;
+    auto* frame=&out->samples[static_cast<std::size_t>(i)*out_channels];
+    if(out_channels==1)frame[0]+=value;
+    else{frame[0]+=left[c]*value;frame[1]+=right[c]*value;}
   }
   return 1;
 }
@@ -586,7 +641,7 @@ namespace {
 // Conversion threads for one picture: short, bursty work beside a running
 // game. Half the logical processors, at most eight, bound its share.
 int conversion_threads() {
-  static const int count=std::clamp(int(std::thread::hardware_concurrency()/2),1,8);
+  static const int count=std::clamp(int(platform::usable_cpu_count()/2),1,8);
   return count;
 }
 }
@@ -627,12 +682,37 @@ int Decoder::Impl::convert(AVFrame* f,VideoFrame* out,int output_width,int outpu
      f->width>8192 || f->height>8192)return unsupported;
   auto width=output_width>1 && output_width<=8192?output_width:f->width;
   auto height=output_height>1 && output_height<=8192?output_height:f->height;
+  // NV12 buffers (ByteBuffer codecs) keep the picture's size. 8-bit 4:2:0 in
+  // limited range moves plane by plane; threaded swscale left the last chroma
+  // row of each slice unwritten in NV12 output (green lines, #197).
+  if(nv12 && width==f->width && height==f->height && f->color_range!=AVCOL_RANGE_JPEG &&
+     (f->format==AV_PIX_FMT_NV12 || f->format==AV_PIX_FMT_YUV420P)) {
+    const auto pitch=nv12_extent(width),rows_out=nv12_extent(height);
+    out->width=width;out->height=height;
+    out->time_us=f->best_effort_timestamp==AV_NOPTS_VALUE?0:f->best_effort_timestamp;
+    out->rgba.resize(std::size_t(pitch)*rows_out*3/2);
+    auto* y=out->rgba.data();auto* uv=y+std::size_t(pitch)*rows_out;
+    for(int row=0;row<height;++row)std::memcpy(y+std::size_t(row)*pitch,f->data[0]+std::ptrdiff_t(row)*f->linesize[0],width);
+    if(rows_out>height)std::memcpy(y+std::size_t(height)*pitch,y+std::size_t(height-1)*pitch,pitch);
+    const int chroma_width=(width+1)/2,chroma_rows=(height+1)/2;
+    for(int row=0;row<chroma_rows;++row) {
+      auto* dst=uv+std::size_t(row)*pitch;
+      if(f->format==AV_PIX_FMT_NV12) {
+        std::memcpy(dst,f->data[1]+std::ptrdiff_t(row)*f->linesize[1],std::size_t(chroma_width)*2);
+      } else {
+        const auto* u=f->data[1]+std::ptrdiff_t(row)*f->linesize[1];const auto* v=f->data[2]+std::ptrdiff_t(row)*f->linesize[2];
+        for(int x=0;x<chroma_width;++x){dst[2*x]=u[x];dst[2*x+1]=v[x];}
+      }
+    }
+    conversion_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-conversion_begin).count();
+    return 1;
+  }
   // Frame-based swscale converts slices on its own threads. The signaling
   // keeps the earlier contract: BT.709 and BT.2020 as tagged, otherwise
   // BT.601; limited range unless tagged full; no gamut or transfer change.
   if(!scale) {
     scale=a.sws_alloc_context();if(!scale)return unsupported;
-    scale->flags=SWS_BILINEAR;scale->threads=conversion_threads();
+    scale->flags=SWS_BILINEAR;scale->threads=nv12?1:conversion_threads();
   }
   if(!converted)converted=a.av_frame_alloc();if(!converted)return unsupported;
   a.av_frame_unref(converted);

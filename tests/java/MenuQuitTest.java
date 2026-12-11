@@ -39,6 +39,45 @@ public final class MenuQuitTest {
     parked.start();
   }
   public static void joinParked() throws InterruptedException { parked.join(); }
+  // A thread that polls with short sleeps, as 4XVR's does: it waits, never works.
+  private static volatile boolean sleeperStop;
+  private static Thread sleeper;
+  public static void startSleeper() {
+    sleeperStop = false;
+    sleeper = new Thread(() -> {
+      try { while (!sleeperStop) Thread.sleep(0); }
+      catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }, "fixture-sleeper");
+    sleeper.start();
+  }
+  public static void stopSleeper() throws InterruptedException { sleeperStop = true; sleeper.join(); }
+  // A poller: a little work between 1 ms sleeps, as 4XVR's MediaParamLib worker.
+  public static volatile long polls;
+  private static volatile boolean pollerStop;
+  private static Thread poller;
+  public static void startPoller() {
+    pollerStop = false;
+    poller = new Thread(() -> {
+      try {
+        while (!pollerStop) {
+          final long until = System.nanoTime() + 20_000;
+          while (System.nanoTime() < until) ++polls;
+          Thread.sleep(1);
+        }
+      } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }, "fixture-poller");
+    poller.start();
+  }
+  public static void stopPoller() throws InterruptedException { pollerStop = true; poller.join(); }
+  // An application thread that works without pause, as a save in Java does.
+  private static volatile boolean spinnerStop;
+  private static Thread spinner;
+  public static void startSpinner() {
+    spinnerStop = false;
+    spinner = new Thread(() -> { while (!spinnerStop) ++polls; }, "fixture-spinner");
+    spinner.start();
+  }
+  public static void stopSpinner() throws InterruptedException { spinnerStop = true; spinner.join(); }
   // A NativeActivity callback that blocks, as UE4's onStop waits for its game thread.
   private static Thread activityEvent;
   public static void startActivityEvent() {

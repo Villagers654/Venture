@@ -1,5 +1,7 @@
 #include "common/download/manager.h"
 
+#include "common/android/apk_salvage.h"
+
 #include "common/download/asset_files.h"
 #include "common/download/unity_bundle.h"
 #include "common/digest.h"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <format>
 #include <fstream>
+#include <thread>
 namespace venture::download {
 namespace {
 bool valid_source(std::string_view source) {
@@ -21,6 +24,49 @@ bool same(const Job &a, const Job &b) {
   return a.app_id == b.app_id && a.account == b.account &&
          a.binary_id == b.binary_id && a.sku == b.sku &&
          a.asset_name == b.asset_name && a.pinned == b.pinned;
+}
+// Sleeps up to `time`, returning early when stopped.
+void pause_for(std::chrono::milliseconds time, std::stop_token stop) {
+  for (auto end = std::chrono::steady_clock::now() + time;
+       !stop.stop_requested() && std::chrono::steady_clock::now() < end;)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+// The signing certificate of another build of the same app: Android installs an update only
+// when its signer matches, so every build of an app carries the same one. An installed build
+// beside this one is read first, then the other published builds through range requests.
+std::vector<android::Member> other_build_signer(
+    const meta::Store &store, const meta::Plan &plan, const fs::path &dir,
+    const std::function<std::string(std::string, uint64_t, uint64_t, std::stop_token)> &range,
+    std::stop_token stop) {
+  std::error_code ec;
+  for (const auto &folder : fs::directory_iterator(dir.parent_path(), ec)) {
+    const auto apk = folder.path() / paths::from_utf8(plan.package + ".apk");
+    if (folder.path() == dir || !fs::is_regular_file(apk, ec)) continue;
+    try {
+      if (auto found = android::signing_members(apk); !found.empty()) return found;
+    } catch (const std::exception &) {
+    }
+  }
+  try {
+    for (const auto &build : store.all_builds(plan.app_id)) {
+      if (stop.stop_requested() || build.binary_id == plan.binary_id) continue;
+      const auto other = store.owned_plan(plan.app_id, build.binary_id);
+      const auto apk = std::ranges::find(other.files, std::string("apk"), &meta::File::kind);
+      if (apk == other.files.end() || other.package != plan.package) continue;
+      const auto url = store.download_url(*apk);
+      try {
+        auto found = android::signing_members(apk->size, [&](uint64_t offset, uint64_t length) {
+          return range(url, offset, length, stop);
+        });
+        if (!found.empty()) return found;
+      } catch (const std::exception &error) {
+        log::info("downloads", "Build {} gave no signing certificate: {}", build.binary_id, error.what());
+      }
+    }
+  } catch (const std::exception &error) {
+    log::info("downloads", "Other builds of {} are unavailable: {}", plan.app_id, error.what());
+  }
+  return {};
 }
 // Whether a job belongs to a library id (meta::version_id for a pinned version).
 bool for_id(const Job &job, std::string_view id) {
@@ -672,7 +718,9 @@ void Manager::run(std::stop_token shutdown) {
         auto p = dir / paths::from_utf8(f.name);
         if (!paths::within(dir, p))
           throw std::runtime_error("File path escapes installation directory.");
-        if (fs::is_regular_file(p) && fs::file_size(p) == f.size)
+        std::error_code size_ec;
+        const auto have = fs::is_regular_file(p) ? fs::file_size(p, size_ec) : 0;
+        if (have == f.size || library::replaced_file(f, have))
           remaining -= f.size;
         else {
           p += ".part";
@@ -701,6 +749,18 @@ void Manager::run(std::stop_token shutdown) {
       wake_();
       uint64_t finished = 0;
       for (auto &f : selected) {
+        // A data file the player replaced in the game's folder is kept, never
+        // downloaded over (library::replaced_file).
+        {
+          std::error_code size_ec;
+          const auto target = dir / paths::from_utf8(f.name);
+          if (fs::is_regular_file(target, size_ec) &&
+              library::replaced_file(f, fs::file_size(target, size_ec))) {
+            log::info("downloads", "Keeping {}: it was replaced in the game's folder.", f.name);
+            finished += f.size;
+            continue;
+          }
+        }
         auto start = std::chrono::steady_clock::now();
         auto last = start;
         uint64_t initial = 0;
@@ -711,8 +771,7 @@ void Manager::run(std::stop_token shutdown) {
         }
         auto transfer =
             services_.transfer ? services_.transfer : http::download;
-        transfer(store.download_url(f), dir / paths::from_utf8(f.name), f.size,
-                 stop, [&](uint64_t done, uint64_t) {
+        const auto progress = [&](uint64_t done, uint64_t) {
                    auto now = std::chrono::steady_clock::now();
                    if (first) {
                      initial = done;
@@ -731,7 +790,77 @@ void Manager::run(std::stop_token shutdown) {
                      last = now;
                      wake_();
                    }
-                 });
+                 };
+        const auto target = dir / paths::from_utf8(f.name);
+        try {
+          transfer(store.download_url(f), target, f.size, stop, progress);
+        } catch (const std::exception &failure) {
+          // An APK the file server keeps stopping at the same byte: Meta's storage lost the rest
+          // of some Gear VR era builds (CubeyTube 2 stops at 20 MB). Two more tries that bring
+          // nothing new confirm it; then the APK is rebuilt from what arrived when that holds
+          // everything Venture runs (android::salvage_truncated_apk).
+          auto part = target;
+          part += ".part";
+          std::error_code part_ec;
+          const auto part_size = [&]() -> uint64_t {
+            return fs::is_regular_file(part, part_ec) ? fs::file_size(part, part_ec) : 0;
+          };
+          const auto stopped_at = part_size();
+          const auto original = f.size;
+          if (stop.stop_requested() || f.kind != "apk" || !stopped_at || stopped_at >= f.size)
+            throw;
+          bool done = false;
+          for (auto wait : {std::chrono::milliseconds(3000), std::chrono::milliseconds(10000)}) {
+            pause_for(wait, stop);
+            if (stop.stop_requested()) throw;
+            try {
+              transfer(store.download_url(f), target, f.size, stop, progress);
+              done = true;
+              break;
+            } catch (const std::exception &) {
+              if (stop.stop_requested() || part_size() != stopped_at) throw;
+            }
+          }
+          if (!done) {
+            const auto mb = std::format("{:.1f}", double(stopped_at) / 1e6);
+            log::warn("downloads", "Meta's file server stops {} of {} at byte {} of {} every time: {}", f.name,
+                      e->job.app_id, stopped_at, f.size, failure.what());
+            const auto range = services_.range ? services_.range : http::delivery_range;
+            const auto signer = other_build_signer(store, plan, dir, range, stop);
+            if (signer.empty())
+              throw std::runtime_error(std::format(
+                  "Meta's file server stops sending this version at {} MB every time; the rest of it is "
+                  "missing on Meta's side. Install another version of the game.", mb));
+            auto rebuilt = target;
+            rebuilt += ".rebuilt";
+            const auto salvage = android::salvage_truncated_apk(part, f.size, rebuilt, signer);
+            if (!salvage.ok) {
+              fs::remove(rebuilt, part_ec);
+              throw std::runtime_error(std::format(
+                  "Meta's file server stops sending this version at {} MB every time; the rest of it is "
+                  "missing on Meta's side ({}). Install another version of the game.", mb, salvage.reason));
+            }
+            paths::replace_file(rebuilt, target);
+            fs::remove(part, part_ec);
+            log::warn("downloads",
+                      "Rebuilt {} of {} from its first {} bytes: {} members kept, lost {} and the signature "
+                      "files, signer taken from another build; {} bytes",
+                      f.name, e->job.app_id, stopped_at, salvage.members, salvage.lost, salvage.size);
+            // The manifest records the rebuilt size, so the install counts as complete and a later
+            // update of this build keeps it (library::keep_installed_apk).
+            for (auto *files : {&plan.files, &selected})
+              for (auto &other : *files)
+                if (other.kind == "apk" && other.name == f.name) other.size = salvage.size;
+            if (!keep_manifest)
+              paths::atomic_write(dir / "plan.json", plan.json().dump(2));
+            {
+              std::lock_guard lock(mutex_);
+              e->job.total = e->job.total - original + salvage.size;
+            }
+            total = total - original + salvage.size;
+            f.size = salvage.size;
+          }
+        }
         finished += f.size;
       }
       if (stop.stop_requested())

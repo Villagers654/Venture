@@ -35,7 +35,7 @@ No virtual machine. Free and open source.
 1. Download `Venture-windows64-setup.exe` from [Releases](https://github.com/Villagers654/Venture/releases/latest) and run it.
    On Linux, install the package for your distribution (`.deb`, `.rpm`, AUR `venture-bin`, AppImage or Flatpak), or extract the `.tar.gz` anywhere.
 2. Start Venture and choose Sign in with Meta and use the account that owns your Quest games.
-   If Meta's sign-in window doesn't open, or you'd rather use your own browser, choose **Sign in manually** under it.
+   Meta's sign-in opens in your browser. When it asks, let it open Venture; or copy the oculus:// address it shows and paste it into Venture.
 3. Pick a game in your library and choose **Install**.
 4. Start your headset's runtime, then choose **Play**.
 
@@ -52,7 +52,17 @@ Turn on **Add games to Steam** in Settings. Installed games appear in Steam and 
 
 ### Mods
 
-Mods that replace a game's expansion file (OBB), such as RE4 VR Definitive Edition, go in the game's mods folder: open the game in your library and choose **Open folder** next to **Mods**, then put the mod's file there under the same name as the installed file (for example `main.203.com.Armature.VR4.obb`). It is used from the next launch; your installation is not changed, and deleting the file goes back to the original.
+Everything about a game's mods is on its **Mods** tab in your library.
+
+- **Modded expansion file (OBB)**, such as for RE4 VR Definitive Edition: choose **Replace…** next to the expansion file, or drop the file on the game's page. It is written over the game's own file, which is not kept; **Restore** downloads the store's file again from Meta.
+
+Games modded with a mod loader (Scotland2 or QuestLoader, as QuestPatcher and ModsBeforeFriday set up on a Quest) work the same way here:
+
+- **Patched APK**: drop the patched APK of the installed version onto the Venture window. It replaces the game's APK in place, so its expansion files, saves and settings stay. **Restore original APK** on the game's **Mods** tab puts the store APK back. For Scotland2, Venture downloads the loader (`libsl2.so`) from its release, as the patchers do; you can also drop `libsl2.so` on the game's page.
+- **Mods (.qmod)**: drop `.qmod` files onto the window, or choose **Add mods** on the game's **Mods** tab. Mods it needs are downloaded from the links in its `mod.json`. Each mod can be turned off or removed there.
+- **Files your mods take**, such as sabers or playlists: drop them on the game's page once the mod that takes them is installed. They are listed on the **Mods** tab.
+
+At each launch Venture puts the enabled mods where their loader reads them (`/sdcard/ModData/<package>/Modloader/` for Scotland2, `/sdcard/Android/data/<package>/files/` for QuestLoader). Files a mod or the game changes there, such as its settings, stay yours.
 
 ### Mixed reality (passthrough)
 
@@ -97,8 +107,10 @@ It's built on other people's work, and we're grateful for it. Code from these pr
 | [0BSD](LICENSES/0BSD.txt) | [Dynarmic](https://github.com/merryhime/dynarmic), by merryhime (MerryMage) and its contributors |
 | [MIT](LICENSES/MIT.txt) | [musl](https://musl.libc.org/), by Rich Felker et al. |
 | [LGPL-2.1](LICENSES/LGPL-2.1.txt) | [FFmpeg](https://ffmpeg.org/), by the FFmpeg developers |
+| [Apache-2.0](LICENSES/Apache-2.0.txt) | [layoutlib](https://developer.android.com/studio), from the Android Open Source Project (Android Studio's layout renderer), with the [Android framework](https://source.android.com/) code it is built from |
+| [BSD-3-Clause](LICENSES/BSD-3-Clause.txt) | [Skia](https://skia.org/), by Google and the Skia authors, inside layoutlib's native library (its other components' licenses ship beside it in `layoutlib/licenses`) |
 
-Thank you to the Eden Emulator Project, whose Dynarmic fork Venture's JIT is built on; to merryhime and everyone who has worked on Dynarmic, which made a fast, accurate ARM JIT possible; and to the emulator projects it grew up with and borrows from, yuzu, Citra and Dolphin (Gekko). Thank you also to AXRB for pioneering Quest emulation on PC VR.
+Thank you to the Eden Emulator Project, whose Dynarmic fork Venture's JIT is built on; to merryhime and everyone who has worked on Dynarmic, which made a fast, accurate ARM JIT possible; and to the emulator projects it grew up with and borrows from, yuzu, Citra and Dolphin (Gekko); and to the Android Open Source Project, whose layoutlib draws Venture's Android 2D windows. Thank you also to AXRB for pioneering Quest emulation on PC VR.
 
 Venture is not affiliated with Meta; see [DISCLAIMER.md](DISCLAIMER.md).
 

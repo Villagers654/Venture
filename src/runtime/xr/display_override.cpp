@@ -166,96 +166,11 @@ std::uint32_t mirror_eye() {
   }();
   return eye;
 }
-const std::vector<const char*>& mirror_instance_extensions() {
-  static const std::vector<const char*> names = [] {
-    std::vector<const char*> out;
-    if (mirror_mode() == MirrorMode::off) return out;
-#ifdef _WIN32
-    out = {"VK_KHR_surface", "VK_KHR_win32_surface"};
-#else
-    out = {"VK_KHR_surface", "VK_KHR_wayland_surface"};
-#endif
-    return out;
+bool mirror_fullscreen() {
+  static const bool on = [] {
+    const char* value = venture::environment::getenv("VENTURE_MIRROR_FULLSCREEN");
+    return value && std::string_view(value) == "on";
   }();
-  return names;
-}
-const char* mirror_device_extension() { return "VK_KHR_swapchain"; }
-namespace {
-std::mutex capable_mutex;
-std::vector<const void*> capable;
-}
-void note_mirror_capable(const void* handle) {
-  std::lock_guard lock(capable_mutex);
-  if (std::ranges::find(capable, handle) == capable.end()) capable.push_back(handle);
-}
-bool mirror_capable(const void* handle) {
-  std::lock_guard lock(capable_mutex);
-  return std::ranges::find(capable, handle) != capable.end();
-}
-namespace {
-std::mutex queues_mutex;
-std::vector<std::tuple<VkDevice, std::uint32_t, std::uint32_t>> mirror_queues;
-}
-std::optional<std::pair<std::uint32_t, std::uint32_t>> mirror_queue(VkDevice device) {
-  std::lock_guard lock(queues_mutex);
-  for (const auto& [d, family, index] : mirror_queues)
-    if (d == device) return std::pair{family, index};
-  return std::nullopt;
-}
-void forget_mirror_queue(VkDevice device) {
-  std::lock_guard lock(queues_mutex);
-  std::erase_if(mirror_queues, [&](const auto& q) { return std::get<0>(q) == device; });
-}
-void MirrorQueueRequest::add(std::span<const VkQueueFamilyProperties> families, VkDeviceCreateInfo& info) {
-  queue_.reset();
-  queues_.assign(info.pQueueCreateInfos, info.pQueueCreateInfos + info.queueCreateInfoCount);
-  auto used = [&](std::uint32_t family) {
-    std::uint32_t count = 0;
-    for (const auto& q : queues_)
-      if (q.queueFamilyIndex == family) count += q.queueCount;
-    return count;
-  };
-  auto spare = [&](std::uint32_t family, VkQueueFlags flags) {
-    return family < families.size() && (families[family].queueFlags & flags) && used(family) < families[family].queueCount;
-  };
-  std::optional<std::uint32_t> family;
-  // Preferably next to the device's own graphics queue, so the swapchain needs no sharing between families.
-  for (const auto& q : queues_)
-    if (!q.flags && spare(q.queueFamilyIndex, VK_QUEUE_GRAPHICS_BIT)) {
-      family = q.queueFamilyIndex;
-      break;
-    }
-  for (VkQueueFlags flags : {VkQueueFlags(VK_QUEUE_GRAPHICS_BIT), VkQueueFlags(VK_QUEUE_COMPUTE_BIT)})
-    for (std::uint32_t f = 0; !family && f < families.size(); ++f)
-      if (spare(f, flags)) family = f;
-  if (!family) {
-    log::info("mirror", "Desktop mirror off for this device: no queue to spare for presenting");
-    return;
-  }
-  auto existing = std::ranges::find_if(queues_, [&](const auto& q) { return !q.flags && q.queueFamilyIndex == *family; });
-  if (existing != queues_.end()) {
-    priorities_.assign(existing->pQueuePriorities, existing->pQueuePriorities + existing->queueCount);
-    queue_ = std::pair{*family, existing->queueCount};
-    existing->queueCount++;
-  } else {
-    VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    q.queueFamilyIndex = *family;
-    q.queueCount = 1;
-    priorities_.clear();
-    queue_ = std::pair{*family, 0u};
-    queues_.push_back(q);
-    existing = queues_.end() - 1;
-  }
-  // Lowest priority: the mirror never competes with the game's own work.
-  priorities_.push_back(0.0f);
-  existing->pQueuePriorities = priorities_.data();
-  info.queueCreateInfoCount = static_cast<std::uint32_t>(queues_.size());
-  info.pQueueCreateInfos = queues_.data();
-}
-void MirrorQueueRequest::created(VkDevice device) const {
-  // Also replaces what a destroyed device with the same handle left.
-  std::lock_guard lock(queues_mutex);
-  std::erase_if(mirror_queues, [&](const auto& q) { return std::get<0>(q) == device; });
-  if (queue_) mirror_queues.emplace_back(device, queue_->first, queue_->second);
+  return on;
 }
 } // namespace venture::xr

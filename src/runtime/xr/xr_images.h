@@ -74,6 +74,25 @@ public:
     return fence ? XR_ERROR_FEATURE_UNSUPPORTED : XR_SUCCESS;
   }
   virtual bool owns_texture(std::uint32_t texture, const ImageDesc &) const = 0;
+  // A texture the application allocated itself and hands over for a ring slot
+  // (VrApi's SetTextureSwapChainHandle). True when its base level matches `desc`
+  // (target, format, size, layers): owns_texture then accepts it as a copy
+  // source. The application keeps it; destroy_ring never deletes it. Called on
+  // the render thread with the shared GPU queue lock held.
+  virtual bool adopt_texture(std::uint32_t, const ImageDesc &) { return false; }
+  // The base level size of an application texture of the desc's target and format (VrApi 1.0 era
+  // Unity hands 1024x1024 textures to 1x1 rings): false when it is another target or format, or
+  // has no storage yet. Render thread, shared GPU queue lock held.
+  virtual bool texture_size(std::uint32_t, const ImageDesc &, std::uint32_t &, std::uint32_t &, std::int64_t &) { return false; }
+  // A color format no host image takes, which a blit converts to RGBA8 (RGB565, RGB8, RGBA4, RGB5_A1).
+  virtual bool blit_format(std::int64_t) const { return false; }
+  // Whether `source` (an application texture of a blit_format) matches `desc` in target, size and
+  // layers, so that blit_texture can convert it into a ring texture. Render thread, queue lock held.
+  virtual bool can_blit(std::uint32_t, const ImageDesc &) { return false; }
+  // Converts every layer of `source` into the ring texture `target` with a framebuffer blit.
+  virtual bool blit_texture(std::uint32_t, std::uint32_t, const ImageDesc &) { return false; }
+  // Stops accepting adopted textures as copy sources, without deleting them.
+  virtual void forget_textures(std::span<const std::uint32_t>) {}
   // Vulkan-only providers have no application GLES sampler state to update.
   virtual XrResult update_sampler(std::span<const std::uint32_t>, const ImageDesc&,
                                   const SamplerOpenGLES&) { return XR_SUCCESS; }

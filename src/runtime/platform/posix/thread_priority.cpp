@@ -26,6 +26,16 @@ void lower_background_thread_priority() {
   setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
 #endif
 }
+void enter_background_process_mode() {
+  // Scheduling attributes belong to the calling thread on Linux; threads and processes it starts
+  // later inherit them. SCHED_IDLE runs only on otherwise idle CPU time, nice 19 where it is
+  // refused, and the idle I/O class (ioprio_set, IOPRIO_CLASS_IDLE) on disks.
+  sched_param param{};
+  if (sched_setscheduler(0, SCHED_IDLE, &param) != 0) setpriority(PRIO_PROCESS, 0, 19);
+#ifdef __linux__
+  syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, 3 << 13 /* IOPRIO_CLASS_IDLE */);
+#endif
+}
 void lower_worker_thread_priority() {
 #ifdef __linux__
   setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 5);
@@ -191,6 +201,26 @@ void restore_thread_priority_for_exit(std::int32_t tid) {
     target = std::max(target, 20 - static_cast<int>(std::min<rlim_t>(limit.rlim_cur, 40)));
   if (target < current) setpriority(PRIO_PROCESS, id, target);
 #endif
+}
+int set_thread_affinity(std::int32_t tid, std::span<const std::uint32_t> host_cpus) {
+  auto& state = threads();
+  std::lock_guard lock(state.mutex);
+  auto it = state.ids.find(tid);
+  if (it == state.ids.end()) return -err::kESRCH;
+#ifdef __linux__
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (host_cpus.empty()) {
+    // Lifted: every CPU the process may use.
+    if (sched_getaffinity(0, sizeof(set), &set)) return -errno;
+  } else {
+    for (auto cpu : host_cpus) if (cpu < CPU_SETSIZE) CPU_SET(cpu, &set);
+  }
+  if (sched_setaffinity(static_cast<pid_t>(it->second->id), sizeof(set), &set)) return -errno;
+#else
+  (void)host_cpus;
+#endif
+  return 0;
 }
 int set_audio_thread_priority(std::int32_t tid, int fifo_priority) {
   if (fifo_priority != 0 && fifo_priority != 2 && fifo_priority != 3) return -err::kEINVAL;

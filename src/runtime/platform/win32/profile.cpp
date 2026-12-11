@@ -173,6 +173,11 @@ bool profile_sample(const ProfileThread& t, const Cpu* cpu, const std::atomic<st
       const auto snapshot = cpu->profile_snapshot(out.ip);
       out.guest_pc = snapshot.pc; out.translated = snapshot.translated;
         out.outlined_atomics = snapshot.outlined_atomics; out.outlined_counts = snapshot.outlined_counts;
+      if (out.frames_only && !out.inspect_state && cpu->isa() == GuestIsa::a64) {
+        // In translated code with its register cache live, rbp holds x30.
+        out.guest_lr = snapshot.translated ? context.Rbp : cpu->x(30);
+        out.host_rbp = cpu->x(29);  // the frame chain, walked once the thread runs on
+      }
       if (out.inspect_state) {
         out.spilled_register_count = cpu->isa() == GuestIsa::a64 ? 31 : 16;
         for (unsigned i = 0; i < out.spilled_register_count; ++i)
@@ -212,7 +217,52 @@ bool profile_sample(const ProfileThread& t, const Cpu* cpu, const std::atomic<st
     // Continuing with a suspended guest could hang teardown indefinitely.
     RaiseFailFastException(nullptr, nullptr, 0);
   }
+  if (valid && out.frames_only && !out.inspect_state)
+    for (std::uint64_t fp = std::exchange(out.host_rbp, 0); out.frame_count < out.frame_returns.size() && fp && !(fp & 7);) {
+      std::array<std::uint64_t, 2> record{};
+      SIZE_T copied = 0;
+      if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(fp), record.data(), sizeof(record),
+                             &copied) || copied != sizeof(record)) break;
+      out.frame_returns[out.frame_count++] = record[1];
+      if (record[0] <= fp || record[0] - fp > (1u << 20)) break;
+      fp = record[0];
+    }
   profile_cpu_time(t, out.cpu_ns);
+  return valid;
+}
+bool profile_host_stack(const ProfileThread& t, std::span<std::uintptr_t> words, std::uintptr_t& ip,
+                        std::size_t& count) noexcept {
+  count = 0;
+  ip = 0;
+  if (t.id == GetCurrentThreadId()) return false;
+  auto h = t.handle.get();
+  if (SuspendThread(h) == DWORD(-1)) return false;
+  CONTEXT context{};
+  context.ContextFlags = CONTEXT_CONTROL;
+  const bool valid = GetThreadContext(h, &context) != FALSE;
+  if (valid) {
+#if defined(_M_X64) || defined(__x86_64__)
+    ip = context.Rip;
+    std::uintptr_t at = context.Rsp;
+#else
+    ip = context.Pc;
+    std::uintptr_t at = context.Sp;
+#endif
+    // Page by page: the first page that cannot be read (the guard page, the
+    // end of the stack) ends the copy. A system call, not a user-mode lock.
+    while (count < words.size()) {
+      const auto page_end = (at | 4095) + 1;
+      const auto n = std::min<std::size_t>((page_end - at) / sizeof(std::uintptr_t), words.size() - count);
+      SIZE_T copied = 0;
+      if (!n || !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), words.data() + count,
+                                   n * sizeof(std::uintptr_t), &copied) ||
+          copied != n * sizeof(std::uintptr_t))
+        break;
+      count += n;
+      at += n * sizeof(std::uintptr_t);
+    }
+  }
+  if (ResumeThread(h) == DWORD(-1)) RaiseFailFastException(nullptr, nullptr, 0);
   return valid;
 }
 std::vector<ProfileModule> profile_modules() {

@@ -8,7 +8,10 @@
 
 #include "dynarmic/backend/x64/emit_x64.h"
 
+#include <algorithm>
 #include <iterator>
+#include <numeric>
+#include <vector>
 
 #include "common/assert.h"
 #include <boost/variant/detail/apply_visitor_binary.hpp>
@@ -54,6 +57,40 @@ std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescr
         return std::nullopt;
     }
     return iter->second;
+}
+
+// Binary search the host-address range index for each sampled address: O(M log N)
+// instead of scanning every compiled block on the guest thread.
+void EmitX64::ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* locations, std::size_t count) const {
+    std::fill(locations, locations + count, std::uint64_t{0});
+    if (!count) {
+        return;
+    }
+    if (block_ranges_dirty) {
+        block_ranges_by_addr.clear();
+        block_ranges_by_addr.reserve(block_descriptors.size());
+        for (const auto& [location, block] : block_descriptors) {
+            if (!block.size) continue;
+            const auto begin = reinterpret_cast<std::uintptr_t>(block.entrypoint);
+            block_ranges_by_addr.push_back({begin, begin + block.size, location.Value()});
+        }
+        std::sort(block_ranges_by_addr.begin(), block_ranges_by_addr.end(),
+                  [](const BlockRange& a, const BlockRange& b) { return a.begin < b.begin; });
+        block_ranges_dirty = false;
+    }
+    if (block_ranges_by_addr.empty()) {
+        return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto addr = addresses[i];
+        auto it = std::upper_bound(block_ranges_by_addr.begin(), block_ranges_by_addr.end(), addr,
+                                   [](std::uintptr_t value, const BlockRange& range) { return value < range.begin; });
+        if (it == block_ranges_by_addr.begin()) continue;
+        --it;
+        if (addr < it->end) {
+            locations[i] = it->location;
+        }
+    }
 }
 
 void EmitX64::EmitInvalid(EmitContext&, IR::Inst* inst) {
@@ -359,7 +396,14 @@ EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& de
 
     BlockDescriptor block_desc{entrypoint, size};
     SetCompilePhase(CompilePhase::CacheInsert);
-    block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
+    if (block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc}).second && size && !block_ranges_dirty) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(entrypoint);
+        if (!block_ranges_by_addr.empty() && begin < block_ranges_by_addr.back().end) {
+            block_ranges_dirty = true;
+        } else {
+            block_ranges_by_addr.push_back({begin, begin + size, descriptor.Value()});
+        }
+    }
     return block_desc;
 }
 
@@ -403,6 +447,8 @@ void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
 
 void EmitX64::ClearCache() {
     block_descriptors.clear();
+    block_ranges_by_addr.clear();
+    block_ranges_dirty = false;
     patch_information.clear();
 
     PerfMapClear();
@@ -410,13 +456,16 @@ void EmitX64::ClearCache() {
 
 void EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations) {
     if (locations.empty()) return;
+    bool erased = false;
     code.EnableWriting();
     for (const auto& descriptor : locations) {
         if (auto const it = block_descriptors.find(descriptor); it != block_descriptors.end()) {
             Unpatch(descriptor);
             block_descriptors.erase(it);
+            erased = true;
         }
     }
+    if (erased) block_ranges_dirty = true;
     code.DisableWriting();
 }
 

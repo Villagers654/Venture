@@ -114,14 +114,30 @@ class Cpu {
   virtual std::uint64_t frame_pointer() const { return x(29); }
   // Size of the SVC/trap instruction that caused an Svc exit (PC - size = SVC).
   virtual std::uint32_t trap_instruction_size() const { return 4; }
+  // After an HLE call left run() (Svc or HleException), point the PC back at the
+  // call so resuming repeats it: the thunk's SVC. thunk is the function's stub.
+  virtual void rewind_hle_call(GuestAddr thunk) { (void)thunk; set_pc(pc() - trap_instruction_size()); }
   // Profiler only: caller pins Cpu lifetime and suspends the owning host thread.
   // Must be lock-free, allocation-free and noexcept. PC is the last PC spilled
   // by the JIT dispatcher, not necessarily the current linked block's PC.
   virtual CpuProfileSnapshot profile_snapshot(std::uintptr_t) const noexcept { return {}; }
+  // Owner thread, outside guest code: the guest PC of the compiled block holding
+  // each host address sampled from this thread (0: unknown), for core/hot_spots.h.
+  virtual void resolve_code(const std::uintptr_t* addresses, GuestAddr* pcs, std::size_t count) const {
+    (void)addresses;
+    for (std::size_t i = 0; i < count; ++i) pcs[i] = 0;
+  }
   // Owner thread: the guest named this thread.
   virtual void set_thread_name(std::string_view name) { (void)name; }
   // Optional owner-thread work while guest code waits in a host call, until stop() is true.
+  virtual bool has_idle_work() const noexcept { return false; }
   virtual void idle(const std::function<bool()>& stop) noexcept { (void)stop; }
+  // Owner thread, around a host wait that may block for long (futex, sleep):
+  // the JIT run counts as stopped meanwhile, so code invalidation (mprotect,
+  // hooks written into code) does not wait for the thread to wake. No guest
+  // code runs or compiles between park() and unpark().
+  virtual void park() noexcept {}
+  virtual void unpark() noexcept {}
   // Move only hint data while protected; persistence must run after thread locks.
   virtual JitBlockList detach_jit_hints() noexcept { return {}; }
   // Owner thread of a CPU that never runs guest code (cpu/pretranslate.cpp):
@@ -158,10 +174,16 @@ class CpuBackend {
   virtual const CpuBackendInfo& info() const = 0;
   // Creates the CPU for a new guest thread. Must be called on that thread.
   virtual std::unique_ptr<Cpu> create_cpu() = 0;
+  // Takes the CPU of a guest thread that has finished; a backend may keep it
+  // for a later create_cpu(), which hands it back reset.
+  virtual void retire_cpu(std::unique_ptr<Cpu> cpu) { cpu.reset(); }
   // Discards translations overlapping [address, address + size) in every Cpu
   // (code modified, unmapped or made non-executable). Thread-safe.
   virtual void invalidate(GuestAddr address, std::uint64_t size,
                           InvalidationCause cause = InvalidationCause::other) = 0;
+  // Called before guest pages in [address, address + size) become executable
+  // (mmap or mprotect with PROT_EXEC). False refuses: the mapping fails.
+  virtual bool prepare_executable(GuestAddr, std::uint64_t) { return true; }
 };
 
 // The process-wide backend (Dynarmic A64 by default).

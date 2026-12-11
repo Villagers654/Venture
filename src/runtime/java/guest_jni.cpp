@@ -246,25 +246,43 @@ void trace_slow_call(JNIEnv* env, hle::CallContext& ctx, std::string_view name, 
 template <class F>
 void guard(hle::CallContext& ctx, F&& fn) {
   JNIEnv* env = nullptr;
+  jthrowable pending = nullptr;
   try {
     env = env_no_attach();
     if (!env || ctx.x(0) != thread_state().wrapper || !thread_state().wrapper)
       throw std::runtime_error("JNIEnv used on detached/wrong host thread");
     // JNI Design Overview, "Exception Handling": only exception inspection,
     // release/delete, monitor exit and local-frame operations may run while an
-    // exception is pending. Diagnose guest misuse before HotSpot aborts the host.
-    // https://docs.oracle.com/en/java/javase/21/docs/specs/jni/design.html
+    // exception is pending. https://docs.oracle.com/en/java/javase/21/docs/specs/jni/design.html
+    // Only CheckJNI aborts on other calls; release ART (retail Quest apps run
+    // without CheckJNI) performs them and the exception stays pending. Match
+    // that: set the exception aside so HotSpot never runs with it, make the
+    // call, and keep it pending afterwards unless the call threw its own (ART
+    // replaces a pending exception when it throws).
     const std::string_view name = ctx.info().name;
     const bool pending_safe = name.starts_with("Exception") || name.starts_with("Release") ||
         name == "DeleteLocalRef" || name == "DeleteGlobalRef" || name == "DeleteWeakGlobalRef" ||
         name == "MonitorExit" || name == "PushLocalFrame" || name == "PopLocalFrame";
     if (!pending_safe && env->ExceptionCheck()) {
-      log::error("jni", "guest called {} with a pending Java exception: {}", name, pending_exception(env));
-      env->ExceptionDescribe();
-      if (venture::environment::getenv("VENTURE_TRACE_THREADS")) signals::log_guest_threads("JNI call with a pending exception");
-      signals::deliver_synchronous(ctx.thread(), {signals::kSigAbrt, 0, ctx.cpu().pc()});
-      exit_guest_process(134);
+      static std::atomic<int> reported{0};
+      if (reported.fetch_add(1, std::memory_order_relaxed) < 64) {
+        log::warn("jni", "guest called {} with a pending Java exception (kept pending, as release ART does): {}",
+                  name, pending_exception(env));
+        if (venture::environment::getenv("VENTURE_TRACE_THREADS")) signals::log_guest_threads("JNI call with a pending exception");
+      }
+      pending = env->ExceptionOccurred();
+      env->ExceptionClear();
     }
+    struct Restore {
+      JNIEnv* env;
+      jthrowable& pending;
+      ~Restore() {
+        if (!pending) return;
+        if (!env->ExceptionCheck()) env->Throw(pending);
+        env->DeleteLocalRef(pending);
+        pending = nullptr;
+      }
+    } restore{env, pending};
     static const bool trace = venture::environment::getenv("VENTURE_TRACE_JNI") != nullptr;
     if (trace && name == "FindClass") log::info("jni-trace", "FindClass {}", g2h<const char>(ctx.x(1)));
     if (trace && (name == "GetMethodID" || name == "GetStaticMethodID" || name == "GetFieldID" || name == "GetStaticFieldID"))
@@ -615,6 +633,19 @@ void remember_path_constructor(JNIEnv* env, jmethodID mid, jclass cls) {
     if (matches) { std::lock_guard lock(method_mutex); path_constructors.insert(mid); break; }
   }
 }
+// File and Context getters that return host paths. Their results are mapped
+// to the Android path the game would see on a device.
+void remember_path_method(JNIEnv* env, jmethodID mid, jclass cls, std::string_view n, std::string_view sig) {
+  if (sig != "()Ljava/lang/String;") return;
+  const char* owner = (n == "getPath" || n == "toString" || n == "getAbsolutePath" || n == "getCanonicalPath" ||
+                       n == "getParent") ? "java/io/File"
+      : (n == "getPackageCodePath" || n == "getPackageResourcePath") ? "android/content/Context" : nullptr;
+  if (!owner) return;
+  auto type = env->FindClass(owner);
+  if (type && env->IsAssignableFrom(cls, type)) { std::lock_guard lock(method_mutex); path_methods.insert(mid); }
+  if (type) env->DeleteLocalRef(type);
+  else env->ExceptionClear();
+}
 void get_method(JNIEnv* env, hle::CallContext& ctx, bool is_static) {
   auto cls = reference_arg<jclass>(ctx, ctx.x(1));
   auto* name = g2h<const char>(ctx.x(2));
@@ -625,17 +656,7 @@ void get_method(JNIEnv* env, hle::CallContext& ctx, bool is_static) {
   if (mid && !is_static && std::string_view(name) == "<init>" &&
       std::string_view(sig).starts_with("(Ljava/lang/String;"))
     remember_path_constructor(env, mid, cls);
-  if (mid && !is_static && std::string_view(sig) == "()Ljava/lang/String;") {
-    const std::string_view n(name);
-    const char* owner = (n == "getPath" || n == "toString" || n == "getAbsolutePath" || n == "getCanonicalPath" ||
-                        n == "getParent") ? "java/io/File"
-        : (n == "getPackageCodePath" || n == "getPackageResourcePath") ? "android/content/Context" : nullptr;
-    if (owner) {
-      auto type = env->FindClass(owner);
-      if (type && env->IsAssignableFrom(cls, type)) { std::lock_guard lock(method_mutex); path_methods.insert(mid); }
-      if (type) env->DeleteLocalRef(type);
-    }
-  }
+  if (mid && !is_static) remember_path_method(env, mid, cls, name, sig);
   result(ctx, mid);
 }
 void special_GetFieldID(JNIEnv* env, hle::CallContext& ctx) {
@@ -644,6 +665,16 @@ void special_GetFieldID(JNIEnv* env, hle::CallContext& ctx) {
   auto sig = g2h<const char>(ctx.x(3));
   auto field = env->GetFieldID(cls, name, sig);
   const std::string_view n(name);
+  // libcore's java.io.FileDescriptor keeps its descriptor in `descriptor`, OpenJDK's in
+  // `fd` (Conscrypt's JNI_OnLoad aborts without it).
+  if (!field && n == "descriptor" && std::string_view(sig) == "I") {
+    auto type = env->FindClass("java/io/FileDescriptor");
+    if (type && env->IsSameObject(cls, type)) {
+      env->ExceptionClear();
+      field = env->GetFieldID(cls, "fd", "I");
+    }
+    if (type) env->DeleteLocalRef(type);
+  }
   if (field && std::string_view(sig) == "Ljava/lang/String;" &&
       (n == "sourceDir" || n == "publicSourceDir" || n == "dataDir" || n == "nativeLibraryDir")) {
     auto type = env->FindClass("android/content/pm/ApplicationInfo");
@@ -685,6 +716,21 @@ void special_FromReflectedMethod(JNIEnv* env, hle::CallContext& ctx) {
         auto owner = constructor && declaring && env->IsInstanceOf(method, constructor)
                          ? static_cast<jclass>(env->CallObjectMethod(method, declaring)) : nullptr;
         if (owner && !env->ExceptionCheck()) remember_path_constructor(env, mid, owner);
+        env->ExceptionClear();
+      }
+      // Unity's AndroidJavaObject also finds methods by reflection, so path
+      // getters such as File.getAbsolutePath reach the guest through here.
+      if ((flags & 8) == 0 && sig == "()Ljava/lang/String;") {
+        auto declaring = env->GetMethodID(cls, "getDeclaringClass", "()Ljava/lang/Class;");
+        auto get_name = env->GetMethodID(cls, "getName", "()Ljava/lang/String;");
+        auto owner = declaring ? static_cast<jclass>(env->CallObjectMethod(method, declaring)) : nullptr;
+        auto name = owner && get_name && !env->ExceptionCheck()
+                        ? static_cast<jstring>(env->CallObjectMethod(method, get_name)) : nullptr;
+        const char* text = name && !env->ExceptionCheck() ? env->GetStringUTFChars(name, nullptr) : nullptr;
+        if (text) {
+          remember_path_method(env, mid, owner, text, sig);
+          env->ReleaseStringUTFChars(name, text);
+        }
         env->ExceptionClear();
       }
       if ((flags & 8) == 0 && sig == "()Ljava/lang/Process;") {

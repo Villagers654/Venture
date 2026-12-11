@@ -49,6 +49,10 @@ struct TranslationOptions {
     std::vector<std::pair<u64, u64>>* inlined_code = nullptr;
     std::function<bool(u64)> diagnostic_boundary;
 
+    /// Venture: a DSB also emits InstructionSynchronizationBarrier and ends the block with a halt check,
+    /// so the embedder can complete instruction-cache invalidations it deferred at the barrier that
+    /// architecturally completes them.
+    bool dsb_raises_isb = false;
 };
 
 /**

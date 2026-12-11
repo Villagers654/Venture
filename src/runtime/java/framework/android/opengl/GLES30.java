@@ -1,0 +1,13 @@
+package android.opengl;
+
+/** GLES 3.0 on the calling thread's current context, as android.opengl.GLES30: GLES20's
+ *  calls plus the 3.0 ones Java renderers use (AVPro Video's vertex arrays). */
+public class GLES30 extends GLES20 {
+  GLES30() {}
+
+  public static native void glBindVertexArray(int array);
+  public static void glGenVertexArrays(int n, int[] arrays, int offset) { names(8, n, arrays, offset, "arrays"); }
+  public static void glGenVertexArrays(int n, java.nio.IntBuffer arrays) { names(8, n, arrays, "arrays"); }
+  public static void glDeleteVertexArrays(int n, int[] arrays, int offset) { names(12, n, arrays, offset, "arrays"); }
+  public static void glDeleteVertexArrays(int n, java.nio.IntBuffer arrays) { names(12, n, arrays, "arrays"); }
+}

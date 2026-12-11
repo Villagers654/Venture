@@ -70,14 +70,23 @@ struct MockXrStats {
   std::uint32_t passthrough_fb, passthrough_htc, blend_mode;
   float passthrough_htc_alpha;
   std::uint32_t live_passthrough;
+  std::uint32_t swapchain_destroys;  // xrDestroySwapchain calls that destroyed a swapchain
 };
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrRefreshEnvironment();
+// The next xrDestroySession calls through a null pointer (an access violation).
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrFaultNextDestroySession();
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetScript(const MockXrScript *);
 // The interaction profile the mock reports for both hands (null: the input timeline's).
 // The next xrPollEvent reports the change.
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetProfile(const char *profile);
+// The binding paths last suggested for `profile`, one per line, into `out`
+// (truncated to `capacity`); returns the size the whole text needs.
+extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrSuggestedBindings(const char *profile, char *out,
+                                                                          std::uint32_t capacity);
 extern "C" VENTURE_MOCK_EXPORT MockXrStats ventureMockXrStats();
 extern "C" VENTURE_MOCK_EXPORT XrTime ventureMockXrLastDisplayTime();
+// The VkAllocationCallbacks pointer the last xrCreateVulkanDeviceKHR received.
+extern "C" VENTURE_MOCK_EXPORT const void *ventureMockXrLastVulkanAllocator();
 // Hold a host frame wait before it returns a prediction; queries may proceed.
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrGateWait(bool hold);
 extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitGatedWait(std::uint32_t milliseconds);
@@ -89,6 +98,8 @@ extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrDestroysDuringEnd();
 // Copies up to capacity subimages of the last accepted frame; returns the total.
 extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrLastSubImages(XrSwapchainSubImage *out,
                                                              std::uint32_t capacity);
+// Copies up to capacity projection view fields of view of the last accepted frame; returns the total.
+extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrLastProjectionFov(XrFovf *out, std::uint32_t capacity);
 // Copies up to capacity quad layers of the last accepted frame; returns the total.
 extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrLastQuads(XrCompositionLayerQuad *out,
                                                          std::uint32_t capacity);
@@ -97,7 +108,35 @@ extern "C" VENTURE_MOCK_EXPORT std::uint64_t ventureMockXrReleasedImage(XrSwapch
 // Runtime-initiated stop (headset sleep): queues STOPPING; after the
 // application's xrEndSession the session returns through IDLE to READY.
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrRestartSession();
+// Runtime-initiated quit (SteamVR's dashboard quitting the app): queues
+// STOPPING; after the application's xrEndSession, IDLE then EXITING.
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrEndSession();
 // Host session loss: queues LOSS_PENDING; frame calls return SESSION_LOST.
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrLoseSession();
 extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitHaptics(std::uint32_t count,
                                                     std::uint32_t milliseconds);
+// Waits until at least `count` xrStopHapticFeedback calls have been accepted.
+extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitHapticStops(std::uint32_t count,
+                                                        std::uint32_t milliseconds);
+// Every haptic output call (xrApplyHapticFeedback, xrStopHapticFeedback) takes this long,
+// without holding the mock's own lock: a slow runtime's haptics. VENTURE_MOCK_HAPTIC_DELAY_MS
+// sets it for a whole run; this overrides it (negative: back to the environment).
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetHapticDelay(std::int64_t microseconds);
+// While held, every haptic output call blocks (before its delay, without the mock's lock)
+// until released; the await waits until one is blocked there.
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrGateHaptics(bool hold);
+extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitGatedHaptic(std::uint32_t milliseconds);
+// One accepted output on a hand: a core pulse (amplitude, duration) or, with
+// VENTURE_MOCK_PCM_RATE above 0, a native PCM buffer (peak amplitude, samples, rate).
+struct MockXrHapticRecord {
+  std::uint64_t time_ns;  // steady clock, when the call was accepted
+  std::uint32_t hand;     // 0 left, 1 right
+  float amplitude;
+  std::int64_t duration_ns;
+  std::uint32_t pcm_samples;  // 0 for a core pulse
+  float pcm_rate;
+  std::uint32_t append;       // a PCM buffer appended to the previous one
+};
+// Copies up to capacity records (oldest first) and returns how many there are; clear drops them.
+extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrHapticLog(MockXrHapticRecord *out, std::uint32_t capacity);
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrClearHapticLog();

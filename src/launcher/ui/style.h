@@ -74,9 +74,33 @@ inline constexpr char32_t library = 0xE8F1, download = 0xE896, settings = 0xE713
 void set_scale(float scale);
 float scale();
 inline float s(float v) { return v * scale(); }
-// Smoothly approaches `target` (critically damped-ish), keyed by ImGui id.
+// Monotonic wall-clock seconds (unaffected by zero-FPS idle sleep).
+double wall_time();
+// Per-frame motion tracking so the event loop runs at full host refresh rate
+// while any animation, spring, spinner or smooth scroll is active, and sleeps
+// cleanly when completely still.
+void begin_motion_frame();
+void request_motion();
+bool is_animating();
+// Smoothly approaches `target` (exponential ease-out), keyed by ImGui id.
 float anim(ImGuiID id, float target, float speed = 16.f);
 float anim(const char* key, float target, float speed = 16.f);
+// Critically damped spring (Apple damping=1.0): velocity-continuous, zero overshoot.
+float spring(ImGuiID id, float target, float response = 0.22f);
+float spring(const char* key, float target, float response = 0.22f);
+// Strong UI ease-out (matches cubic-bezier(0.23, 1, 0.32, 1)) for view transitions.
+float ease_out(float t);
+
+// --- Device-native smooth scrolling -----------------------------------------
+// Call before polling SDL events each frame to clear per-frame wheel deltas.
+void begin_input_frame();
+// Call from the SDL event loop for each SDL_EVENT_MOUSE_WHEEL event.
+// `precision` is true for high-resolution trackpad / free-spin fractional deltas.
+void feed_wheel(float delta_y, float delta_x, bool precision);
+// Apply smooth scrolling to the current ImGui window / child window (which should
+// pass ImGuiWindowFlags_NoScrollWithMouse). Syncs cleanly with scrollbar drags,
+// keyboard navigation, and programmatic SetScrollY / SetScrollHereY.
+void smooth_scroll();
 
 void apply_style();
 
@@ -94,15 +118,31 @@ ImVec2 measure(ImFont* font, float size, std::string_view text, float wrap_width
 std::string ellipsize(ImFont* font, float size, std::string_view text, float max_width);
 void soft_shadow(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float spread, float strength);
 void vertical_fade(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom);
+// Soft top-edge gradient under a sticky header that fades in once scrolled.
+void scroll_edge_fade(ImDrawList* dl, ImVec2 top_left, float width, float scroll_y, ImU32 bg_col = color::bg);
+// Crisp vector panel-left icon for toggling the sidebar (platform-independent).
+void draw_sidebar_icon(ImDrawList* dl, ImVec2 center, float size, bool collapsed, ImU32 col);
+// Small crisp status indicator dot.
+void status_dot(ImDrawList* dl, ImVec2 center, float radius, ImU32 col);
 // Top of a line of text whose cap height is centered in [top, top+height];
 // with height 0 the caps center on `top`.
 float text_y(ImFont* font, float size, float top, float height = 0);
+// The drawn (painted) horizontal extent of `text` from its origin: the first
+// glyph's left edge and the last glyph's right edge, in pixels.
+ImVec2 ink_span(ImFont* font, float size, std::string_view text);
+// The y that centers capital letters' painted height ("E") in [top, top + height],
+// unrounded, for small text in tight pills.
+float caps_y(ImFont* font, float size, float top, float height);
 // The cap-height center of text whose line box starts at `top`.
 float cap_center(ImFont* font, float size, float top);
+// The baseline (the bottom of an "H") of text whose line box starts at `top`.
+float baseline(ImFont* font, float size, float top);
 // A glyph whose ink is centered on `center`.
 void draw_glyph(ImDrawList* dl, char32_t glyph, float size, ImVec2 center, ImU32 col);
 // A one-pixel horizontal rule (filled, so every renderer draws it evenly).
 void hline(ImDrawList* dl, float x0, float x1, float y, ImU32 col = color::stroke);
+// A one-pixel vertical rule (filled, so every renderer draws it evenly).
+void vline(ImDrawList* dl, float x, float y0, float y1, ImU32 col = color::stroke);
 // Controls drawn on a card use one step lighter fills than on the page.
 void set_on_card(bool on_card);
 
@@ -141,8 +181,16 @@ bool submit_field(const char* id, const char* hint, std::string* value, float wi
 // marked in `dim` are listed in gray (still selectable). The label is centered,
 // or beside the chevron when `right`.
 // A label wider than a fixed `width` is ellipsized inside the pill's padding.
+// `option`, when set, ends the list with a setting of its own under a divider:
+// its label and hint, checked while *value is true; choosing it flips *value
+// (and closes the list) without changing the selection.
+struct DropdownOption {
+  const char* label;
+  const char* hint;
+  bool* value;
+};
 bool dropdown(const char* id, const char* prefix, const char* const* items, int count, int* current,
-              float width = 0, const bool* dim = nullptr, bool right = false);
+              float width = 0, const bool* dim = nullptr, bool right = false, const DropdownOption* option = nullptr);
 // The width that fits the widest of `items` (with `prefix`), its padding and chevron.
 float dropdown_width(const char* prefix, const char* const* items, int count);
 float dropdown_chevron_width();
@@ -156,7 +204,8 @@ bool tabs(const char* id, const char* const* items, int count, int* current, flo
 // Places the next menu under a control at `at` (its top-left; x is the menu's
 // edge, pivot_x 0 left-aligns and 1 right-aligns), or above it when the window
 // has more room there; a menu taller than the room scrolls.
-void place_menu(ImVec2 at, float control_h, float menu_h, float pivot_x = 0);
+// Returns the most height the menu gets there.
+float place_menu(ImVec2 at, float control_h, float menu_h, float pivot_x = 0);
 // The height of a menu of `rows` standard menu_item() rows.
 float menu_height(int rows);
 bool begin_menu(const char* id);
@@ -171,6 +220,11 @@ bool toggle(const char* id, bool* value);
 // sits before the label.
 bool checkbox(const char* id, std::string_view label, bool* value, std::string_view hint = {}, bool small = false,
               ImTextureID image = {});
-void tooltip(std::string_view text);
+enum class TooltipSide { auto_place, right, bottom, top };
+// Floating Oculus-style pill/card tooltip rendered on the foreground draw list.
+void tooltip(std::string_view text, TooltipSide side = TooltipSide::auto_place, std::string_view shortcut = {});
+void tooltip_for(ImVec2 anchor_min, ImVec2 anchor_max, std::string_view text,
+                 TooltipSide side = TooltipSide::auto_place, std::string_view shortcut = {});
+void draw_tooltip();
 
 }  // namespace venture::launcher::ui

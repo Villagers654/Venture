@@ -831,7 +831,10 @@ const EglHostApi& egl_host_api() {
     guest_eglChooseConfig, guest_eglCreatePbufferSurface, guest_eglCreateContext,
     guest_eglMakeCurrent, guest_eglDestroySurface, guest_eglDestroyContext,
     guest_eglTerminate, guest_eglGetError, guest_eglGetCurrentDisplay, guest_eglGetCurrentContext,
-    guest_eglGetCurrentSurface, guest_eglQueryContext, guest_eglQueryString};
+    guest_eglGetCurrentSurface, guest_eglQueryContext, guest_eglQueryString,
+    guest_eglGetConfigs, guest_eglGetConfigAttrib, guest_eglCreateWindowSurface, guest_eglSwapBuffers,
+    guest_eglSwapInterval, guest_eglQuerySurface, guest_eglSurfaceAttrib, guest_eglReleaseThread,
+    guest_eglBindAPI, guest_eglWaitGL, guest_eglWaitNative};
   return api;
 }
 }  // namespace venture::gfx

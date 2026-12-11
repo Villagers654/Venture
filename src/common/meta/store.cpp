@@ -110,12 +110,15 @@ Json nodes(const Json &j) {
 }
 bool quest_app(const Json &record) {
   const auto declared = platform(record);
-  if (declared == "ANDROID_6DOF")
+  // ANDROID_3DOF, and plain ANDROID with an Android build: Gear VR and Go apps, which a Quest also
+  // installs and Venture runs.
+  if (declared == "ANDROID_6DOF" || declared == "ANDROID_3DOF")
     return true;
   if (!declared.empty() && declared != "ANDROID")
     return false;
-  if (declared.empty() &&
-      str(field(record, "latest_supported_binary"), "__typename") != "AndroidBinary")
+  if (str(field(record, "latest_supported_binary"), "__typename") == "AndroidBinary")
+    return true;
+  if (declared.empty())
     return false;
   static const std::set<std::string> headsets{
       "EUREKA", "HOLLYWOOD", "MONTEREY", "PANTHER", "QUEST", "QUEST_2",
@@ -608,7 +611,22 @@ Snapshot Store::library() const {
   // a persistent 5xx lists the headset's library instead, a page at a time.
   for (int attempt = 0;; ++attempt) {
     try {
-      return parse_library(query("4850747515044496"));
+      auto snapshot = parse_library(query("4850747515044496"));
+      // This query has no trial grants; the headset's own library query lists
+      // them. Without it the trials known before stay (library::merge).
+      try {
+        const auto grants = trials();
+        for (auto &g : snapshot.games)
+          if (auto t = grants.find(g.id); t != grants.end()) {
+            g.trial_seconds = t->second.seconds;
+            g.trial_expires = t->second.expires;
+          }
+        snapshot.trials_known = true;
+      } catch (const std::exception &error) {
+        if (stop_.stop_requested()) throw;
+        log::warn("meta", "Trial grants are unavailable; the ones known before stay: {}", error.what());
+      }
+      return snapshot;
     } catch (const RequestError &error) {
       if (error.status < 500 || error.status >= 600 || stop_.stop_requested()) throw;
       log::warn("meta", "Library query (doc 4850747515044496) attempt {} failed: {}", attempt + 1, error.what());
@@ -632,7 +650,13 @@ Snapshot Store::library() const {
 // The library query a Quest itself runs: Android entitlements only, paged
 // by cursor. The variables are the headset's own; a persisted query takes
 // the variables it was built with.
-Snapshot Store::headset_library() const {
+std::map<std::string, Trial> Store::trials() const {
+  std::map<std::string, Trial> grants;
+  if (!headset_library(&grants).complete)
+    throw std::runtime_error("Meta returned a partial headset library.");
+  return grants;
+}
+Snapshot Store::headset_library(std::map<std::string, Trial> *trials) const {
   Json vars = {{"smallLandscapeImageSize", "180x100"},
                {"skipFetchingRequiredUpdates", true},
                {"coverSquareImageSize", "225x225"},
@@ -646,7 +670,7 @@ Snapshot Store::headset_library() const {
                {"allFields", true},
                {"onlyDefaultApps", false},
                {"excludePackages", nullptr},
-               {"fetchAchievementBasedTrialInfo", false},
+               {"fetchAchievementBasedTrialInfo", true},
                {"compatibilityFilter", "DEFAULT"}};
   auto s = identity();
   std::set<std::string> seen;
@@ -665,9 +689,21 @@ Snapshot Store::headset_library() const {
       auto id = str(item, "id");
       if (!item.is_object() || !digits(id, 5))
         throw std::runtime_error("Meta returned incomplete entitlements. Previous library was kept.");
+      // A timed trial: the grant says so and the app its allowed play time.
+      Trial trial;
+      if (str(e, "grant_reason") == "TRIAL_OFFER") {
+        trial.seconds = std::uint32_t(std::min<std::uint64_t>(number(item, "allowed_play_time"), UINT32_MAX));
+        trial.expires = number(e, "expiration_time");
+        if (!trial.seconds)
+          log::warn("meta", "Trial of {} has no allowed play time; it counts as owned.", id);
+        else if (trials)
+          (*trials)[id] = trial;
+      }
       if (quest_app(item) && seen.insert(id).second) {
         auto g = card(item);
         g.owned = true;
+        g.trial_seconds = trial.seconds;
+        g.trial_expires = trial.seconds ? trial.expires : 0;
         s.games.push_back(std::move(g));
       }
     }
@@ -681,6 +717,7 @@ Snapshot Store::headset_library() const {
       break;
     vars["cursorID"] = cursor;
   }
+  s.trials_known = s.complete;
   if (!s.complete)
     s.warning = "Meta returned a partial or unconfirmed library. Previously "
                 "confirmed titles were kept.";
@@ -806,9 +843,24 @@ Json Store::fallback_assets(std::string_view id) const {
   return Json{{"nodes", out}};
 }
 
+namespace {
+std::mutex store_headset_lock;
+std::string store_headset_name{kDefaultStoreHeadset};
+}  // namespace
+bool store_headset_known(std::string_view hmd) {
+  return std::ranges::any_of(kStoreHeadsets, [&](const StoreHeadset &h) { return h.hmd == hmd; });
+}
+void set_store_headset(std::string_view hmd) {
+  std::lock_guard lock(store_headset_lock);
+  store_headset_name = store_headset_known(hmd) ? std::string(hmd) : std::string(kDefaultStoreHeadset);
+}
+std::string store_headset() {
+  std::lock_guard lock(store_headset_lock);
+  return store_headset_name;
+}
 Details Store::details(std::string_view id) const {
   require_id(id);
-  auto j = query("6549406941839522", {{"itemId", id}, {"hmdType", "EUREKA"}});
+  auto j = query("6549406941839522", {{"itemId", id}, {"hmdType", store_headset()}});
   auto &item = field(field(j, "data"), "item");
   if (str(item, "id") != id || !quest_app(item))
     throw std::runtime_error("Meta did not return a live Quest listing.");
@@ -900,6 +952,134 @@ std::string Store::cover(std::string_view id) const {
   return cover_from_page(http::get_public(
       "https://www.meta.com/experiences/" + std::string(id) + "/", stop_));
 }
+namespace {
+// Extracts a balanced JSON object starting at `open` (which points at '{'),
+// respecting string literals and backslash escapes.
+std::string_view json_object_slice(std::string_view text, size_t open, size_t max_bytes = 512 * 1024) {
+  if (open >= text.size() || text[open] != '{')
+    return {};
+  int depth = 0;
+  bool in_string = false;
+  const size_t limit = std::min(text.size(), open + max_bytes);
+  for (size_t i = open; i < limit; ++i) {
+    const char ch = text[i];
+    if (in_string) {
+      if (ch == '\\') {
+        ++i;
+      } else if (ch == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (ch == '"') {
+      in_string = true;
+    } else if (ch == '{') {
+      ++depth;
+    } else if (ch == '}') {
+      if (--depth == 0)
+        return text.substr(open, i - open + 1);
+    }
+  }
+  return {};
+}
+std::string extract_lsd_token(std::string_view html) {
+  constexpr std::string_view marker = R"venture(["LSD",[],{"token":")venture";
+  const auto at = html.find(marker);
+  if (at == html.npos)
+    return {};
+  const size_t start = at + marker.size();
+  const auto end = html.find('"', start);
+  if (end == html.npos || end == start || end - start > 200)
+    return {};
+  const std::string_view token = html.substr(start, end - start);
+  const bool valid = std::ranges::all_of(token, [](unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '-';
+  });
+  return valid ? std::string(token) : std::string{};
+}
+}  // namespace
+std::vector<DeveloperPost> parse_developer_posts_from_page(std::string_view html) {
+  std::vector<DeveloperPost> posts;
+  std::set<std::string> seen;
+  constexpr std::string_view marker = R"("grouping":{"posts":)";
+  for (size_t pos = 0; (pos = html.find(marker, pos)) != html.npos; pos += marker.size()) {
+    const size_t open = pos + marker.size();
+    const std::string_view slice = json_object_slice(html, open);
+    if (slice.empty())
+      continue;
+    try {
+      const Json obj = Json::parse(slice);
+      const Json list = field(obj, "nodes").is_array() ? obj["nodes"] : nodes(obj);
+      for (const auto &n : list) {
+        DeveloperPost p;
+        p.id = str(n, "id");
+        p.title = str(n, "title");
+        p.publish_time = number(n, "publish_time");
+        if (auto uri = str(field(n, "tile_landscape_image"), "uri"); http::allowed_delivery(uri))
+          p.image_url = std::move(uri);
+        if (!digits(p.id, 5) || p.title.empty() || !seen.insert(p.id).second)
+          continue;
+        posts.push_back(std::move(p));
+      }
+    } catch (...) {
+    }
+  }
+  std::ranges::stable_sort(posts, std::greater<>{}, &DeveloperPost::publish_time);
+  return posts;
+}
+DeveloperPost parse_developer_post_response(const Json &response) {
+  const auto &post = field(field(response, "data"), "post");
+  if (!post.is_object())
+    throw std::runtime_error("Meta did not return developer post details.");
+  DeveloperPost out;
+  out.id = str(post, "id");
+  out.title = str(post, "title");
+  out.body_markdown = str(post, "body_text_with_markdown");
+  out.publish_time = number(post, "publish_time");
+  out.author = str(field(field(post, "organization"), "builder_profile"), "name");
+  if (auto uri = str(field(post, "tile_landscape_image"), "uri"); http::allowed_delivery(uri))
+    out.image_url = std::move(uri);
+  return out;
+}
+std::vector<DeveloperPost> Store::developer_posts(std::string_view id) const {
+  require_id(id);
+  const std::string html =
+      http::get_public("https://www.meta.com/experiences/" + std::string(id) + "/", stop_);
+  auto posts = parse_developer_posts_from_page(html);
+  if (posts.empty())
+    return posts;
+  const std::string lsd = extract_lsd_token(html);
+  if (lsd.empty())
+    return posts;
+  const size_t fetch_limit = std::min<size_t>(posts.size(), 8);
+  for (size_t i = 0; i < fetch_limit && !stop_.stop_requested(); ++i) {
+    try {
+      const Json vars{
+          {"postId", posts[i].id},
+          {"__relay_internal__pv__MDCAppStorFortheMetadataLineEnablerelayprovider", false},
+      };
+      const Json reply = post("https://www.meta.com/ocapi/graphql",
+                              {{"doc_id", "27645821745081915"},
+                               {"lsd", lsd},
+                               {"variables", vars.dump()}},
+                              stop_, {{"X-FB-LSD", lsd}});
+      DeveloperPost full = parse_developer_post_response(reply);
+      if (!full.body_markdown.empty())
+        posts[i].body_markdown = std::move(full.body_markdown);
+      if (!full.author.empty())
+        posts[i].author = std::move(full.author);
+      if (!full.title.empty())
+        posts[i].title = std::move(full.title);
+      if (full.publish_time)
+        posts[i].publish_time = full.publish_time;
+    } catch (const std::exception &e) {
+      if (stop_.stop_requested())
+        throw;
+      log::warn("meta", "Could not load body of developer post {}: {}", posts[i].id, e.what());
+    }
+  }
+  return posts;
+}
 Json Store::builds(std::string_view id) const {
   require_id(id);
   const auto response = query("2885322071572384", {{"applicationID", id}});
@@ -926,7 +1106,7 @@ std::vector<Build> Store::all_builds(std::string_view id) const {
   require_id(id);
   // The headset release marks the build a plain install gets; the history
   // lists every build ever uploaded.
-  const auto release = query("6549406941839522", {{"hmdType", "EUREKA"}, {"itemId", id}});
+  const auto release = query("6549406941839522", {{"hmdType", store_headset()}, {"itemId", id}});
   const auto &item = field(field(release, "data"), "item");
   if (str(item, "id") != id || !quest_app(item))
     throw std::runtime_error("Meta has no Quest game with that id.");
@@ -936,7 +1116,7 @@ std::vector<Build> Store::all_builds(std::string_view id) const {
 }
 Snapshot Store::owned_listing(std::string_view id) const {
   require_id(id);
-  const auto response = query("6549406941839522", {{"itemId", id}, {"hmdType", "EUREKA"}});
+  const auto response = query("6549406941839522", {{"itemId", id}, {"hmdType", store_headset()}});
   const auto &data = field(response, "data");
   const auto &item = field(data, "item");
   if (str(item, "id") != id || !quest_app(item))
@@ -954,7 +1134,7 @@ Snapshot Store::owned_listing(std::string_view id) const {
   return s;
 }
 bool Store::owns(std::string_view id) const {
-  const auto response = query("6549406941839522", {{"itemId", id}, {"hmdType", "EUREKA"}});
+  const auto response = query("6549406941839522", {{"itemId", id}, {"hmdType", store_headset()}});
   const auto &item = field(field(response, "data"), "item");
   if (const auto &entitled = field(item, "is_viewer_entitled"); str(item, "id") == id && entitled.is_boolean())
     return entitled.get<bool>();
@@ -964,7 +1144,7 @@ bool Store::owns(std::string_view id) const {
 Plan Store::owned_plan(std::string_view id) const {
   require_id(id);
   // The live headset release is independent of the upload/version listing.
-  const auto release = query("6549406941839522", {{"hmdType", "EUREKA"}, {"itemId", id}});
+  const auto release = query("6549406941839522", {{"hmdType", store_headset()}, {"itemId", id}});
   const auto &application = field(field(release, "data"), "item");
   if (str(application, "id") != id || !quest_app(application))
     throw std::runtime_error("The live release response did not identify this Quest application.");

@@ -90,6 +90,12 @@ void throw_java(JNIEnv* env, const char* type, const char* message) noexcept {
     env->DeleteLocalRef(cls);
   }
 }
+bool declares_method(JNIEnv* env, jclass cls, const char* name, const char* signature, bool is_static) noexcept {
+  if (is_static ? env->GetStaticMethodID(cls, name, signature) != nullptr
+                : env->GetMethodID(cls, name, signature) != nullptr) return true;
+  env->ExceptionClear();
+  return false;
+}
 void throw_thread_death(JNIEnv* env) noexcept {
   if (env->ExceptionCheck()) return;
   auto cls = env->FindClass("java/lang/ThreadDeath");
@@ -207,8 +213,13 @@ bool start_jvm(const JvmOptions& options, std::string* error) {
         throw std::runtime_error("framework native registrar left a pending exception");
     }
     lifecycle_changed.notify_all();
-    log::info("java", "HotSpot started (JNI bridge {} / host x64)",
-              process_config().isa() == GuestIsa::a32 ? "ARM32" : "ARM64");
+#if defined(__aarch64__) || defined(_M_ARM64)
+    constexpr const char* host_arch = "arm64";
+#else
+    constexpr const char* host_arch = "x64";
+#endif
+    log::info("java", "HotSpot started (JNI bridge {} / host {})",
+              process_config().isa() == GuestIsa::a32 ? "ARM32" : "ARM64", host_arch);
     profile::mark("jvm_ready");
     return true;
   } catch (const std::exception& e) {

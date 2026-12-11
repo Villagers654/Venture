@@ -8,6 +8,8 @@ public class DelegateLastClassLoader extends PathClassLoader {
   }
   public Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
     name = binaryName(name);
+    if (name.startsWith("["))
+      return arrayClass(name);
     if (name.startsWith("java.") || name.startsWith("javax.")
         || name.startsWith("android.") && !name.startsWith("android.support.")
         || name.startsWith("com.venture.") || name.startsWith("dalvik.")

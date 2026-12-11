@@ -1,5 +1,8 @@
 #include "common/environment.h"
+#include "common/android/manifest.h"
+#include "common/layoutlib_component.h"
 #include "core/process_runtime.h"
+#include "core/launch_payload.h"
 #include "core/java_script_loader.h"
 #include "core/a32_coverage.h"
 #include "core/linker_runtime.h"
@@ -12,6 +15,7 @@
 #include "common/log.h"
 #include "common/paths.h"
 #include "common/file_ops.h"
+#include "common/library/mods.h"
 #include "common/saves_migration.h"
 #include <nlohmann/json.hpp>
 #include <miniz.h>
@@ -100,19 +104,29 @@ void configure_game(const std::filesystem::path& install,
   mz_zip_archive zip{};
   if (!mz_zip_reader_init_file(&zip, paths::utf8(paths::io_path(config.apk)).c_str(), 0)) throw std::runtime_error("cannot open APK ZIP");
   struct End { mz_zip_archive* zip; ~End() { mz_zip_reader_end(zip); } } end{&zip};
-  bool a64 = false, a32 = false;
+  bool a64 = false, a32 = false, other = false;
   for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&zip); ++i) {
     mz_zip_archive_file_stat entry{};
     if (!mz_zip_reader_file_stat(&zip, i, &entry)) throw std::runtime_error("invalid APK ZIP entry");
     std::string_view member(entry.m_filename);
-    if (!member.ends_with(".so")) continue;
+    if (!member.ends_with(".so") || !member.starts_with("lib/")) continue;
     a64 |= member.starts_with("lib/arm64-v8a/");
     a32 |= member.starts_with("lib/armeabi-v7a/");
+    other = true;
   }
-  if (!a64 && !a32) throw std::runtime_error("APK has no supported ARM native library slice");
-  select_process_isa(a64 ? GuestIsa::a64 : GuestIsa::a32);
-  log::info("launch", "Selected APK native slice {}", config.abi);
   config.has_code = mz_zip_reader_locate_file(&zip, "classes.dex", nullptr, 0) >= 0;
+  // Android's package manager gives an APK without native libraries the
+  // device's primary ABI (a Quest's arm64-v8a) and extracts nothing; one whose
+  // libraries are all for other machines does not install.
+  config.no_native_code = !other && config.has_code;
+  if (!a64 && !a32 && !config.no_native_code)
+    throw std::runtime_error(other ? "APK has no supported ARM native library slice"
+                                   : "APK has neither Java nor native code");
+  select_process_isa(a64 || config.no_native_code ? GuestIsa::a64 : GuestIsa::a32);
+  if (config.no_native_code)
+    log::info("launch", "APK has no native code; using the device's primary ABI {}", config.abi);
+  else
+    log::info("launch", "Selected APK native slice {}", config.abi);
   const auto index = mz_zip_reader_locate_file(&zip, "AndroidManifest.xml", nullptr, 0);
   mz_zip_archive_file_stat stat{};
   if (index < 0 || !mz_zip_reader_file_stat(&zip, index, &stat) || stat.m_uncomp_size > 16*1024*1024)
@@ -121,9 +135,33 @@ void configure_game(const std::filesystem::path& install,
   if (!mz_zip_reader_extract_to_mem(&zip, index, manifest.data(), manifest.size(), 0))
     throw std::runtime_error("cannot read APK manifest");
   config.device_identity = &select_device_identity(manifest_supported_devices(manifest));
+  // The headset the player chose for this game, over Horizon's compatibility mode.
+  bool chosen = false;
+  if (const char* headset = environment::getenv("VENTURE_HEADSET"); headset && *headset) {
+    if (const auto* named = named_device_identity(headset)) config.device_identity = named, chosen = true;
+    else log::warn("launch", "Unknown VENTURE_HEADSET {}; ignored", headset);
+  }
+  const auto started_activity = launch_payload::activity(launch_payload::peek());
+  config.starts_on_panel = config.has_code && manifest_launches_2d(manifest, started_activity);
+  if (const char* forced = environment::getenv("VENTURE_ANDROID_2D"); forced && *forced)
+    config.starts_on_panel = config.launches_2d = std::string_view(forced) != "0";
+  else
+    // An app whose launch activity is 2D keeps AOSP's views in every process:
+    // its VR activities are view-based too (a 2D menu that starts an AppCompat
+    // VR activity in a new task). A restart into a 2D activity of a VR game
+    // gets them as well.
+    // An immersive app whose own code draws Android views gets them too
+    // (android::uses_android_views: 4XVR's menus are LinearLayouts it renders
+    // into VR textures).
+    // A game whose main thread died on API only they have gets them as well
+    // (layoutlib_component::needs_2d).
+    config.launches_2d = config.has_code && (manifest_launches_2d(manifest) || config.starts_on_panel ||
+                                             android::uses_android_views(config.apk, config.package) ||
+                                             layoutlib_component::needs_2d(paths::data_dir(), config.package));
   log::info("launch", "Guest device identity: {} ({}){}", config.device_identity->model,
             config.device_identity->device,
-            config.device_identity == &native_device_identity() ? "" : " via Horizon compatibility mode");
+            chosen ? " (player's choice)"
+            : config.device_identity == &native_device_identity() ? "" : " via Horizon compatibility mode");
   auto base = paths::data_dir();
   config.passthrough = environment::passthrough_enabled();
   config.passthrough_key = environment::passthrough_color_key();
@@ -186,13 +224,27 @@ void configure_game(const std::filesystem::path& install,
     }
     obb_names.push_back(paths::utf8(name));
   }
-  sync_obb_view(std::filesystem::absolute(install), config.obb_dir, obb_names, mods_dir(base, config.package));
+  // Expansion files an earlier Venture used from the mods folder replace the
+  // installed ones once; that folder is not read for them any more.
+  try {
+    mods::adopt_legacy_obbs(std::filesystem::absolute(install), obb_names, mods_dir(base, config.package));
+  } catch (const std::exception& e) {
+    log::warn("mods", "Could not move the expansion files from the mods folder: {}", e.what());
+  }
+  sync_obb_view(std::filesystem::absolute(install), config.obb_dir, obb_names);
+  // Installed mods (.qmod) and their loader at the /sdcard paths the loader reads.
+  try {
+    mods::sync(mods_dir(base, config.package, pin), config.package, config.data_dir);
+  } catch (const std::exception& e) {
+    log::warn("mods", "Could not put the mods in place: {}", e.what());
+  }
   config.expansion_files = std::move(obb_names);
   config.properties = {{"ro.build.version.sdk", std::to_string(config.sdk_level)}, {"ro.product.cpu.abi", config.abi},
       {"ro.product.cpu.abilist", config.abi}};
 }
 std::vector<std::filesystem::path> extract_native_libraries() {
   auto& config = process_config();
+  if (config.no_native_code) return {};
   mz_zip_archive zip{};
   if (!mz_zip_reader_init_file(&zip, paths::utf8(paths::io_path(config.apk)).c_str(), 0)) throw std::runtime_error("cannot open APK ZIP");
   struct End { mz_zip_archive* zip; ~End() { mz_zip_reader_end(zip); } } end{&zip};
@@ -208,7 +260,7 @@ std::vector<std::filesystem::path> extract_native_libraries() {
     auto path = paths::io_path(config.native_lib_dir / paths::from_utf8(basename));
     files.push_back(path);
     // Android's installer copies every lib/<abi>/*.so without inspecting it: a
-    // non-ELF member (a loader's config file, e.g. libfrda.config.so) is data,
+    // non-ELF member (a loader's config file, e.g. libscript.config.so) is data,
     // and an ELF for another machine (Hellsweeper VR's desktop libsteam_api.so)
     // only fails if the game dlopens it. Such members are kept and noted.
     auto note_wrong_slice = [&](const std::filesystem::path& file) {
@@ -223,7 +275,7 @@ std::vector<std::filesystem::path> extract_native_libraries() {
         text.resize(std::size_t(in.gcount()));
         const auto first = text.find_first_not_of(" \t\r\n");
         if (first != std::string::npos && text[first] == '{' && text.find("\"interaction\"") != std::string::npos)
-          log::info("apk", "{} is a Frida gadget configuration", member);
+          log::info("apk", "{} is a JSON configuration with an interaction, not a library", member);
         return;
       }
       try {

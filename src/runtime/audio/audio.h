@@ -267,6 +267,9 @@ class Backend {
   using HeadsetSource = std::function<std::string(Direction)>;
   void set_headset_endpoints(std::string runtime, HeadsetSource source);
   void request_route_check();  // recheck now (endpoint notifications, tests)
+  // The Microphone setting as VENTURE_MICROPHONE gives it ("" or "default": the
+  // system default; "headset"; or an input device's name), for tests.
+  void set_microphone(std::string microphone);
   struct Route {
     bool open = false, headset = false;  // headset: on the endpoint the runtime names
     std::string named, device;           // runtime's answer; endpoint opened
@@ -369,6 +372,14 @@ class Backend {
   std::mutex headset_lock_;
   std::string headset_runtime_;
   HeadsetSource headset_source_;
+  // VENTURE_MICROPHONE (the launcher's Microphone setting): empty for the system
+  // default, "headset" for the endpoint the XR runtime names, or an input
+  // device's name. Guest recorders open the chosen device. Under headset_lock_.
+  std::string microphone_;
+  bool microphone_by_name(Direction direction) {
+    std::lock_guard lock(headset_lock_);
+    return direction == Direction::input && microphone_ != "headset";
+  }
   bool watching_endpoints_ = false;
   std::atomic<bool> route_check_{false};
   struct OpenRoute {

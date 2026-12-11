@@ -359,6 +359,8 @@ int codec_surface(Codec* p,void* surface) {
 Format* codec_format(Codec* p) {
   auto c=codecs.get(p);if(!c)return nullptr;auto track=c->format();if(track.mime.empty())return nullptr;
   bool video=media::video_mime(track.mime);track.mime=video?"video/raw":"audio/raw";track.config.clear();
+  // Surround input decodes to stereo PCM (media::Decoder::receive folds it down).
+  if(!video)track.channels=std::min(track.channels,2);
   auto f=make_track_format(track);
   if(!video)format_set(f,"pcm-encoding",std::int32_t(2));
   else {
