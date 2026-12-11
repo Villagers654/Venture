@@ -230,6 +230,9 @@ private:
   float sidebar_width_ = 216;  // live animated sidebar width in pixels, shared with draw_toast()
   bool in_frame_ = false;  // guards re-entrant live redraw during Windows modal resize
   uint64_t last_frame_ns_ = 0;    // frame-start timestamp for true frame-to-frame DeltaTime
+  // A game runs and the launcher window is not focused: the launcher draws
+  // nothing, so its GPU work never shares the desktop's queue with the game.
+  bool background_play_ = false;
   uint64_t last_present_ns_ = 0;  // post-present timestamp for duplicate expose debounce
   bool steam_banner_dismissed_ = false;
   std::string steam_banner_reason_;

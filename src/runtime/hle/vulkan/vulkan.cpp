@@ -58,6 +58,7 @@
 #include "xr/vulkan_extensions.h"
 #include "xr/vulkan_layers.h"
 #include "xr/display_override.h"
+#include "gfx/queue_priority.h"
 
 namespace venture::vulkan {
 std::optional<std::pair<std::uint32_t, std::uint32_t>> private_texture_queue(
@@ -1853,10 +1854,27 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
                 copy.pQueueCreateInfos[i].queueCount, copy.pQueueCreateInfos[i].flags);
     log::info("vulkan-device", "Host allocator {}", alloc != nullptr);
   }
+  // Global queue priority (gfx/queue_priority.h).
+  gfx::QueuePriority priority;
+  if (gfx::apply_queue_priority(copy, host_extensions, priority) &&
+      unique_names.insert(priority.extension).second) {
+    names.push_back(priority.extension);
+    copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
+    copy.ppEnabledExtensionNames = names.data();
+  }
   // Foveated rendering's shading-rate attachments (gfx/foveation_vulkan.h).
   gfx::foveation::DeviceAdditions foveated;
   gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
   auto r = f(physical, &foveated.info, alloc, out);
+  if (priority.applied && r != VK_SUCCESS) {
+    log::warn("vulkan-device", "Queue priority {}: vkCreateDevice returned {}; creating the device without it",
+              gfx::queue_priority_name(priority.level), int(r));
+    gfx::drop_queue_priority(copy, names, priority);
+    gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
+    r = f(physical, &foveated.info, alloc, out);
+  } else if (priority.applied && r == VK_SUCCESS)
+    log::info("vulkan-device", "Queue priority {} granted ({})", gfx::queue_priority_name(priority.level),
+              priority.extension);
   if ((r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT) && !marker_names.empty()) {
     // Diagnostics never cost the game its device.
     log::warn("vulkan", "vkCreateDevice returned {} with GPU breadcrumb extensions; creating it without them", int(r));

@@ -187,17 +187,29 @@ struct GpuClient {
   std::string path;     // /proc/<pid>/fdinfo/<fd>
   std::string name;     // the process's comm
   std::uint64_t busy = 0;
+  std::uint64_t resident_kib = 0;  // drm-resident-memory
   bool seen = false;
 };
 std::unordered_map<std::string, GpuClient> gpu_clients;  // by drm-client-id (and pdev)
 int gpu_scan_countdown = 0;
 
-std::uint64_t engine_ns(std::ifstream& in, std::string& id) {
+std::uint64_t engine_ns(std::ifstream& in, std::string& id, std::uint64_t* resident_kib = nullptr) {
   std::uint64_t total = 0;
   std::string client, device;
   for (std::string line; std::getline(in, line);) {
     if (line.starts_with("drm-client-id:")) client = line.substr(14);
     else if (line.starts_with("drm-pdev:")) device = line.substr(9);
+    else if (resident_kib && line.starts_with("drm-resident-")) {
+      // "drm-resident-memory:\t118940 KiB" (or a per-region name); units KiB, MiB or bytes.
+      if (const auto colon = line.find(':'); colon != std::string::npos) {
+        char* end = nullptr;
+        auto value = std::strtoull(line.c_str() + colon + 1, &end, 10);
+        const std::string_view unit = end ? std::string_view(end) : std::string_view();
+        if (unit.find("MiB") != std::string_view::npos) value <<= 10;
+        else if (unit.find("KiB") == std::string_view::npos) value >>= 10;
+        *resident_kib += value;
+      }
+    }
     else if (line.starts_with("drm-engine-") && line.find("capacity") == std::string::npos)
       if (const auto colon = line.find(':'); colon != std::string::npos)
         total += std::strtoull(line.c_str() + colon + 1, nullptr, 10);
@@ -240,7 +252,8 @@ void scan_gpu_clients() {
       const auto info = (process.path() / "fdinfo" / fd.path().filename()).string();
       std::ifstream in(info);
       std::string id;
-      const auto busy = engine_ns(in, id);
+      std::uint64_t resident = 0;
+      const auto busy = engine_ns(in, id, &resident);
       if (gpu_scan.sample.empty() || (id.empty() && gpu_scan.clients == 0 && pid_text == std::to_string(getpid()))) {
         std::ifstream again(info);
         std::string text, line;
@@ -252,6 +265,7 @@ void scan_gpu_clients() {
       if (id.empty()) id = info;
       ++gpu_scan.clients;
       auto& client = gpu_clients[id];
+      client.resident_kib = resident;
       if (client.path.empty()) {
         client.pid = std::atoi(pid_text.c_str());
         client.path = info;
@@ -275,8 +289,10 @@ std::string gpu_line() {
   for (auto it = gpu_clients.begin(); it != gpu_clients.end();) {
     std::ifstream in(it->second.path);
     std::string id;
-    const auto busy = in ? engine_ns(in, id) : 0;
-    if (!in || id.empty() || it->first != id) {
+    // Reading to the end sets the stream's fail bit: test the open, not the stream.
+    const bool open = in.is_open();
+    const auto busy = open ? engine_ns(in, id) : 0;
+    if (!open || id.empty() || it->first != id) {
       it = gpu_clients.erase(it);  // closed, or the fd now names another file
       continue;
     }
@@ -296,6 +312,24 @@ std::string gpu_line() {
                         gpu_scan.sample_path, gpu_scan.sample);
     }
     if (gpu_clients.empty()) return out;
+  }
+  if (gpu_scan_countdown == 9) {
+    // Each scan: the processes holding GPU files, how many files (contexts)
+    // each holds and their resident GPU memory, largest first.
+    struct Holder { std::string name; int files = 0; std::uint64_t kib = 0; };
+    std::unordered_map<int, Holder> holders;
+    for (const auto& [id, c] : gpu_clients) {
+      auto& h = holders[c.pid];
+      h.name = c.name;
+      ++h.files;
+      h.kib += c.resident_kib;
+    }
+    std::vector<std::pair<int, Holder>> sorted(holders.begin(), holders.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.kib > b.second.kib; });
+    out += " gpu_holders=";
+    for (std::size_t i = 0; i < sorted.size() && i < 12; ++i)
+      out += std::format("{}{}({}):{}f/{}M", i ? "," : "", sorted[i].second.name, sorted[i].first, sorted[i].second.files,
+                         sorted[i].second.kib >> 10);
   }
   std::sort(used.begin(), used.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
   out += std::format(" gpu_busy={}ms", total / 1'000'000);

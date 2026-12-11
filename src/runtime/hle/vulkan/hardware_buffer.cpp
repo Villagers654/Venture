@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <format>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -26,6 +27,7 @@
 #include "gfx/gpu_device.h"
 #include "gfx/vulkan_enumerate.h"
 #include "internal.h"
+#include "xr/host_trace.h"
 
 namespace venture::vulkan {
 namespace {
@@ -650,7 +652,15 @@ VkResult VKAPI_CALL allocate_memory(VkDevice d, const VkMemoryAllocateInfo* info
       info->pNext, VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID);
   auto* exported = find<const VkExportMemoryAllocateInfo>(info->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
   const bool export_ahb = exported && (exported->handleTypes & ahb_handle);
-  if (!import && !export_ahb) return next_fn<PFN_vkAllocateMemory, "vkAllocateMemory">(d)(d, info, alloc, out);
+  if (!import && !export_ahb) {
+    const auto result = next_fn<PFN_vkAllocateMemory, "vkAllocateMemory">(d)(d, info, alloc, out);
+    // The trace build places large guest allocations against GPU hangs
+    // (a Steam Frame game grew 250 MB in the second before its hang).
+    if (info->allocationSize >= (16u << 20) && xr::host_trace::enabled())
+      xr::host_trace::note(std::format("guest vkAllocateMemory {}M type {} result {}", info->allocationSize >> 20,
+                                       info->memoryTypeIndex, int(result)));
+    return result;
+  }
   auto* dedicated = find<const VkMemoryDedicatedAllocateInfo>(info->pNext,
                                                               VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
   auto image = dedicated && dedicated->image ? image_record(dedicated->image) : std::nullopt;

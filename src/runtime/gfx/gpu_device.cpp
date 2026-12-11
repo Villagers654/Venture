@@ -1,4 +1,5 @@
 #include "common/injected_modules.h"
+#include "gfx/queue_priority.h"
 #include "common/log.h"
 #include "core/memory_pressure.h"
 #include "gfx/foveation_vulkan.h"
@@ -669,8 +670,14 @@ VkResult create_device(VkPhysicalDevice physical,
       memory_budget_enabled = true;
     }
   }
+  // Global queue priority (gfx/queue_priority.h).
+  QueuePriority priority;
+  if (apply_queue_priority(ci, extensions, priority) &&
+      std::ranges::none_of(names, [&](const char* n) { return std::strcmp(n, priority.extension) == 0; }))
+    names.push_back(priority.extension);
   ci.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   ci.ppEnabledExtensionNames = names.data();
+  const VkDeviceCreateInfo before_foveation = ci;
   // Foveated rendering's shading-rate attachments (gfx/foveation_vulkan.h).
   foveation::DeviceAdditions foveated;
   foveation::add_to_device(loader(), gpu.instance, physical, ci, foveated);
@@ -684,36 +691,50 @@ VkResult create_device(VkPhysicalDevice physical,
     if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
       anisotropy |= reinterpret_cast<const VkPhysicalDeviceFeatures2*>(next)->features.samplerAnisotropy == VK_TRUE;
   VkResult result = VK_ERROR_INITIALIZATION_FAILED;
-  try {
-    auto& host = xr::host_xr();
-    if (host.available) {
-      XrVulkanDeviceCreateInfoKHR info{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
-      info.systemId = host.system;
-      info.pfnGetInstanceProcAddr = recording_gipa;
-      info.vulkanPhysicalDevice = physical;
-      info.vulkanCreateInfo = &ci;
-      info.vulkanAllocator = alloc;
-      device_recorded = false;
-      auto xr_result = xr_proc<PFN_xrCreateVulkanDeviceKHR>(
-          "xrCreateVulkanDeviceKHR")(host.instance, &info, out, &result);
-      if (XR_FAILED(xr_result)) {
-        log::error("gfx", "xrCreateVulkanDeviceKHR failed: {}",
-                   static_cast<int>(xr_result));
-        return VK_ERROR_INITIALIZATION_FAILED;
-      }
-      device_through_xr = result == VK_SUCCESS;
-      if (result == VK_SUCCESS && !device_recorded) {
-        log::info("gfx", "The XR runtime created the Vulkan device itself; using the requested extensions");
-        std::vector<std::string> requested;
-        remember(requested, ci.enabledExtensionCount, ci.ppEnabledExtensionNames);
-        adopt_device(physical, *out, std::move(requested));
-      }
-    } else
-      result = record_device(physical, &ci, alloc, out);
-  } catch (const std::exception& e) {
-    log::error("gfx", "{}", e.what());
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  auto attempt = [&]() -> bool {
+    try {
+      auto& host = xr::host_xr();
+      if (host.available) {
+        XrVulkanDeviceCreateInfoKHR info{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
+        info.systemId = host.system;
+        info.pfnGetInstanceProcAddr = recording_gipa;
+        info.vulkanPhysicalDevice = physical;
+        info.vulkanCreateInfo = &ci;
+        info.vulkanAllocator = alloc;
+        device_recorded = false;
+        auto xr_result = xr_proc<PFN_xrCreateVulkanDeviceKHR>(
+            "xrCreateVulkanDeviceKHR")(host.instance, &info, out, &result);
+        if (XR_FAILED(xr_result)) {
+          log::error("gfx", "xrCreateVulkanDeviceKHR failed: {}",
+                     static_cast<int>(xr_result));
+          return false;
+        }
+        device_through_xr = result == VK_SUCCESS;
+        if (result == VK_SUCCESS && !device_recorded) {
+          log::info("gfx", "The XR runtime created the Vulkan device itself; using the requested extensions");
+          std::vector<std::string> requested;
+          remember(requested, ci.enabledExtensionCount, ci.ppEnabledExtensionNames);
+          adopt_device(physical, *out, std::move(requested));
+        }
+      } else
+        result = record_device(physical, &ci, alloc, out);
+    } catch (const std::exception& e) {
+      log::error("gfx", "{}", e.what());
+      return false;
+    }
+    return true;
+  };
+  if (!attempt()) return VK_ERROR_INITIALIZATION_FAILED;
+  if (priority.applied && result != VK_SUCCESS) {
+    log::warn("gfx", "Queue priority {}: device creation returned {}; creating it without the priority",
+              queue_priority_name(priority.level), int(result));
+    ci = before_foveation;
+    drop_queue_priority(ci, names, priority);
+    foveation::add_to_device(loader(), gpu.instance, physical, ci, foveated);
+    ci = foveated.info;
+    if (!attempt()) return VK_ERROR_INITIALIZATION_FAILED;
+  } else if (priority.applied && result == VK_SUCCESS)
+    log::info("gfx", "Queue priority {} granted ({})", queue_priority_name(priority.level), priority.extension);
   if (result == VK_SUCCESS) {
     gpu.device = *out;
     foveation::register_device(*out, physical, loader(), gpu.instance,

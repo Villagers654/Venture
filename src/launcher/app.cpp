@@ -961,7 +961,7 @@ int App::run() {
     if (e->type != SDL_EVENT_WINDOW_EXPOSED)
       return true;
     if (app->in_frame_ || app->quit_ || !app->renderer_ || !ImGui::GetCurrentContext() ||
-        app->options_.launch_requested || !app->options_.screenshot.empty())
+        app->background_play_ || app->options_.launch_requested || !app->options_.screenshot.empty())
       return true;
     // Skip redundant back-to-back expose notifications if the size didn't change
     // and we just presented within the last millisecond.
@@ -1081,6 +1081,7 @@ int App::run() {
     const bool has_toast = !toast_.empty() || !notice_.empty();
     const bool smoke_active = options_.smoke_seconds > 0 || !options_.smoke_install.empty() ||
                               options_.smoke_import_start || options_.launch_requested;
+    background_play_ = playing && !focused && !smoke_active;
     int wait = 0;
     if (minimized && !smoke_active) {
       wait = 1000;
@@ -1247,7 +1248,7 @@ int App::run() {
     const bool need_dl_frame = busy_dl && (now_ms - last_render_ms >= 100);
     const bool need_running_frame = !running_.empty() && (now_ms - last_render_ms >= 1000);
     const bool should_render =
-        (!minimized && (got_event || active_motion || pointer_drag || settle_frames > 0 ||
+        (!minimized && !background_play_ && (got_event || active_motion || pointer_drag || settle_frames > 0 ||
                         need_caret_frame || need_toast_frame || need_dl_frame || need_running_frame)) ||
         timed_out || smoke_exit_.has_value() || (smoke_active && last_render_ms == 0);
     if (!should_render) {
