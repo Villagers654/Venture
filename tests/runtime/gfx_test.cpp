@@ -808,7 +808,25 @@ TEST_CASE("gfx desktop multisample-to-texture resolves antialiased guest eye buf
   call("glDeleteProgram", program);
   for (auto shader : shaders) call("glDeleteShader", shader);
 }
-TEST_CASE("gfx relaxed SPIR-V keeps fp16 except vector magnitudes") {
+TEST_CASE("gfx packed vertex texture samples retain low bits through conversion to uint") {
+  std::vector<std::uint32_t> module{
+      0x07230203, 0x10000, 0, 40, 0,
+      0x5000f, 0, 1, 0x6e69616d, 0, // vertex entry point
+      0x30047, 10, 0,               // RelaxedPrecision on the sample
+      0x30047, 11, 0,               // unrelated relaxed value
+      0x70058, 2, 10, 3, 4, 2, 5,  // OpImageSampleExplicitLod
+      0x4006d, 6, 12, 10};          // OpConvertFToU
+  std::vector<std::uint32_t> out;
+  CHECK_FALSE(venture::gfx::promote_relaxed_precision(module, out));
+  module.insert(module.end(), {0x500c7, 6, 13, 12, 7}); // OpBitwiseAnd
+  REQUIRE(venture::gfx::promote_relaxed_precision(module, out));
+  auto expected = module;
+  expected.erase(expected.begin() + 10, expected.begin() + 13);
+  CHECK(out == expected);
+  module[6] = 4; // fragment shader
+  CHECK_FALSE(venture::gfx::promote_relaxed_precision(module, out));
+}
+TEST_CASE("gfx relaxed SPIR-V promotes vector magnitudes") {
   constexpr std::uint32_t relaxed = 0;
   auto op = [](std::uint32_t code, std::initializer_list<std::uint32_t> operands) {
     std::vector<std::uint32_t> words{std::uint32_t(operands.size() + 1) << 16 | code};
@@ -832,7 +850,7 @@ TEST_CASE("gfx relaxed SPIR-V keeps fp16 except vector magnitudes") {
   add(op(12, {2, 16, 1, 67, 10, 10})); // %16 = Distance %10 %10
   add(op(133, {2, 17, 11, 11}));       // %17 = OpFMul of the length: stays fp16
   std::vector<std::uint32_t> out;
-  REQUIRE(venture::gfx::promote_relaxed_magnitudes(module, out));
+  REQUIRE(venture::gfx::promote_relaxed_precision(module, out));
   std::set<std::uint32_t> still;
   for (std::size_t i = 5; i < out.size(); i += out[i] >> 16)
     if ((out[i] & 0xffff) == 71 && out[i + 2] == relaxed) still.insert(out[i + 1]);
@@ -840,8 +858,8 @@ TEST_CASE("gfx relaxed SPIR-V keeps fp16 except vector magnitudes") {
   CHECK(out.size() == module.size() - 5 * 3);
   // Nothing to promote, or not SPIR-V: the module is used as it is.
   std::vector<std::uint32_t> plain(module.begin(), module.begin() + 5);
-  CHECK_FALSE(venture::gfx::promote_relaxed_magnitudes(plain, out));
-  CHECK_FALSE(venture::gfx::promote_relaxed_magnitudes(std::vector<std::uint32_t>{1, 2, 3}, out));
+  CHECK_FALSE(venture::gfx::promote_relaxed_precision(plain, out));
+  CHECK_FALSE(venture::gfx::promote_relaxed_precision(std::vector<std::uint32_t>{1, 2, 3}, out));
 }
 TEST_CASE("gfx a failed shader compile or program link the game reads back is logged with its info log") {
   // Unreal quits on a failed bound shader state without writing the reason

@@ -91,7 +91,11 @@ class InputTimeline {
   std::pair<double, double> skipped_{0, 0};  // (gate time, gate time + skip] after a timeout
   bool holding_ = false;
   std::vector<Watch> watches_;
+#ifdef __ANDROID__
+  std::string profile_ = "/interaction_profiles/khr/simple_controller";
+#else
   std::string profile_ = "/interaction_profiles/oculus/touch_controller";
+#endif
 };
 // Runs a timeline's watches. Call restore() before InputTimeline::advance and update() after it.
 class WatchRunner {

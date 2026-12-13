@@ -1940,11 +1940,23 @@ void Core::launch_game(std::string_view id, std::string_view requested,
       log::warn("launcher", "{} gets no asset downloads: {}", game_id, e.what());
     }
   }
-  headset_worker_->submit([this, install = *i, account = choice.account_key, game_id,
+  const auto override_it = settings_.game_display.find(game_id);
+  const auto display = library::effective_display(settings_.display,
+      override_it == settings_.game_display.end() ? nullptr : &override_it->second);
+  Json headset_settings{{"controls", controls::encode(settings_.controls_for(game_id))},
+                        {"gear", controls::encode(settings_.gear_controls_for(game_id))},
+                        {"headset", settings_.emulated_for(game_id).headset},
+                        {"controller", settings_.emulated_for(game_id).controller},
+                        {"language", settings_.game_language},
+                        {"resolution", library::resolution_environment(display)},
+                        {"rate", library::frame_rate_environment(display)},
+                        {"scale", library::eye_scale_environment(display)},
+                        {"overlay", library::overlay_environment(display)}};
+  headset_worker_->submit([this, install = *i, account = choice.account_key, game_id, headset_settings,
                            assets = std::move(assets)](std::stop_token stop) mutable -> Worker::Completion {
     std::string failure;
     try {
-      headset::play(install, account, data_, std::move(assets), stop, [this](std::string step) {
+      headset::play(install, account, data_, headset_settings, std::move(assets), stop, [this](std::string step) {
         std::lock_guard lock(headset_status_mutex_);
         headset_status_ = std::move(step);
         wake();
@@ -2216,7 +2228,9 @@ void Core::finish_preparation(Preparation &preparation) {
 // the work every first launch does before it can start (native libraries, Java conversion,
 // translated code) is then done before the player presses Play.
 void Core::prepare_tick() {
-  if (!options_.interactive()) return;
+  // Device apps are adapted and signed in headset::play. There is no
+  // venture-runtime executable to warm up on a standalone headset.
+  if (!host_.runtime || !options_.interactive()) return;
   const bool game_busy = !launch_pending_.empty() ||
       std::ranges::any_of(running_, [](const auto &r) { return r.second.process.active(); });
   if (preparing_) {

@@ -1,4 +1,8 @@
 #include "common/environment.h"
+#ifdef __ANDROID__
+#include "common/json.h"
+#include "common/paths.h"
+#endif
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
@@ -45,6 +49,11 @@ using Snapshot = std::unordered_map<std::string,std::string,Hash,Equal>;
 struct State {
   std::atomic<const Snapshot*> current{nullptr};
   std::mutex mutex;
+#ifdef __ANDROID__
+  // Launcher settings are an overlay, independent of process environment
+  // updates (including the fixed-pose runtime enabling its recording).
+  Snapshot headset;
+#endif
   // Returned pointers remain valid even across refresh and static destruction.
   std::vector<std::unique_ptr<const Snapshot>> retained;
   std::atomic_flag warned = ATOMIC_FLAG_INIT;
@@ -79,6 +88,9 @@ const Snapshot* capture(State& state) {
 #else
   for (auto** p=environ; p && *p; ++p) add(*p);
 #endif
+#ifdef __ANDROID__
+  for (const auto& [name, value] : state.headset) (*next)[name] = value;
+#endif
   auto* published = next.get();
   state.retained.push_back(std::move(next));
   state.current.store(published,std::memory_order_release);
@@ -105,6 +117,24 @@ void refresh() {
   std::lock_guard lock(shared.mutex);
   capture(shared);
 }
+#ifdef __ANDROID__
+void load_headset_settings(const std::string& file) {
+  try {
+    const auto settings = parse_json(paths::read(file, 512 * 1024));
+    auto& shared = state();
+    std::lock_guard lock(shared.mutex);
+    Snapshot overlay;
+    for (auto [key, name] : {std::pair{"controls", "VENTURE_CONTROLS"}, {"gear", "VENTURE_GEAR_VR_CONTROLS"},
+                             {"headset", "VENTURE_HEADSET"}, {"resolution", "VENTURE_RESOLUTION"},
+                             {"rate", "VENTURE_FRAME_RATE"}, {"scale", "VENTURE_EYE_SCALE"}})
+      if (auto value = str(settings, key); !value.empty()) overlay[name] = value;
+    shared.headset = std::move(overlay);
+    capture(shared);
+  } catch (...) {
+    // Older installations have no settings file and keep the runtime defaults.
+  }
+}
+#endif
 std::string gamescope_wayland_display(const char* wayland, const char* gamescope, const char* runtime_dir) {
   if ((wayland && *wayland) || !gamescope || !*gamescope) return {};
   std::filesystem::path socket(gamescope);

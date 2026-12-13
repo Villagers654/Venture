@@ -69,6 +69,21 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_venture_1emu_venture_Native_platfo
                                                                                           jstring request) {
   const auto name = android::utf8(env, package);
   try {
+#ifdef VENTURE_TEST_FIXED_POSE
+    if (name.ends_with(".venturetest")) {
+      // The service verified the caller UID and signing certificate. Its
+      // private staging record must match that exact installed application.
+      // Never derive a store identity from an incoming request or fall back
+      // to the normal installation if a test registration is missing.
+      if (!paths::safe_package(name)) return nullptr;
+      const auto registered = android::load_headset_games(paths::data_dir() / "headset-tests" / name);
+      if (registered.size() != 1 || registered.front().package + ".venturetest" != name) return nullptr;
+      const auto query = parse_json(android::utf8(env, request));
+      auto reply = answer(registered.front(), query);
+      if (str(query, "op") == "identity") reply["installedPackage"] = name;
+      return android::java_string(env, reply.dump());
+    }
+#endif
     const auto game = android::find_headset_game(paths::data_dir(), name);
     if (!game) return nullptr;
     return android::java_string(env, answer(*game, parse_json(android::utf8(env, request))).dump());

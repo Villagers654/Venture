@@ -1,4 +1,5 @@
 #include "hle/ovrplatform/horizon.h"
+#include "hle/ovrplatform/progression.h"
 #include "common/log.h"
 #include <algorithm>
 #include <stdexcept>
@@ -50,6 +51,19 @@ Json encode(const Model& model) {
     // Epic 6419 metadata: OrgScopedID's JsonProperty is org_scoped_id
     // (0x14654d3); Purchase.ID is String, not the deprecated C numeric getter.
     if (model.kind == "Purchase" && name == "PurchaseID") continue;
+    // The C getters use a byte buffer and a length. Horizon expects the
+    // original Graph representation, including the empty byte string.
+    if (model.kind == "LeaderboardEntry") {
+      if (name == "ExtraDataLength") continue;
+      if (name == "ExtraData") {
+        out["extra_data_base64"] = encode_leaderboard_data(std::get<Blob>(value));
+        continue;
+      }
+    }
+    if (model.kind == "LeaderboardEntryArray" && name == "TotalCount") {
+      out["summary"]["total_count"] = std::get<std::uint64_t>(value);
+      continue;
+    }
     auto key = model.kind == "OrgScopedID" && name == "ID" ? "org_scoped_id"
              : model.kind == "Purchase" && name == "PurchaseStrID" ? "id" : wire_name(name);
     // UsersResponseMapper 0x1fce90 preserves Graph's non-data members.

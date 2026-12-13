@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.venture;
 
+import android.app.ActivityOptions;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -234,12 +235,16 @@ final class Installer {
      * Venture's own getObbDir(), so the device's real path, whatever volume it
      * is on), then the package as one path component.
      */
-    static File obbFolder(String packageName) {
-        File own = Native.appContext.getObbDir();
+    static File obbFolder(Context context, String packageName) {
+        File own = context.getObbDir();
         File root = own != null && own.getParentFile() != null
                 ? own.getParentFile()
                 : new File(new File(Environment.getExternalStorageDirectory(), "Android"), "obb");
         return new File(root, packageName);
+    }
+
+    static File obbFolder(String packageName) {
+        return obbFolder(Native.appContext, packageName);
     }
 
     /** Android/obb/<package>, where the Venture libraries in the game leave their logs. */
@@ -251,10 +256,21 @@ final class Installer {
      * Copies the game's expansion and asset files (and their catalog, plan.json)
      * into Android/obb/<package>, where the game reads them, replacing older copies.
      */
-    static String copyObbs(String packageName, String[] files) {
+    static String copyObbs(String packageName, String[] files, String subdir) {
         String access = obbAccess();
         if (access != null) return access;
-        File folder = obbFolder(packageName);
+        File root = obbFolder(packageName);
+        if (!subdir.isEmpty() && !subdir.matches("[A-Za-z0-9_-]+")) return "Invalid expansion directory.";
+        File folder = subdir.isEmpty() ? root : new File(root, subdir);
+        // Some Android builds grant install access without updating the
+        // storage groups of an already running process. Only in that case
+        // use Venture's private worker, started after the user's grant.
+        if (Build.VERSION.SDK_INT >= 30 && ((!folder.isDirectory() && !folder.mkdirs()) || !folder.canWrite()))
+            return ExpansionFiles.copy(Native.appContext, packageName, files, subdir);
+        return copyFiles(folder, files);
+    }
+
+    static String copyFiles(File folder, String[] files) {
         if (!folder.isDirectory() && !folder.mkdirs())
             return "Venture cannot write the game's expansion files to " + folder + " although Android gave it "
                     + "access. Restart Venture and press Play again; if this stays, send a debug report.";
@@ -262,7 +278,7 @@ final class Installer {
         for (String path : files) {
             File source = new File(path);
             File target = new File(folder, source.getName());
-            if (target.isFile() && target.length() == source.length()
+            if (!source.getName().equals("venture-settings.json") && target.isFile() && target.length() == source.length()
                     && target.lastModified() >= source.lastModified()) continue;
             File partial = new File(folder, source.getName() + ".part");
             try (InputStream in = new FileInputStream(source); OutputStream out = new FileOutputStream(partial)) {
@@ -271,9 +287,18 @@ final class Installer {
                 partial.delete();
                 return "Could not copy " + source.getName() + " to " + folder + ": " + e.getMessage();
             }
+            // Files directly under Android/obb/<package> acquire the game
+            // UID. Nested files can retain the installer's UID. Only the
+            // synthetic timeline and marker flags are shared on this path.
+            if ("venture-test".equals(folder.getName()) && !partial.setReadable(true, false)) {
+                partial.delete();
+                return "Could not share the test markers with the game.";
+            }
             if (!partial.renameTo(target)) {
-                target.delete();
-                if (!partial.renameTo(target)) return "Could not place " + target + ".";
+                // On Android rename replaces the old file atomically. Do
+                // not delete the only good copy on a failed replacement.
+                partial.delete();
+                return "Could not place " + target + ".";
             }
         }
         return null;
@@ -287,11 +312,38 @@ final class Installer {
     }
 
     /** Starts an installed game's launch activity. */
-    static String launch(String packageName) {
-        Intent intent = Native.appContext.getPackageManager().getLaunchIntentForPackage(packageName);
-        if (intent == null) return "The game is installed but has nothing to start.";
+    static String launch(String packageName, boolean onTestDisplay) {
+        PackageManager packages = Native.appContext.getPackageManager();
         try {
-            Device.start(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            // A single APK may also have a 2D launcher. Prefer an explicit
+            // immersive activity and keep every lookup scoped to the game.
+            Intent intent = null;
+            for (String category : new String[]{"com.picovr.intent.category.VR",
+                    "org.khronos.openxr.intent.category.IMMERSIVE_HMD", "com.oculus.intent.category.VR"}) {
+                Intent vr = new Intent(Intent.ACTION_MAIN).setPackage(packageName).addCategory(category);
+                for (ResolveInfo candidate : packages.queryIntentActivities(vr, 0)) {
+                    ActivityInfo info = candidate.activityInfo;
+                    if (info != null && info.enabled && info.exported && packageName.equals(info.packageName)) {
+                        intent = vr.setClassName(packageName, info.name);
+                        break;
+                    }
+                }
+                if (intent != null) break;
+            }
+            if (intent == null) intent = packages.getLaunchIntentForPackage(packageName);
+            if (intent == null) return "The game is installed but has nothing to start.";
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (onTestDisplay) {
+                // A desk test needs the same secondary surface that owns this
+                // Activity. Never force a display on a real immersive launch.
+                Context context = Device.context();
+                if (Build.VERSION.SDK_INT < 30 || context.getDisplay() == null || context.getDisplay().getDisplayId() <= 0)
+                    return "Could not start the game without the test display.";
+                ActivityOptions options = ActivityOptions.makeBasic().setLaunchDisplayId(context.getDisplay().getDisplayId());
+                context.startActivity(intent, options.toBundle());
+            } else {
+                Device.start(intent);
+            }
             return null;
         } catch (Exception e) {
             return "Could not start the game: " + e.getMessage();
@@ -319,6 +371,9 @@ final class Installer {
             out.put("abis32", abis32);
             out.put("sdk", Build.VERSION.SDK_INT);
             out.put("device", Build.MANUFACTURER + " " + Build.MODEL);
+            out.put("manufacturer", Build.MANUFACTURER);
+            out.put("brand", Build.BRAND);
+            out.put("model", Build.MODEL);
             out.put("platformService", hasService(packages, "com.oculus.horizon"));
             out.put("installPermission", packages.canRequestPackageInstalls());
             out.put("obbAccess", hasObbAccess());

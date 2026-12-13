@@ -47,7 +47,10 @@ TEST_CASE("sign-in link: an address handed over is received once") {
   CHECK(sign_in_link::deliver(data.path, "OCULUS://auth?code=1") == 0);
   CHECK(sign_in_link::receive(data.path) == "OCULUS://auth?code=1");
   CHECK(sign_in_link::receive(data.path).empty());
-  // Nothing but an oculus:// address, and only into an existing absolute folder.
+  CHECK(sign_in_link::deliver(data.path, "oculus-client://auth?code=2") == 0);
+  CHECK(sign_in_link::receive(data.path) == "oculus-client://auth?code=2");
+  CHECK(sign_in_link::deliver(data.path, "oculus-client-other://auth") == 2);
+  // Only the two callback schemes and only into an existing absolute folder.
   CHECK(sign_in_link::deliver(data.path, "https://example.com") == 2);
   CHECK(sign_in_link::deliver("relative", "oculus://auth") == 2);
   CHECK(sign_in_link::deliver(data.path / "missing", "oculus://auth") == 2);

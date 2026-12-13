@@ -34,7 +34,7 @@ void use_runtime(const std::filesystem::path& file);
 // Throws with a sentence for the user when the game cannot run or the install
 // fails.
 void play(const library::Install& install, const std::string& account, const std::filesystem::path& data,
-          std::function<Json(const Json&)> assets, std::stop_token stop,
+          const Json& settings, std::function<Json(const Json&)> assets, std::stop_token stop,
           const std::function<void(std::string)>& status);
 
 // The asset file requests (asset.*) of a game Venture installed, which its

@@ -232,8 +232,11 @@ static XrResult translate_native(const LayerHeader &header, const XrView *eyes, 
             XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
   else if (header.src_blend != 1 || header.dst_blend != 0)
     return unsupported("blend factors without a host layer form");
-  const bool has_color = inverse_alpha || header.color_scale.x != 1 || header.color_scale.y != 1 ||
+  bool has_color = inverse_alpha || header.color_scale.x != 1 || header.color_scale.y != 1 ||
                          header.color_scale.z != 1 || header.color_scale.w != 1;
+#ifdef __ANDROID__
+  if (has_color && copy_projection_color(header)) has_color = false;
+#endif
   if (has_color &&
       !host_xr().enabled_extensions.contains("XR_KHR_composition_layer_color_scale_bias"))
     return unsupported("color scale without XR_KHR_composition_layer_color_scale_bias");
@@ -347,8 +350,11 @@ static XrResult translate_native(const LayerHeader &header, const XrView *eyes, 
     dst.projection.views = dst.views;
     append(dst.projection);
   } else if (header.type == 3) { // VRAPI_LAYER_TYPE_CYLINDER2
-    if (!host_xr().enabled_extensions.contains("XR_KHR_composition_layer_cylinder"))
-      return unsupported("host lacks XR_KHR_composition_layer_cylinder");
+    const bool native_cylinder = host_xr().enabled_extensions.contains("XR_KHR_composition_layer_cylinder");
+#ifndef __ANDROID__
+    // Desktop has a renderer for the exact geometry.
+    if (!native_cylinder) return unsupported("host lacks XR_KHR_composition_layer_cylinder");
+#endif
     auto &src = reinterpret_cast<const Cylinder &>(header);
     for (int eye = 0; eye < 2; ++eye) {
       auto &t = src.textures[eye];
@@ -379,7 +385,21 @@ static XrResult translate_native(const LayerHeader &header, const XrView *eyes, 
       r = image(t.chain, t.index, t.rect, eye, api_bottom_up, layer.subImage);
       if (XR_FAILED(r))
         return r;
-      append(layer);
+      if (native_cylinder) {
+        append(layer);
+      } else {
+        // Narrow menus can use the chord between the arc's endpoints.
+        // Preserve angular coverage, stereo poses, alpha and texture bounds
+        // without requesting extra swapchains or compositor layers.
+        if (layer.centralAngle > pi / 4) return unsupported("wide cylinder requires host cylinder support");
+        auto& panel = dst.quad[eye];
+        const float half = layer.centralAngle / 2;
+        panel.pose = compose(layer.pose, {{0, 0, 0, 1}, {0, 0, -layer.radius * std::cos(half)}});
+        panel.size = {2 * layer.radius * std::sin(half), height};
+        panel.eyeVisibility = layer.eyeVisibility;
+        panel.subImage = layer.subImage;
+        append(panel);
+      }
     }
   } else if (header.type == 4) { // VRAPI_LAYER_TYPE_CUBE2
     if (!host_xr().enabled_extensions.contains("XR_KHR_composition_layer_cube"))

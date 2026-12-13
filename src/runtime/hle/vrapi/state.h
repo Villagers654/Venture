@@ -62,6 +62,7 @@ struct Input {
   bool profiles_stale = true;
   XrHandTrackerEXT trackers[2]{};
   bool hands_supported = false;
+  bool hands_required = false;
 };
 struct State {
   std::recursive_mutex mutex;

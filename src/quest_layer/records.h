@@ -13,10 +13,18 @@
 #include <openxr/openxr.h>
 
 #include <atomic>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
 namespace venture::quest_layer::records {
+// Initial values supplied by the game's Android activity. The runtime's
+// predicted display period takes precedence as soon as a frame is available.
+struct LaunchContext {
+  std::filesystem::path settings;
+  float refresh_rate = 0;
+};
+LaunchContext launch_context(const XrInstanceCreateInfo& info);
 // Opens the file for this process, from the game's create info. Later calls
 // do nothing once a file is open.
 void start(const XrInstanceCreateInfo& info);

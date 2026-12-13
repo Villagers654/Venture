@@ -90,9 +90,7 @@ std::optional<std::string> simple_binding(std::string_view path) {
 }  // namespace
 
 bool is_touch_profile(std::string_view p) {
-  return p == "/interaction_profiles/oculus/touch_controller" ||
-         p == "/interaction_profiles/facebook/touch_controller_pro" ||
-         p == "/interaction_profiles/meta/touch_controller_plus";
+  return controls::is_touch(p);
 }
 bool host_dpad() {
   const auto& extensions = host_xr().enabled_extensions;

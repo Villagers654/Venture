@@ -195,6 +195,9 @@ private:
   void draw_device_rows(const meta::Game* game, bool gear);
   void draw_game_settings(const meta::Game& g, float width);
   void draw_game_changelog(const meta::Game& g, float width);
+  struct {
+    bool title = false, settings = false, controls = false, mods = false, game_controls = false, game_settings = false;
+  } smoke_pages_;
   bool smoke_played_ = false, smoke_auth_opened_ = false, smoke_reported_ = false;
   bool smoke_detail_started_ = false;
   uint64_t smoke_play_requested_unix_ms_ = 0;

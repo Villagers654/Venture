@@ -5,6 +5,7 @@
     ovr*;
     JNI_OnLoad;
     Java_org_venture_1emu_game_*;
+    Java_horizonos_supplement_hzplatformclientcore_HorizonPlatformCore_native*;
   local:
     *;
 };

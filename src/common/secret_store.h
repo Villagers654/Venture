@@ -14,6 +14,7 @@ public:
   explicit SecretStore(fs::path directory)
       : file_(std::move(directory) / "meta-session.dpapi") {}
   SecretStore(fs::path directory, std::string key);
+  bool present() const { return fs::is_regular_file(file_); }
   std::optional<Session> load() const;
   void save(const Session &session) const;
   void clear() const;

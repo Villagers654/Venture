@@ -570,6 +570,11 @@ TEST_CASE("resume checks restart on 200 and validate range and total on 206") {
   auto resume = http::check_range(206, 40, 100, "bytes 40-99/100", 60);
   CHECK(resume.offset == 40);
   CHECK(resume.total == 100);
+  const auto slice = http::check_range(206, 10000000, 0, "bytes 10000000-10008191/186252107", 8192);
+  CHECK(slice.offset == 10000000);
+  CHECK(slice.total == 186252107);
+  CHECK_THROWS(http::check_range(206, 10000000, 0, "bytes 0-8191/186252107", 8192));
+  CHECK_THROWS(http::check_range(206, 10000000, 0, "", 8192));
   CHECK_THROWS(http::check_range(206, 40, 100, "bytes 0-99/100", 100));
   CHECK_THROWS(http::check_range(206, 40, 100, "bytes 40-99/101", 60));
   CHECK_THROWS(http::check_range(206, 40, 100, "bytes 40-99/100", 59));
@@ -776,10 +781,14 @@ TEST_CASE("display settings save globally and per game, migrate unknown values a
   CHECK(library::resolution_environment(loaded.game_display["2"]) == "1024x1024");
   CHECK(library::frame_rate_environment(loaded.game_display["2"]) == "72");
 }
-TEST_CASE("the desktop mirror is on by default, opt out globally or per game") {
+TEST_CASE("the desktop mirror follows the host default and allows global and per-game overrides") {
   Directory d;
   auto settings = library::Settings::defaults(d.root);
-  // Automatic: cropped on a PC (and in this test, which has no headset panel).
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+  CHECK(library::automatic_mirror() == "off");
+#else
+  CHECK(library::automatic_mirror() == (standalone::detect().standalone ? "off" : "cropped"));
+#endif
   CHECK(settings.display.mirror == "auto");
   CHECK(library::mirror_environment(settings.display) == library::automatic_mirror());
   settings.display.mirror = "full";
@@ -862,11 +871,10 @@ TEST_CASE("the desktop mirror shows the left eye by default, the right globally 
 TEST_CASE("anisotropic filtering is 16x by default on a PC and off on a standalone headset, off or a level globally or per game") {
   Directory d;
   auto settings = library::Settings::defaults(d.root);
-  // This machine is a PC; a standalone headset's default is the game's own.
-  REQUIRE_FALSE(venture::standalone::detect().standalone);
-  CHECK(library::automatic_anisotropy() == "16");
-  CHECK(settings.display.anisotropy == "16");
-  CHECK(library::anisotropy_environment(settings.display) == "16");
+  const std::string expected = standalone::detect().standalone ? "off" : "16";
+  CHECK(library::automatic_anisotropy() == expected);
+  CHECK(settings.display.anisotropy == expected);
+  CHECK(library::anisotropy_environment(settings.display) == expected);
   CHECK_FALSE(library::valid_anisotropy("auto"));
   CHECK(library::game_display_defaults().anisotropy.empty());
   settings.display.anisotropy = "8";
@@ -881,13 +889,13 @@ TEST_CASE("anisotropic filtering is 16x by default on a PC and off on a standalo
   auto loaded = library::Settings::load(d.root);
   CHECK(library::anisotropy_environment(library::effective_display(loaded.display, nullptr)) == "8");
   CHECK(library::anisotropy_environment(library::effective_display(loaded.display, &loaded.game_display["1"])) == "off");
-  // Unknown values (and the former "auto") load as 16x globally and as the
+  // Unknown values (and the former "auto") use the host default globally and the
   // global choice per game.
   json["display"]["anisotropy"] = "auto";
   json["gameDisplay"] = {{"1", {{"anisotropy", "on"}, {"mirror", "full"}}}};
   paths::atomic_write(d.root / "settings.json", json.dump());
   loaded = library::Settings::load(d.root);
-  CHECK(loaded.display.anisotropy == "16");
+  CHECK(loaded.display.anisotropy == expected);
   CHECK(loaded.game_display["1"].anisotropy.empty());
 }
 TEST_CASE("the sidebar starts expanded") {

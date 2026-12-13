@@ -87,22 +87,32 @@ std::function<void(std::vector<std::string>)> g_pick_done;
 }  // namespace
 
 namespace venture::launcher {
-bool pick_documents(bool folder, std::function<void(std::vector<std::string>)> done) {
+bool pick_documents(bool folder, std::function<void(std::vector<std::string>)> done, bool create_controls) {
   JNIEnv* env = jni::env();
   jni::LocalFrame frame(env);
-  jmethodID pick = method(env, "pick", "(Z)Z");
+  jmethodID pick = method(env, "pick", "(ZZ)Z");
   if (!pick) return false;
   {
     std::lock_guard lock(g_pick_mutex);
     g_pick_done = std::move(done);
   }
-  const bool shown = env->CallStaticBooleanMethod(jni::classes().documents, pick, jboolean(folder));
+  const bool shown = env->CallStaticBooleanMethod(jni::classes().documents, pick, jboolean(folder), jboolean(create_controls));
   if (!jni::take_exception(env).empty() || !shown) {
     std::lock_guard lock(g_pick_mutex);
     g_pick_done = nullptr;
     return false;
   }
   return true;
+}
+
+bool write_controls_document(const std::string& uri, const std::string& json) {
+  JNIEnv* env = jni::env();
+  jni::LocalFrame frame(env);
+  const auto write = method(env, "writeControls", "(Ljava/lang/String;Ljava/lang/String;)Z");
+  if (!write) return false;
+  const bool saved = env->CallStaticBooleanMethod(jni::classes().documents, write, jni::java_string(env, uri),
+                                                   jni::java_string(env, json));
+  return jni::take_exception(env).empty() && saved;
 }
 }  // namespace venture::launcher
 

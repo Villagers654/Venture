@@ -18,6 +18,7 @@
 // VrApi's Vulkan games leave them in; the runtime gets them in
 // COLOR_ATTACHMENT_OPTIMAL. The changes are recorded on the game's queue
 // (vulkan.h), after its rendering.
+#include <atomic>
 #include "android_game/vrapi/platform_xr.h"
 
 #include <GLES3/gl32.h>
@@ -33,6 +34,7 @@
 #include "android_game/vrapi/native.h"
 #include "android_game/vrapi/vulkan.h"
 #include "common/log.h"
+#include "hle/vrapi/remote_emulation.h"
 #include "hle/vrapi/submit.h"
 
 namespace venture::hle::vrapi {
@@ -50,6 +52,9 @@ struct Chain {
 struct Native {
   bool vulkan = false;
   XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  GLuint program = 0;
+  std::vector<bool> changed;  // app-supplied GL texture awaiting its size check
+  Chain colored;
   Chain slots;    // the game's
   Chain flipped;  // mirrored slots, made when a layer first needs them
 };
@@ -159,12 +164,13 @@ void report_out_of_order() {
 // Shows `slot` from this frame on, from the game's chain.
 XrResult present(const Ring &ring, Native &n, std::int32_t slot) {
   auto &chain = n.slots;
-  if (slot == chain.released && slot != chain.acquired) return XR_SUCCESS;  // unchanged, still shown
+  const bool guest = ring.adopted[std::size_t(slot)];
+  if (!guest && slot == chain.released && slot != chain.acquired) return XR_SUCCESS;  // unchanged, still shown
   if (chain.acquired < 0) {
     if (auto r = acquire(ring, n, chain); XR_FAILED(r)) return r;
   }
   const auto target = chain.acquired;
-  if (slot != target) report_out_of_order();
+  if (!guest && slot != target) report_out_of_order();
   if (n.vulkan) {
     const auto layers = layer_count(ring);
     const auto from = vk_image(chain, slot), to = vk_image(chain, target);
@@ -181,8 +187,8 @@ XrResult present(const Ring &ring, Native &n, std::int32_t slot) {
       }
     });
     if (XR_FAILED(r)) return r;
-  } else if (slot != target) {
-    glCopyImageSubData(GLuint(chain.images[std::size_t(slot)]), gl_target(ring), 0, 0, 0, 0,
+  } else if (guest || slot != target) {
+    glCopyImageSubData(ring.textures[std::size_t(slot)], gl_target(ring), 0, 0, 0, 0,
                        GLuint(chain.images[std::size_t(target)]), gl_target(ring), 0, 0, 0, 0,
                        GLsizei(ring.desc.width), GLsizei(ring.desc.height), GLsizei(layer_count(ring)));
   }
@@ -213,16 +219,197 @@ XrResult present_flipped(const Ring &ring, Native &n, std::int32_t slot) {
     });
     if (XR_FAILED(r)) return r;
   } else {
-    gl_flip(ring, GLuint(n.slots.images[std::size_t(slot)]), GLuint(chain.images[std::size_t(chain.acquired)]));
+    gl_flip(ring, ring.textures[std::size_t(slot)], GLuint(chain.images[std::size_t(chain.acquired)]));
   }
   if (auto r = release(chain); XR_FAILED(r)) return r;
   return acquire(ring, n, chain);
 }
 
+// Blit first, then multiply destination channels by the constant blend
+// color. Inverse-alpha projection layers use 1 - dst.a * scale.a.
+GLuint color_program() {
+  const char* vs = R"(#version 300 es
+    void main() {
+      vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+      gl_Position = vec4(2.0*p-1.0, 0.0, 1.0);
+    })";
+  const char* fs = R"(#version 300 es
+    precision highp float;
+    out vec4 color;
+    void main() { color = vec4(1.0); })";
+  GLuint program = glCreateProgram();
+  for (auto type : {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}) {
+    GLuint shader = glCreateShader(type);
+    const char* source = type == GL_VERTEX_SHADER ? vs : fs;
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    glAttachShader(program, shader);
+    glDeleteShader(shader);
+  }
+  glLinkProgram(program);
+  GLint ok = 0;
+  glGetProgramiv(program, GL_LINK_STATUS, &ok);
+  if (ok) return program;
+  glDeleteProgram(program);
+  return 0;
+}
+
+XrResult present_color(const Ring& ring, Native& n, int slot, bool flip, const LayerHeader& header) {
+  const auto& scale = header.color_scale;
+  for (float v : {scale.x, scale.y, scale.z, scale.w})
+    if (!(v >= 0 && v <= 1)) return XR_ERROR_FEATURE_UNSUPPORTED;
+  if (!n.program) n.program = color_program();
+  if (!n.program) return XR_ERROR_RUNTIME_FAILURE;
+  auto& chain = n.colored;
+  if (!chain.handle) {
+    if (auto r = create_chain(n, chain); XR_FAILED(r)) return r;
+  }
+  if (chain.acquired < 0) {
+    if (auto r = acquire(ring, n, chain); XR_FAILED(r)) return r;
+  }
+  constexpr GLenum caps[]{GL_SCISSOR_TEST, GL_RASTERIZER_DISCARD, GL_CULL_FACE, GL_DEPTH_TEST, GL_STENCIL_TEST,
+                          GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_BLEND, GL_DITHER};
+  GLboolean enabled[std::size(caps)], mask[4];
+  GLfloat color[4];
+  GLint viewport[4], program, read, draw, src_rgb, dst_rgb, src_a, dst_a, eq_rgb, eq_a, vao;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+  glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+  glGetIntegerv(GL_VIEWPORT, viewport);
+  glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+  glGetFloatv(GL_BLEND_COLOR, color);
+  glGetIntegerv(GL_BLEND_SRC_RGB, &src_rgb);
+  glGetIntegerv(GL_BLEND_DST_RGB, &dst_rgb);
+  glGetIntegerv(GL_BLEND_SRC_ALPHA, &src_a);
+  glGetIntegerv(GL_BLEND_DST_ALPHA, &dst_a);
+  glGetIntegerv(GL_BLEND_EQUATION_RGB, &eq_rgb);
+  glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &eq_a);
+  for (std::size_t i = 0; i < std::size(caps); ++i) {
+    enabled[i] = glIsEnabled(caps[i]);
+    glDisable(caps[i]);
+  }
+  glEnable(GL_BLEND);
+  const bool inverse = header.src_blend == 5 && header.dst_blend == 2;
+  glBlendColor(scale.x, scale.y, scale.z, scale.w);
+  glBlendEquationSeparate(GL_FUNC_ADD, inverse ? GL_FUNC_SUBTRACT : GL_FUNC_ADD);
+  glBlendFuncSeparate(GL_ZERO, GL_CONSTANT_COLOR, inverse ? GL_ONE : GL_ZERO, GL_CONSTANT_ALPHA);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glUseProgram(n.program);
+  GLuint fb[2], temp;
+  glGenVertexArrays(1, &temp);
+  glBindVertexArray(temp);
+  glGenFramebuffers(2, fb);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[0]);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]);
+  const auto w = GLint(ring.desc.width), h = GLint(ring.desc.height);
+  glViewport(0, 0, w, h);
+  // Copy both eye slices before drawing. Blitting and blending one layer
+  // at a time can leave the second slice blank on mobile GLES drivers.
+  if (!flip)
+    glCopyImageSubData(ring.textures[std::size_t(slot)], gl_target(ring), 0, 0, 0, 0,
+                       GLuint(chain.images[std::size_t(chain.acquired)]), gl_target(ring), 0, 0, 0, 0,
+                       w, h, GLsizei(layer_count(ring)));
+  bool valid = true;
+#ifdef VENTURE_TEST_XR_FALLBACKS
+  static std::atomic<unsigned> diagnostic_frame{0};
+  const bool sample_color = diagnostic_frame.fetch_add(1, std::memory_order_relaxed) % 300 == 0;
+#endif
+  for (std::uint32_t layer = 0; layer < layer_count(ring); ++layer) {
+    gl_attach(GL_READ_FRAMEBUFFER, ring, ring.textures[std::size_t(slot)], layer);
+    gl_attach(GL_DRAW_FRAMEBUFFER, ring, GLuint(chain.images[std::size_t(chain.acquired)]), layer);
+    valid = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+            glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (!valid) break;
+#ifdef VENTURE_TEST_XR_FALLBACKS
+    // Sample the source before converting alpha. Record only whether the
+    // center has any color to distinguish a black input from a failed copy.
+    if (sample_color) {
+      GLint pack, rows, pixels;
+      glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+      glGetIntegerv(GL_PACK_SKIP_ROWS, &rows);
+      glGetIntegerv(GL_PACK_SKIP_PIXELS, &pixels);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+      glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+      glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+      GLubyte pixel[4]{};
+      glReadPixels(w / 2, h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+      glPixelStorei(GL_PACK_SKIP_ROWS, rows);
+      glPixelStorei(GL_PACK_SKIP_PIXELS, pixels);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, GLuint(pack));
+      log::info("vrapi", "Test color copy input lit={} slot={} flip={} layer={}", (pixel[0] | pixel[1] | pixel[2]) != 0, slot, flip, layer);
+    }
+#endif
+    if (flip) glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+  }
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+  glDeleteFramebuffers(2, fb);
+  glBindVertexArray(GLuint(vao));
+  glDeleteVertexArrays(1, &temp);
+  glUseProgram(GLuint(program));
+  glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+  glColorMask(mask[0], mask[1], mask[2], mask[3]);
+  glBlendColor(color[0], color[1], color[2], color[3]);
+  glBlendEquationSeparate(GLenum(eq_rgb), GLenum(eq_a));
+  glBlendFuncSeparate(GLenum(src_rgb), GLenum(dst_rgb), GLenum(src_a), GLenum(dst_a));
+  for (std::size_t i = 0; i < std::size(caps); ++i)
+    if (enabled[i]) glEnable(caps[i]); else glDisable(caps[i]);
+  auto r = release(chain);
+  return valid ? r : XR_ERROR_RUNTIME_FAILURE;
+}
+
 void destroy_chains(Native &n) {
+  if (n.program) glDeleteProgram(n.program);
   if (n.vulkan) vrapi_native::vulkan::wait_idle();
-  for (auto *chain : {&n.slots, &n.flipped})
+  for (auto *chain : {&n.slots, &n.flipped, &n.colored})
     if (chain->handle) ::xrDestroySwapchain(chain->handle), *chain = {};
+}
+
+// Unity's Gear VR provider first asks for a placeholder and later supplies
+// the GL texture names that it actually renders. Query them on the render
+// thread, since SetTextureSwapChainHandle need not have a current context.
+// The runtime's images stay runtime-owned. Never delete a guest texture.
+XrResult fit_guest_texture(Ring &ring, Native &n, std::size_t slot) {
+  if (!ring.adopted[slot] || !n.changed[slot]) return XR_SUCCESS;
+  const auto name = ring.textures[slot];
+  if (!glIsTexture(name)) return XR_ERROR_HANDLE_INVALID;
+  const GLenum target = gl_target(ring);
+  GLint saved = 0, w = 0, h = 0, layers = 1;
+  glGetIntegerv(target == GL_TEXTURE_2D_ARRAY ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D, &saved);
+  glBindTexture(target, name);
+  glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH, &w);
+  glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &h);
+  if (target == GL_TEXTURE_2D_ARRAY)
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_DEPTH, &layers);
+  glBindTexture(target, GLuint(saved));
+  if (w <= 0 || h <= 0 || layers != GLint(ring.desc.layers)) return XR_ERROR_SWAPCHAIN_RECT_INVALID;
+  if (std::uint32_t(w) != n.info.width || std::uint32_t(h) != n.info.height) {
+    Native next;
+    next.info = n.info;
+    next.info.width = std::uint32_t(w);
+    next.info.height = std::uint32_t(h);
+    next.info.mipCount = 1;
+    next.changed = n.changed;
+    if (auto r = create_chain(next, next.slots); XR_FAILED(r)) return r;
+    // Game slot indices remain stable across a resize. A runtime may choose
+    // a different image count at the new resolution.
+    if (next.slots.images.size() < ring.textures.size()) {
+      destroy_chains(next);
+      return XR_ERROR_RUNTIME_FAILURE;
+    }
+    for (std::size_t i = 0; i < ring.textures.size(); ++i)
+      if (!ring.adopted[i]) ring.textures[i] = GLuint(next.slots.images[i]);
+    destroy_chains(n);
+    n = std::move(next);
+    ring.desc.width = n.info.width;
+    ring.desc.height = n.info.height;
+    ring.desc.mip_count = 1;
+    log::info("vrapi", "Resized placeholder for the game's {}x{} eye texture", w, h);
+  }
+  n.changed[slot] = false;
+  return XR_SUCCESS;
 }
 
 // One submission's images (hle/vrapi/submit.h): each ring shown once per
@@ -231,7 +418,18 @@ class NativeImages {
  public:
   NativeImages(const Submit &, const FenceMap *) {}
   XrResult ready() const { return XR_SUCCESS; }
-  int begin_layer(const LayerHeader &, const XrView *) { return 0; }
+  int begin_layer(const LayerHeader &header, const XrView *) {
+    color_ = copy_projection_color(header) ? &header : nullptr;
+#ifdef VENTURE_TEST_XR_FALLBACKS
+    static std::atomic<unsigned> count{0};
+    if (header.type == 1 && count++ % 300 == 0) {
+      const auto& c = header.color_scale;
+      log::info("vrapi", "Test projection blend={}/{} scale={},{},{},{} copied={}",
+                header.src_blend, header.dst_blend, c.x, c.y, c.z, c.w, color_ != nullptr);
+    }
+#endif
+    return 0;
+  }
   XrResult image(TextureSwapChain *token, int slot, Rect rect, int eye, bool bottom_up, XrSwapchainSubImage &out) {
     // VrApi 1/2 are default/loader sentinel values, never rings.
     if (reinterpret_cast<std::uintptr_t>(token) <= 2) return XR_ERROR_FEATURE_UNSUPPORTED;
@@ -239,7 +437,8 @@ class NativeImages {
     if (it == state().rings.end()) return XR_ERROR_HANDLE_INVALID;
     auto &ring = *it->second;
     auto &n = natives[token];
-    if (slot < 0 || std::size_t(slot) >= n.slots.images.size()) return XR_ERROR_INDEX_OUT_OF_RANGE;
+    if (slot < 0 || std::size_t(slot) >= ring.textures.size()) return XR_ERROR_INDEX_OUT_OF_RANGE;
+    if (auto r = fit_guest_texture(ring, n, std::size_t(slot)); XR_FAILED(r)) return r;
     if (!std::isfinite(rect.x) || !std::isfinite(rect.y) || !std::isfinite(rect.width) ||
         !std::isfinite(rect.height) || rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 ||
         rect.x + rect.width > 1.00001f || rect.y + rect.height > 1.00001f)
@@ -256,11 +455,17 @@ class NativeImages {
     };
     const auto [x, width] = span(rect.x, rect.width, ring.desc.width);
     const auto [y, height] = span(std::max(0.0f, y_start), rect.height, ring.desc.height);
-    if (shown_.insert({token, flip}).second) {
+    if (color_) {
+      if (auto [it, inserted] = colored_.emplace(token, color_); inserted) {
+        if (auto r = present_color(ring, n, slot, flip, *color_); XR_FAILED(r)) return r;
+      } else if (it->second != color_) {
+        return XR_ERROR_FEATURE_UNSUPPORTED;
+      }
+    } else if (shown_.insert({token, flip}).second) {
       auto r = flip ? present_flipped(ring, n, slot) : present(ring, n, slot);
       if (XR_FAILED(r)) return r;
     }
-    out.swapchain = flip ? n.flipped.handle : n.slots.handle;
+    out.swapchain = color_ ? n.colored.handle : flip ? n.flipped.handle : n.slots.handle;
     out.imageArrayIndex = ring.desc.layers > 1 ? std::uint32_t(eye) : 0;
     out.imageRect = {{x, y}, {width, height}};
     return XR_SUCCESS;
@@ -272,6 +477,8 @@ class NativeImages {
   std::shared_ptr<const void> retained() const { return nullptr; }
 
  private:
+  const LayerHeader* color_ = nullptr;
+  std::map<TextureSwapChain*, const LayerHeader*> colored_;
   std::set<std::pair<TextureSwapChain *, bool>> shown_;
 };
 
@@ -291,11 +498,11 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
     failure("CreateTextureSwapChain4", not_initialized);
     return nullptr;
   }
-  if (!valid_swapchain_create(*ci)) {
+  const auto normalized = normalized_swapchain_create(*ci);
+  if (!valid_swapchain_create(normalized)) {
     failure("CreateTextureSwapChain4", invalid);
     return nullptr;
   }
-  const auto normalized = normalized_swapchain_create(*ci);
   ci = &normalized;
   const bool vulkan = state().init.graphics_api == vulkan_api;
   if (vulkan && !vrapi_native::vulkan::bound()) {
@@ -331,6 +538,8 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
   // The game sees the runtime's image count (GetTextureSwapChainLength).
   for (auto image : n.slots.images) ring->textures.push_back(vulkan ? 0 : std::uint32_t(image));
   ring->owned.assign(ring->textures.size(), false);
+  ring->adopted.assign(ring->textures.size(), false);
+  n.changed.assign(ring->textures.size(), false);
   if (auto r = acquire(*ring, n, n.slots); XR_FAILED(r)) failure("CreateTextureSwapChain4 acquire", r);
   auto token = reinterpret_cast<TextureSwapChain *>(++state().generation);
   natives[token] = std::move(n);
@@ -372,9 +581,33 @@ std::uint32_t vrapi_GetTextureSwapChainHandle(TextureSwapChain *token, std::int3
   }
   return it->second->textures[std::size_t(index)];
 }
-// The slots are the runtime's images; a game's own texture cannot replace one.
-void vrapi_SetTextureSwapChainHandle(TextureSwapChain *, std::int32_t, std::uint32_t) {
-  failure("SetTextureSwapChainHandle", unsupported);
+void vrapi_SetTextureSwapChainHandle(TextureSwapChain *token, std::int32_t index, std::uint32_t handle) {
+  std::lock_guard lock(state().mutex);
+  auto it = state().rings.find(token);
+  auto *n = native(token);
+  if (!n || it == state().rings.end() || index < 0 || std::size_t(index) >= it->second->textures.size()) {
+    failure("SetTextureSwapChainHandle", invalid);
+    return;
+  }
+  auto &ring = *it->second;
+  if (n->vulkan || gl_target(ring) == GL_TEXTURE_CUBE_MAP) {
+    failure("SetTextureSwapChainHandle target", unsupported);
+    return;
+  }
+  const auto slot = std::size_t(index);
+  // Unity clears the slots it does not draw with texture 0.
+  if (!handle || ring.textures[slot] == handle) return;
+  const bool restore = handle == n->slots.images[slot];
+  if (!restore) {
+    for (const auto &[other_token, other] : natives)
+      if (!other.vulkan && std::ranges::find(other.slots.images, handle) != other.slots.images.end()) {
+        failure("SetTextureSwapChainHandle another runtime slot", invalid);
+        return;
+      }
+  }
+  ring.textures[slot] = handle;
+  ring.adopted[slot] = !restore;
+  n->changed[slot] = !restore;
 }
 std::int32_t vrapi_GetTextureSwapChainSamplerState(TextureSwapChain *token, TextureSamplerState *out) {
   std::lock_guard lock(state().mutex);
@@ -398,9 +631,13 @@ std::int32_t vrapi_SetTextureSwapChainSamplerState(TextureSwapChain *token, cons
   return success;
 }
 std::int32_t vrapi_SubmitFrame2(Mobile *mobile, const Submit *frame) {
+  remote_emulation::frame(mobile);
   return submit_frame<NativeImages>(mobile, frame, nullptr);
 }
-void vrapi_SubmitFrame(Mobile *mobile, const LegacyFrame *legacy) { submit_legacy_frame<NativeImages>(mobile, legacy); }
+void vrapi_SubmitFrame(Mobile *mobile, const LegacyFrame *legacy) {
+  remote_emulation::frame(mobile);
+  submit_legacy_frame<NativeImages>(mobile, legacy);
+}
 
 std::int32_t vrapi_CreateSystemVulkan(const SystemVulkan *info) {
   std::lock_guard lock(state().mutex);

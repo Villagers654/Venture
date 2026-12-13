@@ -16,6 +16,10 @@ struct HandModel {
 // Independently authored low-poly hand geometry. No Quest mesh is copied and
 // EXT joints are not claimed to provide a runtime mesh.
 const HandModel &hand_model(bool left);
+// Hand-only apps on runtimes with no joint source. The palm follows the
+// controller, the trigger pinches, and the grip closes the other fingers.
+void controller_hand_joints(bool left, const XrSpaceLocation &grip, float trigger, float squeeze,
+                            XrHandJointLocationsEXT &out);
 void hand_aim(const XrHandJointLocationsEXT &, std::array<bool, 4> &pinching,
               XrHandTrackingAimStateFB &);
 void hand_capsules(const XrHandJointLocationsEXT &, XrHandTrackingCapsulesStateFB &);

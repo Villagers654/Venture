@@ -15,6 +15,7 @@ std::string join(const std::vector<std::string>& items, std::string_view separat
 const char* yes(bool value) { return value ? "yes" : "no"; }
 const char* supply_name(nh::Supply supply) {
   switch (supply) {
+    case nh::Supply::vrintegration: return "Venture's legacy VR scheduling support";
     case nh::Supply::vrapi: return "Venture's VrApi (on the headset's OpenXR runtime)";
     case nh::Supply::openxr_loader: return "the Khronos loader (finds the headset's runtime)";
     case nh::Supply::platform: return "Venture's Platform loader";

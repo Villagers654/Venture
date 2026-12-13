@@ -20,6 +20,7 @@ namespace vulkan_video {
 // A new reference to the process-wide FFmpeg Vulkan device on the host GPU
 // (gfx::host_gpu() when known), or null when Vulkan or the device is unusable.
 AVBufferRef* device_reference(Library&);
+bool fits_avc(AVBufferRef* device, int width, int height);
 
 // Converts AV_PIX_FMT_VULKAN pictures (NV12 or P010). One per decoder; calls
 // are serialized by its owner.

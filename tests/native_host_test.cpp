@@ -23,6 +23,7 @@
 #include <map>
 #include <set>
 #include <stop_token>
+#include <tuple>
 
 using namespace venture;
 namespace nh = venture::android::native_host;
@@ -268,6 +269,56 @@ TEST_CASE("an APK profile lists each ABI slice's libraries and the categories re
   CHECK(from_file.activity_categories == profile.activity_categories);
 }
 
+TEST_CASE("A fresh standalone headset gets documented launch tags without guessing capabilities") {
+  nh::HostProfile pico;
+  nh::complete_launch_markers(pico, "PICO Interactive", "", "");
+  nh::complete_launch_markers(pico, "", "Pico", "PICO 4 Ultra");
+  REQUIRE(pico.launch_categories.size() == 2);
+  CHECK(has(pico.launch_categories, "com.picovr.intent.category.VR"));
+  CHECK(has(pico.launch_categories, kImmersive));
+  REQUIRE(pico.launch_metadata.size() == 1);
+  CHECK(pico.launch_metadata[0].first == "pvr.app.type");
+  CHECK(pico.launch_metadata[0].second == "vr");
+  CHECK(pico.xr_extensions.empty());
+  CHECK_FALSE(pico.platform_service);
+
+  nh::HostProfile pimax;
+  nh::complete_launch_markers(pimax, "", "PIMAX", "Crystal");
+  REQUIRE(pimax.launch_metadata.size() == 1);
+  CHECK(pimax.launch_metadata[0].first == "com.pimax.vr.application.mode");
+  CHECK(pimax.launch_metadata[0].second == "vr");
+  pimax.launch_metadata[0].second = "observed";
+  nh::complete_launch_markers(pimax, "", "", "Pimax Crystal");
+  REQUIRE(pimax.launch_metadata.size() == 1);
+  CHECK(pimax.launch_metadata[0].second == "observed");
+  CHECK(pimax.launch_categories.empty());
+
+  auto other = meta_host();
+  nh::complete_launch_markers(other, "Oculus", "Meta", "Quest 3");
+  nh::complete_launch_markers(other, "picoscope", "pimaxsim", "sample-pico");
+  CHECK(other.launch_categories == meta_host().launch_categories);
+  CHECK(other.launch_metadata.empty());
+}
+
+TEST_CASE("Horizon Java clients can start the Platform broker without a legacy native loader") {
+  auto doc = quest_manifest();
+  doc.children.insert(doc.children.begin(), Node{"uses-horizonos-supplement",
+      {text("name", 0, "horizonos-supplement-hzplatformclientcore")}});
+  auto xml = compile(doc);
+  auto apk = nh::profile(android::parse_manifest(xml), quest_entries());
+  REQUIRE(apk.horizon_platform);
+  std::erase(apk.slices.at("arm64-v8a"), "libovrplatformloader.so");
+  auto plan = nh::plan(apk, other_host());
+  REQUIRE(plan.platform_broker);
+  REQUIRE(plan.meta_java);
+  CHECK_FALSE(android::parse_manifest(nh::adapt_manifest(xml, plan)).horizon_platform);
+  auto native = nh::plan(apk, meta_host());
+  CHECK_FALSE(native.platform_broker);
+  CHECK(android::parse_manifest(nh::adapt_manifest(xml, native)).horizon_platform);
+  doc.children.front().attrs = {text("name", 0, "unrelated")};
+  CHECK_FALSE(android::parse_manifest(compile(doc)).horizon_platform);
+}
+
 TEST_CASE("on a Meta headset a Quest game runs as it is") {
   const auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
   const auto plan = nh::plan(apk, meta_host());
@@ -322,6 +373,14 @@ TEST_CASE("on another headset Venture supplies only the Meta pieces its Android 
   CHECK(vrapi_plan.replace[0].library == "libvrapi.so");
   CHECK(vrapi_plan.replace[0].with == nh::Supply::vrapi);
   CHECK(vrapi_plan.quest_layer);
+  vrapi.slices["arm64-v8a"].push_back("libvrintegrationloader.so");
+  const auto legacy = nh::plan(vrapi, host);
+  REQUIRE(legacy.replace.size() == 2);
+  CHECK(legacy.replace[1].with == nh::Supply::vrintegration);
+  CHECK(legacy.replace[1].library == "libvrintegrationloader.so");
+  auto native = host;
+  native.vrapi = true;
+  CHECK(nh::plan(vrapi, native).replace.empty());
 
   // A runtime at OpenXR 1.1 with every Quest extension needs no layer.
   auto full = host;
@@ -457,6 +516,25 @@ const android::axml::Node* child(const android::axml::Node& node, std::string_vi
 }
 }  // namespace
 
+TEST_CASE("standalone adaptation raises legacy targets to the Android install floor only when necessary") {
+  for (const auto& [api, original, target] : {std::tuple{33, 22, 22}, {34, 22, 23}, {34, 23, 23},
+                                            {35, 22, 24}, {35, 23, 24}, {35, 32, 32}, {0, 22, 22}}) {
+    CAPTURE(api);
+    CAPTURE(original);
+    CAPTURE(target);
+    auto manifest = quest_manifest(19);
+    manifest.children[0].attrs[1] = integer("targetSdkVersion", kTargetSdk, original);
+    const auto xml = compile(manifest, false);
+    auto host = meta_host();
+    host.android_api = api;
+    const auto plan = nh::plan(nh::profile(android::parse_manifest(xml), quest_entries()), host);
+    const auto result = android::parse_manifest(nh::adapt_manifest(xml, plan));
+    CHECK(result.target_sdk == target);
+    CHECK(result.min_sdk == 19);
+    CHECK(android::parse_manifest(xml).target_sdk == original);
+  }
+}
+
 TEST_CASE("binary manifests survive a parse and rewrite with every field intact") {
   for (bool named : {true, false}) {
     CAPTURE(named);
@@ -555,6 +633,22 @@ TEST_CASE("a game's manifest is adapted for the headset's shell before it is ins
   CHECK(count == 1);
   CHECK(android::axml::text(*child(*rapp, "meta-data", "com.oculus.supportedDevices")->attribute(0x01010024, "value")) ==
         "all");
+}
+
+TEST_CASE("host headset launch categories go to the immersive MAIN filter ahead of a 2D launcher") {
+  const char* pico = "com.picovr.intent.category.VR";
+  Node dual{"manifest", {text("package", 0, "com.example.mixed")},
+            {{"application", {},
+              {{"activity", {text("name", kName, ".Phone")}, {filter({kMain}, {kLauncher})}},
+               {"activity", {text("name", kName, ".Game")},
+                {filter({kMain}, {"android.intent.category.INFO"}), filter({kMain}, {kQuestVr})}}}}}};
+  nh::Plan plan;
+  plan.add_categories = {pico, kImmersive};
+  const auto m = android::parse_manifest(nh::adapt_manifest(compile(dual), plan));
+  REQUIRE(m.launch_filters.size() == 3);
+  CHECK(m.launch_filters[0].categories == std::vector<std::string>{kLauncher});
+  CHECK(m.launch_filters[1].categories == std::vector<std::string>{"android.intent.category.INFO"});
+  CHECK(m.launch_filters[2].categories == std::vector<std::string>{kQuestVr, pico, kImmersive});
 }
 
 TEST_CASE("when only an alias launches, the activity it names gets the launch filter") {
@@ -666,6 +760,17 @@ TEST_CASE("a renamed copy of the platform loader becomes an alias of Venture's o
   const auto meta = nh::plan(apk, meta_host());
   CHECK(meta.replace.empty());
   CHECK_FALSE(meta.platform_broker);
+}
+
+TEST_CASE("a game using only Venture XR gets settings without a Platform connection") {
+  nh::Plan plan;
+  plan.replace.push_back({"libopenxr_loader.so", nh::Supply::openxr_loader});
+  const auto doc = android::axml::parse(nh::adapt_manifest(compile(quest_manifest()), plan));
+  const auto* app = child(doc.root, "application");
+  REQUIRE(app);
+  CHECK(child(*app, "provider", nh::kSettingsProvider));
+  CHECK_FALSE(child(*app, "provider", nh::kPlatformProvider));
+  CHECK_FALSE(child(doc.root, "uses-permission", "android.permission.INTERNET"));
 }
 
 TEST_CASE("a game with Venture's platform loader declares its provider and may reach the Venture app") {
@@ -917,13 +1022,19 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
                           {"assets/game/lib/arm64-v8a/libopenxr_loader.so", bytes_of("khronos loader")},
                           {"assets/game/platform_alias.so", stub},
                           {"assets/game/lib/armeabi-v7a/libvrapi.so", bytes_of("venture vrapi 32")},
+                          {"assets/game/lib/armeabi-v7a/libventure_legacy_abi.so", bytes_of("armv7 gnu support")},
                           {"assets/game/lib/armeabi-v7a/libovrplatformloader.so", bytes_of("venture platform 32")},
                           {"assets/game/lib/armeabi-v7a/libopenxr_loader.so", bytes_of("khronos loader 32")},
                           {"assets/game/lib/armeabi-v7a/platform_alias.so", stub},
                           {"assets/game/meta/com.oculus.os.dex", dex_file({"Lcom/oculus/os/AnalyticsEvent;"})},
                           {"assets/game/meta/horizonos.os.dex", dex_file({"Lhorizonos/os/Build;"})}});
+  const std::string runtime_package = "com.oculus.systemactivities";
+  const std::string suffix = '\0' + runtime_package + ".Foo" + '\0' + "prefix" + runtime_package + '\0' + runtime_package;
+  const std::string player = runtime_package + suffix;
   write_zip(game, {{"AndroidManifest.xml", compile(quest_manifest())},
                    {"classes.dex", dex_file({"Lcom/example/Main;", "Lcom/oculus/os/AnalyticsEvent;"})},
+                   {"lib/arm64-v8a/libunity.so", bytes_of(player)},
+                   {"lib/armeabi-v7a/libunity.so", bytes_of(player)},
                    {"lib/arm64-v8a/libvrapi.so", bytes_of("meta vrapi")}});
   nh::Plan plan;
   plan.abi = "arm64-v8a";
@@ -932,6 +1043,14 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
   plan.platform_broker = true;
   const auto edit = android::adapt_game(game, plan, venture_apk, work);
   REQUIRE(edit.files.contains("lib/arm64-v8a/libvrapi.so"));
+  auto provider = std::string(nh::kVenturePackage);
+  provider.resize(runtime_package.size(), '\0');
+  REQUIRE(edit.bytes.contains("lib/arm64-v8a/libunity.so"));
+  CHECK(edit.bytes.at("lib/arm64-v8a/libunity.so") == bytes_of(provider + suffix));
+  CHECK_FALSE(edit.bytes.contains("lib/armeabi-v7a/libunity.so"));
+  auto untouched = plan;
+  untouched.replace.clear();
+  CHECK_FALSE(android::adapt_game(game, untouched, venture_apk, work).bytes.contains("lib/arm64-v8a/libunity.so"));
   REQUIRE(edit.files.contains("lib/arm64-v8a/libovrplatformloader.so"));
   REQUIRE(edit.bytes.contains("lib/arm64-v8a/libOVRPlatformRenamed.so"));
   CHECK(android::elf::soname(edit.bytes.at("lib/arm64-v8a/libOVRPlatformRenamed.so")) == "libOVRPlatformRenamed.so");
@@ -956,7 +1075,10 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
   arm32.replace.push_back({"libopenxr_loader.so", nh::Supply::openxr_loader});
   const auto edit32 = android::adapt_game(game, arm32, venture_apk, work);
   REQUIRE(edit32.files.contains("lib/armeabi-v7a/libvrapi.so"));
+  CHECK(edit32.bytes.at("lib/armeabi-v7a/libunity.so") == bytes_of(provider + suffix));
   CHECK(contents(edit32.files.at("lib/armeabi-v7a/libvrapi.so")) == "venture vrapi 32");
+  CHECK(contents(edit32.files.at("lib/armeabi-v7a/libventure_legacy_abi.so")) == "armv7 gnu support");
+  CHECK_FALSE(edit.files.contains("lib/arm64-v8a/libventure_legacy_abi.so"));
   REQUIRE(edit32.files.contains("lib/armeabi-v7a/libovrplatformloader.so"));
   CHECK(contents(edit32.files.at("lib/armeabi-v7a/libovrplatformloader.so")) == "venture platform 32");
   REQUIRE(edit32.files.contains("lib/armeabi-v7a/libopenxr_loader.so"));
@@ -970,6 +1092,28 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
   fs::remove(venture_apk, ec);
   fs::remove(game, ec);
   fs::remove_all(work, ec);
+}
+
+TEST_CASE("OpenXR discovery fills gaps in existing broker queries exactly once") {
+  nh::Plan plan;
+  plan.replace = {{"libopenxr_loader.so", nh::Supply::openxr_loader}};
+  for (const auto& [existing, expected] : std::vector<std::pair<std::string, std::string_view>>{
+           {std::string(nh::kRuntimeBroker), nh::kSystemRuntimeBroker},
+           {"other;" + std::string(nh::kSystemRuntimeBroker), nh::kRuntimeBroker},
+           {std::string(nh::kRuntimeBroker) + ".other", nh::kRuntimeBrokers}}) {
+    auto manifest = quest_manifest();
+    manifest.children.insert(manifest.children.begin(),
+        Node{"queries", {}, {{"provider", {text("authorities", 0x01010018, existing)}}}});
+    const auto adapted = nh::adapt_manifest(compile(manifest), plan);
+    const auto doc = android::axml::parse(adapted);
+    std::vector<std::string> authorities;
+    for (const auto& node : doc.root.children)
+      if (node.name == "queries")
+        if (const auto* provider = child(node, "provider"))
+          authorities.push_back(android::axml::text(*provider->attribute(0x01010018, "authorities")));
+    CHECK(authorities == std::vector<std::string>{existing, std::string(expected)});
+    CHECK(nh::adapt_manifest(adapted, plan) == android::axml::serialize(doc));
+  }
 }
 
 TEST_CASE("a game whose OpenXR loader Venture supplies may reach the headset's runtime broker") {
@@ -986,7 +1130,7 @@ TEST_CASE("a game whose OpenXR loader Venture supplies may reach the headset's r
   const auto* provider = child(*queries, "provider");
   REQUIRE(provider);
   CHECK(android::axml::text(*provider->attribute(0x01010018, "authorities")) == nh::kRuntimeBrokers);
-  CHECK_FALSE(child(*queries, "package"));
+  CHECK(child(*queries, "package", nh::kVenturePackage));
   CHECK(nh::adapt_manifest(adapted, plan) == android::axml::serialize(android::axml::parse(adapted)));
   // A game that keeps its own loader and the Meta pieces gets nothing.
   CHECK(nh::adapt_manifest(original, nh::Plan{}) == android::axml::serialize(android::axml::parse(original)));

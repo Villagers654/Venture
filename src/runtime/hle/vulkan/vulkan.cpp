@@ -1832,6 +1832,14 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       names.push_back(name);
       marker_names.push_back(name);
     }
+  // Keep texture dispatch descriptors in the command buffer. A large Unity
+  // upload can otherwise bind thousands of single-use sets (#235). The KHR
+  // extension requires core 1.1 or KHR_get_physical_device_properties2.
+  const bool texture_push = query_features && std::ranges::any_of(host_extensions, [](const auto& e) {
+    return std::string_view(e.extensionName) == VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+  });
+  if (texture_push && unique_names.insert(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME).second)
+    names.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
   // XR Surface swapchains import decoded video pictures from the media
   // decoder's device on this GPU (gfx/shared_image.h). Host-only; enabling it
   // changes nothing else.

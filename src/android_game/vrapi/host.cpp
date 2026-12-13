@@ -10,12 +10,17 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 
 #include "android_game/vrapi/native.h"
 #include "android_game/vrapi/vulkan.h"
 #include "common/log.h"
 #include "core/device_identity.h"
+#include "common/environment.h"
 #include "hle/vrapi/host.h"
 #include "hle/vrapi/state.h"
 
@@ -36,9 +41,22 @@ XrResult create_gles_session(EGLDisplay display, EGLContext context) {
   }
   EGLint id = 0, found = 0;
   EGLConfig config{};
-  if (!eglQueryContext(display, context, EGL_CONFIG_ID, &id)) return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+  // Configless contexts have no configuration ID. Reuse the draw surface's
+  // configuration when available, or choose a GLES 3 pbuffer configuration
+  // for a surfaceless context. Never switch the game's current context.
+  if (!eglQueryContext(display, context, EGL_CONFIG_ID, &id) || id <= 0) {
+    if (context != eglGetCurrentContext() || display != eglGetCurrentDisplay())
+      return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    const auto surface = eglGetCurrentSurface(EGL_DRAW);
+    if (surface == EGL_NO_SURFACE || !eglQuerySurface(display, surface, EGL_CONFIG_ID, &id))
+      id = 0;
+  }
   const EGLint query[]{EGL_CONFIG_ID, id, EGL_NONE};
-  if (!eglChooseConfig(display, query, &config, 1, &found) || found != 1) return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+  const EGLint fallback[]{EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
+  if (!eglChooseConfig(display, id > 0 ? query : fallback, &config, 1, &found) || found != 1) {
+    log::warn("vrapi", "No matching EGL configuration for context config {}", id);
+    return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+  }
   auto &h = xr::host_xr();
   if (!h.available) return XR_ERROR_FORM_FACTOR_UNAVAILABLE;
   if (!h.enabled_extensions.contains("XR_KHR_opengl_es_enable")) return XR_ERROR_GRAPHICS_DEVICE_INVALID;
@@ -69,8 +87,25 @@ bool vulkan_available() {
   return h.available && h.enabled_extensions.contains("XR_KHR_vulkan_enable");
 }
 bool images_available() { return true; }
-std::int32_t device_type() { return native_device_identity().vrapi_type; }
-bool hand_tracking_required() { return false; }
+std::int32_t device_type() {
+  const auto* name = environment::getenv("VENTURE_HEADSET");
+  const auto* selected = name ? named_device_identity(name) : nullptr;
+  const auto& device = selected ? *selected : native_device_identity();
+#ifdef VENTURE_TEST_XR_FALLBACKS
+  static std::atomic<const DeviceIdentity*> last{nullptr};
+  if (last.load() != &device && last.exchange(&device) != &device)
+    log::info("vrapi", "Test VrApi headset={} configured={} matched={} type={}", device.manifest_name,
+              name != nullptr, selected != nullptr, device.vrapi_type);
+#endif
+  return device.vrapi_type;
+}
+bool hand_tracking_required() {
+  static const bool required = [] {
+    const auto *value = std::getenv("VENTURE_HANDS_REQUIRED");
+    return value && std::string_view(value) == "1";
+  }();
+  return required;
+}
 bool vulkan_extension_usable(std::string_view) { return true; }
 XrResult create_session(const abi::Mode &mode) {
   if (state().init.graphics_api == vulkan_api) {
@@ -84,10 +119,39 @@ XrResult create_session(const abi::Mode &mode) {
   const auto display = reinterpret_cast<EGLDisplay>(mode.display);
   const auto context = reinterpret_cast<EGLContext>(mode.context);
   if (xr::session().handle) return XR_SUCCESS;  // made for the game's first swapchain
+  // Early Mobile SDK clients left both handles empty when entering VR
+  // on their GLES rendering thread. Use its current pair in that case.
+  if (display == EGL_NO_DISPLAY && context == EGL_NO_CONTEXT)
+    return vrapi_native::ensure_session();
   return vrapi_native::create_gles_session(display, context);
 }
 bool keeps_session() { return true; }
-void vr_mode_entered() {}
+void vr_mode_entered() {
+  // Mobile runtimes may still be IDLE when EnterVrMode returns. Games
+  // immediately ask for predictions or wait for frame 1. Give READY time
+  // to arrive, without holding either lock while the activity resumes.
+  using namespace std::chrono_literals;
+  const auto until = std::chrono::steady_clock::now() + 1s;
+  auto &s = xr::session();
+  auto &v = state();
+  std::unique_lock lock(v.mutex);
+  const auto mobile = v.mobile;
+  while (mobile && v.mobile == mobile) {
+    {
+      std::lock_guard sl(s.mutex);
+      if (s.running || XR_FAILED(s.lost) ||
+          (s.state != XR_SESSION_STATE_IDLE && s.state != XR_SESSION_STATE_UNKNOWN) ||
+          std::chrono::steady_clock::now() >= until)
+        return;
+    }
+    lock.unlock();
+    std::this_thread::sleep_for(2ms);
+    lock.lock();
+    if (v.mobile != mobile) return;
+    std::lock_guard sl(s.mutex);
+    if (XR_FAILED(pump_events())) return;
+  }
+}
 bool wait_frame_change(std::uint32_t epoch, std::int64_t deadline) {
   vrapi_native::futex_wait(&xr::session().frame_epoch, epoch, deadline);
   return true;

@@ -280,6 +280,12 @@ std::vector<std::unique_ptr<Source>> open_documents(std::shared_ptr<const Docume
 
 void set_documents(std::shared_ptr<const Documents> value) { documents() = std::move(value); }
 
+std::shared_ptr<const fs::path> open_document(const fs::path &picked) {
+  if (const auto docs = documents(); docs && docs->handles(paths::utf8(picked)))
+    return docs->open(paths::utf8(picked));
+  return std::make_shared<const fs::path>(picked);
+}
+
 std::vector<std::unique_ptr<Source>> open_local(const fs::path &picked, std::stop_token stop) {
   if (const auto docs = documents(); docs && docs->handles(paths::utf8(picked)))
     return open_documents(docs, paths::utf8(picked), stop);

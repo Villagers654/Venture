@@ -6013,11 +6013,12 @@ TEST_CASE("XR shared Vulkan device enables the runtime's legacy enable requireme
   const char* device_list = venture::environment::getenv("VENTURE_MOCK_VULKAN_DEVICE_EXTENSIONS");
   const char* instance_list = venture::environment::getenv("VENTURE_MOCK_VULKAN_INSTANCE_EXTENSIONS");
   if (!device_list || !instance_list) {
-    MESSAGE("runs only as xr_vulkan_legacy_requirements");
+    MESSAGE("runs in the dedicated legacy Vulkan tests");
     return;
   }
   auto& gpu = venture::gfx::gpu_device();
   REQUIRE(gpu.device);
+  CHECK(venture::gfx::gpu_device_through_xr());
   auto get = gpu.get_instance_proc_addr;
   auto enumerate_device = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
       get(gpu.instance, "vkEnumerateDeviceExtensionProperties"));

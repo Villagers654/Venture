@@ -186,8 +186,36 @@ std::filesystem::path from_environment() {
 }
 
 #if defined(__ANDROID__)
+// xrRequestDisplayRefreshRateFB can precede the first xrWaitFrame.
+// getDefaultDisplay works back to the oldest supported Android version.
+// Keep this optional: some engines pass a Context instead of an Activity.
+float initial_refresh_rate(JNIEnv* env, jobject activity) {
+  auto call = [&](jobject obj, const char* name, const char* signature) -> jobject {
+    if (!obj || env->ExceptionCheck()) return nullptr;
+    auto cls = env->GetObjectClass(obj);
+    auto method = cls ? env->GetMethodID(cls, name, signature) : nullptr;
+    return method ? env->CallObjectMethod(obj, method) : nullptr;
+  };
+  float rate = 0;
+  if (env->PushLocalFrame(8) == JNI_OK) {
+    auto manager = call(activity, "getWindowManager", "()Landroid/view/WindowManager;");
+    auto display = call(manager, "getDefaultDisplay", "()Landroid/view/Display;");
+    if (display && !env->ExceptionCheck()) {
+      auto cls = env->GetObjectClass(display);
+      auto method = cls ? env->GetMethodID(cls, "getRefreshRate", "()F") : nullptr;
+      if (method) rate = env->CallFloatMethod(display, method);
+    }
+    env->PopLocalFrame(nullptr);
+  }
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return 0;
+  }
+  return rate;
+}
+
 // Context.getObbDir() of the game's activity, from the create info.
-std::filesystem::path obb_folder(const XrInstanceCreateInfo& info) {
+std::filesystem::path activity_obb_folder(const XrInstanceCreateInfo& info, float* rate) {
   const XrInstanceCreateInfoAndroidKHR* android = nullptr;
   for (auto* next = static_cast<const XrBaseInStructure*>(info.next); next; next = next->next)
     if (next->type == XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR)
@@ -221,13 +249,39 @@ std::filesystem::path obb_folder(const XrInstanceCreateInfo& info) {
     env->DeleteLocalRef(file_class);
   }
   if (env->ExceptionCheck()) env->ExceptionClear();
+  if (rate) *rate = initial_refresh_rate(env, activity);
   if (folder) env->DeleteLocalRef(folder);
   if (cls) env->DeleteLocalRef(cls);
   if (attached) vm->DetachCurrentThread();
   return out;
 }
+
+std::filesystem::path obb_folder(const XrInstanceCreateInfo& info, float* rate = nullptr) {
+  auto folder = activity_obb_folder(info, rate);
+  if (!folder.empty()) return folder;
+  // Set in the game process by PlatformInit, including SettingsOnly.
+  // Prefer Android's real OBB path over guessing a volume or a user ID.
+  if (const char* directory = std::getenv("VENTURE_GAME_OBB_DIR"); directory && *directory == '/') {
+    std::filesystem::path path(directory);
+    if (path == path.lexically_normal() && path.parent_path().filename() == "obb" &&
+        path.parent_path().parent_path().filename() == "Android" && !path.filename().empty())
+      return path;
+  }
+  return {};
+}
 #endif
 }  // namespace
+
+LaunchContext launch_context(const XrInstanceCreateInfo& info) {
+  LaunchContext context;
+#if defined(__ANDROID__)
+  if (auto folder = obb_folder(info, &context.refresh_rate); !folder.empty())
+    context.settings = folder / "venture-settings.json";
+#else
+  (void)info;
+#endif
+  return context;
+}
 
 void start(const XrInstanceCreateInfo& info) {
   std::lock_guard lock(file_mutex);

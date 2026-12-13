@@ -224,10 +224,12 @@ void restore(const fs::path &data) {
 }
 
 int deliver(const fs::path &data, std::string_view address) {
-  constexpr std::string_view scheme = "oculus://";
   auto lower = [](char c) { return char(std::tolower(static_cast<unsigned char>(c))); };
+  const auto starts = [&](std::string_view scheme) {
+    return std::ranges::equal(address.substr(0, scheme.size()), scheme, {}, lower);
+  };
   if (!data.is_absolute() || !fs::is_directory(data) || address.size() > 16 * 1024 ||
-      address.size() < scheme.size() || !std::ranges::equal(address.substr(0, scheme.size()), scheme, {}, lower)) {
+      (!starts("oculus://") && !starts("oculus-client://"))) {
     if (data.is_absolute() && fs::is_directory(data))
       trace(data, "refused " + url_for_log(address.substr(0, 512)) + " (" + std::to_string(address.size()) + " bytes)");
     return 2;

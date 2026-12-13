@@ -72,6 +72,9 @@ VENTURE_VRAPI_EXPORT std::int32_t vrapi_Initialize(const abi32::Init* w) {
   if (!w) return guest::vrapi_Initialize(nullptr);
   const abi::Init n{w->type, w->product, w->major, w->minor, w->patch, w->graphics_api, java(w->java)};
   vrapi_native::remember_java(&n.java);
+#ifdef VENTURE_TEST_XR_FALLBACKS
+  log::info("vrapi", "Test VrApi init {}.{}.{} api={}", n.major, n.minor, n.patch, n.graphics_api);
+#endif
   vulkan = n.graphics_api == abi::vulkan_api;
   return guest::vrapi_Initialize(&n);
 }
@@ -86,6 +89,9 @@ VENTURE_VRAPI_EXPORT abi::Mobile* vrapi_EnterVrMode(const abi32::Mode* w) {
   abi::ModeVulkan n{{w->type, w->flags, java(w->java), w->display, w->window, w->context}, 0};
   if (vulkan) n.queue = reinterpret_cast<const ModeVulkan32*>(w)->queue;
   vrapi_native::remember_java(&n.mode.java);
+#ifdef VENTURE_TEST_XR_FALLBACKS
+  log::info("vrapi", "Test VrApi enter flags={:#x} display={} context={}", w->flags, w->display != 0, w->context != 0);
+#endif
   return guest::vrapi_EnterVrMode(&n.mode);
 }
 
@@ -124,6 +130,12 @@ VENTURE_VRAPI_EXPORT std::int32_t vrapi_SubmitFrame2(abi::Mobile* mobile, const 
 }
 VENTURE_VRAPI_EXPORT void vrapi_SubmitFrame(abi::Mobile* mobile, const abi32::LegacyFrame* w) {
   if (!w) return guest::vrapi_SubmitFrame(mobile, nullptr);
+  // A VrApi 1.13 extension header points to the actual frame, as on
+  // the PC A32 path. Read only the header until we have the frame.
+  if (std::uint32_t(w->type) == 0x10000001u) {
+    w = pointer<abi32::LegacyFrame>(w->padding);
+    if (!w) return guest::vrapi_SubmitFrame(mobile, nullptr);
+  }
   if (w->layer_count < 0 || w->layer_count > 4) {
     log::warn("vrapi", "SubmitFrame: invalid layer count {}", w->layer_count);
     return;
@@ -165,9 +177,19 @@ abi::Java remembered(const abi32::Java* w) {
   return n;
 }
 }  // namespace
+VENTURE_VRAPI_EXPORT void vrapi_ReturnToHome(const abi32::Java* w) {
+  const auto n = remembered(w);
+  vrapi_native::return_to_home(&n);
+}
 VENTURE_VRAPI_EXPORT std::int32_t vrapi_GetSystemPropertyInt(const abi32::Java* w, std::int32_t id) {
   const auto n = remembered(w);
-  return guest::vrapi_GetSystemPropertyInt(w ? &n : nullptr, id);
+  const auto value = guest::vrapi_GetSystemPropertyInt(w ? &n : nullptr, id);
+#ifdef VENTURE_TEST_XR_FALLBACKS
+  static std::atomic<int> called{0};
+  if (called.load() < 32 && called.fetch_add(1) < 32)
+    log::info("vrapi", "Test VrApi GetSystemPropertyInt {} value={}", id, value);
+#endif
+  return value;
 }
 VENTURE_VRAPI_EXPORT float vrapi_GetSystemPropertyFloat(const abi32::Java* w, std::int32_t id) {
   const auto n = remembered(w);
@@ -180,7 +202,13 @@ VENTURE_VRAPI_EXPORT std::int32_t vrapi_GetSystemPropertyFloatArray(const abi32:
 }
 VENTURE_VRAPI_EXPORT std::int32_t vrapi_GetSystemStatusInt(const abi32::Java* w, std::int32_t id) {
   const auto n = remembered(w);
-  return guest::vrapi_GetSystemStatusInt(w ? &n : nullptr, id);
+  const auto value = guest::vrapi_GetSystemStatusInt(w ? &n : nullptr, id);
+#ifdef VENTURE_TEST_XR_FALLBACKS
+  static std::atomic<int> called{0};
+  if (called.load() < 32 && called.fetch_add(1) < 32)
+    log::info("vrapi", "Test VrApi GetSystemStatusInt {} value={}", id, value);
+#endif
+  return value;
 }
 VENTURE_VRAPI_EXPORT float vrapi_GetSystemStatusFloat(const abi32::Java* w, std::int32_t id) {
   const auto n = remembered(w);

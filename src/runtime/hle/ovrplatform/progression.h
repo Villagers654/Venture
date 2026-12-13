@@ -12,6 +12,8 @@ struct ProgressionPolicy {
   bool achievement_progress_reads = true;
   bool retry_reads = true;  // Diagnostics opt out to enforce one wire read.
 };
+// Shared by Graph writes and the Horizon JSON response mapper.
+std::string encode_leaderboard_data(const Blob& bytes);
 void register_progression_endpoints(HttpTransport&);
 void register_progression_handlers(Session&, ProgressionPolicy = {});
 } // namespace venture::ovrplatform

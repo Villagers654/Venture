@@ -34,6 +34,7 @@ add_custom_command(
 add_library(venture_platform_loader SHARED
   game_log.cpp
   platform/loader.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/java/natives/horizon_bridge.cpp
   platform/native_platform.cpp
   platform/microphone.cpp
   platform/memory.cpp
@@ -61,11 +62,23 @@ set_property(TARGET venture_platform_loader APPEND PROPERTY LINK_DEPENDS ${CMAKE
 # runtime's swapchain images (vrapi/swapchains.cpp).
 include(${PROJECT_SOURCE_DIR}/cmake/OpenXRSdk.cmake)
 set(rt ${PROJECT_SOURCE_DIR}/src/runtime)
+add_library(venture_vrintegration SHARED vrapi/integration.cpp ${rt}/hle/vrapi/integration.cpp)
+set_target_properties(venture_vrintegration PROPERTIES OUTPUT_NAME vrintegrationloader
+  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(venture_vrintegration PRIVATE ${rt} ${PROJECT_SOURCE_DIR}/src)
+target_link_options(venture_vrintegration PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL)
+if(VENTURE_TEST_XR_FALLBACKS)
+  target_compile_definitions(venture_vrintegration PRIVATE VENTURE_TEST_XR_FALLBACKS)
+  target_link_libraries(venture_vrintegration PRIVATE log)
+endif()
+
 add_library(venture_vrapi SHARED
   game_log.cpp
   vrapi/exports.cpp
   vrapi/host.cpp
   vrapi/host_xr.cpp
+  vrapi/remote_input.cpp
+  ${rt}/hle/vrapi/remote_emulation.cpp
   vrapi/runtime.cpp
   vrapi/swapchains.cpp
   vrapi/vulkan.cpp
@@ -85,12 +98,32 @@ if(ANDROID_ABI STREQUAL "armeabi-v7a")
   target_sources(venture_vrapi PRIVATE vrapi/exports_ilp32.cpp)
 endif()
 set_target_properties(venture_vrapi PROPERTIES OUTPUT_NAME vrapi)
+if(VENTURE_TEST_XR_FALLBACKS)
+  target_compile_definitions(venture_vrapi PRIVATE VENTURE_TEST_XR_FALLBACKS)
+  # Enumeration happens before the implicit layer gets an instance. Hide
+  # vendor extensions at both loader entry points, including dynamic lookup.
+  target_compile_definitions(openxr_loader PRIVATE
+    xrEnumerateInstanceExtensionProperties=ventureUnfilteredExtensions
+    xrGetInstanceProcAddr=ventureUnfilteredProcAddr)
+  target_sources(openxr_loader PRIVATE ${PROJECT_SOURCE_DIR}/tests/android/portable_loader.cpp)
+  option(VENTURE_TEST_FIXED_POSE "Use the in-process test runtime on Android" OFF)
+  if(VENTURE_TEST_FIXED_POSE)
+    include(${PROJECT_SOURCE_DIR}/tests/android/fixed_pose.cmake)
+  endif()
+endif()
 target_include_directories(venture_vrapi PRIVATE ${PROJECT_SOURCE_DIR}/src ${rt})
 target_link_libraries(venture_vrapi PRIVATE venture_common openxr_loader OpenXR::headers GLESv3 EGL log ${CMAKE_DL_LIBS})
-# Only VrApi's functions are exported (vrapi/exports.map).
-target_link_options(venture_vrapi PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,--error-limit=0
-  -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vrapi/exports.map)
-set_property(TARGET venture_vrapi APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vrapi/exports.map)
+include(${CMAKE_CURRENT_SOURCE_DIR}/vrapi/LegacyAbi.cmake)
+target_link_options(venture_vrapi PRIVATE -Wl,--no-undefined -Wl,--error-limit=0
+  -Wl,--version-script=${venture_vrapi_map})
+set_property(TARGET venture_vrapi APPEND PROPERTY LINK_DEPENDS ${venture_vrapi_map})
+
+if(VENTURE_TEST_FIXED_POSE)
+  target_compile_definitions(venture_platform_loader PRIVATE VENTURE_TEST_FIXED_POSE)
+  add_library(venture_xr_audit SHARED ${PROJECT_SOURCE_DIR}/tests/android/xr_audit.cpp)
+  target_link_libraries(venture_xr_audit PRIVATE log ${CMAKE_DL_LIBS})
+  set_target_properties(venture_xr_audit PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+endif()
 
 # The Platform loader under a renamed copy's name (platform/alias.c): the
 # adapter patches the placeholder soname to that name.
@@ -115,8 +148,9 @@ set_property(TARGET venture_openxr_loader APPEND PROPERTY LINK_DEPENDS ${CMAKE_C
 # a NativeActivity library and stand-ins for Meta's libvrapi.so and
 # libovrplatformloader.so, in test_game/lib, apart from Venture's own.
 set(venture_test_game ${PROJECT_SOURCE_DIR}/tests/android/test_game)
-add_library(venture_test_game SHARED EXCLUDE_FROM_ALL ${venture_test_game}/game.c)
-target_link_libraries(venture_test_game PRIVATE android log)
+add_library(venture_test_game SHARED EXCLUDE_FROM_ALL ${venture_test_game}/game.c ${venture_test_game}/frames.cpp)
+target_compile_options(venture_test_game PRIVATE -iquote ${PROJECT_SOURCE_DIR}/src/runtime)
+target_link_libraries(venture_test_game PRIVATE android log EGL GLESv3)
 set_target_properties(venture_test_game PROPERTIES OUTPUT_NAME testgame)
 foreach(name vrapi ovrplatformloader)
   add_library(venture_test_game_${name} SHARED EXCLUDE_FROM_ALL ${venture_test_game}/stub.c)

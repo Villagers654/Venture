@@ -86,7 +86,13 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
     edit.bytes[lib + name] = named_alias(alias, name);
   };
   for (const auto& r : plan.replace) switch (r.with) {
-      case native_host::Supply::vrapi: edit.files[lib + r.library] = file(ours + "libvrapi.so"); break;
+      case native_host::Supply::vrintegration:
+        edit.files[lib + r.library] = file(ours + "libvrintegrationloader.so");
+        break;
+      case native_host::Supply::vrapi:
+        edit.files[lib + r.library] = file(ours + "libvrapi.so");
+        if (!a64) edit.files[lib + "libventure_legacy_abi.so"] = file(ours + "libventure_legacy_abi.so");
+        break;
       // The app's own copy, which its headset check loads too.
       case native_host::Supply::openxr_loader: edit.files[lib + r.library] = file(openxr_loader); break;
       // Meta's loader becomes Venture's; any other platform library becomes an
@@ -104,6 +110,28 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
         bytes("assets/quest_layer/venture_quest_layer.json");
   }
 
+  // Unity's built-in Gear VR provider looks up the package supplying its
+  // runtime before calling vrapi_Initialize. Point only the complete C string
+  // in this ABI's Unity player at the installed provider. Leave unrelated
+  // Android component names, embedded text and all offsets alone.
+  if (plan.supplies_vrapi()) {
+    if (const auto* entry = source.find(lib + "libunity.so")) {
+      constexpr std::string_view old = "com.oculus.systemactivities";
+      constexpr auto provider = native_host::kVenturePackage;
+      static_assert(provider.size() <= old.size());
+      auto data = source.read(*entry, 512ull << 20);
+      const std::string_view bytes(reinterpret_cast<const char*>(data.data()), data.size());
+      bool changed = false;
+      for (auto at = bytes.find(old); at != bytes.npos; at = bytes.find(old, at + old.size())) {
+        if ((at && bytes[at - 1]) || at + old.size() >= bytes.size() || bytes[at + old.size()]) continue;
+        std::copy(provider.begin(), provider.end(), data.data() + at);
+        std::fill(data.data() + at + provider.size(), data.data() + at + old.size(), std::uint8_t{});
+        changed = true;
+      }
+      if (changed) edit.bytes[entry->name] = std::move(data);
+    }
+  }
+
   // Java: Venture's classes for the Platform broker, and each Meta OS class
   // the game does not define itself.
   std::vector<std::string> names;
@@ -118,7 +146,7 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
     names.push_back(name);
     edit.bytes[name] = std::move(data);
   };
-  if (plan.platform_broker) add_dex(bytes(assets + "classes.dex"));
+  if (plan.platform_broker || plan.supplies_xr_loader()) add_dex(bytes(assets + "classes.dex"));
   if (plan.meta_java)
     for (const auto& entry : venture.entries()) {
       if (!entry.name.starts_with(assets + "meta/") || !entry.name.ends_with(".dex")) continue;

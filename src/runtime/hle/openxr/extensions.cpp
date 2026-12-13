@@ -4,6 +4,8 @@
 #include "hle/openxr/passthrough.h"
 #include "xr/clock.h"
 #include "xr/display_override.h"
+#include "xr/performance_metrics.h"
+#include "xr/layer_resolution.h"
 #include "xr/queue.h"
 #include "gfx/gpu_device.h"
 #include <algorithm>
@@ -83,65 +85,19 @@ XrResult xrGetRecommendedLayerResolutionMETA(XrSession handle,
   result = validate_chain(&header, false);
   if (XR_SUCCEEDED(result)) result = validate_chain(layer->next, false, layer->type, true);
   if (XR_FAILED(result)) return result;
-  std::vector<XrSwapchain> images;
-  float aspect = 0;
-  switch (layer->type) {
-    case XR_TYPE_COMPOSITION_LAYER_PROJECTION: {
-      const auto* projection = reinterpret_cast<const XrCompositionLayerProjection*>(layer);
-      if (projection->viewCount != 2 || !projection->views) return XR_ERROR_VALIDATION_FAILURE;
-      for (std::uint32_t i = 0; i < projection->viewCount; ++i) {
-        if (projection->views[i].type != XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW)
-          return XR_ERROR_VALIDATION_FAILURE;
-        images.push_back(projection->views[i].subImage.swapchain);
-      }
-      break;
-    }
-    case XR_TYPE_COMPOSITION_LAYER_QUAD: {
-      const auto* quad = reinterpret_cast<const XrCompositionLayerQuad*>(layer);
-      if (!(quad->size.width > 0) || !(quad->size.height > 0) ||
-          !std::isfinite(quad->size.width) || !std::isfinite(quad->size.height))
-        return XR_ERROR_VALIDATION_FAILURE;
-      aspect = quad->size.width / quad->size.height;
-      if (!(aspect > 0) || !std::isfinite(aspect)) return XR_ERROR_VALIDATION_FAILURE;
-      images.push_back(quad->subImage.swapchain);
-      break;
-    }
-    case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR: {
-      const auto* cylinder = reinterpret_cast<const XrCompositionLayerCylinderKHR*>(layer);
-      aspect = cylinder->aspectRatio;
-      if (!(aspect > 0) || !std::isfinite(aspect)) return XR_ERROR_VALIDATION_FAILURE;
-      images.push_back(cylinder->subImage.swapchain);
-      break;
-    }
-    case XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR:
-      images.push_back(reinterpret_cast<const XrCompositionLayerEquirectKHR*>(layer)->subImage.swapchain);
-      aspect = 2;
-      break;
-    case XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR: {
-      const auto* sphere = reinterpret_cast<const XrCompositionLayerEquirect2KHR*>(layer);
-      aspect = sphere->centralHorizontalAngle / (sphere->upperVerticalAngle - sphere->lowerVerticalAngle);
-      if (!(aspect > 0) || !std::isfinite(aspect)) return XR_ERROR_VALIDATION_FAILURE;
-      images.push_back(sphere->subImage.swapchain);
-      break;
-    }
-    case XR_TYPE_COMPOSITION_LAYER_CUBE_KHR:
-      images.push_back(reinterpret_cast<const XrCompositionLayerCubeKHR*>(layer)->swapchain);
-      aspect = 1;
-      break;
-    default:
-      out->isValid = XR_FALSE;
-      out->recommendedImageDimensions = {0, 0};
-      return XR_SUCCESS;
+  xr::LayerResolution query;
+  result = query.inspect(layer);
+  if (XR_FAILED(result)) return result;
+  if (!query.count) {
+    query.recommend({}, out);
+    return XR_SUCCESS;
   }
-  bool unbounded = false;
-  std::uint32_t limit_width = UINT32_MAX, limit_height = UINT32_MAX;
-  for (auto image : images) {
-    if (!image) { unbounded = true; continue; }
+  for (auto image : query.swapchains()) {
+    if (!image) { query.unbounded = true; continue; }
     auto found = state().swapchains.find(image);
     if (found == state().swapchains.end() || state().objects.at({"XrSwapchain", key(image)}).parent != key(handle))
       return invalid(HandleField::swapchain, false, int(layer->type));
-    limit_width = std::min(limit_width, found->second.info.width);
-    limit_height = std::min(limit_height, found->second.info.height);
+    query.constrain(found->second.info.width, found->second.info.height);
   }
   // XR_META_recommended_layer_resolution permits a fixed quality recommendation.
   // Use the real runtime's stereo render target as the pixel budget, preserving
@@ -180,26 +136,7 @@ XrResult xrGetRecommendedLayerResolutionMETA(XrSession handle,
     fresh.max_height = properties.graphicsProperties.maxSwapchainImageHeight;
     budget = fresh;
   }
-  std::uint32_t width = budget.width, height = budget.height;
-  // A zero maximum is no limit (the Oculus PC runtime reports 0x0).
-  if (unbounded && budget.max_width && budget.max_height) {
-    limit_width = budget.max_width;
-    limit_height = budget.max_height;
-  }
-  if (aspect) {
-    // Keep the runtime's pixel budget rather than inventing per-title sizes.
-    const double pixels = double(width) * height;
-    const auto desired_width = std::sqrt(pixels * aspect);
-    const auto desired_height = std::sqrt(pixels / aspect);
-    const auto scale = std::min({1.0, limit_width / desired_width, limit_height / desired_height});
-    width = std::uint32_t(std::floor(desired_width * scale));
-    height = std::uint32_t(std::floor(desired_height * scale));
-  }
-  width = std::min(width, limit_width);
-  height = std::min(height, limit_height);
-  out->isValid = width && height ? XR_TRUE : XR_FALSE;
-  out->recommendedImageDimensions = out->isValid ? XrExtent2Di{std::int32_t(width), std::int32_t(height)}
-                                                : XrExtent2Di{0, 0};
+  query.recommend({budget.width, budget.height, budget.max_width, budget.max_height}, out);
   if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION && out->isValid)
     session_timeline::recommended_size(out->recommendedImageDimensions.width, out->recommendedImageDimensions.height);
   return XR_SUCCESS;
@@ -382,10 +319,7 @@ XrResult xrPerfSettingsSetPerformanceLevelEXT(XrSession session, XrPerfSettingsD
     return XR_ERROR_FUNCTION_UNSUPPORTED;
   if (!valid_handle(session, "XrSession"))
     return XR_ERROR_HANDLE_INVALID;
-  if ((domain != XR_PERF_SETTINGS_DOMAIN_CPU_EXT && domain != XR_PERF_SETTINGS_DOMAIN_GPU_EXT) ||
-      (level != XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT && level != XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT &&
-       level != XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT && level != XR_PERF_SETTINGS_LEVEL_BOOST_EXT))
-    return XR_ERROR_VALIDATION_FAILURE;
+  if (!venture::xr::valid_performance_hint(domain, level)) return XR_ERROR_VALIDATION_FAILURE;
   if (!host_xr().enabled_extensions.contains("XR_EXT_performance_settings"))
     return XR_SUCCESS;
   return host_call<PFN_xrPerfSettingsSetPerformanceLevelEXT, "xrPerfSettingsSetPerformanceLevelEXT">(session, domain, level);
@@ -395,13 +329,7 @@ XrResult xrPerfSettingsSetPerformanceLevelEXT(XrSession session, XrPerfSettingsD
 // enabled state per session, and counters that hold no valid value (an empty
 // counterFlags, which the extension allows).
 namespace {
-constexpr const char* kPerformanceCounters[] = {
-    "/perfmetrics_meta/app/cpu_frametime",           "/perfmetrics_meta/app/gpu_frametime",
-    "/perfmetrics_meta/app/motion_to_photon_latency", "/perfmetrics_meta/compositor/cpu_frametime",
-    "/perfmetrics_meta/compositor/gpu_frametime",    "/perfmetrics_meta/compositor/dropped_frame_count",
-    "/perfmetrics_meta/compositor/spacewarp_mode",   "/perfmetrics_meta/device/cpu_utilization_average",
-    "/perfmetrics_meta/device/cpu_utilization_worst", "/perfmetrics_meta/device/gpu_utilization",
-};
+using venture::xr::kPerformanceCounters;
 bool host_performance_metrics() { return host_xr().enabled_extensions.contains("XR_META_performance_metrics"); }
 }  // namespace
 XrResult xrEnumeratePerformanceMetricsCounterPathsMETA(XrInstance instance, std::uint32_t capacity,
@@ -463,10 +391,7 @@ XrResult xrQueryPerformanceMetricsCounterMETA(XrSession session, XrPath path, Xr
       known = true;
   }
   if (!known) return XR_ERROR_PATH_UNSUPPORTED;
-  counter->counterFlags = 0;
-  counter->counterUnit = XR_PERFORMANCE_METRICS_COUNTER_UNIT_GENERIC_META;
-  counter->uintValue = 0;
-  counter->floatValue = 0;
+  venture::xr::unavailable_counter(*counter);
   return XR_SUCCESS;
 }
 XrResult xrUpdateSwapchainFB(XrSwapchain handle, const XrSwapchainStateBaseHeaderFB *header) {

@@ -6,6 +6,7 @@
 
 #include "common/android/manifest.h"
 #include "common/http/client.h"
+#include "common/library/import.h"
 #include "common/library/mods.h"
 #include "common/log.h"
 #include "common/saves_migration.h"
@@ -196,7 +197,7 @@ bool Core::add_mod_file(const fs::path &file, std::string_view shown_id) {
                                                : tr("Choose which expansion file to replace on the game's Mods tab."));
       name = names.front();
     }
-    replace_obb(shown->id(), name, file);
+    replace_game_file(shown->id(), name, file);
     return true;
   }
   const auto folder = mods_folder(*shown);
@@ -271,28 +272,35 @@ void Core::remove_folder_mod(std::string_view app_id, const std::string &name) {
   ++mods_generation_;
 }
 
-void Core::replace_obb(std::string_view app_id, const std::string &name, const fs::path &file) {
-  const auto *install = installed(app_id, false);
+void Core::replace_game_file(std::string_view app_id, const std::string &name, const fs::path &file) {
+  const auto *install = installed(app_id, name.empty());
   if (!install) throw std::runtime_error(tr("Install this game first."));
   if (auto r = running_.find(std::string(app_id)); r != running_.end() && !r->second.exit)
-    throw std::runtime_error(tr("Close the game before replacing its expansion file."));
+    throw std::runtime_error(name.empty() ? tr("Close the game before replacing its APK.")
+                                          : tr("Close the game before replacing its expansion file."));
   const auto directory = install->directory;
   const auto package = install->plan.package;
   auto lock = save_lock(data_, package);
   mods_busy_.insert(package);
-  notice_ = trf("Replacing {0}\xE2\x80\xA6", name);
+  notice_ = name.empty() ? tr("Replacing the game's APK…") : trf("Replacing {0}\xE2\x80\xA6", name);
   import_worker_->submit([this, directory, package, name, file, lock](std::stop_token) -> Worker::Completion {
     std::string problem;
+    bool changed = true;
     try {
-      mods::replace_obb(directory, name, file);
+      const auto source = import::open_document(file);
+      if (!source) throw std::runtime_error(tr("Could not open the selected file."));
+      if (name.empty()) changed = mods::replace_apk(directory, *source);
+      else mods::replace_obb(directory, name, *source);
     } catch (...) {
       problem = exception_text();
     }
-    return [this, package, name, problem] {
+    return [this, package, name, problem, changed] {
       mods_busy_.erase(package);
       ++mods_generation_;
       rescan();
       if (!problem.empty()) error(problem);
+      else if (!changed) notice_ = tr("This APK is already installed.");
+      else if (name.empty()) notice_ = tr("APK replaced. Press Play to install the updated game.");
       else notice_ = trf("Replaced {0}. Restore downloads the store's file again.", name);
     };
   });

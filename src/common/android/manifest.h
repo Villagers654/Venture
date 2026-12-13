@@ -26,6 +26,7 @@ struct Manifest {
   std::vector<LaunchFilter> launch_filters;
   // <application> meta-data com.samsung.android.vr.application.mode is vr_only.
   bool vr_only = false;
+  bool horizon_platform = false;  // OS-supplied Horizon Platform Java client requested
   std::vector<std::string> native_libraries;  // <uses-native-library> names: system libraries the app asks for
 };
 // AOSP ResourceTypes.h binary XML; throws for malformed input or a manifest

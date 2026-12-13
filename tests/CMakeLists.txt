@@ -278,6 +278,10 @@ endif()
 add_test(NAME i18n_catalogs COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/i18n_check.py")
 # The Android APK's packaging helpers and device-free APK checks (tools/android).
 add_test(NAME android_apk COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/android_apk_test.py")
+# Only an explicitly selected physical headset may receive the test games.
+add_test(NAME android_headset COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/android/headset_play_test.py"
+  --hardware --host-build-dir "${CMAKE_BINARY_DIR}")
+set_tests_properties(android_headset PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" SKIP_RETURN_CODE 77)
 # The Linux Flatpak's Steam and SteamVR permissions and its entry point (tools/packaging/linux).
 add_test(NAME flatpak_wrapper COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/flatpak_wrapper_test.py")
 foreach(abi IN ITEMS a64 a32)
@@ -1043,6 +1047,16 @@ add_executable(venture_xr_tests test_main.cpp  runtime/xr_test.cpp runtime/xr_vr
     "--test-case=XR shared Vulkan device enables the runtime's legacy enable requirements")
   set_tests_properties(xr_vulkan_legacy_requirements PROPERTIES ENVIRONMENT
     "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/xr-legacy-requirements-data;VENTURE_MOCK_VULKAN_INSTANCE_EXTENSIONS=VK_KHR_external_fence_capabilities VK_KHR_external_semaphore_capabilities VK_KHR_external_memory_capabilities VK_VENTURE_absent_instance;VENTURE_MOCK_VULKAN_DEVICE_EXTENSIONS=VK_KHR_external_fence VK_KHR_external_fence_win32 VK_KHR_external_fence_fd VK_KHR_external_semaphore_win32 VK_KHR_win32_keyed_mutex VK_KHR_external_memory_win32 VK_VENTURE_absent_device")
+  add_test(NAME xr_vulkan_device_refused COMMAND venture_xr_tests
+    "--test-case=XR shared Vulkan device enables the runtime's legacy enable requirements")
+  set_tests_properties(xr_vulkan_device_refused PROPERTIES ENVIRONMENT
+    "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/xr-device-refused-data;VENTURE_MOCK_REFUSE_SHARED_DEVICE=1;VENTURE_MOCK_VULKAN_INSTANCE_EXTENSIONS=VK_KHR_external_memory_capabilities;VENTURE_MOCK_VULKAN_DEVICE_EXTENSIONS=VK_KHR_external_memory")
+  foreach(refusal runtime driver)
+    add_test(NAME xr_vulkan_device_refused_${refusal} COMMAND venture_xr_tests
+      "--test-case=XR shared Vulkan device enables the runtime's legacy enable requirements")
+    set_tests_properties(xr_vulkan_device_refused_${refusal} PROPERTIES ENVIRONMENT
+      "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/xr-device-refused-${refusal}-data;VENTURE_MOCK_REFUSE_SHARED_DEVICE=${refusal};VENTURE_VK_QUEUE_PRIORITY=high;VENTURE_MOCK_VULKAN_INSTANCE_EXTENSIONS=VK_KHR_external_memory_capabilities;VENTURE_MOCK_VULKAN_DEVICE_EXTENSIONS=VK_KHR_external_memory")
+  endforeach()
   # A runtime that leaves untracked velocities undefined (NaN): the guest must see zeros.
   add_test(NAME xr_no_velocity COMMAND venture_xr_tests
     "--test-case=XR guest lifecycle and real Vulkan swapchain through mock loader")
@@ -1186,8 +1200,20 @@ if(TARGET venture_quest_layer AND TARGET venture_mock_openxr_runtime)
     set_tests_properties(quest_layer_${headset} PROPERTIES TIMEOUT 120 ENVIRONMENT
       "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;XR_API_LAYER_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit;VENTURE_MOCK_HEADSET=${headset};VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-${headset}-data;VENTURE_QUEST_LAYER_LOG=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-${headset}-data/questlayer.log")
   endforeach()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/quest-layer-pico-input.json"
+    [=[{"profile":"/interaction_profiles/bytedance/pico4_controller","events":[]}]=])
+  set_property(TEST quest_layer_pico APPEND PROPERTY ENVIRONMENT
+    "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-pico-input.json")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/quest-layer-generic-input.json"
+    [=[{"profile":"/interaction_profiles/khr/generic_controller","events":[]}]=])
+  set_property(TEST quest_layer_android-xr APPEND PROPERTY ENVIRONMENT
+    "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-generic-input.json")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/quest-layer-simple-input.json"
+    [=[{"profile":"/interaction_profiles/khr/simple_controller","events":[]}]=])
+  set_property(TEST quest_layer_openxr-1.0 APPEND PROPERTY ENVIRONMENT
+    "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-simple-input.json")
   # A 1.0 runtime without XR_EXT_local_floor: LOCAL_FLOOR comes from STAGE.
   add_test(NAME quest_layer_openxr-1.0_no_local_floor COMMAND venture_quest_layer_tests)
   set_tests_properties(quest_layer_openxr-1.0_no_local_floor PROPERTIES TIMEOUT 120 ENVIRONMENT
-    "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;XR_API_LAYER_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit;VENTURE_MOCK_HEADSET=openxr-1.0;VENTURE_MOCK_NO_EXTENSIONS=XR_EXT_local_floor;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-no-floor-data;VENTURE_QUEST_LAYER_LOG=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-no-floor-data/questlayer.log")
+    "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-simple-input.json;XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;XR_API_LAYER_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit;VENTURE_MOCK_HEADSET=openxr-1.0;VENTURE_MOCK_NO_EXTENSIONS=XR_EXT_local_floor;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-no-floor-data;VENTURE_QUEST_LAYER_LOG=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-no-floor-data/questlayer.log")
 endif()

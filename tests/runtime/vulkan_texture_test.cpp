@@ -1085,6 +1085,7 @@ struct HostHooks {
   static inline PFN_vkDestroyDescriptorPool destroy_pool{};
   static inline PFN_vkCmdPushConstants push_constants{};
   static inline int pools_until_failure = -1;
+  static inline bool hide_push_descriptors = false;
   static inline std::vector<VkDescriptorPool> created, destroyed;
   static inline PFN_vkGetPhysicalDeviceMemoryProperties memory_properties{};
   static inline PFN_vkGetBufferMemoryRequirements buffer_requirements{};
@@ -1198,6 +1199,7 @@ struct HostHooks {
     auto real = gdpa(d, name);
     std::string_view n = name;
     if (!real) return real;
+    if (hide_push_descriptors && n == "vkCmdPushDescriptorSetKHR") return nullptr;
     if (n == "vkDestroyImage") return hook(real, destroy_image, on_destroy_image);
     if (n == "vkCreateDescriptorPool") return hook(real, create_pool, on_create_pool);
     if (n == "vkDestroyDescriptorPool") return hook(real, destroy_pool, on_destroy_pool);
@@ -1221,7 +1223,10 @@ struct HostHooks {
     gipa = device.get_instance_proc_addr;
     device.get_instance_proc_addr = instance_proc;
   }
-  ~HostHooks() { gfx::gpu_device().get_instance_proc_addr = gipa; }
+  ~HostHooks() {
+    gfx::gpu_device().get_instance_proc_addr = gipa;
+    hide_push_descriptors = false;
+  }
 };
 }  // namespace
 
@@ -1808,10 +1813,18 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
     Force() { vulkan::force_texture_emulation(true); vulkan::force_texture_compression(1); }
     ~Force() { vulkan::force_texture_compression(-1); vulkan::force_texture_emulation(false); }
   } force;
+  HostHooks hooks;
+  bool bc7 = true;
+  SUBCASE("MonkRot launch uploads without BC7 (#235)") { bc7 = false; }
+  SUBCASE("RUMBLE launch uploads with BC7") { bc7 = true; }
+  SUBCASE("Driver without push descriptors") { HostHooks::hide_push_descriptors = true; }
+  vulkan::force_texture_compression(bc7 ? 1 : 0);
   test::VulkanDevice gpu;
+  const auto push_descriptors = vulkan::raw_device_proc(gpu.device, "vkCmdPushDescriptorSetKHR");
+  if (HostHooks::hide_push_descriptors) CHECK_FALSE(push_descriptors);
   VkPhysicalDeviceFeatures features{};
   test::vk_call("vkGetPhysicalDeviceFeatures", gpu.physical, &features);
-  if (!features.textureCompressionBC) {
+  if (bc7 && !features.textureCompressionBC) {
     MESSAGE("host has no BC textures");
     return;
   }
@@ -1909,6 +1922,7 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
   std::mt19937 random(9060);
   for (VkDeviceSize i = 0; i < upload_bytes / 4; ++i) static_cast<std::uint32_t*>(upload.mapped)[i] = random();
 
+  const auto pools = HostHooks::created.size();
   const auto before = recorded_texture_passes();
   std::uint64_t uploaded = 0;
   gpu.begin();
@@ -1950,7 +1964,12 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
   const auto recorded = recorded_texture_passes();
   CHECK(uploaded >= 1536);
   CHECK(recorded.decodes - before.decodes == uploaded);
-  CHECK(recorded.encodes - before.encodes == uploaded);  // every texture is stored as BC7
+  CHECK(recorded.encodes - before.encodes == (bc7 ? uploaded : 0));
+  const auto passes = bc7 ? 2 * uploaded : uploaded;
+  if (push_descriptors)
+    CHECK(HostHooks::created.size() == pools);
+  else
+    CHECK(HostHooks::created.size() == pools + passes);
   // The census tells passes that reached the driver from passes only recorded.
   CHECK(recorded.submitted == before.submitted);
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1958,7 +1977,7 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
   submit.pCommandBuffers = &gpu.command;
   REQUIRE(test::vk_call("vkQueueSubmit", gpu.queue, 1u, &submit, VkFence{}) == VK_SUCCESS);
   REQUIRE(test::vk_call("vkQueueWaitIdle", gpu.queue) == VK_SUCCESS);
-  CHECK(recorded_texture_passes().submitted - before.submitted == 2 * uploaded);
+  CHECK(recorded_texture_passes().submitted - before.submitted == passes);
   const auto* got = static_cast<const std::uint32_t*>(totals.mapped);
   for (int i = 0; i < 4; ++i) {
     CAPTURE(i);

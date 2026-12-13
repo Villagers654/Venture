@@ -10,8 +10,19 @@ include(${PROJECT_SOURCE_DIR}/cmake/OpenXRSdk.cmake)
 # instance_extensions the loader checks an application's request against.
 set(VENTURE_QUEST_LAYER_EXTENSIONS
   XR_KHR_android_thread_settings:6
+  XR_EXT_performance_settings:4
+  XR_META_performance_metrics:2
+  XR_META_recommended_layer_resolution:1
+  XR_META_boundary_visibility:1
+  XR_FB_touch_controller_pro:1
+  XR_META_touch_controller_plus:1
   XR_FB_display_refresh_rate:1
   XR_FB_color_space:3
+  XR_FB_swapchain_update_state:3
+  XR_FB_foveation:1
+  XR_FB_foveation_configuration:1
+  XR_META_headset_id:2
+  XR_META_spatial_entity_discovery:1
   XR_KHR_locate_spaces:1)
 set(venture_quest_layer_name XR_APILAYER_VENTURE_quest_compat)
 
@@ -30,19 +41,30 @@ endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/quest_layer/extensions.inc"
   CONTENT "// Generated from VENTURE_QUEST_LAYER_EXTENSIONS (src/quest_layer/CMakeLists.txt).\n${venture_quest_layer_code}")
 
-add_library(venture_quest_layer_core STATIC layer.cpp records.cpp frame_timing.cpp)
+add_library(venture_quest_layer_core STATIC layer.cpp records.cpp frame_timing.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/core/device_identity.cpp)
+target_include_directories(venture_quest_layer_core PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
 target_include_directories(venture_quest_layer_core PUBLIC ${PROJECT_SOURCE_DIR}/src
   PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_definitions(venture_quest_layer_core PUBLIC
   VENTURE_QUEST_LAYER_NAME="${venture_quest_layer_name}")
-target_link_libraries(venture_quest_layer_core PUBLIC OpenXR::headers)
+target_link_libraries(venture_quest_layer_core PUBLIC OpenXR::headers PRIVATE venture_common)
 # The records (records.cpp) name the Vulkan functions' types where the headers
 # are there; on Android the NDK has them, with EGL's.
 if(TARGET Vulkan::Headers)
   target_link_libraries(venture_quest_layer_core PRIVATE Vulkan::Headers)
 endif()
 if(ANDROID)
-  target_link_libraries(venture_quest_layer_core PUBLIC log)
+  target_sources(venture_quest_layer_core PRIVATE android_overlay.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime/xr/stats_panel.cpp)
+  target_link_libraries(venture_quest_layer_core PUBLIC log EGL GLESv3 vulkan)
+  option(VENTURE_TEST_XR_FALLBACKS "Exercise Android OpenXR fallbacks on capable hardware (test builds only)" OFF)
+  if(VENTURE_TEST_XR_FALLBACKS)
+    target_compile_definitions(venture_quest_layer_core PRIVATE VENTURE_TEST_XR_FALLBACKS)
+    if(VENTURE_TEST_FIXED_POSE)
+      target_compile_definitions(venture_quest_layer_core PRIVATE VENTURE_TEST_FIXED_POSE)
+    endif()
+  endif()
 endif()
 
 add_library(venture_quest_layer SHARED export.cpp)

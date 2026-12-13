@@ -15,6 +15,7 @@
 #include "common/file_ops.h"
 #include "cpu/native_entry.h"
 #include "hle/ovrplatform/abi.h"
+#include "hle/ovrplatform/horizon.h"
 
 namespace fs = std::filesystem;
 using namespace venture;
@@ -85,6 +86,25 @@ TEST_CASE("the Android Platform loader serves the PC handlers with the broker's 
   CHECK(call(platform, 0, 77) == 0);
   CHECK(call(platform, kNames.size(), 77) == 0);
   CHECK(configured == 1);
+}
+
+TEST_CASE("the Android Horizon client shares the native SDK session and enforces the broker identity") {
+  for (bool refuse : {false, true}) {
+    FakeBroker broker;
+    broker.refuse = refuse;
+    int configured = 0;
+    NativePlatform platform(kNames, [&] {
+      ++configured;
+      return NativePlatformConfig{[&](const Json& request) { return broker(request); }, nullptr, {}};
+    });
+    CHECK(configured == 0);
+    Horizon client(platform.ensure_session());
+    CHECK(&platform.ensure_session() == platform.session());
+    CHECK(client.setup("999999") != InitResult::success);
+    CHECK((client.setup(kAppId) == InitResult::success) == !refuse);
+    CHECK(call(platform, 2) == (refuse ? 0 : 1));
+    CHECK(configured == 1);
+  }
 }
 
 TEST_CASE("a game the Venture app refuses gets a platform that fails to initialize") {

@@ -67,9 +67,17 @@ void refresh_profiles() {
       log::warn("vrapi", "Controller spaces not remade for {}", input.profile_names[hand]);
   }
 }
+void destroy_hand_trackers() {
+  for (auto &tracker : state().input.trackers) {
+    if (!tracker) continue;
+    host_call<PFN_xrDestroyHandTrackerEXT, "xrDestroyHandTrackerEXT">(tracker);
+    tracker = {};
+  }
+}
 } // namespace
 XrResult initialize_input() {
   auto &input = state().input;
+  input.hands_required = host::hand_tracking_required();
   venture::xr::set_gear_vr_controls(gear_vr_era());
   auto instance = host_xr().instance;
   XrActionSetCreateInfo sci{XR_TYPE_ACTION_SET_CREATE_INFO};
@@ -150,6 +158,10 @@ XrResult initialize_input() {
   const XrActionSuggestedBinding declared_menu[]{{input.menu, menu_path}, {input.menu, stick_path}};
   // Every controller the host defines, each under the player's controls.
   for (const auto& profile : venture::xr::touch_targets()) {
+#ifdef VENTURE_TEST_XR_FALLBACKS
+    if (profile != "/interaction_profiles/khr/simple_controller" &&
+        !profile.starts_with("/interaction_profiles/bytedance/")) continue;
+#endif
     std::vector<XrActionSuggestedBinding> bindings;
     for (auto &spec : specs)
       for (int hand = 0; hand < 2; ++hand) {
@@ -210,8 +222,9 @@ XrResult initialize_input() {
           ci.next = &source;
         ci.hand = hand ? XR_HAND_RIGHT_EXT : XR_HAND_LEFT_EXT;
         ci.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
-        auto created = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(session().handle, &ci, &input.trackers[hand]);
-        if (created == XR_ERROR_FEATURE_UNSUPPORTED && ci.next && host::hand_tracking_required()) {
+        XrHandTrackerEXT tracker{};
+        auto created = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(session().handle, &ci, &tracker);
+        if (created == XR_ERROR_FEATURE_UNSUPPORTED && ci.next && input.hands_required) {
           // A hands-only app on a host without free hands (Monado: controller-conforming only):
           // the host's controller-derived skeleton is the only hand source there is.
           static constexpr XrHandTrackingDataSourceEXT any_hands[]{
@@ -219,18 +232,26 @@ XrResult initialize_input() {
           XrHandTrackingDataSourceInfoEXT conforming{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT, nullptr, 2,
                                                      const_cast<XrHandTrackingDataSourceEXT*>(any_hands)};
           ci.next = &conforming;
-          created = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(session().handle, &ci, &input.trackers[hand]);
+          created = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(session().handle, &ci, &tracker);
           ci.next = &source;
           if (XR_SUCCEEDED(created) && hand == 0)
             log::info("vrapi", "App requires hand tracking; host hands include controller-conforming skeletons");
         }
         if (XR_FAILED(created)) {
+          // A host may expose only one tracker. Keep both hands on
+          // the same input source when falling back to controllers.
+          destroy_hand_trackers();
           failure("hand tracker", created);
           break;
         }
+        input.trackers[hand] = tracker;
       }
       input.hands_supported = input.trackers[0] && input.trackers[1];
     }
+  }
+  if (!input.hands_supported && input.hands_required) {
+    input.hands_supported = true;
+    log::info("vrapi", "Hand tracking required. Using the controllers for hand poses.");
   }
   return XR_SUCCESS;
 }
@@ -243,9 +264,7 @@ void destroy_input() {
   for (auto space : {i.grip[0], i.grip[1], i.aim[0], i.aim[1]})
     if (space)
       ::xrDestroySpace(space);
-  for (auto tracker : i.trackers)
-    if (tracker)
-      host_call<PFN_xrDestroyHandTrackerEXT, "xrDestroyHandTrackerEXT">(tracker);
+  destroy_hand_trackers();
   if (i.squeeze)
     venture::xr::forget_grip_action(i.squeeze);
   if (i.set) {
@@ -327,15 +346,30 @@ void follow_gear_hand() {
 XrResult joints(int hand, XrTime time, XrHandJointLocationsEXT &out) {
   if (!state().input.hands_supported)
     return XR_ERROR_FEATURE_UNSUPPORTED;
-  XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT, nullptr, state().app, time};
-  auto r = host_call<PFN_xrLocateHandJointsEXT, "xrLocateHandJointsEXT">(state().input.trackers[hand],
-                                                                         &li, &out);
-  if (XR_SUCCEEDED(r))
-    for (std::uint32_t i = 0; i < out.jointCount; ++i) {
-      venture::xr::sanitize(out.jointLocations[i].locationFlags, out.jointLocations[i].pose);
-      if (!std::isfinite(out.jointLocations[i].radius)) out.jointLocations[i].radius = 0;
+  auto &input = state().input;
+  if (input.trackers[hand]) {
+    XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT, nullptr, state().app, time};
+    auto result = host_call<PFN_xrLocateHandJointsEXT, "xrLocateHandJointsEXT">(input.trackers[hand], &li, &out);
+    if (XR_FAILED(result)) return result;
+    if (out.isActive) {
+      for (std::uint32_t i = 0; i < out.jointCount; ++i) {
+        venture::xr::sanitize(out.jointLocations[i].locationFlags, out.jointLocations[i].pose);
+        if (!std::isfinite(out.jointLocations[i].radius)) out.jointLocations[i].radius = 0;
+      }
+      return result;
     }
-  return r;
+    // A runtime can keep the tracker alive but suspend optical tracking
+    // while a controller is held. A hands-only app would lose all input.
+    if (!input.hands_required) return result;
+  }
+  out.isActive = XR_FALSE;
+  if (!active(hand)) return XR_SUCCESS;
+  XrSpaceLocation grip{XR_TYPE_SPACE_LOCATION};
+  auto result = ::xrLocateSpace(input.grip[hand], state().app, time, &grip);
+  if (XR_FAILED(result)) return result;
+  venture::xr::sanitize(grip.locationFlags, grip.pose);
+  venture::xr::controller_hand_joints(hand == 0, grip, axis(input.trigger, hand), axis(input.squeeze, hand), out);
+  return XR_SUCCESS;
 }
 XrQuaternionf hand_basis(bool left) {
   // OVR hand frames point along +/-X, whereas OpenXR fingers point along -Z.
@@ -392,7 +426,7 @@ std::int32_t vrapi_EnumerateInputDevices(Mobile *mobile, std::uint32_t index, In
                                   locations};
       hand_shown[hand] = venture::xr::hand_replaces_controller(
           XR_SUCCEEDED(joints(hand, time_from_seconds(0), loc)) && loc.isActive, sourced, active(hand),
-          host::hand_tracking_required());
+          state().input.hands_required);
       if (hand_shown[hand])
         hands.push_back({32, std::uint32_t(hand + 3)});
     }

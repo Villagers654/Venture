@@ -28,6 +28,22 @@ TEST_CASE("account keys reject reserved names and traversal") {
     CHECK_FALSE(meta::valid_account_key(key));
 }
 
+TEST_CASE("the vault checks the current platform's session file when reopening an account") {
+  Directory d;
+  meta::AccountVault vault(d.root);
+  const auto key = vault.upsert(Session{"fixture", "777777", "Fixture", {}, "test"});
+  SecretStore slot(d.root, key);
+  CHECK(slot.present());
+  auto index = vault.reconcile();
+  REQUIRE(index.find(key));
+  CHECK_FALSE(index.find(key)->needs_reauth);
+  slot.clear();
+  CHECK_FALSE(slot.present());
+  index = vault.reconcile();
+  REQUIRE(index.find(key));
+  CHECK(index.find(key)->needs_reauth);
+}
+
 #ifdef _WIN32
 namespace {
 Session fixture(std::string id = "777777") {

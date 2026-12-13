@@ -258,8 +258,16 @@ std::string redirect(std::string_view from, const Response &r,
   if (i == r.headers.end())
     throw std::runtime_error("File redirect is missing its destination.");
   UrlHandle u(curl_url(), curl_url_cleanup);
-  if (curl_url_set(u.get(), CURLUPART_URL, std::string(from).c_str(), 0) ||
-      curl_url_set(u.get(), CURLUPART_URL, i->second.c_str(), 0))
+  // Android uses curl only for URL parsing. Its HTTPS transport lives in
+  // Java, so curl's compiled protocol list doesn't include HTTPS. As in
+  // parse_url(), resolve the URL first, then enforce the destination policy.
+#ifdef __ANDROID__
+  constexpr unsigned flags = CURLU_NON_SUPPORT_SCHEME;
+#else
+  constexpr unsigned flags = 0;
+#endif
+  if (curl_url_set(u.get(), CURLUPART_URL, std::string(from).c_str(), flags) ||
+      curl_url_set(u.get(), CURLUPART_URL, i->second.c_str(), flags))
     throw std::runtime_error("Invalid file redirect.");
   char *text = nullptr;
   curl_url_get(u.get(), CURLUPART_URL, &text, 0);
@@ -703,6 +711,9 @@ std::string delivery_range(std::string url, uint64_t offset, uint64_t length, st
       throw std::runtime_error(r.status == 200 ? "File server ignored the range request." : refusal(r.status));
     if (r.body.size() != length)
       throw std::runtime_error("File server sent part of the range.");
+    // A cache may return an equally long slice of a different part of
+    // the APK. Verify the offset before using these bytes as ZIP data.
+    check_range(r.status, offset, 0, r.headers["content-range"], length);
     return std::move(r.body);
   }
   throw std::runtime_error("Too many file redirects.");
@@ -780,6 +791,10 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     progress(expected, expected);
     return;
   }
+#ifdef __ANDROID__
+  unsigned reconnects = 0;
+  const auto original_url = url;
+#endif
   for (int redirects = 0; redirects < 8; ++redirects) {
     if (!allowed(url))
       throw std::runtime_error(outside);
@@ -837,15 +852,44 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
           }
         };
 #ifdef __ANDROID__
-    auto request = android_request(url, offset ? Fields{{"Range", "bytes=" + std::to_string(offset) + '-'}}
+    // A CDN can drop a long response repeatedly at the same byte. On
+    // resume request bounded ranges, retaining the normal Content-Range
+    // validation and accepting a full 200 only as a restart from zero.
+    const bool bounded = reconnects && offset && expected > offset && allowed == allowed_delivery;
+    const auto limit = bounded ? offset + std::min<uint64_t>(expected - offset, 4 * 1024 * 1024) : 0;
+    auto request = android_request(url, offset ? Fields{{"Range", "bytes=" + std::to_string(offset) + '-' +
+                                                       (bounded ? std::to_string(limit - 1) : "")}}
                                                : Fields{});
+    if (bounded) request.headers.emplace_back("Cache-Control", "no-cache");
     auto result = android::perform(request, stop, headers, &r, write, &sink);
     sink.out.close();
     if (result.status)
       r.status = result.status;
     if (!sink.error.empty())
       throw std::runtime_error(sink.error);
+    // Android may report a broken download as an unexpected end of stream.
+    // Resume only a known-size file, through the same range and host checks.
+    if (expected && !stop.stop_requested() && reconnects < 2 &&
+        (result.failure == android::Failure::network || result.failure == android::Failure::timeout) &&
+        (!sink.opened || !sink.out.fail())) {
+      const auto saved = fs::exists(part) ? fs::file_size(part) : 0;
+      if (saved < expected) {
+        offset = saved;
+        ++reconnects;
+        // Resolve a fresh delivery location instead of retrying a broken
+        // CDN response at the redirected URL.
+        url = original_url;
+        redirects = -1;
+        continue;
+      }
+    }
     check(result, stop);
+    if (bounded && r.status == 206 && sink.opened && !sink.out.fail() && sink.done == limit &&
+        limit < expected) {
+      offset = limit;
+      --redirects;
+      continue;
+    }
 #else
     auto h = handle(url, &stop);
     if (offset)

@@ -254,6 +254,8 @@ static_assert(quest_xr::find("XR_FB_scene")->version == XR_FB_scene_SPEC_VERSION
 static_assert(quest_xr::find("XR_FB_scene_capture")->version == XR_FB_scene_capture_SPEC_VERSION);
 static_assert(quest_xr::find("XR_FB_spatial_entity_container")->version ==
               XR_FB_spatial_entity_container_SPEC_VERSION);
+static_assert(quest_xr::find("XR_EXT_performance_settings")->version == XR_EXT_performance_settings_SPEC_VERSION);
+static_assert(quest_xr::find("XR_META_performance_metrics")->version == XR_META_performance_metrics_SPEC_VERSION);
 static_assert(quest_xr::find("XR_META_spatial_entity_discovery")->version ==
               XR_META_spatial_entity_discovery_SPEC_VERSION);
 static_assert(quest_xr::find("XR_META_spatial_entity_mesh")->version == XR_META_spatial_entity_mesh_SPEC_VERSION);
@@ -308,13 +310,6 @@ std::map<std::string, std::uint32_t> capabilities() {
   result.erase("XR_HTC_passthrough");
   if (process_config().isa() == GuestIsa::a32)
     result.erase("XR_FB_triangle_mesh");
-  // Hosts without performance hints accept and ignore them (extensions.cpp).
-  if (!result.contains("XR_EXT_performance_settings"))
-    result["XR_EXT_performance_settings"] = 4;
-  // Quest's runtime always has performance metrics; without the host's, Venture
-  // answers with counters that hold no value yet (extensions.cpp).
-  if (!result.contains("XR_META_performance_metrics"))
-    result["XR_META_performance_metrics"] = XR_META_performance_metrics_SPEC_VERSION;
   if (result.contains("XR_FB_swapchain_update_state")) {
     result["XR_FB_swapchain_update_state_vulkan"] = 1;
     result["XR_FB_swapchain_update_state_opengl_es"] = 1;

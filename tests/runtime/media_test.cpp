@@ -706,6 +706,20 @@ media::Input video_input(const char* path=VENTURE_VIDEO_FIXTURE) {
   }};
 }
 }
+TEST_CASE("AVC readback prefers hardware from HD through 4K") {
+  media::Track track;
+  track.mime="video/avc";
+  track.width=640;track.height=480;
+  CHECK_FALSE(media::Decoder::prefer_hardware_readback(track));
+  track.width=1280;track.height=720;
+  CHECK(media::Decoder::prefer_hardware_readback(track));
+  track.width=4096;track.height=2160;
+  CHECK(media::Decoder::prefer_hardware_readback(track));
+  track.mime="video/hevc";
+  CHECK_FALSE(media::Decoder::prefer_hardware_readback(track));
+  track.width=5760;track.height=2880;
+  CHECK(media::Decoder::prefer_hardware_readback(track));
+}
 TEST_CASE("video decoder preserves B-frame presentation times and converts padded YUV rows") {
   bool scale=false;
   SUBCASE("source dimensions"){scale=false;}

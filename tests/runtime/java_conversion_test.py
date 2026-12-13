@@ -237,6 +237,40 @@ public class Holder {
             self.assertTrue(report["translation_complete"], report["failures"])
             self.assertTrue(any(f.get("kind") == "java.lang.SecurityException" for f in report["failures"]))
 
+    def test_repackaged_handler_catches_package_private_exception(self):
+        with tempfile.TemporaryDirectory(prefix="java-catch-", dir=ROOT / "build") as temp:
+            root = Path(temp)
+            (root / "a").mkdir()
+            error = root / "a/Hidden.java"
+            error.write_text("package a; public class Hidden extends RuntimeException {}")
+            main = root / "Main.java"
+            main.write_text("""public class Main {
+                public static void main(String[] args) {
+                    try { a.Parser.parse(); } catch (a.Hidden expected) { return; }
+                    throw new AssertionError();
+                }
+            }""")
+            parser = root / "a/Parser.java"
+            parser.write_text("package a; public class Parser { public static void parse() { throw new Hidden(); } }")
+            javac = [java_tool("javac"), "-Xlint:-options", "--release", "8", "-d", str(root)]
+            subprocess.run(javac + [str(error), str(parser), str(main)], check=True)
+            error.write_text("package a; class Hidden extends RuntimeException {}")
+            subprocess.run(javac + [str(error)], check=True)
+            apk = root / "catch.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                for name, files in [("classes", ["a/Hidden", "a/Parser"]), ("classes2", ["Main"])]:
+                    source = root / (name + ".jar")
+                    with zipfile.ZipFile(source, "w") as jar:
+                        for cls in files:
+                            jar.write(root / (cls + ".class"), cls + ".class")
+                    dex = root / (name + ".dex")
+                    subprocess.run([java_tool("java"), "-cp", str(DEPS / "dex2jar/lib/*"), "com.android.dx.command.Main",
+                                    "--dex", "--min-sdk-version=26", "--output=" + str(dex), str(source)], check=True)
+                    archive.write(dex, dex.name)
+            dest, report = convert(apk, "com.venture.catchtest", root / "cache")
+            self.assertTrue(report["ready"], report["failures"])
+            subprocess.run([java_tool("java"), "-Xverify:all", "-cp", java_path(dest / "app.jar"), "Main"], check=True)
+
     def test_app_class_extending_inaccessible_app_class_is_deferred(self):
         # As on ART, an app class whose app superclass it cannot access fails only when it is reached.
         with tempfile.TemporaryDirectory(prefix="java-access-", dir=ROOT / "build") as temp:

@@ -161,7 +161,15 @@ std::string frame_rate_environment(const DisplaySettings &d) {
   return "runtime";
 }
 
-std::string automatic_mirror() { return standalone::detect().standalone ? "off" : "cropped"; }
+std::string automatic_mirror() {
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+  // The Linux ARM build targets Steam Frame. A dock or a missing DRM sysfs
+  // must not enable mirroring on startup. Explicit mirror choices still win.
+  return "off";
+#else
+  return standalone::detect().standalone ? "off" : "cropped";
+#endif
+}
 
 std::string mirror_environment(const DisplaySettings &d) {
   if (d.mirror == "full" || d.mirror == "off" || d.mirror == "cropped") return d.mirror;

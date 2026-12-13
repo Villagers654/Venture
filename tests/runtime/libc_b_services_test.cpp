@@ -524,6 +524,16 @@ TEST_CASE("libc B: syscall numbers and Linux errno convention") {
   CHECK(std::string(login) == "u0_a125");
   CHECK(call("getlogin_r", {h2g(login), 4}) == err::erange);
 }
+TEST_CASE("fortified readlink truncates without a terminator and checks the destination") {
+  Thread thread;
+  char buffer[] = "xx";
+  auto path = h2g("/proc/self/exe");
+  CHECK(call("__readlink_chk", {path, h2g(buffer), 1, 1}) == 1);
+  CHECK(std::string(buffer) == "/x");
+  CHECK(call("__readlinkat_chk", {0, path, h2g(buffer), 2, 1}) == -1);
+  CHECK(*thread.thread.errno_location() == err::eoverflow);
+  CHECK(std::string(buffer) == "/x");
+}
 TEST_CASE("libc B: guest setjmp register layout and longjmp writeback") {
   Thread thread;
   auto& cpu = thread.thread.cpu();

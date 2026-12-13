@@ -37,6 +37,17 @@
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
     <queries>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.CREATE_DOCUMENT" />
+            <data android:mimeType="application/json" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT_TREE" />
+        </intent>
         <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
     </queries>
 
@@ -63,6 +74,7 @@
             android:launchMode="singleTask"
             android:alwaysRetainTaskState="true"
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|colorMode|grammaticalGender|fontWeightAdjustment|fontScale|assetsPaths">
+            <layout android:defaultWidth="1024dp" android:defaultHeight="640dp" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -82,6 +94,13 @@
              them, signed with the user's game key (PlatformService). -->
         <service android:name=".PlatformService"
             android:exported="true" />
+
+        <!-- Only started when the launcher predates the user's installer
+             grant and still lacks access to Android/obb. -->
+        <provider android:name=".ExpansionFiles"
+            android:authorities="org.venture_emu.venture.expansions"
+            android:process=":expansions"
+            android:exported="false" />
 
         <!-- Opens Venture again after its own Update installed the new APK (Updated). -->
         <receiver android:name=".Updated"

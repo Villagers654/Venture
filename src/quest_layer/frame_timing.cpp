@@ -36,16 +36,17 @@ void FrameTiming::ended() {
 }
 
 void FrameTiming::run() {
-  auto next_summary = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+  // Short launches and crashes often never reach the one-minute report.
+  auto next_summary = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   std::unique_lock lock(mutex_);
   while (!stop_) {
     wake_.wait_for(lock, std::chrono::seconds(1), [this] { return stop_; });
     if (stop_) break;
     lock.unlock();
     drain();
-    if (std::chrono::steady_clock::now() >= next_summary) {
-      next_summary += std::chrono::minutes(1);
-      if (frames_) records::write(summary("so far"));
+    if (frames_ >= 100 && std::chrono::steady_clock::now() >= next_summary) {
+      next_summary = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+      records::write(summary("so far"));
     }
     lock.lock();
   }

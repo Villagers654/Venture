@@ -9,6 +9,9 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import android.util.Log;
+import java.io.File;
+import org.json.JSONObject;
 
 /**
  * The game's side of the Venture app's Platform broker (PlatformService):
@@ -39,6 +42,14 @@ final class PlatformBroker {
                 binder = service;
                 lock.notifyAll();
             }
+            // An offline test may omit all expansion files, so the engine may
+            // never reach SDK initialization. Exercise the real Binder caller
+            // and signer checks independently, without requesting credentials.
+            File obb = context.getObbDir();
+            if (obb != null && new File(obb, "venture-test/identity").isFile())
+                new Thread(new Runnable() {
+                    @Override public void run() { checkIdentity(); }
+                }, "VentureIdentity").start();
         }
 
         @Override
@@ -69,6 +80,31 @@ final class PlatformBroker {
             }
         }
     };
+
+    private static void checkIdentity() {
+        try {
+            JSONObject result = new JSONObject(call("{\"op\":\"identity\"}"));
+            int error = result.getInt("error");
+            if (error != 0) {
+                Log.w("Venture", "Identity probe error=" + error);
+                return;
+            }
+            String pkg = context.getPackageName();
+            long version = context.getPackageManager().getPackageInfo(pkg, 0).getLongVersionCode();
+            String source = result.getString("package");
+            String installed = result.optString("installedPackage", source);
+            if (!pkg.equals(installed) || (!installed.equals(source) && !installed.equals(source + ".venturetest"))
+                    || version != result.getLong("versionCode")) {
+                Log.w("Venture", "Identity probe package or version mismatch");
+                return;
+            }
+            String account = result.getString("account");
+            Log.i("Venture", "Identity probe verified " + pkg + (account.isEmpty() || account.equals("local")
+                    ? " signed out" : " account selected"));
+        } catch (Exception ignored) {
+            Log.w("Venture", "Identity probe invalid reply");
+        }
+    }
 
     static void start(Context c) {
         synchronized (lock) {
