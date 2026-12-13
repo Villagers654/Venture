@@ -15,6 +15,7 @@ using EGLenum = unsigned int;
 #include "core/wait.h"
 #include "core/process.h"
 #include "gfx/gpu_device.h"
+#include "gfx/queue_priority.h"
 #include "gfx/gpu_device_internal.h"
 #include "hle/libc/vfs.h"
 #include "hle/openxr/openxr.h"
@@ -147,6 +148,27 @@ struct HapticRootFallbackFixture {
   }
 };
 }
+TEST_CASE("XR queue priority is high only on a local Steam Frame") {
+  using namespace venture::gfx;
+  CHECK(steam_frame_model("SM8650 MP rev1 4slam 2et"));
+  CHECK(steam_frame_model("Valve Deckard"));
+  CHECK_FALSE(steam_frame_model("SM8650"));
+  CHECK_FALSE(steam_frame_model("SteamVR/OpenXR : cv"));
+  CHECK_FALSE(steam_frame_model(""));
+
+  VkExtensionProperties ext{VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME, 1};
+  VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+  VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  info.queueCreateInfoCount = 1;
+  info.pQueueCreateInfos = &queue;
+  QueuePriority priority;
+  CHECK_FALSE(apply_queue_priority(info, {&ext, 1}, priority, false));
+  CHECK(info.pQueueCreateInfos == &queue);
+  REQUIRE(apply_queue_priority(info, {&ext, 1}, priority, true));
+  CHECK(priority.priorities.front().globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR);
+  CHECK(info.pQueueCreateInfos->pNext == priority.priorities.data());
+}
+
 TEST_CASE("GLES sessions list Quest's 8-bit GL color formats for any host RGBA8 order") {
   using venture::hle::openxr::gles_swapchain_formats;
   const auto listed = [](const std::vector<std::int64_t>& formats, std::int64_t f) {

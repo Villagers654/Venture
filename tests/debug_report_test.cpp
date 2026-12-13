@@ -209,6 +209,15 @@ TEST_CASE("debug report: a failed run, its times, cause and next steps come firs
   CHECK(text.find("The last run did not fail.") == std::string::npos);
   in.close();
 
+  std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
+      << "  1.000 1 I [launch] Creating shared Vulkan device through SteamVR/OpenXR\n";
+  file = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+  in.open(file, std::ios::binary);
+  text.assign(std::istreambuf_iterator<char>(in), {});
+  CHECK(text.find("Venture recorded no exit.") != std::string::npos);
+  CHECK(text.find("The last run did not fail.") == std::string::npos);
+  in.close();
+
   // A run stopped from Venture is not a failure.
   std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
       << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n  9.000 1 I [launch] Exit code: 0 (stop "
