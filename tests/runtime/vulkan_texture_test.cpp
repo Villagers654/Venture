@@ -1922,7 +1922,6 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
   std::mt19937 random(9060);
   for (VkDeviceSize i = 0; i < upload_bytes / 4; ++i) static_cast<std::uint32_t*>(upload.mapped)[i] = random();
 
-  const auto pools = HostHooks::created.size();
   const auto before = recorded_texture_passes();
   std::uint64_t uploaded = 0;
   gpu.begin();
@@ -1941,6 +1940,8 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
     expected[push[0]] += 40 + push[1];
   };
   dispatch();
+  // Exclude pools the first guest compute dispatch allocates lazily.
+  const auto pools = HostHooks::created.size();
   for (std::uint32_t round = 0; uploaded < 1536; ++round) {
     for (std::size_t i = 0; i < images.size(); ++i) {
       test::vk_call("vkCmdCopyBufferToImage", gpu.command, upload.buffer, images[i]->image, VK_IMAGE_LAYOUT_GENERAL,

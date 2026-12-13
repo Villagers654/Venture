@@ -135,12 +135,14 @@ void register_libraries() {
       manual(name, unavailable_entry);
     }
     for (auto name : {"vrapi_CreateAndroidSurfaceSwapChain", "vrapi_GetTextureSwapChainAndroidSurface",
-                      "vrapi_CreateAndroidSurfaceSwapChain2", "vrapi_CreateAndroidSurfaceSwapChain3",
-                      "vrapi_AnchorKeyboardOverlay", "vrapi_UpdateFoveation",
-                      "vrapi_ReturnToHome", "vrapi_ShowSystemUI", "vrapi_GetBoundaryVisible", "vrapi_RequestBoundaryVisible"}) {
+                      "vrapi_ShowSystemUI", "vrapi_GetBoundaryVisible", "vrapi_RequestBoundaryVisible"}) {
       if (is32) a32::register_adapter(lib->soname(), name, unavailable_entry);
       manual(name, unavailable_entry);
     }
+    // These newer stubs have no descriptors in the 32-bit VrApi ABI.
+    if (!is32) for (auto name : {"vrapi_CreateAndroidSurfaceSwapChain2", "vrapi_CreateAndroidSurfaceSwapChain3",
+                                 "vrapi_AnchorKeyboardOverlay", "vrapi_UpdateFoveation", "vrapi_ReturnToHome"})
+      manual(name, unavailable_entry);
     manual("vrapi_GetPredictedTracking2", tracking_return);
     manual("vrapi_GetPredictedTracking", tracking_head_return);
     manual("vrapi_LocateTrackingSpace", pose_return<&guest::vrapi_LocateTrackingSpace>);

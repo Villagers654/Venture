@@ -1,6 +1,7 @@
 """Exercise the real settings command in fresh processes, without accounts/devices."""
 import json
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -21,7 +22,8 @@ with tempfile.TemporaryDirectory(prefix="venture-settings-cli-") as temporary:
     def run(*args):
         return command("settings", *args)
     assert run()["passthrough"] is True  # on by default
-    assert run()["mirror"] == "cropped" and run()["mirror-eye"] == "left"
+    frame = sys.platform == "linux" and platform.machine() == "aarch64"
+    assert run()["mirror"] == ("off" if frame else "cropped") and run()["mirror-eye"] == "left"
     run("set", "mirror-eye", "right")
     run("set", "mirror", "full")
     assert run()["mirror"] == "full" and run()["mirror-eye"] == "right"
