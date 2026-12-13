@@ -87,7 +87,15 @@ if(WIN32)
   set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/generated/launcher/launcher.rc PROPERTIES OBJECT_DEPENDS ${VENTURE_ICON})
   target_sources(venture PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/launcher/launcher.rc ${VENTURE_ICON})
 elseif(ANDROID)
-  target_sources(venture_launcher_core PRIVATE platform/android/headset_play.cpp)
+  target_sources(venture_launcher_core PRIVATE platform/android/headset_play.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime/core/device_identity.cpp)
+  target_include_directories(venture_launcher_core PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
+  if(VENTURE_TEST_XR_FALLBACKS AND VENTURE_TEST_FIXED_POSE)
+    target_compile_definitions(venture_launcher_core PRIVATE VENTURE_TEST_FIXED_POSE)
+    target_compile_definitions(venture PRIVATE VENTURE_TEST_FIXED_POSE)
+    target_include_directories(venture_launcher_core PRIVATE ${PROJECT_SOURCE_DIR}/tests/android)
+    target_link_libraries(venture_launcher_core PRIVATE z)
+  endif()
   # Games install as the device's own apps (headset_play.h), which defines host_features().
   target_compile_definitions(venture_launcher_core PUBLIC VENTURE_GAMES_AS_DEVICE_APPS=1)
   # The headset check asks the OpenXR runtime through the app's Khronos loader (dlopen).

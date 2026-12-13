@@ -5,7 +5,8 @@
 // only what is Meta-specific and missing there. See docs/design/native-headsets.md.
 //
 // Everything here is decided from capabilities: what the APK contains and
-// what the headset reports about itself. Nothing names a vendor, model or title.
+// what the headset reports about itself. Shell launch tags may also come
+// from the device's documented Android contract when discovery is incomplete.
 #include "common/android/manifest.h"
 #include "common/paths.h"
 
@@ -13,6 +14,7 @@
 #include <map>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,6 +32,7 @@ struct ApkProfile {
   // ABI -> libraries of that slice that are Meta's platform loader under
   // another name (an SDK's renamed copy), found by what they export.
   std::map<std::string, std::vector<std::string>> platform_copies;
+  bool horizon_platform = false;
 };
 ApkProfile profile(const Manifest& manifest, std::span<const std::string> entry_names);
 ApkProfile profile(const fs::path& apk);
@@ -50,6 +53,11 @@ struct HostProfile {
   std::vector<std::pair<std::string, std::string>> launch_metadata;
 };
 
+// A new headset can have no immersive apps visible to PackageManager.
+// Fill gaps in launch tags only. Hardware and runtime capabilities are probed.
+void complete_launch_markers(HostProfile& host, std::string_view manufacturer,
+                             std::string_view brand, std::string_view model);
+
 enum class Execution {
   native,          // the game's own slice runs on the device's CPU
   translated_a32,  // an ARM32-only game on an AArch64-only CPU: Venture's A32 translator
@@ -63,6 +71,7 @@ enum class Supply {
   // A renamed copy of the platform loader: an alias that loads Venture's
   // platform loader, so the game has one Platform instance however it names it.
   platform_alias,
+  vrintegration,  // legacy thread scheduling hints
 };
 struct Replacement {
   std::string library;  // file name in the installed slice
@@ -72,6 +81,9 @@ struct Plan {
   Execution execution = Execution::unsupported;
   std::string abi;  // the slice installed; empty for a game without native code
   std::vector<Replacement> replace;
+  // Opt older APKs into the host's minimum target and its stricter
+  // permission model. Never lower the game's target or change minSdk.
+  std::int32_t raise_target_sdk = 0;
   bool quest_layer = false;  // Venture's implicit OpenXR API layer is added
   // Quest extensions the device's runtime lacks that the layer answers.
   std::vector<std::string> layer_extensions;
@@ -80,6 +92,8 @@ struct Plan {
   // The platform loader is Venture's: the manifest declares its start-up
   // provider, lets the game see and call the Venture app, and use the network.
   bool platform_broker = false;
+  bool supplies_vrapi() const;
+  bool supplies_xr_loader() const;
   std::vector<std::string> add_categories;
   std::vector<std::pair<std::string, std::string>> set_metadata;
   std::vector<std::string> blockers;  // why it cannot run; empty when it can
@@ -88,23 +102,26 @@ Plan plan(const ApkProfile& apk, const HostProfile& host);
 
 // Applies a plan's manifest edits to a compiled AndroidManifest.xml before the
 // system installs the game: its categories go on the launch activity's MAIN
-// filter (the first <activity> with one, else the target of the first launch
-// alias), and its <application> meta-data is set. With platform_broker, the
+// filter (prefer an immersive filter, then another MAIN activity or alias),
+// and its <application> meta-data is set. With platform_broker, the
 // Platform start-up provider, a <queries> entry for the Venture app and the
 // INTERNET permission are added. When Venture supplies the Khronos loader
 // (VrApi or libopenxr_loader.so), the runtime brokers are queried and the
-// OpenXR permissions requested. Throws when the manifest has no activity to
-// launch.
+// OpenXR permissions requested. VrApi clients can look up Venture as their
+// runtime package independently of the networked Platform API. Throws when
+// the manifest has no activity to launch.
 std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, const Plan& plan);
 
 // Names the adapted game and the Venture app share.
 inline constexpr std::string_view kVenturePackage = "org.venture_emu.venture";
 inline constexpr std::string_view kPlatformProvider = "org.venture_emu.game.PlatformInit";
+inline constexpr std::string_view kSettingsProvider = "org.venture_emu.game.PlatformInit$SettingsOnly";
 inline constexpr std::string_view kPlatformLoader = "libovrplatformloader.so";
 // The Khronos Android loader's runtime brokers and permissions (OpenXR
 // loader specification, Android): a game whose loader Venture supplies
 // declares them.
 inline constexpr std::string_view kRuntimeBroker = "org.khronos.openxr.runtime_broker";
+inline constexpr std::string_view kSystemRuntimeBroker = "org.khronos.openxr.system_runtime_broker";
 inline constexpr std::string_view kRuntimeBrokers =
     "org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker";
 inline constexpr std::string_view kOpenXrPermission = "org.khronos.openxr.permission.OPENXR";

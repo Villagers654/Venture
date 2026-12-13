@@ -26,7 +26,10 @@ final class Device {
     /** Opens a link in the device's browser; false when nothing can show it. */
     static boolean openUrl(String url) {
         try {
-            start(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            if (url.startsWith("https://auth.meta.com/native_sso/confirm?") && context() instanceof VentureActivity)
+                return SignIn.open((VentureActivity) context(), view);
+            start(view);
             return true;
         } catch (Exception e) {
             return false;

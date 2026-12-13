@@ -60,6 +60,9 @@ class NativePlatform {
   // Runs export context.x[16]; always completes (VENTURE_NATIVE_EXIT_NONE).
   // An unknown id or an export the HLE does not implement returns 0.
   std::uint32_t dispatch(NativeContext& context) noexcept;
+  // The Horizon Java client may be the first caller. Start the broker
+  // lazily from either API, after PlatformInit has attached the context.
+  Session& ensure_session();
   // After the first call: the session the handlers use.
   Session* session() const { return session_.get(); }
   const BrokerIdentity& identity() const { return identity_; }

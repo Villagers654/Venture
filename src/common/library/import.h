@@ -72,6 +72,8 @@ public:
   virtual std::shared_ptr<const fs::path> open(std::string_view uri) const = 0;
 };
 void set_documents(std::shared_ptr<const Documents> documents);
+// Retain the returned handle until the worker has finished reading the file.
+std::shared_ptr<const fs::path> open_document(const fs::path &picked);
 
 // Every app found at a picked path: an APK, a folder holding APKs (each with
 // its data in a <package>/ folder, Android/obb/<package>/, or beside it), or

@@ -111,8 +111,13 @@ class Decoder {
   };
   explicit Decoder(std::shared_ptr<Library> library = Library::get());
   ~Decoder();
-  // Hardware decode is preferred for large pictures, and for a Surface whose
-  // consumer imports shared images, so pictures can stay on the GPU.
+  // High bitrate AVC can saturate the CPU even at HD/4K, including players
+  // reading ByteBuffers and Surfaces that cannot import shared images.
+  static bool prefer_hardware_readback(const Track& track) {
+    const auto pixels = std::int64_t(track.width) * track.height;
+    return pixels > 4096LL * 2160 || (track.mime == "video/avc" && pixels >= 1280LL * 720);
+  }
+  // Shared-image Surfaces also prefer hardware so pictures can stay on the GPU.
   int configure(const Track& track,bool surface=false,bool shared_images=false);
   int send(const Sample* sample);  // null drains EOS
   int receive(Pcm* output);       // 1 frame, 0 EAGAIN, -1 EOF, negative error

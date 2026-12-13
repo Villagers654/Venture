@@ -160,7 +160,7 @@ def generate(registry, output, check=False):
     xr_a32.generate(xml, types, commands, selected, emit, output, ROOT / 'src/runtime/core/generated')
     mock = ROOT / 'tests/mock_openxr_runtime'
     if (mock / 'runtime.cpp').exists():
-        implemented = set(re.findall(r'XrResult\s+m_(xr\w+)\(', (mock / 'runtime.cpp').read_text()))
+        implemented = set(re.findall(r'XrResult\s+(?:XRAPI_CALL\s+)?m_(xr\w+)\(', (mock / 'runtime.cpp').read_text()))
         lines, entries = [], []
         for name in sorted(selected):
             cmd = commands[name]

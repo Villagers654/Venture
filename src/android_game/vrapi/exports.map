@@ -1,8 +1,12 @@
 /* libvrapi.so's exported symbols (exports.cpp); everything else stays internal. */
 {
   global:
+    vrapi_AnchorKeyboardOverlay;
     vrapi_BeginFrame;
     vrapi_CreateAndroidSurfaceSwapChain;
+    vrapi_CreateAndroidSurfaceSwapChain2;
+    vrapi_CreateAndroidSurfaceSwapChain3;
+    vrapi_UpdateFoveation;
     vrapi_CreateSystemVulkan;
     vrapi_CreateTextureSwapChain;
     vrapi_CreateTextureSwapChain2;
@@ -63,6 +67,7 @@
     vrapi_SetTextureSwapChainSamplerState;
     vrapi_SetTrackingSpace;
     vrapi_SetTrackingTransform;
+    vrapi_ReturnToHome;
     vrapi_ShowSystemUI;
     vrapi_Shutdown;
     vrapi_SubmitFrame;

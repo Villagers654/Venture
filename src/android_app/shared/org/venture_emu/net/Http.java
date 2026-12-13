@@ -74,6 +74,9 @@ final class Http {
             try {
                 in = c.getInputStream();
             } catch (IOException error) {
+                // A successful response can still fail while opening its body.
+                // Preserve that network error so the transfer can resume.
+                if (t.status >= 200 && t.status < 300) throw error;
                 in = c.getErrorStream();
             }
             t.body = in;

@@ -56,6 +56,12 @@ inline constexpr std::array<Emulated, 4> kHeadsets{{
 inline constexpr std::array<Emulated, 3> kControllers{{{"touch", "Meta Quest Touch"},
                                                        {"touch_pro", "Meta Quest Touch Pro"},
                                                        {"touch_plus", "Meta Quest Touch Plus"}}};
+inline constexpr std::string_view kTouchProfilePath = "/interaction_profiles/oculus/touch_controller";
+inline constexpr std::string_view kTouchPlusProfilePath = "/interaction_profiles/meta/touch_controller_plus";
+inline constexpr std::string_view kTouchProProfilePath = "/interaction_profiles/facebook/touch_controller_pro";
+inline constexpr bool is_touch(std::string_view profile) {
+  return profile == kTouchProfilePath || profile == kTouchPlusProfilePath || profile == kTouchProProfilePath;
+}
 inline bool emulated_known(std::span<const Emulated> list, std::string_view name) {
   for (const auto& e : list)
     if (e.name == name) return true;
@@ -395,12 +401,12 @@ inline constexpr Profile kProfiles[]{
        {"/input/a/click", "/input/b/click", "", "/input/thumbstick", "/input/thumbstick/click", "/input/trigger/value",
         "/input/squeeze/value", "/input/trackpad/touch"}}},
      "/input/trackpad/force", "Left trackpad press", "a b trigger thumbstick trackpad"},
-    {"/interaction_profiles/oculus/touch_controller", "Meta Quest Touch", "quest 2 oculus rift", "quest2",
+    {kTouchProfilePath, "Meta Quest Touch", "quest 2 oculus rift", "quest2",
      "oculus_quest2_controller oculus_quest_controller oculus_rifts_controller oculus_cv1_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", ""},
-    {"/interaction_profiles/meta/touch_controller_plus", "Meta Quest Touch Plus", "quest 3 3s oculus", "touch", "oculus_quest_plus_controller",
+    {kTouchPlusProfilePath, "Meta Quest Touch Plus", "quest 3 3s oculus", "touch", "oculus_quest_plus_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", "XR_META_touch_controller_plus"},
-    {"/interaction_profiles/facebook/touch_controller_pro", "Meta Quest Touch Pro", "quest pro oculus", "touchpro", "oculus_quest_pro_controller",
+    {kTouchProProfilePath, "Meta Quest Touch Pro", "quest pro oculus", "touchpro", "oculus_quest_pro_controller",
      kTouchInputs, {{detail::touch_left, detail::touch_right}}, "/input/menu/click", "Left menu button", "x y a b trigger thumbstick thumbrest", "XR_FB_touch_controller_pro"},
     {"/interaction_profiles/htc/vive_controller", "HTC Vive wand", "vive pro wands", "vive", "vr_controller_vive_1_5 vr_controller_05_wireless_b", kViveInputs,
      {{{"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "/input/menu/click", "/input/trackpad",

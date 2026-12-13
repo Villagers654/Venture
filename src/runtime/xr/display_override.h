@@ -17,7 +17,7 @@
 //   VENTURE_MIRROR_EYE = left | right
 //     The eye the mirror shows; unset or anything else is the left.
 #pragma once
-#include <openxr/openxr.h>
+#include "xr/display_size.h"
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <optional>
@@ -26,21 +26,8 @@
 #include <vector>
 
 namespace venture::xr {
-struct DisplayOverride {
-  // Per-eye size; zero keeps the host's recommendation.
-  std::uint32_t width = 0, height = 0;
-  // Fraction of the host's recommended pixel count; zero keeps it.
-  double pixel_scale = 0;
-  // Frame rate in hertz; zero keeps the host's.
-  float rate = 0;
-  bool resizes() const { return (width && height) || pixel_scale > 0; }
-};
-// Parses the two settings; anything malformed or out of range keeps the default.
-DisplayOverride parse_display_override(std::string_view resolution, std::string_view rate);
 // The override from the environment, read on each call.
 DisplayOverride display_override();
-// The recommended size the override gives for one host view, clamped to its maximum.
-XrExtent2Di override_view_size(const DisplayOverride& o, const XrViewConfigurationView& host);
 // Applies the override to host views of a primary stereo (or mono) configuration in
 // place. Each view's maximum becomes that size, the target: it already includes the
 // host's supersampling. A compensated game is recommended the target divided by its

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// What the machine the launcher runs on can do, and which settings and
-// features the interface shows because of it. The interface asks shown()
-// about a feature, never which platform it runs on: a headset that runs
-// games as its own apps hides the PC's VR runtime choice, Steam, display and
-// mirror settings because it has none of them, and a later host gets the
-// right interface from its features alone.
+// Start with the full launcher. Exclude individual actions only when their
+// backend is unavailable. Standalone display defaults are independent of
+// feature availability (a Steam Frame can still mirror to a monitor).
 
 namespace venture::launcher {
 struct HostFeatures {
@@ -40,6 +37,13 @@ enum class Feature {
   adb_location,        // Settings > Library > adb
   steam,               // Add games to Steam, Restart Steam, a game's Add to Steam
   install_ask,         // Ask when installing (drive and Steam)
+  desktop_mirror,
+  audio_mirror,
+  microphone_routing,
+  performance_overlay,
+  graphics_interception,
+  runtime_mod_loader,
+  vulkan_translation,
   display,             // Settings > Display, a game's display rows
   vr_runtime,          // Settings > VR runtime
   passthrough,         // Passthrough and key color

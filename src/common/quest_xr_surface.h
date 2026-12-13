@@ -33,6 +33,8 @@ inline constexpr std::array kExtensions{
     Extension{"XR_KHR_loader_init_android", 1, Kind::loader, Isa::any},
     Extension{"XR_KHR_android_create_instance", 3, Kind::loader, Isa::any},
     Extension{"XR_KHR_android_thread_settings", 6, Kind::emulated, Isa::any},
+    Extension{"XR_EXT_performance_settings", 4, Kind::emulated, Isa::any},
+    Extension{"XR_META_performance_metrics", 2, Kind::emulated, Isa::any},
     Extension{"XR_FB_display_refresh_rate", 1, Kind::emulated, Isa::any},
     Extension{"XR_FB_color_space", 3, Kind::emulated, Isa::any},
     Extension{"XR_FB_foveation", 1, Kind::emulated, Isa::any},

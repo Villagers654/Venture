@@ -3,6 +3,9 @@ package org.venture_emu.venture;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.view.Choreographer;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +21,75 @@ import org.libsdl.app.SDLActivity;
  * window is the shared C++ launcher in libventure.so.
  */
 public class VentureActivity extends SDLActivity {
+    // Headset shells can deliver either raw sticks or pointer scroll events
+    // with a non-mouse tool type. Route both through the launcher's SDL wheel.
+    private float scrollRate;
+    private long lastScrollFrame;
+    private final Choreographer.FrameCallback scrollFrame = new Choreographer.FrameCallback() {
+        @Override public void doFrame(long now) {
+            if (scrollRate == 0) return;
+            float seconds = lastScrollFrame == 0 ? 1f / 90 : Math.min(.05f, (now - lastScrollFrame) * 1e-9f);
+            lastScrollFrame = now;
+            onNativeMouse(0, MotionEvent.ACTION_SCROLL, 0, seconds * scrollRate, false);
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    private void setScrollRate(float rate) {
+        if (rate == 0) {
+            Choreographer.getInstance().removeFrameCallback(scrollFrame);
+            lastScrollFrame = 0;
+        } else if (scrollRate == 0) {
+            Choreographer.getInstance().postFrameCallback(scrollFrame);
+        }
+        scrollRate = rate;
+    }
+
+    @Override public void onPause() {
+        setScrollRate(0);
+        super.onPause();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        if (!focused) setScrollRate(0);
+        super.onWindowFocusChanged(focused);
+    }
+
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        // A controller ray can hover with tool type FINGER or UNKNOWN.
+        // SDL's generic-motion listener only emits mouse moves for a mouse.
+        if ((action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE)
+                && event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            onNativeMouse(0, MotionEvent.ACTION_HOVER_MOVE, event.getX(), event.getY(), false);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_SCROLL) {
+            float y = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            if (y == 0) y = event.getAxisValue(MotionEvent.AXIS_SCROLL);
+            if (y != 0) {
+                if (event.isFromSource(InputDevice.SOURCE_CLASS_POINTER))
+                    onNativeMouse(0, MotionEvent.ACTION_HOVER_MOVE, event.getX(), event.getY(), false);
+                onNativeMouse(0, action, event.getAxisValue(MotionEvent.AXIS_HSCROLL), y, false);
+                return true;
+            }
+        }
+        if (event.isFromSource(InputDevice.SOURCE_CLASS_JOYSTICK)) {
+            if (action == MotionEvent.ACTION_CANCEL) setScrollRate(0);
+            if (action == MotionEvent.ACTION_MOVE) {
+                float axis = event.getAxisValue(MotionEvent.AXIS_Y);
+                float right = event.getAxisValue(MotionEvent.AXIS_RZ);
+                float ry = event.getAxisValue(MotionEvent.AXIS_RY);
+                if (Math.abs(right) > Math.abs(axis)) axis = right;
+                if (Math.abs(ry) > Math.abs(axis)) axis = ry;
+                float amount = Math.max(0, (Math.min(1, Math.abs(axis)) - .18f) / .82f);
+                setScrollRate(-Math.copySign(12f * amount, axis));
+                return true;
+            }
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     @Override
     protected String[] getLibraries() {
         // SDL3 is linked into libventure.so.
@@ -75,8 +147,7 @@ public class VentureActivity extends SDLActivity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        // Venture's document picks (Documents); everything else is SDL's.
-        if (!Documents.onResult(requestCode, resultCode, data))
+        if (!SignIn.onResult(requestCode, resultCode, data) && !Documents.onResult(requestCode, resultCode, data))
             super.onActivityResult(requestCode, resultCode, data);
     }
 

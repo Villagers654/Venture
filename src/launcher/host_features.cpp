@@ -35,16 +35,18 @@ bool shown(Feature feature, const HostFeatures& host) {
     case Feature::install_ask:
       // It asks for the drive and whether the game goes to Steam.
       return host.library_folders || (host.steam && host.runtime);
-    case Feature::display:
+    // Only the desktop runtime intercepts graphics/audio and loads mod files.
+    case Feature::desktop_mirror:
+    case Feature::audio_mirror:
+    case Feature::microphone_routing:
+    case Feature::graphics_interception:
+    case Feature::runtime_mod_loader:
+    case Feature::vulkan_translation:
     case Feature::vr_runtime:
     case Feature::passthrough:
     case Feature::runtime_console:
-    case Feature::game_language:
     case Feature::texture_compression:
     case Feature::translated_code:
-    case Feature::controls:
-    case Feature::game_mods:
-    case Feature::game_settings:
     case Feature::save_transfer:
       return host.runtime;
     case Feature::game_data_folders:
@@ -54,7 +56,8 @@ bool shown(Feature feature, const HostFeatures& host) {
       return host.open_folders;
     case Feature::import_folder:
       return host.folder_dialog;
+    default:
+      return true;
   }
-  return true;
 }
 }  // namespace venture::launcher

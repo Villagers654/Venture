@@ -72,7 +72,7 @@ void AccountVault::reconcile_locked(AccountIndex &index) const {
     if (!a.signed_in)
       continue;
     try {
-      if (!fs::is_regular_file(data_ / "accounts" / a.key / "session.dpapi")) {
+      if (!SecretStore(data_, a.key).present()) {
         if (!a.needs_reauth)
           changed = true;
         a.needs_reauth = true;
@@ -316,7 +316,7 @@ AccountVault::migrate_v1(const std::function<Session(Session)> &resolve) {
   auto existing = std::ranges::find(idx.accounts, session->account_id,
                                     &Account::account_id);
   if (existing != idx.accounts.end() &&
-      fs::exists(data_ / "accounts" / existing->key / "session.dpapi")) {
+      SecretStore(data_, existing->key).present()) {
     // A restored v1 copy can be older than v2. Verify and adopt the existing
     // bound slot without downgrading its credentials or changing selections.
     auto stored = SecretStore(data_, existing->key).load();

@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Play on an Android headset, end to end on the local emulator
+"""Play on an Android headset or on the local emulator.
+
+With --hardware and VENTURE_HEADSET_SERIAL, adapt on the PC using a minimal
+OpenXR 1.0 + GLES profile, install only fresh test packages and run against
+the actual headset runtime. The Platform broker is not installed by this
+test. For a local library instead of the fixtures see headset_sweep.py.
+
+Emulator test
 (docs/design/native-headsets.md, section 8): Venture imports a small
 Quest-style test game, adapts it for the device, signs it with the game key,
 installs it through PackageInstaller and starts it. The game then loads
@@ -46,11 +53,14 @@ then --smoke-play. It taps Install in the system's confirmation, then checks:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -68,8 +78,44 @@ RUNTIME = ('{"runtime": "Emulated OpenXR runtime 1.0.0", "api_minor": 0, '
            '"extensions": {"XR_KHR_opengl_es_enable": 10, "XR_KHR_android_create_instance": 3}}')
 
 
+def runtime_profile(fixed: bool) -> dict:
+    """Match the planner to the input and graphics paths of the Android test runtime."""
+    profile = json.loads(RUNTIME)
+    if fixed:
+        if model := os.environ.get("VENTURE_HEADSET_GUEST_MODEL"):
+            if model not in ("quest", "quest2", "questpro", "quest3"):
+                raise ValueError("Unknown game headset setting")
+            profile["guestHeadset"] = model
+        extensions = profile["extensions"]
+        extensions.update({"XR_KHR_vulkan_enable": 1, "XR_KHR_vulkan_enable2": 1,
+                           "XR_EXT_local_floor": 1})
+        if os.environ.get("VENTURE_HEADSET_TRACKED_HANDS") == "1":
+            extensions["XR_EXT_hand_tracking"] = 1
+        pico = os.environ.get("VENTURE_HEADSET_PICO") == "1"
+        pimax = os.environ.get("VENTURE_HEADSET_PIMAX") == "1"
+        if pico and pimax:
+            raise ValueError("Select one headset profile")
+        if pimax:
+            # Only the Android launch metadata is specific to Pimax. Use a
+            # conservative OpenXR 1.0 host until the device has been probed.
+            profile.update(headset="pimax", runtime="OpenXR 1.0 surrogate (Pimax launch metadata)")
+        if pico:
+            profile.update(runtime="Emulated OpenXR runtime 1.1.0 (PICO controller)", api_minor=1,
+                           headset="pico")
+            extensions["XR_BD_controller_interaction"] = 1
+    return profile
+
+
 def adb(*args: str, check: bool = True) -> str:
     result = adb_run(*args)
+    # A Windows ADB server restart can briefly leave the local socket
+    # unavailable. Only retry a failure to reach the server, before any
+    # command could have been sent to the headset. Never repeat a failed
+    # shell command, an interrupted install, or a lost device connection.
+    if (result.returncode and not result.stdout and
+            re.search(r"(?m)^error: cannot connect to daemon at tcp:\d+:", result.stderr)):
+        time.sleep(1)
+        result = adb_run(*args)
     if check and result.returncode:
         sys.exit(f"headset_play_test: adb {' '.join(args)} failed: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout
@@ -158,6 +204,256 @@ def sign(unsigned: Path, signed: Path, build_dir: Path) -> None:
                    env={**os.environ, "VENTURE_APK_SIGN_PASS": password}, check=True)
 
 
+def launcher_check(apk: Path, args) -> int:
+    """Exercise the Android launcher's sign-in initiation, store install or import."""
+    from tools.android.headset_sweep import desk_session, keep_display_awake, start_command, test_display, verify_runtime
+    profile = os.environ.get("VENTURE_REQUIRE_XR_FALLBACKS", "")
+    stage = profile == "fixed" and bool(os.environ.get("VENTURE_HEADSET_PREPARE"))
+    via_play = os.environ.get("VENTURE_HEADSET_INSTALL_THROUGH_PLAY") == "1"
+    if via_play and not (stage and os.environ.get("VENTURE_HEADSET_STORE_ID")
+                         and os.environ.get("VENTURE_HEADSET_PREPARE") == os.environ.get("VENTURE_HEADSET_NETWORK_PACKAGE")):
+        sys.exit("Full Play tests need a signed-in store game")
+    download = profile == "fixed" and bool(os.environ.get("VENTURE_HEADSET_INSTALL"))
+    if (profile and not (stage or download)) or os.environ.get("VENTURE_HEADSET_LIBRARY"):
+        sys.exit("Use a normal launcher, or a fixed-pose build for signed game staging")
+    verify_runtime(apk)
+    reuse = os.environ.get("VENTURE_HEADSET_LAUNCHER") == "installed"
+    if reuse:
+        base = next((p[8:] for p in shell(f"pm path {VENTURE}").splitlines()
+                     if p.startswith("package:/data/app/") and p.endswith("/base.apk")), None)
+        if not base or shell(f"sha256sum {shlex.quote(base)}").split()[:1] != [hashlib.sha256(apk.read_bytes()).hexdigest()]:
+            sys.exit("Installed launcher does not match the test APK")
+        if shell(f"pidof {VENTURE}", check=False).strip():
+            sys.exit("Venture is already running")
+    elif f"package:{VENTURE}" in shell(f"pm list packages -u {VENTURE}").splitlines():
+        sys.exit("Venture already installed, leaving it unchanged")
+    if shell(f"if [ -e {ARGS} ]; then echo present; fi").strip():
+        sys.exit("An existing Venture command line is present")
+    if not reuse:
+        adb("install", "-R", str(apk))
+        print("Installed Venture. Leaving the launcher installed for interactive sign-in.", flush=True)
+    local = os.environ.get("VENTURE_HEADSET_IMPORT", "")
+    app = os.environ.get("VENTURE_HEADSET_INSTALL", "")
+    prepare = os.environ.get("VENTURE_HEADSET_PREPARE", "")
+    library_check = os.environ.get("VENTURE_HEADSET_CHECK_ART") == "1"
+    if sum(map(bool, (local, app, prepare, library_check))) > 1:
+        sys.exit("Choose one launcher operation")
+    if local and not re.fullmatch(r"/data/local/tmp/venture-[\w-]+/[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+", local):
+        sys.exit("Expected a staged package directory")
+    if app and not re.fullmatch(r"[0-9]+(?:@[0-9]+)?", app):
+        sys.exit("Expected a numeric app ID and optional @binary ID")
+    options, success, failed, timeout = "--smoke-auth", "Meta's sign-in link:", "Sign-in could not start:", 20
+    tour = os.environ.get("VENTURE_HEADSET_CHECK_UI") == "1"
+    if library_check:
+        options, timeout = "--smoke-report log", 30
+        if tour:
+            options += " --smoke-view standalone-tour"
+    if local:
+        options, success, failed, timeout = (f"--smoke-import {local} --smoke-import-start",
+                                             "Smoke import completed.", "Smoke import failed:", 600)
+    if app:
+        options, success, failed, timeout = (f"--smoke-install {app}", f"Smoke install of {app} completed.",
+                                             f"Smoke install of {app} failed:", 1800)
+    if prepare:
+        if not re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+", prepare):
+            sys.exit("Expected a package name")
+        if shell(f"pm path {prepare}", check=False).strip():
+            sys.exit("Game already installed")
+        if not stage and "Default mode: default" not in shell(f"appops get {VENTURE} REQUEST_INSTALL_PACKAGES"):
+            sys.exit("This preparation check requires the initial installation permission prompt")
+        import uuid
+        runtime = f"/data/local/tmp/venture-profile-{uuid.uuid4().hex}"
+        profile = runtime_profile(stage)
+        if stage and os.environ.get("VENTURE_HEADSET_NETWORK_PACKAGE") == prepare:
+            profile["networkPackage"] = prepare
+        if via_play:
+            if os.environ.get("VENTURE_HEADSET_DISPLAY") != "new":
+                sys.exit("Full Play needs its own temporary display")
+            if (f"package:{prepare}" in shell(f"pm list packages -u {prepare}").splitlines() or
+                    shell(f"if [ -e /sdcard/Android/obb/{prepare} ]; then echo present; fi").strip()):
+                sys.exit("The test package or its expansion directory already exists")
+            from tools.android.headset_sweep import unpaced_window
+            duration = int(os.environ.get("VENTURE_HEADSET_RECORD_SECONDS", "0"))
+            profile.update(installThroughPlay=True,
+                           pluginState=os.environ.get("VENTURE_HEADSET_PLUGIN_STATE") == "1",
+                           overlay=os.environ.get("VENTURE_HEADSET_PERFORMANCE_OVERLAY") == "1",
+                           immediateFocus=os.environ.get("VENTURE_HEADSET_IMMEDIATE_FOCUS") == "1",
+                           focusAfterFrame=os.environ.get("VENTURE_HEADSET_FOCUS_AFTER_FRAME") == "1",
+                           startupFrames=os.environ.get("VENTURE_HEADSET_STARTUP_FRAMES") == "1",
+                           sequentialImages=os.environ.get("VENTURE_HEADSET_SEQUENTIAL_IMAGES") == "1",
+                           unpaced=unpaced_window(os.environ.get("VENTURE_HEADSET_UNPACED"), duration),
+                           refresh=os.environ.get("VENTURE_HEADSET_REFRESH_HZ", ""),
+                           viewSize=os.environ.get("VENTURE_HEADSET_VIEW_SIZE", ""))
+            if route := os.environ.get("VENTURE_HEADSET_INPUT"):
+                profile["playInput"] = json.loads(Path(route).read_text(encoding="utf-8-sig"))
+                if not isinstance(profile["playInput"].get("events"), list):
+                    sys.exit("Expected a test input timeline")
+        if stage and os.environ.get("VENTURE_HEADSET_ISOLATED_APPLICATION") == "1":
+            if profile.get("networkPackage") != prepare or not os.environ.get("VENTURE_HEADSET_STORE_ID"):
+                sys.exit("Use a signed-in store game for the isolated test application")
+            if shell(f"pm path {prepare}.venturetest", check=False).strip():
+                sys.exit("Test package already installed")
+            profile["isolatedApplication"] = True
+            print("Isolated test application:", prepare + ".venturetest", flush=True)
+        # An input timeline can be larger than the shell command-line limit.
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp) / "profile.json"
+            data.write_text(json.dumps(profile), encoding="utf-8")
+            adb("push", str(data), runtime)
+            shell(f"chmod 644 {runtime}")
+        store_id = os.environ.get("VENTURE_HEADSET_STORE_ID", "")
+        if store_id and not re.fullmatch(r"[0-9]+(?:@[0-9]+)?", store_id):
+            sys.exit("Expected a numeric store ID")
+        options = f"--smoke-headset {runtime} --smoke-play --smoke-select {store_id or prepare}"
+        success, failed, timeout = "Allow Venture to install apps", "Could not sign the game", 45
+        if stage:
+            timeout = 600  # Copy account downloads from app-private storage on the headset.
+            success = f"Staged restricted game signed by Venture: {prepare}"
+            failed = "A staged game already exists"
+    try:
+        shell(f"printf '%s\\n' {options} --smoke-seconds {timeout} > {ARGS} && chmod 644 {ARGS}")
+        from contextlib import nullcontext
+        from tools.android.headset_installer import install_permission
+        # On Android the storage groups are assigned when the app process
+        # starts. Granting this after startup can leave OBB writes unavailable.
+        # In a first-install run Android grants installer access after
+        # the launcher process has started. The inner scope in through_play
+        # still checks the old mode and restores the grant on every exit.
+        late = os.environ.get("VENTURE_HEADSET_LATE_INSTALL_PERMISSION") == "1"
+        permission = install_permission(shell) if via_play and not late else nullcontext()
+        with permission, test_display(shell), desk_session(shell):
+            keep_display_awake(shell)
+            shell(f"{start_command()} -n {VENTURE}/.VentureActivity")
+            deadline = time.monotonic() + timeout + 10
+            started = False
+            last_pid = ""
+            while time.monotonic() < deadline:
+                time.sleep(1)
+                keep_display_awake(shell)
+                pid = shell(f"pidof -s {VENTURE}", check=False).strip()
+                # A short launcher task may exit between samples. Inspect
+                # its own final log once, including the signed staging result.
+                exited = not pid.isdecimal() and bool(last_pid)
+                if (library_check or stage) and exited:
+                    pid = last_pid
+                if not pid.isdecimal():
+                    if started:
+                        break
+                    continue
+                # Do not print sign-in URLs, account names or callbacks.
+                log = adb("logcat", "-d", "--pid", pid, "-v", "brief")
+                last_pid = pid
+                if library_check:
+                    result = re.search(r"Library check signedIn=(true|false) installed=(\d+) visible=(\d+) artworkTextures=(\d+)", log)
+                    if result:
+                        features = re.search(r"Launcher features controls=true display=true gameSettings=true "
+                                             r"mods=true language=true mirror=false", log)
+                        if not features:
+                            print("Unexpected Android launcher feature visibility", flush=True)
+                            return 1
+                        if tour:
+                            pages = re.search(r"UI tour landscapeTitle=\w+ settings=\w+ controls=\w+ "
+                                              r"mods=\w+ gameControls=\w+ gameSettings=\w+", log)
+                            print(pages[0] if pages else "UI tour missing", flush=True)
+                            if not pages or pages[0].count("=true") != 6:
+                                return 1
+                        print(features[0], flush=True)
+                        print(result[0], flush=True)
+                        return int(result[1] != "true" or int(result[4]) == 0)
+                    continue
+                if not started:
+                    print("Android launcher process started", flush=True)
+                    started = True
+                if success in log:
+                    print(success if local or app or prepare else "Venture received a sign-in link. User authentication still required.", flush=True)
+                    if via_play:
+                        # Keep this process and its display until the launcher
+                        # has installed the checked package and started it.
+                        from tools.android.headset_sweep import sweep
+                        os.environ.update(VENTURE_HEADSET_MODE="launch", VENTURE_HEADSET_SIGNED="1",
+                                          VENTURE_HEADSET_PACKAGES=prepare)
+                        with tempfile.TemporaryDirectory(dir=args.host_build_dir) as empty:
+                            return sweep(args, apk, Path(empty), adb, shell, sign)
+                    return 0
+                if failed in log:
+                    reason = next((hint for marker, hint in (
+                        ("Sign in to Meta before installing", "sign-in required"),
+                        ("Meta is limiting requests", "rate limited"),
+                        ("Could not read the Meta library", "library refresh failed"),
+                        ("No signed-in account owns", "no matching owner"),
+                        ("cannot be downloaded", "delivery unavailable"),
+                        ("unexpected end of stream", "incomplete network transfer"),
+                        ("Connection timed out", "network timeout"),
+                        ("File is incomplete", "incomplete file"),
+                        ("Not enough free space", "insufficient storage"),
+                        ("could not be verified", "verification failed"),
+                    ) if marker in log), "see device")
+                    sys.exit(f"{failed} {reason}")
+                if exited and stage:
+                    break
+            sys.exit("No evidence of launcher operation completing")
+    finally:
+        shell(f"rm -f {ARGS}", check=False)
+        if prepare:
+            shell(f"rm -f {runtime}", check=False)
+
+
+def hardware(abi: str, package: str, signed: Path) -> list[str]:
+    """Only install a fresh fixture. Keep existing packages and logcat intact."""
+    import uuid
+    from tools.android.headset_sweep import boundary, desk_session
+    if f"package:{package}" in shell(f"pm list packages -u {package}").splitlines():
+        return [f"{package} already exists, refusing to replace it"]
+    if shell(f"if [ -e /sdcard/Android/obb/{package} ]; then echo present; fi").strip():
+        return [f"{package} already has expansion data"]
+    marker = uuid.uuid4().hex
+    adb("install", "-R", str(signed))
+    try:
+        with desk_session(shell):
+            return observe_hardware(abi, package, marker, boundary)
+    finally:
+        adb("uninstall", package)
+
+
+def observe_hardware(abi, package, marker, boundary):
+    from tools.android.headset_sweep import keep_display_awake, start_command
+    keep_display_awake(shell)
+    shell(f"log -t VentureTestGame {marker}")
+    profile = os.environ.get("VENTURE_REQUIRE_XR_FALLBACKS")
+    category = "" if profile in ("generic", "fixed") else "-c com.oculus.intent.category.VR"
+    shell(f"{start_command()} -a android.intent.action.MAIN {category} -n {package}/android.app.NativeActivity")
+    end = time.monotonic() + 50
+    log = ""
+    while True:
+        # The system log ring can wrap during startup. Keep lines from
+        # this run once the unique marker has been seen.
+        lines = adb("logcat", "-d", "-v", "brief", "VentureTestGame:I", "VentureQuestLayer:I", "*:S")
+        if marker in lines:
+            log = lines.partition(marker)[2]
+        elif log:
+            log += "\n".join(line for line in lines.splitlines() if line not in log)
+        if re.search(r"frames (passed|failed)|done ", log) or time.monotonic() >= end:
+            break
+        if not log.strip() and boundary(shell):
+            return [f"{abi}: headset boundary dialog blocked launch"]
+        keep_display_awake(shell)
+        time.sleep(1)
+    print(log)
+    if (profile == "fixed") != ("Venture fixed pose" in log):
+        return [f"{abi}: wrong runtime or missing fixed pose evidence"]
+    runtime = shell(f"tail -80 /sdcard/Android/obb/{package}/venture/vrapi.log", check=False)
+    print(runtime)
+    if os.environ.get("VENTURE_REQUIRE_XR_FALLBACKS") and "Test build: minimal OpenXR" not in runtime:
+        return [f"{abi}: missing restricted OpenXR runtime evidence"]
+    installed = shell(f"dumpsys package {package}")
+    if os.environ.get("VENTURE_REQUIRE_XR_FALLBACKS") and "android.permission.INTERNET" in installed:
+        return [f"{abi}: fixture has network access"]
+    if f"primaryCpuAbi={abi}" not in installed:
+        return [f"{abi}: unexpected installed ABI"]
+    return [f"{abi}: missing {s}" for s in ("start " + abi, "version Venture VrApi", "frames passed")
+            if s not in log]
+
+
 def direct(abi: str, apk: Path, venture_apk: Path, args) -> list[str]:
     """--direct: the game adapted on the PC by venture_adapt_game (the code Play
     runs on the headset) for this device, installed with adb and started."""
@@ -172,6 +468,8 @@ def direct(abi: str, apk: Path, venture_apk: Path, args) -> list[str]:
     api = shell("getprop ro.build.version.sdk").strip()
     print(f"headset_play_test: {abi}: adapting on the PC for ABIs {abis}, API {api}")
     adapted = subprocess.run([str(tool), str(apk), str(venture_apk), str(unsigned), "--abis", abis, "--api", api,
+                              *(["--restricted", os.environ["VENTURE_REQUIRE_XR_FALLBACKS"]]
+                                if args.hardware and os.environ.get("VENTURE_REQUIRE_XR_FALLBACKS") else []),
                               "--xr-minor", "0", "--ext", "XR_KHR_opengl_es_enable:10",
                               "--ext", "XR_KHR_android_create_instance:3"], capture_output=True, text=True)
     if adapted.returncode:
@@ -179,6 +477,8 @@ def direct(abi: str, apk: Path, venture_apk: Path, args) -> list[str]:
     if f"abi={abi}" not in adapted.stdout:
         return [f"{abi}: the plan picked {adapted.stdout.strip()}"]
     sign(unsigned, signed, args.build_dir)
+    if args.hardware:
+        return hardware(abi, package, signed)
     shell(f"pm uninstall {package}", check=False)
     adb("install", str(signed))
     adb("logcat", "-c")
@@ -253,13 +553,25 @@ def play(abi: str, apk: Path, a32: bool) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--build-dir", type=Path, default=Path("build/windows-android-arm64"))
+    parser.add_argument("--build-dir", type=Path, default=Path("build/windows-android-arm64" if os.name == "nt"
+                                                               else "build/linux-android-arm64"))
+    parser.add_argument("--hardware", action="store_true", help="run stereo frames on VENTURE_HEADSET_SERIAL")
     parser.add_argument("--abi", action="append", choices=sorted(SUFFIX), help="default: both")
     parser.add_argument("--direct", action="store_true",
                         help="adapt each game on the PC and install it with adb, without the Venture app")
     parser.add_argument("--host-build-dir", type=Path, default=Path("build/windows-agent"),
                         help="the PC tree with venture_adapt_game (--direct)")
     args = parser.parse_args()
+    if args.hardware:
+        serial = os.environ.get("VENTURE_HEADSET_SERIAL")
+        if not serial:
+            print("Set VENTURE_HEADSET_SERIAL to opt into the physical headset test")
+            return 77
+        os.environ["ANDROID_SERIAL"] = serial
+        os.environ.pop("VENTURE_APK_KEYSTORE", None)
+        if tree := os.environ.get("VENTURE_HEADSET_ANDROID_BUILD"):
+            args.build_dir = Path(tree)
+        args.direct = True
 
     apks = sorted((args.build_dir / "apk").glob("venture-*-android-arm64.apk"))
     if not apks:
@@ -268,8 +580,13 @@ def main() -> int:
     for abi, apk in games.items():
         if not apk.exists():
             sys.exit(f"headset_play_test: {apk} is missing: build venture_test_game_apks")
-    if "device" not in adb("get-state", check=False):
-        sys.exit("headset_play_test: no emulator: run tools/android/local_emulator.py start")
+    if adb("get-state", check=False).strip() != "device":
+        sys.exit("headset_play_test: no authorized device")
+    if args.hardware and os.environ.get("VENTURE_HEADSET_LAUNCHER") in ("1", "installed"):
+        return launcher_check(apks[-1], args)
+    if not args.hardware and "1" not in (shell("getprop ro.boot.qemu", check=False) +
+                                         shell("getprop ro.kernel.qemu", check=False)):
+        sys.exit("headset_play_test: the device is not an emulator; use --hardware")
 
     abilist32 = shell("getprop ro.product.cpu.abilist32").strip().split(",")
     a32 = "armeabi-v7a" in abilist32
@@ -278,8 +595,21 @@ def main() -> int:
 
     problems: list[str] = []
     if args.direct:
-        for abi in args.abi or ["arm64-v8a", "armeabi-v7a"]:
-            problems += direct(abi, games[abi], apks[-1], args)
+        defaults = list(SUFFIX)
+        if args.hardware:
+            abis = shell("getprop ro.product.cpu.abilist").strip().split(",")
+            defaults = [abi for abi in SUFFIX if abi in abis]
+            if not defaults:
+                sys.exit("No supported ARM ABI")
+        from contextlib import nullcontext
+        from tools.android.headset_sweep import sweep, test_display, verify_runtime
+        if args.hardware:
+            verify_runtime(apks[-1])
+        with test_display(shell) if args.hardware else nullcontext():
+            if args.hardware and os.environ.get("VENTURE_HEADSET_LIBRARY"):
+                return sweep(args, apks[-1], Path(os.environ["VENTURE_HEADSET_LIBRARY"]), adb, shell, sign)
+            for abi in args.abi or defaults:
+                problems += direct(abi, games[abi], apks[-1], args)
         for problem in problems:
             print(f"headset_play_test: FAIL {problem}")
         if not problems:
@@ -288,8 +618,6 @@ def main() -> int:
 
     adb("install", "-r", str(apks[-1]))
     # A fresh Venture: its data is cleared, so this runs only on an emulator.
-    if "1" not in (shell("getprop ro.boot.qemu", check=False) + shell("getprop ro.kernel.qemu", check=False)):
-        sys.exit("headset_play_test: the device is not an emulator; this test clears Venture's data")
     shell(f"pm clear {VENTURE}")
     shell(f"appops set {VENTURE} REQUEST_INSTALL_PACKAGES allow")
     shell(f"rm -rf {FILES} && mkdir -p {FILES} && chmod 755 {FILES}")

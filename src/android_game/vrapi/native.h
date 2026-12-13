@@ -18,6 +18,7 @@ namespace venture::vrapi_native {
 void remember_java(const hle::vrapi::abi::Java *);
 JavaVM *java_vm();
 jobject activity();
+void return_to_home(const hle::vrapi::abi::Java *);
 // The kernel's futex wait on a word of this process: 0, or -errno.
 int futex_wait(const std::uint32_t *word, std::uint32_t expected, std::int64_t deadline_ns);
 // The session swapchains are created in: made on the calling thread's current

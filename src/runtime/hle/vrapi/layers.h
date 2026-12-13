@@ -4,6 +4,16 @@
 #include <functional>
 
 namespace venture::hle::vrapi {
+#ifdef __ANDROID__
+// The GLES backend can apply a missing color transform to a private copy
+// of the projection. The guest's image must stay unchanged across submits.
+inline bool copy_projection_color(const LayerHeader& h) {
+  if (h.type != 1 || state().init.graphics_api == vulkan_api ||
+      host_xr().enabled_extensions.contains("XR_KHR_composition_layer_color_scale_bias")) return false;
+  const auto& c = h.color_scale;
+  return (h.src_blend == 5 && h.dst_blend == 2) || c.x != 1 || c.y != 1 || c.z != 1 || c.w != 1;
+}
+#endif
 struct LayerStorage {
   XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   XrCompositionLayerProjectionView views[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},

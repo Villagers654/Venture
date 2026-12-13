@@ -104,6 +104,10 @@ Json post(std::string_view url, const http::Fields &fields,
     auto code = str(error, "code");
     if (digits(code, 1, 10))
       detail += " code " + code;
+    // GraphQL may return a rate limit in an HTTP 200 envelope. Asking
+    // the user to sign in again creates more requests to the same service.
+    if (r.status == 429 || code == "1675004")
+      throw RequestError(r.status, "Meta is limiting requests. Wait a while, then try again.");
     auto sub = str(error, "error_subcode");
     if (digits(sub, 1, 10))
       detail += " subcode " + sub;

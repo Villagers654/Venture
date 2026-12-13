@@ -385,6 +385,9 @@ bool close_session(const char *operation) {
 } // namespace
 namespace guest {
 std::int32_t vrapi_Initialize(const Init *info) {
+#ifdef VENTURE_TEST_XR_FALLBACKS
+  log::info("vrapi", "Test xr guest vrapi_Initialize called");
+#endif
   std::lock_guard lock(state().mutex);
   // VrApi 1.0.0.0 (Mobile SDK 1.0, 2016: major 0) and every later 1.x pass the same ovrInitParms.
   if (!info || info->type != 1 || info->product != 1 || info->major < 0 || info->major > 1 ||

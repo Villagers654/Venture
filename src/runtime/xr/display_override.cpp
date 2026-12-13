@@ -12,39 +12,6 @@
 #include <string>
 
 namespace venture::xr {
-namespace {
-template <class T>
-bool parse_number(std::string_view text, T& out) {
-  const auto* end = text.data() + text.size();
-  auto [ptr, ec] = std::from_chars(text.data(), end, out);
-  return ec == std::errc{} && ptr == end;
-}
-constexpr std::uint32_t kMinSide = library::min_custom_side, kMaxSide = library::max_custom_side;
-// The launcher offers 50-200%; a little beyond still makes sense, far beyond is a typo.
-constexpr double kMinPercent = 10, kMaxPercent = 400;
-constexpr float kMinRate = library::min_custom_rate, kMaxRate = library::max_custom_rate;
-} // namespace
-
-DisplayOverride parse_display_override(std::string_view resolution, std::string_view rate) {
-  DisplayOverride o;
-  if (resolution.ends_with('%')) {
-    double percent = 0;
-    if (parse_number(resolution.substr(0, resolution.size() - 1), percent) && percent >= kMinPercent &&
-        percent <= kMaxPercent)
-      o.pixel_scale = percent / 100;
-  } else if (const auto x = resolution.find('x'); x != std::string_view::npos) {
-    std::uint32_t w = 0, h = 0;
-    if (parse_number(resolution.substr(0, x), w) && parse_number(resolution.substr(x + 1), h) && w >= kMinSide &&
-        h >= kMinSide && w <= kMaxSide && h <= kMaxSide) {
-      o.width = w;
-      o.height = h;
-    }
-  }
-  float hz = 0;
-  if (rate != "runtime" && parse_number(rate, hz) && std::isfinite(hz) && hz >= kMinRate && hz <= kMaxRate) o.rate = hz;
-  return o;
-}
-
 DisplayOverride display_override() {
   const char* resolution = environment::getenv("VENTURE_RESOLUTION");
   const char* rate = environment::getenv("VENTURE_FRAME_RATE");
@@ -69,21 +36,6 @@ DisplayOverride display_override() {
   return o;
 }
 
-XrExtent2Di override_view_size(const DisplayOverride& o, const XrViewConfigurationView& host) {
-  double w = host.recommendedImageRectWidth, h = host.recommendedImageRectHeight;
-  if (o.width && o.height) {
-    w = o.width;
-    h = o.height;
-  } else if (o.pixel_scale > 0) {
-    const double k = std::sqrt(o.pixel_scale);
-    w *= k;
-    h *= k;
-  }
-  // The launcher shows the same size for a percent (library/display.h).
-  const auto [width, height] = library::fit_eye_size(w, h, int(host.maxImageRectWidth), int(host.maxImageRectHeight));
-  return {width, height};
-}
-
 void apply_display_override(XrViewConfigurationView* views, std::uint32_t count) {
   if (!views || !count) return;
   const auto o = display_override();
@@ -106,7 +58,7 @@ void apply_display_override(XrViewConfigurationView* views, std::uint32_t count)
     views[i].maxImageRectHeight = target_height;
     if (const double k = eye_scale::compensation(); k > 1) {
       const auto side = [&](std::uint32_t v) {
-        return std::max(std::min(v, kMinSide), std::uint32_t(std::lround(v / k)));
+        return std::max(std::min(v, size_detail::kMinSide), std::uint32_t(std::lround(v / k)));
       };
       views[i].recommendedImageRectWidth = side(target_width);
       views[i].recommendedImageRectHeight = side(target_height);

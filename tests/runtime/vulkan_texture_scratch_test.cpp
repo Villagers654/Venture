@@ -108,7 +108,29 @@ void VKAPI_CALL bind_pipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) 
 void VKAPI_CALL bind_sets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, unsigned, unsigned,
                           const VkDescriptorSet*, unsigned, const unsigned*) {}
 void VKAPI_CALL push(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, unsigned, unsigned, const void*) {}
+bool descriptors_pushed = false;
+void VKAPI_CALL push_descriptors(VkCommandBuffer, VkPipelineBindPoint point, VkPipelineLayout layout,
+                                 unsigned set, unsigned count, const VkWriteDescriptorSet* writes) {
+  CHECK(point == VK_PIPELINE_BIND_POINT_COMPUTE);
+  CHECK(layout != VK_NULL_HANDLE);
+  CHECK(set == 0);
+  REQUIRE(count == 2);
+  for (unsigned i = 0; i < count; ++i) {
+    CHECK(writes[i].dstBinding == i);
+    CHECK(writes[i].descriptorCount == 1);
+    CHECK(writes[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    REQUIRE(writes[i].pBufferInfo);
+    const auto& info = *writes[i].pBufferInfo;
+    CHECK(info.offset == 0);
+    CHECK(info.range == buffers.at(info.buffer));
+  }
+  descriptors_pushed = true;
+}
 void VKAPI_CALL dispatch(VkCommandBuffer, unsigned, unsigned, unsigned) {
+  if (!lazy_mock) {
+    CHECK(descriptors_pushed);
+    descriptors_pushed = false;
+  }
   if (!lazy_mock) CHECK(transfer_compute_dependencies == copies.size() / 2 + 1);
 }
 void VKAPI_CALL copy_buffer(VkCommandBuffer, VkBuffer source, VkBuffer dest, unsigned count,
@@ -182,6 +204,7 @@ PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice, const char* name) {
   FN("vkCreateComputePipelines", pipelines); FN("vkDestroyPipeline", destroy<VkPipeline>);
   FN("vkCreateDescriptorPool", (create<VkDescriptorPoolCreateInfo, VkDescriptorPool>));
   FN("vkDestroyDescriptorPool", destroy<VkDescriptorPool>); FN("vkAllocateDescriptorSets", sets);
+  if (!lazy_mock) FN("vkCmdPushDescriptorSetKHR", push_descriptors);
   FN("vkUpdateDescriptorSets", update_sets); FN("vkCmdBindPipeline", bind_pipeline);
   FN("vkCmdBindDescriptorSets", bind_sets); FN("vkCmdPushConstants", push); FN("vkCmdDispatch", dispatch);
   FN("vkCmdCopyBuffer", copy_buffer); FN("vkCmdCopyBufferToImage", copy_image); FN("vkCmdPipelineBarrier", barrier);
@@ -211,6 +234,9 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
   auto physical = reinterpret_cast<VkPhysicalDevice>(0x1000);
   auto device = reinterpret_cast<VkDevice>(0x2000);
   VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  const char* extension = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+  device_info.enabledExtensionCount = 1;
+  device_info.ppEnabledExtensionNames = &extension;
   venture::vulkan::adopt_device(physical, device, device_info);
   venture::gfx::register_pipeline_device(device, device_proc, false, venture::profile::PipelineSource::guest);
   VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};

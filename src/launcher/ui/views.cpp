@@ -1,4 +1,6 @@
 #include "launcher/app.h"
+#include "launcher/document_picker.h"
+#include "common/library/import.h"
 #include "launcher/assets/controller_art.h"
 #include "launcher/store_link.h"
 #include "launcher/i18n/i18n.h"
@@ -157,6 +159,13 @@ void avatar(ImDrawList* dl, ImVec2 c, float r, const AccountView* a, bool ring, 
 // Every page opens with a header row of this height; the title and any
 // controls beside it share its center line.
 constexpr float kTitlebarHeight = 40, kHeaderHeight = 40, kAfterHeader = 20, kChipHeight = 38;  // filter_chip's height
+bool show_titlebar() {
+#ifdef __ANDROID__
+  return true;  // The headset shell owns window controls, Venture owns the brand and sidebar.
+#else
+  return client_side_decorations();
+#endif
+}
 // The integrated titlebar lives in its own top strip above the page content,
 // so page headers never collide with window controls.
 float header_right_inset() { return 0; }
@@ -486,9 +495,35 @@ void App::draw() {
   // Keep zero spacing between the integrated titlebar, sidebar, and content panes.
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 0});
 
-  const float top_h = client_side_decorations() ? s(kTitlebarHeight) : 0.f;
+  // The on-device smoke tour only visits pages. An installed title is
+  // required for the three game tabs. No preferences are edited.
+  const bool tour = options_.smoke_view == "standalone-tour";
+  if (tour) {
+    // Idle frames and a suspended Android window can skip timed steps.
+    // Advance only after each requested page has actually drawn.
+    smoke_pages_.title |= show_titlebar() && vp->WorkSize.x > vp->WorkSize.y;
+    if (!smoke_pages_.game_settings) request_motion();
+    if (!smoke_pages_.settings) page_ = 2;
+    else if (!smoke_pages_.controls) page_ = 5;
+    else if (!smoke_pages_.game_settings) {
+      page_ = 0;
+      if (selected_.empty()) {
+        for (const auto& install : installs_) {
+          if (!install.complete || install.plan.pinned || !game(install.id())) continue;
+          select(install.id());
+          break;
+        }
+      }
+      game_tab_ = !smoke_pages_.mods ? GameTab::mods
+                : !smoke_pages_.game_controls ? GameTab::controls : GameTab::settings;
+    } else {
+      page_ = 0;
+      selected_.clear();
+    }
+  }
+  const float top_h = show_titlebar() ? s(kTitlebarHeight) : 0.f;
   const float body_h = std::max(1.f, vp->WorkSize.y - top_h);
-  if (client_side_decorations()) draw_titlebar();
+  if (show_titlebar()) draw_titlebar();
 
   draw_sidebar();
   ImGui::SameLine(0, 0);
@@ -598,10 +633,10 @@ void App::draw() {
     switch (page_) {
       case 0: draw_library(); break;
       case 1: draw_downloads(); break;
-      case 2: draw_settings(); break;
+      case 2: draw_settings(); smoke_pages_.settings |= tour; break;
       case 3: draw_account(); break;
       case 4: draw_import(); break;
-      case 5: draw_controls(); break;
+      case 5: draw_controls(); smoke_pages_.controls |= tour; break;
     }
   if (!(page_ == 0 && selected_.empty())) {
     const float sy = ImGui::GetScrollY();
@@ -733,6 +768,12 @@ void App::draw_titlebar() {
                   TooltipSide::bottom);
   }
 
+  if (!client_side_decorations()) {
+    hline(dl, origin.x, origin.x + bar_w, origin.y + bar_h - std::max(1.f, std::round(s(1))), color::stroke);
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+    return;
+  }
   // Right cluster: smooth native-feeling window controls (minimize, maximize/restore, close).
   const ImVec2 btn{s(46), bar_h};
   const float controls_x = origin.x + bar_w - 3 * btn.x;
@@ -851,14 +892,14 @@ void App::draw_sidebar() {
   const bool collapsed = settings_.sidebar_collapsed;
   sidebar_width_ = std::round(s(w_unscaled));
 
-  const float top_h = client_side_decorations() ? s(kTitlebarHeight) : 0.f;
+  const float top_h = show_titlebar() ? s(kTitlebarHeight) : 0.f;
   const float body_h = std::max(1.f, ImGui::GetMainViewport()->WorkSize.y - top_h);
   ImGui::PushStyleColor(ImGuiCol_ChildBg, color::bg);
   // With the in-app titlebar the first row's label shares the page titles'
   // baseline (page_title in the content pane, whose top padding is 22),
   // worked out with the same rounding so they stay level at every scale.
   float rail_pad = s(10);
-  if (client_side_decorations()) {
+  if (show_titlebar()) {
     const float title_base = baseline(fonts().semibold, kDisplay, text_y(fonts().semibold, kDisplay, s(22), s(kHeaderHeight)));
     const float label_base = baseline(fonts().semibold, kBody, text_y(fonts().semibold, kBody, 0, s(40)));
     // A few pixels lower than the shared baseline reads as level beside the
@@ -874,9 +915,9 @@ void App::draw_sidebar() {
   const ImVec2 win_pos = ImGui::GetWindowPos();
   const float win_h = ImGui::GetWindowHeight();
 
-  // When the OS frames the window (e.g. Android headset panel without an in-app titlebar),
+  // When the OS frames the window without an in-app titlebar,
   // keep the sidebar collapse toggle tucked cleanly at the top of the rail.
-  if (!client_side_decorations()) {
+  if (!show_titlebar()) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = ImGui::GetContentRegionAvail().x, h = s(38);
     if (ImGui::InvisibleButton("##sidebar-toggle-rail", {w, h})) toggle_sidebar();
@@ -913,7 +954,6 @@ void App::draw_sidebar() {
                      {tr("Settings"), icons::settings, 2}};
   const float icon_offset = s(21);  // fixed center x so icons stay dead-still while collapsing
   for (const auto& item : nav) {
-    // Venture's controls map controllers for its runtime; a device's own apps use the device's.
     if (item.page == 5 && !shows(Feature::controls)) continue;
     ImGui::PushID(item.page);
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -2050,7 +2090,6 @@ void App::draw_game_page() {
     tab_kinds.push_back(GameTab::addons);
   }
   if (has_settings) {
-    // Each applies to Venture's runtime (host_features.h).
     if (shows(Feature::game_mods)) {
       tab_items.push_back(tr("Mods"));
       tab_kinds.push_back(GameTab::mods);
@@ -2159,6 +2198,11 @@ void App::draw_game_page() {
     case GameTab::addons: draw_addons(g, std::min(body_w, s(980))); break;
     // About's details sit in the right column, under the info card.
     case GameTab::about: draw_about(g, body_w, stacked ? 0.f : media_w + s(24) + details_inset, card_w - 2 * details_inset, side_y); break;
+  }
+  if (options_.smoke_view == "standalone-tour") {
+    smoke_pages_.mods |= game_tab_ == GameTab::mods;
+    smoke_pages_.game_controls |= game_tab_ == GameTab::controls;
+    smoke_pages_.game_settings |= game_tab_ == GameTab::settings;
   }
   if (!stacked && game_tab_ != GameTab::about && game_tab_ != GameTab::controls) {
     const float body_end = ImGui::GetCursorPosY();
@@ -2428,7 +2472,27 @@ void App::draw_game_mods(const meta::Game& g, float width) {
 
   // The game: its mods and its mod loader.
   if (smoke_view == "game-mods-empty") ImGui::SetScrollHereY(0.1f);
-  card("mods-game", {}, [&] {
+  if (!shows(Feature::runtime_mod_loader)) {
+    card("mods-apk", {}, [&] {
+      const std::string replace = tr("Replace APK");
+      const std::string restore = tr("Restore original APK");
+      row("apk", tr("Game APK"), tr("Choose a patched APK for this game and version."), color::text3,
+          button_width(replace, icons::folder), [&](Right& r) {
+        const float w = button_width(replace, icons::folder);
+        ImGui::SetCursorScreenPos(r.next(w, s(kControlH)));
+        if (button(replace.c_str(), icons::folder, Tone::secondary, {w, s(kControlH)}, !running && !busy))
+          choose_mod_file(g.id);
+      }, !v.original_apk);
+      if (v.original_apk) {
+        const float w = button_width(restore);
+        row("original", tr("Original APK"), tr("Saves and settings stay."), color::text3, w, [&](Right& r) {
+          ImGui::SetCursorScreenPos(r.next(w, s(kControlH)));
+          if (button(restore.c_str(), 0, Tone::secondary, {w, s(kControlH)}, !running && !busy))
+            action([&] { restore_original_apk(g.id); });
+        }, true);
+      }
+    });
+  } else card("mods-game", {}, [&] {
     // Add mods and Restore original APK share one width, the wider of the two.
     const std::string add_label = tr("Add mods");
     const std::string restore = tr("Restore original APK");
@@ -3148,11 +3212,8 @@ void App::draw_settings() {
   end_card();
   gap(20);
 
-  // The Runtime card's rows all depend on games running in Venture's runtime;
-  // where games are the device's own apps the card is left out, and only the
-  // Updates card below remains.
-  const bool runtime_card = shows(Feature::vr_runtime);
-  if (runtime_card) {
+  // Game language is available even when the OS chooses the XR runtime.
+  {
     heading(tr("Runtime"));
     // --smoke-view settings-runtime(-texture-warning) shows the Runtime card at the top for screenshots.
     if (options_.smoke_view.starts_with("settings-runtime")) ImGui::SetScrollHereY(0.0f);
@@ -3311,7 +3372,7 @@ void App::draw_settings() {
         action([&] { save_settings(); });
       }
     });
-    divider();
+    if (shows(Feature::texture_compression) || shows(Feature::translated_code)) divider();
   }
   if (shows(Feature::texture_compression)) {
     // i18n: Choices for "Compress textures".
@@ -3363,7 +3424,7 @@ void App::draw_settings() {
       if (toggle("translated-code", &settings_.keep_translated_code)) action([&] { save_settings(); });
     });
   }
-  if (runtime_card) {
+  {
     ImGui::Dummy({0, 0});  // the last row keeps its bottom padding
     end_card();
     gap(20);
@@ -3754,87 +3815,89 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
                 kHelpIcon);
   });
   divider();
-  // Sharper textures at a distance (runtime gfx/anisotropy.h), 16x by default.
-  // --smoke-view display-anisotropy opens its list once.
-  static bool smoke_anisotropy = options_.smoke_view == "display-anisotropy";
-  // i18n: Settings row: texture filtering that keeps textures sharp at a distance.
-  setting_row(tr("Anisotropic filtering"), "", dw, s(38), [&] {
-    if (std::exchange(smoke_anisotropy, false)) {
-      ImGui::PushID("anisotropy");
-      ImGui::OpenPopup("##menu");
-      ImGui::PopID();
-    }
-    std::vector<std::string> ids{"off", "2", "4", "8", "16"};
-    // i18n: Choice for "Anisotropic filtering": the game's own filtering.
-    std::vector<std::string> names{tr("Off"), "2x", "4x", "8x", "16x"};
-    if (per_game) {
-      ids.insert(ids.begin(), "");
-      names.insert(names.begin(), tr("Use global setting"));
-    }
-    const auto items = pointers(names);
-    int choice = index(ids, d.anisotropy);
-    if (dropdown("anisotropy", "", items.data(), int(items.size()), &choice, dw)) {
-      d.anisotropy = ids[choice];
-      changed = true;
-    }
-  });
-  divider();
-  // Foveated rendering (runtime gfx/foveation.h): Dynamic follows the gaze on
-  // a headset with eye tracking and is off otherwise; Fixed centres on the
-  // lens. --smoke-view display-foveation opens its list once.
-  static bool smoke_foveation = options_.smoke_view == "display-foveation";
-  // i18n: Settings row: render the edges of the view at lower resolution.
-  setting_row(tr("Foveated rendering"), "", dw, s(38), [&] {
-    if (std::exchange(smoke_foveation, false)) {
-      ImGui::PushID("foveation");
-      ImGui::OpenPopup("##menu");
-      ImGui::PopID();
-    }
-    std::vector<std::string> ids{"dynamic", "fixed", "off"};
-    // i18n: Choices for "Foveated rendering".
-    std::vector<std::string> names{tr("Dynamic"), tr("Fixed"), tr("Off")};
-    if (per_game) {
-      ids.insert(ids.begin(), "");
-      names.insert(names.begin(), tr("Use global setting"));
-    }
-    const auto items = pointers(names);
-    int choice = index(ids, d.foveation);
-    if (dropdown("foveation", "", items.data(), int(items.size()), &choice, dw)) {
-      d.foveation = ids[choice];
-      changed = true;
-    }
-  });
-  divider();
-  // How strongly the chosen mode foveates (runtime VENTURE_FOVEATION_FIXED_LEVEL
-  // and _DYNAMIC_LEVEL): Fixed and Dynamic keep their own strength, so the row
-  // edits the one the mode in effect uses (a game following the global mode
-  // edits that mode's). --smoke-view display-foveation-strength opens its list once.
-  const std::string& fov_mode = per_game && d.foveation.empty() ? settings_.display.foveation : d.foveation;
-  if (fov_mode != "off") {
-    std::string& level = fov_mode == "fixed" ? d.foveation_fixed_level : d.foveation_dynamic_level;
-    static bool smoke_strength = options_.smoke_view == "display-foveation-strength";
-    // i18n: Settings row under "Foveated rendering": how much resolution the edges of the view lose.
-    setting_row(tr("Foveation strength"), "", dw, s(38), [&] {
-      if (std::exchange(smoke_strength, false)) {
-        ImGui::PushID("foveation-level");
+  if (shows(Feature::graphics_interception)) {
+    // Sharper textures at a distance (runtime gfx/anisotropy.h), 16x by default.
+    // --smoke-view display-anisotropy opens its list once.
+    static bool smoke_anisotropy = options_.smoke_view == "display-anisotropy";
+    // i18n: Settings row: texture filtering that keeps textures sharp at a distance.
+    setting_row(tr("Anisotropic filtering"), "", dw, s(38), [&] {
+      if (std::exchange(smoke_anisotropy, false)) {
+        ImGui::PushID("anisotropy");
         ImGui::OpenPopup("##menu");
         ImGui::PopID();
       }
-      std::vector<std::string> ids{"low", "medium", "high"};
-      // i18n: Choices for "Foveation strength".
-      std::vector<std::string> names{tr("Low"), tr("Medium"), tr("High")};
+      std::vector<std::string> ids{"off", "2", "4", "8", "16"};
+      // i18n: Choice for "Anisotropic filtering": the game's own filtering.
+      std::vector<std::string> names{tr("Off"), "2x", "4x", "8x", "16x"};
       if (per_game) {
         ids.insert(ids.begin(), "");
         names.insert(names.begin(), tr("Use global setting"));
       }
       const auto items = pointers(names);
-      int choice = index(ids, level);
-      if (dropdown("foveation-level", "", items.data(), int(items.size()), &choice, dw)) {
-        level = ids[choice];
+      int choice = index(ids, d.anisotropy);
+      if (dropdown("anisotropy", "", items.data(), int(items.size()), &choice, dw)) {
+        d.anisotropy = ids[choice];
         changed = true;
       }
     });
     divider();
+    // Foveated rendering (runtime gfx/foveation.h): Dynamic follows the gaze on
+    // a headset with eye tracking and is off otherwise; Fixed centres on the
+    // lens. --smoke-view display-foveation opens its list once.
+    static bool smoke_foveation = options_.smoke_view == "display-foveation";
+    // i18n: Settings row: render the edges of the view at lower resolution.
+    setting_row(tr("Foveated rendering"), "", dw, s(38), [&] {
+      if (std::exchange(smoke_foveation, false)) {
+        ImGui::PushID("foveation");
+        ImGui::OpenPopup("##menu");
+        ImGui::PopID();
+      }
+      std::vector<std::string> ids{"dynamic", "fixed", "off"};
+      // i18n: Choices for "Foveated rendering".
+      std::vector<std::string> names{tr("Dynamic"), tr("Fixed"), tr("Off")};
+      if (per_game) {
+        ids.insert(ids.begin(), "");
+        names.insert(names.begin(), tr("Use global setting"));
+      }
+      const auto items = pointers(names);
+      int choice = index(ids, d.foveation);
+      if (dropdown("foveation", "", items.data(), int(items.size()), &choice, dw)) {
+        d.foveation = ids[choice];
+        changed = true;
+      }
+    });
+    divider();
+    // How strongly the chosen mode foveates (runtime VENTURE_FOVEATION_FIXED_LEVEL
+    // and _DYNAMIC_LEVEL): Fixed and Dynamic keep their own strength, so the row
+    // edits the one the mode in effect uses (a game following the global mode
+    // edits that mode's). --smoke-view display-foveation-strength opens its list once.
+    const std::string& fov_mode = per_game && d.foveation.empty() ? settings_.display.foveation : d.foveation;
+    if (fov_mode != "off") {
+      std::string& level = fov_mode == "fixed" ? d.foveation_fixed_level : d.foveation_dynamic_level;
+      static bool smoke_strength = options_.smoke_view == "display-foveation-strength";
+      // i18n: Settings row under "Foveated rendering": how much resolution the edges of the view lose.
+      setting_row(tr("Foveation strength"), "", dw, s(38), [&] {
+        if (std::exchange(smoke_strength, false)) {
+          ImGui::PushID("foveation-level");
+          ImGui::OpenPopup("##menu");
+          ImGui::PopID();
+        }
+        std::vector<std::string> ids{"low", "medium", "high"};
+        // i18n: Choices for "Foveation strength".
+        std::vector<std::string> names{tr("Low"), tr("Medium"), tr("High")};
+        if (per_game) {
+          ids.insert(ids.begin(), "");
+          names.insert(names.begin(), tr("Use global setting"));
+        }
+        const auto items = pointers(names);
+        int choice = index(ids, level);
+        if (dropdown("foveation-level", "", items.data(), int(items.size()), &choice, dw)) {
+          level = ids[choice];
+          changed = true;
+        }
+      });
+      divider();
+    }
   }
   setting_row(tr("Frame rate"), "", dw, s(38), [&] {
     if (std::exchange(smoke_rates, false)) {
@@ -3854,99 +3917,103 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
       changed |= number_field("##custom-rate", &d.custom_rate, library::min_custom_rate, library::max_custom_rate, dw, "Hz");
     });
   }
-  divider();
-  // --smoke-view display-mirror opens the mirror list once.
-  static bool smoke_mirror = options_.smoke_view == "display-mirror";
-  setting_row(tr("Desktop mirror"), "", dw, s(38), [&] {
-    if (std::exchange(smoke_mirror, false)) {
-      ImGui::PushID("mirror");
-      ImGui::OpenPopup("##menu");
-      ImGui::PopID();
-    }
-    // i18n: Choices for "Desktop mirror": the eye's picture cropped to the window, or the whole eye.
-    std::vector<std::string> ids{"cropped", "full", "off"}, names{tr("Cropped"), tr("Whole eye"), tr("Off")};
-    if (per_game) {
-      ids.insert(ids.begin(), "");
-      names.insert(names.begin(), tr("Use global setting"));
-    } else {
-      // Off on a standalone headset, which has no monitor (common/standalone.h).
-      ids.insert(ids.begin(), "auto");
-      names.insert(names.begin(), tr("Automatic"));
-    }
-    const auto items = pointers(names);
-    int choice = index(ids, d.mirror);
-    if (dropdown("mirror", "", items.data(), int(items.size()), &choice, dw)) {
-      d.mirror = ids[choice];
-      changed = true;
-    }
-  });
-  // The eye row, while the mirror (this game's, or the global one it follows) is on.
-  // --smoke-view display-mirror-eye opens its list once.
-  static bool smoke_eye = options_.smoke_view == "display-mirror-eye";
-  if (library::mirror_environment(per_game && d.mirror.empty() ? settings_.display : d) != "off") {
+  if (shows(Feature::desktop_mirror)) {
     divider();
-    setting_row(tr("Mirror eye"), "", dw, s(38), [&] {
-      if (std::exchange(smoke_eye, false)) {
-        ImGui::PushID("mirror-eye");
+    // --smoke-view display-mirror opens the mirror list once.
+    static bool smoke_mirror = options_.smoke_view == "display-mirror";
+    setting_row(tr("Desktop mirror"), "", dw, s(38), [&] {
+      if (std::exchange(smoke_mirror, false)) {
+        ImGui::PushID("mirror");
         ImGui::OpenPopup("##menu");
         ImGui::PopID();
       }
-      // i18n: Choices for "Mirror eye".
-      std::vector<std::string> ids{"left", "right"}, names{trc("eye", "Left"), trc("eye", "Right")};
+      // i18n: Choices for "Desktop mirror": the eye's picture cropped to the window, or the whole eye.
+      std::vector<std::string> ids{"cropped", "full", "off"}, names{tr("Cropped"), tr("Whole eye"), tr("Off")};
       if (per_game) {
         ids.insert(ids.begin(), "");
         names.insert(names.begin(), tr("Use global setting"));
+      } else {
+        // Off on a standalone headset, which has no monitor (common/standalone.h).
+        ids.insert(ids.begin(), "auto");
+        names.insert(names.begin(), tr("Automatic"));
       }
       const auto items = pointers(names);
-      int choice = index(ids, d.mirror_eye);
-      if (dropdown("mirror-eye", "", items.data(), int(items.size()), &choice, dw)) {
-        d.mirror_eye = ids[choice];
+      int choice = index(ids, d.mirror);
+      if (dropdown("mirror", "", items.data(), int(items.size()), &choice, dw)) {
+        d.mirror = ids[choice];
         changed = true;
       }
     });
+    // The eye row, while the mirror (this game's, or the global one it follows) is on.
+    // --smoke-view display-mirror-eye opens its list once.
+    static bool smoke_eye = options_.smoke_view == "display-mirror-eye";
+    if (library::mirror_environment(per_game && d.mirror.empty() ? settings_.display : d) != "off") {
+      divider();
+      setting_row(tr("Mirror eye"), "", dw, s(38), [&] {
+        if (std::exchange(smoke_eye, false)) {
+          ImGui::PushID("mirror-eye");
+          ImGui::OpenPopup("##menu");
+          ImGui::PopID();
+        }
+        // i18n: Choices for "Mirror eye".
+        std::vector<std::string> ids{"left", "right"}, names{trc("eye", "Left"), trc("eye", "Right")};
+        if (per_game) {
+          ids.insert(ids.begin(), "");
+          names.insert(names.begin(), tr("Use global setting"));
+        }
+        const auto items = pointers(names);
+        int choice = index(ids, d.mirror_eye);
+        if (dropdown("mirror-eye", "", items.data(), int(items.size()), &choice, dw)) {
+          d.mirror_eye = ids[choice];
+          changed = true;
+        }
+      });
+      divider();
+      // i18n: Settings row: the desktop mirror opens fullscreen (F11 switches while playing).
+      setting_row(tr("Mirror fullscreen"), "", dw, s(38), [&] {
+        // i18n: Choices for "Mirror fullscreen".
+        std::vector<std::string> ids{"off", "on"}, names{tr("Off (F11 switches)"), tr("On (F11 switches)")};
+        if (per_game) {
+          ids.insert(ids.begin(), "");
+          names.insert(names.begin(), tr("Use global setting"));
+        }
+        const auto items = pointers(names);
+        int choice = index(ids, d.mirror_fullscreen);
+        if (dropdown("mirror-fullscreen", "", items.data(), int(items.size()), &choice, dw)) {
+          d.mirror_fullscreen = ids[choice];
+          changed = true;
+        }
+      });
+    }
+  }
+  if (shows(Feature::audio_mirror)) {
     divider();
-    // i18n: Settings row: the desktop mirror opens fullscreen (F11 switches while playing).
-    setting_row(tr("Mirror fullscreen"), "", dw, s(38), [&] {
-      // i18n: Choices for "Mirror fullscreen".
-      std::vector<std::string> ids{"off", "on"}, names{tr("Off (F11 switches)"), tr("On (F11 switches)")};
+    // The game's sound also on the PC's own output, beside the headset (off by
+    // default). --smoke-view display-pc-audio opens its list once.
+    static bool smoke_pc_audio = options_.smoke_view == "display-pc-audio";
+    // i18n: Settings row: also play the game's sound on the PC's speakers or headphones.
+    setting_row(tr("Audio on PC too"), "", dw, s(38), [&] {
+      if (std::exchange(smoke_pc_audio, false)) {
+        ImGui::PushID("pc-audio");
+        ImGui::OpenPopup("##menu");
+        ImGui::PopID();
+      }
+      std::vector<std::string> ids{"off", "on"};
+      // i18n: Choices for "Audio on PC too".
+      std::vector<std::string> names{tr("Off"), tr("On")};
       if (per_game) {
         ids.insert(ids.begin(), "");
         names.insert(names.begin(), tr("Use global setting"));
       }
       const auto items = pointers(names);
-      int choice = index(ids, d.mirror_fullscreen);
-      if (dropdown("mirror-fullscreen", "", items.data(), int(items.size()), &choice, dw)) {
-        d.mirror_fullscreen = ids[choice];
+      int choice = index(ids, d.pc_audio);
+      if (dropdown("pc-audio", "", items.data(), int(items.size()), &choice, dw)) {
+        d.pc_audio = ids[choice];
         changed = true;
       }
     });
   }
-  divider();
-  // The game's sound also on the PC's own output, beside the headset (off by
-  // default). --smoke-view display-pc-audio opens its list once.
-  static bool smoke_pc_audio = options_.smoke_view == "display-pc-audio";
-  // i18n: Settings row: also play the game's sound on the PC's speakers or headphones.
-  setting_row(tr("Audio on PC too"), "", dw, s(38), [&] {
-    if (std::exchange(smoke_pc_audio, false)) {
-      ImGui::PushID("pc-audio");
-      ImGui::OpenPopup("##menu");
-      ImGui::PopID();
-    }
-    std::vector<std::string> ids{"off", "on"};
-    // i18n: Choices for "Audio on PC too".
-    std::vector<std::string> names{tr("Off"), tr("On")};
-    if (per_game) {
-      ids.insert(ids.begin(), "");
-      names.insert(names.begin(), tr("Use global setting"));
-    }
-    const auto items = pointers(names);
-    int choice = index(ids, d.pc_audio);
-    if (dropdown("pc-audio", "", items.data(), int(items.size()), &choice, dw)) {
-      d.pc_audio = ids[choice];
-      changed = true;
-    }
-  });
-  if (!per_game) {
+  if (shows(Feature::microphone_routing) && !per_game) {
     divider();
     // The input device games record from: the system default unless chosen
     // (VENTURE_MICROPHONE). Recording devices are listed through SDL, whose
@@ -3987,31 +4054,33 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
       }
     });
   }
-  divider();
-  // The in-headset performance overlay (src/runtime/xr/stats_overlay.h), off by
-  // default. --smoke-view display-overlay opens its list once.
-  static bool smoke_overlay = options_.smoke_view == "display-overlay";
-  // i18n: Settings row: show the frame rate, frame times and the game's CPU, GPU and memory use in the headset while playing.
-  setting_row(tr("Performance overlay"), "", dw, s(38), [&] {
-    if (std::exchange(smoke_overlay, false)) {
-      ImGui::PushID("overlay");
-      ImGui::OpenPopup("##menu");
-      ImGui::PopID();
-    }
-    std::vector<std::string> ids{"off", "on"};
-    // i18n: Choices for "Performance overlay".
-    std::vector<std::string> names{tr("Off"), tr("On")};
-    if (per_game) {
-      ids.insert(ids.begin(), "");
-      names.insert(names.begin(), tr("Use global setting"));
-    }
-    const auto items = pointers(names);
-    int choice = index(ids, d.overlay);
-    if (dropdown("overlay", "", items.data(), int(items.size()), &choice, dw)) {
-      d.overlay = ids[choice];
-      changed = true;
-    }
-  });
+  if (shows(Feature::performance_overlay)) {
+    divider();
+    // The in-headset performance overlay (src/runtime/xr/stats_overlay.h), off by
+    // default. --smoke-view display-overlay opens its list once.
+    static bool smoke_overlay = options_.smoke_view == "display-overlay";
+    // i18n: Settings row: show the frame rate, frame times and the game's CPU, GPU and memory use in the headset while playing.
+    setting_row(tr("Performance overlay"), "", dw, s(38), [&] {
+      if (std::exchange(smoke_overlay, false)) {
+        ImGui::PushID("overlay");
+        ImGui::OpenPopup("##menu");
+        ImGui::PopID();
+      }
+      std::vector<std::string> ids{"off", "on"};
+      // i18n: Choices for "Performance overlay".
+      std::vector<std::string> names{tr("Off"), tr("On")};
+      if (per_game) {
+        ids.insert(ids.begin(), "");
+        names.insert(names.begin(), tr("Use global setting"));
+      }
+      const auto items = pointers(names);
+      int choice = index(ids, d.overlay);
+      if (dropdown("overlay", "", items.data(), int(items.size()), &choice, dw)) {
+        d.overlay = ids[choice];
+        changed = true;
+      }
+    });
+  }
   // A game that is running keeps the settings it started with; after a change
   // the card says so until no game runs. --smoke-view display-restart shows it.
   bool playing = options_.smoke_view == "display-restart";
@@ -4038,20 +4107,20 @@ void App::draw_game_settings(const meta::Game& g, float width) {
   ImGui::Dummy({0, 0});  // the last row keeps its bottom padding
   end_card();
   gap(20);
-  heading(tr("Runtime"));
-  begin_card("game-runtime", width, {22, 2});
-  draw_game_runtime_rows(g.id);
-  ImGui::Dummy({0, 0});
-  end_card();
-  if (shows(Feature::vr_runtime)) {
-    gap(20);
-    heading(tr("Emulated headset"));
-    begin_card("game-device", width, {22, 2});
-    draw_device_rows(&g, gear_vr_game(g));
+  if (shows(Feature::texture_compression)) {
+    heading(tr("Runtime"));
+    begin_card("game-runtime", width, {22, 2});
+    draw_game_runtime_rows(g.id);
     ImGui::Dummy({0, 0});
     end_card();
+    gap(20);
   }
-  draw_game_advanced(g.id, width);
+  heading(tr("Emulated headset"));
+  begin_card("game-device", width, {22, 2});
+  draw_device_rows(&g, gear_vr_game(g));
+  ImGui::Dummy({0, 0});
+  end_card();
+  if (shows(Feature::vulkan_translation)) draw_game_advanced(g.id, width);
   if (options_.smoke_view == "game-settings-override-end") ImGui::SetScrollHereY(1.0f);
 }
 
@@ -6496,10 +6565,12 @@ void App::draw_game_controls(const meta::Game& g, float w) {
 // A controls file read into the Controls page (`game` empty) or a game's own
 // controls, whose controllers it sets replace the ones there.
 void App::import_controls(const fs::path& file, const std::string& game) {
-  std::ifstream in(file, std::ios::binary);
-  std::ostringstream text;
-  if (in) text << in.rdbuf();
-  if (!in || text.str().size() > (1u << 20)) {
+  const auto source = import::open_document(file);
+  std::ifstream in;
+  if (source) in.open(*source, std::ios::binary);
+  std::string text((1u << 20) + 1, '\0');
+  if (in) in.read(text.data(), text.size());
+  if (!in.eof() || in.bad() || in.gcount() == 0) {
     // i18n: notice after a controls file could not be read.
     error(std::format("{} {}", tr("Could not read controls file"), paths::utf8(file.filename())));
     return;
@@ -6509,7 +6580,8 @@ void App::import_controls(const fs::path& file, const std::string& game) {
   // Gear VR controls: a Gear VR game's tab, or the Controls page's Gear VR games.
   const bool gear = for_game ? controls_game_gear_ : controls_gear_tab_;
   ControlsEdit& edit = for_game ? game_controls_ : gear ? gear_edit_ : controls_;
-  const auto imported = controls::import_file(text.str(), kProfiles[edit.profile].path);
+  text.resize(in.gcount());
+  const auto imported = controls::import_file(text, kProfiles[edit.profile].path);
   if (!imported.error.empty()) {
     // i18n: notice; {} is why ("not a controls file").
     error(std::format("{}: {}", tr("Controls not imported"), imported.error));
@@ -6544,9 +6616,17 @@ void App::export_controls(const fs::path& chosen, const std::string& game) {
   const ControlsEdit& edit = in_game ? (game_controls_.custom ? game_controls_ : player_view_)
                              : controls_gear_tab_ ? gear_edit_
                                                   : controls_;
+  const auto& p = kProfiles[edit.profile];
+#ifdef __ANDROID__
+  if (const auto uri = paths::utf8(chosen); uri.starts_with("content://")) {
+    if (write_controls_document(uri, controls::export_file(p.path, edit_choice(edit))))
+      notice_ = trf("Saved {0} controls", p.name);
+    else error(tr("Could not save controls file"));
+    return;
+  }
+#endif
   fs::path file = chosen;
   if (file.extension().empty()) file += ".json";
-  const auto& p = kProfiles[edit.profile];
   std::ofstream out(file, std::ios::binary | std::ios::trunc);
   out << controls::export_file(p.path, edit_choice(edit));
   out.close();
@@ -7730,7 +7810,7 @@ void App::draw_device_rows(const meta::Game* game, bool gear) {
       changed = true;
     }
   };
-  if (shows(Feature::vr_runtime)) {
+  if (shows(Feature::game_settings)) {
     // i18n: Settings, "Emulated headset" card row: the headset games are told they run on.
     device_row(tr("Headset"), "emulated-headset", controls::kHeadsets, chosen.headset);
     // i18n: Settings, "Emulated headset" card row: the controllers games are told they have.

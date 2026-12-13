@@ -45,8 +45,10 @@ void unavailable_entry(CallContext &ctx) {
   log::warn("vrapi", "{} is unsupported", ctx.info().name);
   const auto& name = ctx.info().name;
   ctx.return_x(name == "vrapi_CreateAndroidSurfaceSwapChain" ||
+               name == "vrapi_CreateAndroidSurfaceSwapChain2" ||
+               name == "vrapi_CreateAndroidSurfaceSwapChain3" ||
                name == "vrapi_GetTextureSwapChainAndroidSurface" ||
-               name == "vrapi_ShowSystemUI" ? 0 : std::uint64_t(std::int64_t(abi::unsupported)));
+               name == "vrapi_ReturnToHome" || name == "vrapi_ShowSystemUI" ? 0 : std::uint64_t(std::int64_t(abi::unsupported)));
 }
 void version_string(CallContext& ctx) {
   // This identifies Venture's adapter, not the bundled vendor loader. Like
@@ -137,6 +139,10 @@ void register_libraries() {
       if (is32) a32::register_adapter(lib->soname(), name, unavailable_entry);
       manual(name, unavailable_entry);
     }
+    // These newer stubs have no descriptors in the 32-bit VrApi ABI.
+    if (!is32) for (auto name : {"vrapi_CreateAndroidSurfaceSwapChain2", "vrapi_CreateAndroidSurfaceSwapChain3",
+                                 "vrapi_AnchorKeyboardOverlay", "vrapi_UpdateFoveation", "vrapi_ReturnToHome"})
+      manual(name, unavailable_entry);
     manual("vrapi_GetPredictedTracking2", tracking_return);
     manual("vrapi_GetPredictedTracking", tracking_head_return);
     manual("vrapi_LocateTrackingSpace", pose_return<&guest::vrapi_LocateTrackingSpace>);

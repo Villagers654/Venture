@@ -1,5 +1,6 @@
 #include "android_game/platform/native_platform.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <set>
 #include <unordered_map>
@@ -117,6 +118,11 @@ void NativePlatform::start() {
   log::info("ovrplatform", "{} of {} exports implemented", implemented_, names_.size() - 1);
 }
 
+Session& NativePlatform::ensure_session() {
+  std::call_once(started_, [this] { start(); });
+  return *session_;
+}
+
 std::uint32_t NativePlatform::dispatch(NativeContext& context) noexcept {
   const auto id = context.x[16];
   if (id == 0 || id >= names_.size()) {
@@ -124,10 +130,20 @@ std::uint32_t NativePlatform::dispatch(NativeContext& context) noexcept {
     return VENTURE_NATIVE_EXIT_NONE;
   }
   try {
-    std::call_once(started_, [this] { start(); });
+    ensure_session();
     NativeContextCpu cpu(context);
     hle::CallContext call(cpu, functions_[id], hle::Registers(context.x));
     functions_[id].handler(call);
+#ifdef VENTURE_TEST_FIXED_POSE
+    // Only API names and whether a call returned zero. Never
+    // inspect or log a payload, user ID, request handle or token.
+    const std::string_view name = names_[id];
+    if (name.starts_with("ovr_")) {
+      static std::atomic<unsigned> calls{0};
+      if (calls.fetch_add(1, std::memory_order_relaxed) < 128)
+        log::info("ovrplatform", "Test SDK {} nonzero={} ready={}", name, context.x[0] != 0, session_->initialized());
+    }
+#endif
   } catch (const std::exception& e) {
     log::error("ovrplatform", "{} failed: {}", names_[id], e.what());
     context.x[0] = 0;

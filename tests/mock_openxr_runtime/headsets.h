@@ -22,8 +22,9 @@ struct HeadsetProfile {
 };
 
 namespace headset_lists {
-inline constexpr std::array<std::string_view, 4> quest_extensions{
-    "XR_FB_display_refresh_rate", "XR_FB_color_space", "XR_KHR_locate_spaces", "XR_KHR_android_thread_settings"};
+inline constexpr std::array<std::string_view, 6> quest_extensions{
+    "XR_FB_display_refresh_rate", "XR_FB_color_space", "XR_KHR_locate_spaces", "XR_KHR_android_thread_settings",
+    "XR_META_touch_controller_plus", "XR_FB_touch_controller_pro"};
 inline constexpr std::array<float, 4> quest_rates{72.0f, 80.0f, 90.0f, 120.0f};
 inline constexpr std::array<std::string_view, 1> refresh_only{"XR_FB_display_refresh_rate"};
 inline constexpr std::array<float, 2> frame_rates{90.0f, 120.0f};

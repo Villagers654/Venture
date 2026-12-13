@@ -6,6 +6,7 @@
 #include <system_error>
 
 #include "common/log.h"
+#include "common/environment.h"
 #include "common/paths.h"
 
 namespace venture::android_game {
@@ -44,6 +45,12 @@ void start_log(const std::filesystem::path& obb, std::string_view name) {
   auto previous = folder / (std::string(name) + ".prev.log");
   std::filesystem::rename(file, previous, ec);
   log::set_file(paths::utf8(file));
+  if (name == "vrapi") {
+    const auto settings = obb / "venture-settings.json";
+    environment::load_headset_settings(paths::utf8(settings));
+    if (std::filesystem::exists(settings, ec) && !environment::getenv("VENTURE_HEADSET"))
+      log::warn("vrapi", "Headset settings have no device selection");
+  }
 #if defined(__aarch64__)
   log::info("venture", "{} for arm64-v8a", name);
 #elif defined(__arm__)

@@ -303,6 +303,7 @@ std::shared_ptr<Buffer> optional_buffer(VkDevice device, VkDeviceSize size, std:
   return b;
 }
 struct Pipeline {
+  PFN_vkCmdPushDescriptorSetKHR push{};
   VkDevice device{};
   VkDescriptorSetLayout descriptors{};
   VkPipelineLayout layout{};
@@ -819,6 +820,11 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) 
           1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
   VkDescriptorSetLayoutCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  // Query the KHR spelling through vkGetDeviceProcAddr. Unlike the promoted
+  // core command this resolves only when the device extension is enabled.
+  if (image_mode != depth_mode)
+    created->push = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(raw_device_proc(device, "vkCmdPushDescriptorSetKHR"));
+  if (created->push) di.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
   di.bindingCount = image_mode == depth_mode ? 1 : image_mode && image_mode != bc7_mode ? 3 : 2;
   di.pBindings = bindings;
   checked(vk<PFN_vkCreateDescriptorSetLayout>(device, "vkCreateDescriptorSetLayout")(device, &di, nullptr,
@@ -3549,6 +3555,56 @@ fault_markers::Pass decode_pass(fault_markers::PassKind kind, const DecodeRegion
           source_size, {groups[0], groups[1], groups[2]}, site};
 }
 }  // namespace
+// Push the complete set on every dispatch, including after a guest pipeline
+// change. On older devices the command buffer retains the pool until reset.
+static void bind_texture(DecodeResources& resources, VkCommandBuffer cmd, VkBuffer source,
+                         VkDeviceSize source_size, VkBuffer dest, VkDeviceSize dest_size,
+                         VkImageView destination = VK_NULL_HANDLE) {
+  auto& p = *resources.pipeline;
+  const auto d = p.device;
+  VkDescriptorSet set{};
+  if (!p.push) {
+    resources.destroy_pool = vk<PFN_vkDestroyDescriptorPool>(d, "vkDestroyDescriptorPool");
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
+                                    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 1;
+    pi.poolSizeCount = destination ? 2 : 1;
+    pi.pPoolSizes = sizes;
+    checked(vk<PFN_vkCreateDescriptorPool>(d, "vkCreateDescriptorPool")(d, &pi, nullptr, &resources.pool));
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = resources.pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &p.descriptors;
+    checked(vk<PFN_vkAllocateDescriptorSets>(d, "vkAllocateDescriptorSets")(d, &ai, &set));
+  }
+  VkDescriptorBufferInfo buffers[] = {{source, 0, source_size}, {dest, 0, dest_size}};
+  VkDescriptorImageInfo image{VK_NULL_HANDLE, destination, VK_IMAGE_LAYOUT_GENERAL};
+  VkWriteDescriptorSet writes[3]{};
+  const unsigned count = destination ? 3 : 2;
+  for (unsigned i = 0; i < count; ++i) {
+    auto& w = writes[i];
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = i;
+    w.descriptorCount = 1;
+    if (i == 1 && destination) {
+      w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+      w.pImageInfo = &image;
+    } else {
+      w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w.pBufferInfo = &buffers[i == 0 ? 0 : 1];
+    }
+  }
+  vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+  if (p.push) {
+    p.push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, count, writes);
+  } else {
+    vk<PFN_vkUpdateDescriptorSets>(d, "vkUpdateDescriptorSets")(d, count, writes, 0, nullptr);
+    vk<PFN_vkCmdBindDescriptorSets>(d, "vkCmdBindDescriptorSets")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                                  p.layout, 0, 1, &set, 0, nullptr);
+  }
+}
 std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, VkBuffer source,
                                                VkDeviceSize source_size, VkBuffer dest,
                                                VkDeviceSize dest_size, const DecodeRegion& region,
@@ -3556,37 +3612,10 @@ std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, 
   auto resources = std::make_shared<DecodeResources>();
   resources->pipeline = pipeline(d);
   count_pass(decode_passes, cmd);
-  resources->destroy_pool = vk<PFN_vkDestroyDescriptorPool>(d, "vkDestroyDescriptorPool");
-  auto& p = *resources->pipeline;
-  VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
-  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pi.maxSets = 1;
-  pi.poolSizeCount = 1;
-  pi.pPoolSizes = &size;
-  checked(vk<PFN_vkCreateDescriptorPool>(d, "vkCreateDescriptorPool")(d, &pi, nullptr, &resources->pool));
-  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  ai.descriptorPool = resources->pool;
-  ai.descriptorSetCount = 1;
-  ai.pSetLayouts = &p.descriptors;
-  VkDescriptorSet set{};
-  checked(vk<PFN_vkAllocateDescriptorSets>(d, "vkAllocateDescriptorSets")(d, &ai, &set));
-  VkDescriptorBufferInfo buffers[2] = {{source, 0, source_size}, {dest, 0, dest_size}};
-  VkWriteDescriptorSet writes[2]{};
-  for (std::uint32_t i = 0; i < 2; ++i) {
-    writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    writes[i].dstSet = set;
-    writes[i].dstBinding = i;
-    writes[i].descriptorCount = 1;
-    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[i].pBufferInfo = &buffers[i];
-  }
-  vk<PFN_vkUpdateDescriptorSets>(d, "vkUpdateDescriptorSets")(d, 2, writes, 0, nullptr);
   const std::uint32_t groups[] = {ceil_div(region.width, 8), ceil_div(region.height, 8), 1};
   FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode, region, region.format.decoded, source_size,
                                   groups, site));
-  vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-  vk<PFN_vkCmdBindDescriptorSets>(d, "vkCmdBindDescriptorSets")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout,
-                                                                0, 1, &set, 0, nullptr);
+  bind_texture(*resources, cmd, source, source_size, dest, dest_size);
   std::uint32_t push[8] = {static_cast<std::uint32_t>(region.format.compressed),
                            region.format.width,
                            region.format.height,
@@ -3595,7 +3624,7 @@ std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, 
                            region.row_blocks,
                            region.source_word,
                            region.format.texel_bytes == 8 ? 0x80000000u : 0u};
-  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, resources->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                                       sizeof(push), push);
   vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, groups[0], groups[1], groups[2]);
   return resources;
@@ -3606,34 +3635,13 @@ std::shared_ptr<DecodeResources> record_encode_bc7(VkDevice d, VkCommandBuffer c
   auto resources = std::make_shared<DecodeResources>();
   resources->pipeline = image_pipeline(d, bc7_mode);
   count_pass(bc7_passes, cmd);
-  resources->destroy_pool = vk<PFN_vkDestroyDescriptorPool>(d, "vkDestroyDescriptorPool");
-  auto& p = *resources->pipeline;
-  VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
-  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pi.maxSets = 1; pi.poolSizeCount = 1; pi.pPoolSizes = &size;
-  checked(vk<PFN_vkCreateDescriptorPool>(d, "vkCreateDescriptorPool")(d, &pi, nullptr, &resources->pool));
-  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  ai.descriptorPool = resources->pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &p.descriptors;
-  VkDescriptorSet set{};
-  checked(vk<PFN_vkAllocateDescriptorSets>(d, "vkAllocateDescriptorSets")(d, &ai, &set));
-  VkDescriptorBufferInfo buffers[2] = {{source, 0, source_size}, {dest, 0, dest_size}};
-  VkWriteDescriptorSet writes[2]{};
-  for (std::uint32_t i = 0; i < 2; ++i) {
-    writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    writes[i].dstSet = set; writes[i].dstBinding = i; writes[i].descriptorCount = 1;
-    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[i].pBufferInfo = &buffers[i];
-  }
-  vk<PFN_vkUpdateDescriptorSets>(d, "vkUpdateDescriptorSets")(d, 2, writes, 0, nullptr);
   fault_markers::Pass marked{fault_markers::PassKind::bc7_encode, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_BC7_UNORM_BLOCK,
                              width, height, 0, source_size,
                              {ceil_div(ceil_div(width, 4), 8), ceil_div(ceil_div(height, 4), 8), 1}, site};
   FaultPass pass(cmd, marked);
-  vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-  vk<PFN_vkCmdBindDescriptorSets>(d, "vkCmdBindDescriptorSets")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout,
-                                                                0, 1, &set, 0, nullptr);
+  bind_texture(*resources, cmd, source, source_size, dest, dest_size);
   std::uint32_t push[8] = {width, height};
-  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, resources->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                                       sizeof(push), push);
   vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, marked.groups[0], marked.groups[1], marked.groups[2]);
   return resources;
@@ -3651,37 +3659,13 @@ std::shared_ptr<DecodeResources> record_decode_image(VkDevice d, VkCommandBuffer
   resources->pipeline = image_pipeline(d, region.format.decoded == VK_FORMAT_R8G8B8A8_UNORM
       ? (volume ? 6u : 5u) : (volume ? 3u : 1u) + unsigned(srgb));
   count_pass(decode_passes, cmd);
-  resources->destroy_pool = vk<PFN_vkDestroyDescriptorPool>(d, "vkDestroyDescriptorPool");
-  auto& p = *resources->pipeline;
-  VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
-  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pi.maxSets = 1; pi.poolSizeCount = 2; pi.pPoolSizes = sizes;
-  checked(vk<PFN_vkCreateDescriptorPool>(d, "vkCreateDescriptorPool")(d, &pi, nullptr, &resources->pool));
-  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  ai.descriptorPool = resources->pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &p.descriptors;
-  VkDescriptorSet set{};
-  checked(vk<PFN_vkAllocateDescriptorSets>(d, "vkAllocateDescriptorSets")(d, &ai, &set));
-  VkDescriptorBufferInfo buffers[] = {{source, 0, source_size}, {activation, 0, sizeof(std::uint32_t)}};
-  VkDescriptorImageInfo image{VK_NULL_HANDLE, destination, VK_IMAGE_LAYOUT_GENERAL};
-  VkWriteDescriptorSet writes[3]{};
-  for (unsigned i = 0; i < 3; ++i) {
-    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[i].dstSet = set; writes[i].dstBinding = i; writes[i].descriptorCount = 1;
-    writes[i].descriptorType = i == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    if (i == 1) writes[i].pImageInfo = &image;
-    else writes[i].pBufferInfo = &buffers[i == 0 ? 0 : 1];
-  }
-  vk<PFN_vkUpdateDescriptorSets>(d, "vkUpdateDescriptorSets")(d, 3, writes, 0, nullptr);
   const std::uint32_t groups[] = {ceil_div(region.width, 8), ceil_div(region.height, 8), 1};
   FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode_image, region, region.format.decoded, source_size,
                                   groups, site));
-  vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-  vk<PFN_vkCmdBindDescriptorSets>(d, "vkCmdBindDescriptorSets")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-      p.layout, 0, 1, &set, 0, nullptr);
+  bind_texture(*resources, cmd, source, source_size, activation, sizeof(std::uint32_t), destination);
   std::uint32_t push[] = {unsigned(region.format.compressed), region.format.width, region.format.height,
       region.width, region.height, region.row_blocks, region.source_word, slice};
-  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, resources->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT,
       0, sizeof(push), push);
   vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, groups[0], groups[1], groups[2]);
   return resources;

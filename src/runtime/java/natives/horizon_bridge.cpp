@@ -1,13 +1,23 @@
 #include "java/natives/horizon_bridge.h"
+#ifndef VENTURE_PLATFORM_NATIVE_HOST
 #include "java/jvm.h"
+#endif
 #include "hle/ovrplatform/horizon.h"
 #include "common/log.h"
 #include <jni.h>
 
 namespace venture::java {
 namespace {
+#ifdef VENTURE_PLATFORM_NATIVE_HOST
+ovrplatform::Horizon& client() {
+  static ovrplatform::Horizon bridge(headset_platform_session());
+  return bridge;
+}
+#else
 std::unique_ptr<ovrplatform::Horizon> horizon;
+ovrplatform::Horizon& client() { return *horizon; }
 constexpr auto core = "horizonos/supplement/hzplatformclientcore/HorizonPlatformCore";
+#endif
 template<class F> auto guarded(JNIEnv* env, F action) -> decltype(action()) {
   try { return action(); }
   catch (...) {
@@ -28,7 +38,7 @@ std::string ascii(JNIEnv* env, jstring value) {
   return result;
 }
 jint JNICALL setup(JNIEnv* env, jclass, jstring app) {
-  return guarded(env, [&] { return static_cast<jint>(horizon->setup(ascii(env, app))); });
+  return guarded(env, [&] { return static_cast<jint>(client().setup(ascii(env, app))); });
 }
 jlong JNICALL request(JNIEnv* env, jclass, jstring module, jstring method, jint version,
                       jbyteArray bytes, jint cookie, jboolean subscription) {
@@ -37,13 +47,13 @@ jlong JNICALL request(JNIEnv* env, jclass, jstring module, jstring method, jint 
     std::string data(static_cast<std::size_t>(env->GetArrayLength(bytes)), '\0');
     env->GetByteArrayRegion(bytes, 0, static_cast<jsize>(data.size()), reinterpret_cast<jbyte*>(data.data()));
     if (env->ExceptionCheck()) return 0;
-    return static_cast<jlong>(horizon->request(ascii(env, module), ascii(env, method), version,
+    return static_cast<jlong>(client().request(ascii(env, module), ascii(env, method), version,
                                              data, cookie, subscription));
   });
 }
 jobject JNICALL pop(JNIEnv* env, jclass, jlong session) {
   return guarded(env, [&]() -> jobject {
-    auto message = horizon->pop(static_cast<std::uint64_t>(session));
+    auto message = client().pop(static_cast<std::uint64_t>(session));
     if (!message) return nullptr;
     auto cls = env->FindClass("horizonos/supplement/hzplatformclientcore/HorizonPlatformCore$Message");
     auto ctor = cls ? env->GetMethodID(cls, "<init>", "(JIILjava/lang/String;Ljava/lang/String;)V") : nullptr;
@@ -60,11 +70,12 @@ jobject JNICALL pop(JNIEnv* env, jclass, jlong session) {
   });
 }
 jint JNICALL count(JNIEnv* env, jclass, jlong session) {
-  return guarded(env, [&] { return static_cast<jint>(horizon->count(static_cast<std::uint64_t>(session))); });
+  return guarded(env, [&] { return static_cast<jint>(client().count(static_cast<std::uint64_t>(session))); });
 }
 void JNICALL stop(JNIEnv* env, jclass, jlong session) {
-  guarded(env, [&] { horizon->stop(static_cast<std::uint64_t>(session)); return 0; });
+  guarded(env, [&] { client().stop(static_cast<std::uint64_t>(session)); return 0; });
 }
+#ifndef VENTURE_PLATFORM_NATIVE_HOST
 void register_natives(JNIEnv* env) {
   auto cls = env->FindClass(core);
   if (!cls) {  // runs without venture-framework.jar (guest tests, --boot-native) have no Horizon core
@@ -86,4 +97,36 @@ void install_horizon_bridge(ovrplatform::Session& session) {
   horizon = std::make_unique<ovrplatform::Horizon>(session);
   add_framework_natives(register_natives);
 }
+#else
+}  // namespace
+
+// ART resolves these only for the bundled client's private native methods.
+// Do not register against an OS class or eagerly create a broker session.
+extern "C" JNIEXPORT jint JNICALL
+Java_horizonos_supplement_hzplatformclientcore_HorizonPlatformCore_nativeSetup(
+    JNIEnv* env, jclass cls, jstring app) {
+  log::info("horizon", "Venture Horizon client setup");
+  return setup(env, cls, app);
+}
+extern "C" JNIEXPORT jlong JNICALL
+Java_horizonos_supplement_hzplatformclientcore_HorizonPlatformCore_nativeRequest(
+    JNIEnv* env, jclass cls, jstring module, jstring method, jint version, jbyteArray bytes, jint cookie, jboolean stream) {
+  return request(env, cls, module, method, version, bytes, cookie, stream);
+}
+extern "C" JNIEXPORT jobject JNICALL
+Java_horizonos_supplement_hzplatformclientcore_HorizonPlatformCore_nativePop(
+    JNIEnv* env, jclass cls, jlong session) {
+  return pop(env, cls, session);
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_horizonos_supplement_hzplatformclientcore_HorizonPlatformCore_nativeCount(
+    JNIEnv* env, jclass cls, jlong session) {
+  return count(env, cls, session);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_horizonos_supplement_hzplatformclientcore_HorizonPlatformCore_nativeStop(
+    JNIEnv* env, jclass cls, jlong session) {
+  stop(env, cls, session);
+}
+#endif
 }  // namespace venture::java

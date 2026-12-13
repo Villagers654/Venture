@@ -3,6 +3,9 @@
 #include "common/log.h"
 #include "common/meta/accounts.h"
 #include "hle/ovrplatform/diagnostics.h"
+#ifdef __ANDROID__
+#include "common/platform/android/jni.h"
+#endif
 
 namespace venture::ovrplatform {
 namespace {
@@ -30,7 +33,14 @@ class Brokered final : public Provider {
     std::call_once(cache_once_, [&] {
       if (!venture::meta::valid_account_key(key_) || !valid_id(app_.app_id))
         throw std::invalid_argument("Invalid Platform cache path");
+#ifdef __ANDROID__
+      // Only the launcher initializes VENTURE_DATA_DIR. The game process
+      // supplies its own private files directory through PlatformInit.
+      auto root = venture::android::app().data / "venture";
+      if (!root.is_absolute()) throw std::runtime_error("Missing game data directory");
+#else
       auto root = venture::paths::data_dir();
+#endif
       auto path = root / "accounts" / key_ / "platform" / app_.app_id;
       if (!venture::paths::within(root, path))
         throw std::invalid_argument("Invalid Platform cache path");
@@ -204,11 +214,19 @@ public:
       const bool consume = name == "ovr_IAP_ConsumePurchase";
       std::string account;
       if (purchases || cached || consume) {
+#ifdef __ANDROID__
+        // A separately installed game cannot read the launcher's index.
+        // Its private cache belongs to this app and the broker's verified
+        // app-scoped user. Keep the normal validation on reads and requests.
+        std::lock_guard lock(mutex_);
+        if (!identity_ && user_.id) account = std::to_string(user_.id);
+#else
         // Read only the account index, never the launcher's profile token.
         // This is the same real profile binding used by the direct provider's
         // cache; it is never exposed as a guest app-scoped user ID.
         auto index = venture::meta::AccountVault(venture::paths::data_dir()).index();
         if (auto selected = index.find(key_)) account = selected->account_id;
+#endif
       }
       if (cached) {
         std::lock_guard lock(mutex_);

@@ -431,7 +431,8 @@ protected:
   // Writes `file` over the installed expansion file `name` (an OBB of its
   // plan), on the import worker. The store's file is not kept: restore_obb
   // removes the replacement and downloads the game's files again from the store.
-  void replace_obb(std::string_view app_id, const std::string &name, const fs::path &file);
+  // An empty expansion name selects a matching replacement APK.
+  void replace_game_file(std::string_view app_id, const std::string &name, const fs::path &file);
   void restore_obb(std::string_view app_id, const std::string &name);
   // The installs a mod or patched APK for `package` can go to, best first: the
   // shown page's, then those whose version the mod names (`version`, if any),

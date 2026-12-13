@@ -23,6 +23,7 @@ struct Library {
 };
 constexpr Library kMetaLibraries[]{
     {"libvrapi.so", Supply::vrapi},
+    {"libvrintegrationloader.so", Supply::vrintegration},
     {"libopenxr_loader.so", Supply::openxr_loader},
     {"libovrplatformloader.so", Supply::platform},
     {"libovrplatform.so", Supply::platform},
@@ -38,6 +39,7 @@ bool contains(const std::vector<std::string>& list, std::string_view value) {
 ApkProfile profile(const Manifest& manifest, std::span<const std::string> entry_names) {
   ApkProfile out;
   out.package = manifest.package;
+  out.horizon_platform = manifest.horizon_platform;
   out.min_sdk = manifest.min_sdk;
   out.target_sdk = manifest.target_sdk;
   out.required_features = manifest.required_features;
@@ -86,11 +88,46 @@ ApkProfile profile(const fs::path& apk) {
   return out;
 }
 
+void complete_launch_markers(HostProfile& host, std::string_view manufacturer,
+                             std::string_view brand, std::string_view model) {
+  // Match a complete vendor word, avoiding unrelated model names.
+  const auto matches = [&](std::string_view vendor) {
+    for (auto id : {manufacturer, brand, model}) {
+      id = id.substr(0, id.find_first_of(" -_"));
+      if (id.size() != vendor.size()) continue;
+      if (std::ranges::equal(id, vendor, [](char a, char b) {
+            return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+          })) return true;
+    }
+    return false;
+  };
+  auto category = [&](const char* tag) {
+    if (!contains(host.launch_categories, tag)) host.launch_categories.emplace_back(tag);
+  };
+  auto metadata = [&](const char* key) {
+    if (std::ranges::none_of(host.launch_metadata, [&](const auto& pair) { return pair.first == key; }))
+      host.launch_metadata.emplace_back(key, "vr");
+  };
+  if (matches("pico")) {
+    category("com.picovr.intent.category.VR");
+    category("org.khronos.openxr.intent.category.IMMERSIVE_HMD");
+    metadata("pvr.app.type");
+  } else if (matches("pimax")) {
+    metadata("com.pimax.vr.application.mode");
+  }
+}
+
 Plan plan(const ApkProfile& apk, const HostProfile& host) {
   Plan out;
   if (host.android_api > 0 && apk.min_sdk > host.android_api)
     out.blockers.push_back("The game needs Android API " + std::to_string(apk.min_sdk) + "; the headset has " +
                            std::to_string(host.android_api) + ".");
+
+  // Android 14 requires target 23, Android 15 requires target 24. The
+  // adapted game must use runtime permissions, even on its first install.
+  const auto minimum_target = host.android_api >= 35 ? 24 : host.android_api >= 34 ? 23 : 0;
+  if (apk.target_sdk > 0 && apk.target_sdk < minimum_target)
+    out.raise_target_sdk = minimum_target;
 
   // The device's preferred ABI that the game ships wins. An ARM32-only game on
   // a CPU without AArch32 runs through Venture's translator instead.
@@ -131,10 +168,13 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
   if (!host.platform_service)
     if (const auto copies = apk.platform_copies.find(out.abi); copies != apk.platform_copies.end())
       for (const auto& copy : copies->second) out.replace.push_back({copy, Supply::platform_alias});
-  out.platform_broker = std::ranges::any_of(out.replace, [](const Replacement& r) {
-    return r.with == Supply::platform || r.with == Supply::platform_alias;
-  });
-  out.meta_java = !host.vrapi;  // Meta's Java classes come with its VR OS
+  // A Java-only Horizon client can need the broker even with no legacy
+  // Platform SDK in the APK. Both front ends share one verified session.
+  out.platform_broker = (apk.horizon_platform && !host.platform_service) ||
+      std::ranges::any_of(out.replace, [](const Replacement& r) {
+        return r.with == Supply::platform || r.with == Supply::platform_alias;
+      });
+  out.meta_java = !host.vrapi || out.platform_broker;  // Meta's Java classes come with its VR OS
 
   if (xr) {
     if (!host.xr_extensions.contains("XR_KHR_opengl_es_enable") &&
@@ -192,10 +232,36 @@ axml::Node named(std::string tag, std::string name) {
 }
 }  // namespace
 
+bool Plan::supplies_vrapi() const {
+  return std::ranges::any_of(replace, [](const Replacement& r) { return r.with == Supply::vrapi; });
+}
+
+bool Plan::supplies_xr_loader() const {
+  return std::ranges::any_of(replace, [](const Replacement& r) {
+    return r.with == Supply::vrapi || r.with == Supply::openxr_loader;
+  });
+}
+
 std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, const Plan& plan) {
   auto document = axml::parse(xml);
   auto& root = document.root;
   const auto package = attribute_text(root, 0, "package");
+  if (plan.raise_target_sdk) {
+    constexpr std::uint32_t target_sdk = 0x01010270;
+    for (auto& child : root.children) {
+      if (child.text || child.name != "uses-sdk") continue;
+      const auto id = child.attribute(target_sdk, "targetSdkVersion") ? target_sdk : 0u;
+      child.set_value(id, "targetSdkVersion", axml::kIntDec, std::uint32_t(plan.raise_target_sdk));
+    }
+  }
+  if (plan.platform_broker) {
+    // Resolve the client from the adapted package, including on a test
+    // headset that could otherwise put the OS implementation first.
+    std::erase_if(root.children, [](const axml::Node& node) {
+      return node.name == "uses-horizonos-supplement" &&
+             attribute_text(node, kNameId, "name") == "horizonos-supplement-hzplatformclientcore";
+    });
+  }
   axml::Node* application = nullptr;
   for (auto& child : root.children)
     if (!child.text && child.name == "application") {
@@ -207,15 +273,27 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
   if (!plan.add_categories.empty()) {
     axml::Node* activity = nullptr;
     axml::Node* filter = nullptr;
+    // A companion panel or a settings activity can have a MAIN filter
+    // before the game's immersive entry point, even on the same activity.
+    // Attach the host categories to that VR filter if the APK declares it.
+    bool immersive = false;
     for (auto& child : application->children) {
       if (child.text || child.name != "activity") continue;
-      for (auto& f : child.children)
-        if (is_main_filter(f)) {
+      for (auto& f : child.children) {
+        if (!is_main_filter(f)) continue;
+        immersive = std::ranges::any_of(f.children, [](const axml::Node& c) {
+          if (c.text || c.name != "category") return false;
+          const auto name = attribute_text(c, kNameId, "name");
+          return name == "com.oculus.intent.category.VR" || name == "com.picovr.intent.category.VR" ||
+                 name == "org.khronos.openxr.intent.category.IMMERSIVE_HMD";
+        });
+        if (!filter || immersive) {
           activity = &child;
           filter = &f;
-          break;
         }
-      if (activity) break;
+        if (immersive) break;
+      }
+      if (immersive) break;
     }
     if (!activity) {
       // Only an alias launches: the activity it names gets a MAIN filter.
@@ -247,9 +325,7 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
   // The Khronos Android loader Venture supplies (as libopenxr_loader.so or
   // inside libvrapi.so) finds the runtime through the runtime broker's content
   // provider, which Android 11 hides unless the game declares it.
-  const bool khronos_loader = std::ranges::any_of(plan.replace, [](const Replacement& r) {
-    return r.with == Supply::vrapi || r.with == Supply::openxr_loader;
-  });
+  const bool khronos_loader = plan.supplies_xr_loader();
   if (plan.platform_broker || khronos_loader) {
     auto has = [](const axml::Node& parent, std::string_view tag, std::string_view name) {
       return std::ranges::any_of(parent.children, [&](const axml::Node& c) {
@@ -267,9 +343,10 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
       if (!has(root, "uses-permission", name)) before.push_back(named("uses-permission", std::string(name)));
     };
     axml::Node queries{.name = "queries"};
-    if (plan.platform_broker) {
-      permission("android.permission.INTERNET");
-      // The Platform broker binds the Venture app's service.
+    if (plan.platform_broker) permission("android.permission.INTERNET");
+    if (plan.platform_broker || plan.supplies_vrapi()) {
+      // The Platform broker binds the app. Unity's Gear VR provider
+      // checks that the package providing the local VrApi is installed.
       if (!queried([](const axml::Node& c) {
             return !c.text && c.name == "package" && attribute_text(c, kNameId, "name") == kVenturePackage;
           }))
@@ -278,12 +355,22 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
     if (khronos_loader) {
       permission(kOpenXrPermission);
       permission(kOpenXrSystemPermission);
-      if (!queried([](const axml::Node& c) {
-            return !c.text && c.name == "provider" &&
-                   attribute_text(c, kAuthoritiesId, "authorities").find(kRuntimeBroker) != std::string::npos;
-          })) {
+      // A game may already query just one broker. Android matches complete
+      // authorities in a semicolon-separated list, not substrings.
+      std::string missing;
+      for (auto broker : {kRuntimeBroker, kSystemRuntimeBroker}) {
+        const std::string token = ";" + std::string(broker) + ";";
+        if (!queried([&](const axml::Node& c) {
+              return !c.text && c.name == "provider" &&
+                     (";" + attribute_text(c, kAuthoritiesId, "authorities") + ";").contains(token);
+            })) {
+          if (!missing.empty()) missing += ';';
+          missing += broker;
+        }
+      }
+      if (!missing.empty()) {
         axml::Node provider{.name = "provider"};
-        provider.set(kAuthoritiesId, "authorities", std::string(kRuntimeBrokers));
+        provider.set(kAuthoritiesId, "authorities", missing);
         queries.children.push_back(std::move(provider));
       }
     }
@@ -293,8 +380,9 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
     }) - root.children.begin();
     root.children.insert(root.children.begin() + index, before.begin(), before.end());
     application = &root.children[std::size_t(index) + before.size()];
-    if (plan.platform_broker && !has(*application, "provider", kPlatformProvider)) {
-      auto provider = named("provider", std::string(kPlatformProvider));
+    const auto startup = plan.platform_broker ? kPlatformProvider : kSettingsProvider;
+    if (!has(*application, "provider", startup)) {
+      auto provider = named("provider", std::string(startup));
       provider.set(kAuthoritiesId, "authorities", package + ".venture_platform");
       provider.set_value(kExportedId, "exported", axml::kBoolean, 0);
       // Started before the game's own providers, so its first Platform call finds the library ready.

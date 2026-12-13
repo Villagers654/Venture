@@ -41,6 +41,7 @@ final class ConvertSuperInit {
     /** The ordinal-th invoke-direct <init> of method initializes a target with superclass.<init>(params). */
     record Request(String method, int ordinal, String target, String superclass, String[] params) {}
     private final List<Request> requests = new ArrayList<>();
+    private final Set<String> crossPackageCatches = new HashSet<>();
     final Map<String, String> parents = new HashMap<>();
     final Map<String, Set<String>> constructors = new HashMap<>();
     final Map<String, Map<Integer, Site>> sites = new HashMap<>();  // "Lowner;->name(desc)" -> ordinal -> site
@@ -61,8 +62,17 @@ final class ConvertSuperInit {
                 plan.parents.put(cls.className, cls.superClass);
                 Set<String> declared = new HashSet<>();
                 if (cls.methods != null)
-                    for (DexMethodNode m : cls.methods)
+                    for (DexMethodNode m : cls.methods) {
                         if (m.method.getName().equals("<init>")) declared.add(m.method.getDesc());
+                        // R8 can move a handler out of its exception's package (Media3).
+                        // Collect these during the multidex pass: the exception may
+                        // be defined in a different file from the handler.
+                        if (m.codeNode != null && m.codeNode.tryStmts != null)
+                            for (TryCatchNode t : m.codeNode.tryStmts)
+                                for (String type : t.type)
+                                    if (type != null && !samePackage(cls.className, type))
+                                        plan.crossPackageCatches.add(type);
+                    }
                 plan.constructors.put(cls.className, declared);
             }
             for (DexClassNode cls : dex.clzs)
@@ -232,9 +242,16 @@ final class ConvertSuperInit {
 
     static String desc(String[] params) { return "(" + String.join("", params) + ")V"; }
 
+    private static boolean samePackage(String a, String b) {
+        int slash = a.lastIndexOf('/');
+        return slash == b.lastIndexOf('/') && a.regionMatches(0, b, 0, slash + 1);
+    }
+
     /** Applies the plan to one DEX before translation. */
     void apply(DexFileNode dex) {
         for (DexClassNode cls : dex.clzs) {
+            // HotSpot checks class accessibility when resolving a catch type.
+            if (crossPackageCatches.contains(cls.className)) cls.access |= DexConstants.ACC_PUBLIC;
             if (cls.methods != null)
                 for (DexMethodNode m : cls.methods) {
                     Map<Integer, Site> at = sites.get(key(m.method));

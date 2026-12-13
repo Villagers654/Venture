@@ -18,6 +18,12 @@
 #include "xr/host_extensions.h"
 #include "xr/host_xr.h"
 
+#ifdef VENTURE_TEST_XR_FALLBACKS
+#include <android/log.h>
+__attribute__((constructor)) static void test_vrapi_loaded() {
+  __android_log_print(ANDROID_LOG_INFO, "VentureQuestLayer", "Test xr guest VrApi loaded");
+}
+#endif
 namespace venture::vrapi_native {
 namespace {
 std::mutex java_mutex;
@@ -44,6 +50,25 @@ JavaVM *java_vm() {
 jobject activity() {
   std::lock_guard lock(java_mutex);
   return g_activity;
+}
+// Older mobile OVRPlugin versions import this even when their Home button
+// is never used. Yield to Android's previous task without a vendor intent.
+void return_to_home(const hle::vrapi::abi::Java *java) {
+  auto *vm = java && java->vm ? reinterpret_cast<JavaVM *>(java->vm) : java_vm();
+  auto owner = java && java->activity ? reinterpret_cast<jobject>(java->activity) : activity();
+  if (!vm || !owner) return;
+  JNIEnv *env = nullptr;
+  const auto state = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+  if (state != JNI_OK && (state != JNI_EDETACHED || vm->AttachCurrentThread(&env, nullptr) != JNI_OK)) return;
+  if (!env->ExceptionCheck()) {
+    const auto type = env->FindClass("android/app/Activity");
+    if (type && env->IsInstanceOf(owner, type)) {
+      if (auto back = env->GetMethodID(type, "moveTaskToBack", "(Z)Z")) env->CallBooleanMethod(owner, back, JNI_TRUE);
+    }
+    if (type) env->DeleteLocalRef(type);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  if (state == JNI_EDETACHED) vm->DetachCurrentThread();
 }
 }  // namespace venture::vrapi_native
 
@@ -92,10 +117,24 @@ void initialize(HostXr &h, JavaVM *vm, jobject activity) {
     return;
   }
   std::vector<XrExtensionProperties> extensions(count, {XR_TYPE_EXTENSION_PROPERTIES});
-  xrEnumerateInstanceExtensionProperties(nullptr, count, &count, extensions.data());
+  if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, count, &count, extensions.data())) ||
+      count > extensions.size()) {
+    h.error = "The headset's OpenXR extension list could not be read";
+    return;
+  }
+  extensions.resize(count);
+#ifdef VENTURE_TEST_XR_FALLBACKS
+  log::info("xr", "Test build: minimal OpenXR graphics, Android, time and controller extensions");
+#endif
   for (const auto &e : extensions) {
-    h.available_extensions.emplace(e.extensionName, e.extensionVersion);
     const std::string_view name = e.extensionName;
+#ifdef VENTURE_TEST_XR_FALLBACKS
+    if (name != "XR_KHR_android_create_instance" && name != "XR_KHR_convert_timespec_time" &&
+        name != "XR_BD_controller_interaction" && name != "XR_EXT_hand_tracking" &&
+        name != "XR_KHR_opengl_es_enable" && name != "XR_KHR_vulkan_enable" && name != "XR_KHR_vulkan_enable2")
+      continue;
+#endif
+    h.available_extensions.emplace(e.extensionName, e.extensionVersion);
     bool usable = false;
     for (auto wanted : kHostExtensions) usable |= wanted == name;
     for (auto wanted : kAndroidExtensions) usable |= wanted == name;

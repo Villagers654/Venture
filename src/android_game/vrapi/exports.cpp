@@ -136,6 +136,16 @@ VENTURE_VRAPI_EXPORT TextureSwapChain *vrapi_CreateAndroidSurfaceSwapChain(std::
   return nullptr;
 }
 VENTURE_VRAPI_EXPORT jobject vrapi_GetTextureSwapChainAndroidSurface(TextureSwapChain *) { return nullptr; }
+// OVRPlugin imports these optional entry points at link time even when
+// the game never requests a surface. As with the original surface API,
+// return no surface and do not interpret version-specific arguments.
+VENTURE_VRAPI_EXPORT TextureSwapChain *vrapi_CreateAndroidSurfaceSwapChain2(...) { return nullptr; }
+VENTURE_VRAPI_EXPORT TextureSwapChain *vrapi_CreateAndroidSurfaceSwapChain3(...) { return nullptr; }
+VENTURE_VRAPI_EXPORT std::int32_t vrapi_AnchorKeyboardOverlay(...) { return unsupported; }
+VENTURE_VRAPI_EXPORT std::int32_t vrapi_UpdateFoveation(...) { return unsupported; }
+#if defined(__LP64__)
+VENTURE_VRAPI_EXPORT void vrapi_ReturnToHome(const Java *java) { vrapi_native::return_to_home(java); }
+#endif
 VENTURE_VRAPI_EXPORT bool vrapi_ShowSystemUI(const Java *, std::int32_t) {
   log::warn("vrapi", "vrapi_ShowSystemUI is unsupported");
   return false;

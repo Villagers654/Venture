@@ -99,21 +99,6 @@ bool boolean(const Json& j, const char* key) {
 }
 constexpr std::string_view alphabet =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-std::string encode(const Blob& bytes) {
-  std::string out;
-  for (std::size_t i = 0; i < bytes.size(); i += 3) {
-    auto n = std::uint32_t(std::to_integer<unsigned>(bytes[i])) << 16;
-    if (i + 1 < bytes.size())
-      n |= std::to_integer<unsigned>(bytes[i + 1]) << 8;
-    if (i + 2 < bytes.size())
-      n |= std::to_integer<unsigned>(bytes[i + 2]);
-    out += alphabet[(n >> 18) & 63];
-    out += alphabet[(n >> 12) & 63];
-    out += i + 1 < bytes.size() ? alphabet[(n >> 6) & 63] : '=';
-    out += i + 2 < bytes.size() ? alphabet[n & 63] : '=';
-  }
-  return out;
-}
 Blob decode(std::string_view value) {
   require(value.size() % 4 == 0 && value.size() <= 2732); // OVR_Requests_Leaderboard.h: 2 KiB
   Blob out;
@@ -338,7 +323,7 @@ Result execute(Provider& provider, const Operation& op, const RequestArgs& args,
       require(bytes.size() <= 2048 && bytes.size() == arg<std::uint32_t>(args, metric ? 4 : 3));
       fields = {{"api_name", name(args)},
                 {"score", std::to_string(arg<std::int64_t>(args, 1))},
-                {"extra_data_base64", encode(bytes)}};
+                {"extra_data_base64", encode_leaderboard_data(bytes)}};
       if (metric)
         fields.emplace_back("supplementary_metric", std::to_string(arg<std::int64_t>(args, 2)));
       if (arg<bool>(args, metric ? 5 : 4))
@@ -370,8 +355,24 @@ Result execute(Provider& provider, const Operation& op, const RequestArgs& args,
     return {failure(ErrorCode::invalid_argument)};
   }
   auto response = provider.graph_request({std::string(endpoint), fields, {}, {}, {}, page, policy.retry_reads}, stop);
-  if (auto error = http_response_error(response))
+  if (auto error = http_response_error(response)) {
+    // A leaderboard can reject a centered read because the player is
+    // unranked (12074). Games distinguish that from a transport failure.
+    // The response message can contain private data. Copy only the number.
+    if (endpoint == "leaderboard-entries" && response.status == 400 && error.code == ErrorCode::unavailable) {
+      const auto body = Json::parse(response.body, nullptr, false);
+      if (body.is_object() && body.contains("error") && body["error"].is_object()) {
+        const auto& detail = body["error"];
+        if (detail.contains("code") && detail["code"].is_number_integer() && detail["code"] > 0 &&
+            detail["code"] <= std::numeric_limits<std::int32_t>::max()) {
+          error.service_code = detail["code"].get<std::int32_t>();
+          error.message = error.service_code == 12074 ? "This player has no rank on the leaderboard."
+                                                       : "The leaderboard service declined the request.";
+        }
+      }
+    }
     return {std::move(error)};
+  }
   std::string_view stage = "json";
   try {
     Result result;
@@ -398,6 +399,22 @@ Result execute(Provider& provider, const Operation& op, const RequestArgs& args,
   }
 }
 } // namespace
+std::string encode_leaderboard_data(const Blob& bytes) {
+  std::string out;
+  out.reserve((bytes.size() + 2) / 3 * 4);
+  for (std::size_t i = 0; i < bytes.size(); i += 3) {
+    auto n = std::uint32_t(std::to_integer<unsigned>(bytes[i])) << 16;
+    if (i + 1 < bytes.size())
+      n |= std::to_integer<unsigned>(bytes[i + 1]) << 8;
+    if (i + 2 < bytes.size())
+      n |= std::to_integer<unsigned>(bytes[i + 2]);
+    out += alphabet[(n >> 18) & 63];
+    out += alphabet[(n >> 12) & 63];
+    out += i + 1 < bytes.size() ? alphabet[(n >> 6) & 63] : '=';
+    out += i + 2 < bytes.size() ? alphabet[n & 63] : '=';
+  }
+  return out;
+}
 void register_progression_endpoints(HttpTransport& http) {
   http.register_endpoint(
       {"leaderboards", HttpMethod::get, "/{app}/leaderboards", {"api_name", "fields"}});

@@ -907,6 +907,7 @@ struct Run {
   std::optional<Clock::time_point> started, ended;
   std::string result;
   bool failed = false;
+  bool unfinished = false;
 };
 Run read_run(const fs::path &log, const fs::path &console) {
   Run run;
@@ -972,6 +973,7 @@ Run read_run(const fs::path &log, const fs::path &console) {
     run.result = library::runtime_failure(text, 128 + *guest_signal);
     run.failed = true;
   } else {
+    run.unfinished = true;
     run.result = "no exit recorded (still running, or Venture was closed while it ran)";
   }
   return run;
@@ -1573,6 +1575,8 @@ fs::path write_debug_report(const DebugReport &request) {
     } else if (const auto freezes = stall::freeze_cause(records)) {
       out += freezes->cause + "\n";
       steps.push_back(freezes->advice);
+    } else if (run->unfinished) {
+      out += "Venture recorded no exit. The game may still be running or may have stalled during startup or play.\n";
     } else {
       out += "The last run did not fail. If the problem happened in an earlier run, start the game again, "
              "reproduce it, then send a new report.\n";

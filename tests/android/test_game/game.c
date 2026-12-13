@@ -37,6 +37,8 @@ typedef int32_t (*PlatformInit)(const char*, jobject, JNIEnv*);
 typedef int32_t (*VrapiInit)(const InitParms*);
 typedef const char* (*VrapiVersion)(void);
 
+void start_frames(ANativeActivity* activity, ANativeWindow* window);
+
 static void run(ANativeActivity* activity) {
   JNIEnv* env = activity->env;
   say("start %s", GAME_ABI);
@@ -60,21 +62,21 @@ static void run(ANativeActivity* activity) {
     if (init) {
       // VRAPI_STRUCTURE_TYPE_INIT_PARMS, VrApi 1.1, OpenGL ES 3.
       InitParms parms = {1, 1, 1, 1, 0, 0x10300, {activity->vm, env, activity->clazz}};
-      say("vrapi: vrapi_Initialize returned %d", init(&parms));
+      int result = init(&parms);
+      say("vrapi: vrapi_Initialize returned %d", result);
+      if (result == 0) {
+        activity->instance = vrapi;
+        activity->callbacks->onNativeWindowCreated = start_frames;
+        return;
+      }
     }
   }
   say("done %s", GAME_ABI);
-}
-
-static void on_window(ANativeActivity* activity, ANativeWindow* window) {
-  (void)window;
-  (void)activity;
+  ANativeActivity_finish(activity);
 }
 
 JNIEXPORT void ANativeActivity_onCreate(ANativeActivity* activity, void* saved, size_t size) {
   (void)saved;
   (void)size;
-  activity->callbacks->onNativeWindowCreated = on_window;
   run(activity);
-  ANativeActivity_finish(activity);
 }

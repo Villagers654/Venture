@@ -187,7 +187,19 @@ App::App(Options options) : Core(std::move(options)) {
     platform.Platform_SetImeDataFn = set_ime_data;
   textures_ =
       std::make_unique<TextureCache>(renderer_, data_, [this] { wake(); });
+#ifdef VENTURE_TEST_FIXED_POSE
+  // Reuse the account library for selection during repeated headset checks.
+  // A pinned download still lists the official builds, checks current ownership
+  // through Store::owned_plan and validates the build's parent application.
+  const bool cached_play = options_.smoke_play && !options_.smoke_headset.empty() &&
+                           !options_.smoke_select.empty() && !game_owners(options_.smoke_select).empty();
+  const bool cached_build = !options_.smoke_install.empty() &&
+                            !meta::version_binary(options_.smoke_install).empty() &&
+                            !game_owners(std::string(meta::base_app(options_.smoke_install))).empty();
+  start(!cached_play && !cached_build);
+#else
   start();
+#endif
   if (options_.smoke_install.empty() && !options_.launch_requested)
     SDL_ShowWindow(window_);
   if (options_.smoke_view == "downloads")
@@ -337,6 +349,8 @@ void App::smoke_install() {
   if (options_.smoke_install.empty() || smoke_exit_ || refreshing_ || scanning_)
     return;
   const auto app = options_.smoke_install;
+  const std::string base(meta::base_app(app));
+  const auto binary = meta::version_binary(app);
   if (!smoke_install_home_)
     smoke_install_home_ = account_key_;
   auto finish = [&](std::string error) {
@@ -366,7 +380,7 @@ void App::smoke_install() {
     // A failed refresh says nothing about ownership.
     if (!refresh_error_.empty())
       return finish("Could not read the Meta library: " + refresh_error_);
-    if (game_owners(app).empty()) {
+    if (game_owners(base).empty()) {
       // An account's library is read while it is active, as when the user
       // switches accounts to find a game.
       smoke_install_tried_.insert(account_key_);
@@ -386,11 +400,24 @@ void App::smoke_install() {
       }
       return;
     }
-    auto g = game(app);
+    auto g = game(base);
     if (!g)
       return finish("Unknown game.");
     try {
-      install_for_owner(*g);
+      if (binary.empty()) {
+        install_for_owner(*g);
+      } else {
+        if (builds_error_.contains(base)) return finish("Could not list store versions.");
+        if (!builds_.contains(base)) {
+          request_builds(base);
+          return;
+        }
+        const auto& builds = builds_.at(base);
+        const auto it = std::ranges::find(builds, binary, &meta::Build::binary_id);
+        if (it == builds.end()) return finish("Version unavailable for this account.");
+        if (const auto* current = installed_build(base, binary); current && current->complete) return finish({});
+        if (!install_versions(*g, {*it}, {})) return finish("Could not queue this version.");
+      }
     } catch (...) {
       return finish(exception_text());
     }
@@ -557,7 +584,7 @@ void App::tick() {
 }
 #ifndef __ANDROID__
 // SDL's dialogs give paths here (launcher/document_picker.h).
-bool pick_documents(bool, std::function<void(std::vector<std::string>)>) { return false; }
+bool pick_documents(bool, std::function<void(std::vector<std::string>)>, bool) { return false; }
 #endif
 
 void App::choose_import(bool folder) {
@@ -622,6 +649,15 @@ void App::choose_save_folder(const std::string &app_id) {
 }
 
 void App::choose_controls_file(bool save, const std::string &game) {
+  if (pick_documents(false, [this, save, game](std::vector<std::string> uris) {
+        if (uris.size() != 1) return;
+        {
+          std::lock_guard lock(import_mutex_);
+          controls_file_picks_.push_back({save, game, paths::from_utf8(uris.front())});
+        }
+        wake();
+      }, save))
+    return;
   auto picked = [](void *data, const char *const *files, int) {
     std::unique_ptr<std::pair<App *, ControlsFilePick>> pick(static_cast<std::pair<App *, ControlsFilePick> *>(data));
     if (!files) {
@@ -675,7 +711,7 @@ void App::take_import_picks() {
   }
   for (auto &[id, obb, file] : mod_picks)
     action([&] {
-      if (!obb.empty()) return replace_obb(id, obb, file);
+      if (!obb.empty() || !shows(Feature::runtime_mod_loader)) return replace_game_file(id, obb, file);
       if (!add_mod_file(file, id))
         throw std::runtime_error(i18n::trf("No mod of this game takes {0}.", paths::utf8(file.filename())));
     });
@@ -695,6 +731,15 @@ void App::take_dropped(const fs::path &file) {
 }
 
 void App::choose_mod_file(const std::string &app_id, const std::string &obb) {
+  if ((!obb.empty() || !shows(Feature::runtime_mod_loader)) && pick_documents(false, [this, app_id, obb](std::vector<std::string> uris) {
+        if (uris.size() != 1) return;
+        {
+          std::lock_guard lock(import_mutex_);
+          mod_picks_.push_back({app_id, obb, paths::from_utf8(uris.front())});
+        }
+        wake();
+      }))
+    return;
   struct Pick {
     App *app;
     std::string id, obb;
@@ -725,6 +770,21 @@ void App::report_smoke() {
   if (options_.smoke_report.empty() || smoke_reported_)
     return;
   smoke_reported_ = true;
+#ifdef __ANDROID__
+  if (options_.smoke_report == "log") {
+    // Only aggregate counters belong in logcat. Don't capture the user's screen.
+    if (options_.smoke_view == "standalone-tour")
+      log::info("launcher", "UI tour landscapeTitle={} settings={} controls={} mods={} gameControls={} gameSettings={}",
+                smoke_pages_.title, smoke_pages_.settings, smoke_pages_.controls, smoke_pages_.mods,
+                smoke_pages_.game_controls, smoke_pages_.game_settings);
+    log::info("launcher", "Launcher features controls={} display={} gameSettings={} mods={} language={} mirror={}",
+              shows(Feature::controls), shows(Feature::display), shows(Feature::game_settings),
+              shows(Feature::game_mods), shows(Feature::game_language), shows(Feature::desktop_mirror));
+    log::info("launcher", "Library check signedIn={} installed={} visible={} artworkTextures={}",
+              session_.has_value(), installs_.size(), visible_games().size(), textures_->size());
+    return;
+  }
+#endif
   Json report{{"signedIn", session_.has_value()},
               {"accounts", accounts_.size()},
               {"offline", options_.offline},

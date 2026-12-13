@@ -1,0 +1,19 @@
+{
+  global:
+    __dynamic_cast;
+    __cxa_*;
+    __gxx_personality_v0;
+    __aeabi_*;
+    _Unwind_*;
+    _ZN10__cxxabiv1*;
+    _ZNK10__cxxabiv1*;
+    _ZTIN10__cxxabiv1*;
+    _ZTVN10__cxxabiv1*;
+    _ZTISt*;
+    _ZTVSt*;
+    _ZNSt*;
+    _ZSt*;
+    _Zn*;
+    _Zd*;
+  local: *;
+};

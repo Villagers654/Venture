@@ -6,8 +6,8 @@
 // The game's frame loop pays a timestamp and a ring-buffer write per frame
 // (ended()) and an atomic store per xrWaitFrame (waited()). A thread of the
 // layer drains the ring once a second into the session's histogram, writes a
-// summary of the session so far every minute (games are often closed without
-// ending their session) and the final one when the session ends.
+// summary after five seconds and at least 100 frames, then every minute
+// (games often close without ending their session) and when the session ends.
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -26,7 +26,7 @@ public:
 
   // xrWaitFrame returned with this predicted display period.
   void waited(std::int64_t period_ns) { period_.store(period_ns, std::memory_order_relaxed); }
-  // xrEndFrame was called: one frame submitted.
+  // xrEndFrame succeeded.
   void ended();
 
 private:

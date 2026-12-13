@@ -279,6 +279,12 @@ std::int64_t readlink_at(int dir, const char* p, char* out, std::uint64_t size) 
 std::int64_t readlink_file(const char* p, char* out, std::uint64_t n) {
   return readlink_at(at_cwd, p, out, n);
 }
+std::int64_t readlink_checked(const char* p, char* out, std::uint64_t n, std::uint64_t size) {
+  return n > size ? failure(err::eoverflow) : readlink_file(p, out, n);
+}
+std::int64_t readlink_at_checked(int dir, const char* p, char* out, std::uint64_t n, std::uint64_t size) {
+  return n > size ? failure(err::eoverflow) : readlink_at(dir, p, out, n);
+}
 struct Directory {
   int fd;
   std::vector<Dirent> entries;
@@ -755,6 +761,8 @@ void register_files(HleLibrary& lib) {
   B("realpath", realpath_file);
   B("readlink", readlink_file);
   B("readlinkat", readlink_at);
+  B("__readlink_chk", readlink_checked);
+  B("__readlinkat_chk", readlink_at_checked);
   B("opendir", opendir_file);
   B("fdopendir", fdopendir_file);
   B("readdir", readdir_file);

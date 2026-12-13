@@ -482,10 +482,12 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
   // without D3D11VA. FFmpeg's format negotiation falls back to software
   // decoding for stream profiles or sizes the hardware does not support.
   const auto pixels=std::int64_t(t.width)*t.height;
-  const bool large=pixels>4096LL*2160,gpu_consumer=surface && shared_images && pixels>=1280LL*720;
+  const bool hd=pixels>=1280LL*720,gpu_consumer=surface && shared_images && hd;
+  const bool avc=codec_id(t.mime)==AV_CODEC_ID_H264;
+  const bool accelerate=prefer_hardware_readback(t);
   // FFmpeg's AV1 decoder only drives hardware: it decodes on the GPU or not at all.
   const bool hardware_only=video && codec_id(t.mime)==AV_CODEC_ID_AV1;
-  if(video && (large || gpu_consumer || hardware_only) && hardware_video_allowed()) {
+  if(video && (accelerate || gpu_consumer || hardware_only) && hardware_video_allowed()) {
     auto offers=[&](AVHWDeviceType type) {
       for(int index=0;auto config=a.avcodec_get_hw_config(codec,index);++index)
         if(config->device_type==type && (config->methods&AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))return true;
@@ -494,6 +496,12 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
     auto try_vulkan=[&] {
       if(s.codec->hw_device_ctx || !offers(AV_HWDEVICE_TYPE_VULKAN))return;
       if(auto device=vulkan_video::device_reference(*s.library)) {
+        // Vulkan disables frame threading below. Don't leave a large AVC
+        // stream on a slice-only software fallback if it exceeds the GPU.
+        if(avc && !vulkan_video::fits_avc(device,t.width,t.height)) {
+          a.av_buffer_unref(&device);
+          return;
+        }
         s.codec->hw_device_ctx=device;
         s.gpu=std::make_unique<vulkan_video::Converter>(s.library);
         log::info("media","Vulkan video decoder considered for {} {}x{}",t.mime,t.width,t.height);
@@ -501,7 +509,7 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
     };
     auto try_d3d11=[&] {
 #ifdef _WIN32
-      if(s.codec->hw_device_ctx || !(large || hardware_only) || !offers(AV_HWDEVICE_TYPE_D3D11VA))return;
+      if(s.codec->hw_device_ctx || !(accelerate || hardware_only) || !offers(AV_HWDEVICE_TYPE_D3D11VA))return;
       if(a.av_hwdevice_ctx_create(&s.codec->hw_device_ctx,AV_HWDEVICE_TYPE_D3D11VA,nullptr,nullptr,0)<0)
         log::info("media","D3D11VA device unavailable; retaining software video decoder");
       else log::info("media","D3D11VA device created for {}",t.mime);

@@ -1,0 +1,27 @@
+# The pinned loader has no public hook for an in-process runtime. Replace only
+# discovery in a private generated copy. Keep loader dispatch and API layers.
+set(loader_dir "${OPENXR_SOURCE_DIR}/src/loader")
+file(READ "${loader_dir}/runtime_interface.cpp" loader)
+string(FIND "${loader}" "XrResult RuntimeInterface::LoadRuntime(" start)
+string(FIND "${loader}" "void RuntimeInterface::UnloadRuntime(" end)
+if(start LESS 0 OR end LESS start)
+  message(FATAL_ERROR "Unexpected OpenXR runtime discovery source")
+endif()
+string(SUBSTRING "${loader}" 0 ${start} before)
+string(SUBSTRING "${loader}" ${end} -1 after)
+file(READ "${CMAKE_CURRENT_LIST_DIR}/fixed_pose.inc" discovery)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/fixed_pose.inc")
+set(local "${CMAKE_CURRENT_BINARY_DIR}/fixed_runtime_interface.cpp")
+file(WRITE "${local}" "${before}\n${discovery}\n${after}")
+get_target_property(files openxr_loader SOURCES)
+list(FILTER files EXCLUDE REGEX "runtime_interface[.]cpp$")
+set_property(TARGET openxr_loader PROPERTY SOURCES "${files}")
+target_sources(openxr_loader PRIVATE "${local}")
+set(mock ${PROJECT_SOURCE_DIR}/tests/mock_openxr_runtime)
+add_library(venture_fixed_pose STATIC ${mock}/runtime.cpp ${mock}/input_timeline.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/gles_mock.cpp ${rt}/xr/hands.cpp ${rt}/xr/capture.cpp
+  ${rt}/platform/posix/xr_native.cpp)
+target_include_directories(venture_fixed_pose PRIVATE ${mock} ${rt} ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(venture_fixed_pose PRIVATE VENTURE_MOCK_TIME_EXTENSION="XR_KHR_convert_timespec_time")
+target_link_libraries(venture_fixed_pose PRIVATE venture_common OpenXR::headers GLESv3 EGL log z)
+target_link_libraries(openxr_loader PRIVATE "$<BUILD_LOCAL_INTERFACE:venture_fixed_pose>")

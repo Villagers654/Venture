@@ -892,8 +892,7 @@ VkResult VKAPI_CALL create_cache(VkDevice handle, const VkPipelineCacheCreateInf
     return result;
   });
 }
-// ANGLE's shaders keep guest mediump as RelaxedPrecision, except the vector
-// magnitudes Quest content needs the range of (gfx/spirv_precision.h).
+// Preserve range for vector magnitudes and packed vertex texture samples.
 VkResult VKAPI_CALL create_module(VkDevice handle, const VkShaderModuleCreateInfo* info,
                                   const VkAllocationCallbacks* a, VkShaderModule* out) {
   return guarded([&] {
@@ -901,7 +900,7 @@ VkResult VKAPI_CALL create_module(VkDevice handle, const VkShaderModuleCreateInf
     if (!d || !d->create_module) return VK_ERROR_INITIALIZATION_FAILED;
     std::vector<std::uint32_t> code;
     if (d->source != profile::PipelineSource::angle || !info || info->codeSize % 4 ||
-        !promote_relaxed_magnitudes({info->pCode, info->codeSize / 4}, code))
+        !promote_relaxed_precision({info->pCode, info->codeSize / 4}, code))
       return d->create_module(handle, info, a, out);
     auto copy = *info;
     copy.codeSize = code.size() * 4;

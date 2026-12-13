@@ -11,11 +11,12 @@ using namespace venture;
 using namespace venture::launcher;
 
 namespace {
-constexpr Feature kRuntimeOnly[] = {Feature::display,         Feature::vr_runtime,          Feature::passthrough,
-                                    Feature::runtime_console, Feature::game_language,       Feature::texture_compression,
-                                    Feature::translated_code, Feature::controls,            Feature::game_mods,
-                                    Feature::game_settings,   Feature::save_transfer,       Feature::game_data_folders,
-                                    Feature::steam};
+constexpr Feature kRuntimeOnly[] = {Feature::vr_runtime,          Feature::passthrough,
+                                    Feature::runtime_console, Feature::desktop_mirror,       Feature::texture_compression,
+                                    Feature::translated_code, Feature::save_transfer,       Feature::game_data_folders,
+                                    Feature::audio_mirror, Feature::microphone_routing,
+                                    Feature::graphics_interception, Feature::runtime_mod_loader,
+                                    Feature::vulkan_translation, Feature::steam};
 }  // namespace
 
 TEST_CASE("host features: a PC shows every setting") {
@@ -32,6 +33,9 @@ TEST_CASE("host features: where games are the device's own apps, the PC's settin
     CHECK_FALSE(shown(f, device));
   // Picking a game's files (and folders) through the system's picker stays.
   CHECK(shown(Feature::import_folder, device));
+  for (auto f : {Feature::game_language, Feature::controls, Feature::display, Feature::game_settings, Feature::game_mods,
+                 Feature::performance_overlay})
+    CHECK(shown(f, device));
 }
 
 TEST_CASE("host features: each setting follows the feature it needs, not the platform") {

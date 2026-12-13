@@ -1783,6 +1783,21 @@ TEST_CASE(
   CHECK(vg::vrapi_GetHandPose(mobile, 3, time, &hand.header) == 0);
   CHECK(hand.status == 1);
   CHECK(hand.rotations[0].w == doctest::Approx(1));
+  // A host may expose hand tracking even though it stops reporting hands
+  // while the controllers are in use. Synthesize only for hands-only games.
+  MockXrScript held{};
+  held.hand_tracking_active = false;
+  ventureMockXrSetScript(&held);
+  REQUIRE(vr::sync_input() == XR_SUCCESS);
+  CHECK(vg::vrapi_GetHandPose(mobile, 3, time, &hand.header) == 0);
+  CHECK(hand.status == 0);
+  vr::state().input.hands_required = true;
+  CHECK(vg::vrapi_GetHandPose(mobile, 3, time, &hand.header) == 0);
+  CHECK(hand.status == 1);
+  REQUIRE(vg::vrapi_EnumerateInputDevices(mobile, 0, &device) == 0);
+  CHECK(device.type == 32);
+  CHECK(device.id == 3);
+  vr::state().input.hands_required = false;
   // OVRPlugin's hand-tracking-enabled query is driven by VrApi enumeration.
   MockXrScript hands_only{};
   hands_only.left.active = hands_only.right.active = false;
@@ -2920,6 +2935,37 @@ TEST_CASE("VrApi legacy predictions share one input sample until submission") {
   CHECK(left.trigger == doctest::Approx(0.75));
   vg::vrapi_LeaveVrMode(mobile); vg::vrapi_Shutdown();
   venture::xr::install_xr_images(nullptr); MockXrScript restored{}; ventureMockXrSetScript(&restored);
+}
+
+TEST_CASE("Controller hands follow the grip pose and pinch the index without optical tracking") {
+  for (bool left : {true, false}) {
+    XrHandJointLocationEXT data[XR_HAND_JOINT_COUNT_EXT]{};
+    XrHandJointLocationsEXT out{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE, XR_HAND_JOINT_COUNT_EXT, data};
+    XrSpaceLocation grip{XR_TYPE_SPACE_LOCATION};
+    grip.pose = {{0, 0, 0, 1}, {0.2f, 1.3f, -0.4f}};
+    venture::xr::controller_hand_joints(left, grip, 0, 0, out);
+    CHECK_FALSE(out.isActive);
+    grip.locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    std::array<bool, 4> pinching{};
+    XrHandTrackingAimStateFB aim{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
+    venture::xr::controller_hand_joints(left, grip, 0, 0, out);
+    REQUIRE(out.isActive);
+    CHECK(data[1].pose.position.x == doctest::Approx(0.2f));
+    CHECK(data[1].pose.position.z == doctest::Approx(-0.36f));
+    CHECK(data[1].locationFlags == grip.locationFlags);
+    venture::xr::hand_aim(out, pinching, aim);
+    CHECK_FALSE(pinching[0]);
+    const float resting_tip = data[15].pose.position.z;
+    venture::xr::controller_hand_joints(left, grip, 1, 1, out);
+    venture::xr::hand_aim(out, pinching, aim);
+    CHECK(pinching[0]);
+    CHECK(aim.pinchStrengthIndex > 0.8f);
+    CHECK(data[15].pose.position.z > resting_tip);
+    venture::xr::controller_hand_joints(left, grip, NAN, -1, out);
+    venture::xr::hand_aim(out, pinching, aim);
+    CHECK_FALSE(pinching[0]);
+    CHECK(data[15].pose.position.z == doctest::Approx(resting_tip));
+  }
 }
 
 TEST_CASE("A hands-only app sees the host's hands in place of its controllers") {

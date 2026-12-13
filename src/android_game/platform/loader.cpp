@@ -20,6 +20,7 @@
 #include "common/platform/android/jni.h"
 #include "cpu/native_entry.h"
 #include "hle/ovrplatform/provider.h"
+#include "java/natives/horizon_bridge.h"
 
 using namespace venture;
 
@@ -64,6 +65,8 @@ std::uint32_t dispatch(NativeContext& context) { return platform().dispatch(cont
 
 __attribute__((constructor)) void install_dispatcher() { set_native_dispatcher(dispatch); }
 }  // namespace
+
+ovrplatform::Session& venture::java::headset_platform_session() { return platform().ensure_session(); }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) { return JNI_VERSION_1_6; }
 

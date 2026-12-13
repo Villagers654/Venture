@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -38,7 +39,10 @@ std::vector<std::string> instance_enabled, device_enabled;
 bool instance_recorded = false, device_recorded = false;
 // Set while xrCreateVulkanInstanceKHR runs, which reaches record_instance.
 bool instance_through_xr = false;
-// The shared device came from xrCreateVulkanDeviceKHR (a runtime was available).
+// The runtime may return an XR error instead of forwarding the driver's
+// VkResult. Empty when it never used our vkCreateDevice callback.
+std::optional<VkResult> device_creation_result;
+// The shared device was created for the runtime via Vulkan enable2 or enable1.
 bool device_through_xr = false;
 PFN_vkGetInstanceProcAddr angle_loader = nullptr;
 bool unified_image_layouts = false;
@@ -83,24 +87,27 @@ std::vector<const char*> union_names(std::uint32_t count,
 // devices already merge these lists (hle/vulkan native_xr_extensions); the
 // shared device does the same, keeping only names this Vulkan lists, so a
 // runtime that does add them, or lists an absent one, changes nothing.
-void add_legacy_xr_requirements(bool device, std::vector<const char*>& names,
+bool add_legacy_xr_requirements(bool device, std::vector<const char*>& names,
                                 std::vector<std::string>& storage,
                                 const std::vector<VkExtensionProperties>& available) {
   auto& host = xr::host_xr();
-  if (!host.enabled_extensions.contains("XR_KHR_vulkan_enable")) return;
+  if (!host.enabled_extensions.contains("XR_KHR_vulkan_enable")) return false;
   std::vector<std::string> required;
-  if (XR_FAILED(xr::vulkan_extension_requirements(host.instance, host.system, device, required))) return;
+  if (XR_FAILED(xr::vulkan_extension_requirements(host.instance, host.system, device, required))) return false;
+  bool complete = true;
   storage.reserve(required.size());
   for (auto& name : required) {
     if (std::ranges::any_of(names, [&](const char* n) { return name == n; })) continue;
     if (std::ranges::none_of(available, [&](const auto& e) { return name == e.extensionName; })) {
       log::warn("gfx", "Host XR runtime requires Vulkan {} extension {}, which this Vulkan driver does not list",
                 device ? "device" : "instance", name);
+      complete = false;
       continue;
     }
     storage.push_back(std::move(name));
   }
   for (const auto& name : storage) names.push_back(name.c_str());
+  return complete;
 }
 const char* vk_result_name(VkResult r) {
   switch (r) {
@@ -262,6 +269,7 @@ VkResult VKAPI_CALL record_device(VkPhysicalDevice p,
                                   const VkDeviceCreateInfo* ci,
                                   const VkAllocationCallbacks* a,
                                   VkDevice* out) {
+  device_creation_result = VK_ERROR_OUT_OF_HOST_MEMORY;
   try {
     bool unified = false;
     // Consume the enabled chain while vkCreateDevice's input is alive. An XR
@@ -273,6 +281,7 @@ VkResult VKAPI_CALL record_device(VkPhysicalDevice p,
     remember(names, ci->enabledExtensionCount, ci->ppEnabledExtensionNames);
     auto r =
         vk<PFN_vkCreateDevice>(gpu.instance, "vkCreateDevice")(p, ci, a, out);
+    device_creation_result = r;
     if (r == VK_SUCCESS) {
       unified_image_layouts = unified;
       adopt_device(p, *out, std::move(names));
@@ -608,7 +617,8 @@ VkResult create_device(VkPhysicalDevice physical,
       names.push_back(shared_image_extension);
   }
   std::vector<std::string> legacy;
-  if (xr::host_xr().available) add_legacy_xr_requirements(true, names, legacy, extensions);
+  const bool legacy_ready = xr::host_xr().available &&
+      add_legacy_xr_requirements(true, names, legacy, extensions);
   // Global queue priority (gfx/queue_priority.h).
   QueuePriority priority;
   if (apply_queue_priority(ci, extensions, priority) &&
@@ -641,9 +651,31 @@ VkResult create_device(VkPhysicalDevice physical,
         info.vulkanCreateInfo = &ci;
         info.vulkanAllocator = alloc;
         device_recorded = false;
+        device_creation_result.reset();
         auto xr_result = xr_proc<PFN_xrCreateVulkanDeviceKHR>(
             "xrCreateVulkanDeviceKHR")(host.instance, &info, out, &result);
         if (XR_FAILED(xr_result)) {
+          // SteamVR can report XR_ERROR_RUNTIME_FAILURE on device creation.
+          // Preserve a failed driver call so the normal queue priority retry
+          // below can run. The XR output parameters are undefined on failure.
+          if (device_creation_result && *device_creation_result != VK_SUCCESS && !device_recorded &&
+              (xr_result == XR_ERROR_RUNTIME_FAILURE || xr_result == XR_ERROR_VALIDATION_FAILURE)) {
+            result = *device_creation_result;
+            log::warn("gfx", "{} xrCreateVulkanDeviceKHR returned {} after vkCreateDevice returned {}",
+                      host.runtime_name, int(xr_result), int(result));
+            return true;
+          }
+          // A refusal before vkCreateDevice (#231) can use enable1 on
+          // the same GPU with the runtime's full device requirements.
+          if (legacy_ready && !device_creation_result &&
+              (xr_result == XR_ERROR_VALIDATION_FAILURE || xr_result == XR_ERROR_HANDLE_INVALID ||
+               xr_result == XR_ERROR_RUNTIME_FAILURE)) {
+            log::warn("gfx", "{} refused xrCreateVulkanDeviceKHR ({}); using XR_KHR_vulkan_enable",
+                      host.runtime_name, static_cast<int>(xr_result));
+            result = record_device(physical, &ci, alloc, out);
+            device_through_xr = result == VK_SUCCESS;
+            return true;
+          }
           log::error("gfx", "xrCreateVulkanDeviceKHR failed: {}",
                      static_cast<int>(xr_result));
           return false;

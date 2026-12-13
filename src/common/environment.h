@@ -12,6 +12,10 @@ const char* getenv(const char* name);
 // For controlled initialization/test changes. Serialize host mutation with refresh;
 // readers may continue concurrently. Previous snapshots are retained.
 void refresh();
+#ifdef __ANDROID__
+// Override this library's private snapshot without modifying the game's environ.
+void load_headset_settings(const std::string& file);
+#endif
 // Linux: gamescope (SteamOS's game mode, the Steam Frame's shell) offers a
 // Wayland display with xdg-shell to every client, but names it only in
 // GAMESCOPE_WAYLAND_DISPLAY and unsets WAYLAND_DISPLAY for what it starts

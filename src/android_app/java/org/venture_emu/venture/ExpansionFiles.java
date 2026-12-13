@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package org.venture_emu.venture;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.Process;
+
+import java.io.File;
+import java.util.Arrays;
+
+/** Starts with the current storage groups when the launcher predates the
+ * user's Android 11+ installer grant. No UI, native launcher or account state. */
+public final class ExpansionFiles extends ContentProvider {
+    private static final String RETRY = "Android did not apply the installation permission. "
+            + "Restart Venture and press Play again.";
+
+    static String copy(Context context, String pkg, String[] paths, String subdir) {
+        Uri target = Uri.parse("content://" + context.getPackageName() + ".expansions");
+        // Send filenames only, in small batches even for large catalogs.
+        for (int first = 0; first < paths.length; first += 64) {
+            Bundle args = new Bundle();
+            args.putString("directory", subdir);
+            args.putStringArray("files", Arrays.copyOfRange(paths, first, Math.min(first + 64, paths.length)));
+            Bundle result = context.getContentResolver().call(target, "copy", pkg, args);
+            if (result == null || !result.containsKey("error")) return RETRY;
+            String error = result.getString("error");
+            if (error != null) return error;
+        }
+        return null;
+    }
+
+    @Override public boolean onCreate() { return true; }
+
+    @Override public Bundle call(String method, String pkg, Bundle args) {
+        Context context = getContext();
+        if (Binder.getCallingUid() != Process.myUid() || context == null || !"copy".equals(method)
+                || pkg == null || !pkg.matches("[a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+") || args == null
+                || !context.getPackageManager().canRequestPackageInstalls()
+                || !GameKey.signs(context.getPackageManager(), pkg))
+            throw new SecurityException("Invalid Venture expansion request");
+        String subdir = args.getString("directory", "");
+        String[] files = args.getStringArray("files");
+        if (files == null || files.length > 64 || !subdir.matches("[A-Za-z0-9_-]*"))
+            throw new IllegalArgumentException("Invalid expansion files");
+        File root = Installer.obbFolder(context, pkg);
+        Bundle result = new Bundle();
+        result.putString("error", Installer.copyFiles(subdir.isEmpty() ? root : new File(root, subdir), files));
+        return result;
+    }
+
+    @Override public Cursor query(Uri uri, String[] columns, String where, String[] args, String order) { return null; }
+    @Override public String getType(Uri uri) { return null; }
+    @Override public Uri insert(Uri uri, ContentValues values) { return null; }
+    @Override public int delete(Uri uri, String where, String[] args) { return 0; }
+    @Override public int update(Uri uri, ContentValues values, String where, String[] args) { return 0; }
+}
