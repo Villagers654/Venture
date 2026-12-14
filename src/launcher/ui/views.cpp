@@ -5431,7 +5431,7 @@ void App::draw_save_backups() {
       ImGui::OpenPopup("##menu");
       ImGui::PopID();
     }
-    if (!dropdown("backup-frequency", "", choices, 4, &index, width)) return;
+    if (!dropdown("backup-frequency", "", choices, 4, &index, width, nullptr, true)) return;
     action([&] {
       auto next = settings_;
       if (index) next.save_backup_days[name] = days[index];
