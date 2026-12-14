@@ -237,6 +237,19 @@ void Core::shutdown() {
       sign_in_link::restore(data_);
     } catch (...) {
     }
+  // A shortcut launch exits immediately after the game. Finish queued
+  // snapshots before stopping their worker, including in that case.
+  if (backup_worker_) {
+    std::promise<void> finished;
+    backup_worker_->submit([&finished](std::stop_token) -> Worker::Completion {
+      finished.set_value();
+      return {};
+    });
+    finished.get_future().wait();
+    backup_worker_->stop();
+    backup_worker_->drain();
+    backup_worker_.reset();
+  }
   running_.clear();  // Join IPC handlers before destroying the download manager.
   downloads_.reset();
   queue_lock_.reset();
@@ -1667,10 +1680,43 @@ std::shared_ptr<FileLock> save_lock(const fs::path &data, const std::string &pac
   try {
     return std::make_shared<FileLock>(data / "locks" / ("game-" + package + ".lock"), false);
   } catch (...) {
-    throw std::runtime_error(i18n::tr("This game's saves are in use: another save import or export is still running, "
+    throw std::runtime_error(i18n::tr("This game's saves are in use: a save transfer or backup is still running, "
                                       "or the game is open in another Venture window."));
   }
 }
+void Core::backup_saves_later(const std::string &key, const std::string &package, std::optional<int> days,
+                              std::shared_ptr<FileLock> lock) {
+  if (!lock) lock = save_lock(data_, package);
+  if (!backup_worker_) backup_worker_ = std::make_unique<Worker>([this] { wake(); });
+  if (!days) notice_ = i18n::tr("Backing up saves...");
+  backup_worker_->submit([this, data = data_, key, package, days, lock](std::stop_token stop) -> Worker::Completion {
+    try {
+      auto result = saves::backup_local(data, key, package, days, stop);
+      if (days && !result.files) return {};
+      return [this, files = result.files] {
+        if (files) notice_ = i18n::trn("Backed up {0} save file.", "Backed up {0} save files.", files);
+        else notice_ = i18n::tr("No save files found to back up.");
+      };
+    } catch (...) {
+      return [this, message = exception_text()] { error(i18n::trf("Save backup failed: {0}", message)); };
+    }
+  });
+}
+
+void Core::restore_saves_later(const std::string &key, const std::string &package, const fs::path &folder) {
+  auto lock = save_lock(data_, package);
+  if (!backup_worker_) backup_worker_ = std::make_unique<Worker>([this] { wake(); });
+  notice_ = i18n::tr("Restoring saves...");
+  backup_worker_->submit([this, data = data_, key, package, folder, lock](std::stop_token stop) -> Worker::Completion {
+    try {
+      saves::restore_backup(data, key, package, folder, stop);
+      return [this] { notice_ = i18n::tr("Saves restored."); };
+    } catch (...) {
+      return [this, message = exception_text()] { error(i18n::trf("Restore failed: {0}", message)); };
+    }
+  });
+}
+
 Core::SaveImport Core::import_saves(std::string_view app_id, const fs::path &folder, std::string serial) {
   auto current = installed(app_id, false);
   if (!current) throw std::runtime_error(i18n::tr("Install this game before importing its save data."));
@@ -2105,6 +2151,8 @@ void Core::launch_game(std::string_view id, std::string_view requested,
             rescan();
           }
           auto &r = running_[app_id];
+          r.save_key = key;
+          r.save_package = install.plan.pinned ? std::string{} : install.plan.package;
           r.quitting = false;
           r.started = std::chrono::steady_clock::now();
           r.log = data_ / "logs" / ("runtime-" + install.plan.package + ".log");
@@ -2594,6 +2642,7 @@ void Core::paste_sign_in(std::string_view text) {
 void Core::tick() {
   worker_->drain();
   import_worker_->drain();
+  if (backup_worker_) backup_worker_->drain();
   {
     // Steps first: a finished install's own notice (or error) comes after them.
     std::lock_guard lock(headset_status_mutex_);
@@ -2672,6 +2721,13 @@ void Core::tick() {
       r.exit = r.process.poll();
       r.tail = tail_log(r.log);
       if (r.exit && !previous) {
+        if (!r.save_package.empty() && *r.exit == 0) {
+          auto schedule = settings_.save_backup_days.find(r.save_key + "/" + r.save_package);
+          if (schedule != settings_.save_backup_days.end())
+            action([&] {
+              backup_saves_later(r.save_key, r.save_package, schedule->second, std::move(game_locks_.at(id)));
+            });
+        }
         game_locks_.erase(id);
         log::info("runtime", "Quest application {} exited with code {}.", id,
                   *r.exit);

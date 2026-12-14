@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 #include "media/media.h"
+#include "media/ffmpeg_api.h"
+#include "common/paths.h"
 #include "android/native_window.h"
 #include "gfx/shared_image.h"
 #include "audio/audio.h"
@@ -10,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <thread>
@@ -722,12 +726,41 @@ TEST_CASE("AVC readback prefers hardware from HD through 4K") {
 }
 TEST_CASE("video decoder preserves B-frame presentation times and converts padded YUV rows") {
   bool scale=false;
-  SUBCASE("source dimensions"){scale=false;}
-  SUBCASE("fixed Surface dimensions and resize"){scale=true;}
+  auto library=media::Library::get();
   media::Extractor extractor;REQUIRE(extractor.open(video_input())==0);
   REQUIRE(extractor.tracks().size()==1);auto track=extractor.tracks()[0];
   CHECK(track.mime=="video/avc");REQUIRE(extractor.select(0)==0);
-  media::Decoder decoder;REQUIRE(decoder.configure(track)==0);
+  SUBCASE("source dimensions"){scale=false;}
+  SUBCASE("fixed Surface dimensions and resize"){scale=true;}
+  SUBCASE("large AVC configuration drains even when there are fewer frames than workers") {
+    // Exercise the 8K thread budget without a large fixture. The SPS in the
+    // sample supplies the actual (small) decoded extent.
+    track.width=8192;track.height=4096;
+  }
+  SUBCASE("hardware rejects the first AVC packet before producing a picture") {
+    // Override only this decoder's dispatch table. Use a refcounted marker
+    // for the failed device and never submit it to FFmpeg for decoding.
+    library=std::make_shared<media::Library>(paths::executable().parent_path());
+    REQUIRE(library->available());
+    library->impl->avcodec_open2=[](AVCodecContext* ctx,const AVCodec* codec,AVDictionary** options) {
+      auto& api=*media::Library::get()->impl;
+      auto status=api.avcodec_open2(ctx,codec,options);
+      if(status<0)return status;
+      auto packet=api.av_packet_alloc();
+      REQUIRE(packet);
+      REQUIRE(api.av_new_packet(packet,1)==0);
+      ctx->hw_device_ctx=api.av_buffer_ref(packet->buf);
+      api.av_packet_free(&packet);
+      REQUIRE(ctx->hw_device_ctx);
+      return status;
+    };
+    library->impl->avcodec_send_packet=[](AVCodecContext* ctx,const AVPacket* packet) {
+      if(ctx->hw_device_ctx)return AVERROR_INVALIDDATA;
+      return media::Library::get()->impl->avcodec_send_packet(ctx,packet);
+    };
+  }
+  media::Decoder decoder(library);REQUIRE(decoder.configure(track)==0);
+  if(library!=media::Library::get())library->impl->avcodec_open2=media::Library::get()->impl->avcodec_open2;
   int count=0;std::int64_t previous=-1;bool drain=false;
   std::uint64_t first=0,last=0;
   for(int budget=0;budget<100;++budget) {
@@ -839,6 +872,54 @@ TEST_CASE("Surface video codec converts only rendered pictures, at the consumer'
   }
   CHECK(got_eos);CHECK(outputs==12);CHECK(rendered==6);CHECK(presented==6);CHECK(early==0);
   std::lock_guard lock(mutex);CHECK(shown==expected);
+}
+TEST_CASE("ByteBuffer AVC playback reuses released frames and drains through EOS") {
+  // Optional local 4XVR stress clip: single video track, one sample per frame.
+  const auto* path=std::getenv("VENTURE_TEST_AVC_CLIP");
+  media::Extractor extractor;REQUIRE(extractor.open(video_input(path?path:VENTURE_VIDEO_FIXTURE))==0);
+  REQUIRE(extractor.select(0)==0);
+  auto track=extractor.tracks()[0];REQUIRE(track.mime=="video/avc");
+  media::Codec codec;REQUIRE(codec.configure(track)==0);REQUIRE(codec.start()==0);
+  int sent=0,received=0;
+  std::vector<std::uintptr_t> storage;
+  bool drained=false,eos=false,reused=false;
+  auto begin=std::chrono::steady_clock::now(),warm=begin;
+  while(!eos && std::chrono::steady_clock::now()-begin<std::chrono::seconds(60)) {
+    if(!drained && codec.input(0)==0) {
+      const auto& packet=extractor.sample();
+      if(packet.track<0){REQUIRE(codec.queue(0,0,0,0,4)==0);drained=true;}
+      else {
+        auto input=codec.input_buffer(0);REQUIRE(packet.bytes.size()<=input.size());
+        std::copy(packet.bytes.begin(),packet.bytes.end(),input.begin());
+        REQUIRE(codec.queue(0,0,packet.bytes.size(),packet.time_us,0)==0);
+        ++sent;extractor.advance();
+      }
+    }
+    media::Codec::Info info;
+    auto index=codec.output(&info,1000);
+    if(index==-1 || index==-2)continue;
+    REQUIRE(index==0);
+    eos=(info.flags&4)!=0;
+    if(!eos) {
+      const auto frame=codec.output_buffer(index);
+      REQUIRE(frame.size()==std::size_t(media::nv12_extent(track.width))*media::nv12_extent(track.height)*3/2);
+      // Read both mapped planes while the worker is decoding subsequent frames.
+      if(path) {
+        const auto uv=std::size_t(media::nv12_extent(track.width))*media::nv12_extent(track.height);
+        CHECK(frame[uv]!=std::byte{0});
+        CHECK(frame[uv+1]!=std::byte{0});
+        CHECK(frame[0]!=std::byte{0});
+      }
+      auto address=reinterpret_cast<std::uintptr_t>(frame.data());
+      if(std::find(storage.begin(),storage.end(),address)!=storage.end())reused=true;
+      else storage.push_back(address);
+      if(++received==8)warm=std::chrono::steady_clock::now();
+    }
+    REQUIRE(codec.release(index,false)==0);
+  }
+  CHECK(eos);CHECK(received==sent);CHECK(received>8);CHECK(reused);
+  if(path)std::printf("AVC %dx%d: %d frames, %.1f fps after warmup\n",track.width,track.height,received,
+    (received-8)/std::chrono::duration<double>(std::chrono::steady_clock::now()-warm).count());
 }
 TEST_CASE("ByteBuffer video codecs output NV12 as a Quest decoder does") {
   // Unity's Vulkan AndroidVideoMedia reads ByteBuffer frames and converts only

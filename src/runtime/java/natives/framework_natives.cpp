@@ -484,16 +484,20 @@ jint JNICALL publish_surface(JNIEnv* env, jclass, jlong address, jint width, jin
     auto window = android::pin_native_window(static_cast<GuestAddr>(address));
     if (!window) return -19; // -ENODEV: the Surface was released
     if (!source || width <= 0 || height <= 0 || std::int64_t(width)*height != env->GetArrayLength(source)) return -22;
-    std::vector<jint> pixels(static_cast<std::size_t>(width)*height);
-    env->GetIntArrayRegion(source, 0, static_cast<jsize>(pixels.size()), pixels.data());
-    if (env->ExceptionCheck()) return -22;
-    std::vector<std::uint8_t> rgba(pixels.size()*4);
-    for (std::size_t i = 0; i < pixels.size(); ++i) {
+    const auto count = static_cast<std::size_t>(width)*height;
+    std::vector<std::uint8_t> rgba(count*4);
+    // Convert directly into the frame the window will own. Release the Java
+    // array before taking any window locks or notifying a frame listener.
+    auto* pixels = static_cast<jint*>(env->GetPrimitiveArrayCritical(source, nullptr));
+    if (!pixels) return -12;
+    for (std::size_t i = 0; i < count; ++i) {
       const auto argb = static_cast<std::uint32_t>(pixels[i]);
       rgba[i*4] = std::uint8_t(argb >> 16); rgba[i*4+1] = std::uint8_t(argb >> 8);
       rgba[i*4+2] = std::uint8_t(argb); rgba[i*4+3] = std::uint8_t(argb >> 24);
     }
-    return android::publish_window_rgba(window.get(), rgba, width, height);
+    env->ReleasePrimitiveArrayCritical(source, pixels, JNI_ABORT);
+    return android::publish_window_rgba(window.get(), std::move(rgba), width, height,
+                                        std::numeric_limits<std::int64_t>::min());
   });
 }
 

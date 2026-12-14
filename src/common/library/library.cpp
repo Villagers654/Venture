@@ -948,6 +948,9 @@ Settings Settings::load(const fs::path &data) {
     for (const auto &id : pinned)
       if (id.is_string() && !id.get<std::string>().empty() && id.get<std::string>().size() <= 64)
         s.pinned_updates.insert(id.get<std::string>());
+  if (const auto &days = field(j, "saveBackupDays"); days.is_object())
+    for (const auto &[name, value] : days.items())
+      if (value == 0 || value == 1 || value == 7) s.save_backup_days[name] = value.get<int>();
   s.show_hidden = field(j, "showHiddenGames") == true;
   s.installed_only = field(j, "libraryInstalledOnly") == true;
   s.sidebar_collapsed = field(j, "sidebarCollapsed") == true;
@@ -984,6 +987,7 @@ void Settings::save(const fs::path &data) const {
          {"steamSkip", steam_skip},
          {"hiddenGames", hidden},
          {"pinnedUpdates", pinned_updates},
+         {"saveBackupDays", save_backup_days},
          {"showHiddenGames", show_hidden},
          {"libraryInstalledOnly", installed_only},
          {"sidebarCollapsed", sidebar_collapsed}};

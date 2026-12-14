@@ -14,6 +14,10 @@ namespace venture::engine_policy {
 // Venture offers only when the host runtime provides it.
 void on_xr_session(GuestThread& thread, bool space_warp);
 
+// Let Unity restart its OpenXR provider after a display loss on resume.
+bool begin_unity_xr_restart();
+void end_unity_xr_restart();
+
 // VrApi also hands cadence to the host's OpenXR wait. Recognized engine SDKs
 // must not retain an independent mobile render cap on top of that wait.
 void on_vrapi_session(GuestThread& thread);

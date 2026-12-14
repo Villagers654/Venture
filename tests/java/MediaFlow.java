@@ -1,4 +1,6 @@
 import android.media.MediaPlayer;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
 import android.os.Handler;
 import android.os.HandlerThread;
 import java.io.FileInputStream;
@@ -8,6 +10,66 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Integration fixture: actual JNI media bridge, Looper and authored tone. */
 public class MediaFlow {
+  // Media3 can seek while callbacks for the old stream are still queued.
+  public static String asyncCodec(byte[] config, byte[][] packets, long[] times) throws Exception {
+    var thread=new HandlerThread("codec-callback-test");thread.start();
+    var unblock=new CountDownLatch(1);
+    var posted=new CountDownLatch(2);
+    var done=new CountDownLatch(1);
+    var presented=new CountDownLatch(1);
+    var failure=new java.util.concurrent.atomic.AtomicReference<String>();
+    var handler=new Handler(thread.getLooper()) {
+      @Override public boolean sendMessageAtTime(android.os.Message message,long time) {
+        boolean sent=super.sendMessageAtTime(message,time);
+        if(sent)posted.countDown();
+        return sent;
+      }
+    };
+    new Handler(thread.getLooper()).post(()->{
+      try{unblock.await();}catch(InterruptedException e){Thread.currentThread().interrupt();}
+    });
+    var codec=MediaCodec.createDecoderByType("video/avc");
+    var texture=new android.graphics.SurfaceTexture(true);
+    var surface=new android.view.Surface(texture);
+    texture.setOnFrameAvailableListener(t->presented.countDown(),handler);
+    try {
+      var format=MediaFormat.createVideoFormat("video/avc",128,72);
+      format.setByteBuffer("csd-0",java.nio.ByteBuffer.wrap(config));
+      codec.setCallback(new MediaCodec.Callback(){
+        int inputs,frames,formats;
+        void fail(String reason){failure.compareAndSet(null,reason);done.countDown();}
+        public void onError(MediaCodec c,MediaCodec.CodecException e){fail(e.toString());}
+        public void onOutputFormatChanged(MediaCodec c,MediaFormat f){formats++;}
+        public void onInputBufferAvailable(MediaCodec c,int index){
+          try {
+            int i=inputs++;
+            if(i==packets.length)c.queueInputBuffer(index,0,0,1000000,4);
+            else {
+              c.getInputBuffer(index).put(packets[i]);
+              c.queueInputBuffer(index,0,packets[i].length,times[i],0);
+            }
+          }catch(Exception e){fail("stale input: "+e);}
+        }
+        public void onOutputBufferAvailable(MediaCodec c,int index,MediaCodec.BufferInfo info){
+          try {
+            c.releaseOutputBuffer(index,(info.flags&4)==0);
+            if(formats!=1)fail("format callbacks: "+formats);
+            else if((info.flags&4)==0)frames++;
+            else if(frames!=packets.length)fail("frames: "+frames);
+            else done.countDown();
+          }catch(Exception e){fail("stale output: "+e);}
+        }
+      },handler);
+      codec.configure(format,surface,null,0);codec.start();
+      if(!posted.await(5,TimeUnit.SECONDS))return "missing initial callbacks";
+      codec.flush();codec.start();unblock.countDown();
+      if(!done.await(10,TimeUnit.SECONDS))return "async decoder stalled";
+      if(failure.get()!=null)return failure.get();
+      return presented.await(5,TimeUnit.SECONDS)?null:"async surface received no frame";
+    } finally {
+      unblock.countDown();codec.release();surface.release();texture.release();thread.quitSafely();thread.join(2000);
+    }
+  }
   // Publication runs on the decoder worker. A consumer may hold its texture
   // monitor while joining that worker during release; publication must finish.
   private static String callbackMonitor() {

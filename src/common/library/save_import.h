@@ -52,6 +52,21 @@ struct Exported {
 // on the headset. Throws when the game is not on it or there is nothing to send.
 Exported export_headset(const fs::path &data, std::string_view key, std::string_view package,
                         const android::adb::Client &client, std::stop_token stop = {});
+// No interval means a manual copy. Automatic copies return an empty result
+// when not yet due or when the game has no saves.
+Imported backup_local(const fs::path &data, std::string_view key, std::string_view package,
+                      std::optional<int> days = {}, std::stop_token stop = {});
+enum class BackupKind { manual, automatic, before_import, before_restore };
+struct Backup {
+  fs::path folder;
+  BackupKind kind;
+  std::int64_t created;
+  int sequence;
+};
+// Local snapshots only. Headset copies and unfinished transfers are excluded.
+std::vector<Backup> list_backups(const fs::path &data, std::string_view key, std::string_view package);
+Imported restore_backup(const fs::path &data, std::string_view key, std::string_view package,
+                        const fs::path &folder, std::stop_token stop = {});
 // Backups of `package` for `key`, newest last.
 fs::path backups_dir(const fs::path &data, std::string_view key, std::string_view package);
 }  // namespace venture::saves

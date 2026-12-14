@@ -25,6 +25,9 @@
 #include <dlfcn.h>
 #endif
 #include "media/ffmpeg_api.h"
+#ifdef _WIN32
+#include "media/d3d11_readback.h"
+#endif
 #include "media/vulkan_video.h"
 #include "gfx/shared_image.h"
 
@@ -404,10 +407,15 @@ const std::string& Extractor::source_hash() const {return impl->hash;}
 struct Decoder::Impl {
   std::shared_ptr<Library> library;
   AVCodecContext* codec=nullptr;AVFrame* frame=nullptr;AVFrame* downloaded=nullptr;AVFrame* converted=nullptr;
+  // Only the first packet can be replayed without losing reference frames.
+  std::optional<Track> software_retry;
   bool video_backend_logged=false;
   std::int64_t conversion_us=0;
   SwsContext* scale=nullptr;
   std::unique_ptr<vulkan_video::Converter> gpu;
+#ifdef _WIN32
+  std::shared_ptr<D3D11Readback> readbacks[4];
+#endif
   std::string_view backend="software";
   // "audio/raw" (Android's raw decoder): 16-bit PCM input passes through.
   bool raw=false,raw_eos=false;int raw_rate=0,raw_channels=0;
@@ -442,7 +450,14 @@ bool audio_mime(std::string_view mime) {
 Decoder::Decoder(std::shared_ptr<Library> l):impl(std::make_unique<Impl>(std::move(l))){}
 Decoder::~Decoder()=default;
 int Decoder::configure(const Track& t,bool surface,bool shared_images) {
+  return open(t,surface,shared_images,true);
+}
+int Decoder::open(const Track& t,bool surface,bool shared_images,bool allow_hardware) {
   auto& s=*impl;
+  s.software_retry.reset();
+#ifdef _WIN32
+  for(auto& slot:s.readbacks)slot.reset();
+#endif
   const bool video=video_mime(t.mime);
   s.raw=false;s.raw_eos=false;s.raw_frames.clear();
   if(t.mime=="audio/raw") {
@@ -469,7 +484,12 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
   // A stream may contain one slice per picture. Slice-only threading then
   // serializes even very large pictures; bounded frame threading works for
   // those streams without depending on a hardware decoder.
-  s.codec->thread_count=video?(std::int64_t(t.width)*t.height>4096LL*2160?8:4):1;
+  const bool large_avc=t.mime=="video/avc" && (t.width>4096 || t.height>4096);
+  // 8K60 AVC can exceed the hardware's coded extent. Leave two logical
+  // processors for presentation and audio on larger machines.
+  const int threads=large_avc?std::clamp(int(platform::usable_cpu_count())-2,4,16):
+                    std::int64_t(t.width)*t.height>4096LL*2160?8:4;
+  s.codec->thread_count=video?threads:1;
   s.codec->thread_type=video?(FF_THREAD_FRAME|FF_THREAD_SLICE):FF_THREAD_SLICE;
   s.video_backend_logged=false;s.conversion_us=0;
   s.backend="software";s.gpu.reset();
@@ -482,12 +502,10 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
   // without D3D11VA. FFmpeg's format negotiation falls back to software
   // decoding for stream profiles or sizes the hardware does not support.
   const auto pixels=std::int64_t(t.width)*t.height;
-  const bool hd=pixels>=1280LL*720,gpu_consumer=surface && shared_images && hd;
-  const bool avc=codec_id(t.mime)==AV_CODEC_ID_H264;
-  const bool accelerate=prefer_hardware_readback(t);
+  const bool large=prefer_hardware_readback(t),gpu_consumer=surface && shared_images && pixels>=1280LL*720;
   // FFmpeg's AV1 decoder only drives hardware: it decodes on the GPU or not at all.
   const bool hardware_only=video && codec_id(t.mime)==AV_CODEC_ID_AV1;
-  if(video && (accelerate || gpu_consumer || hardware_only) && hardware_video_allowed()) {
+  if(allow_hardware && video && (large || gpu_consumer || hardware_only) && hardware_video_allowed()) {
     auto offers=[&](AVHWDeviceType type) {
       for(int index=0;auto config=a.avcodec_get_hw_config(codec,index);++index)
         if(config->device_type==type && (config->methods&AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))return true;
@@ -496,9 +514,10 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
     auto try_vulkan=[&] {
       if(s.codec->hw_device_ctx || !offers(AV_HWDEVICE_TYPE_VULKAN))return;
       if(auto device=vulkan_video::device_reference(*s.library)) {
-        // Vulkan disables frame threading below. Don't leave a large AVC
-        // stream on a slice-only software fallback if it exceeds the GPU.
-        if(avc && !vulkan_video::fits_avc(device,t.width,t.height)) {
+        // A Vulkan device forces slice-only decoding below, even if FFmpeg
+        // subsequently rejects the stream and falls back to software.
+        if(t.mime=="video/avc" && !vulkan_video::supports_avc_extent(device,t.width,t.height)) {
+          log::info("media","Vulkan AVC extent unavailable for {}x{}; retaining frame threading",t.width,t.height);
           a.av_buffer_unref(&device);
           return;
         }
@@ -509,7 +528,7 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
     };
     auto try_d3d11=[&] {
 #ifdef _WIN32
-      if(s.codec->hw_device_ctx || !(accelerate || hardware_only) || !offers(AV_HWDEVICE_TYPE_D3D11VA))return;
+      if(s.codec->hw_device_ctx || !(large || hardware_only) || !offers(AV_HWDEVICE_TYPE_D3D11VA))return;
       if(a.av_hwdevice_ctx_create(&s.codec->hw_device_ctx,AV_HWDEVICE_TYPE_D3D11VA,nullptr,nullptr,0)<0)
         log::info("media","D3D11VA device unavailable; retaining software video decoder");
       else log::info("media","D3D11VA device created for {}",t.mime);
@@ -540,6 +559,7 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
     std::memcpy(s.codec->extradata,t.config.data(),t.config.size());s.codec->extradata_size=static_cast<int>(t.config.size());
   }
   if(a.avcodec_open2(s.codec,codec,nullptr)<0) return unsupported;
+  if(video && !hardware_only && s.codec->hw_device_ctx)s.software_retry=t;
   if(!s.frame)s.frame=a.av_frame_alloc();
   return s.frame?0:unsupported;
 }
@@ -573,6 +593,15 @@ int Decoder::send(const Sample* sample) {
       std::memcpy(data,sample->skip_samples.data(),10);
     }
     result=a.avcodec_send_packet(s.codec,p);
+    if(s.software_retry && result!=AVERROR(EAGAIN)) {
+      if(result<0 && result!=AVERROR_EOF) {
+        auto track=std::move(*s.software_retry);
+        log::warn("media","Hardware decode rejected first {} packet status={} pts_us={}; retrying in software",
+                  track.mime,result,p->pts);
+        result=open(track,false,false,false);
+        if(result==0)result=a.avcodec_send_packet(s.codec,p);
+      } else s.software_retry.reset();
+    }
   }
   a.av_packet_free(&p);return result;
 }
@@ -659,7 +688,11 @@ int Decoder::Impl::receive_video() {
   if(result==AVERROR(EAGAIN))return 0;if(result==AVERROR_EOF)return -1;if(result<0)return unsupported;
   backend=f->format==AV_PIX_FMT_VULKAN?"Vulkan":f->format==AV_PIX_FMT_D3D11?"D3D11VA":"software";
   if(!video_backend_logged) {
-    log::info("media","Video decode backend={} {}x{} hardware_device={}",backend,f->width,f->height,codec->hw_device_ctx!=nullptr);
+    // Keep the negotiated backend in debug reports even when playback starts
+    // in the portion of a long runtime log omitted from the report.
+    log::info("facts","Video decode backend={} {}x{} hardware_device={} codec={} threads={} frame_threading={}",
+              backend,f->width,f->height,codec->hw_device_ctx!=nullptr,codec->codec->name,
+              codec->thread_count,(codec->active_thread_type&FF_THREAD_FRAME)!=0);
     video_backend_logged=true;
   }
   return 1;
@@ -700,14 +733,24 @@ int Decoder::Impl::convert(AVFrame* f,VideoFrame* out,int output_width,int outpu
     out->time_us=f->best_effort_timestamp==AV_NOPTS_VALUE?0:f->best_effort_timestamp;
     out->rgba.resize(std::size_t(pitch)*rows_out*3/2);
     auto* y=out->rgba.data();auto* uv=y+std::size_t(pitch)*rows_out;
-    for(int row=0;row<height;++row)std::memcpy(y+std::size_t(row)*pitch,f->data[0]+std::ptrdiff_t(row)*f->linesize[0],width);
+    auto copy_rows=[&](std::uint8_t* dst,int plane,int bytes,int rows) {
+      const auto stride=f->linesize[plane];
+      if(stride==pitch && bytes==pitch) {
+        std::memcpy(dst,f->data[plane],std::size_t(rows)*pitch);
+        return;
+      }
+      for(int row=0;row<rows;++row,dst+=pitch) {
+        std::memcpy(dst,f->data[plane]+std::ptrdiff_t(row)*stride,bytes);
+        if(bytes<pitch)dst[bytes]=0; // odd luma width, including reused buffers
+      }
+    };
+    copy_rows(y,0,width,height);
     if(rows_out>height)std::memcpy(y+std::size_t(height)*pitch,y+std::size_t(height-1)*pitch,pitch);
     const int chroma_width=(width+1)/2,chroma_rows=(height+1)/2;
-    for(int row=0;row<chroma_rows;++row) {
-      auto* dst=uv+std::size_t(row)*pitch;
-      if(f->format==AV_PIX_FMT_NV12) {
-        std::memcpy(dst,f->data[1]+std::ptrdiff_t(row)*f->linesize[1],std::size_t(chroma_width)*2);
-      } else {
+    if(f->format==AV_PIX_FMT_NV12)copy_rows(uv,1,chroma_width*2,chroma_rows);
+    else {
+      for(int row=0;row<chroma_rows;++row) {
+        auto* dst=uv+std::size_t(row)*pitch;
         const auto* u=f->data[1]+std::ptrdiff_t(row)*f->linesize[1];const auto* v=f->data[2]+std::ptrdiff_t(row)*f->linesize[2];
         for(int x=0;x<chroma_width;++x){dst[2*x]=u[x];dst[2*x+1]=v[x];}
       }
@@ -749,6 +792,38 @@ int Decoder::receive(VideoFrame* out,std::int64_t discard_before_us,int output_w
   out->time_us=f->best_effort_timestamp==AV_NOPTS_VALUE?0:f->best_effort_timestamp;
   if(out->time_us<discard_before_us)return 2;
   return s.convert(f,out,output_width,output_height,nv12,shared_image);
+}
+int Decoder::receive_buffer(VideoFrame* out,std::shared_ptr<const std::byte>& mapped) {
+  auto& s=*impl;
+  if(!s.codec || !out || s.codec->codec_type!=AVMEDIA_TYPE_VIDEO)return bad_state;
+  auto result=s.receive_video();if(result!=1)return result;
+  auto* f=s.frame;
+  mapped.reset();
+#ifdef _WIN32
+  // A tightly packed NV12 staging texture already has Android's byte layout.
+  // Skip both the FFmpeg download buffer and the second full-frame copy.
+  if(f->format==AV_PIX_FMT_D3D11 && f->hw_frames_ctx && f->color_range!=AVCOL_RANGE_JPEG &&
+     !f->crop_left && !f->crop_right && !f->crop_top && !f->crop_bottom &&
+     f->width>0 && f->width<=8192 && f->height>0 && f->height<=8192 && !(f->width%256) && !(f->height%2)) {
+    auto* frames=reinterpret_cast<AVHWFramesContext*>(f->hw_frames_ctx->data);
+    if(frames->sw_format==AV_PIX_FMT_NV12 && frames->width==f->width && frames->height==f->height) {
+      for(auto& slot:s.readbacks) {
+        if(slot && slot.use_count()!=1)continue;
+        const bool create=!slot || !slot->matches(frames);
+        if(create)slot=std::make_shared<D3D11Readback>(s.library,frames);
+        if(auto* data=slot->download(f)) {
+          if(create && &slot==s.readbacks)log::info("facts","D3D11VA mapped NV12 output {}x{}",f->width,f->height);
+          mapped={slot,data};
+          out->width=f->width;out->height=f->height;
+          out->time_us=f->best_effort_timestamp==AV_NOPTS_VALUE?0:f->best_effort_timestamp;
+          return 1;
+        }
+        break;
+      }
+    }
+  }
+#endif
+  return s.convert(f,out,0,0,true);
 }
 int Decoder::receive(std::shared_ptr<Picture>* out) {
   auto& s=*impl;if(!s.codec || !out || s.codec->codec_type!=AVMEDIA_TYPE_VIDEO)return bad_state;
@@ -798,11 +873,15 @@ struct Codec::Impl {
   std::vector<std::byte> empty_output;
   struct Packet { Sample sample;std::uint32_t flags; };
   // Surface output holds the decoded picture; ByteBuffer output its bytes.
-  struct Output { std::vector<std::byte> bytes;VideoFrame video;std::shared_ptr<Decoder::Picture> picture;Info info; };
+  struct Output { std::vector<std::byte> bytes;VideoFrame video;std::shared_ptr<Decoder::Picture> picture;
+    std::shared_ptr<const std::byte> mapped;Info info; };
   struct Render { std::shared_ptr<Decoder::Picture> picture;std::int64_t at; };
   struct Ready { VideoFrame video;std::int64_t at; };
   std::deque<Packet> packets;
   std::deque<Output> outputs;
+  // Reuse released ByteBuffer storage. Clearing a fresh 8K NV12 allocation
+  // for every frame costs another ~3 GB/s at 60 fps before copying pixels.
+  std::vector<std::uint8_t> spare_nv12;
   // Released pictures await conversion; one converted frame awaits its time.
   std::deque<Render> renders;
   std::optional<Ready> ready;
@@ -821,11 +900,13 @@ struct Codec::Impl {
     {std::lock_guard lock(mutex);closing=true;started=false;++generation;cv.notify_all();}
     if(worker.joinable())worker.join();
     Sink ending_sink;
-    {std::lock_guard lock(mutex);ending_sink=std::move(sink);extent={};packets.clear();outputs.clear();renders.clear();ready.reset();}
+    {std::lock_guard lock(mutex);ending_sink=std::move(sink);extent={};packets.clear();outputs.clear();renders.clear();ready.reset();
+      spare_nv12=std::vector<std::uint8_t>{};}
   }
   ~Impl() {close();}
   void clear() {
     packets.clear();outputs.clear();renders.clear();ready.reset();
+    spare_nv12=std::vector<std::uint8_t>{};
     input_owned=output_owned=eos=drain=eos_output=false;failure=0;config_packet=false;eos_time=0;
     ++generation;
     {std::lock_guard decoder_lock(decoder_mutex);decoder.flush();}
@@ -864,19 +945,23 @@ struct Codec::Impl {
       }
       if(started && !failure && outputs.size()<4 && !eos_output) {
         Output out;int status=0;const bool video=video_mime(track.mime),surface=bool(sink);
+        if(video && !surface)out.video.rgba.swap(spare_nv12);
         Pcm pcm;
         lock.unlock();
         {
           std::lock_guard decoder_lock(decoder_mutex);
           if(generation==epoch)status=!video?decoder.receive(&pcm):surface?decoder.receive(&out.picture):
-            decoder.receive(&out.video,std::numeric_limits<std::int64_t>::min(),0,0,true);
+            decoder.receive_buffer(&out.video,out.mapped);
         }
         if(status==1) {
           if(video && out.picture) {
             out.video.width=out.picture->width;out.video.height=out.picture->height;out.video.time_us=out.picture->time_us;
             out.info.time=out.picture->time_us;
             out.info.size=static_cast<int>(std::size_t(out.video.width)*out.video.height*4);
-          } else if(video) {out.info.time=out.video.time_us;out.info.size=static_cast<int>(out.video.rgba.size());}
+          } else if(video) {
+            out.info.time=out.video.time_us;
+            out.info.size=out.mapped?out.video.width*out.video.height*3/2:static_cast<int>(out.video.rgba.size());
+          }
           else {
             out.info.time=pcm.time_us;out.bytes.resize(pcm.samples.size()*2);
             for(std::size_t i=0;i<pcm.samples.size();++i) {
@@ -887,6 +972,8 @@ struct Codec::Impl {
           }
         }
         lock.lock();if(generation!=epoch)continue;
+        if(status!=1 && spare_nv12.empty())spare_nv12.swap(out.video.rgba);
+        if(status==-1)out.video.rgba.clear();
         if(status==1 || status==-1) {
           if(video && status==1) {
             if(track.width!=out.video.width || track.height!=out.video.height)format_changed=true;
@@ -963,14 +1050,24 @@ int Codec::stop() {
   if(!s.started)return bad_state;
   s.started=false;s.clear();return 0;
 }
-int Codec::flush() {
+int Codec::flush(bool resend_format) {
   auto& s=*impl;std::lock_guard lock(s.mutex);
-  if(!s.started)return bad_state;s.clear();return 0;
+  if(!s.started)return bad_state;s.clear();
+  // An asynchronous client invalidates pending format callbacks on flush.
+  if(resend_format)s.format_changed=true;
+  return 0;
 }
 int Codec::surface(Sink sink,Extent extent) {
   auto& s=*impl;std::lock_guard lock(s.mutex);
   if(!s.configured || s.closing || !video_mime(s.track.mime) || !sink)return bad_state;
   s.renders.clear();s.ready.reset();s.sink=std::move(sink);s.extent=std::move(extent);s.cv.notify_all();return 0;
+}
+void Codec::wait_for_activity(std::int64_t timeout) {
+  auto& s=*impl;std::unique_lock lock(s.mutex);
+  s.cv.wait_for(lock,std::chrono::microseconds(timeout),[&]{
+    return !s.started || s.failure || s.format_changed || (!s.output_owned && !s.outputs.empty()) ||
+           (!s.input_owned && !s.eos && s.packets.size()<4);
+  });
 }
 std::int64_t Codec::input(std::int64_t timeout) {
   auto& s=*impl;std::unique_lock lock(s.mutex);
@@ -1008,6 +1105,7 @@ std::span<const std::byte> Codec::output_buffer(std::uint64_t index) {
   if(index || !s.output_owned || s.outputs.empty())return {};
   auto& out=s.outputs.front();const bool video=video_mime(s.track.mime);
   if(video && (s.sink || out.picture))return {};
+  if(out.mapped)return {out.mapped.get(),std::size_t(out.info.size)};
   if(video && !out.video.rgba.empty())return {reinterpret_cast<const std::byte*>(out.video.rgba.data()),out.video.rgba.size()};
   if(!video && !out.bytes.empty())return out.bytes;
   auto capacity=video?std::size_t(nv12_extent(std::max(s.track.width,1)))*nv12_extent(std::max(s.track.height,1))*3/2:std::size_t(16384);
@@ -1018,13 +1116,14 @@ int Codec::release(std::uint64_t index,bool render,std::int64_t at) {
   auto& s=*impl;std::lock_guard lock(s.mutex);
   if(index || !s.started || !s.output_owned || s.outputs.empty())return invalid;
   auto& out=s.outputs.front();
-  if(video_mime(s.track.mime) && (out.picture || !out.video.rgba.empty()))
+  if(video_mime(s.track.mime) && (out.picture || out.mapped || !out.video.rgba.empty()))
     av::emit("codec_video_release",std::format("\"codec_id\":{},\"surface\":{},\"pts_us\":{},\"render\":{},\"at_ns\":{}",s.id,bool(s.sink),out.info.time,render,at));
   if(render && s.sink && out.picture) {
     // SurfaceTexture is a latest-frame consumer. Bound scheduled releases too.
     if(s.renders.size()==4)s.renders.pop_front();
     s.renders.push_back({std::move(out.picture),at});
   }
+  if(!out.video.rgba.empty() && s.spare_nv12.empty())s.spare_nv12.swap(out.video.rgba);
   s.outputs.pop_front();s.output_owned=false;s.cv.notify_all();return 0;
 }
 Track Codec::format() const {auto& s=*impl;std::lock_guard lock(s.mutex);auto track=s.track;

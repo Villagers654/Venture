@@ -271,6 +271,9 @@ void Session::created(SessionOwner requested) {
   wait_in_progress = pending_wait = false;
   lost = XR_SUCCESS;
   lead = {};
+  submit_pacing = {};
+  if (const auto* hold = venture::environment::getenv("VENTURE_LEGACY_SUBMIT_HOLD"))
+    submit_pacing.enabled = std::string_view(hold) != "0";
   const auto* lead_setting = venture::environment::getenv("VENTURE_XR_FRAME_LEAD");
   lead.enabled = lead_setting && std::string_view(lead_setting) == "1";
   if (const auto* fixed = venture::environment::getenv("VENTURE_XR_FRAME_LEAD_MS"); lead.enabled && fixed) {
@@ -488,8 +491,8 @@ XrResult Session::destroy(SessionOwner requested) {
   // A runtime that faulted in its teardown keeps nothing Venture can use: the session is gone.
   if (host_teardown_faulted()) result = XR_SUCCESS;
   if (XR_SUCCEEDED(result)) {
-    log::info("xr", "Session ended: submitted={} xrEndFrame_errors={} deferred_begins={}", frame_index, end_errors,
-              deferred_begins);
+    log::info("xr", "Session ended: submitted={} xrEndFrame_errors={} deferred_begins={} submit_holds={}",
+              frame_index, end_errors, deferred_begins, submit_pacing.holds);
     clear_haptic_bindings(handle);
     forget_reference_spaces(handle);
     dev_dump_end();
@@ -758,7 +761,7 @@ XrResult Session::end_session() {
   }
   return result;
 }
-XrResult Session::wait(const XrFrameWaitInfo *info, XrFrameState *out) {
+XrResult Session::wait(const XrFrameWaitInfo *info, XrFrameState *out, WaitPhase wait_phase) {
   xr_call_trace::Call trace("session.xrWaitFrame");
   return trace.finish([&]() -> XrResult {
   std::unique_lock lock(mutex);
@@ -850,20 +853,22 @@ XrResult Session::wait(const XrFrameWaitInfo *info, XrFrameState *out) {
     }
     return XR_SUCCESS;
   }
-  // A capped frame starts its host wait so that it returns the frame
-  // displayed nearest the cap's target (FrameCap).
-  if (cap.period_ns && cap.target_ns && !proxied) {
-    const auto start = cap.target_ns - cap.latency_ns - cap.host_period_ns / 2;
+  auto pace_until = [&](std::int64_t start) {
     while (monotonic_ns() < start && running && handle && XR_SUCCEEDED(lost) && generation == run_generation) {
+      const auto epoch = std::atomic_ref(frame_epoch).load(std::memory_order_acquire);
       lock.unlock();
       if (thread) {
-        const auto epoch = std::atomic_ref(frame_epoch).load(std::memory_order_acquire);
         futex_wait(*thread, h2g(&frame_epoch), epoch, start);
       } else {
         std::this_thread::sleep_for(std::chrono::nanoseconds(std::max<std::int64_t>(0, start - monotonic_ns())));
       }
       lock.lock();
     }
+  };
+  // A capped frame starts its host wait so that it returns the frame
+  // displayed nearest the cap's target (FrameCap).
+  if (cap.period_ns && cap.target_ns && !proxied) {
+    pace_until(cap.target_ns - cap.latency_ns - cap.host_period_ns / 2);
     if (!handle || XR_FAILED(lost) || !running || generation != run_generation) {
       wait_in_progress = false;
       return !handle ? XR_ERROR_HANDLE_INVALID : XR_FAILED(lost) ? lost : XR_ERROR_SESSION_NOT_RUNNING;
@@ -891,8 +896,26 @@ XrResult Session::wait(const XrFrameWaitInfo *info, XrFrameState *out) {
     out->shouldRender = taken.shouldRender;
     return taken_generation == generation ? r : XR_ERROR_SESSION_NOT_RUNNING;
   }();
-  if (XR_SUCCEEDED(result)) session_timeline::host_wait(monotonic_ns() - wait_start);
+  const auto returned = monotonic_ns();
+  const auto waited = returned - wait_start;
+  if (XR_SUCCEEDED(result)) session_timeline::host_wait(waited);
   lock.lock();
+  // A blocking host wait can wake at the compositor's frame selection
+  // boundary. An already-rendered image submitted there can be shown zero
+  // or twice. Place the handoff half a refresh past that wake-up, counting
+  // any time already spent reacquiring the lock toward the delay.
+  if (wait_phase == WaitPhase::after_render && submit_pacing.enabled && !proxied &&
+      XR_SUCCEEDED(result) && out->shouldRender && waited > SubmitPacing::blocking_ns &&
+      generation == run_generation && running && handle && XR_SUCCEEDED(lost)) {
+    std::int64_t display = 0;
+    if (XR_SUCCEEDED(time_to_monotonic(out->predictedDisplayTime, &display))) {
+      const auto hold = SubmitPacing::hold_ns(waited, out->predictedDisplayPeriod, display - returned);
+      if (hold && returned + hold > monotonic_ns()) {
+        ++submit_pacing.holds;
+        pace_until(returned + hold);
+      }
+    }
+  }
   wait_in_progress = false;
   note(result);
   if (!handle) result = XR_ERROR_HANDLE_INVALID;

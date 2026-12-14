@@ -149,6 +149,8 @@ struct Settings {
   // Installed games whose current build is pinned against updates (by app id),
   // useful when mods depend on a specific game version.
   std::set<std::string> pinned_updates;
+  // Account/package -> minimum days between backups on exit. Absent means manual.
+  std::map<std::string, int> save_backup_days;
   bool show_hidden = false;
   // The library shows installed games only (its "Installed" filter); remembered.
   bool installed_only = false;

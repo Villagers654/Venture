@@ -204,6 +204,7 @@ protected:
     std::string tail;
     std::optional<int> exit;
     std::string failure; // shown for a non-zero exit, or why a game closed itself
+    std::string save_key, save_package;
     bool quitting = false; // Quit game was pressed; the game is saving and closing
     // Quit game takes the Play button's place; it ignores clicks for a moment
     // after the start so a double click on Play does not quit the game.
@@ -339,6 +340,7 @@ protected:
   std::string import_address_;         // typed for Wi-Fi debugging
   std::optional<fs::path> import_adb_; // adb found for the last scan
   std::unique_ptr<Worker> import_worker_;
+  std::unique_ptr<Worker> backup_worker_;
   // Adapting and installing games on a headset (headset_play.h), off the UI thread.
   std::unique_ptr<Worker> headset_worker_;
   std::mutex headset_status_mutex_;
@@ -402,9 +404,12 @@ protected:
   // `folder` (saves::find_local), or with none from a headset over adb (the
   // first ready one unless `serial`). Checks now that the game is installed
   // and closed and holds its lock; the returned task copies (on any thread).
+  void backup_saves_later(const std::string &key, const std::string &package, std::optional<int> days = {},
+                          std::shared_ptr<FileLock> lock = {});
   using SaveImport = std::function<saves::Imported(std::stop_token)>;
   SaveImport import_saves(std::string_view app_id, const fs::path &folder, std::string serial = {});
   // The same on the import thread; a notice reports the result.
+  void restore_saves_later(const std::string &key, const std::string &package, const fs::path &folder);
   void import_saves_later(std::string_view app_id, const fs::path &folder);
   // Sends an installed game's saves for the account it plays as back to a
   // headset over adb (saves::export_headset), with import_saves' checks.

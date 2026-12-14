@@ -232,7 +232,10 @@ XrResult ensure_frame(std::uint64_t frame_index, Mobile *expected, FrameUse use)
   XrFrameState frame{XR_TYPE_FRAME_STATE};
   sl.unlock();
   lock.unlock();
-  auto r = s.wait(&wi, &frame);
+  // An explicit WaitFrame precedes rendering. Only an implicit wait inside
+  // SubmitFrame has an image ready to hand off as soon as the wait returns.
+  auto r = s.wait(&wi, &frame, use == FrameUse::submit ? Session::WaitPhase::after_render
+                                                       : Session::WaitPhase::before_render);
   lock.lock();
   sl.lock();
   v.wait_in_progress = false;

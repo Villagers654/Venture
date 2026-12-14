@@ -127,6 +127,18 @@ struct Swapchain {
 };
 struct State {
   std::recursive_mutex mutex;
+  // The guest keeps its original session and spaces across a host restart.
+  struct Reconnect {
+    XrSession guest{};
+    enum class Phase { normal, resuming, stopping, waiting, recreated };
+    Phase phase = Phase::normal;
+    XrTime loss_time{};
+    std::int64_t retry_ns = 0;
+    std::map<XrSpace, XrReferenceSpaceCreateInfo> references;
+    std::map<XrSpace, XrActionSpaceCreateInfo> actions;
+    std::map<XrSpace, XrSpace> spaces;
+    std::vector<XrActionSet> sets;
+  } reconnect;
   bool instance_live = false, gles = false;
   XrVersion api_version = XR_MAKE_VERSION(1, 0, 0);
   GuestAddr vm = 0, context = 0;
@@ -207,9 +219,30 @@ struct State {
   std::atomic<XrInstance> timespec_instance{};
 };
 State &state();
+inline XrSession host_session(XrSession guest) {
+  return guest == state().reconnect.guest ? session().handle : guest;
+}
+inline XrSpace host_space(XrSpace guest) {
+  const auto& spaces = state().reconnect.spaces;
+  if (spaces.empty()) return guest;
+  auto it = spaces.find(guest);
+  return it == spaces.end() ? guest : it->second;
+}
 template <class H> std::uintptr_t key(H h) { return reinterpret_cast<std::uintptr_t>(h); }
 template <class H> bool valid_handle(H h, std::string_view type) {
   return h && state().objects.contains({type, key(h)});
+}
+// A host can recycle a space number from the old session while the game
+// still knows it. Keep newly created spaces distinct from live and retired
+// guest handles until the frame referencing a retired space has finished.
+inline XrSpace guest_space(XrSpace native) {
+  auto& r = state().reconnect;
+  if (r.spaces.empty()) return native;
+  auto guest = native;
+  while (r.spaces.contains(guest) || valid_handle(guest, "XrSpace"))
+    guest = reinterpret_cast<XrSpace>(key(guest) + 1);
+  if (guest != native) r.spaces.emplace(guest, native);
+  return guest;
 }
 template <class H, class P> void track_handle(H h, const char *type, P parent) {
   state().objects[{type, key(h)}] = {type, key(parent), parent ? handle_type<P>() : std::string_view{}};

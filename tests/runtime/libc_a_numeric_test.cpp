@@ -279,3 +279,26 @@ TEST_CASE("libc A ldexp family matches the CRT in every rounding mode, with gues
   check_scaling<double>();
   check_scaling<float>();
 }
+
+TEST_CASE("libc A random state survives unaligned nested switches") {
+  test::LibcFixture f;
+  char storage[257]{};
+  auto buf = h2g(storage + 1);
+  f.invoke("srandom", {1});
+  CHECK(f.invoke("random", {}) == 1804289383);
+  for (unsigned size : {8u, 32u, 64u, 128u, 256u}) {
+    auto original = f.invoke("initstate", {42, buf, size});
+    REQUIRE(original != 0);
+    auto first = f.invoke("random", {});
+    auto second = f.invoke("random", {});
+    CHECK(f.invoke("initstate", {42, buf, size}) == buf);
+    CHECK(f.invoke("rand", {}) == first);
+    CHECK(f.invoke("setstate", {original}) == buf);
+    CHECK(f.invoke("setstate", {buf}) == original);
+    CHECK(f.invoke("random", {}) == second);
+    CHECK(f.invoke("setstate", {original}) == buf);
+  }
+  CHECK(f.invoke("initstate", {1, buf, 7}) == 0);
+  CHECK(*error_location() == hle::err::kEINVAL);
+  CHECK(f.invoke("random", {}) == 846930886);
+}

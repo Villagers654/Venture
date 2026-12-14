@@ -288,7 +288,7 @@ TEST_CASE("MediaPlayer JNI and Looper prepare start seek loop release callbacks"
   failure=static_cast<jstring>(env->CallStaticObjectMethod(cls,method,config,packets,times));
   if(env->ExceptionCheck())env->ExceptionDescribe();REQUIRE_FALSE(env->ExceptionCheck());
   if(failure){auto text=env->GetStringUTFChars(failure,nullptr);INFO(std::string(text));CHECK(failure==nullptr);env->ReleaseStringUTFChars(failure,text);}
-  for(const char* name:{"image","planar"}) {
+  for(const char* name:{"asyncCodec","image","planar"}) {
     CAPTURE(name);
     method=env->GetStaticMethodID(cls,name,"([B[[B[J)Ljava/lang/String;");REQUIRE(method);
     failure=static_cast<jstring>(env->CallStaticObjectMethod(cls,method,config,packets,times));

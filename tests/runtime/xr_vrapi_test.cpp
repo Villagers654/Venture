@@ -2094,6 +2094,52 @@ struct VrApiFrames {
   }
 };
 } // namespace
+TEST_CASE("VrApi submission pacing follows the host period and preserves a short display budget") {
+  using Pacing = venture::xr::Session::SubmitPacing;
+  // Issue 223: an immediate wait in smooth play and a blocking wait during judder.
+  CHECK(Pacing::hold_ns(10'000, 11'122'233, 15'400'000) == 0);
+  CHECK(Pacing::hold_ns(4'800'000, 11'122'233, 22'000'000) == 5'561'116);
+  CHECK(Pacing::hold_ns(1'000'000, 8'333'333, 16'000'000) == 0);
+  CHECK(Pacing::hold_ns(1'000'001, 8'333'333, 16'000'000) == 4'166'666);
+  CHECK(Pacing::hold_ns(4'800'000, 11'122'233, 6'000'000) == 0);
+  CHECK(Pacing::hold_ns(4'800'000, 0, 22'000'000) == 0);
+}
+TEST_CASE("VrApi only holds a blocking wait inside implicit submission") {
+  using namespace std::chrono_literals;
+  MockXrScript script{};
+  script.display_period = 100'000'000;
+  ventureMockXrSetScript(&script);
+  struct RestoreScript { ~RestoreScript() { MockXrScript defaults{}; ventureMockXrSetScript(&defaults); } } restore;
+  VrApiFrames frames;
+  auto &pacing = venture::xr::session().submit_pacing;
+  // Seed the mock display grid a frame ahead so the second wait has slack.
+  REQUIRE(vg::vrapi_WaitFrame(frames.mobile, 1) == 0);
+  REQUIRE(frames.submit_frame(1) == 0);
+  const auto before = ventureMockXrStats();
+  bool explicit_wait = false;
+  SUBCASE("Implicit wait") { pacing.enabled = true; }
+  SUBCASE("Explicit wait") { pacing.enabled = true; explicit_wait = true; }
+  SUBCASE("Disabled") { pacing.enabled = false; }
+  std::future<std::int32_t> pending;
+  struct ReleaseWait { ~ReleaseWait() { ventureMockXrGateWait(false); } } release;
+  ventureMockXrGateWait(true);
+  pending = std::async(std::launch::async, [&] {
+    venture::GuestThread::adopt_current();
+    return explicit_wait ? vg::vrapi_WaitFrame(frames.mobile, 2) : frames.submit_frame(2);
+  });
+  REQUIRE(ventureMockXrAwaitGatedWait(2000));
+  std::this_thread::sleep_for(3ms);
+  const auto released = std::chrono::steady_clock::now();
+  ventureMockXrGateWait(false);
+  REQUIRE(pending.get() == 0);
+  const bool held = !explicit_wait && pacing.enabled;
+  CHECK(pacing.holds == (held ? 1 : 0));
+  if (held) CHECK(std::chrono::steady_clock::now() - released >= 49ms);
+  if (explicit_wait) REQUIRE(frames.submit_frame(2) == 0);
+  CHECK(ventureMockXrStats().waits == before.waits + 1);
+  CHECK(ventureMockXrStats().begins == before.begins + 1);
+  CHECK(ventureMockXrStats().ends == before.ends + 1);
+}
 TEST_CASE("VrApi concurrent predictions leave legacy pacing in submission") {
   using namespace std::chrono_literals;
   VrApiFrames frames;

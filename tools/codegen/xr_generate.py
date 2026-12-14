@@ -127,6 +127,12 @@ def generate(registry, output, check=False):
         if name.startswith('xrDestroy'):
             # An asynchronous host xrEndFrame may still reference the object.
             code.append('  venture::xr::session().finish_host_end();')
+        if params[0].findtext('type') == 'XrSession':
+            args = args.replace('session,', 'host_session(session),', 1)
+        if name == 'xrLocateViews':
+            code.append('  auto native = *viewLocateInfo;')
+            code.append('  native.space = host_space(native.space);')
+            args = args.replace('viewLocateInfo,', '&native,')
         code.append(f'  auto result = host_call<PFN_{name}, "{name}">({args});')
         if name.startswith('xrCreate'):
             last = params[-1]; typ = last.findtext('type'); pname = last.findtext('name')

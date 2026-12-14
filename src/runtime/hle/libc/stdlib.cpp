@@ -142,29 +142,81 @@ int rand_r_impl(std::uint32_t* state) {
   return static_cast<int>(*state & 0x7fffffffu);
 }
 std::mutex rand_mutex;
-// BSD random(): additive feedback, degree 31, separation 3. rand shares it in bionic.
-std::array<std::uint32_t, 31> random_state{};
-unsigned random_front = 3, random_rear = 0;
+// BSD random() shares its state with rand(). The first word records the
+// generator type and rear index when switching away from a state buffer.
+// Callers supply char arrays, which need not be aligned for word accesses.
+constexpr unsigned degrees[] = {1, 7, 15, 31, 63};
+constexpr unsigned separations[] = {0, 3, 1, 3, 1};
+char default_random_state[128]{};
+char* random_state = default_random_state;
+unsigned random_type = 3, random_rear = 0;
 bool random_seeded = false;
+std::uint32_t load_word(const char* p) {
+  std::uint32_t v;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
+void store_word(char* p, std::uint32_t v) {
+  std::memcpy(p, &v, sizeof(v));
+}
+char* random_word(unsigned i) { return random_state + 4 * (i + 1); }
 std::uint32_t random_step() {
-  auto v = random_state[random_front] += random_state[random_rear];
-  random_front = (random_front + 1) % 31;
-  random_rear = (random_rear + 1) % 31;
-  return (v >> 1) & 0x7fffffff;
+  if (!random_type) {
+    auto v = (load_word(random_word(0)) * 1103515245u + 12345u) & 0x7fffffffu;
+    store_word(random_word(0), v);
+    return v;
+  }
+  auto degree = degrees[random_type];
+  auto front = random_word((random_rear + separations[random_type]) % degree);
+  auto v = load_word(front) + load_word(random_word(random_rear));
+  store_word(front, v);
+  random_rear = (random_rear + 1) % degree;
+  return v >> 1;
 }
 void seed_random(std::uint32_t seed) {
   if (!seed) seed = 1;
-  random_state[0] = seed;
+  store_word(random_word(0), seed);
   std::int64_t word = static_cast<std::int32_t>(seed);
-  for (unsigned i = 1; i < 31; ++i) {
+  for (unsigned i = 1; i < degrees[random_type]; ++i) {
     word = 16807 * (word % 127773) - 2836 * (word / 127773);
     if (word < 0) word += 2147483647;
-    random_state[i] = static_cast<std::uint32_t>(word);
+    store_word(random_word(i), static_cast<std::uint32_t>(word));
   }
-  random_front = 3;
   random_rear = 0;
-  for (int i = 0; i < 310; ++i) random_step();
+  if (random_type)
+    for (unsigned i = 0; i < 10 * degrees[random_type]; ++i) random_step();
   random_seeded = true;
+}
+char* save_random_state() {
+  if (!random_seeded) seed_random(1);
+  store_word(random_state, 5 * random_rear + random_type);
+  return random_state;
+}
+char* initstate_impl(std::uint32_t seed, char* state, std::uint64_t size) {
+  if (!state || size < 8) {
+    set_error(err::kEINVAL);
+    return nullptr;
+  }
+  std::lock_guard lock(rand_mutex);
+  auto previous = save_random_state();
+  random_state = state;
+  random_type = size >= 256 ? 4 : size >= 128 ? 3 : size >= 64 ? 2 : size >= 32 ? 1 : 0;
+  seed_random(seed);
+  store_word(state, random_type);
+  return previous;
+}
+char* setstate_impl(char* state) {
+  std::lock_guard lock(rand_mutex);
+  auto previous = save_random_state();
+  auto header = state ? load_word(state) : UINT32_MAX;
+  if (header / 5 >= degrees[header % 5]) {
+    set_error(err::kEINVAL);
+    return nullptr;
+  }
+  random_state = state;
+  random_type = header % 5;
+  random_rear = header / 5;
+  return previous;
 }
 void srand_impl(std::uint32_t seed) {
   std::lock_guard lock(rand_mutex);
@@ -336,6 +388,9 @@ void register_stdlib(HleLibrary& lib) {
   register_numeric(lib);
 #define B(n) bind<&n##_impl>(lib, #n)
   if (process_config().isa() == GuestIsa::a32) {
+    // initstate returns the previous buffer, including the initial one.
+    static GuestStorage initial_state32;
+    random_state = g2h<char>(initial_state32.resize(sizeof(default_random_state)));
     // bionic stdlib.h: comparator arguments are two guest pointers and its
     // int result is returned in r0. call()
     // selects the ARM word-call path once when the guest thread attaches.
@@ -360,6 +415,8 @@ void register_stdlib(HleLibrary& lib) {
   B(rand_r);
   B(srand);
   B(random);
+  B(initstate);
+  B(setstate);
   bind<&srand_impl>(lib, "srandom");
   B(drand48);
   B(lrand48);

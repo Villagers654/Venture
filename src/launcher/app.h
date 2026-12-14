@@ -315,6 +315,11 @@ private:
   int controls_drawn_frame_ = -10;  // the last frame a Controls editor showed (drops import there)
   std::string controls_drawn_game_;
   void draw_save_import();
+  std::string save_backup_target_, backup_owner_;
+  std::vector<saves::Backup> backup_history_;
+  std::optional<saves::Backup> restore_choice_;
+  std::string backup_list_error_;
+  void draw_save_backups();
   // Export save data: confirm before sending to headset.
   std::string save_export_target_;
   void draw_save_export();

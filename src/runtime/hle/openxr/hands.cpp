@@ -75,7 +75,7 @@ XrResult xrCreateHandTrackerEXT(XrSession handle, const XrHandTrackerCreateInfoE
                         : XrHandTrackingDataSourceInfoEXT{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT, nullptr, 1, &free_hands};
     native.next = &source;
   }
-  auto r = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(handle, &native, out);
+  auto r = host_call<PFN_xrCreateHandTrackerEXT, "xrCreateHandTrackerEXT">(host_session(handle), &native, out);
   if (XR_SUCCEEDED(r)) {
     if (native.next == &source && source.requestedDataSources)
       requested_sources.assign(source.requestedDataSources,
@@ -213,8 +213,10 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
   // The host call runs unlocked, as xrWaitFrame's and xrEndFrame's do: runtimes
   // may take a while here (SteamVR's skeletons from controllers), and holding
   // the lock stalled the game's main thread in xrSyncActions meanwhile.
+  local_info = *info;
+  local_info.baseSpace = host_space(local_info.baseSpace);
   lock.unlock();
-  auto r = host_call<PFN_xrLocateHandJointsEXT, "xrLocateHandJointsEXT">(tracker, info, &copy);
+  auto r = host_call<PFN_xrLocateHandJointsEXT, "xrLocateHandJointsEXT">(tracker, &local_info, &copy);
   lock.lock();
   const auto hand = state().hands.find(tracker);
   if (XR_SUCCEEDED(r) && hand == state().hands.end()) return XR_ERROR_HANDLE_INVALID;

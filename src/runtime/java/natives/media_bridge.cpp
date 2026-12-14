@@ -68,8 +68,9 @@ jint JNICALL codec_configure(JNIEnv* env,jclass,jlong id,jstring mime,jint width
 jlong JNICALL codec_control(JNIEnv* env,jclass,jlong id,jint operation,jlong value) {
   return guard(env,[&]()->jlong {
     auto c=codec(id);if(!c)return media::bad_state;
-    switch(operation){case 0:return c->start();case 1:return c->stop();case 2:return c->flush();
-      case 3:return c->input(value);case 4:return c->format().width;case 5:return c->format().height;case 6:return c->format().color_format;default:return media::invalid;}
+    switch(operation){case 0:return c->start();case 1:return c->stop();case 2:return c->flush(value!=0);
+      case 3:return c->input(value);case 4:return c->format().width;case 5:return c->format().height;case 6:return c->format().color_format;
+      case 7:c->wait_for_activity(value);return 0;default:return media::invalid;}
   });
 }
 jobject JNICALL codec_buffer(JNIEnv* env,jclass,jlong id,jboolean input,jint index) {

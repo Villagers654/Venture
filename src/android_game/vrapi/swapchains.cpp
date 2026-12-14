@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // VrApi texture swapchains inside a game on an Android headset: each is one
-// OpenXR swapchain of the device's runtime, and its slots are the runtime's
-// own images (GLES textures or the game device's VkImages), so the game
-// renders straight into what the compositor shows. VrApi lets a game write
-// slot N while the compositor shows N-1; OpenXR wants an image acquired before
-// it is written. Each swapchain therefore keeps the image the game draws next
-// acquired and waited: a submission of that slot releases it and acquires the
-// following one. A game that submits an older slot unchanged keeps showing
-// it; one that wrote a slot out of order has it copied into the acquired image
-// (logged once).
+// OpenXR swapchain of the device's runtime. Dynamic GLES eye buffers have
+// stable game textures: VrApi lets the game draw any slot, while OpenXR can
+// return images in any order and only the acquired image may be written.
+// Other chains expose the runtime images directly and keep one acquired.
 //
 // A layer whose rows run opposite to the API's (a flipped texture matrix) is
 // shown from a second swapchain the slot is mirrored into, made when first
@@ -54,6 +49,7 @@ struct Native {
   XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
   GLuint program = 0;
   std::vector<bool> changed;  // app-supplied GL texture awaiting its size check
+  std::vector<GLuint> gl_slots;  // owned even while the game supplies a replacement
   Chain colored;
   Chain slots;    // the game's
   Chain flipped;  // mirrored slots, made when a layer first needs them
@@ -121,6 +117,37 @@ XrResult release(Chain &chain) {
 GLenum gl_target(const Ring &ring) {
   return ring.desc.face_count == 6 ? GL_TEXTURE_CUBE_MAP : ring.desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
 }
+// A copy between runtime images can overwrite a different game slot, and
+// the index just released need not be the slot the game submitted.
+bool create_gl_slots(Native &n, std::size_t count) {
+  const bool array = n.info.arraySize > 1;
+  const GLenum target = array ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+  GLint saved = 0;
+  glGetIntegerv(array ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D, &saved);
+  n.gl_slots.resize(count);
+  glGenTextures(GLsizei(count), n.gl_slots.data());
+  bool valid = true;
+  for (GLuint texture : n.gl_slots) {
+    if (!texture) {
+      valid = false;
+      break;
+    }
+    glBindTexture(target, texture);
+    if (array)
+      glTexStorage3D(target, 1, GLenum(n.info.format), GLsizei(n.info.width), GLsizei(n.info.height),
+                     GLsizei(n.info.arraySize));
+    else
+      glTexStorage2D(target, 1, GLenum(n.info.format), GLsizei(n.info.width), GLsizei(n.info.height));
+    GLint width = 0;
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH, &width);
+    if (width != GLint(n.info.width)) {
+      valid = false;
+      break;
+    }
+  }
+  glBindTexture(target, GLuint(saved));
+  return valid;
+}
 void gl_attach(GLenum framebuffer, const Ring &ring, GLuint texture, std::uint32_t layer) {
   if (ring.desc.face_count == 6)
     glFramebufferTexture2D(framebuffer, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer, texture, 0);
@@ -164,13 +191,13 @@ void report_out_of_order() {
 // Shows `slot` from this frame on, from the game's chain.
 XrResult present(const Ring &ring, Native &n, std::int32_t slot) {
   auto &chain = n.slots;
-  const bool guest = ring.adopted[std::size_t(slot)];
-  if (!guest && slot == chain.released && slot != chain.acquired) return XR_SUCCESS;  // unchanged, still shown
+  const bool separate = !n.gl_slots.empty() || ring.adopted[std::size_t(slot)];
+  if (!separate && slot == chain.released && slot != chain.acquired) return XR_SUCCESS;  // unchanged, still shown
   if (chain.acquired < 0) {
     if (auto r = acquire(ring, n, chain); XR_FAILED(r)) return r;
   }
   const auto target = chain.acquired;
-  if (!guest && slot != target) report_out_of_order();
+  if (!separate && slot != target) report_out_of_order();
   if (n.vulkan) {
     const auto layers = layer_count(ring);
     const auto from = vk_image(chain, slot), to = vk_image(chain, target);
@@ -187,12 +214,13 @@ XrResult present(const Ring &ring, Native &n, std::int32_t slot) {
       }
     });
     if (XR_FAILED(r)) return r;
-  } else if (guest || slot != target) {
+  } else if (separate || slot != target) {
     glCopyImageSubData(ring.textures[std::size_t(slot)], gl_target(ring), 0, 0, 0, 0,
                        GLuint(chain.images[std::size_t(target)]), gl_target(ring), 0, 0, 0, 0,
                        GLsizei(ring.desc.width), GLsizei(ring.desc.height), GLsizei(layer_count(ring)));
   }
   if (auto r = release(chain); XR_FAILED(r)) return r;
+  if (!n.gl_slots.empty()) return XR_SUCCESS;
   return acquire(ring, n, chain);
 }
 
@@ -361,6 +389,7 @@ XrResult present_color(const Ring& ring, Native& n, int slot, bool flip, const L
 }
 
 void destroy_chains(Native &n) {
+  if (!n.gl_slots.empty()) glDeleteTextures(GLsizei(n.gl_slots.size()), n.gl_slots.data());
   if (n.program) glDeleteProgram(n.program);
   if (n.vulkan) vrapi_native::vulkan::wait_idle();
   for (auto *chain : {&n.slots, &n.flipped, &n.colored})
@@ -395,12 +424,13 @@ XrResult fit_guest_texture(Ring &ring, Native &n, std::size_t slot) {
     if (auto r = create_chain(next, next.slots); XR_FAILED(r)) return r;
     // Game slot indices remain stable across a resize. A runtime may choose
     // a different image count at the new resolution.
-    if (next.slots.images.size() < ring.textures.size()) {
+    if (n.gl_slots.empty() ? next.slots.images.size() < ring.textures.size()
+                           : !create_gl_slots(next, ring.textures.size())) {
       destroy_chains(next);
       return XR_ERROR_RUNTIME_FAILURE;
     }
     for (std::size_t i = 0; i < ring.textures.size(); ++i)
-      if (!ring.adopted[i]) ring.textures[i] = GLuint(next.slots.images[i]);
+      if (!ring.adopted[i]) ring.textures[i] = next.gl_slots.empty() ? GLuint(next.slots.images[i]) : next.gl_slots[i];
     destroy_chains(n);
     n = std::move(next);
     ring.desc.width = n.info.width;
@@ -535,12 +565,31 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
               int(r), ci->format, ci->width, ci->height, ci->array_size, ci->levels, ci->faces);
     return nullptr;
   }
-  // The game sees the runtime's image count (GetTextureSwapChainLength).
-  for (auto image : n.slots.images) ring->textures.push_back(vulkan ? 0 : std::uint32_t(image));
+  // glCopyImageSubData is core in ES 3.2. Keep the direct path on older
+  // contexts, where even an in-order submit otherwise needs that entry point.
+  GLint minor = 0;
+  if (!vulkan) glGetIntegerv(GL_MINOR_VERSION, &minor);
+  if (!vulkan && minor >= 2 && ci->count > 1 && ci->levels == 1 && ci->faces == 1) {
+    if (!create_gl_slots(n, std::size_t(ci->count))) {
+      destroy_chains(n);
+      failure("CreateTextureSwapChain4 GLES slots", XR_ERROR_OUT_OF_MEMORY);
+      return nullptr;
+    }
+    ring->textures = n.gl_slots;
+    static std::once_flag reported;
+    std::call_once(reported, [&] {
+      log::info("vrapi", "GLES swapchain: {} independent game slots, {} OpenXR images", ci->count,
+                n.slots.images.size());
+    });
+  } else {
+    for (auto image : n.slots.images) ring->textures.push_back(vulkan ? 0 : std::uint32_t(image));
+  }
   ring->owned.assign(ring->textures.size(), false);
   ring->adopted.assign(ring->textures.size(), false);
   n.changed.assign(ring->textures.size(), false);
-  if (auto r = acquire(*ring, n, n.slots); XR_FAILED(r)) failure("CreateTextureSwapChain4 acquire", r);
+  if (n.gl_slots.empty()) {
+    if (auto r = acquire(*ring, n, n.slots); XR_FAILED(r)) failure("CreateTextureSwapChain4 acquire", r);
+  }
   auto token = reinterpret_cast<TextureSwapChain *>(++state().generation);
   natives[token] = std::move(n);
   state().rings[token] = std::move(ring);
@@ -597,10 +646,11 @@ void vrapi_SetTextureSwapChainHandle(TextureSwapChain *token, std::int32_t index
   const auto slot = std::size_t(index);
   // Unity clears the slots it does not draw with texture 0.
   if (!handle || ring.textures[slot] == handle) return;
-  const bool restore = handle == n->slots.images[slot];
+  const bool restore = handle == (n->gl_slots.empty() ? n->slots.images[slot] : n->gl_slots[slot]);
   if (!restore) {
     for (const auto &[other_token, other] : natives)
-      if (!other.vulkan && std::ranges::find(other.slots.images, handle) != other.slots.images.end()) {
+      if (!other.vulkan && (std::ranges::find(other.slots.images, handle) != other.slots.images.end() ||
+                            std::ranges::find(other.gl_slots, handle) != other.gl_slots.end())) {
         failure("SetTextureSwapChainHandle another runtime slot", invalid);
         return;
       }

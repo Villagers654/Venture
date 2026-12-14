@@ -111,13 +111,14 @@ class Decoder {
   };
   explicit Decoder(std::shared_ptr<Library> library = Library::get());
   ~Decoder();
+  // Hardware decode is preferred for large pictures, and for a Surface whose
+  // consumer imports shared images, so pictures can stay on the GPU.
   // High bitrate AVC can saturate the CPU even at HD/4K, including players
   // reading ByteBuffers and Surfaces that cannot import shared images.
   static bool prefer_hardware_readback(const Track& track) {
     const auto pixels = std::int64_t(track.width) * track.height;
     return pixels > 4096LL * 2160 || (track.mime == "video/avc" && pixels >= 1280LL * 720);
   }
-  // Shared-image Surfaces also prefer hardware so pictures can stay on the GPU.
   int configure(const Track& track,bool surface=false,bool shared_images=false);
   int send(const Sample* sample);  // null drains EOS
   int receive(Pcm* output);       // 1 frame, 0 EAGAIN, -1 EOF, negative error
@@ -126,6 +127,8 @@ class Decoder {
   int receive(VideoFrame* output,std::int64_t discard_before_us=std::numeric_limits<std::int64_t>::min(),
               int output_width=0,int output_height=0,bool nv12=false,bool shared_image=false);
   int receive(std::shared_ptr<Picture>* output);
+  // ByteBuffer output may directly borrow mapped NV12 storage until release.
+  int receive_buffer(VideoFrame* output,std::shared_ptr<const std::byte>& mapped);
   // Downloads and converts a picture from this decoder; 1 on success. With
   // shared_image, a GPU picture is converted on the GPU into output->image.
   int convert(const Picture& picture,VideoFrame* output,int output_width=0,int output_height=0,bool nv12=false,
@@ -135,6 +138,7 @@ class Decoder {
   std::int64_t video_conversion_us() const;
   void flush();
  private:
+  int open(const Track& track,bool surface,bool shared_images,bool allow_hardware);
   struct Impl;
   std::unique_ptr<Impl> impl;
 };
@@ -166,8 +170,9 @@ class Codec {
   int configure(const Track&, Sink = {}, Extent = {});
   int start();
   int stop();
-  int flush();
+  int flush(bool resend_format=false);
   int surface(Sink, Extent = {});
+  void wait_for_activity(std::int64_t timeout_us);
   std::int64_t input(std::int64_t timeout_us);
   std::span<std::byte> input_buffer(std::uint64_t index,bool require_owned=true);
   int queue(std::uint64_t index,std::uint64_t offset,std::uint64_t size,std::int64_t time,std::uint32_t flags);

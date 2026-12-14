@@ -46,6 +46,12 @@ The **Import** page adds games that aren't in your Meta library:
 - **From a headset:** connect a Quest with developer mode on (USB, or Wi-Fi debugging) and choose **Scan headset**. Nothing on the headset is changed.
 - **From this computer:** choose or drop an APK, a ZIP, or a folder with the APK and its data.
 
+### Save backups
+
+On an installed game's page, open **More options → Save backups**. Choose **Back up now** while the game is closed, or change **Automatic backups** from **Off** to **After every session**, **Daily** or **Weekly**. The schedule applies to the selected account and game. Venture checks it when the game exits normally. Daily and weekly backups run on the first such exit after 24 hours or seven days since the last automatic copy. The first eligible exit creates a copy immediately.
+
+The folder icon opens your local backups. Venture keeps five automatic copies and all manual copies. Choose **Restore** beside a backup and confirm to restore its private and shared saves together. Venture keeps replaced saves under **Before restore**. Choose that entry to undo the restore. Pinned versions have separate saves and do not use this schedule.
+
 ### Play from Steam
 
 Turn on **Add games to Steam** in Settings. Installed games appear in Steam and SteamVR the next time Steam starts.

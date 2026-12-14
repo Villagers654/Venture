@@ -1004,11 +1004,11 @@ XrResult xrEnumerateSwapchainFormats(XrSession handle, std::uint32_t capacity, s
   if (!count || (capacity && !out))
     return XR_ERROR_VALIDATION_FAILURE;
   std::uint32_t n = 0;
-  auto result = ::xrEnumerateSwapchainFormats(handle, 0, &n, nullptr);
+  auto result = ::xrEnumerateSwapchainFormats(host_session(handle), 0, &n, nullptr);
   if (XR_FAILED(result))
     return result;
   std::vector<std::int64_t> formats(n);
-  result = ::xrEnumerateSwapchainFormats(handle, n, &n, formats.data());
+  result = ::xrEnumerateSwapchainFormats(host_session(handle), n, &n, formats.data());
   if (XR_FAILED(result))
     return result;
   formats.resize(n);
@@ -1109,10 +1109,10 @@ XrResult create_swapchain(XrSession handle, const XrSwapchainCreateInfo *info, X
   // Lazy host allocation must not defer advertised incompatibilities until
   // EndFrame. Render-only guest chains obey the same creation contract.
   std::uint32_t format_count{};
-  auto compatibility = ::xrEnumerateSwapchainFormats(handle, 0, &format_count, nullptr);
+  auto compatibility = ::xrEnumerateSwapchainFormats(host_session(handle), 0, &format_count, nullptr);
   if (XR_FAILED(compatibility)) return compatibility;
   std::vector<std::int64_t> formats(format_count);
-  compatibility = ::xrEnumerateSwapchainFormats(handle, format_count, &format_count, formats.data());
+  compatibility = ::xrEnumerateSwapchainFormats(host_session(handle), format_count, &format_count, formats.data());
   if (XR_FAILED(compatibility)) return compatibility;
   const auto offered = [&](std::int64_t format) {
     return std::find(formats.begin(), formats.end(), format) != formats.end();

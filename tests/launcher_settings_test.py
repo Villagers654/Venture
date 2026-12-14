@@ -116,6 +116,19 @@ with tempfile.TemporaryDirectory(prefix="venture-settings-cli-") as temporary:
     assert launched_textures(1, 50, {"pcAudio": "on"}) == ("auto", "50")
     settings = json.loads((root / "settings.json").read_text())
     assert settings["textureCompression"] == 1 and settings["textureCompressionThreshold"] == 50
+    # A one-shot launch must finish its backup before the CLI exits.
+    saves = root / "data/users/local/org.venture.passthrough/files"
+    saves.mkdir(parents=True, exist_ok=True)
+    (saves / "slot").write_text("first")
+    backups = root / "data/save-backups/local/org.venture.passthrough"
+    assert not backups.exists()
+    settings["saveBackupDays"] = {"local/org.venture.passthrough": 1}
+    (root / "settings.json").write_text(json.dumps(settings))
+    command("play", "org.venture.passthrough", "--as", "local")
+    (saves / "slot").write_text("second")
+    command("play", "org.venture.passthrough", "--as", "local")
+    copies = list(backups.glob("* automatic/private/files/slot"))
+    assert len(copies) == 1 and copies[0].read_text() == "first"
     run("set", "steam-frame-passthrough", "on")  # legacy command remains usable
     assert run()["passthrough"] is True
 print("PASS saved mixed reality, PC audio, performance overlay and texture compression settings and actual launcher-to-child environment")

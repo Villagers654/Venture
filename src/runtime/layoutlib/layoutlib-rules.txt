@@ -50,6 +50,35 @@ window-handle android.view.Surface
 # The main thread's Looper waits in the message queue's natives: Venture's
 # MessageQueue_Delegate waits on the host (and serves guest ALoopers there).
 delegate-natives android.os.MessageQueue
+# In-process Bundle serialization, including Media3 subtitle samples.
+delegate-native android.os.Parcel.nativeCreate
+delegate-native android.os.Parcel.nativeDestroy
+delegate-native android.os.Parcel.nativeFreeBuffer
+delegate-native android.os.Parcel.nativeDataSize
+delegate-native android.os.Parcel.nativeDataAvail
+delegate-native android.os.Parcel.nativeDataPosition
+delegate-native android.os.Parcel.nativeDataCapacity
+delegate-native android.os.Parcel.nativeSetDataCapacity
+delegate-native android.os.Parcel.nativeSetDataPosition
+delegate-native android.os.Parcel.nativeSetDataSize
+delegate-native android.os.Parcel.nativeWriteInt
+delegate-native android.os.Parcel.nativeWriteLong
+delegate-native android.os.Parcel.nativeWriteFloat
+delegate-native android.os.Parcel.nativeWriteDouble
+delegate-native android.os.Parcel.nativeReadInt
+delegate-native android.os.Parcel.nativeReadLong
+delegate-native android.os.Parcel.nativeReadFloat
+delegate-native android.os.Parcel.nativeReadDouble
+delegate-native android.os.Parcel.nativeWriteByteArray
+delegate-native android.os.Parcel.nativeCreateByteArray
+delegate-native android.os.Parcel.nativeReadByteArray
+delegate-native android.os.Parcel.nativeWriteString8
+delegate-native android.os.Parcel.nativeReadString8
+delegate-native android.os.Parcel.nativeWriteString16
+delegate-native android.os.Parcel.nativeReadString16
+delegate-native android.os.Parcel.nativeMarshall
+delegate-native android.os.Parcel.nativeUnmarshall
+delegate-native android.os.Parcel.nativeAppendFrom
 # The frame clock: Choreographer asks the display for its refresh rate through
 # DisplayManagerGlobal, which has no display service behind it.
 keep-delegate android.view.Choreographer.getRefreshRate

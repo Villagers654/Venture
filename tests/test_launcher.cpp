@@ -1320,6 +1320,94 @@ TEST_CASE("debug reports keep the last launch and leave out names, folders and t
   fs::remove_all(data);
 }
 
+TEST_CASE("save backups keep both areas, rotate only automatic copies and respect the schedule") {
+  Directory d;
+  const std::string package = "com.example.game";
+  auto settings = library::Settings::defaults(d.root);
+  CHECK(settings.save_backup_days.empty());
+  settings.save_backup_days["local/" + package] = 0;
+  settings.save_backup_days["local/com.example.other"] = 7;
+  settings.save(d.root);
+  CHECK(library::Settings::load(d.root).save_backup_days == settings.save_backup_days);
+
+  const auto game = d.root / "data/users/local" / package;
+  paths::atomic_write(game / "cache/junk", "skip");
+  CHECK(saves::backup_local(d.root, "local", package).backup.empty());
+  paths::atomic_write(game / "files/slot", "private");
+  paths::atomic_write(game / "external-data/files/slot", "shared");
+  auto manual = saves::backup_local(d.root, "local", package);
+  REQUIRE(manual.files == 2);
+  CHECK(manual.bytes == 13);
+  CHECK_FALSE(fs::exists(manual.backup / "private/cache"));
+  auto priv = saves::find_local(manual.backup / "private", package);
+  auto shared = saves::find_local(manual.backup / "Android-data", package);
+  REQUIRE(priv);
+  REQUIRE(shared);
+  CHECK(priv->area == saves::Area::internal);
+  CHECK(shared->area == saves::Area::external);
+  paths::atomic_write(game / "files/slot", "new");
+  auto replaced = saves::import_local(d.root, "local", package, *priv);
+  CHECK(fs::file_size(game / "files/slot") == 7);
+  CHECK(fs::file_size(game / "external-data/files/slot") == 6);
+
+  auto first = saves::backup_local(d.root, "local", package, 1);
+  REQUIRE(first.files == 2);
+  CHECK(saves::backup_local(d.root, "local", package, 1).backup.empty());
+  fs::last_write_time(first.backup / ".venture-auto", fs::file_time_type::clock::now() - std::chrono::days(2));
+  CHECK(saves::backup_local(d.root, "local", package, 7).backup.empty());
+  CHECK(saves::backup_local(d.root, "local", package, 1).files == 2);
+  for (int i = 0; i < 4; ++i) CHECK(saves::backup_local(d.root, "local", package, 0).files == 2);
+  CHECK_FALSE(fs::exists(first.backup));
+  CHECK(fs::exists(manual.backup / "private/files/slot"));
+  CHECK(fs::exists(replaced.backup / "private/files/slot"));
+  std::stop_source cancel;
+  cancel.request_stop();
+  CHECK_THROWS(saves::backup_local(d.root, "local", package, {}, cancel.get_token()));
+  CHECK(std::ranges::distance(fs::directory_iterator(manual.backup.parent_path())) == 7);
+}
+
+TEST_CASE("Venture backup history restores both save areas together and can undo a restore") {
+  Directory d;
+  const std::string package = "com.example.restore";
+  const auto game = d.root / "data/users/local" / package;
+  const auto root = saves::backups_dir(d.root, "local", package);
+  const auto priv = game / "files/slot";
+  const auto shared = game / "external-data/files/slot";
+  paths::atomic_write(priv, "old");
+  paths::atomic_write(shared, "first");
+  const auto original = saves::backup_local(d.root, "local", package);
+  paths::atomic_write(priv, "changed");
+  paths::atomic_write(shared, "next");
+  paths::atomic_write(game / "cache/keep", "cache");
+  paths::atomic_write(root / "2026-01-01 00-00-00.partial/private/files/slot", "partial");
+  paths::atomic_write(root / "2026-01-01 00-00-01/headset-Android-data/files/slot", "headset");
+  auto history = saves::list_backups(d.root, "local", package);
+  REQUIRE(history.size() == 1);
+  CHECK(history.front().folder == original.backup);
+  CHECK(history.front().kind == saves::BackupKind::manual);
+  CHECK_THROWS(saves::restore_backup(d.root, "local", "com.example.other", original.backup));
+  std::stop_source cancel;
+  cancel.request_stop();
+  CHECK_THROWS(saves::restore_backup(d.root, "local", package, original.backup, cancel.get_token()));
+  CHECK(fs::file_size(priv) == 7);
+  CHECK(fs::file_size(shared) == 4);
+
+  auto restored = saves::restore_backup(d.root, "local", package, original.backup);
+  CHECK(restored.files == 2);
+  CHECK(fs::file_size(priv) == 3);
+  CHECK(fs::file_size(shared) == 5);
+  CHECK(fs::exists(game / "cache/keep"));
+  history = saves::list_backups(d.root, "local", package);
+  REQUIRE(history.size() == 2);
+  CHECK(history.front().kind == saves::BackupKind::before_restore);
+  CHECK(history.front().folder == restored.backup);
+  saves::restore_backup(d.root, "local", package, restored.backup);
+  CHECK(fs::file_size(priv) == 7);
+  CHECK(fs::file_size(shared) == 4);
+  CHECK(fs::exists(original.backup / "private/files/slot"));
+  CHECK_THROWS(saves::restore_backup(d.root, "local", package, root / "2026-01-01 00-00-00.partial"));
+}
+
 TEST_CASE("save data imports find the game's folder and replace what they bring, keeping a backup") {
   auto root = fs::temp_directory_path() / ("venture-saves-test-" + std::to_string(current_process_id()));
   fs::remove_all(root);

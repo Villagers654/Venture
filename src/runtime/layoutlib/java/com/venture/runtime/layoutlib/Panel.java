@@ -322,6 +322,22 @@ public final class Panel {
 
   private void composite() {
     compositeScheduled = false;
+    // Spatial UI panels commonly consist of a single full-display window.
+    // Publishing its pixels directly preserves transparency and avoids a
+    // clear and blend of the entire panel on every animation frame.
+    if (!isDefault() && dump == null && windows.size() == 1 && surfaces.isEmpty()) {
+      VentureWindow window = windows.get(0);
+      android.graphics.Rect bounds = window.bounds();
+      Bitmap frame = window.frame();
+      if (!window.stopped() && frame != null && frame.getWidth() >= width && frame.getHeight() >= height &&
+          bounds.left == 0 && bounds.top == 0 &&
+          bounds.right == width && bounds.bottom == height &&
+          (window.params().flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) == 0) {
+        ++frames;
+        publish(frame);
+        return;
+      }
+    }
     // A virtual display starts each frame transparent, as SurfaceFlinger
     // clears one: its consumer (an XR quad) blends what the windows leave clear.
     canvas.drawColor(isDefault() ? Color.BLACK : Color.TRANSPARENT, PorterDuff.Mode.SRC);
@@ -341,7 +357,7 @@ public final class Panel {
       if (frames == 1) PanelScript.start(this);
       PanelHost.present(this);
     } else {
-      publish();
+      publish(image);
     }
     if (dump != null) {
       long now = SystemClock.uptimeMillis();
@@ -370,11 +386,11 @@ public final class Panel {
   // A virtual display's frame goes to its Surface, as SurfaceFlinger composites
   // a virtual display into the BufferQueue its creator handed over. A display
   // without a Surface is paused.
-  private void publish() {
+  private void publish(Bitmap frame) {
     android.view.Surface surface = output;
     if (surface == null || surface.ventureNativeWindow() == 0) return;
     if (outputPixels == null) outputPixels = new int[width * height];
-    image.getPixels(outputPixels, 0, width, 0, 0, width, height);
+    frame.getPixels(outputPixels, 0, width, 0, 0, width, height);
     int result = com.venture.runtime.NativeHost.publishSurfacePixels(surface.ventureNativeWindow(), width, height,
         outputPixels);
     if (result < 0 && frames == 1)

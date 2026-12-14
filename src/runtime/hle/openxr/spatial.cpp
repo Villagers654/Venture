@@ -57,8 +57,9 @@ State::SpatialAnchor* anchor(XrSpace space) {
 XrResult make_anchor(XrSession session, const XrPosef& pose, const XrUuidEXT& uuid, XrSpace* out) {
   const XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_LOCAL,
                                         pose};
-  const auto result = ::xrCreateReferenceSpace(session, &info, out);
+  const auto result = ::xrCreateReferenceSpace(host_session(session), &info, out);
   if (XR_FAILED(result)) return result;
+  *out = guest_space(*out);
   track_handle(*out, "XrSpace", session);
   state().anchors[*out] = {session, uuid, pose};
   return XR_SUCCESS;
@@ -68,9 +69,9 @@ XrResult locate_in_local(XrSession session, XrSpace space, XrTime time, XrSpaceL
   const XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_LOCAL,
                                         {{0, 0, 0, 1}, {0, 0, 0}}};
   XrSpace local{};
-  auto result = ::xrCreateReferenceSpace(session, &info, &local);
+  auto result = ::xrCreateReferenceSpace(host_session(session), &info, &local);
   if (XR_FAILED(result)) return result;
-  result = ::xrLocateSpace(space, local, time, &where);
+  result = ::xrLocateSpace(host_space(space), local, time, &where);
   ::xrDestroySpace(local);
   if (XR_SUCCEEDED(result) && !anchor_locatable(space)) where.locationFlags = 0;
   return result;
@@ -116,7 +117,7 @@ void set_up_room(XrSession session) {
   if (!state().room.empty()) return;
   float w = 3, d = 3;
   XrExtent2Df bounds{};
-  if (XR_SUCCEEDED(::xrGetReferenceSpaceBoundsRect(session, XR_REFERENCE_SPACE_TYPE_STAGE, &bounds)) &&
+  if (XR_SUCCEEDED(::xrGetReferenceSpaceBoundsRect(host_session(session), XR_REFERENCE_SPACE_TYPE_STAGE, &bounds)) &&
       std::isfinite(bounds.width) && std::isfinite(bounds.height) && bounds.width >= 1 && bounds.height >= 1) {
     w = bounds.width;
     d = bounds.height;
@@ -158,14 +159,15 @@ XrResult scene_anchor(XrSession session, int index, XrSpace* out) {
     if (live.session == session && live.scene == index) return *out = handle, XR_SUCCESS;
   const auto& e = state().room[index];
   XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_STAGE, e.pose};
-  auto result = ::xrCreateReferenceSpace(session, &info, out);
+  auto result = ::xrCreateReferenceSpace(host_session(session), &info, out);
   if (XR_FAILED(result)) {
     // A host without a stage: the floor is taken 1.6 m under where LOCAL starts.
     info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     info.poseInReferenceSpace.position.y -= 1.6f;
-    result = ::xrCreateReferenceSpace(session, &info, out);
+    result = ::xrCreateReferenceSpace(host_session(session), &info, out);
   }
   if (XR_FAILED(result)) return result;
+  *out = guest_space(*out);
   track_handle(*out, "XrSpace", session);
   state().anchors[*out] = {session, uuid_of(e.uuid), e.pose, true, false, index};
   return XR_SUCCESS;

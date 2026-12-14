@@ -1111,7 +1111,31 @@ int App::run() {
       // An installed game installs (updates) at once, so it gets no dialog here.
       if (v == "install" && g && !installed(g->id, false))
         action([&] { request_install(*g); });
+      if (v == "save-backups" || v == "save-backups-menu" || v == "save-restore") save_backup_target_ = options_.smoke_select;
       if (options_.smoke_view == "saves") save_import_target_ = options_.smoke_select;
+      if (v == "headset-check-preview")
+        headset_check_ = "Headset: Quest 3\n\nSummit Trails\nInstalled";
+      if (v == "install-preview" && g) install_ask_ = {g->id, g->name};
+      if (v == "import-preview" && g) {
+        ImportItem item;
+        item.package = g->package;
+        item.label = g->name;
+        item.version_code = 2;
+        item.bytes = 124u << 20;
+        item.selected = true;
+        import_local_.items = {item};
+        import_ask_ = false;
+      }
+      if (v == "save-export") save_export_target_ = options_.smoke_select;
+      if (v == "store-link-preview") store_link_target_ = options_.smoke_select;
+      if (v == "remove-account") remove_account_ = "preview";
+      if (v == "cancel-download") cancel_target_.emplace().name = g ? g->name : options_.smoke_select;
+      // Preview completion notices without writing to the selected game's saves.
+      if (v == "save-backup-complete")
+        notice_ = i18n::trn("Backed up {0} save file.", "Backed up {0} save files.", 3);
+      if (v == "save-import-complete")
+        notice_ = i18n::trn("Imported {0} save file.", "Imported {0} save files.", 3) + " " +
+                  i18n::tr("The save data it replaced is kept in a backup.");
       // The other confirmations and notices, opened for screenshots (nothing is acted on).
       if (v == "uninstall" && installed(options_.smoke_select, false))
         uninstall_target_ = *installed(options_.smoke_select, false);

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <thread>
 
 namespace venture::saves {
 namespace {
@@ -42,7 +43,9 @@ std::string new_stamp(const fs::path &backups) {
       std::format("{:%Y-%m-%d %H-%M-%S}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
   std::error_code ec;
   for (int i = 2; fs::exists(backups / stamp, ec) || fs::exists(backups / (stamp + ".import"), ec) ||
-                  fs::exists(backups / (stamp + ".export"), ec);
+                  fs::exists(backups / (stamp + " before restore"), ec) ||
+                  fs::exists(backups / (stamp + ".partial"), ec) || fs::exists(backups / (stamp + " manual"), ec) ||
+                  fs::exists(backups / (stamp + " automatic"), ec) || fs::exists(backups / (stamp + ".export"), ec);
        ++i)
     stamp = std::format("{} ({})", stamp.substr(0, 19), i);
   return stamp;
@@ -66,7 +69,7 @@ void count(Imported &n, const fs::path &file) {
 void copy_tree(const fs::path &from, const fs::path &to, Imported &n, std::stop_token stop) {
   fs::create_directories(to);
   for (auto it = fs::recursive_directory_iterator(from); it != fs::recursive_directory_iterator(); ++it) {
-    if (stop.stop_requested()) throw std::runtime_error("Save import cancelled.");
+    if (stop.stop_requested()) throw std::runtime_error("Save copy cancelled.");
     if (is_link(it->path())) {
       it.disable_recursion_pending();
       continue;
@@ -166,6 +169,13 @@ Imported staged(const Target &t, std::string_view package, Fill fill) {
 
 std::optional<Found> find_local(const fs::path &picked, std::string_view package) {
   if (!directory(picked) || !paths::safe_package(package)) return std::nullopt;
+  // The backup layout identifies the area even for private games with
+  // only files/ and no shared_prefs/ or databases/.
+  const auto parent = paths::utf8(picked.parent_path().filename());
+  if (parent.ends_with(" manual") || parent.ends_with(" automatic") || parent.ends_with(" before restore")) {
+    if (picked.filename() == "private") return Found{picked, Area::internal};
+    if (picked.filename() == "Android-data") return Found{picked, Area::external};
+  }
   const auto name = paths::from_utf8(package);
   if (const auto shared = picked / "Android" / "data" / name; directory(shared))
     return Found{shared, Area::external};
@@ -175,21 +185,194 @@ std::optional<Found> find_local(const fs::path &picked, std::string_view package
   return std::nullopt;
 }
 
+namespace {
+// Windows may briefly hold newly copied files open and deny a directory rename.
+void move_save(const fs::path &from, const fs::path &to) {
+  for (int attempt = 0;; ++attempt) {
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    if (!ec) return;
+    if (attempt == 5 || (ec != std::errc::permission_denied && ec != std::errc::device_or_resource_busy))
+      throw fs::filesystem_error("Could not move save data", from, to, ec);
+    std::this_thread::sleep_for(std::chrono::milliseconds(25 << attempt));
+  }
+}
+
+void copy_area(const Found &found, const fs::path &to, Imported &n, std::stop_token stop) {
+  if (!found.entry.empty()) return copy_tree(found.folder, to / paths::from_utf8(found.entry), n, stop);
+  for (const auto &entry : fs::directory_iterator(found.folder)) {
+    if (stop.stop_requested()) throw std::runtime_error("Save copy cancelled.");
+    const auto name = entry.path().filename();
+    if (!imported(found.area, name) || is_link(entry.path())) continue;
+    if (entry.is_directory()) {
+      copy_tree(entry.path(), to / name, n, stop);
+    } else if (entry.is_regular_file()) {
+      fs::create_directories(to);
+      fs::copy_file(entry.path(), to / name);
+      count(n, to / name);
+    }
+  }
+}
+}  // namespace
+
+Imported backup_local(const fs::path &data, std::string_view key, std::string_view package,
+                      std::optional<int> days, std::stop_token stop) {
+  const auto game = account_data_dir(data, key, package);
+  const auto backups = backups_dir(data, key, package);
+  if (!fs::exists(game)) return {};
+  fs::create_directories(backups);
+  // Only rotate snapshots marked by this feature. Never age out manual
+  // copies or the originals saved during an import or headset transfer.
+  std::vector<std::pair<fs::file_time_type, fs::path>> previous;
+  if (days) {
+    for (const auto &entry : fs::directory_iterator(backups)) {
+      const auto marker = entry.path() / ".venture-auto";
+      if (paths::utf8(entry.path().filename()).ends_with(" automatic") && directory(entry.path()) &&
+          !is_link(marker) && fs::is_regular_file(marker))
+        previous.emplace_back(fs::last_write_time(marker), entry.path());
+    }
+    std::ranges::sort(previous);
+    if (*days && !previous.empty() &&
+        previous.back().first + std::chrono::days(*days) > fs::file_time_type::clock::now())
+      return {};
+  }
+  const auto stamp = new_stamp(backups);
+  const auto staging = backups / (stamp + ".partial");
+  Imported n;
+  if (!fs::create_directory(staging)) throw std::runtime_error("Could not stage save backup.");
+  try {
+    copy_area({game, Area::internal}, staging / "private", n, stop);
+    if (directory(game / "external-data"))
+      copy_area({game / "external-data", Area::external}, staging / "Android-data", n, stop);
+    if (stop.stop_requested()) throw std::runtime_error("Save backup cancelled.");
+    if (!n.files) {
+      fs::remove_all(staging);
+      return {};
+    }
+    if (days && !std::ofstream(staging / ".venture-auto")) throw std::runtime_error("Could not mark save backup.");
+    n.backup = backups / (stamp + (days ? " automatic" : " manual"));
+    move_save(staging, n.backup);
+  } catch (...) {
+    std::error_code ec;
+    fs::remove_all(staging, ec);
+    throw;
+  }
+  for (size_t i = 0; i + 5 <= previous.size(); ++i) {
+    std::error_code ec;
+    fs::remove_all(previous[i].second, ec);
+    if (ec) log::warn("saves", "Could not remove old backup: {}", ec.message());
+  }
+  return n;
+}
+
+std::vector<Backup> list_backups(const fs::path &data, std::string_view key, std::string_view package) {
+  using namespace std::chrono;
+  const auto root = backups_dir(data, key, package);
+  std::vector<Backup> result;
+  if (!fs::exists(root)) return result;
+  for (const auto &entry : fs::directory_iterator(root)) {
+    const auto &folder = entry.path();
+    if (!directory(folder)) continue;
+    const auto name = paths::utf8(folder.filename());
+    int y, m, d, h, min, sec;
+    if (name.size() < 19 || std::sscanf(name.c_str(), "%4d-%2d-%2d %2d-%2d-%2d", &y, &m, &d, &h, &min, &sec) != 6)
+      continue;
+    const year_month_day date{year{y}, month{unsigned(m)}, day{unsigned(d)}};
+    if (!date.ok() || y < 1970 || h < 0 || h > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) continue;
+    const auto time = sys_days(date) + hours(h) + minutes(min) + seconds(sec);
+    auto suffix = name.substr(19);
+    int sequence = 1;
+    if (suffix.starts_with(" (")) {
+      if (std::sscanf(suffix.c_str(), " (%9d)", &sequence) != 1) continue;
+      const auto prefix = std::format(" ({})", sequence);
+      if (!suffix.starts_with(prefix)) continue;
+      suffix.erase(0, prefix.size());
+    }
+    BackupKind kind;
+    if (suffix == " manual") kind = BackupKind::manual;
+    else if (suffix == " automatic") kind = BackupKind::automatic;
+    else if (suffix == " before restore") kind = BackupKind::before_restore;
+    else if (suffix.empty()) kind = BackupKind::before_import;
+    else continue;
+    if (directory(folder / "private") || directory(folder / "Android-data"))
+      result.push_back({folder, kind, time.time_since_epoch().count(), sequence});
+  }
+  std::ranges::sort(result, std::greater{}, [](const Backup &b) { return std::pair{b.created, b.sequence}; });
+  return result;
+}
+
+Imported restore_backup(const fs::path &data, std::string_view key, std::string_view package,
+                        const fs::path &folder, std::stop_token stop) {
+  const auto copies = list_backups(data, key, package);
+  if (std::ranges::find(copies, folder, &Backup::folder) == copies.end())
+    throw std::runtime_error("This backup is no longer available.");
+  const auto game = account_data_dir(data, key, package);
+  const auto root = backups_dir(data, key, package);
+  const auto stamp = new_stamp(root);
+  const auto staging = root / (stamp + ".partial");
+  const auto previous = root / (stamp + " before restore");
+  if (!fs::create_directory(staging)) throw std::runtime_error("Could not stage save restore.");
+  Imported n;
+  // Prepare both areas before touching live saves. Keep an ordered list of
+  // moves so an error in either area rolls back the entire restore.
+  std::vector<std::pair<fs::path, fs::path>> moves;
+  size_t applied = 0;
+  try {
+    for (auto area : {Area::internal, Area::external}) {
+      const auto name = area == Area::internal ? "private" : "Android-data";
+      const auto target = area == Area::internal ? game : game / "external-data";
+      if (is_link(folder / name) || is_link(target)) throw std::runtime_error("Invalid save folder.");
+      if (!fs::exists(folder / name)) continue;
+      const auto staged = staging / name;
+      copy_area({folder / name, area}, staged, n, stop);
+      if (!fs::exists(staged)) continue;
+      fs::create_directories(target);
+      for (const auto &entry : fs::directory_iterator(staged)) {
+        const auto file = entry.path().filename();
+        const auto live = target / file;
+        if (is_link(live)) throw std::runtime_error("Invalid save file.");
+        if (fs::exists(live)) {
+          moves.emplace_back(live, previous / name / file);
+          n.backup = previous;
+        }
+        moves.emplace_back(entry.path(), live);
+      }
+    }
+    if (!n.files) throw std::runtime_error("This backup has no save files.");
+    if (stop.stop_requested()) throw std::runtime_error("Restore cancelled.");
+    for (const auto &[from, to] : moves) {
+      fs::create_directories(to.parent_path());
+      move_save(from, to);
+      ++applied;
+    }
+  } catch (...) {
+    std::error_code ec;
+    while (applied) {
+      const auto &[from, to] = moves[--applied];
+      try {
+        move_save(to, from);
+      } catch (...) {
+        throw std::runtime_error("Restore interrupted. Check the saves in " + paths::utf8(root));
+      }
+    }
+    fs::remove_all(staging, ec);
+    if (!n.backup.empty()) {
+      fs::remove(previous / "private", ec);
+      fs::remove(previous / "Android-data", ec);
+      fs::remove(previous, ec);
+    }
+    throw;
+  }
+  std::error_code ec;
+  fs::remove_all(staging, ec);
+  return n;
+}
+
 Imported import_local(const fs::path &data, std::string_view key, std::string_view package, const Found &found,
                       std::stop_token stop) {
   const auto t = target(data, key, package, found.area);
   return staged(t, package, [&](Imported &n) {
-    if (!found.entry.empty()) return copy_tree(found.folder, t.staging / paths::from_utf8(found.entry), n, stop);
-    for (const auto &entry : fs::directory_iterator(found.folder)) {
-      const auto name = entry.path().filename();
-      if (!imported(found.area, name) || is_link(entry.path())) continue;
-      if (entry.is_directory()) {
-        copy_tree(entry.path(), t.staging / name, n, stop);
-      } else if (entry.is_regular_file()) {
-        fs::copy_file(entry.path(), t.staging / name);
-        count(n, t.staging / name);
-      }
-    }
+    copy_area(found, t.staging, n, stop);
   });
 }
 
@@ -343,6 +526,10 @@ Exported export_headset(const fs::path &data, std::string_view key, std::string_
 
 fs::path backups_dir(const fs::path &data, std::string_view key, std::string_view package) {
   account_data_dir(data, key, package);  // validates both names
-  return data / "data" / "save-backups" / paths::from_utf8(key) / paths::from_utf8(package);
+  const auto root = data / "data" / "save-backups";
+  const auto folder = root / paths::from_utf8(key) / paths::from_utf8(package);
+  if (is_link(root) || is_link(folder.parent_path()) || is_link(folder))
+    throw std::runtime_error("Invalid save backup path.");
+  return folder;
 }
 }  // namespace venture::saves

@@ -561,8 +561,8 @@ XrResult xrDestroyInstance(XrInstance instance) {
   std::lock_guard lock(state().mutex);
   if (!valid_handle(instance, "XrInstance"))
     return XR_ERROR_HANDLE_INVALID;
-  if (session().owner == SessionOwner::openxr && session().handle) {
-    auto result = guest::xrDestroySession(session().handle);
+  if (state().reconnect.guest) {
+    auto result = guest::xrDestroySession(state().reconnect.guest);
     if (XR_FAILED(result))
       return result;
   }
@@ -793,7 +793,7 @@ XrResult xrCreateSession(XrInstance instance, const XrSessionCreateInfo *info, X
   auto result = session().create(SessionOwner::openxr, gles ? nullptr : &vulkan_binding);
   if (XR_SUCCEEDED(result)) {
     venture::xr::forget_located_stereo_fov();
-    *out = session().handle;
+    *out = state().reconnect.guest = session().handle;
     state().gles = gles;
     state().color_space = XR_COLOR_SPACE_REC709_FB;
     state().color_spaces_logged = state().color_space_set_logged = false;
@@ -816,7 +816,8 @@ void destroy_retired_spaces(const XrFrameEndInfo* frame) {
     for (std::uint32_t i = 0; frame && i < frame->layerCount; ++i)
       if (frame->layers[i] && frame->layers[i]->space == space) return false;
     session().finish_host_end();
-    ::xrDestroySpace(space);
+    ::xrDestroySpace(host_space(space));
+    state().reconnect.spaces.erase(space);
     return true;
   });
 }
@@ -837,9 +838,11 @@ XrResult xrDestroySession(XrSession handle) {
   }
   destroy_retired_spaces(nullptr);
   controls::reset_session(handle);
-  venture::xr::cancel_sequence(handle);
-  venture::xr::clear_haptic_bindings(handle);
-  auto result = session().destroy(SessionOwner::openxr);
+  if (session().handle) {
+    venture::xr::cancel_sequence(session().handle);
+    venture::xr::clear_haptic_bindings(session().handle);
+  }
+  auto result = session().handle ? session().destroy(SessionOwner::openxr) : XR_SUCCESS;
   if (XR_SUCCEEDED(result)) {
     forget_handle(handle);
     state().attached_sets.erase(handle);
@@ -851,6 +854,7 @@ XrResult xrDestroySession(XrSession handle) {
     state().host_evictions = 0;
     state().foveation.clear();
     state().hands.clear();
+    state().reconnect = {};
     venture::xr::forget_located_stereo_fov();
   }
   if (shutdown_trace::enabled) log::info("shutdown", "xrDestroySession returned result={}", int(result));
@@ -893,13 +897,15 @@ XrResult xrDestroySpace(XrSpace space) {
   if (!valid_handle(space, "XrSpace")) return XR_ERROR_HANDLE_INVALID;
   forget_handle(space);
   controls::destroy_space(space);
+  state().reconnect.references.erase(space);
+  state().reconnect.actions.erase(space);
   // The host copy stays until no submitted frame uses it (destroy_retired_spaces).
   if (session().handle) {
     state().retired_spaces.push_back(space);
     return XR_SUCCESS;
   }
   session().finish_host_end();
-  return ::xrDestroySpace(space);
+  return XR_SUCCESS; // the host session and its children are already gone
 }
 XrResult xrCreateReferenceSpace(XrSession handle, const XrReferenceSpaceCreateInfo* info,
                                 XrSpace* out) {
@@ -908,6 +914,8 @@ XrResult xrCreateReferenceSpace(XrSession handle, const XrReferenceSpaceCreateIn
     return XR_ERROR_HANDLE_INVALID;
   if (!out || XR_FAILED(validate_struct(info, XR_TYPE_REFERENCE_SPACE_CREATE_INFO)))
     return XR_ERROR_VALIDATION_FAILURE;
+  const auto guest = handle;
+  handle = host_session(handle);
   auto native = *info;
   // Legacy XR_OCULUS_common_reference_spaces ABI, verified in Job Simulator
   // OVRPlugin 1.88 (SHA256 8310b817e740547afc746ebfa66812a4126369788fb2cfafb5686f17b63b05e7):
@@ -929,7 +937,13 @@ XrResult xrCreateReferenceSpace(XrSession handle, const XrReferenceSpaceCreateIn
   }
   native = venture::xr::upright_reference_space(handle, native);
   auto result = ::xrCreateReferenceSpace(handle, &native, out);
-  if (XR_SUCCEEDED(result)) track_handle(*out, "XrSpace", handle);
+  if (XR_SUCCEEDED(result)) {
+    *out = guest_space(*out);
+    track_handle(*out, "XrSpace", guest);
+    // Never retain a pointer into guest memory. A non-empty extension
+    // chain cannot be replayed and leaves this space outside recovery.
+    if (!native.next) state().reconnect.references[*out] = native;
+  }
   const auto& p = info->poseInReferenceSpace;
   log::info("xr", "Reference space guest_type={} host_type={} result={} space={} offset=[{:.3f},{:.3f},{:.3f},{:.3f}]/[{:.3f},{:.3f},{:.3f}]",
             int(info->referenceSpaceType), int(native.referenceSpaceType), int(result),
@@ -949,7 +963,7 @@ XrResult xrGetReferenceSpaceBoundsRect(XrSession handle, XrReferenceSpaceType ty
   auto native = type;
   if (guest == 1000043000 || guest == 1000043001 || type == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR)
     native = XR_REFERENCE_SPACE_TYPE_STAGE;
-  const auto result = venture::xr::host_call<PFN_xrGetReferenceSpaceBoundsRect, "xrGetReferenceSpaceBoundsRect">(handle, native, bounds);
+  const auto result = venture::xr::host_call<PFN_xrGetReferenceSpaceBoundsRect, "xrGetReferenceSpaceBoundsRect">(host_session(handle), native, bounds);
   static std::atomic<int> reports{0};
   if (reports.fetch_add(1, std::memory_order_relaxed) < 8)
     log::info("xr", "Reference space bounds guest_type={} host_type={} result={} extent={:.2f}x{:.2f} m", guest,
@@ -967,13 +981,25 @@ XrResult xrBeginSession(XrSession handle, const XrSessionBeginInfo *info) {
   if (XR_SUCCEEDED(result) && result != XR_SESSION_LOSS_PENDING) session().passthrough_suspended = false;
   return result;
 }
+using ResumePhase = State::Reconnect::Phase;
 XrResult xrEndSession(XrSession handle) {
   std::lock_guard lock(state().mutex);
   std::lock_guard sl(session().mutex);
   if (!valid_handle(handle, "XrSession"))
     return XR_ERROR_HANDLE_INVALID;
-  venture::xr::cancel_sequence(handle);
+  auto& reconnect = state().reconnect;
+  venture::xr::cancel_sequence(session().handle);
+  if (reconnect.phase == ResumePhase::stopping) {
+    reconnect.phase = ResumePhase::waiting;
+    session().running = false;
+    session().state = XR_SESSION_STATE_IDLE;
+    queue_event(XrEventDataSessionStateChanged{XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED,
+        nullptr, handle, XR_SESSION_STATE_IDLE, reconnect.loss_time});
+    return XR_SUCCESS;
+  }
   const auto result = session().end_session();
+  if (result == XR_SUCCESS && !session().guest_exit_requested && !session().host_stop_requested)
+    reconnect.phase = ResumePhase::resuming;
   if (XR_SUCCEEDED(result)) suspend_passthrough_source();
   return result;
 }
@@ -983,6 +1009,81 @@ XrResult xrRequestExitSession(XrSession handle) {
   return session().request_exit();
 }
 namespace {
+// A restart can reach SYNCHRONIZED and immediately lose the display (Link).
+// Let the guest quiesce through its usual STOPPING -> EndSession -> IDLE
+// path. Rebuild only resources we can reproduce without changing guest GPU
+// handles. Never swallow an explicit exit or an instance loss.
+bool can_reconnect() {
+  const auto& s = state();
+  const auto& r = s.reconnect;
+  if (session().guest_exit_requested || session().host_stop_requested ||
+      session().lost == XR_ERROR_INSTANCE_LOST || !s.hands.empty()) return false;
+  for (const auto& [id, object] : s.objects) {
+    if (object.parent_type != "XrSession") continue;
+    if (id.first == "XrSwapchain" || id.first == "XrFoveationProfileFB") continue;
+    if (id.first != "XrSpace") return false;
+    auto space = reinterpret_cast<XrSpace>(id.second);
+    if (!r.references.contains(space) && !r.actions.contains(space)) return false;
+  }
+  return true;
+}
+
+XrResult rebuild_session() {
+  auto& s = state();
+  auto& r = s.reconnect;
+  auto& xr = session();
+  const auto now = monotonic_ns();
+  if (now < r.retry_ns || xr.wait_in_progress) return XR_EVENT_UNAVAILABLE;
+  if (!can_reconnect()) return XR_ERROR_SESSION_LOST;
+  for (auto& [_, chain] : s.swapchains) {
+    if (chain.operation_in_progress) return XR_EVENT_UNAVAILABLE;
+    // The game can release these at STOPPING. Otherwise it still owns views
+    // of the runtime's images and destroying the host would invalidate them.
+    if (chain.direct_handle) {
+      log::warn("xr", "Cannot replace a lost session with live zero-copy images");
+      return XR_ERROR_SESSION_LOST;
+    }
+  }
+  auto& h = host_xr();
+  r.retry_ns = now + 250'000'000;
+  XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO, nullptr, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
+  XrSystemId system{};
+  auto result = ::xrGetSystem(h.instance, &get, &system);
+  if (result == XR_ERROR_FORM_FACTOR_UNAVAILABLE) return XR_EVENT_UNAVAILABLE;
+  if (XR_FAILED(result)) return result;
+  if (system != h.system) return XR_ERROR_SYSTEM_INVALID;
+  xr.finish_host_end();
+  if (auto rc = destroy_passthrough_session(r.guest); XR_FAILED(rc)) return rc;
+  if (auto rc = destroy_sphere_layers(); XR_FAILED(rc)) return rc;
+  for (auto& [_, chain] : s.swapchains) {
+    if (auto rc = destroy_host_swapchain(chain); XR_FAILED(rc)) return rc;
+  }
+  destroy_retired_spaces(nullptr);
+  if (auto rc = xr.destroy(SessionOwner::openxr); XR_FAILED(rc)) return rc;
+  controls::invalidate_session_spaces();
+  r.spaces.clear();
+  result = xr.create(SessionOwner::openxr, s.gles ? nullptr : &s.graphics);
+  if (XR_FAILED(result)) return result;
+  if (!r.sets.empty()) {
+    XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr,
+        static_cast<std::uint32_t>(r.sets.size()), r.sets.data()};
+    result = venture::xr::attach_with_menu_chord(xr.handle, &attach);
+    if (XR_FAILED(result)) return result;
+  }
+  for (const auto& [space, info] : r.references) {
+    result = ::xrCreateReferenceSpace(xr.handle, &info, &r.spaces[space]);
+    if (XR_FAILED(result)) return result;
+  }
+  for (const auto& [space, info] : r.actions) {
+    result = ::xrCreateActionSpace(xr.handle, &info, &r.spaces[space]);
+    if (XR_FAILED(result)) return result;
+  }
+  s.host_swapchain_limit = 0;
+  if (h.enabled_extensions.contains("XR_FB_color_space"))
+    host_call<PFN_xrSetColorSpaceFB, "xrSetColorSpaceFB">(xr.handle, s.color_space);
+  log::info("xr", "Recreated the host session after display loss, waiting for READY");
+  return XR_SUCCESS;
+}
 void schedule_space_probe();
 void log_hidden_focus_dip(const venture::xr::FocusDips::Hidden &dip) {
   static std::atomic<unsigned> logged{};
@@ -1008,6 +1109,23 @@ XrResult xrPollEvent(XrInstance instance, XrEventDataBuffer *out) {
       trace.state(reinterpret_cast<XrEventDataSessionStateChanged*>(out)->state);
     return XR_SUCCESS;
   }
+  auto& reconnect = state().reconnect;
+  if (reconnect.phase == ResumePhase::stopping) return XR_EVENT_UNAVAILABLE;
+  if (reconnect.phase == ResumePhase::waiting) {
+    auto rc = rebuild_session();
+    if (rc == XR_EVENT_UNAVAILABLE) return rc;
+    reconnect.phase = XR_FAILED(rc) ? ResumePhase::normal : ResumePhase::recreated;
+    reconnect.retry_ns = 0;
+    if (XR_FAILED(rc)) {
+      log::warn("xr", "Host session recovery failed ({}), reporting loss to the game", int(rc));
+      session().lose(XR_ERROR_SESSION_LOST);
+      session().state = XR_SESSION_STATE_LOSS_PENDING;
+      const XrEventDataSessionStateChanged loss{XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED,
+          nullptr, reconnect.guest, XR_SESSION_STATE_LOSS_PENDING, reconnect.loss_time};
+      std::memcpy(out, &loss, sizeof(loss));
+      return XR_SUCCESS;
+    }
+  }
   XrResult result;
   for (;;) {
     venture::xr::FocusDips::Hidden hidden;
@@ -1021,6 +1139,13 @@ XrResult xrPollEvent(XrInstance instance, XrEventDataBuffer *out) {
       return result;
     if (!session().deliver_host_event(*out)) continue;
     session().observe_host_event(*out);
+    if (out->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+      auto& change = reinterpret_cast<XrEventDataSessionStateChanged&>(*out);
+      if (change.session == session().handle && reconnect.phase == ResumePhase::recreated) {
+        reconnect.phase = ResumePhase::normal;
+        if (change.state == XR_SESSION_STATE_IDLE) continue; // already issued at guest EndSession
+      }
+    }
     const StructureInfo *metadata = nullptr;
     for (const auto &m : structure_metadata())
       if (m.type == out->type) {
@@ -1049,8 +1174,28 @@ XrResult xrPollEvent(XrInstance instance, XrEventDataBuffer *out) {
   }
   if (result == XR_SUCCESS && out->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
     auto e = reinterpret_cast<XrEventDataSessionStateChanged *>(out);
-    trace.state(e->state);
     if (e->session == session().handle) {
+      if (e->state == XR_SESSION_STATE_FOCUSED || e->state == XR_SESSION_STATE_EXITING) {
+        engine_policy::end_unity_xr_restart();
+        reconnect.phase = ResumePhase::normal;
+      }
+      if (e->state == XR_SESSION_STATE_LOSS_PENDING && reconnect.phase == ResumePhase::resuming &&
+          session().running && session().state == XR_SESSION_STATE_SYNCHRONIZED &&
+          !session().guest_exit_requested && !session().host_stop_requested &&
+          session().lost != XR_ERROR_INSTANCE_LOST) {
+        // Unity can recreate even direct swapchains. Deliver the real loss
+        // to its provider while OVRManager waits for the restart.
+        if (engine_policy::begin_unity_xr_restart()) {
+          reconnect.phase = ResumePhase::normal;
+        } else if (can_reconnect()) {
+          log::info("xr", "Display lost during resume, stopping for session recovery");
+          reconnect.phase = ResumePhase::stopping;
+          reconnect.loss_time = e->time;
+          session().lose(XR_ERROR_SESSION_LOST);
+          e->state = XR_SESSION_STATE_STOPPING;
+        }
+      }
+      trace.state(e->state);
       session().state = e->state;
       if (e->state == XR_SESSION_STATE_STOPPING || e->state == XR_SESSION_STATE_EXITING ||
           e->state == XR_SESSION_STATE_LOSS_PENDING) suspend_passthrough_source();
@@ -1062,6 +1207,21 @@ XrResult xrPollEvent(XrInstance instance, XrEventDataBuffer *out) {
       // render thread can no longer complete.
       if (e->state == XR_SESSION_STATE_LOSS_PENDING) session().lose(XR_ERROR_SESSION_LOST);
     }
+  }
+  auto translate = [&](XrSession& id) {
+    if (id == session().handle) id = reconnect.guest;
+  };
+  switch (out->type) {
+    case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED:
+      translate(reinterpret_cast<XrEventDataSessionStateChanged*>(out)->session);
+      break;
+    case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
+      translate(reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(out)->session);
+      break;
+    case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
+      translate(reinterpret_cast<XrEventDataInteractionProfileChanged*>(out)->session);
+      break;
+    default: break;
   }
   return result;
 
@@ -1079,6 +1239,7 @@ XrResult xrWaitFrame(XrSession handle, const XrFrameWaitInfo *info, XrFrameState
         XR_FAILED(validate_struct(out, XR_TYPE_FRAME_STATE)))
       return XR_ERROR_VALIDATION_FAILURE;
     std::lock_guard sl(session().mutex);
+    if (state().reconnect.phase == ResumePhase::waiting) return XR_ERROR_SESSION_NOT_RUNNING;
     previous_rate = session().display_timing.source == xr::DisplayTiming::Source::unknown
         ? 0 : session().display_timing.rate();
   }
@@ -1086,6 +1247,8 @@ XrResult xrWaitFrame(XrSession handle, const XrFrameWaitInfo *info, XrFrameState
   if (result == XR_ERROR_SESSION_LOST || result == XR_ERROR_INSTANCE_LOST || result == XR_SESSION_LOSS_PENDING) {
     std::lock_guard lock(state().mutex);
     suspend_passthrough_source();
+    if (result == XR_ERROR_SESSION_LOST && (state().reconnect.phase == ResumePhase::stopping ||
+        state().reconnect.phase == ResumePhase::waiting)) return XR_ERROR_SESSION_NOT_RUNNING;
   }
   if (XR_SUCCEEDED(result)) trace.frame(out->predictedDisplayTime, out->predictedDisplayPeriod, out->shouldRender);
   if (XR_SUCCEEDED(result) && (venture::environment::getenv("VENTURE_TRACE_XR") ||
@@ -1122,6 +1285,7 @@ XrResult xrBeginFrame(XrSession handle, const XrFrameBeginInfo *info) {
     return XR_ERROR_HANDLE_INVALID;
   if (info && XR_FAILED(validate_struct(info, XR_TYPE_FRAME_BEGIN_INFO)))
     return XR_ERROR_VALIDATION_FAILURE;
+  if (state().reconnect.phase == ResumePhase::waiting) return XR_ERROR_SESSION_NOT_RUNNING;
   return session().begin(info);
 
   }());
@@ -1464,15 +1628,16 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   if (XR_FAILED(validate_struct(info, XR_TYPE_FRAME_END_INFO)) ||
       (info->layerCount && !info->layers))
     return XR_ERROR_VALIDATION_FAILURE;
+  if (state().reconnect.phase == ResumePhase::waiting) return XR_ERROR_SESSION_NOT_RUNNING;
   if (!state().retired_spaces.empty()) destroy_retired_spaces(info);
   {
     auto& probe = space_probe();
     if (recenter_frames.load(std::memory_order_relaxed) >= 0) {
       const auto left = recenter_frames.fetch_sub(1, std::memory_order_relaxed);
       if (left == 359 || left == 288 || left == 144 || left == 0)
-        probe_spaces(handle, info->displayTime, "after-recenter");
+        probe_spaces(host_session(handle), info->displayTime, "after-recenter");
     } else if (probe.frames++ % 3600 == 0) {
-      probe_spaces(handle, info->displayTime, "periodic");
+      probe_spaces(host_session(handle), info->displayTime, "periodic");
     }
   }
   trace.display(info->displayTime);
@@ -1746,7 +1911,7 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
     }
     if (auto result = append(layer, converted); XR_FAILED(result)) return result;
   }
-  fit_layer_limit(handle, layers);
+  fit_layer_limit(host_session(handle), layers);
   separate_coplanar_quads(layers, separated_quads);
   for (auto chain : rects.submitted) {
     auto& r = state().swapchains.at(chain);
@@ -1781,7 +1946,7 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
                               &eye_rects);
   }();
   if (prepared != XR_SUCCESS && prepared != XR_SESSION_LOSS_PENDING) return prepared;
-  const auto drawn = drawn_spheres.present(handle, info->displayTime, layers,
+  const auto drawn = drawn_spheres.present(host_session(handle), info->displayTime, layers,
       mirroring && !mirror ? std::optional<std::uint32_t>(venture::xr::mirror_eye()) : std::nullopt);
   if (XR_FAILED(drawn)) return drawn;
   PresentationLayers mapped(true);

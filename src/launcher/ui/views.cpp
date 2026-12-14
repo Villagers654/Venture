@@ -70,7 +70,7 @@ std::string time_left(uint64_t seconds) {
                       : trf("{0} hr left", minutes / 60);
 }
 
-std::string format_date(uint64_t unix_sec) {
+std::string format_date(uint64_t unix_sec, bool with_time = false) {
   if (!unix_sec) return {};
   const std::time_t tt = static_cast<std::time_t>(unix_sec);
   std::tm tm{};
@@ -80,7 +80,7 @@ std::string format_date(uint64_t unix_sec) {
   if (!localtime_r(&tt, &tm)) return {};
 #endif
   char buf[48]{};
-  if (std::strftime(buf, sizeof(buf), "%b %d, %Y", &tm) == 0) return {};
+  if (std::strftime(buf, sizeof(buf), with_time ? "%b %d, %Y  %H:%M:%S" : "%b %d, %Y", &tm) == 0) return {};
   // Trim leading zero from single-digit day ("Dec 04, 2026" -> "Dec 4, 2026").
   std::string out(buf);
   if (out.size() >= 6 && out[4] == '0') out.erase(4, 1);
@@ -663,6 +663,7 @@ void App::draw() {
   draw_experimental_switch();
   draw_flatpak_steamvr();
   draw_save_import();
+  draw_save_backups();
   draw_save_export();
   draw_store_link();
   draw_cancel_download();
@@ -1962,6 +1963,9 @@ void App::draw_game_page() {
         const bool data_folders = shows(Feature::game_data_folders);
         if (tools && data_folders && menu_item(tr("Show save data"), icons::folder, false, true)) open_data(false);
         if (tools && data_folders && menu_item(tr("Show game data"), icons::folder, false, true)) open_data(true);
+        if (tools && !pinned && shows(Feature::save_transfer) &&
+            menu_item(tr("Save backups"), icons::save, false, true))
+          save_backup_target_ = g.id;
         // Save imports go to the game's own install.
         if (tools && !pinned && shows(Feature::save_transfer) &&
             menu_item(tr("Import save data"), icons::save, false, !running))
@@ -4162,8 +4166,7 @@ void App::draw_game_advanced(const std::string& id, float width) {
     if (!advanced_confirmed_) {
       // i18n: Warning before a game's troubleshooting switches are shown.
       dialog_text(tr("Troubleshooting settings"),
-                  tr("These change how Venture runs this game. A wrong choice can make it look broken or crash. "
-                     "Change them only when asked to in a bug report."),
+                  tr("Change these only when asked. They can cause glitches or crashes."),
                   dialog_icon::warning());
       // Cancel is the default (the main button, last), and Enter and Escape choose it.
       // Show them sits at the left, away from Cancel.
@@ -4179,7 +4182,7 @@ void App::draw_game_advanced(const std::string& id, float width) {
       else if (clicked == 0) ImGui::CloseCurrentPopup();
     } else {
       // i18n: Title of a game's troubleshooting switches.
-      dialog_text(tr("Troubleshooting settings"), "");
+      dialog_text(tr("Troubleshooting settings"), "", dialog_icon::info(icons::settings));
     struct Labels {
         const char *title, *help, *default_choice;
       };
@@ -4520,7 +4523,7 @@ void App::draw_remove_account() {
     const AccountView* a = remove_account_ ? account(*remove_account_) : nullptr;
     // i18n: Title of the dialog removing an account; {0} is its name.
     dialog_text(a ? trf("Remove {0}?", account_name(*a)) : std::string(tr("Remove this account?")),
-                tr("Venture forgets its sign-in. Installed games stay, and you can add the account again any time."),
+                tr("Installed games stay. You can add this account again."),
                 dialog_icon::danger(icons::signout));
     gap(10);
     divider();
@@ -4884,6 +4887,8 @@ void App::draw_import_ask() {
       picked.emplace_back(&item, match);
     }
 
+    dialog_text(tr("Import games"), "", dialog_icon::info(icons::package));
+    dialog_space(16);
     // One game: its cover and name, as when installing. Several: how many.
     {
       const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -4949,8 +4954,8 @@ void App::draw_import_ask() {
     if (updates) {
       gap(10);
       text(fonts().regular, kSmall, color::text3,
-           updates == 1 && picked.size() == 1 ? std::string(tr("The installed game updates where it is."))
-           : updates == picked.size()          ? std::string(tr("The installed games update where they are."))
+           updates == 1 && picked.size() == 1 ? std::string(tr("Updates in place."))
+           : updates == picked.size()          ? std::string(tr("Updates in place."))
                                                : trn("{0} installed game updates where it is.",
                                                      "{0} installed games update where they are.", updates),
            false);
@@ -5034,6 +5039,8 @@ void App::draw_install_ask() {
     // Another version's size is unknown until it downloads.
     const uint64_t size = detail != details_.end() && !install_versions_ ? detail->second.size : 0;
 
+    dialog_text(tr("Install game"), "", dialog_icon::info(icons::download));
+    dialog_space(16);
     // The game: a small cover beside its name and download size.
     {
       const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -5184,11 +5191,9 @@ void App::draw_uninstall() {
         g && uninstall_target_->plan.pinned ? " (" + uninstall_target_->plan.version + ")" : std::string();
     dialog_text(g ? trf("Uninstall {0}?", g->name + version) : std::string(tr("Uninstall this game?")),
                 host_.runtime
-                    ? tr("Its files are removed from this PC. Saves are kept, and you can install it again from your "
-                         "library.")
+                    ? tr("Removes the game from this PC. Keeps your saves.")
                     // i18n: Uninstall dialog where each game is the headset's own app: Venture removes only its copy.
-                    : tr("Venture's copy is removed. The game and its saves stay on this headset until you uninstall "
-                         "it there."),
+                    : tr("Removes only Venture's copy. Headset games and saves stay."),
                 dialog_icon::danger(icons::trash));
     const int clicked = dialog_footer({{tr("Cancel")}, {tr("Uninstall"), Tone::danger}});
     if (clicked == 1 && uninstall_target_) {
@@ -5217,10 +5222,14 @@ void App::draw_android_2d() {
   if (smoke) {
     smoke = false;
     android_2d_ask_ = Android2dAsk{"0", {}, "CitraVR", 135u << 20};
-    if (options_.smoke_view == "android-2d-downloading") {
+    if (options_.smoke_view == "android-2d-downloading" || options_.smoke_view == "android-2d-failed") {
       android_2d_ask_->transfer = std::make_shared<Android2dAsk::Transfer>();
       android_2d_ask_->transfer->done = 52u << 20;
       android_2d_ask_->transfer->total = 135u << 20;
+      if (options_.smoke_view == "android-2d-failed") {
+        android_2d_ask_->transfer->error = "The connection timed out.";
+        android_2d_ask_->transfer->finished = true;
+      }
     }
   }
   if (android_2d_ask_ && !ImGui::IsPopupOpen("Android 2D support")) ImGui::OpenPopup("Android 2D support");
@@ -5236,7 +5245,7 @@ void App::draw_android_2d() {
   if (transfer && !transfer->finished) {
     // i18n: The Android 2D component downloading, before a 2D app starts.
     dialog_text(tr("Downloading Android 2D support"),
-                trf("{0} starts when the download finishes.", ask.name), dialog_icon::info(icons::download));
+                trf("{0} starts after the download.", ask.name), dialog_icon::info(icons::download));
     const auto done = transfer->done.load(), total = transfer->total.load();
     dialog_progress(total ? float(double(done) / double(total)) : 0.f, !total,
                     total ? trf("Downloading\xE2\x80\xA6 {0}%", done * 100 / total)
@@ -5256,8 +5265,7 @@ void App::draw_android_2d() {
     // i18n: Asked when Play is chosen on an app that uses Android's 2D interface (a flat window, or menus inside a VR app) before its support is downloaded.
     dialog_text(error.empty() ? tr("This game needs Android 2D support") : tr("The download failed"),
                 error.empty()
-                    ? trf("{0} uses Android's 2D interface. Venture needs to download its Android 2D support once to run "
-                          "it ({1}). Download it now?", ask.name, bytes(ask.size))
+                    ? trf("{0} needs a one-time download ({1}).", ask.name, bytes(ask.size))
                     : error,
                 error.empty() ? dialog_icon::info(icons::download) : dialog_icon::failure());
     clicked = dialog_footer({{tr("Cancel")}, {error.empty() ? tr("Download and play") : tr("Try again"), Tone::primary,
@@ -5299,8 +5307,7 @@ void App::draw_texture_warning() {
   if (begin_dialog("Disable texture compression?", 460)) {
     // i18n: Warning when Compress textures changes from Always to Automatic or Off.
     dialog_text(tr("Disable texture compression?"),
-                tr("This can increase video memory use by up to 4 times. It isn't recommended on GPUs with less than "
-                   "20 GB of video memory."),
+                tr("May quadruple video memory use. Avoid on GPUs under 20 GB."),
                 dialog_icon::warning());
     // Cancel is the default (the main button, last), and Enter and Escape choose it.
     // Change anyway sits at the left, away from Cancel.
@@ -5328,7 +5335,7 @@ void App::draw_flatpak_steamvr() {
   if (!checked) {
     checked = true;
     const auto state = environment::flatpak_steamvr_state();
-    flatpak_steamvr_warning_ = state.steamvr && !state.visible;
+    flatpak_steamvr_warning_ = (state.steamvr && !state.visible) || options_.smoke_view == "flatpak-steamvr";
     flatpak_steamvr_folder_ = state.hidden_folder;
   }
   if (flatpak_steamvr_warning_ && !ImGui::IsPopupOpen("SteamVR and Flatpak")) ImGui::OpenPopup("SteamVR and Flatpak");
@@ -5337,13 +5344,11 @@ void App::draw_flatpak_steamvr() {
     const std::string command = named ? environment::flatpak_override_command(flatpak_steamvr_folder_) : "";
     // i18n: Shown at start in the Linux Flatpak when SteamVR is the active OpenXR runtime but its folder (for
     // example a Steam library on another drive) is outside the Flatpak's permissions.
-    dialog_text(tr("SteamVR is not visible to the Flatpak"),
-                named ? trf("SteamVR's folder {0} is hidden from the Flatpak sandbox, so games won't start. Run this "
-                            "command in a terminal, then restart Venture:",
+    dialog_text(tr("Flatpak can’t access SteamVR"),
+                named ? trf("To access {0}, run this command and restart Venture.",
                             flatpak_steamvr_folder_) +
                             "\n\n" + command
-                      : tr("SteamVR's files are hidden from the Flatpak sandbox, so games won't start. Use the "
-                           "AppImage, tarball or your distribution's package instead."),
+                      : tr("Use the AppImage, tarball or your distribution's package to access SteamVR."),
                 dialog_icon::warning());
     // i18n: Button in the SteamVR and Flatpak dialog: copies the flatpak override command.
     int clicked = named ? dialog_footer({{tr("Copy command")}, {tr("OK"), Tone::primary}}) - 1
@@ -5363,20 +5368,151 @@ void App::draw_flatpak_steamvr() {
   }
 }
 
+void App::draw_save_backups() {
+  if (save_backup_target_.empty()) return;
+  const auto& id = save_backup_target_;
+  const auto* install = installed(id, false);
+  if (!install || install->plan.pinned) {
+    save_backup_target_.clear();
+    return;
+  }
+  if (!ImGui::IsPopupOpen("Save backups")) ImGui::OpenPopup("Save backups");
+  if (!begin_dialog("Save backups", 540)) return;
+  const auto& package = install->plan.package;
+  auto key = launch_choice(id, play_key(id)).account_key;
+  if (key.empty()) key = "local";
+  const auto name = key + "/" + package;
+  const auto* g = game(id);
+  const bool running = running_.contains(id) && !running_.at(id).exit;
+  if (ImGui::IsWindowAppearing() || backup_owner_ != name) {
+    backup_owner_ = name;
+    restore_choice_.reset();
+    backup_history_.clear();
+    backup_list_error_.clear();
+    try {
+      backup_history_ = saves::list_backups(data_, key, package);
+      if (options_.smoke_view == "save-restore" && !backup_history_.empty()) restore_choice_ = backup_history_.front();
+    } catch (...) {
+      backup_list_error_ = exception_text();
+    }
+  }
+  auto when = [](const saves::Backup& copy) {
+    auto label = format_date(copy.created, true);
+    if (copy.sequence > 1) label += std::format(" ({})", copy.sequence);
+    return label;
+  };
+  if (restore_choice_) {
+    dialog_text(trf("Restore saves for {0}?", g ? g->name : package),
+                trf("Backup from {0}. Replaced saves are kept under Before restore.", when(*restore_choice_)),
+                dialog_icon::info(icons::refresh));
+    const int clicked = dialog_footer({{tr("Cancel")}, {tr("Restore"), Tone::primary, !running, icons::refresh}});
+    if (clicked == 1) {
+      action([&] { restore_saves_later(key, package, restore_choice_->folder); });
+      save_backup_target_.clear();
+      ImGui::CloseCurrentPopup();
+    } else if (clicked == 0 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      restore_choice_.reset();
+    }
+    end_dialog();
+    return;
+  }
+  // i18n: {0} is the game's name.
+  dialog_text(trf("Save backups for {0}", g ? g->name : package), "", dialog_icon::info(icons::save));
+  dialog_space(10);
+  const char* choices[] = {tr("Off"), tr("After every session"), tr("Daily"), tr("Weekly")};
+  const int days[] = {-1, 0, 1, 7};
+  auto schedule = settings_.save_backup_days.find(name);
+  int index = schedule == settings_.save_backup_days.end() ? 0 : schedule->second == 0 ? 1 : schedule->second == 1 ? 2 : 3;
+  const float width = s(kControlW);
+  setting_row(tr("Automatic backups"), "", width, s(kControlH), [&] {
+    static bool smoke_menu = options_.smoke_view == "save-backups-menu";
+    if (std::exchange(smoke_menu, false)) {
+      ImGui::PushID("backup-frequency");
+      ImGui::OpenPopup("##menu");
+      ImGui::PopID();
+    }
+    if (!dropdown("backup-frequency", "", choices, 4, &index, width)) return;
+    action([&] {
+      auto next = settings_;
+      if (index) next.save_backup_days[name] = days[index];
+      else next.save_backup_days.erase(name);
+      next.save(data_);
+      settings_ = std::move(next);
+    });
+  });
+  divider();
+  if (backup_history_.empty()) {
+    dialog_space(18);
+    if (backup_list_error_.empty()) text(fonts().regular, kBody, color::text3, tr("No backups yet."));
+    else text(fonts().regular, kSmall, color::danger, backup_list_error_);
+  } else {
+    const float row_h = s(58);
+    const float height = std::min(row_h * std::min<size_t>(backup_history_.size(), 5), ImGui::GetIO().DisplaySize.y * 0.4f);
+    if (ImGui::BeginChild("backup-history", {g_dialog_w, height}, 0, ImGuiWindowFlags_NoScrollWithMouse)) {
+      smooth_scroll();
+      ImGuiListClipper rows;
+      rows.Begin(int(backup_history_.size()), row_h);
+      while (rows.Step()) {
+        for (int i = rows.DisplayStart; i < rows.DisplayEnd; ++i) {
+          ImGui::PushID(i);
+          const auto& copy = backup_history_[i];
+          const auto label = copy.kind == saves::BackupKind::automatic ? tr("Automatic")
+                           : copy.kind == saves::BackupKind::before_restore ? tr("Before restore")
+                           : copy.kind == saves::BackupKind::before_import ? tr("Before import") : tr("Manual");
+          const auto start = ImGui::GetCursorScreenPos();
+          const auto w = ImGui::GetContentRegionAvail().x;
+          if (i) divider();
+          const float bw = std::max(s(92), button_width(tr("Restore")));
+          const float tag = badge_width(label);
+          const auto date = ellipsize(fonts().regular, kBody, when(copy), w - bw - tag - s(32));
+          draw_text(ImGui::GetWindowDrawList(), fonts().regular, kBody,
+                    {start.x, text_y(fonts().regular, kBody, start.y, row_h)}, color::text, date);
+          ImGui::SetCursorScreenPos({start.x + measure(fonts().regular, kBody, date).x + s(12), start.y + s(18)});
+          const bool manual = copy.kind == saves::BackupKind::manual;
+          badge(label, manual ? color::accent_text : color::text2, manual ? color::accent_wash : color::surface_hi);
+          ImGui::SetCursorScreenPos({start.x + w - bw, start.y + s(12)});
+          if (button(tr("Restore"), 0, Tone::secondary, {bw, s(34)}, !running)) restore_choice_ = copy;
+          ImGui::SetCursorScreenPos({start.x, start.y + row_h - ImGui::GetStyle().ItemSpacing.y});
+          ImGui::Dummy({0, 0});
+          ImGui::PopID();
+        }
+      }
+    }
+    ImGui::EndChild();
+    divider();
+  }
+  if (running) text(fonts().regular, kSmall, color::text2, tr("Close the game to back up or restore saves."));
+  const int clicked = dialog_footer({{tr("Done")}, {tr("Back up now"), Tone::primary, !running, icons::save}}, [&](float) {
+    if (icon_button("backup-folder", icons::folder, tr("Open backups folder"), 40, true, true))
+      action([&] {
+        const auto folder = saves::backups_dir(data_, key, package);
+        fs::create_directories(folder);
+        open_folder(folder);
+      });
+  });
+  if (clicked == 1) action([&] { backup_saves_later(key, package); });
+  if (clicked >= 0 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    save_backup_target_.clear();
+    ImGui::CloseCurrentPopup();
+  }
+  end_dialog();
+}
+
 void App::draw_save_import() {
   if (!save_import_target_.empty() && !ImGui::IsPopupOpen("Import save data")) ImGui::OpenPopup("Import save data");
-  if (begin_dialog("Import save data", 460)) {
+  if (begin_dialog("Import save data", 480)) {
     const meta::Game* g = game(save_import_target_);
     // i18n: Title of the save import dialog; {0} is the game's name.
     dialog_text(g ? trf("Import saves for {0}", g->name) : std::string(tr("Import saves")),
-                tr("From a Quest connected over USB (developer mode), or a copy of the game's Android/data folder. "
-                   "The saves they replace are kept in a backup."),
-                dialog_icon::info(icons::save));
-    const int clicked = dialog_footer({{tr("Cancel")}, {tr("From a folder"), Tone::secondary, true, icons::folder},
-                                       {tr("From headset"), Tone::primary, true, icons::download}});
-    if (clicked == 1) choose_save_folder(save_import_target_);
-    if (clicked == 2) action([id = save_import_target_, this] { import_saves_later(id, {}); });
-    if (clicked >= 0) {
+                tr("Venture backs up the saves it replaces."), dialog_icon::info(icons::save));
+    bool cancel = false;
+    const int clicked = dialog_footer({{tr("From a folder"), Tone::secondary, true, icons::folder},
+                                       {tr("From headset"), Tone::primary, true, icons::download}}, [&](float h) {
+      cancel = button(tr("Cancel"), 0, Tone::secondary, {std::max(s(96), button_width(tr("Cancel"))), h});
+    });
+    if (clicked == 0) choose_save_folder(save_import_target_);
+    if (clicked == 1) action([id = save_import_target_, this] { import_saves_later(id, {}); });
+    if (cancel || clicked >= 0 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       save_import_target_.clear();
       ImGui::CloseCurrentPopup();
     }
@@ -5390,8 +5526,7 @@ void App::draw_save_export() {
     const meta::Game* g = game(save_export_target_);
     dialog_text(g ? trf("Send the saves of {0} to the headset?", g->name)
                   : std::string(tr("Send this game's saves to the headset?")),
-                tr("This closes the game on the headset and replaces its saves with Venture's copy. The current "
-                   "saves are backed up here first."),
+                tr("Closes the game and replaces headset saves after backing them up."),
                 dialog_icon::info(icons::save));
     const int clicked = dialog_footer({{tr("Cancel")}, {tr("Send to headset"), Tone::primary, true, icons::save}});
     if (clicked == 1) action([id = save_export_target_, this] { export_saves_later(id); });
@@ -5426,8 +5561,7 @@ void App::draw_store_link() {
     const std::string package = install ? install->plan.package : std::string();
     dialog_text(tr("Link to store page"),
                 // i18n: {0} is an Android package name such as com.studio.game.
-                trf("Paste the game's Meta store link or its ID. Its name, description and art then come from the "
-                    "store. The store page must be for {0}.",
+                trf("Paste the Meta store link or ID for {0}.",
                     package),
                 dialog_icon::info(icons::globe));
     gap(16);
@@ -5477,7 +5611,7 @@ void App::draw_cancel_download() {
     const auto& j = cancel_target_;
     // i18n: Title of the dialog cancelling a download; {0} is the game's name.
     dialog_text(j ? trf("Cancel {0}?", j->name) : std::string(tr("Cancel this download?")),
-                tr("Its downloaded files are deleted. An installed game is kept as it is."),
+                tr("Deletes the download. Installed files stay."),
                 dialog_icon::danger(icons::cancel));
     const int clicked = dialog_footer({{tr("Keep downloading")}, {tr("Cancel download"), Tone::danger}});
     if (clicked == 1 && cancel_target_) action([&] { downloads_->remove(*cancel_target_, true); });
@@ -5663,7 +5797,7 @@ void App::draw_update() {
       // i18n: Title of the update dialog while the update downloads and installs; {0} is the new version.
       dialog_text(trf("Updating to Venture {0}", version),
                   // i18n: Message of the update dialog while the update downloads and installs.
-                  tr("Venture restarts when the update is installed. Your games and saves stay."),
+                  tr("Venture restarts after updating."),
                   dialog_icon::info(icons::update));
       if (total && done >= total)
         // i18n: Update progress once the download is complete and the files are being replaced.
@@ -5682,22 +5816,21 @@ void App::draw_update() {
     detail += trf("You're on {0}. ", version_);
     if (update_ && update_->android_downgrade)
       // i18n: Update dialog on a headset when Stable offers a release older than the installed pre-release.
-      detail += tr("Android won't install an older version over a newer one. Uninstall Venture (this deletes its "
-                   "data), then install this version.");
+      detail += tr("Downgrading requires uninstalling Venture, which deletes its data.");
     else if (!in_place)
-      detail += tr("Download it from the release page.");
+      detail += tr("Download from the release page.");
     else if (update_->method == update::Method::installer && !update_->unattended)
-      detail += tr("Venture closes to install it. Your games and saves stay.");
+      detail += tr("Venture closes to update. Games and saves stay.");
     else if (update_->method == update::Method::installer || update_->method == update::Method::folder)
       // i18n: Update dialog on Windows: Update now downloads, installs and starts the new version.
-      detail += tr("Venture downloads and installs it, then restarts. Your games and saves stay.");
+      detail += tr("Venture restarts after updating. Games and saves stay.");
     else if (update_->method == update::Method::apk)
-      detail += tr("Android asks you to confirm the update, then Venture restarts. Your games and saves stay.");
+      detail += tr("Confirm in Android to update and restart Venture.");
     else
-      detail += tr("Venture replaces this AppImage and restarts. Your games and saves stay.");
+      detail += tr("Venture replaces the AppImage and restarts.");
     if (update::prerelease(version))
       // i18n: Update dialog when the offered version is a pre-release (experimental channel).
-      detail += std::string("\n\n") + tr("An experimental pre-release: new features first, and it may have bugs.");
+      detail += std::string("\n\n") + tr("Experimental release. May contain bugs.");
     // i18n: Title of the update dialog; {0} is the new version.
     dialog_text(trf("Venture {0} is available", version), detail, dialog_icon::info(icons::update));
     if (update_ && !update_->error.empty()) {
@@ -5752,8 +5885,7 @@ void App::draw_experimental_switch() {
     // i18n: Title of the dialog shown when the update channel is set to Experimental.
     const char* title = tr("Switch to experimental updates?");
     // i18n: Message of the Switch to experimental updates? dialog.
-    const char* body = tr("Pre-releases get new features first and may have bugs. You can switch back to Stable any "
-                          "time.");
+    const char* body = tr("Early releases may have bugs. Switch back anytime.");
     dialog_text(title, body, dialog_icon::warning());
     // i18n: Main button of the Switch to experimental updates? dialog.
     const char* confirm = tr("Switch to experimental");
@@ -5773,7 +5905,7 @@ void App::draw_experimental_switch() {
 void App::draw_headset_check() {
   if (headset_check_ && !ImGui::IsPopupOpen("Headset check")) ImGui::OpenPopup("Headset check");
   if (begin_dialog("Headset check", 640)) {
-    dialog_text(tr("Headset check"), tr("What this headset offers and how each installed game runs on it."));
+    dialog_text(tr("Headset check"), "", dialog_icon::info(icons::game));
     gap(16);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, color::surface_hi);
     ImGui::PushStyleColor(ImGuiCol_Border, color::stroke);
@@ -5826,20 +5958,17 @@ void App::draw_report() {
     const bool failed = report_ && !report_->error.empty();
     if (uploading) {
       dialog_text(tr("Uploading debug report\xE2\x80\xA6"),
-                  host_.runtime
-                      ? tr("Logs and system details from this PC, without your name, folders or account details.")
-                      : tr("Logs and system details from this headset, without your name, folders or account details."),
+                  tr("Excludes your name, folders and account details."),
                   dialog_icon::info(icons::cloud));
       dialog_progress(0, true, tr("Uploading\xE2\x80\xA6"), "");
     } else if (failed) {
       dialog_text(tr("Couldn't upload the debug report"),
                   // i18n: {0} is why the upload failed (a sentence), {1} the report's file name.
-                  trf("{0} The report is saved as {1}: attach it to a GitHub issue or post it in our Discord "
-                      "instead.", report_->error, paths::utf8(report_->file.filename())),
+                  trf("{0} Saved as {1}.", report_->error, paths::utf8(report_->file.filename())),
                   dialog_icon::failure());
     } else {
       dialog_text(tr("Debug report uploaded"),
-                  tr("Put this link in a GitHub issue or our Discord with what happened. It stays readable for 90 days."),
+                  tr("Share this link on GitHub or Discord. It expires in 90 days."),
                   dialog_icon::success());
       // The link in a field, with its copy button at the end.
       dialog_space(20);

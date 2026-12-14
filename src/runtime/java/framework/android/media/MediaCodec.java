@@ -23,6 +23,8 @@ public final class MediaCodec {
   private android.os.Handler callbackHandler;
   private Thread worker;
   private boolean running, flushed, workerStop;
+  // A Handler may still have callbacks for buffer indices revoked by flush.
+  private volatile long callbackGeneration;
   private OnFrameRenderedListener frameListener;
   private android.os.Handler frameHandler;
   private volatile long outputPts;
@@ -122,12 +124,12 @@ public final class MediaCodec {
       workerLock.notifyAll();
     }
   }
-  public void stop(){synchronized(workerLock){running=false;flushed=false;synchronized(this){live();dropImage();executing=false;legacyOutputs=null;heldIndex=-1;check(nativeControl(peer,1,0));}}}
+  public void stop(){synchronized(workerLock){running=false;flushed=false;callbackGeneration++;synchronized(this){live();dropImage();executing=false;legacyOutputs=null;heldIndex=-1;check(nativeControl(peer,1,0));}}}
   public void flush(){
     synchronized(workerLock){
-      synchronized(this){live();dropImage();heldIndex=-1;check(nativeControl(peer,2,0));}
+      synchronized(this){live();dropImage();heldIndex=-1;check(nativeControl(peer,2,callback!=null?1:0));}
       // AOSP: a flushed codec in asynchronous mode resumes on start().
-      if(callback!=null){running=false;flushed=true;}
+      if(callback!=null){running=false;flushed=true;callbackGeneration++;}
     }
   }
   public void reset(){
@@ -138,7 +140,7 @@ public final class MediaCodec {
   public void release(){stopWorker();synchronized(this){dropImage();executing=false;legacyOutputs=null;heldIndex=-1;if(peer!=0)nativeRelease(peer);peer=0;format=null;}}
   private void stopWorker(){
     Thread thread;
-    synchronized(workerLock){workerStop=true;running=false;flushed=false;callback=null;thread=worker;worker=null;workerLock.notifyAll();}
+    synchronized(workerLock){workerStop=true;running=false;flushed=false;callbackGeneration++;callback=null;thread=worker;worker=null;workerLock.notifyAll();}
     if(thread!=null && thread!=Thread.currentThread())try{thread.join();}catch(InterruptedException e){Thread.currentThread().interrupt();}
     synchronized(workerLock){workerStop=false;}
   }
@@ -155,27 +157,33 @@ public final class MediaCodec {
   private void pollAsync(){
     long[] values=new long[4];
     while(true){
+      long idlePeer=0;
       synchronized(workerLock){
         try{while(!running && !workerStop)workerLock.wait();}catch(InterruptedException e){return;}
         if(workerStop)return;
-        final Callback cb=callback;final android.os.Handler handler=callbackHandler;final long id=peer;
+        final Callback cb=callback;final android.os.Handler handler=callbackHandler;final long id=peer, generation=callbackGeneration;
         long input=nativeControl(id,3,0);
-        if(input>=0){final int index=(int)input;handler.post(()->cb.onInputBufferAvailable(this,index));}
+        if(input>=0){final int index=(int)input;handler.post(()->{if(generation==callbackGeneration)cb.onInputBufferAvailable(this,index);});}
         else if(input<-1){fail(cb,handler,(int)input);continue;}
-        int output=nativeOutput(id,input>=0?0:2000,values);
-        if(output==INFO_OUTPUT_FORMAT_CHANGED){handler.post(()->{MediaFormat f;try{f=getOutputFormat();}catch(IllegalStateException e){return;}cb.onOutputFormatChanged(this,f);});}
+        int output=nativeOutput(id,0,values);
+        if(output==INFO_OUTPUT_FORMAT_CHANGED){handler.post(()->{MediaFormat f;try{f=getOutputFormat();}catch(IllegalStateException e){return;}if(generation==callbackGeneration)cb.onOutputFormatChanged(this,f);});}
         else if(output>=0){
           if(values[1]>0 && planarFormat!=0)values[1]=planarSize();
           var info=new BufferInfo();info.set((int)values[0],(int)values[1],values[2],(int)values[3]);outputPts=values[2];
-          final int index=output;handler.post(()->cb.onOutputBufferAvailable(this,index,info));
+          final int index=output;handler.post(()->{if(generation==callbackGeneration)cb.onOutputBufferAvailable(this,index,info);});
         }else if(output<-3)fail(cb,handler,output);
+        else if(input<0 && output==INFO_TRY_AGAIN_LATER)idlePeer=id;
       }
+      // Wait for either buffer without claiming one or holding the monitor
+      // Media3 needs to flush/restart. A release joins this thread first.
+      if(idlePeer!=0)nativeControl(idlePeer,7,2000);
     }
   }
   private void fail(Callback cb,android.os.Handler handler,int code){
     running=false;
     var error=new CodecException(code,"MediaCodec error "+code);
-    handler.post(()->cb.onError(this,error));
+    long generation=callbackGeneration;
+    handler.post(()->{if(generation==callbackGeneration)cb.onError(this,error);});
   }
   public int dequeueInputBuffer(long timeoutUs){long id; synchronized(this){live();id=peer;}long result=nativeControl(id,3,timeoutUs);if(result<-1)check(result);return (int)result;}
   public int dequeueOutputBuffer(BufferInfo info,long timeoutUs){

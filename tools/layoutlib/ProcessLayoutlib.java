@@ -139,6 +139,7 @@ public class ProcessLayoutlib {
           String host = nestHost(data);
           if (host != null && matches(excluded, host)) { data = openNest(data); ++opened; }
           if (windowHandles.remove(cls)) data = addWindowHandle(data, cls);
+          if (cls.equals("android/graphics/HardwareRenderer")) data = guardWindowCopy(data);
           if (delegatedNatives.remove(cls)) data = delegateNatives(data, cls, null);
           Set<String> methods = delegatedMethods.remove(cls);
           if (methods != null) data = delegateNatives(data, cls, methods);
@@ -621,6 +622,39 @@ public class ProcessLayoutlib {
       }
     }, 0);
     if (!replacedTextureConstructor[0]) throw new IllegalStateException("window-handle: " + cls + "(SurfaceTexture) no longer calls nativeCreateFromSurfaceTexture");
+    return writer.toByteArray();
+  }
+
+  // Venture surfaces have no Android native Surface pointer. Keep the JNI
+  // registration intact and use the original method only for Android surfaces.
+  static byte[] guardWindowCopy(byte[] data) {
+    ClassReader reader = new ClassReader(data);
+    ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+    boolean[] patched = {false};
+    reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+      @Override
+      public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+        MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
+        if (!name.equals("copySurfaceInto") ||
+            !desc.equals("(Landroid/view/Surface;Landroid/graphics/HardwareRenderer$CopyRequest;)V")) return mv;
+        patched[0] = true;
+        return new MethodVisitor(Opcodes.ASM9, mv) {
+          @Override public void visitCode() {
+            super.visitCode();
+            org.objectweb.asm.Label aosp = new org.objectweb.asm.Label();
+            super.visitVarInsn(Opcodes.ALOAD, 0);
+            super.visitVarInsn(Opcodes.ALOAD, 1);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, "android/graphics/VenturePixelCopy", "tryCopy",
+                desc.substring(0, desc.length() - 1) + "Z", false);
+            super.visitJumpInsn(Opcodes.IFEQ, aosp);
+            super.visitInsn(Opcodes.RETURN);
+            super.visitLabel(aosp);
+            super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+          }
+        };
+      }
+    }, 0);
+    if (!patched[0]) throw new IllegalStateException("Missing HardwareRenderer.copySurfaceInto");
     return writer.toByteArray();
   }
 

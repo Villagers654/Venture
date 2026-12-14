@@ -13,6 +13,8 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <thread>
 #include <doctest/doctest.h>
 #include "xr_zero_copy_setting.h"
 #include <string>
@@ -160,6 +162,116 @@ struct ZeroCopyScene {
   }
 };
 } // namespace
+
+TEST_CASE("XR reconnect replaces a host lost just after SYNCHRONIZED and preserves guest rendering") {
+  namespace g = venture::hle::openxr::guest;
+  bool direct = false, retained = false;
+  SUBCASE("Guest images stay live") {}
+  SUBCASE("A retained direct image prevents unsafe host destruction") { direct = retained = true; }
+  SUBCASE("The game releases its direct swapchain at STOPPING") { direct = true; }
+  ZeroCopySetting setting(direct ? "1" : "0");
+  ZeroCopyScene scene;
+  auto next = [&](XrSessionState expected) {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    for (;;) {
+      REQUIRE(g::xrPollEvent(scene.instance, &event) == XR_SUCCESS);
+      if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) break;
+      event = {XR_TYPE_EVENT_DATA_BUFFER};
+    }
+    const auto& change = reinterpret_cast<XrEventDataSessionStateChanged&>(event);
+    CHECK(change.session == scene.session);
+    REQUIRE(change.state == expected);
+  };
+  next(XR_SESSION_STATE_SYNCHRONIZED);
+  next(XR_SESSION_STATE_VISIBLE);
+  next(XR_SESSION_STATE_FOCUSED);
+  XrSwapchain chain{};
+  const auto info = ZeroCopyScene::info();
+  REQUIRE(g::xrCreateSwapchain(scene.session, &info, &chain) == XR_SUCCESS);
+  XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+  std::strcpy(set_info.actionSetName, "resume");
+  std::strcpy(set_info.localizedActionSetName, "Resume");
+  XrActionSet set{};
+  REQUIRE(g::xrCreateActionSet(scene.instance, &set_info, &set) == XR_SUCCESS);
+  XrActionCreateInfo action_info{XR_TYPE_ACTION_CREATE_INFO};
+  action_info.actionType = XR_ACTION_TYPE_POSE_INPUT;
+  std::strcpy(action_info.actionName, "pose");
+  std::strcpy(action_info.localizedActionName, "Pose");
+  XrAction action{};
+  REQUIRE(g::xrCreateAction(set, &action_info, &action) == XR_SUCCESS);
+  XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr, 1, &set};
+  REQUIRE(g::xrAttachSessionActionSets(scene.session, &attach) == XR_SUCCESS);
+  XrActionSpaceCreateInfo pose{XR_TYPE_ACTION_SPACE_CREATE_INFO, nullptr, action};
+  pose.poseInActionSpace.orientation.w = 1;
+  XrSpace controller{};
+  REQUIRE(g::xrCreateActionSpace(scene.session, &pose, &controller) == XR_SUCCESS);
+  scene.draw(chain, .25f);
+  REQUIRE(scene.present(chain) == XR_SUCCESS);
+  auto& chains = venture::hle::openxr::state().swapchains;
+  const auto image = chains.at(chain).images.front().image;
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  for (int i = 0; i < 2; ++i) {
+    const auto old = venture::xr::session().handle;
+    ventureMockXrRestartSession();
+    next(XR_SESSION_STATE_STOPPING);
+    REQUIRE(g::xrEndSession(scene.session) == XR_SUCCESS);
+    next(XR_SESSION_STATE_IDLE);
+    next(XR_SESSION_STATE_READY);
+    REQUIRE(g::xrBeginSession(scene.session, &begin) == XR_SUCCESS);
+    next(XR_SESSION_STATE_SYNCHRONIZED);
+    ventureMockXrLoseSession();
+    next(XR_SESSION_STATE_STOPPING);
+    if (direct && !retained) REQUIRE(g::xrDestroySwapchain(chain) == XR_SUCCESS);
+    REQUIRE(g::xrEndSession(scene.session) == XR_SUCCESS);
+    next(XR_SESSION_STATE_IDLE);
+    if (retained) {
+      next(XR_SESSION_STATE_LOSS_PENDING);
+      CHECK(venture::xr::session().handle == old);
+      CHECK_FALSE(venture::xr::session().host_ended.load());
+      CHECK(chains.at(chain).images.front().image == image);
+      return;
+    }
+    if (i == 0) {
+      MockXrScript script{};
+      script.hmd = false;
+      ventureMockXrSetScript(&script);
+      XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+      CHECK(g::xrPollEvent(scene.instance, &event) == XR_EVENT_UNAVAILABLE);
+      CHECK(venture::xr::session().handle == old);
+      XrFrameState frame{XR_TYPE_FRAME_STATE};
+      CHECK(g::xrWaitFrame(scene.session, nullptr, &frame) == XR_ERROR_SESSION_NOT_RUNNING);
+      script.hmd = true;
+      ventureMockXrSetScript(&script);
+      std::this_thread::sleep_for(std::chrono::milliseconds(260));
+    }
+    next(XR_SESSION_STATE_READY);
+    CHECK(venture::xr::session().handle != old);
+    CHECK_FALSE(venture::xr::session().host_ended.load());
+    REQUIRE(g::xrBeginSession(scene.session, &begin) == XR_SUCCESS);
+    next(XR_SESSION_STATE_SYNCHRONIZED);
+    next(XR_SESSION_STATE_VISIBLE);
+    next(XR_SESSION_STATE_FOCUSED);
+    if (direct) {
+      REQUIRE(g::xrCreateSwapchain(scene.session, &info, &chain) == XR_SUCCESS);
+      CHECK(chains.at(chain).direct_handle != XR_NULL_HANDLE);
+    } else {
+      CHECK(chains.at(chain).images.front().image == image);
+    }
+    XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+    CHECK(g::xrLocateSpace(scene.space, scene.space, 1, &location) == XR_SUCCESS);
+    XrActiveActionSet active{set, XR_NULL_PATH};
+    XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO, nullptr, 1, &active};
+    REQUIRE(g::xrSyncActions(scene.session, &sync) == XR_SUCCESS);
+    CHECK(g::xrLocateSpace(controller, scene.space, 1, &location) == XR_SUCCESS);
+    scene.draw(chain, .55f);
+    REQUIRE(scene.present(chain) == XR_SUCCESS);
+  }
+  REQUIRE(g::xrRequestExitSession(scene.session) == XR_SUCCESS);
+  next(XR_SESSION_STATE_STOPPING);
+  REQUIRE(g::xrEndSession(scene.session) == XR_SUCCESS);
+  next(XR_SESSION_STATE_IDLE);
+  next(XR_SESSION_STATE_EXITING);
+}
 
 TEST_CASE("XR zero-copy chains give the game the host's images and present them without a copy") {
   namespace g = venture::hle::openxr::guest;

@@ -7,7 +7,7 @@ XrResult xrCreateTriangleMeshFB(XrSession session, const XrTriangleMeshCreateInf
   if (!createInfo) return XR_ERROR_VALIDATION_FAILURE;
   if (!createInfo || XR_FAILED(validate_struct(createInfo, XR_TYPE_TRIANGLE_MESH_CREATE_INFO_FB))) return XR_ERROR_VALIDATION_FAILURE;
   if (!outTriangleMesh) return XR_ERROR_VALIDATION_FAILURE;
-  auto result = host_call<PFN_xrCreateTriangleMeshFB, "xrCreateTriangleMeshFB">(session, createInfo, outTriangleMesh);
+  auto result = host_call<PFN_xrCreateTriangleMeshFB, "xrCreateTriangleMeshFB">(host_session(session), createInfo, outTriangleMesh);
   if (XR_SUCCEEDED(result)) track_handle(*outTriangleMesh, "XrTriangleMeshFB", session);
   return result;
 }
@@ -31,7 +31,7 @@ XrResult xrEnumerateReferenceSpaces(XrSession session, uint32_t spaceCapacityInp
   std::lock_guard lock(venture::hle::openxr::state().mutex);
   if (!valid_handle(session, "XrSession")) return XR_ERROR_HANDLE_INVALID;
   if (!spaceCountOutput) return XR_ERROR_VALIDATION_FAILURE;
-  auto result = host_call<PFN_xrEnumerateReferenceSpaces, "xrEnumerateReferenceSpaces">(session, spaceCapacityInput, spaceCountOutput, spaces);
+  auto result = host_call<PFN_xrEnumerateReferenceSpaces, "xrEnumerateReferenceSpaces">(host_session(session), spaceCapacityInput, spaceCountOutput, spaces);
   return result;
 }
 XrResult xrEnumerateViewConfigurations(XrInstance instance, XrSystemId systemId, uint32_t viewConfigurationTypeCapacityInput, uint32_t* viewConfigurationTypeCountOutput, XrViewConfigurationType* viewConfigurationTypes) {
@@ -59,7 +59,9 @@ XrResult xrLocateViews(XrSession session, const XrViewLocateInfo* viewLocateInfo
   if (!viewState) return XR_ERROR_VALIDATION_FAILURE;
   if (!viewState || XR_FAILED(validate_struct(viewState, XR_TYPE_VIEW_STATE))) return XR_ERROR_VALIDATION_FAILURE;
   if (!viewCountOutput) return XR_ERROR_VALIDATION_FAILURE;
-  auto result = host_call<PFN_xrLocateViews, "xrLocateViews">(session, viewLocateInfo, viewState, viewCapacityInput, viewCountOutput, views);
+  auto native = *viewLocateInfo;
+  native.space = host_space(native.space);
+  auto result = host_call<PFN_xrLocateViews, "xrLocateViews">(host_session(session), &native, viewState, viewCapacityInput, viewCountOutput, views);
   if (XR_SUCCEEDED(result) && views) sanitize_views(*viewState, std::min(viewCapacityInput, *viewCountOutput), views);
   return result;
   }());

@@ -55,7 +55,7 @@ struct Eye {
     {
       HostQueueLock queue(session().uses_shared_gpu);
       if (!queue) return XR_ERROR_RUNTIME_FAILURE;
-      result = create_host_swapchain(target, info, &handle);
+      result = create_host_swapchain(host_session(target), info, &handle);
     }
     if (XR_FAILED(result)) return result;
     std::uint32_t count{};

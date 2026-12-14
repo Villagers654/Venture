@@ -253,11 +253,11 @@ bool running(const Layer& layer) {
 XrResult create_htc(XrSession target, XrPassthroughHTC& htc, XrSpace& space) {
   // A planar HTC passthrough is the whole-view camera image FB calls reconstruction.
   XrPassthroughCreateInfoHTC create{XR_TYPE_PASSTHROUGH_CREATE_INFO_HTC, nullptr, XR_PASSTHROUGH_FORM_PLANAR_HTC};
-  auto result = host_call<PFN_xrCreatePassthroughHTC, "xrCreatePassthroughHTC">(target, &create, &htc);
+  auto result = host_call<PFN_xrCreatePassthroughHTC, "xrCreatePassthroughHTC">(host_session(target), &create, &htc);
   if (XR_FAILED(result)) { htc = XR_NULL_HANDLE; return result; }
   XrReferenceSpaceCreateInfo view{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_VIEW,
                                   {{0, 0, 0, 1}, {0, 0, 0}}};
-  result = ::xrCreateReferenceSpace(target, &view, &space);
+  result = ::xrCreateReferenceSpace(host_session(target), &view, &space);
   if (XR_FAILED(result)) {
     host_call<PFN_xrDestroyPassthroughHTC, "xrDestroyPassthroughHTC">(htc);
     htc = XR_NULL_HANDLE;
@@ -281,7 +281,7 @@ XrResult start_backend(XrSession target, const XrPassthroughCreateInfoFB* info, 
     switch (chosen) {
     case PassthroughBackend::none: return XR_ERROR_FEATURE_UNSUPPORTED;
     case PassthroughBackend::native: {
-      const auto result = host_call<PFN_xrCreatePassthroughFB, "xrCreatePassthroughFB">(target, info, out);
+      const auto result = host_call<PFN_xrCreatePassthroughFB, "xrCreatePassthroughFB">(host_session(target), info, out);
       if (XR_SUCCEEDED(result) || guest_error(result)) return result;
       fail(chosen, "xrCreatePassthroughFB failed (" + std::to_string(int(result)) + ")");
       continue;
@@ -626,7 +626,7 @@ XrResult xrCreatePassthroughFB(XrSession target, const XrPassthroughCreateInfoFB
     if (is_local(chosen) && !plain) return XR_ERROR_FEATURE_UNSUPPORTED;
     result = start_backend(target, info, out, chosen);
   } else if (chosen == PassthroughBackend::native) {
-    result = host_call<PFN_xrCreatePassthroughFB, "xrCreatePassthroughFB">(target, info, out);
+    result = host_call<PFN_xrCreatePassthroughFB, "xrCreatePassthroughFB">(host_session(target), info, out);
   } else if (chosen == PassthroughBackend::none) {
     result = XR_ERROR_FEATURE_UNSUPPORTED;
   }
@@ -706,7 +706,7 @@ XrResult xrCreatePassthroughLayerFB(XrSession target, const XrPassthroughLayerCr
   if (layers.size() >= 64) return XR_ERROR_LIMIT_REACHED;
   auto record = std::make_unique<Layer>(target, info->passthrough,
       bool(info->flags & XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB));
-  auto result = native() ? host_call<PFN_xrCreatePassthroughLayerFB, "xrCreatePassthroughLayerFB">(target, info, out) : XR_SUCCESS;
+  auto result = native() ? host_call<PFN_xrCreatePassthroughLayerFB, "xrCreatePassthroughLayerFB">(host_session(target), info, out) : XR_SUCCESS;
   if (backend() == PassthroughBackend::htc) {
     XrResult created = XR_SUCCESS;
     if (spare_htc.htc && spare_htc.session == target) {
@@ -845,7 +845,9 @@ XrResult xrCreateGeometryInstanceFB(XrSession target, const XrGeometryInstanceCr
   if (XR_FAILED(validate_struct(info, XR_TYPE_GEOMETRY_INSTANCE_CREATE_INFO_FB))) return XR_ERROR_VALIDATION_FAILURE;
   if (!valid_layer(info->layer) || !belongs(info->layer, target) || !belongs(info->mesh, target) ||
       !belongs(info->baseSpace, target)) return XR_ERROR_HANDLE_INVALID;
-  const auto result = host_call<PFN_xrCreateGeometryInstanceFB, "xrCreateGeometryInstanceFB">(target, info, out);
+  auto copy = *info;
+  copy.baseSpace = host_space(copy.baseSpace);
+  const auto result = host_call<PFN_xrCreateGeometryInstanceFB, "xrCreateGeometryInstanceFB">(host_session(target), &copy, out);
   if (XR_SUCCEEDED(result)) { geometries[*out] = {target, info->layer}; track_handle(*out, "XrGeometryInstanceFB", target); }
   return result;
 }
@@ -864,7 +866,9 @@ XrResult xrGeometryInstanceSetTransformFB(XrGeometryInstanceFB handle, const XrG
   if (!valid_handle(handle, "XrGeometryInstanceFB") || !geometries.contains(handle)) return XR_ERROR_HANDLE_INVALID;
   if (XR_FAILED(validate_struct(info, XR_TYPE_GEOMETRY_INSTANCE_TRANSFORM_FB))) return XR_ERROR_VALIDATION_FAILURE;
   if (!belongs(info->baseSpace, geometries.at(handle).session)) return XR_ERROR_HANDLE_INVALID;
-  return host_call<PFN_xrGeometryInstanceSetTransformFB, "xrGeometryInstanceSetTransformFB">(handle, info);
+  auto copy = *info;
+  copy.baseSpace = host_space(copy.baseSpace);
+  return host_call<PFN_xrGeometryInstanceSetTransformFB, "xrGeometryInstanceSetTransformFB">(handle, &copy);
 }
 } // namespace guest
 } // namespace venture::hle::openxr

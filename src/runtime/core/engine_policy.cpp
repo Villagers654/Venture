@@ -8,6 +8,7 @@
 #include "core/process.h"
 #include "core/os_quit.h"
 #include "core/thread.h"
+#include "core/wait.h"
 #include "cpu/cpu.h"
 #include "platform/memory.h"
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -99,14 +101,14 @@ bool pc_relative(std::uint32_t w) {
 // executes the displaced instruction and jumps back past it. The relay may sit
 // anywhere: IL2CPP's neighbourhood is often reserved well beyond branch range.
 struct EntryHook {
-  hle::FunctionId id;
+  std::optional<hle::FunctionId> id; // absent for the conditional shouldQuit return
   GuestAddr relay;
 };
 std::mutex hooks_mutex;
 std::map<GuestAddr, EntryHook> hooks;
 
 // Null on success, else why the entry cannot be hooked.
-const char* hook_entry(GuestAddr entry, hle::FunctionId id) {
+const char* hook_entry(GuestAddr entry, std::optional<hle::FunctionId> id) {
   auto& space = AddressSpace::get();
   MemoryRegion text;
   std::uint32_t first = 0;
@@ -138,6 +140,12 @@ const char* hook_entry(GuestAddr entry, hle::FunctionId id) {
   return nullptr;
 }
 
+// OVRManager.Update treats OVRPlugin.shouldQuit as an application quit,
+// even while Unity is restarting OpenXR after a lost display. Resolve the
+// getter here, but only install the hook if that loss actually happens.
+std::atomic<GuestAddr> should_quit_entry{};
+std::atomic<std::int64_t> restart_until{};
+
 void install_unity_oculus(GuestThread& thread) {
   Il2Cpp api(thread);
   if (!api.library) return;  // Not an IL2CPP title.
@@ -158,6 +166,13 @@ void install_unity_oculus(GuestThread& thread) {
     return;
   }
   log::info("engine", "Unity Oculus SDK: OVRManager.SetSpaceWarp follows the session's space warp state");
+
+  if (auto getter = api.method("", "OVRPlugin", "get_shouldQuit", 0)) {
+    auto type = api.call("il2cpp_type_get_name", {api.call("il2cpp_method_get_return_type", {getter})});
+    const auto result = api.text(type);
+    api.call("il2cpp_free", {type});
+    if (result == "System.Boolean") should_quit_entry = api.pointer(getter);
+  }
 }
 
 struct CryEnginePacing {
@@ -287,6 +302,21 @@ void install_cryengine() {
 
 }  // namespace
 
+bool begin_unity_xr_restart() {
+  const auto entry = should_quit_entry.load();
+  if (!entry) return false;
+  static const char* error = hook_entry(entry, std::nullopt);
+  if (error) {
+    log::warn("engine", "OVRPlugin.shouldQuit cannot be deferred ({})", error);
+    return false;
+  }
+  // Bound the deferral even if the new provider never reaches FOCUSED.
+  restart_until = monotonic_ns() + 10'000'000'000;
+  log::info("engine", "Deferring OVRPlugin.shouldQuit during Unity OpenXR restart");
+  return true;
+}
+void end_unity_xr_restart() { restart_until = 0; }
+
 bool entry_hook(GuestThread& thread) {
   auto& cpu = thread.cpu();
   const GuestAddr entry = cpu.pc() - 4;  // an SVC exit leaves PC on the next instruction
@@ -297,7 +327,13 @@ bool entry_hook(GuestThread& thread) {
     if (it == hooks.end()) return false;
     hook = it->second;
   }
-  hle::dispatch(thread, hook.id);
+  if (hook.id) {
+    hle::dispatch(thread, *hook.id);
+  } else if (const auto until = restart_until.load(); until && monotonic_ns() < until) {
+    cpu.set_x(0, 0);
+    cpu.set_pc(cpu.lr());
+    return true;
+  }
   cpu.set_pc(hook.relay);
   return true;
 }

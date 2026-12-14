@@ -39,6 +39,9 @@ bool render(void *lib, const game::Mode &mode) {
   auto *mobile = EnterVrMode(&mode);
   CHECK(mobile);
   LOG("entered VR on %s", glGetString(GL_RENDERER));
+  GLint minor = 0;
+  glGetIntegerv(GL_MINOR_VERSION, &minor);
+  const bool independent_slots = minor >= 2;
   TextureSwapChain *chains[2];
   int lengths[2];
   game::Projection layer{};
@@ -50,6 +53,7 @@ bool render(void *lib, const game::Mode &mode) {
     CHECK(chains[i]);
     lengths[i] = GetTextureSwapChainLength(chains[i]);
     CHECK(lengths[i] > 0);
+    if (independent_slots) CHECK(lengths[i] == 3);
     auto &eye = layer.textures[i];
     eye.chain = reinterpret_cast<decltype(eye.chain)>(chains[i]);
     eye.rect = {0, 0, 1, 1};
@@ -76,12 +80,20 @@ bool render(void *lib, const game::Mode &mode) {
     layer.head = tracking.head;
     if (frame > warmup && (tracking.status & 3) == 3) ++tracked;
     for (int i = 0; i < 2; ++i) {
-      int slot = layer.textures[i].index = (frame - 1) % lengths[i];
+      // Opposite slot orders during warmup. Submitting one eye image must
+      // never overwrite another slot even if the runtime acquired that index.
+      const bool probe = independent_slots && frame <= warmup;
+      int slot = layer.textures[i].index = (frame - 1) * (probe && i ? 2 : 1) % lengths[i];
       GLuint id = GetTextureSwapChainHandle(chains[i], slot);
       CHECK(id);
       glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0);
       CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-      glClearColor(0.04f, 0.12f, 0.18f, 1);
+      if (probe && frame > 3) {
+        GLubyte pixel[4]{};
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        CHECK(std::abs(int(pixel[0]) - (slot + 1) * 10) <= 1);
+      }
+      glClearColor(probe ? float((slot + 1) * 10) / 255.f : 0.04f, 0.12f, 0.18f, 1);
       glClear(GL_COLOR_BUFFER_BIT);
     }
     glFlush();

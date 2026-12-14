@@ -15,7 +15,7 @@
 
 namespace venture::hle::openxr {
 XrResult refresh_rate(XrSession handle, float *out) {
-  return venture::xr::display_refresh_rate(handle, out);
+  return venture::xr::display_refresh_rate(host_session(handle), out);
 }
 namespace guest {
 namespace {
@@ -219,7 +219,7 @@ XrResult xrEnumerateColorSpacesFB(XrSession handle, std::uint32_t capacity, std:
   };
   if (host_xr().enabled_extensions.contains("XR_FB_color_space")) {
     auto result = host_call<PFN_xrEnumerateColorSpacesFB, "xrEnumerateColorSpacesFB">(
-        handle, capacity, count, out);
+        host_session(handle), capacity, count, out);
     if (XR_SUCCEEDED(result) || result == XR_ERROR_SIZE_INSUFFICIENT)
       report();
     return result;
@@ -238,7 +238,7 @@ XrResult xrSetColorSpaceFB(XrSession handle, XrColorSpaceFB color) {
   if (!enabled("XR_FB_color_space"))
     return XR_ERROR_FUNCTION_UNSUPPORTED;
   if (host_xr().enabled_extensions.contains("XR_FB_color_space")) {
-    auto result = host_call<PFN_xrSetColorSpaceFB, "xrSetColorSpaceFB">(handle, color);
+    auto result = host_call<PFN_xrSetColorSpaceFB, "xrSetColorSpaceFB">(host_session(handle), color);
     if (XR_SUCCEEDED(result)) {
       if (!state().color_space_set_logged || state().color_space != color)
         log::info("xr", "xrSetColorSpaceFB color={} source=host", int(color));
@@ -322,7 +322,7 @@ XrResult xrPerfSettingsSetPerformanceLevelEXT(XrSession session, XrPerfSettingsD
   if (!venture::xr::valid_performance_hint(domain, level)) return XR_ERROR_VALIDATION_FAILURE;
   if (!host_xr().enabled_extensions.contains("XR_EXT_performance_settings"))
     return XR_SUCCESS;
-  return host_call<PFN_xrPerfSettingsSetPerformanceLevelEXT, "xrPerfSettingsSetPerformanceLevelEXT">(session, domain, level);
+  return host_call<PFN_xrPerfSettingsSetPerformanceLevelEXT, "xrPerfSettingsSetPerformanceLevelEXT">(host_session(session), domain, level);
 }
 // XR_META_performance_metrics goes to a host that has it. Quest's runtime
 // always does, so without one Venture answers: the counters Quest names, the
@@ -357,7 +357,7 @@ XrResult xrSetPerformanceMetricsStateMETA(XrSession session, const XrPerformance
   if (!metrics || XR_FAILED(validate_struct(metrics, XR_TYPE_PERFORMANCE_METRICS_STATE_META)))
     return XR_ERROR_VALIDATION_FAILURE;
   if (host_performance_metrics())
-    return host_call<PFN_xrSetPerformanceMetricsStateMETA, "xrSetPerformanceMetricsStateMETA">(session, metrics);
+    return host_call<PFN_xrSetPerformanceMetricsStateMETA, "xrSetPerformanceMetricsStateMETA">(host_session(session), metrics);
   state().performance_metrics[session] = metrics->enabled == XR_TRUE;
   return XR_SUCCESS;
 }
@@ -368,7 +368,7 @@ XrResult xrGetPerformanceMetricsStateMETA(XrSession session, XrPerformanceMetric
   if (!metrics || XR_FAILED(validate_struct(metrics, XR_TYPE_PERFORMANCE_METRICS_STATE_META)))
     return XR_ERROR_VALIDATION_FAILURE;
   if (host_performance_metrics())
-    return host_call<PFN_xrGetPerformanceMetricsStateMETA, "xrGetPerformanceMetricsStateMETA">(session, metrics);
+    return host_call<PFN_xrGetPerformanceMetricsStateMETA, "xrGetPerformanceMetricsStateMETA">(host_session(session), metrics);
   auto it = state().performance_metrics.find(session);
   metrics->enabled = it != state().performance_metrics.end() && it->second ? XR_TRUE : XR_FALSE;
   return XR_SUCCESS;
@@ -380,7 +380,7 @@ XrResult xrQueryPerformanceMetricsCounterMETA(XrSession session, XrPath path, Xr
   if (!counter || XR_FAILED(validate_struct(counter, XR_TYPE_PERFORMANCE_METRICS_COUNTER_META)))
     return XR_ERROR_VALIDATION_FAILURE;
   if (host_performance_metrics())
-    return host_call<PFN_xrQueryPerformanceMetricsCounterMETA, "xrQueryPerformanceMetricsCounterMETA">(session, path, counter);
+    return host_call<PFN_xrQueryPerformanceMetricsCounterMETA, "xrQueryPerformanceMetricsCounterMETA">(host_session(session), path, counter);
   auto it = state().performance_metrics.find(session);
   if (it == state().performance_metrics.end() || !it->second) return XR_ERROR_VALIDATION_FAILURE;
   bool known = false;

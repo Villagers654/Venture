@@ -115,6 +115,18 @@ struct Session {
     std::int64_t latency_ns = 0;      // host display time - host wait return
     std::int64_t host_period_ns = 0;  // the host's own period
   } cap;
+  // A wait made during submission has no rendering left to separate the
+  // runtime's wake-up from the compositor receiving the image (#223).
+  enum class WaitPhase { before_render, after_render };
+  struct SubmitPacing {
+    bool enabled = true;
+    std::uint64_t holds = 0;
+    static constexpr std::int64_t blocking_ns = 1'000'000;
+    static constexpr std::int64_t hold_ns(std::int64_t waited, std::int64_t period, std::int64_t margin) {
+      // Leave at least half a refresh for image handoff and composition.
+      return waited > blocking_ns && period > 0 && margin >= period ? period / 2 : 0;
+    }
+  } submit_pacing;
   bool host_rate_recorded = false;  // host-display.json has this session's rate
   // After a host xrBeginSession: switches a host with XR_FB_display_refresh_rate
   // to the frame rate setting when it lists it, or sets up the cap otherwise.
@@ -150,7 +162,7 @@ struct Session {
   // Whether the game sees `event`: a host EXITING only after the game's own
   // exit request. Records host_ended.
   bool deliver_host_event(const XrEventDataBuffer&);
-  XrResult wait(const XrFrameWaitInfo *, XrFrameState *);
+  XrResult wait(const XrFrameWaitInfo *, XrFrameState *, WaitPhase = WaitPhase::before_render);
   XrResult begin(const XrFrameBeginInfo *);
   // `owned` keeps everything `info` points to alive after the call returns; with
   // it, a led session may submit asynchronously (FrameLead::async). With a

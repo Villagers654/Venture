@@ -299,25 +299,29 @@ AVBufferRef* device_reference(Library& library) {
   return state.device ? a.av_buffer_ref(state.device) : nullptr;
 }
 
-bool fits_avc(AVBufferRef* device, int width, int height) {
+bool supports_avc_extent(AVBufferRef* device, int width, int height) {
   auto* hw = vulkan_context(device);
   auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
       hw->get_proc_addr(hw->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
   if (!query) return false;
-  VkVideoDecodeH264ProfileInfoKHR avc{VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR};
-  avc.stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_HIGH;
-  avc.pictureLayout = VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR;
-  VkVideoProfileInfoKHR profile{VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &avc};
-  profile.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
-  profile.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
-  profile.lumaBitDepth = profile.chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
-  VkVideoDecodeH264CapabilitiesKHR limits{VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR};
-  VkVideoDecodeCapabilitiesKHR decode{VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &limits};
-  VkVideoCapabilitiesKHR caps{VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &decode};
-  if (query(hw->phys_dev, &profile, &caps) != VK_SUCCESS) return false;
-  if (unsigned(width) <= caps.maxCodedExtent.width && unsigned(height) <= caps.maxCodedExtent.height) return true;
-  log::info("media", "AVC {}x{} exceeds Vulkan decode limit {}x{}", width, height,
-            caps.maxCodedExtent.width, caps.maxCodedExtent.height);
+  // The container may not expose the SPS yet. Keep Vulkan if any of the
+  // progressive 8-bit 4:2:0 profiles can accommodate the picture.
+  for (auto id : {STD_VIDEO_H264_PROFILE_IDC_HIGH, STD_VIDEO_H264_PROFILE_IDC_MAIN,
+                  STD_VIDEO_H264_PROFILE_IDC_BASELINE}) {
+    VkVideoDecodeH264ProfileInfoKHR avc{VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR};
+    avc.stdProfileIdc = id;
+    avc.pictureLayout = VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR;
+    VkVideoProfileInfoKHR profile{VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &avc};
+    profile.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+    profile.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
+    profile.lumaBitDepth = profile.chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+    VkVideoDecodeH264CapabilitiesKHR h264{VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR};
+    VkVideoDecodeCapabilitiesKHR decode{VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &h264};
+    VkVideoCapabilitiesKHR caps{VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &decode};
+    if (query(hw->phys_dev, &profile, &caps) == VK_SUCCESS &&
+        caps.maxCodedExtent.width >= unsigned(width) && caps.maxCodedExtent.height >= unsigned(height))
+      return true;
+  }
   return false;
 }
 

@@ -1043,28 +1043,30 @@ XrResult create_action_space(XrSession session, const XrActionSpaceCreateInfo* i
   const int only = hand_of(info->subactionPath);
   ci.subactionPath = only >= 0 ? L.hands[std::size_t(only)] : XR_NULL_PATH;
   // Bound to nothing until the game's bindings give it an input: never located, as on a Quest.
-  if (auto result = ::xrCreateActionSpace(session, &ci, out); XR_FAILED(result)) return result;
+  if (auto result = ::xrCreateActionSpace(host_session(session), &ci, out); XR_FAILED(result)) return result;
+  *out = guest_space(*out);
+  state().reconnect.actions[*out] = ci;
   L.spaces[*out] = {session, info->action, info->subactionPath, info->poseInActionSpace, {}, {}};
   return XR_SUCCESS;
 }
 XrSpace located_space(XrSpace space) {
   auto& L = layer();
   const auto it = L.spaces.find(space);
-  if (it == L.spaces.end()) return space;
+  if (it == L.spaces.end()) return host_space(space);
   auto& entry = it->second;
   // Not active since the last sync (its set not synced, nothing bound): not located.
   const auto action = L.actions.find(entry.action);
-  if (action == L.actions.end()) return space;
+  if (action == L.actions.end()) return host_space(space);
   const auto qi = action->second->value_index(entry.subaction);
   if (qi >= action->second->values.size() || !action->second->values[qi].active)
-    return space;  // its own host space is never located
+    return host_space(space);  // its own host space is never located
   auto make = [&](XrAction host, XrPath subaction, XrSpace& out, int hand = -1, bool grip = false) {
     if (out) return out;
     const XrPosef pose =
         hand >= 0 ? venture::xr::offset_pose(name_of(L.profiles[std::size_t(hand)]), hand, entry.pose, grip)
                   : entry.pose;
     XrActionSpaceCreateInfo ci{XR_TYPE_ACTION_SPACE_CREATE_INFO, nullptr, host, subaction, pose};
-    if (XR_FAILED(::xrCreateActionSpace(entry.session, &ci, &out))) out = {};
+    if (XR_FAILED(::xrCreateActionSpace(host_session(entry.session), &ci, &out))) out = {};
     return out;
   };
   const int only = hand_of(entry.subaction);
@@ -1083,7 +1085,7 @@ XrSpace located_space(XrSpace space) {
   }
   if (action->second->host)
     if (auto found = make(action->second->host, entry.subaction, entry.own)) return found;
-  return space;
+  return host_space(space);
 }
 void destroy_space(XrSpace space) {
   auto& L = layer();
@@ -1101,6 +1103,18 @@ bool controller_held(int hand) {
   if (!path) return false;
   const std::string name(name_of(path));
   return !name.empty() && name.find("hand_interaction") == std::string::npos;
+}
+void invalidate_session_spaces() {
+  auto& L = layer();
+  for (auto& [_, entry] : L.spaces) {
+    entry.fixed.clear();
+    entry.own = {};
+  }
+  L.keyboard_aim = {};
+  for (auto& [_, action] : L.actions) action->reset_values();
+  L.inputs = {};
+  L.profiles = {};
+  L.profiles_stale = true;
 }
 void reset_session(XrSession session) {
   auto& L = layer();
@@ -1180,6 +1194,7 @@ XrResult xrDestroyActionSet(XrActionSet handle) {
     for (const auto action : std::vector<XrAction>(it->second->actions)) forget_action(action);
     if (it->second->host) {
       venture::xr::forget_menu_action_set(it->second->host);
+      std::erase(state().reconnect.sets, it->second->host);
       ::xrDestroyActionSet(it->second->host);
     }
     L.sets.erase(it);
@@ -1341,10 +1356,11 @@ XrResult xrAttachSessionActionSets(XrSession session, const XrSessionActionSetsA
     if (const auto host = L.sets.at(info->actionSets[i])->host) sets.push_back(host);
   XrSessionActionSetsAttachInfo copy{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr,
                                      static_cast<std::uint32_t>(sets.size()), sets.data()};
-  const auto result = venture::xr::attach_with_menu_chord(session, &copy);
+  const auto result = venture::xr::attach_with_menu_chord(host_session(session), &copy);
   if (XR_FAILED(result)) return result;
-  venture::xr::clear_haptic_bindings(session);
+  venture::xr::clear_haptic_bindings(host_session(session));
   for (std::uint32_t i = 0; i < info->countActionSets; ++i) state().attached_sets[session].insert(key(info->actionSets[i]));
+  state().reconnect.sets = sets;
   L.ever_attached = true;
   L.session = session;
   for (auto& [_, action] : L.actions) action->reset_values();
@@ -1432,6 +1448,7 @@ XrResult xrSyncActions(XrSession session, const XrActionsSyncInfo* info) {
       host_priorities.actionSetPriorities = overrides.data();
       copy.next = &host_priorities;
     }
+    session = host_session(session);
     const auto result = host_sets.empty() ? XR_SUCCESS : venture::xr::sync_with_menu_chord(session, &copy);
     if (XR_FAILED(result)) return result;
     if (result != XR_SUCCESS) active.clear();  // not focused: every action inactive
@@ -1533,9 +1550,9 @@ XrResult xrEnumerateBoundSourcesForAction(XrSession handle, const XrBoundSources
   if (action->second->host) {
     XrBoundSourcesForActionEnumerateInfo host_info{XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO, nullptr, action->second->host};
     std::uint32_t size = 0;
-    if (XR_SUCCEEDED(::xrEnumerateBoundSourcesForAction(handle, &host_info, 0, &size, nullptr)) && size) {
+    if (XR_SUCCEEDED(::xrEnumerateBoundSourcesForAction(host_session(handle), &host_info, 0, &size, nullptr)) && size) {
       std::vector<XrPath> own(size);
-      if (XR_SUCCEEDED(::xrEnumerateBoundSourcesForAction(handle, &host_info, size, &size, own.data())))
+      if (XR_SUCCEEDED(::xrEnumerateBoundSourcesForAction(host_session(handle), &host_info, size, &size, own.data())))
         for (std::uint32_t i = 0; i < size && i < own.size(); ++i)
           if (std::ranges::find(sources, own[i]) == sources.end()) sources.push_back(own[i]);
     }
@@ -1549,7 +1566,7 @@ XrResult xrGetCurrentInteractionProfile(XrSession handle, XrPath path, XrInterac
   std::lock_guard lock(state().mutex);
   if (!valid_handle(handle, "XrSession")) return XR_ERROR_HANDLE_INVALID;
   if (XR_FAILED(validate_struct(out, XR_TYPE_INTERACTION_PROFILE_STATE))) return XR_ERROR_VALIDATION_FAILURE;
-  const auto result = ::xrGetCurrentInteractionProfile(handle, path, out);
+  const auto result = ::xrGetCurrentInteractionProfile(host_session(handle), path, out);
   if (XR_SUCCEEDED(result) && out->interactionProfile) {
     build_plans();
     const auto& plans = layer().plans;

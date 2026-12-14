@@ -118,6 +118,12 @@ std::uint32_t destroys_during_end = 0;
 bool restart_pending = false; // Runtime-initiated stop that returns to READY.
 bool exit_pending = false;
 bool session_lost = false;
+// Optional real-game check. Trigger two Link-style resume failures per
+// process, then end the run only after the new session presents stereo.
+enum class ReconnectStep { initial, restarting, lost, replaced, done };
+ReconnectStep reconnect_step{};
+unsigned reconnect_projections{}, recovered_sessions{};
+XrTime reconnect_ready{};
 XrTime begun_time = 0;
 XrTime predicted = 0;
 std::map<std::string, XrPath> paths;
@@ -216,6 +222,8 @@ TerminalCapture terminal_capture;
 bool window_start_captured = false;
 std::vector<std::string> gate_log, watch_log;
 ViewConfiguration view_configuration_state;
+// Number of display periods from the mock's scheduled wake-up to display.
+int prediction_periods = 1;
 using SwapchainGeometry = std::tuple<std::uint32_t, std::uint32_t, std::int64_t, std::uint32_t, std::size_t, std::uint32_t, std::uint32_t, std::int32_t, std::int32_t, bool>;
 std::set<SwapchainGeometry> recorded_swapchains;
 std::map<std::uint32_t, std::array<float, 8>> recorded_views; // last projection fov per layer
@@ -1256,6 +1264,10 @@ XrResult m_xrCreateInstance(const XrInstanceCreateInfo *info, XrInstance *out) {
         env("VENTURE_MOCK_VIEW_WIDTH"), env("VENTURE_MOCK_VIEW_HEIGHT"), env("VENTURE_MOCK_REFRESH_HZ"));
     if (!env("VENTURE_MOCK_PROFILE").empty() || !env("VENTURE_MOCK_REFRESH_HZ").empty())
       script.display_period = view_configuration_state.period_ns;
+    const auto periods = env("VENTURE_MOCK_PREDICTION_PERIODS");
+    if (!periods.empty() && periods != "1" && periods != "2")
+      throw std::invalid_argument("VENTURE_MOCK_PREDICTION_PERIODS must be 1 or 2");
+    prediction_periods = periods == "2" ? 2 : 1;
     recorded_swapchains.clear();
     recorded_views.clear();
     timeline = {};
@@ -1560,6 +1572,7 @@ XrResult m_xrCreateSession(XrInstance, const XrSessionCreateInfo *info, XrSessio
   // an earlier session's lead must not carry into the next one.
   predicted = 0;
   session = token<XrSession>();
+  if (reconnect_step == ReconnectStep::lost) reconnect_step = ReconnectStep::replaced;
 #ifdef __ANDROID__
   stereo_frames = 0;
 #endif
@@ -1642,6 +1655,10 @@ XrResult m_xrBeginSession(XrSession s, const XrSessionBeginInfo *) {
   session_waits = 0;
   session_ends = 0;
   events = {XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED};
+  if (reconnect_step == ReconnectStep::restarting) {
+    events = {XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_LOSS_PENDING};
+    reconnect_step = ReconnectStep::lost;
+  }
   return XR_SUCCESS;
 }
 XrResult m_xrRequestExitSession(XrSession target) {
@@ -1669,6 +1686,8 @@ XrResult m_xrEndSession(XrSession target) {
     events.push_back(XR_SESSION_STATE_EXITING);
   } else if (restart_pending) {
     restart_pending = false;
+    if (reconnect_step == ReconnectStep::restarting)
+      reconnect_ready = venture::xr::native_now_ns() + (recovered_sessions ? 3'000'000'000 : 22'000'000'000);
     events.push_back(XR_SESSION_STATE_IDLE);
     events.push_back(XR_SESSION_STATE_READY);
   }
@@ -1687,6 +1706,8 @@ XrResult m_xrPollEvent(XrInstance, XrEventDataBuffer *out) {
   }
   if (events.empty())
     return XR_EVENT_UNAVAILABLE;
+  if (reconnect_step == ReconnectStep::restarting && events.front() == XR_SESSION_STATE_READY &&
+      venture::xr::native_now_ns() < reconnect_ready) return XR_EVENT_UNAVAILABLE;
   // Some compositors synchronize only after the first completed frame, even
   // when that frame has no layers. Model that startup contract on request.
   if (venture::environment::getenv("VENTURE_MOCK_REQUIRE_INITIAL_END_FRAME") &&
@@ -1718,6 +1739,10 @@ XrResult m_xrPollEvent(XrInstance, XrEventDataBuffer *out) {
   events.pop_front();
   event.time = venture::xr::native_now_ns();
   session_state = event.state;
+  if (session_state == XR_SESSION_STATE_LOSS_PENDING && reconnect_step == ReconnectStep::lost) {
+    session_lost = true;
+    frame_changed.notify_all();
+  }
 #ifdef __ANDROID__
   __android_log_print(ANDROID_LOG_INFO, "VentureQuestLayer", "Test session state=%d", int(session_state));
 #endif
@@ -1881,8 +1906,9 @@ XrResult m_xrWaitFrame(XrSession, const XrFrameWaitInfo *, XrFrameState *out) {
   // Unpaced frames come faster than the display period: predict from now, or the
   // lead would build up and be slept off in one wait when pacing resumes.
   const auto wait_now = venture::xr::native_now_ns();
-  predicted = unpaced(wait_now) ? wait_now + script.display_period
-                                : std::max(predicted + script.display_period, wait_now + script.display_period);
+  const auto lead = script.display_period * prediction_periods;
+  predicted = unpaced(wait_now) ? wait_now + lead
+                                : std::max(predicted + script.display_period, wait_now + lead);
   out->predictedDisplayTime = predicted;
   out->predictedDisplayPeriod = script.display_period;
   // Session-event delivery and the compositor's render request are independent.
@@ -1901,7 +1927,7 @@ XrResult m_xrWaitFrame(XrSession, const XrFrameWaitInfo *, XrFrameState *out) {
 #endif
       paced && std::strcmp(paced, "0") != 0 && !unpaced(venture::xr::native_now_ns())) {
     const auto start = venture::xr::native_now_ns();
-    const auto delay = predicted - script.display_period - start;
+    const auto delay = predicted - lead - start;
     lock.unlock();
     if (delay > 0) {
       std::this_thread::sleep_for(std::chrono::nanoseconds(delay));
@@ -2119,6 +2145,24 @@ XrResult m_xrEndFrame(XrSession, const XrFrameEndInfo *info) {
   ++stats.ends;
   last_display_time = info->displayTime;
   ++session_ends;
+  static const bool reconnect = venture::environment::getenv("VENTURE_MOCK_RECONNECT") != nullptr;
+  if (reconnect && session_state == XR_SESSION_STATE_FOCUSED && last_projection_fov.size() == 2 &&
+      ++reconnect_projections == (reconnect_step == ReconnectStep::initial ? 1800u : 300u)) {
+    reconnect_projections = 0;
+    if (reconnect_step == ReconnectStep::replaced) {
+      std::cerr << "[mock-xr] 300 stereo frames after reconnect " << ++recovered_sessions << '\n';
+      if (recovered_sessions == 2) {
+        reconnect_step = ReconnectStep::done;
+        exit_pending = true;
+        events.push_back(XR_SESSION_STATE_STOPPING);
+      }
+    }
+    if (reconnect_step == ReconnectStep::initial || reconnect_step == ReconnectStep::replaced) {
+      reconnect_step = ReconnectStep::restarting;
+      restart_pending = true;
+      events = {XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_STOPPING};
+    }
+  }
 #ifdef __ANDROID__
   if (!last_projection_fov.empty() && (++stereo_frames == 1 || stereo_frames % 100 == 0))
     __android_log_print(ANDROID_LOG_INFO, "VentureQuestLayer", "Venture fixed pose stereo=%u", stereo_frames);
@@ -3215,6 +3259,9 @@ extern "C" VENTURE_MOCK_EXPORT void ventureMockXrFaultNextDestroySession() {
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrLoseSession() {
   std::lock_guard lock(mock::mutex);
   mock::session_lost = true;
+  // A lost display cannot become visible or focused on this session.
+  std::erase(mock::events, XR_SESSION_STATE_VISIBLE);
+  std::erase(mock::events, XR_SESSION_STATE_FOCUSED);
   mock::events.push_back(XR_SESSION_STATE_LOSS_PENDING);
   mock::frame_changed.notify_all();
 }
