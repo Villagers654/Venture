@@ -301,6 +301,12 @@ AVBufferRef* device_reference(Library& library) {
 
 bool supports_avc_extent(AVBufferRef* device, int width, int height) {
   auto* hw = vulkan_context(device);
+  // The loader can return a dispatch function even for a device with no
+  // video support. Only query profiles FFmpeg can use on this device.
+  bool avc = false;
+  for (int i = 0; i < hw->nb_enabled_dev_extensions; ++i)
+    avc |= std::string_view(hw->enabled_dev_extensions[i]) == VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME;
+  if (!avc) return false;
   auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
       hw->get_proc_addr(hw->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
   if (!query) return false;

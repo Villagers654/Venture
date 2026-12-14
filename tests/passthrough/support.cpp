@@ -17,6 +17,7 @@
 #endif
 #include "hle/vulkan/timing.h"
 #include "core/process.h"
+#include "core/engine_policy.h"
 #include "common/log.h"
 #include "android/framework_bridge.h"
 #include "java/jvm.h"
@@ -59,6 +60,11 @@ void write(Level, std::string_view, std::string_view message) { std::fprintf(std
 }
 namespace java { JavaVM_* host_vm() { return nullptr; } }
 #ifdef VENTURE_PASSTHROUGH_REAL_SESSION
+// The scripted host has no Unity player to restart after a display loss.
+namespace engine_policy {
+bool begin_unity_xr_restart() { return false; }
+void end_unity_xr_restart() {}
+}
 // Foveated rendering (gfx/foveation_vulkan.h, xr/eye_gaze.h) stays off in the
 // fixture, which links no GPU library: VENTURE_FOVEATION is not in effect.
 namespace gfx::foveation {
