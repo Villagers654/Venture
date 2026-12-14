@@ -61,6 +61,13 @@
         android:resizeableActivity="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
+        <!-- Android XR's OpenXR runtime is a public system library that the
+             linker opens in an app only when the app declares it; without it the
+             headset check's loader finds the runtime file and cannot load it
+             (https://developer.android.com/develop/xr/openxr/get-started).
+             Other headsets have no such library, so it is not required. -->
+        <uses-native-library android:name="libopenxr.google.so" android:required="false" />
+
         <!-- Every configuration change, assetsPaths included, reaches the activity
              (onConfigurationChanged) instead of recreating it. SDL cannot recreate
              its activity: the old one's onDestroy quits the launcher's main and the

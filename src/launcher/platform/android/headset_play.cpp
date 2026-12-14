@@ -207,6 +207,8 @@ Probe probe() {
     host.vrapi = true;
     dlclose(vrapi);
   }
+  // What the loader Venture supplies finds for the device's preferred ABI.
+  if (!host.abis.empty()) host.xr_system_library = nh::system_runtime_library(host.abis.front());
   if (g_runtime_file.empty())
     probe_xr(host, facts.runtime);
   else

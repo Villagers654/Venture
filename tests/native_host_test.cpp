@@ -426,6 +426,9 @@ TEST_CASE("the headset check reports the host, its 32-bit support and each game'
   CHECK(text.find("ARM32 games: run natively") != std::string::npos);
   CHECK(text.find("OpenXR: Runtime 1.2.3, accepts version 1.0") != std::string::npos);
   CHECK(text.find("Runtime broker (system, armeabi-v7a): com.vendor.xr /lib/arm/libxr.so\n") != std::string::npos);
+  CHECK(text.find("System runtime manifest") == std::string::npos);
+  host.xr_system_library = "libxr.so";
+  CHECK(check::describe_host(host, facts).find("System runtime manifest: libxr.so\n") != std::string::npos);
   CHECK(text.find("XR_FB_display_refresh_rate v1") != std::string::npos);
   const auto bare = check::describe_host(other_host(), {});
   CHECK(bare.find("ARM32 games: cannot run here") != std::string::npos);
@@ -1134,4 +1137,60 @@ TEST_CASE("a game whose OpenXR loader Venture supplies may reach the headset's r
   CHECK(nh::adapt_manifest(adapted, plan) == android::axml::serialize(android::axml::parse(adapted)));
   // A game that keeps its own loader and the Meta pieces gets nothing.
   CHECK(nh::adapt_manifest(original, nh::Plan{}) == android::axml::serialize(android::axml::parse(original)));
+}
+
+TEST_CASE("the system runtime manifest the loader falls back to names the library games must declare") {
+  const auto root = temp_file("-root");
+  const auto write = [&](const char* partition, std::string_view name, std::string_view json) {
+    const auto dir = root / partition / "etc/openxr/1";
+    fs::create_directories(dir);
+    std::ofstream(dir / name) << json;
+  };
+  CHECK(nh::system_runtime_library("arm64-v8a", root).empty());
+  write("system", "active_runtime.json",
+        R"({"file_format_version": "1.0.0", "runtime": {"library_path": "/system/lib64/libopenxr.google.so"}})");
+  CHECK(nh::system_runtime_library("arm64-v8a", root) == "libopenxr.google.so");
+  // In each place the loader tries the manifest for its ABI first.
+  write("system", "active_runtime.arm64-v8a.json", R"({"runtime": {"library_path": "libxr64.so"}})");
+  CHECK(nh::system_runtime_library("arm64-v8a", root) == "libxr64.so");
+  CHECK(nh::system_runtime_library("armeabi-v7a", root) == "libopenxr.google.so");
+  // It looks in /product before /system, and stops at the first manifest it
+  // finds even when that one names no library.
+  write("product", "active_runtime.json", R"({"runtime": {"library_path": "libvendor_xr.so"}})");
+  CHECK(nh::system_runtime_library("arm64-v8a", root) == "libvendor_xr.so");
+  write("product", "active_runtime.json", "{}");
+  CHECK(nh::system_runtime_library("arm64-v8a", root).empty());
+  fs::remove_all(root);
+}
+
+TEST_CASE("an OpenXR game declares the device's system runtime library so its loader may open it") {
+  auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
+  auto host = other_host();
+  // A runtime found through a broker needs nothing; a game that declares the library already keeps it.
+  CHECK(nh::plan(apk, host).native_libraries.empty());
+  host.xr_system_library = "libopenxr.google.so";
+  CHECK(nh::plan(apk, host).native_libraries.empty());
+  apk.native_libraries.clear();
+  const auto plan = nh::plan(apk, host);
+  CHECK(plan.native_libraries == std::vector<std::string>{"libopenxr.google.so"});
+
+  const Node activity{"activity", {text("name", kName, ".Game")}, {filter({kMain}, {kLauncher})}};
+  const Node bare{"manifest", {text("package", 0, "com.example.game")}, {{"application", {}, {activity}}}};
+  const auto adapted = nh::adapt_manifest(compile(bare), plan);
+  const auto doc = android::axml::parse(adapted);
+  const auto* app = child(doc.root, "application");
+  REQUIRE(app);
+  const auto* library = child(*app, "uses-native-library", "libopenxr.google.so");
+  REQUIRE(library);
+  const auto* required = library->attribute(0x0101028e, "required");
+  REQUIRE(required);
+  CHECK(required->type == android::axml::kBoolean);
+  CHECK(required->data == 0);
+  CHECK(android::parse_manifest(adapted).native_libraries == std::vector<std::string>{"libopenxr.google.so"});
+  // Adapting again adds nothing.
+  CHECK(nh::adapt_manifest(adapted, plan) == android::axml::serialize(android::axml::parse(adapted)));
+
+  // A game with no OpenXR or VrApi library opens no runtime.
+  apk.slices = {{"arm64-v8a", {"libmain.so"}}};
+  CHECK(nh::plan(apk, host).native_libraries.empty());
 }

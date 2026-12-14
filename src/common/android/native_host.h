@@ -51,7 +51,20 @@ struct HostProfile {
   // categories on the launch activity, and <application> meta-data.
   std::vector<std::string> launch_categories;
   std::vector<std::pair<std::string, std::string>> launch_metadata;
+  // The library the device's system-wide runtime manifest names (see
+  // system_runtime_library), when it has one.
+  std::string xr_system_library;
 };
+
+// The runtime library named by the system-wide runtime manifest the Khronos
+// Android loader built for `abi` falls back to when no runtime broker answers:
+// in /product, /odm, /oem, /vendor and /system (under `root`), the first of
+// etc/openxr/1/active_runtime.<abi>.json and etc/openxr/1/active_runtime.json,
+// in the loader's order (PlatformGetGlobalRuntimeFileName). Empty when there is
+// none. Android's linker opens such a system library in an app only when the
+// app's manifest declares it (<uses-native-library>), as Android XR's runtime
+// requires.
+std::string system_runtime_library(std::string_view abi, const fs::path& root = "/");
 
 // A new headset can have no immersive apps visible to PackageManager.
 // Fill gaps in launch tags only. Hardware and runtime capabilities are probed.
@@ -92,6 +105,9 @@ struct Plan {
   // The platform loader is Venture's: the manifest declares its start-up
   // provider, lets the game see and call the Venture app, and use the network.
   bool platform_broker = false;
+  // System libraries the manifest declares (<uses-native-library>, not
+  // required) so the game's loader may open the device's OpenXR runtime.
+  std::vector<std::string> native_libraries;
   bool supplies_vrapi() const;
   bool supplies_xr_loader() const;
   std::vector<std::string> add_categories;

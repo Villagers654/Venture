@@ -117,6 +117,25 @@ void complete_launch_markers(HostProfile& host, std::string_view manufacturer,
   }
 }
 
+std::string system_runtime_library(std::string_view abi, const fs::path& root) {
+  for (const char* partition : {"product", "odm", "oem", "vendor", "system"})
+    for (const auto& name : {"active_runtime." + std::string(abi) + ".json", std::string("active_runtime.json")}) {
+      const auto file = root / partition / "etc/openxr/1" / name;
+      std::error_code error;
+      if (!fs::exists(file, error)) continue;
+      // The loader stops at the first manifest it finds, readable or not.
+      Json manifest;
+      try {
+        manifest = paths::read_json(file);
+      } catch (const std::exception&) {
+        return {};
+      }
+      const auto& library = field(field(manifest, "runtime"), "library_path");
+      return library.is_string() ? fs::path(library.get<std::string>()).filename().string() : std::string();
+    }
+  return {};
+}
+
 Plan plan(const ApkProfile& apk, const HostProfile& host) {
   Plan out;
   if (host.android_api > 0 && apk.min_sdk > host.android_api)
@@ -157,6 +176,10 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
   const auto slice = apk.slices.find(out.abi);
   const auto& libraries = slice != apk.slices.end() ? slice->second : none;
   const bool xr = std::ranges::any_of(kXrLibraries, [&](auto name) { return contains(libraries, name); });
+  // The game's loader opens the device's runtime in the game's own process,
+  // where Android allows a system library only when the manifest declares it.
+  if (xr && !host.xr_system_library.empty() && !contains(apk.native_libraries, host.xr_system_library))
+    out.native_libraries.push_back(host.xr_system_library);
 
   // Meta's libraries stand in for services a Meta headset provides; replace
   // only those the device does not provide itself.
@@ -205,7 +228,8 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
 
 namespace {
 constexpr std::uint32_t kNameId = 0x01010003, kValueId = 0x01010024, kTargetActivityId = 0x01010202,
-                        kExportedId = 0x01010010, kAuthoritiesId = 0x01010018, kInitOrderId = 0x0101001a;
+                        kExportedId = 0x01010010, kAuthoritiesId = 0x01010018, kInitOrderId = 0x0101001a,
+                        kRequiredId = 0x0101028e;
 
 std::string attribute_text(const axml::Node& node, std::uint32_t id, std::string_view name) {
   const auto* a = node.attribute(id, name);
@@ -397,6 +421,14 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
       if (!child.text && child.name == "meta-data" && attribute_text(child, kNameId, "name") == key) entry = &child;
     if (!entry) entry = &application->children.emplace_back(named("meta-data", key));
     entry->set(kValueId, "value", value);
+  }
+  for (const auto& library : plan.native_libraries) {
+    const bool declared = std::ranges::any_of(application->children, [&](const axml::Node& c) {
+      return !c.text && c.name == "uses-native-library" && attribute_text(c, kNameId, "name") == library;
+    });
+    if (declared) continue;
+    auto& entry = application->children.emplace_back(named("uses-native-library", library));
+    entry.set_value(kRequiredId, "required", axml::kBoolean, 0);
   }
   return axml::serialize(document);
 }
