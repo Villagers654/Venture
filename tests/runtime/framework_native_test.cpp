@@ -87,6 +87,14 @@ void setup_jni() {
   table.GetIntArrayRegion = [](JNIEnv*, jintArray values, jsize start, jsize count, jint* out) {
     std::copy_n(reinterpret_cast<std::vector<jint>*>(values)->begin() + start, count, out);
   };
+  table.GetPrimitiveArrayCritical = [](JNIEnv*, jarray values, jboolean* copy) -> void* {
+    if (copy) *copy = JNI_FALSE;
+    return reinterpret_cast<std::vector<jint>*>(values)->data();
+  };
+  table.ReleasePrimitiveArrayCritical = [](JNIEnv*, jarray values, void* pixels, jint mode) {
+    CHECK(pixels == reinterpret_cast<std::vector<jint>*>(values)->data());
+    CHECK(mode == JNI_ABORT);
+  };
   table.IsInstanceOf = [](JNIEnv*, jobject, jclass) -> jboolean {
     return JNI_TRUE;
   };
@@ -212,13 +220,13 @@ void release(NativeWindow* window) {
   if (--window->refs == 0) windows.erase(h2g(window));
 }
 // The window's last software frame, as the XR consumer would receive it.
-int publish_window_rgba(NativeWindow* window, std::span<const std::uint8_t> rgba, std::int32_t width,
-                        std::int32_t height, bool, std::int64_t) {
+int publish_window_rgba(NativeWindow* window, std::vector<std::uint8_t>&& rgba, std::int32_t width,
+                        std::int32_t height, std::int64_t) {
   auto frame = std::make_shared<SurfaceFrame>();
   frame->width = width;
   frame->height = height;
   frame->serial = 1;
-  frame->rgba.assign(rgba.begin(), rgba.end());
+  frame->rgba = std::move(rgba);
   window->frame = std::move(frame);
   return 0;
 }
