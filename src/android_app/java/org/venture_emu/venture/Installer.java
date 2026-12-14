@@ -421,6 +421,36 @@ final class Installer {
     }
 
     /**
+     * The installed apps that offer OpenXR API layers to the games Venture adapts
+     * (native_host::LayerProvider), as a JSON array: each package with a service
+     * for the action Khronos reserves for API layers and their components, its
+     * version, when it was last installed or updated, and its APK. Asked each
+     * time a game is adapted: a provider updated while Venture runs has moved to
+     * another APK path.
+     */
+    static String layerProviders() {
+        PackageManager packages = Native.appContext.getPackageManager();
+        JSONArray providers = new JSONArray();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        Intent offer = new Intent("org.khronos.openxr.OpenXRApiLayerService");
+        for (ResolveInfo service : packages.queryIntentServices(offer, 0)) {
+            if (service.serviceInfo == null || !seen.add(service.serviceInfo.packageName)) continue;
+            try {
+                PackageInfo info = packages.getPackageInfo(service.serviceInfo.packageName, 0);
+                JSONObject provider = new JSONObject();
+                provider.put("package", info.packageName);
+                provider.put("version", info.versionName == null ? "" : info.versionName);
+                provider.put("updated", info.lastUpdateTime);
+                provider.put("apk", info.applicationInfo.sourceDir);
+                providers.put(provider);
+            } catch (PackageManager.NameNotFoundException | org.json.JSONException ignored) {
+                // Uninstalled while it was asked.
+            }
+        }
+        return providers.toString();
+    }
+
+    /**
      * The OpenXR runtime each runtime broker names for each of this device's
      * ABIs (the Khronos Android loader's broker contract:
      * content://AUTHORITY/openxr/1/abi/ABI/runtimes/active), as a JSON array of

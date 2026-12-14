@@ -432,6 +432,10 @@ TEST_CASE("the headset check reports the host, its 32-bit support and each game'
   const auto manifests = check::describe_host(host, facts);
   CHECK(manifests.find("System runtime manifest (arm64-v8a): libxr64.so\n") != std::string::npos);
   CHECK(manifests.find("System runtime manifest (armeabi-v7a): libxr.so\n") != std::string::npos);
+  CHECK(text.find("OpenXR layers offered by installed apps: none\n") != std::string::npos);
+  host.layer_providers = {{"org.example.layers", "1.2", 7, "/data/app/org.example.layers/base.apk"}};
+  const auto more = check::describe_host(host, facts);
+  CHECK(more.find("OpenXR layers offered by installed apps: org.example.layers 1.2\n") != std::string::npos);
   CHECK(text.find("XR_FB_display_refresh_rate v1") != std::string::npos);
   const auto bare = check::describe_host(other_host(), {});
   CHECK(bare.find("ARM32 games: cannot run here") != std::string::npos);
@@ -1371,4 +1375,66 @@ TEST_CASE("an OpenXR game declares the device's system runtime library so its lo
   // A game with no OpenXR or VrApi library opens no runtime.
   apk.slices = {{"arm64-v8a", {"libmain.so"}}};
   CHECK(nh::plan(apk, host).native_libraries.empty());
+}
+
+TEST_CASE("a game on another headset gets the OpenXR layers installed apps offer, beside Venture's") {
+  auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
+  auto host = other_host();
+  host.layer_providers = {{"org.example.layers", "1.2", 7, "/data/app/org.example.layers/base.apk"}};
+  const auto plan = nh::plan(apk, host);
+  CHECK(plan.takes_layers);
+  REQUIRE(plan.layer_providers.size() == 1);
+  CHECK(plan.layer_providers[0].package == "org.example.layers");
+  // With no app offering any, it still takes them: one installed later adapts it again.
+  CHECK(nh::plan(apk, other_host()).takes_layers);
+  // A Meta headset runs the game as it is, and a game without OpenXR or VrApi opens no layer.
+  auto meta = meta_host();
+  meta.layer_providers = host.layer_providers;
+  CHECK_FALSE(nh::plan(apk, meta).takes_layers);
+  CHECK(nh::plan(apk, meta).layer_providers.empty());
+  apk.slices = {{"arm64-v8a", {"libmain.so"}}};
+  CHECK_FALSE(nh::plan(apk, host).takes_layers);
+  CHECK(nh::plan(apk, host).layer_providers.empty());
+
+  // The adapter copies each implicit layer's manifest and the library it names for the game's ABI.
+  const auto venture_apk = temp_file("-venture.apk"), game = temp_file("-game.apk"), offered = temp_file("-layers.apk");
+  const auto work = temp_file("-work");
+  write_zip(venture_apk, {{"assets/game/classes.dex", dex_file({"Lorg/venture_emu/game/PlatformInit;"})}});
+  write_zip(game, {{"AndroidManifest.xml", compile(quest_manifest())},
+                   {"lib/arm64-v8a/libtaken_layer.so", bytes_of("the game's own")}});
+  const std::string layer = R"({"file_format_version": "1.0.0", "api_layer": {"name": "XR_APILAYER_EXAMPLE_pads",
+    "library_path": "libpads_layer.so", "api_version": "1.1", "implementation_version": "1",
+    "description": "pads", "disable_environment": "DISABLE_XR_APILAYER_EXAMPLE_pads"}})";
+  const std::string dir = std::string(nh::kImplicitLayers);
+  write_zip(offered, {// A manifest that is not JSON skips only itself.
+                      {dir + "broken.json", bytes_of("{")},
+                      {dir + "pads.json", bytes_of(layer)},
+                      // The loader lists only the folder's own manifests.
+                      {dir + "more/pads2.json", bytes_of(R"({"api_layer": {"library_path": "libpads2.so"}})")},
+                      {"lib/arm64-v8a/libpads2.so", bytes_of("pads2 64")},
+                      {"lib/arm64-v8a/libpads_layer.so", bytes_of("pads 64")},
+                      {"lib/armeabi-v7a/libpads_layer.so", bytes_of("pads 32")},
+                      // A path instead of a file name, a library the game already has, none for this ABI.
+                      {dir + "path.json", bytes_of(R"({"api_layer": {"library_path": "lib/libpath.so"}})")},
+                      {dir + "taken.json", bytes_of(R"({"api_layer": {"library_path": "libtaken_layer.so"}})")},
+                      {dir + "missing.json", bytes_of(R"({"api_layer": {"library_path": "libmissing.so"}})")}});
+  nh::Plan adapt;
+  adapt.abi = "arm64-v8a";
+  // An app uninstalled since the headset check is skipped.
+  adapt.layer_providers = {{"org.example.gone", "1", 1, temp_file("-gone.apk")},
+                           {"org.example.layers", "1.2", 7, offered}};
+  const auto edit = android::adapt_game(game, adapt, venture_apk, work);
+  REQUIRE(edit.bytes.contains(dir + "pads.json"));
+  CHECK(edit.bytes.at(dir + "pads.json") == bytes_of(layer));
+  REQUIRE(edit.bytes.contains("lib/arm64-v8a/libpads_layer.so"));
+  CHECK(edit.bytes.at("lib/arm64-v8a/libpads_layer.so") == bytes_of("pads 64"));
+  for (const auto* skipped : {"path", "taken", "missing"}) CHECK_FALSE(edit.bytes.contains(dir + skipped + ".json"));
+  CHECK_FALSE(edit.bytes.contains("lib/arm64-v8a/libtaken_layer.so"));
+  CHECK_FALSE(edit.bytes.contains(dir + "broken.json"));
+  CHECK_FALSE(edit.bytes.contains(dir + "pads2.json"));
+  CHECK_FALSE(edit.bytes.contains(dir + "more/pads2.json"));
+  CHECK_FALSE(edit.bytes.contains("lib/arm64-v8a/libpads2.so"));
+  std::error_code ec;
+  for (const auto& file : {venture_apk, game, offered}) fs::remove(file, ec);
+  fs::remove_all(work, ec);
 }
