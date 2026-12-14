@@ -290,6 +290,10 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
     }
     out.lower_api_version = host.xr_api_major == 1 && host.xr_api_minor == 0;
     out.quest_layer = !out.layer_extensions.empty() || out.lower_api_version;
+    // A device that is not Meta's may lack what the game expects of a Quest,
+    // such as its controllers; the layers installed apps offer for that join.
+    out.takes_layers = !host.vrapi;
+    if (out.takes_layers) out.layer_providers = host.layer_providers;
   }
 
   // The device's shell starts what its own VR apps declare. Aliases do not

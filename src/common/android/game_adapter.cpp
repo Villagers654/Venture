@@ -3,9 +3,12 @@
 #include "common/android/archive.h"
 #include "common/android/dex.h"
 #include "common/android/elf.h"
+#include "common/json.h"
+#include "common/log.h"
 
 #include <algorithm>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -108,6 +111,40 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
     edit.files[lib + "libventure_quest_layer.so"] = file(quest_layer);
     edit.bytes["assets/openxr/1/api_layers/implicit.d/venture_quest_layer.json"] =
         bytes("assets/quest_layer/venture_quest_layer.json");
+  }
+  // The implicit layers installed apps offer: each manifest as its provider
+  // ships it, and the library it names from the provider's slice for this ABI.
+  // Nothing replaces what the game or another layer already has.
+  for (const auto& provider : plan.layer_providers) {
+    std::optional<Archive> offered;
+    try {
+      offered.emplace(provider.apk);
+    } catch (const std::exception& e) {
+      log::warn("headset", "Skipped the OpenXR layers of {}: {}", provider.package, e.what());
+      continue;
+    }
+    for (const auto& entry : offered->entries()) {
+      // The folder's own manifests, as the loader lists them (not its subfolders').
+      const auto& name = entry.name;
+      if (!name.starts_with(native_host::kImplicitLayers) || !name.ends_with(".json") ||
+          name.find('/', native_host::kImplicitLayers.size()) != std::string::npos)
+        continue;
+      try {
+        auto manifest = offered->read(entry, 1 << 20);
+        const auto json = parse_json(std::string_view(reinterpret_cast<const char*>(manifest.data()), manifest.size()));
+        const auto library = str(field(json, "api_layer"), "library_path");
+        // A bare file name, which the loader opens from the game's own libraries.
+        if (library.empty() || library.find('/') != std::string::npos) continue;
+        const auto* so = offered->find(lib + library);
+        if (!so || source.find(lib + library) || source.find(name) || edit.files.contains(lib + library) ||
+            edit.bytes.contains(lib + library) || edit.bytes.contains(name))
+          continue;
+        edit.bytes[lib + library] = offered->read(*so, 64 << 20);
+        edit.bytes[name] = std::move(manifest);
+      } catch (const std::exception& e) {
+        log::warn("headset", "Skipped the OpenXR layer {} of {}: {}", name, provider.package, e.what());
+      }
+    }
   }
 
   // Unity's built-in Gear VR provider looks up the package supplying its

@@ -49,6 +49,11 @@
             <action android:name="android.intent.action.OPEN_DOCUMENT_TREE" />
         </intent>
         <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
+        <!-- Apps that offer OpenXR API layers to the games Venture adapts
+             (native_host::LayerProvider). -->
+        <intent>
+            <action android:name="org.khronos.openxr.OpenXRApiLayerService" />
+        </intent>
     </queries>
 
     <application
