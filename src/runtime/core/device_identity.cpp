@@ -35,6 +35,10 @@ const DeviceIdentity* named_device_identity(std::string_view name) {
     if (device.manifest_name == name) return &device;
   return nullptr;
 }
+AndroidProduct android_product(const DeviceIdentity& device) {
+  // Meta kept the Oculus maker and brand on every Quest's firmware.
+  return {"Oculus", "oculus", device.model, device.device, device.device};
+}
 const DeviceIdentity& select_device_identity(std::string_view supported) {
   auto lists = [&](const DeviceIdentity& device) {
     auto rest = supported;

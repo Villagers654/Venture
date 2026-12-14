@@ -14,6 +14,9 @@ import android.os.Build;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.Iterator;
 import java.util.Locale;
 import android.content.res.Configuration;
 import android.content.res.Resources;
@@ -62,7 +65,11 @@ public class PlatformInit extends ContentProvider {
     // as on the PC runtime. No access to a vendor service is needed.
     @SuppressWarnings("deprecation")
     private static void applyGameSettings(Context context, File obb) {
-        applyGameLanguage(context, obb);
+        JSONObject settings = readGameSettings(obb);
+        if (settings != null) {
+            applyGameLanguage(context, settings);
+            applyGameBuild(settings);
+        }
         // Some engines initialize the OpenXR loader with an Android
         // context, then omit the Activity from xrCreateInstance. Give the
         // layer the same app-owned directory in either case.
@@ -89,28 +96,54 @@ public class PlatformInit extends ContentProvider {
         }
     }
 
-    // This provider runs in the game process before Application.onCreate.
-    // Keep the OS and Venture's own UI locale unchanged.
-    @SuppressWarnings("deprecation")
-    private static void applyGameLanguage(Context context, File obb) {
-        if (obb == null) return;
+    // The settings Venture placed with the expansion files; null for a missing
+    // or incomplete file, which leaves the system defaults.
+    private static JSONObject readGameSettings(File obb) {
+        if (obb == null) return null;
         File settings = new File(obb, "venture-settings.json");
         long length = settings.length();
-        if (length <= 0 || length > 512 * 1024) return;
+        if (length <= 0 || length > 512 * 1024) return null;
         try (java.io.DataInputStream input = new java.io.DataInputStream(new FileInputStream(settings))) {
             byte[] bytes = new byte[(int) length];
             input.readFully(bytes);
-            String tag = new JSONObject(new String(bytes, "UTF-8")).optString("language", "");
-            if (tag.isEmpty()) return;
-            Locale locale = Locale.forLanguageTag(tag);
-            if (locale.getLanguage().isEmpty()) return;
-            Resources resources = context.getResources();
-            Configuration config = new Configuration(resources.getConfiguration());
-            config.setLocale(locale);
-            Locale.setDefault(locale);
-            resources.updateConfiguration(config, resources.getDisplayMetrics());
+            return new JSONObject(new String(bytes, "UTF-8"));
         } catch (java.io.IOException | org.json.JSONException ignored) {
-            // A missing or incomplete settings file leaves the system default.
+            return null;
+        }
+    }
+
+    // This provider runs in the game process before Application.onCreate.
+    // Keep the OS and Venture's own UI locale unchanged.
+    @SuppressWarnings("deprecation")
+    private static void applyGameLanguage(Context context, JSONObject settings) {
+        String tag = settings.optString("language", "");
+        if (tag.isEmpty()) return;
+        Locale locale = Locale.forLanguageTag(tag);
+        if (locale.getLanguage().isEmpty()) return;
+        Resources resources = context.getResources();
+        Configuration config = new Configuration(resources.getConfiguration());
+        config.setLocale(locale);
+        Locale.setDefault(locale);
+        resources.updateConfiguration(config, resources.getDisplayMetrics());
+    }
+
+    // The headset the game runs as, in this process only, before any of the
+    // game's code reads it (androidBuild: android.os.Build field to value, set
+    // by Venture on a headset that is not Meta's). The fields are static final
+    // but read at run time; ART lets an accessible Field set them.
+    private static void applyGameBuild(JSONObject settings) {
+        JSONObject fields = settings.optJSONObject("androidBuild");
+        if (fields == null) return;
+        for (Iterator<String> names = fields.keys(); names.hasNext(); ) {
+            String name = names.next();
+            try {
+                Field field = Build.class.getField(name);
+                if (field.getType() != String.class || !Modifier.isStatic(field.getModifiers())) continue;
+                field.setAccessible(true);
+                field.set(null, fields.getString(name));
+            } catch (ReflectiveOperationException | org.json.JSONException ignored) {
+                // The field keeps the device's value.
+            }
         }
     }
 

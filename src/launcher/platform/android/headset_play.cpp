@@ -384,6 +384,21 @@ void play(const library::Install& install, const std::string& account, const fs:
       log::warn("headset", "Could not resolve automatic headset from the manifest");
     }
   }
+  // A native host keeps its own Android, yet the game's Java asks
+  // android.os.Build which headset it runs on: Unreal picks its device profile
+  // by make and model (on a Quest title, the profile that has Vulkan) and Unity's
+  // Oculus plugin checks the maker. The game process presents the headset the
+  // game runs as there (game/PlatformInit.java), the product the desktop runtime
+  // presents through its system properties. A Meta headset reports itself.
+  if (!host().vrapi)
+    if (const auto* device = named_device_identity(str(effective, "headset"))) {
+      const auto product = android_product(*device);
+      effective["androidBuild"] = {{"MANUFACTURER", std::string(product.manufacturer)},
+                                   {"BRAND", std::string(product.brand)},
+                                   {"MODEL", std::string(product.model)},
+                                   {"DEVICE", std::string(product.device)},
+                                   {"PRODUCT", std::string(product.name)}};
+    }
   paths::atomic_write(config, effective.dump());
   const std::int64_t version = version_code(plan);
   // Use the same signed-out slot as the desktop broker. Do not change an
