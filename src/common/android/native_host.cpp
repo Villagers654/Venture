@@ -448,6 +448,21 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
         provider.set(kAuthoritiesId, "authorities", missing);
         queries.children.push_back(std::move(provider));
       }
+      // The runtime the broker names may run its client inside the game and bind its own service (Monado looks its
+      // package up by kRuntimeService): Android 11 hides that package unless the game queries the action, and the
+      // game got XR_ERROR_RUNTIME_UNAVAILABLE. The Khronos loader's AAR declares these two queries in its manifest
+      // ("so client-side code of runtime/layers can talk to their service sides"); a Quest game does not use it.
+      for (const auto action : {kRuntimeService, kLayerService}) {
+        if (queried([&](const axml::Node& c) {
+              return !c.text && c.name == "intent" && std::ranges::any_of(c.children, [&](const axml::Node& a) {
+                       return !a.text && a.name == "action" && attribute_text(a, kNameId, "name") == action;
+                     });
+            }))
+          continue;
+        axml::Node intent{.name = "intent"};
+        intent.children.push_back(named("action", std::string(action)));
+        queries.children.push_back(std::move(intent));
+      }
     }
     if (!queries.children.empty()) before.push_back(std::move(queries));
     const auto index = std::ranges::find_if(root.children, [](const axml::Node& c) {

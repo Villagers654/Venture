@@ -157,6 +157,10 @@ inline constexpr std::string_view kRuntimeBroker = "org.khronos.openxr.runtime_b
 inline constexpr std::string_view kSystemRuntimeBroker = "org.khronos.openxr.system_runtime_broker";
 inline constexpr std::string_view kRuntimeBrokers =
     "org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker";
+// The actions Khronos reserves for a runtime's and an API layer's service: their client side in the game (Monado's)
+// finds and binds its own package by them.
+inline constexpr std::string_view kRuntimeService = "org.khronos.openxr.OpenXRRuntimeService";
+inline constexpr std::string_view kLayerService = "org.khronos.openxr.OpenXRApiLayerService";
 inline constexpr std::string_view kOpenXrPermission = "org.khronos.openxr.permission.OPENXR";
 inline constexpr std::string_view kOpenXrSystemPermission = "org.khronos.openxr.permission.OPENXR_SYSTEM";
 // Whether a library's exports make it Meta's platform loader.

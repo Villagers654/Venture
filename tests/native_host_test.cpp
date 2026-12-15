@@ -1197,6 +1197,14 @@ TEST_CASE("a game whose OpenXR loader Venture supplies may reach the headset's r
   REQUIRE(provider);
   CHECK(android::axml::text(*provider->attribute(0x01010018, "authorities")) == nh::kRuntimeBrokers);
   CHECK(child(*queries, "package", nh::kVenturePackage));
+  // The runtime's and the layers' packages stay visible to the game: a Monado-based runtime's client binds its
+  // service. Each action once, as the Khronos loader's AAR declares them.
+  for (const auto action : {nh::kRuntimeService, nh::kLayerService}) {
+    const auto n = std::ranges::count_if(queries->children, [&](const android::axml::Node& c) {
+      return !c.text && c.name == "intent" && child(c, "action", action);
+    });
+    CHECK(n == 1);
+  }
   CHECK(nh::adapt_manifest(adapted, plan) == android::axml::serialize(android::axml::parse(adapted)));
   // A game that keeps its own loader and the Meta pieces gets nothing.
   CHECK(nh::adapt_manifest(original, nh::Plan{}) == android::axml::serialize(android::axml::parse(original)));
