@@ -534,7 +534,8 @@ TEST_CASE("audio: AAudio channel masks and attribution follow AOSP builder rules
   setup();
   auto b = builder();
   aa("AAudioStreamBuilder_setPackageName", {b, 0});
-  aa("AAudioStreamBuilder_setAttributionTag", {b, 0});
+  CHECK(aa("AAudioStreamBuilder_setAttributionTag", {b, 0}) == 0);
+  CHECK(aa("AAudioStreamBuilder_setAllowedCapturePolicy", {b, 1}) == 0);
   aa("AAudioStreamBuilder_setChannelMask", {b, 1});  // AAUDIO_CHANNEL_MONO
   auto s = open(b);
   CHECK(aa("AAudioStream_getChannelCount", {s}) == 1);

@@ -569,7 +569,202 @@ std::shared_ptr<SocketFile> socket_file(int fd) {
   return std::dynamic_pointer_cast<SocketFile>(FdTable::get().file(fd));
 }
 int socket_error(int fd) { return failure(FdTable::get().file(fd) ? err::enotsock : err::ebadf); }
+struct NetlinkHeader {
+  std::uint32_t length;
+  std::uint16_t type, flags;
+  std::uint32_t sequence, pid;
+};
+struct NetlinkIfAddr {
+  std::uint8_t family, prefixlen, flags, scope;
+  std::uint32_t index;
+};
+struct NetlinkSockAddr {
+  std::uint16_t family, pad;
+  std::uint32_t pid, groups;
+};
+static_assert(sizeof(NetlinkHeader) == 16 && sizeof(NetlinkIfAddr) == 8 &&
+              sizeof(NetlinkSockAddr) == 12);
+// libEOSSDK enumerates interfaces by sending RTM_GETADDR over an AF_NETLINK
+// NETLINK_ROUTE socket, then resolving names with if_indextoname and flags
+// with ioctl(SIOCGIFFLAGS). Answer the dump from the host's interface list.
+class NetlinkSocket final : public SocketFile {
+ public:
+  bool readiness_notifications() const override { return true; }
+  int bind(const void* a, std::uint32_t n) override {
+    if (!a || n < sizeof(NetlinkSockAddr)) return -err::einval;
+    NetlinkSockAddr sa{};
+    std::memcpy(&sa, a, sizeof(sa));
+    if (sa.family != 16) return -err::eafnosupport;
+    std::lock_guard lock(mutex_);
+    pid_ = sa.pid;
+    return 0;
+  }
+  int connect(const void* a, std::uint32_t n) override { return bind(a, n); }
+  int listen(int) override { return -err::eopnotsupp; }
+  std::shared_ptr<SocketFile> accept(void*, std::uint32_t*, int* e) override {
+    *e = -err::eopnotsupp;
+    return {};
+  }
+  std::int64_t send(const void* p, std::uint64_t n, int, const void*, std::uint32_t) override {
+    if (!p || n < sizeof(NetlinkHeader)) return -err::einval;
+    NetlinkHeader request{};
+    std::memcpy(&request, p, sizeof(request));
+    std::vector<std::vector<unsigned char>> replies;
+    if (request.type == 22) {
+      std::vector<host::Interface> entries;
+      int r = host::interfaces(entries);
+      if (r)
+        build_error(replies, request.sequence, r);
+      else
+        build_addresses(replies, request.sequence, entries);
+    } else {
+      build_error(replies, request.sequence, -err::eopnotsupp);
+    }
+    {
+      std::lock_guard lock(mutex_);
+      for (auto& reply : replies) queue_.push_back(std::move(reply));
+    }
+    ++read_epoch;
+    readiness.notify(poll_in);
+    return static_cast<std::int64_t>(n);
+  }
+  std::int64_t recv(void* p, std::uint64_t n, int, void* from, std::uint32_t* size) override {
+    if (!p && n) return -err::efault;
+    std::vector<unsigned char> message;
+    {
+      std::lock_guard lock(mutex_);
+      if (queue_.empty()) return -err::eagain;
+      message = std::move(queue_.front());
+      queue_.pop_front();
+    }
+    if (from && size) {
+      NetlinkSockAddr sa{16, 0, 0, 0};
+      std::memcpy(from, &sa, std::min<std::uint32_t>(*size, sizeof(sa)));
+      *size = sizeof(sa);
+    }
+    auto copied = std::min<std::uint64_t>(n, message.size());
+    if (copied) std::memcpy(p, message.data(), copied);
+    return static_cast<std::int64_t>(copied);
+  }
+  std::int64_t read(void* p, std::uint64_t n) override { return recv(p, n, 0, nullptr, nullptr); }
+  std::int64_t write(const void* p, std::uint64_t n) override { return send(p, n, 0, nullptr, 0); }
+  int shutdown(int) override { return 0; }
+  int option(bool set, int level, int opt, void* value, std::uint32_t* size) override {
+    if (!value || !size) return -err::efault;
+    if (set && level == 1 && (opt == 2 || opt == 7 || opt == 8)) return 0;
+    if (!set && level == 1 && opt == 3 && *size >= 4) {
+      *static_cast<int*>(value) = 3;
+      *size = 4;
+      return 0;
+    }
+    if (!set && level == 1 && opt == 4 && *size >= 4) {
+      *static_cast<int*>(value) = 0;
+      *size = 4;
+      return 0;
+    }
+    return -err::enoprotoopt;
+  }
+  int name(bool, void* out, std::uint32_t* size) override {
+    if (!out || !size) return -err::efault;
+    std::uint32_t current = 0;
+    {
+      std::lock_guard lock(mutex_);
+      current = pid_;
+    }
+    NetlinkSockAddr sa{16, 0, current, 0};
+    std::memcpy(out, &sa, std::min<std::uint32_t>(*size, sizeof(sa)));
+    *size = sizeof(sa);
+    return 0;
+  }
+  short ready(short events) override {
+    std::lock_guard lock(mutex_);
+    return (queue_.empty() ? 0 : (events & poll_in)) | (events & poll_out);
+  }
+  std::int64_t available() override {
+    std::lock_guard lock(mutex_);
+    return queue_.empty() ? 0 : static_cast<std::int64_t>(queue_.front().size());
+  }
+
+ private:
+  static void build_error(std::vector<std::vector<unsigned char>>& out, std::uint32_t sequence,
+                          int error) {
+    std::vector<unsigned char> message(20, 0);
+    NetlinkHeader header{20, 2, 0, sequence, 0};
+    std::int32_t code = error;
+    std::memcpy(message.data(), &header, sizeof(header));
+    std::memcpy(message.data() + 16, &code, sizeof(code));
+    out.push_back(std::move(message));
+  }
+  static void build_addresses(std::vector<std::vector<unsigned char>>& out, std::uint32_t sequence,
+                              const std::vector<host::Interface>& entries) {
+    std::vector<unsigned char> chunk;
+    auto flush = [&] {
+      if (!chunk.empty()) {
+        out.push_back(std::move(chunk));
+        chunk.clear();
+      }
+    };
+    for (const auto& e : entries) {
+      int family = e.address.bytes[0] == 2 ? 2 : e.address.bytes[0] == 10 ? 10 : 0;
+      if (!family) continue;
+      const std::size_t offset = family == 2 ? 4 : 8;
+      const std::size_t length = family == 2 ? 4 : 16;
+      unsigned prefix = 0;
+      for (std::size_t i = offset; i < offset + length; ++i)
+        prefix += std::popcount(static_cast<unsigned>(e.mask.bytes[i]));
+      prefix = std::min<unsigned>(prefix, family == 2 ? 32 : 128);
+      std::vector<unsigned char> message(sizeof(NetlinkHeader) + sizeof(NetlinkIfAddr), 0);
+      NetlinkIfAddr address{};
+      address.family = static_cast<std::uint8_t>(family);
+      address.prefixlen = static_cast<std::uint8_t>(prefix);
+      address.index = e.index;
+      std::memcpy(message.data() + sizeof(NetlinkHeader), &address, sizeof(address));
+      auto add_attr = [&](std::uint16_t type, const unsigned char* data, std::size_t len) {
+        const std::size_t attr_len = 4 + len;
+        const std::size_t aligned = (attr_len + 3) & ~std::size_t(3);
+        const std::size_t at = message.size();
+        message.resize(at + aligned, 0);
+        auto length16 = static_cast<std::uint16_t>(attr_len);
+        std::memcpy(message.data() + at, &length16, 2);
+        std::memcpy(message.data() + at + 2, &type, 2);
+        if (len) std::memcpy(message.data() + at + 4, data, len);
+      };
+      if (family == 2) {
+        add_attr(1, e.address.bytes.data() + 4, 4);
+        add_attr(2, e.address.bytes.data() + 4, 4);
+      } else {
+        add_attr(1, e.address.bytes.data() + 8, 16);
+      }
+      NetlinkHeader header{};
+      header.length = static_cast<std::uint32_t>(message.size());
+      header.type = 20;
+      header.flags = 2;
+      header.sequence = sequence;
+      std::memcpy(message.data(), &header, sizeof(header));
+      if (chunk.size() + message.size() > 3800) flush();
+      chunk.insert(chunk.end(), message.begin(), message.end());
+    }
+    std::vector<unsigned char> done(20, 0);
+    NetlinkHeader header{20, 3, 2, sequence, 0};
+    std::memcpy(done.data(), &header, sizeof(header));
+    if (chunk.size() + done.size() > 3800) flush();
+    chunk.insert(chunk.end(), done.begin(), done.end());
+    flush();
+  }
+  std::mutex mutex_;
+  std::uint32_t pid_ = 0;
+  std::deque<std::vector<unsigned char>> queue_;
+};
 int socket_fn(int family, int type, int protocol) {
+  if (family == 16) {
+    if (protocol != 0) return failure(err::eprotonosupport);
+    const int kind = type & 0xf;
+    if (kind != 2 && kind != 3) return failure(err::eafnosupport);
+    if (type & ~(0xf | o_cloexec | o_nonblock)) return failure(err::einval);
+    auto f = std::make_shared<NetlinkSocket>();
+    f->flags = 2 | (type & o_nonblock);
+    return result(FdTable::get().insert(f, 0, type & o_cloexec));
+  }
   int error;
   auto f = host::socket(family, type & 0xf, protocol, &error);
   if (!f) return result(error);

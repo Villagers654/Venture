@@ -593,14 +593,15 @@ int interfaces(std::vector<Interface>& out) {
     buffer.resize(size);
   }
   if (status != NO_ERROR) return -err::eio;
-  for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a; a = a->Next)
+  for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a; a = a->Next) {
+    const auto adapter_index = a->IfIndex ? a->IfIndex : a->Ipv6IfIndex;
     for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
       auto family = u->Address.lpSockaddr->sa_family;
       if (family != AF_INET && family != AF_INET6) continue;
       Interface e;
-      e.index = family == AF_INET ? a->IfIndex : a->Ipv6IfIndex;
+      e.index = adapter_index;
       bool loop = a->IfType == IF_TYPE_SOFTWARE_LOOPBACK;
-      e.name = loop ? "lo" : "eth" + std::to_string(a->IfIndex);
+      e.name = loop ? "lo" : "eth" + std::to_string(adapter_index);
       e.flags = (loop ? 8 : 2) | (a->OperStatus == IfOperStatusUp ? 65 : 0) |
                 ((a->Flags & IP_ADAPTER_NO_MULTICAST) ? 0 : 4096);
       e.address.size = 128;
@@ -614,6 +615,7 @@ int interfaces(std::vector<Interface>& out) {
       for (unsigned i = 0; i < bits; ++i) e.mask.bytes[off + i / 8] |= 1u << (7 - i % 8);
       out.push_back(std::move(e));
     }
+  }
   return 0;
 }
 int service_by_name(const char* name, const char* protocol, Service& out) {

@@ -5,6 +5,7 @@ import android.content.pm.*;
 import android.content.res.*;
 import android.util.DisplayMetrics;
 import java.io.File;
+import java.nio.file.Files;
 import java.util.Objects;
 
 public final class RuntimeEnvironment {
@@ -83,7 +84,39 @@ public final class RuntimeEnvironment {
     AndroidKeyStore.install();
     Components.configureProcess();
     current = new RuntimeEnvironment(args);
+    installNativeOpenSslCaBundle(current);
     Components.configured(current);
+  }
+
+  private static void installNativeOpenSslCaBundle(RuntimeEnvironment env) {
+    String filename = "venture-ca-bundle.pem";
+    try {
+      Files.createDirectories(env.cache.toPath());
+      var cache = env.cache.toPath();
+      if (!Files.isDirectory(cache, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+          || !cache.toRealPath().equals(env.data.toPath().toRealPath().resolve("cache")))
+        throw new java.io.IOException("Refusing redirected certificate cache");
+      var temporary = Files.createTempFile(cache, "venture-ca-", ".tmp");
+      int count;
+      try {
+        try (var out = Files.newOutputStream(temporary, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+          count = AndroidCAStore.writePemBundle(out);
+        }
+        Files.move(temporary, cache.resolve(filename), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      } finally {
+        Files.deleteIfExists(temporary);
+      }
+      File nativeCaDirectory = new File(env.cache, "venture-native-cacerts");
+      int directoryCount = AndroidCAStore.writeOpenSslCaDirectory(nativeCaDirectory.toPath());
+      String guestCaPath = "/data/data/" + env.manifest.info.packageName + "/cache/" + filename;
+      android.system.Os.setenv("SSL_CERT_FILE", guestCaPath, true);
+      android.util.Log.i("RuntimeEnvironment",
+          "Native TLS trust: roots=" + count + " directory_roots=" + directoryCount +
+              " SSL_CERT_FILE=" + guestCaPath);
+    } catch (Exception e) {
+      android.util.Log.e("RuntimeEnvironment",
+          "Could not configure native TLS trust bundle for " + env.manifest.info.packageName, e);
+    }
   }
   public static void configure(String[] args) {
     configure(args, new NativeHost());

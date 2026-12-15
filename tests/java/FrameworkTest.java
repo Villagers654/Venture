@@ -1859,6 +1859,18 @@ public final class FrameworkTest {
     var cert = (java.security.cert.X509Certificate) store.getCertificate(aliases.get(0));
     check(store.isCertificateEntry(aliases.get(0)) && cert.getEncoded().length > 0
         && aliases.get(0).equals(store.getCertificateAlias(cert)), "AndroidCAStore entries are trusted certificates");
+    var directory = java.nio.file.Files.createTempDirectory("venture-ca-test");
+    try {
+      var existing = java.nio.file.Files.createFile(directory.resolve("keep.txt"));
+      int count = com.venture.runtime.AndroidCAStore.writeOpenSslCaDirectory(directory);
+      check(count == aliases.size() && java.nio.file.Files.exists(existing), "CA export preserves unrelated files");
+      check(com.venture.runtime.AndroidCAStore.writeOpenSslCaDirectory(directory) == count, "CA export refreshes roots");
+    } finally {
+      try (var files = java.nio.file.Files.newDirectoryStream(directory)) {
+        for (var file : files) java.nio.file.Files.delete(file);
+      }
+      java.nio.file.Files.delete(directory);
+    }
   }
   private static void questTlsClient() throws Exception {
     // Runs before any other TLS use: JSSE reads its disabled list once. A Quest's Conscrypt
