@@ -502,6 +502,22 @@ int fd_ioctl(int fd, std::uint64_t request, void* arg) {
     *static_cast<int*>(arg) = static_cast<int>(std::min<std::int64_t>(n, INT_MAX));
     return 0;
   }
+  if (request == 0x8913 && dynamic_pointer_cast<SocketFile>(f)) {
+    if (!arg) return -err::efault;
+    char name[16];
+    std::memcpy(name, arg, 16);
+    name[15] = 0;
+    std::vector<host::Interface> entries;
+    int r = host::interfaces(entries);
+    if (r) return r;
+    for (const auto& e : entries) {
+      if (e.name != name) continue;
+      auto flags = static_cast<std::int16_t>(e.flags);
+      std::memcpy(static_cast<unsigned char*>(arg) + 16, &flags, sizeof(flags));
+      return 0;
+    }
+    return -err::enodev;
+  }
   return -err::enotty;
 }
 std::int64_t fd_getdents(int fd, void* out, std::uint64_t size) {

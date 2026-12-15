@@ -45,6 +45,9 @@ std::atomic<std::int32_t> next_session{1};
 // Process override from AAudioTesting.h (also public in API 36). Zero leaves
 // selection to the platform; this backend has no MMAP service.
 std::atomic<std::int32_t> mmap_policy{0};
+// AOSP answers a null builder with AAUDIO_ERROR_NULL and a stale one with
+// AAUDIO_ERROR_INVALID_HANDLE.
+std::int32_t builder_error(GuestAddr id) { return id ? invalid_handle : null_pointer; }
 std::int32_t set_mmap_policy(std::int32_t policy) {
   if (policy < 0 || policy > 3) return illegal_argument;
   mmap_policy.store(policy);
@@ -81,49 +84,66 @@ std::int32_t create(GuestAddr* result) {
 std::int32_t delete_builder(GuestAddr id) {
   {
     std::lock_guard lock(registry_lock);
-    if (!builders.erase(id)) return invalid_handle;
+    if (!builders.erase(id)) return builder_error(id);
   }
   AddressSpace::get().free(id);
   return 0;
 }
+// Every NDK builder setter returns aaudio_result_t (AAUDIO_OK == 0). Returning
+// void left the builder pointer in x0, so EOS's WebRTC AAudio loader saw an
+// error from every setter and aborted stream setup.
 template <auto Member>
-void set(GuestAddr id, std::int32_t value) {
-  if (auto b = find(builders, id)) {
-    std::lock_guard lock(b->lock);
-    b.get()->*Member = value;
-  } else
+std::int32_t set(GuestAddr id, std::int32_t value) {
+  auto b = find(builders, id);
+  if (!b) {
     log::warn("AAudio", "Setter used invalid builder handle");
+    return builder_error(id);
+  }
+  if constexpr (Member == &Builder::direction)
+    if (value < 0 || value > 1) return illegal_argument;
+  std::lock_guard lock(b->lock);
+  b.get()->*Member = value;
+  return 0;
 }
 // AOSP: a channel count clears the mask; a positional mask fixes the count.
-void set_channel_count(GuestAddr id, std::int32_t count) {
-  if (auto b = find(builders, id)) {
-    std::lock_guard lock(b->lock);
-    b->channels = count;
-    b->channel_mask = 0;
-  }
+std::int32_t set_channel_count(GuestAddr id, std::int32_t count) {
+  auto b = find(builders, id);
+  if (!b) return builder_error(id);
+  std::lock_guard lock(b->lock);
+  b->channels = count;
+  b->channel_mask = 0;
+  return 0;
 }
-void set_channel_mask(GuestAddr id, std::int32_t mask) {
-  if (auto b = find(builders, id)) {
-    std::lock_guard lock(b->lock);
-    b->channel_mask = mask;
-    b->channels = mask > 0 ? std::popcount(std::uint32_t(mask)) : mask ? -1 : 0;
-  }
+std::int32_t set_channel_mask(GuestAddr id, std::int32_t mask) {
+  auto b = find(builders, id);
+  if (!b) return builder_error(id);
+  std::lock_guard lock(b->lock);
+  b->channel_mask = mask;
+  b->channels = mask > 0 ? std::popcount(std::uint32_t(mask)) : mask ? -1 : 0;
+  return 0;
 }
-// Attribution only feeds AppOps accounting on Android; nothing to route here.
-void set_attribution(GuestAddr, GuestAddr) {}
-void data_callback(GuestAddr id, GuestAddr fn, GuestAddr user) {
-  if (auto b = find(builders, id)) {
-    std::lock_guard lock(b->lock);
-    b->data_callback = fn;
-    b->data_user = user;
-  }
+std::int32_t set_attribution(GuestAddr id, GuestAddr) {
+  return find(builders, id) ? 0 : builder_error(id);
 }
-void error_callback(GuestAddr id, GuestAddr fn, GuestAddr user) {
-  if (auto b = find(builders, id)) {
-    std::lock_guard lock(b->lock);
-    b->error_callback = fn;
-    b->error_user = user;
-  }
+std::int32_t set_capture_policy(GuestAddr id, std::int32_t policy) {
+  return (policy < 0 || policy > 2) ? illegal_argument
+                                    : (find(builders, id) ? 0 : builder_error(id));
+}
+std::int32_t data_callback(GuestAddr id, GuestAddr fn, GuestAddr user) {
+  auto b = find(builders, id);
+  if (!b) return builder_error(id);
+  std::lock_guard lock(b->lock);
+  b->data_callback = fn;
+  b->data_user = user;
+  return 0;
+}
+std::int32_t error_callback(GuestAddr id, GuestAddr fn, GuestAddr user) {
+  auto b = find(builders, id);
+  if (!b) return builder_error(id);
+  std::lock_guard lock(b->lock);
+  b->error_callback = fn;
+  b->error_user = user;
+  return 0;
 }
 struct CallbackBuffer {
   GuestAddr address = 0;
@@ -135,7 +155,7 @@ std::int32_t open(GuestAddr id, GuestAddr* result) {
   if (!result) return null_pointer;
   *result = 0;
   auto b = find(builders, id);
-  if (!b) return invalid_handle;
+  if (!b) return builder_error(id);
   std::lock_guard builder_lock(b->lock);
   if (b->direction < 0 || b->direction > 1 || b->sharing < 0 ||
       b->sharing > 1 || b->performance < 10 || b->performance > 12 ||
@@ -511,6 +531,7 @@ void register_library() {
     ADD("AAudioStreamBuilder_setChannelMask", set_channel_mask);
     ADD("AAudioStreamBuilder_setPackageName", set_attribution);
     ADD("AAudioStreamBuilder_setAttributionTag", set_attribution);
+    ADD("AAudioStreamBuilder_setAllowedCapturePolicy", set_capture_policy);
     SET("Format", format);
     SET("SharingMode", sharing);
     SET("PerformanceMode", performance);

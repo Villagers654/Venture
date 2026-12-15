@@ -18,6 +18,13 @@ namespace venture::hle::libc {
 namespace {
 std::mutex cwd_mutex;
 std::string current_directory = "/";
+// EOS's bundled OpenSSL uses these default verification paths. resolve_path
+// removes "tools/..", so the normalized path below is what it asks for.
+constexpr std::string_view openssl_default_ca_file =
+    "/Users/pavel.punsky/epic/openssl_for_ios_and_android/output/android/openssl-arm64-v8a/ssl/cert.pem";
+constexpr std::string_view openssl_ca_directory =
+    "/Users/pavel.punsky/epic/openssl_for_ios_and_android/output/android/openssl-arm64-v8a/ssl/certs";
+constexpr std::string_view android_ca_directory = "/system/etc/security/cacerts";
 bool below(std::string_view p, std::string_view root) {
   return p == root || (p.starts_with(root) && p.size() > root.size() && p[root.size()] == '/');
 }
@@ -245,6 +252,32 @@ int resolve_path(std::string_view path, int dirfd, MappedPath* out) {
     return true;
   };
   bool mapped = false;
+  // The runtime writes a PEM bundle and OpenSSL hashed CA directory from the
+  // JDK roots. Native TLS (EOS RTC WebSockets) uses them through SSL_CERT_FILE
+  // or its compiled-in OpenSSL paths, otherwise certificate checks fail.
+  auto map_ca_directory = [&](std::string_view prefix) {
+    if (!below(p, prefix) || c.guest_cache_dir.empty()) return false;
+    out->root = c.guest_cache_dir / "venture-native-cacerts";
+    out->host = out->root;
+    if (p.size() > prefix.size()) {
+      std::string_view rest(p.data() + prefix.size() + 1, p.size() - prefix.size() - 1);
+      for (std::size_t start = 0; start <= rest.size();) {
+        const auto end = std::min(rest.find('/', start), rest.size());
+        out->host /= paths::from_utf8(paths::host_name(rest.substr(start, end - start)));
+        start = end + 1;
+      }
+    }
+    out->readonly = true;
+    return true;
+  };
+  if (p == openssl_default_ca_file && !c.guest_cache_dir.empty()) {
+    out->root = c.guest_cache_dir;
+    out->host = c.guest_cache_dir / "venture-ca-bundle.pem";
+    out->readonly = true;
+    mapped = true;
+  }
+  if (!mapped) mapped = map_ca_directory(android_ca_directory) ||
+                        map_ca_directory(openssl_ca_directory);
   // A folder the person picked, mounted as a removable volume (/storage/<id>).
   for (const auto& [host, guest] : *document_roots::snapshot())
     if (!mapped) mapped = map(guest, host, false);
