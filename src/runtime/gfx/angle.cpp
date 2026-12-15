@@ -28,6 +28,8 @@ std::mutex config_lock;
 std::filesystem::path angle_directory;
 bool started = false, shared = false;
 bool general_layout = false;
+constexpr char kInitShaderVariables[] = "forceInitShaderVariables";
+std::string_view shader_options;
 void* egl_library = nullptr;
 void* gles_library = nullptr;
 EGLDisplay display = EGL_NO_DISPLAY;
@@ -54,20 +56,14 @@ void load_libraries() {
         "ANGLE libraries unavailable; set VENTURE_ANGLE_DIR to the pinned ANGLE "
         "directory";
 }
-// One [facts] line (debug reports keep those whole) with the ANGLE features
-// that choose how guest framebuffers reach Vulkan. They follow the host's
-// Vulkan capabilities, not its vendor, and differ most between desktop GPUs
-// and tile-based ones such as the Steam Frame's (multisampled render to
-// texture through VK_EXT_multisampled_render_to_single_sampled or emulated,
-// dynamic rendering or render passes, framebuffer fetch).
-void log_angle_paths(EGLDisplay egl) {
+// Record the active compiler override for guest program caches. Keep the
+// shader and framebuffer features in one [facts] line for debug reports.
+void query_angle_features(EGLDisplay egl) {
   using QueryStringi = const char* (*)(EGLDisplay, EGLint, EGLint);
   using QueryAttrib = EGLBoolean (*)(EGLDisplay, EGLint, EGLAttrib*);
-  const auto query_string = angle_function<PFNEGLQUERYSTRINGPROC>("eglQueryString");
-  const char* extensions = query_string ? query_string(egl, EGL_EXTENSIONS) : nullptr;
   const auto name_at = reinterpret_cast<QueryStringi>(angle_proc("eglQueryStringiANGLE"));
   const auto attribute = reinterpret_cast<QueryAttrib>(angle_proc("eglQueryDisplayAttribANGLE"));
-  if (!extensions || !has_extension(extensions, "EGL_ANGLE_feature_control") || !name_at || !attribute) return;
+  if (!name_at || !attribute) return;
   constexpr EGLint feature_name = 0x3460, feature_status = 0x3464, feature_count = 0x3465;
   static constexpr std::string_view wanted[] = {
       "supportsMultisampledRenderToSingleSampled", "enableMultisampledRenderToTexture",
@@ -76,15 +72,18 @@ void log_angle_paths(EGLDisplay egl) {
       "supportsDynamicRenderingLocalRead", "supportsShaderFramebufferFetch",
       "supportsRasterizationOrderAttachmentAccess", "supportsShaderFramebufferFetchDepthStencil",
       "permanentlySwitchToFramebufferFetchMode", "supportsLegacyDithering", "supportsImageCompressionControl",
-      "useVkEventForImageBarrier", "exposeES32ForTesting"};
+      "useVkEventForImageBarrier", "exposeES32ForTesting", kInitShaderVariables};
   EGLAttrib count = 0;
   if (!attribute(egl, feature_count, &count) || count <= 0) return;
   std::string on, off;
   for (EGLint i = 0; i < EGLint(count); ++i) {
     const char* name = name_at(egl, feature_name, i);
     const char* status = name_at(egl, feature_status, i);
-    if (!name || !status || std::ranges::find(wanted, std::string_view(name)) == std::end(wanted)) continue;
-    auto& list = std::string_view(status) == "enabled" ? on : off;
+    if (!name || !status) continue;
+    const bool enabled = std::string_view(status) == "enabled";
+    if (enabled && std::string_view(name) == kInitShaderVariables) shader_options = kInitShaderVariables;
+    if (std::ranges::find(wanted, std::string_view(name)) == std::end(wanted)) continue;
+    auto& list = enabled ? on : off;
     list += list.empty() ? "" : " ";
     list += name;
   }
@@ -99,6 +98,10 @@ void init_display() {
   auto query_string = angle_function<PFNEGLQUERYSTRINGPROC>("eglQueryString");
   const char* client_extensions =
       query_string ? query_string(EGL_NO_DISPLAY, EGL_EXTENSIONS) : nullptr;
+  // ANGLE advertises feature control on the client. The feature values
+  // themselves belong to the initialized display.
+  const bool feature_control =
+      client_extensions && has_extension(client_extensions, "EGL_ANGLE_feature_control");
   const bool branded_callbacks =
       client_extensions &&
       has_extension(client_extensions,
@@ -139,15 +142,18 @@ void init_display() {
   // extensions at 3.1 and refuses 3.2 contexts outright; games then crash on
   // the null context (Simpsons Hit & Run, Pinball FX on AMD, issue 22). A 3.2
   // context instead lacks only that extension, which few games use.
+  // Some Quest shaders rely on zeroed locals. The hyperspace effect in Tales
+  // from the Galaxy's Edge increments three uninitialized signed counters up
+  // to four. Starting far below zero can hang the GPU when the shutters open.
   static const char* feature_overrides[]{"allowMultisampledRenderToTextureEmulation",
-                                         "exposeES32ForTesting", nullptr};
+                                         "exposeES32ForTesting", kInitShaderVariables, nullptr};
   // warmUpPipelineCacheAtLink builds placeholder pipelines after every link,
   // and saving a program binary waits for them. Engines that save each
   // program (UE4's binary cache) then serialize that work on their render
   // thread. Pipelines are created at first use instead; the driver keeps
   // its own pipeline cache on the desktop GPUs where ANGLE skips its own.
   static const char* disabled_features[]{"warmUpPipelineCacheAtLink", nullptr};
-  if (client_extensions && has_extension(client_extensions, "EGL_ANGLE_feature_control")) {
+  if (feature_control) {
     attributes.push_back(0x3466 /* EGL_FEATURE_OVERRIDES_ENABLED_ANGLE */);
     attributes.push_back(reinterpret_cast<EGLAttrib>(feature_overrides));
     attributes.push_back(0x3467 /* EGL_FEATURE_OVERRIDES_DISABLED_ANGLE */);
@@ -239,7 +245,7 @@ void init_display() {
   }
   log::info("gfx", "ANGLE Vulkan EGL {}.{}, shared device {}", major, minor,
             shared);
-  log_angle_paths(display);
+  if (feature_control) query_angle_features(display);
   install_blob_cache(display);
 }
 std::atomic<bool> context_lost{false};
@@ -333,6 +339,9 @@ bool has_extension(std::string_view list, std::string_view name) {
 }
 const std::string& angle_error() { return failure; }
 bool angle_shared_device() { return initialize_angle() && shared; }
+std::string_view angle_shader_options() {
+  return initialize_angle() ? shader_options : std::string_view{};
+}
 bool angle_uses_general_layout() {
   return initialize_angle() && general_layout;
 }

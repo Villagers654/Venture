@@ -1718,6 +1718,17 @@ TEST_CASE("a GPU device loss is reported as the reason, not as a hang") {
   CHECK(library::runtime_failure(lost, 1) ==
         "The runtime stopped unexpectedly (exit code 1). Last error: Native Vulkan device lost on guest tid 1024; "
         "ending the app as a fatal error");
+  // #236: shutdown flushed more than a live log tail of repeated stack rows.
+  const auto path = fs::temp_directory_path() / ("venture-loss-" + std::to_string(current_process_id()));
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << lost;
+    for (int i = 0; i < 300; ++i)
+      out << "  537.705 5 E [startup-snapshot] guest tid=1054 frame=3 pc=0x30000ef774 (1 times in the last 0.3 s)\n";
+  }
+  const auto failure = library::runtime_failure(runtime_failure_tail(path, {}), 1);
+  fs::remove(path);
+  CHECK(failure == library::runtime_failure(lost, 1));
   // ANGLE's GL_CONTEXT_LOST ends the app the same way.
   const std::string angle =
       "  12.0 3 E [startup-snapshot] guest tid=1000 pc=0x0 lr=0x0 sp=0x0\n"

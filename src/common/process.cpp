@@ -55,6 +55,14 @@ std::string tail_log(const fs::path &file, size_t limit) {
   }
   return text;
 }
+std::string runtime_failure_tail(const fs::path &log, const fs::path &console) {
+  // Shutdown can flush repeated thread snapshots after the fatal error
+  // (24 KiB in #236). Use the debug report's window only on failure.
+  auto tail = tail_log(log, 4 << 20);
+  // A runtime that failed before opening its log still wrote stderr.
+  if (tail.empty()) return tail_log(console);
+  return tail;
+}
 std::string hotspot_fatal_summary(std::string_view report) {
   constexpr std::string_view banner = "# A fatal error has been detected by the Java Runtime Environment:";
   // A native allocation failure writes a report without the fatal banner.

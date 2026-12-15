@@ -809,7 +809,7 @@ if(TARGET venture_java)
   target_link_libraries(venture_tests PRIVATE venture_java)
   add_executable(venture_java_tests test_main.cpp runtime/java_test_support.cpp runtime/java_jni_test.cpp)
   target_include_directories(venture_java_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
-  target_link_libraries(venture_java_tests PRIVATE venture_java venture_hle doctest::doctest)
+  target_link_libraries(venture_java_tests PRIVATE venture_java venture_android venture_hle doctest::doctest)
   target_compile_definitions(venture_java_tests PRIVATE
     VENTURE_TEST_JAVA_HOME="${VENTURE_JAVA_HOME}" VENTURE_TEST_BRIDGE_JAR="${VENTURE_JAVA_BRIDGE_JAR}"
     VENTURE_TEST_JVM_AGENT="$<TARGET_FILE:venture_jvmti_agent>"

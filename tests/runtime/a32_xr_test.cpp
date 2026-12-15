@@ -240,6 +240,22 @@ TEST_CASE("A32 VrApi 1.21 wire layouts, sret, Token32 and frame submission") {
   ++frame.frame_index;
   REQUIRE(c.v("vrapi_SubmitFrame2", {mobile, c.put(2432, frame)}) == 0);
   CHECK(ventureMockXrStats().quad == quads + 2);
+  // The A32 cylinder carries two inverse model-view matrices, including
+  // each eye's offset and the mirrored height used by menu layers.
+  auto cylinder = quad;
+  cylinder.header.type = 3;
+  for (int eye = 0; eye < 2; ++eye) {
+    auto &m = cylinder.textures[eye].tan_angles;
+    m = {};
+    m.m[0][0] = m.m[2][2] = m.m[3][3] = 1;
+    m.m[1][1] = -1;
+    m.m[0][3] = eye ? .032f : -.032f;
+  }
+  const auto cylinders = ventureMockXrStats().cylinder;
+  c.put(2400, std::uint32_t(c.put(5120, cylinder)));
+  ++frame.frame_index;
+  REQUIRE(c.v("vrapi_SubmitFrame2", {mobile, c.put(2432, frame)}) == 0);
+  CHECK(ventureMockXrStats().cylinder == cylinders + 2);
   vr::abi32::LegacyFrame legacy{};
   legacy.type = 3;
   legacy.layer_count = 1;

@@ -2429,7 +2429,7 @@ TEST_CASE("VrApi cylinder sub-rects sit where the full layer shows their rows") 
     rows.push_back(bottom_up);
     return XR_SUCCESS;
   };
-  const float half = 0.5f * std::tan(std::numbers::pi_v<float> / 6);
+  const float half = 0.25f; // Centre of either half of a unit-high cylinder.
   // GLES reverses rows, so memory row 0 (the first half) is the bottom of the
   // full layer; Vulkan keeps memory order, so the first half is its top.
   for (auto [graphics, bottom_up, first] :
@@ -2447,6 +2447,7 @@ TEST_CASE("VrApi cylinder sub-rects sit where the full layer shows their rows") 
       for (const auto &layer : storage.cylinder) {
         CHECK(layer.pose.position.y == doctest::Approx(expected));
         CHECK(layer.centralAngle == doctest::Approx(std::numbers::pi_v<float>));
+        CHECK(layer.aspectRatio == doctest::Approx(2 * std::numbers::pi_v<float>));
       }
     }
   }
@@ -3104,10 +3105,13 @@ vr::abi::Cylinder head_locked_cylinder(vr::abi::TextureSwapChain *ring) {
   vr::abi::Cylinder cylinder{};
   cylinder.header = {3, 4, {1, 1, 1, 1}, 1, 0, 0};
   cylinder.head.pose.orientation.w = 1;
-  for (auto &t : cylinder.textures) {
+  for (int eye = 0; eye < 2; ++eye) {
+    auto &t = cylinder.textures[eye];
     t.chain = ring;
     t.rect = {0, 0, 1, 1};
     for (int i = 0; i < 4; ++i) t.tan_angles.m[i][i] = t.texture_matrix.m[i][i] = 1;
+    // Inverse model-view of the same unit cylinder from each mock eye.
+    t.tan_angles.m[0][3] = eye ? .032f : -.032f;
   }
   return cylinder;
 }
@@ -3133,7 +3137,7 @@ TEST_CASE("VrApi cylinders the host cannot compose are drawn at their true arc")
     // shows a frame of quads alone black).
     CHECK(ventureMockXrStats().projection == before.projection + 1);
     CHECK(ventureMockXrStats().quad == before.quad);
-    // The unit cylinder spans pi radians and tan(30 degrees) up and down:
+    // The unit cylinder spans pi radians and half a unit up and down:
     // the left of the view shows the image's left, its top the image's top.
     for (int eye = 0; eye < 2; ++eye) {
       CAPTURE(eye);
@@ -3142,8 +3146,8 @@ TEST_CASE("VrApi cylinders the host cannot compose are drawn at their true arc")
       CHECK(near(scene.pixel(eye, -.3f, -.15f), S::red));
       CHECK(near(scene.pixel(eye, .3f, -.15f), S::green));
       // Above and below the arc, the layers below show through.
-      CHECK(near(scene.pixel(eye, 0, .7f), S::clear));
-      CHECK(near(scene.pixel(eye, 0, -.7f), S::clear));
+      CHECK(near(scene.pixel(eye, 0, .54f), S::clear));
+      CHECK(near(scene.pixel(eye, 0, -.54f), S::clear));
     }
     // A texture matrix taking the image's right half across the whole arc.
     for (auto &t : cylinder.textures) t.texture_matrix.m[0][0] = .5f, t.texture_matrix.m[0][2] = .5f;
@@ -3174,6 +3178,67 @@ TEST_CASE("VrApi cylinders the host cannot compose are drawn at their true arc")
     cylinder.header = {3, 4, {.5f, .5f, .5f, 1}, 1, 0, 0};
     CHECK(scene.submit(cylinder.header) == 2);
     CHECK(near(scene.pixel(0, .3f, .15f), {128, 128, 128, 255}));
+  }
+}
+TEST_CASE("VrApi cylinder menu texels line up with the game's pointer in each eye") {
+  DrawnLayerScene scene;
+  auto menu = head_locked_cylinder(scene.ring());
+  menu.header.flags = 0;
+  // Tales from the Galaxy's Edge submits a mirrored 3400 x 2000 menu. Its
+  // 5.1 x 3 m surface is centred 2.95 m ahead and .32 m below the head.
+  XrView eyes[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+  for (int eye = 0; eye < 2; ++eye) {
+    const float x = eye ? .032f : -.032f;
+    eyes[eye].pose = {{0, 0, 0, 1}, {x, 0, 0}};
+    auto &t = menu.textures[eye];
+    auto &m = t.tan_angles.m;
+    m[0][0] = m[2][2] = 1 / 8.5f;
+    m[1][1] = -1 / 1.5f;
+    m[0][3] = x / 8.5f;
+    m[1][3] = -.32f / 1.5f;
+    m[2][3] = -5.55f / 8.5f;
+    auto &uv = t.texture_matrix.m;
+    uv[0][0] = std::numbers::pi_v<float> / .6f;
+    uv[0][2] = .5f - uv[0][0] / 2;
+    uv[1][1] = .5f;
+    uv[1][2] = .25f;
+  }
+  SUBCASE("host cylinders share a single surface") {
+    auto image = [](vr::abi::TextureSwapChain *, int, vr::abi::Rect, int, bool, XrSwapchainSubImage &) {
+      return XR_SUCCESS;
+    };
+    vr::LayerStorage storage;
+    std::vector<const XrCompositionLayerBaseHeader *> layers;
+    // A quarter turn puts the eye offsets along world Z. Each offset must
+    // cancel in the render head's frame before placing the cylinder.
+    menu.head.pose.orientation = {0, std::sqrt(.5f), 0, std::sqrt(.5f)};
+    menu.head.pose.position = {.2f, 1.6f, -1};
+    REQUIRE(vr::translate_layer(menu.header, eyes, image, storage, layers) == XR_SUCCESS);
+    REQUIRE(layers.size() == 2);
+    for (const auto &layer : storage.cylinder) {
+      CHECK(layer.pose.position.x == doctest::Approx(5.75f));
+      CHECK(layer.pose.position.y == doctest::Approx(1.28f));
+      CHECK(layer.pose.position.z == doctest::Approx(-1.f));
+      CHECK(layer.radius == doctest::Approx(8.5f));
+      CHECK(layer.centralAngle == doctest::Approx(.6f));
+      CHECK(layer.aspectRatio == doctest::Approx(1.7f));
+    }
+  }
+  SUBCASE("drawn menu has the same boundaries in the eye buffer") {
+    HostExtension hidden("XR_KHR_composition_layer_cylinder");
+    REQUIRE(scene.submit(menu.header) == 2);
+    for (int eye = 0; eye < 2; ++eye) {
+      CAPTURE(eye);
+      // A ray to the menu's vertical centre line, just either side of it.
+      const float x = -eyes[eye].pose.position.x / 2.95f;
+      CHECK(scene.pixel(eye, x - .005f, .15f)[0] < 128);
+      CHECK(scene.pixel(eye, x + .005f, .15f)[0] >= 128);
+      // Top edge at (1.5 - .32) / 2.95 = .4, bottom at -1.82 / 2.95.
+      CHECK(near(scene.pixel(eye, -.2f, .38f), DrawnLayerScene::blue));
+      CHECK(near(scene.pixel(eye, -.2f, .43f), DrawnLayerScene::clear));
+      CHECK(near(scene.pixel(eye, .2f, -.59f), DrawnLayerScene::green));
+      CHECK(near(scene.pixel(eye, .2f, -.65f), DrawnLayerScene::clear));
+    }
   }
 }
 TEST_CASE("VrApi drawn world-locked layers stay put in the world while the head moves") {

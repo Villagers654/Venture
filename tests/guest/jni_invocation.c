@@ -11,6 +11,8 @@ struct Invoke {
   jint (*get_env)(JavaVM*, void**, jint);
   jint (*attach_daemon)(JavaVM*, void**, void*);
 };
+extern void* dlopen(const char*, int);
+extern int dlclose(void*);
 extern void* dlsym(void*, const char*);
 extern char* dlerror(void);
 #define REQUIRE(value, code) do { if (!(value)) return code; } while (0)
@@ -23,6 +25,11 @@ int vtest_jni_invocation(void) {
   jint (*enumerate)(JavaVM**, jint, jint*) = dlsym(scope, "JNI_GetCreatedJavaVMs");
   void* (*get_namespace)(const char*) = dlsym(scope, "android_get_exported_namespace");
   REQUIRE(enumerate && get_namespace, 1);
+  // OVR Metrics Tool discovers the VM through a libandroid handle (#237).
+  void* android = dlopen("libandroid.so", 1);
+  REQUIRE(android, 19);
+  REQUIRE(dlsym(android, "JNI_GetCreatedJavaVMs") == (void*)enumerate, 20);
+  REQUIRE(dlclose(android) == 0, 21);
   JavaVM* vms[2] = {(JavaVM*)0x11111111, (JavaVM*)0x22222222};
   struct { jint before, count, after; } counts = {17, -1, 23};
   REQUIRE(enumerate(vms, 0, &counts.count) == 0, 2);

@@ -362,22 +362,27 @@ static XrResult translate_native(const LayerHeader &header, const XrView *eyes, 
       XrVector3f scale{};
       if (!texture_transform(t.texture_matrix))
         return unsupported("cylinder texture matrix is not a positive scale and offset");
-      auto r = layer_pose(unmirrored_cylinder(t.tan_angles), head(src.head), layer.pose, scale);
+      // VrApi's cylinder matrix inverts the model-view for this render eye.
+      // Undo the eye offset as well as the head pose or the menu acquires
+      // twice the stereo disparity of the game's pointer.
+      const auto frame = compose(head(src.head), eyes[eye].pose);
+      auto r = layer_pose(unmirrored_cylinder(t.tan_angles), frame, layer.pose, scale);
       if (XR_FAILED(r))
         return dst.reason = "cylinder matrix is not a rotation, translation and scale", r;
       if (!close(scale.x, scale.z))
         return unsupported("elliptical cylinder (x and z radii differ)");
-      // VrApi's canonical cylinder spans pi radians and +/-30 degrees high.
+      // The SDK's BuildCylinderLayer maps pi radians to one S unit and
+      // one local unit of height to one T unit, centred at (.5, .5).
       float sx = t.texture_matrix.m[0][0], sy = t.texture_matrix.m[1][1];
       float yaw = -pi * ((t.rect.x + t.rect.width / 2 - t.texture_matrix.m[0][2]) / sx - .5f);
       // T = 0 is memory row 0: the cylinder's bottom where rows are reversed,
       // its top where Vulkan keeps memory order.
-      float center = 2 * (t.rect.y + t.rect.height / 2 - t.texture_matrix.m[1][2]) / sy - 1;
-      float y = (api_bottom_up ? center : -center) * std::tan(pi / 6) * scale.y;
+      float center = (t.rect.y + t.rect.height / 2 - t.texture_matrix.m[1][2]) / sy - .5f;
+      float y = (api_bottom_up ? center : -center) * scale.y;
       layer.pose = compose(layer.pose, {{0, std::sin(yaw / 2), 0, std::cos(yaw / 2)}, {0, y, 0}});
       layer.radius = scale.x;
       layer.centralAngle = pi * t.rect.width / sx;
-      float height = 2 * std::tan(pi / 6) * scale.y * t.rect.height / sy;
+      float height = scale.y * t.rect.height / sy;
       if (layer.centralAngle <= 0 || layer.centralAngle > 2 * pi || height <= 0)
         return dst.reason = "cylinder arc outside (0, 2 pi] or no height", XR_ERROR_VALIDATION_FAILURE;
       layer.aspectRatio = layer.radius * layer.centralAngle / height;
@@ -572,16 +577,16 @@ static XrResult draw_layer(const LayerHeader &header, const XrView *eyes, LayerS
     }
   } else if (header.type == 3) {
     // The canonical cylinder: radius 1 about +Y, pi radians from S = 0 (left)
-    // to 1, tan(30 degrees) above and below the horizon.
+    // to 1, T = .5 at the horizon and one T unit per unit of height.
     const auto &src = reinterpret_cast<const Cylinder &>(header);
     const auto head = head_locked ? identity : pose(src.head.pose);
     for (int eye = 0; eye < 2 && XR_SUCCEEDED(r); ++eye) {
       const auto &t = src.textures[eye];
       if (!affine_texture(t.texture_matrix)) return XR_ERROR_VALIDATION_FAILURE;
-      r = prepare(eye, t.chain, t.index, t.rect, unmirrored_cylinder(t.tan_angles), head,
+      r = prepare(eye, t.chain, t.index, t.rect, unmirrored_cylinder(t.tan_angles), compose(head, eyes[eye].pose),
                   venture::xr::LayerShape::cylinder);
       if (XR_SUCCEEDED(r))
-        texture(layer.eyes[eye].placement, t.texture_matrix, 1 / pi, 0.5f, up / (2 * std::tan(pi / 6)), 0.5f);
+        texture(layer.eyes[eye].placement, t.texture_matrix, 1 / pi, 0.5f, up, 0.5f);
     }
   } else if (header.type == 5) {
     // An equirect at infinity: longitude from S = 0 to 1, latitude bottom to top.

@@ -386,14 +386,26 @@ TEST_CASE("GLES streaming maps keep no CPU mirror until a map preserves unwritte
   CHECK(call("glGetError") == GL_NO_ERROR);
   call("glDeleteBuffers", 1, &buffer);
 }
+TEST_CASE("GLES program cache keys distinguish shader initialization on the same renderer") {
+  constexpr auto version = "OpenGL ES 3.2 (ANGLE)";
+  constexpr auto init = "forceInitShaderVariables";
+  const auto key = gfx::host_gl_version(version, "GPU A", init);
+  CHECK(key != gfx::host_gl_version(version, "GPU A", {}));
+  CHECK(key != gfx::host_gl_version(version, "GPU B", init));
+  CHECK(key.starts_with(version));
+}
 TEST_CASE("gfx ANGLE binary cache identity and UE4 stereo framebuffer replay") {
   if (!have_angle()) return;
   EglSession egl;
+  // Tales uses a signed counter and an accumulator before assigning either.
+  // Bound this fixture independently so a regression cannot hang the GPU.
   const char* sources[] = {
       "#version 300 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,"
       "gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.5,1);}",
       "#version 300 es\nprecision highp float;uniform vec4 eyeColor;"
-      "out vec4 color;void main(){color=eyeColor;}"};
+      "out vec4 color;void main(){highp int tap;vec4 sum;"
+      "for(int n=0;n<4;++n){if(tap>=4)break;sum+=eyeColor*0.25;++tap;}"
+      "color=tap==4?sum:vec4(0.0);}"};
   GLuint shaders[2]{};
   const auto original = static_cast<GLuint>(call("glCreateProgram"));
   call("glProgramParameteri", original, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
@@ -448,6 +460,12 @@ TEST_CASE("gfx ANGLE binary cache identity and UE4 stereo framebuffer replay") {
   INFO(std::string_view(compatibility.data(), compatibility.size()));
   CHECK(version.find(std::string_view(compatibility.data(), compatibility.size())) !=
         std::string_view::npos);
+  // ANGLE accepts binaries made without local initialization. UE4 must see
+  // a different cache key even when ANGLE and the GPU driver are unchanged.
+  const auto raw = gfx::angle_function<PFNGLGETSTRINGPROC>("glGetString");
+  const auto* driver_version = reinterpret_cast<const char*>(raw(GL_VERSION));
+  const auto* renderer = reinterpret_cast<const char*>(raw(GL_RENDERER));
+  CHECK(version == gfx::host_gl_version(driver_version, renderer, "forceInitShaderVariables"));
 
   // Replay the observed Vader path: cached program, ordinary packed 2D eye
   // texture, reversed depth (clear 0 / GEQUAL), and depth/stencil discard.

@@ -851,6 +851,15 @@ GuestAddr Linker::symbol(Library* lib, std::string_view name) {
   for (auto* candidate : local_group(lib)) {
     auto d = lookup_one(candidate, name, {}); if (d.library) return symbol_address(s, d);
   }
+  // OVR Metrics Tool discovers the VM through libandroid's dependency chain
+  // (#237). Our synthetic libandroid has no DT_NEEDED entries. Forward just
+  // this lookup to ART so both handles return the same guest invocation stub.
+  if (name == "JNI_GetCreatedJavaVMs" && lib->soname() == "libandroid.so" && lib->is_hle()) {
+    if (auto art = s.names.find("libart.so"); art != s.names.end()) {
+      auto d = lookup_one(art->second.get(), name, {});
+      if (d.library) return symbol_address(s, d);
+    }
+  }
   for (auto* candidate : local_group(lib))
     if (auto* slot = dynamic_cast<HleLibrary*>(candidate); slot && activate_backing(slot, name)) return symbol(lib, name);
   last_error() = "symbol not found: " + std::string(name); return 0;

@@ -15,6 +15,7 @@
 #include "java/internal.h"
 #include "java_test_support.h"
 #ifdef VENTURE_TEST_JNI_INVOCATION_FIXTURE
+#include "hle/libandroid/libandroid.h"
 #include "java_invocation_fixture.h"
 #endif
 
@@ -981,6 +982,7 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
   env->DeleteLocalRef(object);
   env->DeleteLocalRef(cls);
 #ifdef VENTURE_TEST_JNI_INVOCATION_FIXTURE
+  hle::register_libandroid();
   CHECK(test::run_jni_invocation_fixture() == 0);
   std::thread invocation_worker([] { CHECK(test::run_jni_invocation_fixture() == 0); });
   invocation_worker.join();

@@ -47,6 +47,8 @@ T angle_function() {
 bool has_extension(std::string_view list, std::string_view name);
 const std::string& angle_error();
 bool angle_shared_device();
+// Enabled compiler overrides that affect binaries cached by the guest.
+std::string_view angle_shader_options();
 bool angle_uses_general_layout();
 // Host-only release on the owning thread, after its final guest call unwinds.
 // Does not initialize ANGLE or re-enter guest callbacks.

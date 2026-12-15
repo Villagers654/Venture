@@ -145,11 +145,9 @@ std::vector<GlRenderTiming> end_gl_render_timing(std::uint64_t frame);
 bool gl_dispatch_needs_run_loop();
 // Declines without waiting if validation could enter a guest-storage owner.
 bool try_gl_draw_dispatch(hle::CallContext& ctx);
-// ANGLE's GL_VERSION with a token hashed from ANGLE's real GL_RENDERER appended
-// to its vendor-specific information. GL_RENDERER reports the emulated headset,
-// so engines that key program-binary caches on GL_VERSION and GL_RENDERER (UE4)
-// would otherwise reuse binaries ANGLE rejects after a host GPU or driver change.
-std::string host_gl_version(std::string_view version, std::string_view renderer);
+// UE4 keys program binaries on GL_VERSION and the emulated GL_RENDERER.
+// Include ANGLE's real renderer and compiler options in the version token.
+std::string host_gl_version(std::string_view version, std::string_view renderer, std::string_view shader_options);
 void gl_error(GLenum error);
 // glShaderSource and glCreateShaderProgramv with integer varyings made flat.
 void guest_shader_source(GLuint shader, GLsizei count, const GLchar* const* strings,

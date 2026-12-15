@@ -65,6 +65,7 @@ std::string url_for_log(std::string_view url);
 // AppImage); throws if it could not be started.
 void start_detached(const fs::path &executable, const std::vector<std::string> &args);
 std::string tail_log(const fs::path &file, size_t limit = 16 * 1024);
+std::string runtime_failure_tail(const fs::path &log, const fs::path &console);
 // The cause HotSpot records in its fatal error report (-XX:ErrorFile), in the
 // words Venture's own crash reporter uses: "Host exception 0xc0000005 at
 // vulkan-1.dll+0x486d0 (Java thread UnityMain)" for a native crash on a Java

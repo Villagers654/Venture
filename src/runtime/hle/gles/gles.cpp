@@ -78,7 +78,7 @@ void build_extensions(GlContextState& state) {
     state.major_version = version[10] - '0';
   const auto* renderer = reinterpret_cast<const char*>(
       angle_function<PFNGLGETSTRINGPROC, "glGetString">()(GL_RENDERER));
-  if (version && renderer) state.version_string = host_gl_version(version, renderer);
+  if (version && renderer) state.version_string = host_gl_version(version, renderer, angle_shader_options());
   // ANGLE offers ASTC on every Vulkan GPU and, without native support (NVIDIA,
   // AMD), decodes it to RGBA8 itself. Those textures overran 8 GB GPUs
   // (Hellsweeper VR: 11.6 GB in use, GL_OUT_OF_MEMORY, black screen), so the
@@ -153,9 +153,12 @@ const GLubyte* get_string(GLenum name) {
   return value;
 }
 }  // namespace
-std::string host_gl_version(std::string_view version, std::string_view renderer) {
+std::string host_gl_version(std::string_view version, std::string_view renderer, std::string_view shader_options) {
   std::uint64_t hash = 0xcbf29ce484222325ull;  // FNV-1a
   for (unsigned char c : renderer) hash = (hash ^ c) * 0x100000001b3ull;
+  // ANGLE keys its own blobs on compile options, but glProgramBinary also
+  // accepts programs compiled before forceInitShaderVariables was enabled.
+  for (unsigned char c : shader_options) hash = (hash ^ c) * 0x100000001b3ull;
   return std::format("{} host {:016x}", version, hash);
 }
 namespace {

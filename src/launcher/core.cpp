@@ -2767,8 +2767,7 @@ void Core::tick() {
           r.failure = i18n::trf("It showed the message \"{0}\" and then quit.", dialog);
           error(i18n::trf("{0} closed: {1}", entry ? entry->name : id, r.failure));
         } else if (*r.exit != 0) {
-          // A runtime that failed before opening its log still wrote stderr.
-          const auto tail = r.tail.empty() ? tail_log(r.console) : r.tail;
+          const auto tail = runtime_failure_tail(r.log, r.console);
           r.failure = library::runtime_failure(tail, *r.exit);
           auto entry = game(id);
           // A crash inside an implicit OpenXR layer another program registered
