@@ -153,6 +153,22 @@ bool open_url(std::string_view url) {
   return take_exception(e).empty() && opened;
 }
 
+std::optional<TouchConfig> touch_config() {
+  if (!ready() || !g_classes.device) return std::nullopt;
+  JNIEnv* e = env();
+  LocalFrame frame(e);
+  jmethodID id = e->GetStaticMethodID(g_classes.device, "touchConfig", "()[F");
+  if (!id) {
+    e->ExceptionClear();
+    return std::nullopt;
+  }
+  auto* values = static_cast<jfloatArray>(e->CallStaticObjectMethod(g_classes.device, id));
+  if (!take_exception(e).empty() || !values || e->GetArrayLength(values) < 5) return std::nullopt;
+  float v[5] = {};
+  e->GetFloatArrayRegion(values, 0, 5, v);
+  return TouchConfig{v[0], v[1], v[2], v[3], v[4]};
+}
+
 std::string take_exception(JNIEnv* env) {
   if (!env->ExceptionCheck()) return {};
   jthrowable error = env->ExceptionOccurred();

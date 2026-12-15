@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.view.ViewConfiguration;
 
 import org.libsdl.app.SDLActivity;
 
@@ -21,6 +22,19 @@ final class Device {
         Context context = context();
         if (!(context instanceof Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         context.startActivity(intent);
+    }
+
+    /**
+     * The numbers Android gives every list for a finger (ViewConfiguration), for
+     * Venture's own: how far it moves before it drags (px), the slowest and fastest
+     * fling (px/s), the scroll friction and the display density.
+     */
+    static float[] touchConfig() {
+        Context context = context();
+        ViewConfiguration view = ViewConfiguration.get(context);
+        return new float[] {view.getScaledTouchSlop(), view.getScaledMinimumFlingVelocity(),
+                            view.getScaledMaximumFlingVelocity(), ViewConfiguration.getScrollFriction(),
+                            context.getResources().getDisplayMetrics().density};
     }
 
     /** Opens a link in the device's browser; false when nothing can show it. */

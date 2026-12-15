@@ -7,6 +7,7 @@
 #include <jni.h>
 
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,6 +47,14 @@ std::string take_exception(JNIEnv*);
 
 // Opens a link in the device's browser (Device.openUrl); false when it cannot.
 bool open_url(std::string_view url);
+
+// What Android gives every list for a finger (ViewConfiguration, Device.touchConfig):
+// how far it moves before it drags and the slowest and fastest fling, in the
+// display's pixels, the scroll friction and the display density.
+struct TouchConfig {
+  float slop = 0, min_fling = 0, max_fling = 0, friction = 0, density = 0;
+};
+std::optional<TouchConfig> touch_config();
 
 // A local reference frame for the scope: every local made inside is freed.
 class LocalFrame {
