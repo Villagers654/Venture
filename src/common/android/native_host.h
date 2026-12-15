@@ -29,6 +29,7 @@ struct ApkProfile {
   // <activity-alias> elements (which some shells do not start), sorted.
   std::vector<std::string> activity_categories, alias_categories;
   std::vector<std::string> required_features, native_libraries;
+  std::vector<std::string> permissions;  // what the manifest asks (<uses-permission>)
   // ABI -> libraries of that slice that are Meta's platform loader under
   // another name (an SDK's renamed copy), found by what they export.
   std::map<std::string, std::vector<std::string>> platform_copies;
@@ -54,7 +55,20 @@ struct HostProfile {
   // The library the device's system-wide runtime manifest names (see
   // system_runtime_library), when it has one.
   std::string xr_system_library;
+  // Of xr_permission_names(), the ones the device defines (Android XR's).
+  std::vector<std::string> xr_permissions;
 };
+
+// The XR permissions a Quest game's Meta permissions stand for on another
+// headset's Android, which knows only its own (Android XR: developer.android.com
+// /develop/xr/permissions and /develop/xr/openxr/extensions; Meta's Horizon OS
+// docs for what each of its own grants). Of `requested`, each Meta permission
+// with a counterpart gives those of its counterparts in `defined`, once each, in
+// the table's order. Meta's with none (cloud anchor sharing, the boundary,
+// colocation, render models) give nothing; on a phone `defined` is empty.
+std::vector<std::string> xr_permissions(std::span<const std::string> requested, std::span<const std::string> defined);
+// Every Android permission the table can give: what a headset is asked whether it defines.
+std::vector<std::string_view> xr_permission_names();
 
 // The runtime library named by the system-wide runtime manifest the Khronos
 // Android loader built for `abi` falls back to when no runtime broker answers:
@@ -108,6 +122,9 @@ struct Plan {
   // System libraries the manifest declares (<uses-native-library>, not
   // required) so the game's loader may open the device's OpenXR runtime.
   std::vector<std::string> native_libraries;
+  // The headset's own XR permissions for the Meta ones the game asks
+  // (xr_permissions): declared, and asked when the game starts.
+  std::vector<std::string> xr_permissions;
   bool supplies_vrapi() const;
   bool supplies_xr_loader() const;
   std::vector<std::string> add_categories;

@@ -43,7 +43,7 @@ namespace nh = venture::android::native_host;
 namespace {
 // Changes whenever Venture's adaptation of a game changes, so a new Venture
 // reinstalls the games it adapted with the older one.
-constexpr std::string_view kAdaptation = VENTURE_VERSION " android-xr-14";
+constexpr std::string_view kAdaptation = VENTURE_VERSION " android-xr-15";
 
 jmethodID method(JNIEnv* env, const char* name, const char* signature) {
   if (!jni::ready() || !jni::classes().installer) throw std::runtime_error("Venture's installer is unavailable.");
@@ -202,6 +202,14 @@ Probe probe() {
       if (pair.is_array() && pair.size() == 2 && pair[0].is_string() && pair[1].is_string())
         host.launch_metadata.emplace_back(pair[0].get<std::string>(), pair[1].get<std::string>());
   nh::complete_launch_markers(host, str(json, "manufacturer"), str(json, "brand"), str(json, "model"));
+  // The XR permissions the device defines (Android XR's): a game asking Meta's gets these.
+  for (const auto name : nh::xr_permission_names()) {
+    JNIEnv* env = jni::env();
+    jni::LocalFrame frame(env);
+    const bool defined = env->CallStaticBooleanMethod(
+        jni::classes().installer, method(env, "permissionDefined", "(Ljava/lang/String;)Z"), text(env, name));
+    if (jni::take_exception(env).empty() && defined) host.xr_permissions.emplace_back(name);
+  }
   // A VrApi implementation is a system library any app may load.
   if (void* vrapi = dlopen("libvrapi.so", RTLD_NOW | RTLD_LOCAL)) {
     host.vrapi = true;
@@ -268,6 +276,31 @@ struct Installed {
   std::int64_t version = -1;
   bool ours = false, current = false;
 };
+// Of the headset's XR permissions (native_host::xr_permission_names), the ones the
+// installed `package` declares and has not been granted.
+Json permissions_to_ask(const std::string& package) {
+  std::string names;
+  for (const auto name : nh::xr_permission_names()) names.append(name).push_back('\n');
+  JNIEnv* env = jni::env();
+  jni::LocalFrame frame(env);
+  auto* asked = static_cast<jstring>(env->CallStaticObjectMethod(
+      jni::classes().installer,
+      method(env, "permissionsToAsk", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), text(env, package),
+      text(env, names)));
+  Json out = Json::array();
+  if (const auto error = jni::take_exception(env); !error.empty()) {
+    log::warn("headset", "could not read {}'s permissions: {}", package, error);
+    return out;
+  }
+  const auto lines = asked ? jni::utf8(env, asked) : std::string();
+  for (std::string_view rest = lines; !rest.empty();) {
+    const auto line = rest.substr(0, rest.find('\n'));
+    rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+    if (!line.empty()) out.push_back(std::string(line));
+  }
+  return out;
+}
+
 Installed installed(const meta::Plan& plan, const fs::path& data) {
   JNIEnv* env = jni::env();
   jni::LocalFrame frame(env);
@@ -506,6 +539,13 @@ void play(const library::Install& install, const std::string& account, const fs:
               adapted.replace.size(), adapted.quest_layer);
   }
 
+  // The headset's XR permissions the adapted game declares and has not been
+  // granted (native_host::xr_permissions): the game asks them as it starts
+  // (game/PlatformInit.java), with Android's own prompt, since it asks only Meta's.
+  if (const auto asked = permissions_to_ask(package); !asked.empty()) {
+    effective["xrPermissions"] = asked;
+    paths::atomic_write(config, effective.dump());
+  }
   // Expansion and asset files go to Android/obb/<package>, where the game
   // reads them, with their catalog (plan.json) for the Platform loader's
   // asset file calls. This comes after the install: on Android 11 and later

@@ -28,6 +28,7 @@ struct Manifest {
   bool vr_only = false;
   bool horizon_platform = false;  // OS-supplied Horizon Platform Java client requested
   std::vector<std::string> native_libraries;  // <uses-native-library> names: system libraries the app asks for
+  std::vector<std::string> permissions;       // <uses-permission> (and -sdk-23) names
 };
 // AOSP ResourceTypes.h binary XML; throws for malformed input or a manifest
 // without a package.

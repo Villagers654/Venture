@@ -765,6 +765,69 @@ TEST_CASE("a renamed copy of the platform loader becomes an alias of Venture's o
   CHECK_FALSE(meta.platform_broker);
 }
 
+TEST_CASE("a Quest game's Meta XR permissions become the ones the headset defines") {
+  // As the XREAL Aura's Android XR defines them (dumpsys package permissions, 14-dec).
+  const std::vector<std::string> aura = {
+      "android.permission.HAND_TRACKING",          "android.permission.EYE_TRACKING_COARSE",
+      "android.permission.EYE_TRACKING_FINE",      "android.permission.FACE_TRACKING",
+      "android.permission.SCENE_UNDERSTANDING_COARSE", "android.permission.SCENE_UNDERSTANDING_FINE",
+      "com.android.extensions.xr.BODY_TRACKING"};
+  // What Synth Riders and Puzzling Places ask.
+  const std::vector<std::string> synth = {"com.oculus.permission.BODY_TRACKING", "android.permission.RECORD_AUDIO",
+                                          "com.oculus.permission.USE_ANCHOR_API", "com.oculus.permission.USE_SCENE",
+                                          "com.oculus.permission.HAND_TRACKING", "com.oculus.permission.RENDER_MODEL",
+                                          "com.oculus.permission.BOUNDARY_VISIBILITY"};
+  const std::vector<std::string> puzzling = {
+      "com.oculus.permission.HAND_TRACKING", "com.oculus.permission.EYE_TRACKING",
+      "com.oculus.permission.USE_ANCHOR_API", "com.oculus.permission.IMPORT_EXPORT_IOT_MAP_DATA",
+      "com.oculus.permission.BOUNDARY_VISIBILITY", "com.oculus.permission.USE_COLOCATION_DISCOVERY_API"};
+  CHECK(nh::xr_permissions(synth, aura) ==
+        std::vector<std::string>{"android.permission.HAND_TRACKING", "com.android.extensions.xr.BODY_TRACKING",
+                                 "android.permission.SCENE_UNDERSTANDING_COARSE",
+                                 "android.permission.SCENE_UNDERSTANDING_FINE"});
+  CHECK(nh::xr_permissions(puzzling, aura) ==
+        std::vector<std::string>{"android.permission.HAND_TRACKING", "android.permission.EYE_TRACKING_FINE",
+                                 "android.permission.EYE_TRACKING_COARSE",
+                                 "android.permission.SCENE_UNDERSTANDING_COARSE"});
+  // A phone defines none: a game there is left as it is.
+  CHECK(nh::xr_permissions(synth, {}).empty());
+  // The body's permission by the name the headset defines, the docs' one where that is it.
+  CHECK(nh::xr_permissions(synth, std::vector<std::string>{"android.permission.BODY_TRACKING"}) ==
+        std::vector<std::string>{"android.permission.BODY_TRACKING"});
+  // Every name the table gives is one a headset is asked about.
+  const auto names = nh::xr_permission_names();
+  for (const auto& name : aura) CHECK(std::ranges::find(names, name) != names.end());
+}
+
+TEST_CASE("a game asking Meta's XR permissions is given the headset's own, declared in its manifest") {
+  auto manifest = quest_manifest();
+  manifest.children.insert(manifest.children.begin(),
+                           {{"uses-permission", {text("name", kName, "com.oculus.permission.HAND_TRACKING")}},
+                            {"uses-permission-sdk-23", {text("name", kName, "com.oculus.permission.USE_SCENE")}},
+                            {"uses-permission", {text("name", kName, "com.oculus.permission.BOUNDARY_VISIBILITY")}}});
+  const auto original = compile(manifest);
+  const auto parsed = android::parse_manifest(original);
+  CHECK(parsed.permissions == std::vector<std::string>{"com.oculus.permission.HAND_TRACKING",
+                                                       "com.oculus.permission.USE_SCENE",
+                                                       "com.oculus.permission.BOUNDARY_VISIBILITY"});
+  const auto apk = nh::profile(parsed, quest_entries());
+  auto host = other_host();
+  host.xr_permissions = {"android.permission.HAND_TRACKING", "android.permission.SCENE_UNDERSTANDING_COARSE"};
+  const auto plan = nh::plan(apk, host);
+  CHECK(plan.xr_permissions == std::vector<std::string>{"android.permission.HAND_TRACKING",
+                                                         "android.permission.SCENE_UNDERSTANDING_COARSE"});
+  const auto doc = android::axml::parse(nh::adapt_manifest(original, plan));
+  CHECK(child(doc.root, "uses-permission", "android.permission.HAND_TRACKING"));
+  CHECK(child(doc.root, "uses-permission", "android.permission.SCENE_UNDERSTANDING_COARSE"));
+  CHECK_FALSE(child(doc.root, "uses-permission", "android.permission.SCENE_UNDERSTANDING_FINE"));
+  // On a Meta headset the game's own permissions are the right ones.
+  CHECK(nh::plan(apk, meta_host()).xr_permissions.empty());
+  // A game Venture adds no start-up code to could not ask them.
+  auto flat = apk;
+  flat.slices = {{"arm64-v8a", {"libmain.so"}}};
+  CHECK(nh::plan(flat, host).xr_permissions.empty());
+}
+
 TEST_CASE("a game using only Venture XR gets settings without a Platform connection") {
   nh::Plan plan;
   plan.replace.push_back({"libopenxr_loader.so", nh::Supply::openxr_loader});

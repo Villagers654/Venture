@@ -385,6 +385,42 @@ final class Installer {
     }
 
     /**
+     * Whether this device defines a permission: the XR ones a game Venture adapts
+     * may be given (native_host::xr_permission_names).
+     */
+    static boolean permissionDefined(String name) {
+        try {
+            Native.appContext.getPackageManager().getPermissionInfo(name, 0);
+            return true;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Of `names` (one per line), the permissions the installed `packageName`
+     * declares and has not been granted, one per line: what the game asks when it
+     * starts (game/PlatformInit.java).
+     */
+    static String permissionsToAsk(String packageName, String names) {
+        PackageManager packages = Native.appContext.getPackageManager();
+        StringBuilder out = new StringBuilder();
+        try {
+            PackageInfo info = packages.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS);
+            java.util.Set<String> declared = new java.util.HashSet<>();
+            if (info.requestedPermissions != null) java.util.Collections.addAll(declared, info.requestedPermissions);
+            for (String name : names.split("\n")) {
+                if (name.isEmpty() || !declared.contains(name)) continue;
+                if (packages.checkPermission(name, packageName) != PackageManager.PERMISSION_GRANTED)
+                    out.append(name).append('\n');
+            }
+        } catch (PackageManager.NameNotFoundException ignored) {
+            // Not installed: nothing to ask.
+        }
+        return out.toString();
+    }
+
+    /**
      * The OpenXR runtime each runtime broker names for each of this device's
      * ABIs (the Khronos Android loader's broker contract:
      * content://AUTHORITY/openxr/1/abi/ABI/runtimes/active), as a JSON array of

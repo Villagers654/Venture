@@ -6,6 +6,7 @@
 #include "common/quest_xr_surface.h"
 
 #include <algorithm>
+#include <array>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -44,6 +45,7 @@ ApkProfile profile(const Manifest& manifest, std::span<const std::string> entry_
   out.target_sdk = manifest.target_sdk;
   out.required_features = manifest.required_features;
   out.native_libraries = manifest.native_libraries;
+  out.permissions = manifest.permissions;
   std::set<std::string> activity, alias;
   for (const auto& filter : manifest.launch_filters)
     (filter.alias ? alias : activity).insert(filter.categories.begin(), filter.categories.end());
@@ -136,8 +138,53 @@ std::string system_runtime_library(std::string_view abi, const fs::path& root) {
   return {};
 }
 
+namespace {
+// Meta's permission and what it stands for on Android XR. Hand tracking's joints and mesh need HAND_TRACKING (pinch,
+// poke, aim and grip do not); eye tracking's gaze and foveation need EYE_TRACKING_FINE, its coarse pose
+// EYE_TRACKING_COARSE; the body's permission has two names, the docs' android.permission.BODY_TRACKING and the one the
+// platform defines and Google's Unity package asks, com.android.extensions.xr.BODY_TRACKING: whichever the headset
+// defines. Scene data takes SCENE_UNDERSTANDING_COARSE (planes, anchors, raycasts) and _FINE (depth, meshing); anchors
+// alone the coarse one.
+struct XrPermission {
+  std::string_view meta;
+  std::array<std::string_view, 2> android;
+};
+constexpr XrPermission kXrPermissions[] = {
+    {"com.oculus.permission.HAND_TRACKING", {"android.permission.HAND_TRACKING"}},
+    {"com.oculus.permission.EYE_TRACKING",
+     {"android.permission.EYE_TRACKING_FINE", "android.permission.EYE_TRACKING_COARSE"}},
+    {"com.oculus.permission.FACE_TRACKING", {"android.permission.FACE_TRACKING"}},
+    {"com.oculus.permission.BODY_TRACKING",
+     {"com.android.extensions.xr.BODY_TRACKING", "android.permission.BODY_TRACKING"}},
+    {"com.oculus.permission.USE_SCENE",
+     {"android.permission.SCENE_UNDERSTANDING_COARSE", "android.permission.SCENE_UNDERSTANDING_FINE"}},
+    {"com.oculus.permission.USE_ANCHOR_API", {"android.permission.SCENE_UNDERSTANDING_COARSE"}},
+};
+}  // namespace
+
+std::vector<std::string> xr_permissions(std::span<const std::string> requested, std::span<const std::string> defined) {
+  std::vector<std::string> out;
+  for (const auto& entry : kXrPermissions) {
+    if (std::ranges::find(requested, entry.meta) == requested.end()) continue;
+    for (const auto name : entry.android)
+      if (!name.empty() && std::ranges::find(defined, name) != defined.end() &&
+          std::ranges::find(out, name) == out.end())
+        out.emplace_back(name);
+  }
+  return out;
+}
+
+std::vector<std::string_view> xr_permission_names() {
+  std::vector<std::string_view> out;
+  for (const auto& entry : kXrPermissions)
+    for (const auto name : entry.android)
+      if (!name.empty() && std::ranges::find(out, name) == out.end()) out.push_back(name);
+  return out;
+}
+
 Plan plan(const ApkProfile& apk, const HostProfile& host) {
   Plan out;
+  out.xr_permissions = xr_permissions(apk.permissions, host.xr_permissions);
   if (host.android_api > 0 && apk.min_sdk > host.android_api)
     out.blockers.push_back("The game needs Android API " + std::to_string(apk.min_sdk) + "; the headset has " +
                            std::to_string(host.android_api) + ".");
@@ -223,6 +270,9 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
     if (!contains(apk.activity_categories, category) && !contains(out.add_categories, category))
       out.add_categories.push_back(category);
   out.set_metadata = host.launch_metadata;
+  // Venture's start-up code (game/PlatformInit.java) asks them: a game it adds
+  // none to would declare them and never ask.
+  if (!out.platform_broker && !out.supplies_xr_loader()) out.xr_permissions.clear();
   return out;
 }
 
@@ -376,6 +426,7 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
           }))
         queries.children.push_back(named("package", std::string(kVenturePackage)));
     }
+    for (const auto& name : plan.xr_permissions) permission(name);
     if (khronos_loader) {
       permission(kOpenXrPermission);
       permission(kOpenXrSystemPermission);
