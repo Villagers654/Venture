@@ -3,6 +3,7 @@
 // plan, adapt the game's APK, sign and install it through the app's Java
 // Installer, copy its expansion files, record it for the Platform broker and
 // start it.
+#include "launcher/headset_identity.h"
 #include "launcher/headset_play.h"
 
 #include "launcher/headset_check.h"
@@ -215,8 +216,8 @@ Probe probe() {
     host.vrapi = true;
     dlclose(vrapi);
   }
-  // What the loader Venture supplies finds for the device's preferred ABI.
-  if (!host.abis.empty()) host.xr_system_library = nh::system_runtime_library(host.abis.front());
+  // What the loader Venture supplies finds for each of the device's ABIs.
+  host.xr_system_libraries = nh::system_runtime_libraries(host.abis);
   if (g_runtime_file.empty())
     probe_xr(host, facts.runtime);
   else
@@ -250,6 +251,29 @@ const meta::File* first(const meta::Plan& plan, std::string_view kind) {
 fs::path stamp_file(const fs::path& data, std::string_view package) {
   if (!paths::safe_name(package)) throw std::runtime_error("The game's package name is not valid.");
   return data / "headset" / "adapted" / paths::from_utf8(package);
+}
+// Beside it, <package>.xr-permissions: the XR permissions Venture added to
+// the game when it adapted it ("added") and the ones the game has asked so far
+// ("asked"), which stay through updates.
+fs::path permissions_file(const fs::path& data, std::string_view package) {
+  auto file = stamp_file(data, package);
+  file += ".xr-permissions";
+  return file;
+}
+std::vector<std::string> strings(const Json& json, const char* key) {
+  std::vector<std::string> out;
+  if (auto it = json.find(key); it != json.end() && it->is_array())
+    for (const auto& s : *it)
+      if (s.is_string()) out.push_back(s.get<std::string>());
+  return out;
+}
+Json read_permissions(const fs::path& file) {
+  try {
+    if (fs::exists(file)) return paths::read_json(file);
+  } catch (const std::exception& e) {
+    log::warn("headset", "could not read {}: {}", paths::utf8(file), e.what());
+  }
+  return Json::object();
 }
 std::string stamp(const meta::Plan& plan) {
   // A patched APK and its restored original share the same store build.
@@ -411,7 +435,7 @@ void play(const library::Install& install, const std::string& account, const fs:
       if (const auto* entry = archive.find("AndroidManifest.xml")) {
         const auto xml = archive.read(*entry);
         const auto supported = manifest_supported_devices(std::as_bytes(std::span(xml)));
-        effective["headset"] = select_device_identity(supported).manifest_name;
+        effective["headset"] = game_headset("", supported).manifest_name;
       }
     } catch (const std::exception&) {
       log::warn("headset", "Could not resolve automatic headset from the manifest");
@@ -422,15 +446,16 @@ void play(const library::Install& install, const std::string& account, const fs:
   // by make and model (on a Quest title, the profile that has Vulkan) and Unity's
   // Oculus plugin checks the maker. The game process presents the headset the
   // game runs as there (game/PlatformInit.java), the product the desktop runtime
-  // presents through its system properties. A Meta headset reports itself.
-  if (!host().vrapi)
-    if (const auto* device = named_device_identity(str(effective, "headset"))) {
-      const auto product = android_product(*device);
-      effective["androidBuild"] = {{"MANUFACTURER", std::string(product.manufacturer)},
-                                   {"BRAND", std::string(product.brand)},
-                                   {"MODEL", std::string(product.model)},
-                                   {"DEVICE", std::string(product.device)},
-                                   {"PRODUCT", std::string(product.name)}};
+  // presents through its system properties. Where games already know the
+  // device by its own (a Pico, a Pimax), only a game whose settings ask
+  // (native_host::presents_headset). A Meta headset reports itself.
+  if (const auto* device = named_device_identity(str(effective, "headset")))
+    if (const auto product = android_build(host(), str(effective, "identity"), *device)) {
+      effective["androidBuild"] = {{"MANUFACTURER", std::string(product->manufacturer)},
+                                   {"BRAND", std::string(product->brand)},
+                                   {"MODEL", std::string(product->model)},
+                                   {"DEVICE", std::string(product->device)},
+                                   {"PRODUCT", std::string(product->name)}};
     }
   paths::atomic_write(config, effective.dump());
   const std::int64_t version = version_code(plan);
@@ -535,16 +560,31 @@ void play(const library::Install& install, const std::string& account, const fs:
     const auto stamp_path = stamp_file(data, package);
     fs::create_directories(stamp_path.parent_path());
     paths::atomic_write(stamp_path, stamp(plan));
+    auto permissions = read_permissions(permissions_file(data, package));
+    permissions["added"] = adapted.xr_permissions;
+    paths::atomic_write(permissions_file(data, package), permissions.dump());
     log::info("headset", "installed {} {} ({} replacements, layer {})", package, plan.version,
               adapted.replace.size(), adapted.quest_layer);
   }
 
-  // The headset's XR permissions the adapted game declares and has not been
-  // granted (native_host::xr_permissions): the game asks them as it starts
-  // (game/PlatformInit.java), with Android's own prompt, since it asks only Meta's.
-  if (const auto asked = permissions_to_ask(package); !asked.empty()) {
-    effective["xrPermissions"] = asked;
-    paths::atomic_write(config, effective.dump());
+  // The XR permissions Venture added that the game does not hold and has not
+  // asked yet (native_host::xr_permissions_to_ask): the game asks them as it
+  // starts (game/PlatformInit.java), with Android's own prompt, since it asks
+  // only Meta's. Once each: a denial stands.
+  {
+    const auto file = permissions_file(data, package);
+    auto permissions = read_permissions(file);
+    std::vector<std::string> not_granted;
+    for (const auto& name : permissions_to_ask(package)) not_granted.push_back(name.get<std::string>());
+    auto asked = strings(permissions, "asked");
+    const auto ask = nh::xr_permissions_to_ask(strings(permissions, "added"), not_granted, asked);
+    if (!ask.empty()) {
+      effective["xrPermissions"] = ask;
+      paths::atomic_write(config, effective.dump());
+      asked.insert(asked.end(), ask.begin(), ask.end());
+      permissions["asked"] = asked;
+      paths::atomic_write(file, permissions.dump());
+    }
   }
   // Expansion and asset files go to Android/obb/<package>, where the game
   // reads them, with their catalog (plan.json) for the Platform loader's

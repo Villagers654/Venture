@@ -42,8 +42,8 @@ std::string describe_host(const nh::HostProfile& host, const HostFacts& facts) {
     out += std::format("Runtime broker ({}, {}): {} {}{}\n", r.broker, r.abi, r.package, r.library,
                        r.present ? "" : " (library not found)");
   if (facts.runtimes.empty()) out += "Runtime brokers: none answered\n";
-  if (!host.xr_system_library.empty())
-    out += std::format("System runtime manifest: {}\n", host.xr_system_library);
+  for (const auto& [abi, library] : host.xr_system_libraries)
+    out += std::format("System runtime manifest ({}): {}\n", abi, library);
   std::vector<std::string> extensions;
   for (const auto& [name, version] : host.xr_extensions) extensions.push_back(std::format("{} v{}", name, version));
   out += std::format("OpenXR extensions ({}): {}\n", extensions.size(), join(extensions));

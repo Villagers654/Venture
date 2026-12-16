@@ -211,9 +211,12 @@ struct Settings {
   const controls::Config& gear_controls_for(std::string_view app_id) const;
   // The headset and controllers games are told they run on (the Controls page,
   // and a game's own over it): a DeviceIdentity name ("quest2") and a Touch
-  // controller ("touch", "touch_pro", "touch_plus"); empty is automatic.
+  // controller ("touch", "touch_pro", "touch_plus"); empty is automatic. Where
+  // games run as the device's own apps, `identity` is whether their Android
+  // (android.os.Build) reports that headset too: "headset", "device" (the
+  // device's own), or empty, automatic (native_host::presents_headset).
   struct Emulated {
-    std::string headset, controller;
+    std::string headset, controller, identity;
     bool operator==(const Emulated &) const = default;
   };
   Emulated emulated;

@@ -111,12 +111,19 @@ void complete_launch_markers(HostProfile& host, std::string_view manufacturer,
       host.launch_metadata.emplace_back(key, "vr");
   };
   if (matches("pico")) {
+    host.own_identity = true;
     category("com.picovr.intent.category.VR");
     category("org.khronos.openxr.intent.category.IMMERSIVE_HMD");
     metadata("pvr.app.type");
   } else if (matches("pimax")) {
+    host.own_identity = true;
     metadata("com.pimax.vr.application.mode");
   }
+}
+
+bool presents_headset(const HostProfile& host, std::string_view identity) {
+  if (host.vrapi || identity == "device") return false;
+  return identity == "headset" || !host.own_identity;
 }
 
 std::string system_runtime_library(std::string_view abi, const fs::path& root) {
@@ -136,6 +143,13 @@ std::string system_runtime_library(std::string_view abi, const fs::path& root) {
       return library.is_string() ? fs::path(library.get<std::string>()).filename().string() : std::string();
     }
   return {};
+}
+
+std::map<std::string, std::string> system_runtime_libraries(std::span<const std::string> abis, const fs::path& root) {
+  std::map<std::string, std::string> out;
+  for (const auto& abi : abis)
+    if (auto library = system_runtime_library(abi, root); !library.empty()) out.emplace(abi, std::move(library));
+  return out;
 }
 
 namespace {
@@ -182,9 +196,20 @@ std::vector<std::string_view> xr_permission_names() {
   return out;
 }
 
+std::vector<std::string> xr_permissions_to_ask(std::span<const std::string> added,
+                                               std::span<const std::string> not_granted,
+                                               std::span<const std::string> asked) {
+  std::vector<std::string> out;
+  for (const auto& name : added)
+    if (std::ranges::find(not_granted, name) != not_granted.end() && std::ranges::find(asked, name) == asked.end())
+      out.push_back(name);
+  return out;
+}
+
 Plan plan(const ApkProfile& apk, const HostProfile& host) {
   Plan out;
   out.xr_permissions = xr_permissions(apk.permissions, host.xr_permissions);
+  std::erase_if(out.xr_permissions, [&](const std::string& name) { return contains(apk.permissions, name); });
   if (host.android_api > 0 && apk.min_sdk > host.android_api)
     out.blockers.push_back("The game needs Android API " + std::to_string(apk.min_sdk) + "; the headset has " +
                            std::to_string(host.android_api) + ".");
@@ -224,9 +249,12 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
   const auto& libraries = slice != apk.slices.end() ? slice->second : none;
   const bool xr = std::ranges::any_of(kXrLibraries, [&](auto name) { return contains(libraries, name); });
   // The game's loader opens the device's runtime in the game's own process,
-  // where Android allows a system library only when the manifest declares it.
-  if (xr && !host.xr_system_library.empty() && !contains(apk.native_libraries, host.xr_system_library))
-    out.native_libraries.push_back(host.xr_system_library);
+  // where Android allows a system library only when the manifest declares it:
+  // the one the manifest for the game's ABI names (a 32-bit game on a device
+  // with both gets the 32-bit runtime's).
+  if (const auto library = host.xr_system_libraries.find(out.abi);
+      xr && library != host.xr_system_libraries.end() && !contains(apk.native_libraries, library->second))
+    out.native_libraries.push_back(library->second);
 
   // Meta's libraries stand in for services a Meta headset provides; replace
   // only those the device does not provide itself.

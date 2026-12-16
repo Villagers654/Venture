@@ -87,7 +87,7 @@ if(WIN32)
   set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/generated/launcher/launcher.rc PROPERTIES OBJECT_DEPENDS ${VENTURE_ICON})
   target_sources(venture PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/launcher/launcher.rc ${VENTURE_ICON})
 elseif(ANDROID)
-  target_sources(venture_launcher_core PRIVATE platform/android/headset_play.cpp
+  target_sources(venture_launcher_core PRIVATE platform/android/headset_play.cpp headset_identity.cpp
     ${PROJECT_SOURCE_DIR}/src/runtime/core/device_identity.cpp)
   target_include_directories(venture_launcher_core PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
   if(VENTURE_TEST_XR_FALLBACKS AND VENTURE_TEST_FIXED_POSE)

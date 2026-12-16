@@ -427,8 +427,10 @@ TEST_CASE("the headset check reports the host, its 32-bit support and each game'
   CHECK(text.find("OpenXR: Runtime 1.2.3, accepts version 1.0") != std::string::npos);
   CHECK(text.find("Runtime broker (system, armeabi-v7a): com.vendor.xr /lib/arm/libxr.so\n") != std::string::npos);
   CHECK(text.find("System runtime manifest") == std::string::npos);
-  host.xr_system_library = "libxr.so";
-  CHECK(check::describe_host(host, facts).find("System runtime manifest: libxr.so\n") != std::string::npos);
+  host.xr_system_libraries = {{"arm64-v8a", "libxr64.so"}, {"armeabi-v7a", "libxr.so"}};
+  const auto manifests = check::describe_host(host, facts);
+  CHECK(manifests.find("System runtime manifest (arm64-v8a): libxr64.so\n") != std::string::npos);
+  CHECK(manifests.find("System runtime manifest (armeabi-v7a): libxr.so\n") != std::string::npos);
   CHECK(text.find("XR_FB_display_refresh_rate v1") != std::string::npos);
   const auto bare = check::describe_host(other_host(), {});
   CHECK(bare.find("ARM32 games: cannot run here") != std::string::npos);
@@ -826,6 +828,29 @@ TEST_CASE("a game asking Meta's XR permissions is given the headset's own, decla
   auto flat = apk;
   flat.slices = {{"arm64-v8a", {"libmain.so"}}};
   CHECK(nh::plan(flat, host).xr_permissions.empty());
+  // A game that declares one of the headset's own already asks it itself: Venture adds and asks only the other.
+  auto own = apk;
+  own.permissions.push_back("android.permission.HAND_TRACKING");
+  CHECK(nh::plan(own, host).xr_permissions == std::vector<std::string>{"android.permission.SCENE_UNDERSTANDING_COARSE"});
+}
+
+TEST_CASE("a game asks the XR permissions Venture added once each, and a denial stands") {
+  const std::vector<std::string> added{"android.permission.HAND_TRACKING", "android.permission.SCENE_UNDERSTANDING_COARSE"};
+  std::vector<std::string> asked;
+  // First launch: neither is held, both are asked.
+  auto ask = nh::xr_permissions_to_ask(added, added, asked);
+  CHECK(ask == added);
+  asked.insert(asked.end(), ask.begin(), ask.end());
+  // The player allowed hands and denied the scene: the second launch asks nothing.
+  const std::vector<std::string> denied{"android.permission.SCENE_UNDERSTANDING_COARSE"};
+  CHECK(nh::xr_permissions_to_ask(added, denied, asked).empty());
+  // An update asks a new Meta permission: only the new one is asked.
+  auto updated = added;
+  updated.push_back("android.permission.EYE_TRACKING_FINE");
+  const std::vector<std::string> missing{"android.permission.SCENE_UNDERSTANDING_COARSE", "android.permission.EYE_TRACKING_FINE"};
+  CHECK(nh::xr_permissions_to_ask(updated, missing, asked) == std::vector<std::string>{"android.permission.EYE_TRACKING_FINE"});
+  // A permission the game declares itself is not among those Venture added, so it is never asked for it.
+  CHECK(nh::xr_permissions_to_ask({}, missing, {}).empty());
 }
 
 TEST_CASE("a game using only Venture XR gets settings without a Platform connection") {
@@ -1234,12 +1259,53 @@ TEST_CASE("the system runtime manifest the loader falls back to names the librar
   fs::remove_all(root);
 }
 
+TEST_CASE("a 32-bit game on a device with both ABIs declares the runtime library its own ABI's manifest names") {
+  // A device that runs ARM32 games natively and has a runtime manifest for
+  // each ABI, naming different libraries (a Pico, for one).
+  const auto root = temp_file("-root");
+  const auto write = [&](std::string_view name, std::string_view library) {
+    const auto dir = root / "system/etc/openxr/1";
+    fs::create_directories(dir);
+    std::ofstream(dir / name) << R"({"runtime": {"library_path": "/system/lib/)" << library << R"("}})";
+  };
+  write("active_runtime.arm64-v8a.json", "libxr64.so");
+  write("active_runtime.armeabi-v7a.json", "libxr32.so");
+  auto host = other_host();
+  host.abis = {"arm64-v8a", "armeabi-v7a"};
+  host.xr_system_libraries = nh::system_runtime_libraries(host.abis, root);
+  CHECK(host.xr_system_libraries ==
+        std::map<std::string, std::string>{{"arm64-v8a", "libxr64.so"}, {"armeabi-v7a", "libxr32.so"}});
+  fs::remove_all(root);
+
+  auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
+  apk.native_libraries.clear();
+  // An ARM32-only title runs natively and gets the 32-bit runtime's library, not the 64-bit one.
+  apk.slices = {{"armeabi-v7a", {"libmain.so", "libopenxr_loader.so"}}};
+  auto plan = nh::plan(apk, host);
+  CHECK(plan.execution == nh::Execution::native);
+  CHECK(plan.abi == "armeabi-v7a");
+  CHECK(plan.native_libraries == std::vector<std::string>{"libxr32.so"});
+  // A game that ships both runs as 64-bit and gets the 64-bit one.
+  apk.slices = {{"arm64-v8a", {"libmain.so", "libopenxr_loader.so"}}, {"armeabi-v7a", {"libmain.so", "libopenxr_loader.so"}}};
+  plan = nh::plan(apk, host);
+  CHECK(plan.abi == "arm64-v8a");
+  CHECK(plan.native_libraries == std::vector<std::string>{"libxr64.so"});
+  // On a CPU without AArch32 the same ARM32-only title is translated, and no
+  // manifest names a 32-bit runtime there: nothing is declared.
+  host.abis = {"arm64-v8a"};
+  host.xr_system_libraries = {{"arm64-v8a", "libxr64.so"}};
+  apk.slices = {{"armeabi-v7a", {"libmain.so", "libopenxr_loader.so"}}};
+  plan = nh::plan(apk, host);
+  CHECK(plan.execution == nh::Execution::translated_a32);
+  CHECK(plan.native_libraries.empty());
+}
+
 TEST_CASE("an OpenXR game declares the device's system runtime library so its loader may open it") {
   auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
   auto host = other_host();
   // A runtime found through a broker needs nothing; a game that declares the library already keeps it.
   CHECK(nh::plan(apk, host).native_libraries.empty());
-  host.xr_system_library = "libopenxr.google.so";
+  host.xr_system_libraries = {{"arm64-v8a", "libopenxr.google.so"}};
   CHECK(nh::plan(apk, host).native_libraries.empty());
   apk.native_libraries.clear();
   const auto plan = nh::plan(apk, host);
