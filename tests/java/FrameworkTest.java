@@ -958,6 +958,14 @@ public final class FrameworkTest {
     notifications.cancel(1);
 
     var storage = (android.os.storage.StorageManager) context.getSystemService(android.content.Context.STORAGE_SERVICE);
+    var driveWatcher = new android.os.storage.StorageManager.StorageVolumeCallback() {
+      @Override public void onStateChanged(android.os.storage.StorageVolume volume) {
+        throw new AssertionError("Registering a drive watcher should not change the volume state");
+      }
+    };
+    storage.registerStorageVolumeCallback(Runnable::run, driveWatcher);
+    storage.unregisterStorageVolumeCallback(driveWatcher);
+    storage.unregisterStorageVolumeCallback(driveWatcher);
     check(storage != null && !storage.isObbMounted("/sdcard/main.obb") && storage.getMountedObbPath("/sdcard/main.obb") == null,
         "no OBB image is mounted");
     boolean missingObb = false;
@@ -2744,6 +2752,10 @@ public final class FrameworkTest {
       check(all.length == 1 && all[0] == connectivity.getActiveNetwork()
           && connectivity.getNetworkCapabilities(all[0]).hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI),
           "GameAnalytics' API 28+ network enumeration lists the active route with its transport");
+      var regionUrl = new java.net.URL("https://example.invalid/region");
+      var regionConnection = all[0].openConnection(regionUrl);
+      check(regionConnection instanceof javax.net.ssl.HttpsURLConnection
+          && regionUrl.equals(regionConnection.getURL()), "4XVR opens an HTTPS connection on the active network");
       networkType.set(-2);
       networkType.set(1);
       var wifi = connectivity.getActiveNetworkInfo();

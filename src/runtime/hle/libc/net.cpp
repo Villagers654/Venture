@@ -297,6 +297,28 @@ class EventFd final : public File {
   std::uint64_t value_;
   bool semaphore_;
 };
+int inotify_init1_fn(int flags) {
+  if (flags & ~(o_nonblock | o_cloexec)) return failure(err::einval);
+  return result(host::open_inotify(flags));
+}
+int inotify_init_fn() { return inotify_init1_fn(0); }
+int inotify_add_watch_fn(int fd, const char* path, std::uint32_t mask) {
+  auto file = FdTable::get().file(fd);
+  if (!file) return failure(err::ebadf);
+  auto watcher = std::dynamic_pointer_cast<InotifyFile>(file);
+  if (!watcher) return failure(err::einval);
+  if (!path) return failure(err::efault);
+  MappedPath mapped;
+  if (int r = resolve_path(path, at_cwd, &mapped)) return result(r);
+  if (mapped.device || mapped.host.empty()) return failure(err::enotsup);
+  return result(watcher->add_watch(mapped, mask));
+}
+int inotify_rm_watch_fn(int fd, int wd) {
+  auto file = FdTable::get().file(fd);
+  if (!file) return failure(err::ebadf);
+  auto watcher = std::dynamic_pointer_cast<InotifyFile>(file);
+  return watcher ? result(watcher->remove_watch(wd)) : failure(err::einval);
+}
 int eventfd_fn(unsigned init, int flags) {
   if (flags & ~(1 | o_nonblock | o_cloexec)) return failure(err::einval);
   auto f = std::make_shared<EventFd>(init, flags & 1);
@@ -1653,6 +1675,10 @@ void register_net(HleLibrary& lib) {
 #define B(n, f) VENTURE_LIBC_BIND(lib, n, f)
   B("pipe", pipe_fn);
   B("pipe2", pipe2_fn);
+  B("inotify_init", inotify_init_fn);
+  B("inotify_init1", inotify_init1_fn);
+  B("inotify_add_watch", inotify_add_watch_fn);
+  B("inotify_rm_watch", inotify_rm_watch_fn);
   B("eventfd", eventfd_fn);
   B("eventfd_read", eventfd_read_fn);
   B("eventfd_write", eventfd_write_fn);

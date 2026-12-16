@@ -7,6 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "audio/audio.h"
@@ -79,6 +80,8 @@ struct Interface {
   Itf kind;
 };
 std::unordered_map<GuestAddr, Interface> registry;
+// Only the guest SLObjectItf slot survives, never a stream or callback.
+std::unordered_set<GuestAddr> retired_recorders;
 std::unordered_map<Itf, GuestAddr> tables;
 std::unordered_map<std::string, GuestAddr> id_addresses;
 bool abi32 = false; // selected once before tables or objects are published
@@ -227,11 +230,17 @@ Result get_interface(GuestAddr self, const abi::InterfaceId* id,
   return ok;
 }
 void destroy(CallContext& ctx, GuestAddr self) {
-  auto o = find(self);
-  if (!o) return;
   std::vector<std::shared_ptr<Object>> victims;
   {
-    std::lock_guard lock(registry_lock);
+    std::unique_lock lock(registry_lock);
+    if (retired_recorders.erase(self)) {
+      lock.unlock();
+      AddressSpace::get().free(self);
+      return;
+    }
+    auto it = registry.find(self);
+    if (it == registry.end()) return;
+    auto o = it->second.object;
     victims.push_back(o);
     // Engine destruction invalidates its child objects. Hold their ownership
     // until all callback threads have joined, never while holding the registry.
@@ -239,8 +248,16 @@ void destroy(CallContext& ctx, GuestAddr self) {
       for (auto& [p, entry] : registry)
         if (entry.kind == Itf::object && entry.object->parent == o->address)
           victims.push_back(entry.object);
-    for (auto& v : victims)
+    for (auto& v : victims) {
+      // UE4 FVoiceCaptureOpenSLES::Shutdown (Espire 2) destroys the engine
+      // first, then dereferences the recorder to call Destroy. Keep that
+      // slot mapped until the latter call, but close capture immediately.
+      if (o->kind == Kind::engine && v->kind == Kind::recorder) {
+        retired_recorders.insert(v->address);
+        std::erase(v->allocations, v->address);
+      }
       for (auto [kind, p] : v->interfaces) registry.erase(p);
+    }
   }
   for (auto& v : victims)
     if (v->stream) v->stream->close(&ctx.thread());
@@ -1166,10 +1183,13 @@ void register_library() {
 }
 void shutdown_library() {
   std::unordered_map<GuestAddr, Interface> active;
+  std::unordered_set<GuestAddr> retired;
   {
     std::lock_guard lock(registry_lock);
     active.swap(registry);
+    retired.swap(retired_recorders);
   }
+  for (auto p : retired) AddressSpace::get().free(p);
   for (auto& [addr, entry] : active)
     if (entry.kind == Itf::object && entry.object->stream)
       entry.object->stream->close();

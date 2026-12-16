@@ -4,6 +4,11 @@ package android.net;
 public final class Network {
   final int type;
   Network(int type) { this.type = type; }
+
+  public java.net.URLConnection openConnection(java.net.URL url) throws java.io.IOException {
+    return url.openConnection();
+  }
+
   // AOSP Network.getNetworkHandle: (netId << 32) | 0xfacade; netIds start at 100.
   public long getNetworkHandle() { return ((long) (100 + type) << 32) | 0xfacadeL; }
 }

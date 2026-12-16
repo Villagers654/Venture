@@ -157,11 +157,12 @@ constexpr ArmCall arm_calls[] = {
   {283,"connect",3}, {284,"listen",2}, {285,"accept",3}, {286,"getsockname",3},
   {287,"getpeername",3}, {288,"socketpair",4}, {289,"send",4}, {290,"sendto",6},
   {291,"recv",4}, {292,"recvfrom",6}, {293,"shutdown",2}, {294,"setsockopt",5},
-  {295,"getsockopt",5}, {322,"openat",4}, {323,"mkdirat",3}, {327,"fstatat64",4},
+  {295,"getsockopt",5}, {316,"inotify_init",0}, {317,"inotify_add_watch",3}, {318,"inotify_rm_watch",2},
+  {322,"openat",4}, {323,"mkdirat",3}, {327,"fstatat64",4},
   {328,"unlinkat",3}, {329,"renameat",4}, {332,"readlinkat",4}, {334,"faccessat",4},
   {350,"timerfd_create",2}, {353,"timerfd_settime",4}, {354,"timerfd_gettime",2},
   {356,"eventfd",2}, {357,"epoll_create1",1}, {358,"dup3",3}, {359,"pipe2",2},
-  {366,"accept4",4}, {369,"prlimit64",4}, {384,"getrandom",3}
+  {360,"inotify_init1",1}, {366,"accept4",4}, {369,"prlimit64",4}, {384,"getrandom",3}
 };
 const ArmCall* arm_call(unsigned n) {
   for (const auto& call : arm_calls) if (call.number == n) return &call;
@@ -302,6 +303,15 @@ std::int64_t syscall_impl(GuestThread& t, std::uint64_t n, const std::uint64_t* 
       break;
     case 25:
       return fd_fcntl(a[0], a[1], a[2]);
+    case 26:
+      name = "inotify_init1";
+      break;
+    case 27:
+      name = "inotify_add_watch";
+      break;
+    case 28:
+      name = "inotify_rm_watch";
+      break;
     case 29:
       return fd_ioctl(a[0], a[1], g2h(a[2]));
     case 34:

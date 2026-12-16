@@ -8,6 +8,7 @@ import java.io.File;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 
 /**
  * AOSP android.os.storage.StorageManager, OBB part. Android's vold mounts an OBB filesystem image
@@ -72,6 +73,22 @@ public class StorageManager {
 
   // AOSP StorageManager.UUID_DEFAULT: the primary shared storage's UUID.
   public static final java.util.UUID UUID_DEFAULT = java.util.UUID.fromString("41217664-9172-527a-b3d5-edabb50a7d69");
+
+  public static class StorageVolumeCallback {
+    public void onStateChanged(StorageVolume volume) {}
+  }
+
+  // StorageVolume.getState() is always mounted. Granting access to a folder
+  // doesn't change its mount state, so there are no events to deliver or
+  // listeners to retain.
+  public void registerStorageVolumeCallback(Executor executor, StorageVolumeCallback callback) {
+    Objects.requireNonNull(executor);
+    Objects.requireNonNull(callback);
+  }
+
+  public void unregisterStorageVolumeCallback(StorageVolumeCallback callback) {
+    Objects.requireNonNull(callback);
+  }
 
   /** The shared storage, then a removable volume for each folder the person picked. */
   public java.util.List<StorageVolume> getStorageVolumes() {

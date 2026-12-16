@@ -448,6 +448,48 @@ TEST_CASE("libc B: stdio and legacy FILE array") {
   CHECK(call("fclose", {static_cast<GuestAddr>(f)}) == 0);
   call("free", {h2g(output)});
 }
+TEST_CASE("libc B: inotify watches guest paths and reports file events") {
+  Thread thread;
+  CHECK(static_cast<int>(call("inotify_init1", {1})) == -1);
+  CHECK(*thread.thread.errno_location() == err::einval);
+  CHECK(static_cast<int>(call("inotify_rm_watch", {99999, 1})) == -1);
+  CHECK(*thread.thread.errno_location() == err::ebadf);
+  const int fd = static_cast<int>(call("inotify_init1", {o_nonblock | o_cloexec}));
+#ifdef _WIN32
+  CHECK(fd == -1);
+  CHECK(*thread.thread.errno_location() == err::enosys);
+#else
+  REQUIRE(fd >= 0);
+  CHECK(FdTable::get().get_fd_flags(fd) == 1);
+  const auto watch = static_cast<unsigned>(fd);
+  constexpr unsigned close_write = 8;
+  CHECK(static_cast<int>(call("inotify_add_watch", {watch, h2g("/dev/null"), close_write})) == -1);
+  CHECK(*thread.thread.errno_location() == err::enotsup);
+  const int wd = static_cast<int>(call("inotify_add_watch", {watch, h2g("/sdcard"), close_write}));
+  REQUIRE(wd >= 0);
+  struct {
+    std::int32_t wd;
+    std::uint32_t mask, cookie, len;
+    char name[256];
+  } event{};
+  CHECK(fd_read(fd, &event, sizeof(event)) == -err::eagain);
+  const int file = static_cast<int>(call("open", {h2g("/sdcard/watched.cfg"), 0x241, 0600}));
+  REQUIRE(file >= 0);
+  REQUIRE(call("close", {static_cast<unsigned>(file)}) == 0);
+  PollFd p{fd, poll_in, 0};
+  REQUIRE(fd_poll(&p, 1, 100) == 1);
+  REQUIRE(fd_read(fd, &event, sizeof(event)) >= 16);
+  CHECK(event.wd == wd);
+  CHECK(event.mask == close_write);
+  CHECK(std::string(event.name) == "watched.cfg");
+  REQUIRE(call("inotify_rm_watch", {watch, static_cast<unsigned>(wd)}) == 0);
+  REQUIRE(fd_read(fd, &event, sizeof(event)) == 16);
+  CHECK(event.mask == 0x8000); // IN_IGNORED
+  CHECK(call("close", {watch}) == 0);
+  CHECK(call("unlink", {h2g("/sdcard/watched.cfg")}) == 0);
+#endif
+}
+
 TEST_CASE("libc B: pipes eventfd epoll and timerfd") {
   Thread thread;
   int pipes[2];

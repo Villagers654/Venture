@@ -221,6 +221,8 @@ public final class VentureActivities {
         if (record == null) return false;
         new android.os.Handler(Looper.getMainLooper()).post(() -> {
           Activity activity = record.activity;
+          // Multiple finish requests can be queued before the first one removes the token.
+          if (byToken.get(record.token) != record) return;
           finishedRecords.put(activity, record);
           destroy(activity);
           AppMain.activityFinished(activity);

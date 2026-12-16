@@ -11,6 +11,7 @@
 #include <string>
 
 namespace venture::hle::libc::host {
+int open_inotify(int) { return -err::enosys; }
 namespace {
 int error(int e = WSAGetLastError()) {
   switch (e) {

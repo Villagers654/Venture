@@ -29,7 +29,13 @@ class SocketFile : public File {
   virtual int option(bool, int, int, void*, std::uint32_t*) = 0;
   virtual int name(bool, void*, std::uint32_t*) = 0;
 };
+class InotifyFile : public File {
+ public:
+  virtual int add_watch(const MappedPath&, std::uint32_t mask) = 0;
+  virtual int remove_watch(int wd) = 0;
+};
 namespace host {
+int open_inotify(int flags);
 std::shared_ptr<SocketFile> socket(int family, int type, int protocol, int* error);
 struct Lookup {
   int family, type, protocol;

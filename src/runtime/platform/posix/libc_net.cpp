@@ -2,6 +2,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/epoll.h>
 #include <cstdlib>
 #include <map>
@@ -209,6 +210,58 @@ class SocketReadiness : public std::enable_shared_from_this<SocketReadiness> {
   }
   ~SocketReadiness() { close(); }
 };
+short poll_ready(int fd, short events) {
+  // A sampling signal can interrupt even a zero-timeout poll. Reporting that
+  // as POLLERR makes select mark an idle listener readable and accept hang.
+  pollfd p{fd, events, 0};
+  int r;
+  do r = ::poll(&p, 1, 0);
+  while (r < 0 && errno == EINTR);
+  return r < 0 ? poll_err : p.revents;
+}
+// Linux and Android share the fixed-width inotify_event layout and mask bits.
+// Keep the host fd nonblocking so guest signals can interrupt a blocking read.
+class Inotify final : public InotifyFile {
+ public:
+  explicit Inotify(int fd) : fd_(fd), monitor_(std::make_shared<SocketReadiness>(fd)) {
+    monitor_->init();
+  }
+  ~Inotify() override {
+    monitor_->close();
+    ::close(fd_);
+  }
+  int add_watch(const MappedPath& mapped, std::uint32_t mask) override {
+    int wd = ::inotify_add_watch(fd_, mapped.host.c_str(), mask);
+    return wd < 0 ? native_error() : wd;
+  }
+  int remove_watch(int wd) override {
+    return ::inotify_rm_watch(fd_, wd) < 0 ? native_error() : 0;
+  }
+  bool epoll_supported() const override { return true; }
+  int watch(ReadinessWaitSet& wait, short events) override {
+    wait.add(monitor_->source, events);
+    return monitor_->status();
+  }
+  short ready(short events) override { return poll_ready(fd_, events); }
+  std::int64_t available() override {
+    int bytes = 0;
+    return ::ioctl(fd_, FIONREAD, &bytes) < 0 ? native_error() : bytes;
+  }
+  std::int64_t read(void* data, std::uint64_t size) override {
+    for (;;) {
+      auto n = ::read(fd_, data, size);
+      if (n >= 0) {
+        if (!(ready(poll_in) & poll_in)) ++read_epoch;
+        return n;
+      }
+      if (errno != EAGAIN || (flags.load() & o_nonblock)) return native_error();
+      if (int r = wait_ready(poll_in, INT64_MAX)) return r;
+    }
+  }
+ private:
+  int fd_;
+  std::shared_ptr<SocketReadiness> monitor_;
+};
 class Socket final : public SocketFile {
  public:
   explicit Socket(int fd) : fd_(fd) {
@@ -299,17 +352,7 @@ class Socket final : public SocketFile {
                ? native_error()
                : 0;
   }
-  short ready(short e) override {
-    // A zero-timeout poll still fails with EINTR when a host signal (the
-    // profiler's sampling signal, a process-directed SIGCHLD) is pending.
-    // That is no socket condition: reported as POLLERR, select() marked an
-    // idle listener readable and the game's blocking accept() never returned.
-    pollfd p{fd_, e, 0};
-    int r;
-    do r = ::poll(&p, 1, 0);
-    while (r < 0 && errno == EINTR);
-    return r < 0 ? poll_err : p.revents;
-  }
+  short ready(short events) override { return poll_ready(fd_, events); }
   std::int64_t available() override {
     int n = 0;
     return ::ioctl(fd_, FIONREAD, &n) ? native_error() : n;
@@ -339,6 +382,13 @@ class Socket final : public SocketFile {
   std::atomic<SocketReadiness*> monitor_{nullptr};
 };
 }  // namespace
+int open_inotify(int flags) {
+  int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (fd < 0) return native_error();
+  auto file = std::make_shared<Inotify>(fd);
+  file->flags = flags & o_nonblock;
+  return FdTable::get().insert(file, 0, flags & o_cloexec);
+}
 std::shared_ptr<SocketFile> socket(int family, int type, int protocol, int* error) {
   if (family != 2 && family != 10) {
     *error = -err::eafnosupport;
