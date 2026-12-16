@@ -494,7 +494,7 @@ if(TARGET venture_runtime AND TARGET venture_hle)
   add_executable(venture_thread_heap_cleanup_tests runtime/a32_memory_main.cpp runtime/thread_heap_cleanup_test.cpp)
   target_link_libraries(venture_thread_heap_cleanup_tests PRIVATE venture_runtime mimalloc-static doctest::doctest)
   add_test(NAME thread_heap_cleanup COMMAND venture_thread_heap_cleanup_tests)
-  set_tests_properties(thread_heap_cleanup PROPERTIES TIMEOUT 90)
+  set_tests_properties(thread_heap_cleanup PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
   add_test(NAME guest_heap_check COMMAND venture_thread_heap_cleanup_tests "-tc=a block freed again*")
   set_tests_properties(guest_heap_check PROPERTIES TIMEOUT 60 ENVIRONMENT VENTURE_HEAP_CHECK=1)
   add_executable(venture_guest_heap64_tests runtime/guest_heap64_test.cpp)
@@ -911,8 +911,12 @@ if(TARGET venture_java)
       # system keyboard, a runtime that appears later and both quits.
     endif()
     # A first launch's one-time work done before the launch (venture-runtime --prepare).
+    set(prepare_options)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+      list(APPEND prepare_options --no-portable-blocks)
+    endif()
     add_test(NAME venture_first_launch_prepare COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/first_launch_prepare_test.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/first_launch_prepare_test.py" ${prepare_options}
       --runtime "$<TARGET_FILE:venture-runtime>" --cc "${CMAKE_C_COMPILER}")
     set_tests_properties(venture_first_launch_prepare PROPERTIES TIMEOUT 600 LABELS "cpu;jit")
   endif()
@@ -986,7 +990,7 @@ if(TARGET venture_java_framework)
 
   # Existing data-safety quit guard; developer menu suites remain removed.
   add_test(NAME menu_quit_barriers COMMAND venture_menu_quit_tests)
-  set_tests_properties(menu_quit_barriers PROPERTIES TIMEOUT 90)
+  set_tests_properties(menu_quit_barriers PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
   add_executable(venture_framework_sqlite_tests test_main.cpp runtime/framework_sqlite_test.cpp)
   target_link_libraries(venture_framework_sqlite_tests PRIVATE venture_java_framework venture_hle doctest::doctest)
   target_compile_definitions(venture_framework_sqlite_tests PRIVATE VENTURE_TEST_JAVA_HOME="${VENTURE_JAVA_HOME}"

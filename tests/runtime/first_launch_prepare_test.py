@@ -35,6 +35,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--cc", required=True)
+    parser.add_argument("--no-portable-blocks", action="store_true")
     args = parser.parse_args()
     java = args.runtime.parent / "java"
     exe = ".exe" if os.name == "nt" else ""
@@ -66,7 +67,7 @@ int entry(int x) { int total = 0; for (int i = 0; i < x; ++i) total += middle(i)
         (install / "plan.json").write_text(json.dumps({"package": "com.venture.fixture", "versionCode": 1,
                                                        "files": [{"kind": "apk", "name": "base.apk"}]}))
         env = {k: v for k, v in os.environ.items() if not k.startswith("VENTURE_")}
-        env.update(VENTURE_DATA_DIR=str(root / "data"), VENTURE_JIT_AOT_WORKERS="2", VENTURE_CPU_ENGINE="dynarmic")
+        env.update(VENTURE_DATA_DIR=str(root / "data"), VENTURE_JIT_AOT_WORKERS="2")
         cache = root / "data/cache/com.venture.fixture/1"
 
         def prepare(name):
@@ -85,6 +86,15 @@ int entry(int x) { int total = 0; for (int i = 0; i < x; ++i) total += middle(i)
         assert list((cache / "java").rglob("*.jar")), "no converted Java"
         assert not (cache / "prepare.pid").exists(), "the preparation left its process id behind"
         blocks = [r for vpc in (cache / "jit-blocks").glob("*.vpc") for r in records(vpc)]
+        # The arm64 backend has no persistent block format (cpu/jit_backend.h).
+        if args.no_portable_blocks:
+            assert "translated_blocks" not in stamp and not blocks, (stamp, log)
+            stamp, log = prepare("warm")
+            assert stamp["complete"] is True and "translated_blocks" not in stamp, (stamp, log)
+            assert not list((cache / "jit-blocks").glob("*.vpc")), stamp
+            assert not (cache / "prepare.pid").exists()
+            print("Cold and warm preparation without a portable block cache: PASS", flush=True)
+            return
         # Each function's entry, and the blocks it branches and returns to.
         assert stamp["translated_blocks"] >= 3 and len(blocks) >= stamp["translated_blocks"], (stamp, len(blocks), log)
         print(f"Cold preparation: {stamp['translated_blocks']} blocks, Java and libraries: PASS", flush=True)
