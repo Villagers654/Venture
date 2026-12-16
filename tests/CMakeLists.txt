@@ -85,6 +85,9 @@ if(NOT VENTURE_BUILD_RUNTIME)
     target_sources(venture_shared_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime/cpu/native_entry_a64.S)
   endif()
   target_include_directories(venture_shared_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
+  # The headset a game is told it runs on where it is the device's own app.
+  target_sources(venture_shared_tests PRIVATE headset_identity_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/launcher/headset_identity.cpp ${PROJECT_SOURCE_DIR}/src/runtime/core/device_identity.cpp)
   target_link_libraries(venture_shared_tests PRIVATE venture_common doctest::doctest miniz)
   add_test(NAME shared_code COMMAND venture_shared_tests --duration=true)
 endif()

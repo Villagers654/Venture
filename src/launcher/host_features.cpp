@@ -56,6 +56,8 @@ bool shown(Feature feature, const HostFeatures& host) {
       return host.open_folders;
     case Feature::import_folder:
       return host.folder_dialog;
+    case Feature::android_identity:
+      return !host.runtime;
     default:
       return true;
   }

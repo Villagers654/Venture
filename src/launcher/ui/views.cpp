@@ -7946,6 +7946,26 @@ void App::draw_device_rows(const meta::Game* game, bool gear) {
     // i18n: Settings, "Emulated headset" card row: the controllers games are told they have.
     if (!gear) device_row(tr("Controllers"), "emulated-controller", controls::kControllers, chosen.controller);
   }
+  if (shows(Feature::game_settings) && shows(Feature::android_identity)) {
+    static constexpr const char* kIdentities[] = {"headset", "device"};
+    std::vector<const char*> names;
+    // i18n: Settings, "Emulated headset" card: a game's choice that follows the global setting.
+    if (own) names.push_back(tr("Use global setting"));
+    // i18n: Settings, "Emulated headset" card, "Device name" row: the headset's name where it helps (Android XR, phones), the device's own on a Pico or Pimax.
+    else names.push_back(tr("Automatic"));
+    // i18n: Settings, "Emulated headset" card, "Device name" row: the game's Android names the headset chosen above.
+    names.push_back(tr("The headset"));
+    // i18n: Settings, "Emulated headset" card, "Device name" row: the game's Android names this device.
+    names.push_back(tr("This device"));
+    int index = 0;
+    for (int i = 0; i < 2; ++i)
+      if (chosen.identity == kIdentities[i]) index = i + 1;
+    // i18n: Settings, "Emulated headset" card row: the make and model a game's Android reports (android.os.Build).
+    if (row(tr("Device name"), "emulated-identity", std::move(names), index)) {
+      chosen.identity = index ? kIdentities[index - 1] : "";
+      changed = true;
+    }
+  }
   bool store_changed = false;
   if (!game) {
     std::vector<const char*> names;

@@ -51,12 +51,13 @@ struct Property {
 const std::map<std::string, Property>& properties() {
   static const auto all = [] {
     const auto& device = *process_config().device_identity;
+    const auto product = android_product(device);
     std::map<std::string, std::string> defaults = {
-        {"ro.product.manufacturer", "Oculus"},
-        {"ro.product.model", std::string(device.model)},
-        {"ro.product.brand", "oculus"},
-        {"ro.product.device", std::string(device.device)},
-        {"ro.product.name", std::string(device.device)},
+        {"ro.product.manufacturer", std::string(product.manufacturer)},
+        {"ro.product.model", std::string(product.model)},
+        {"ro.product.brand", std::string(product.brand)},
+        {"ro.product.device", std::string(product.device)},
+        {"ro.product.name", std::string(product.name)},
         {"ro.product.board", std::string(device.device)},
         {"ro.hardware", std::string(device.device)},
         {"ro.build.version.sdk", std::to_string(process_config().sdk_level)},

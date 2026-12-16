@@ -148,6 +148,7 @@ Manifest parse_manifest(std::span<const std::uint8_t> xml) {
         throw std::runtime_error("The APK manifest is malformed.");
       const bool manifest = depth == 1 && tag == "manifest", application = depth == 2 && tag == "application";
       const bool feature = depth == 2 && tag == "uses-feature";
+      const bool permission = depth == 2 && (tag == "uses-permission" || tag == "uses-permission-sdk-23");
       const bool sdk = depth == 2 && tag == "uses-sdk";
       const bool supplement = depth == 2 && tag == "uses-horizonos-supplement";
       const bool native_library = depth == 3 && parent == "application" && tag == "uses-native-library";
@@ -168,7 +169,8 @@ Manifest parse_manifest(std::span<const std::uint8_t> xml) {
       }
       std::string feature_name, entry_name, entry_value;
       bool feature_required = true;  // android:required defaults to true
-      const bool named_entry = supplement || native_library || filter_entry || activity_start || app_meta || activity_meta;
+      const bool named_entry =
+          supplement || native_library || permission || filter_entry || activity_start || app_meta || activity_meta;
       for (std::size_t i = 0; (manifest || application || feature || sdk || named_entry) && i < count; ++i) {
         const auto attr = ext + start + i * stride;
         const auto name_index = r.u32(attr + 4);
@@ -216,6 +218,7 @@ Manifest parse_manifest(std::span<const std::uint8_t> xml) {
       if (feature && feature_required && !feature_name.empty()) m.required_features.push_back(feature_name);
       if (supplement && entry_name == "horizonos-supplement-hzplatformclientcore") m.horizon_platform = true;
       if (native_library && !entry_name.empty()) m.native_libraries.push_back(entry_name);
+      if (permission && !entry_name.empty()) m.permissions.push_back(entry_name);
       if (activity_start) activity = entry_name;
       // Horizon OS runs a vr_only application immersive whatever its filters
       // name, and an activity naming its native library is a NativeActivity

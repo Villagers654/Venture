@@ -22,6 +22,8 @@ constexpr Feature kRuntimeOnly[] = {Feature::vr_runtime,          Feature::passt
 TEST_CASE("host features: a PC shows every setting") {
   const HostFeatures pc;
   for (int f = 0; f <= int(Feature::install_location); ++f) CHECK(shown(Feature(f), pc));
+  // Except what only applies where games are the device's own apps.
+  CHECK_FALSE(shown(Feature::android_identity, pc));
 }
 
 TEST_CASE("host features: where games are the device's own apps, the PC's settings are hidden") {
@@ -33,6 +35,8 @@ TEST_CASE("host features: where games are the device's own apps, the PC's settin
     CHECK_FALSE(shown(f, device));
   // Picking a game's files (and folders) through the system's picker stays.
   CHECK(shown(Feature::import_folder, device));
+  // Whether a game's Android names the emulated headset: only where games run as the device's own apps.
+  CHECK(shown(Feature::android_identity, device));
   for (auto f : {Feature::game_language, Feature::controls, Feature::display, Feature::game_settings, Feature::game_mods,
                  Feature::performance_overlay})
     CHECK(shown(f, device));

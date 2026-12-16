@@ -179,3 +179,17 @@ TEST_CASE("APK identity metadata accepts both Android string pool encodings and 
   }
   CHECK_THROWS(venture::manifest_supported_devices({}));
 }
+
+TEST_CASE("a headset's Android reports Meta's maker and brand with its own model and device") {
+  const auto* quest2 = venture::named_device_identity("quest2");
+  REQUIRE(quest2);
+  const auto product = venture::android_product(*quest2);
+  CHECK(product.manufacturer == "Oculus");
+  CHECK(product.brand == "oculus");
+  CHECK(product.model == "Quest 2");
+  CHECK(product.device == "hollywood");
+  CHECK(product.name == "hollywood");
+  const auto quest3 = venture::android_product(venture::native_device_identity());
+  CHECK(quest3.model == "Quest 3");
+  CHECK(quest3.device == "eureka");
+}

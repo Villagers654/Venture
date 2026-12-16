@@ -26,6 +26,13 @@ const DeviceIdentity& select_device_identity(std::string_view supported_devices)
 // The headset the player chose for the game (VENTURE_HEADSET: a manifest name
 // such as "quest2", controls::kHeadsets), or null for another name.
 const DeviceIdentity* named_device_identity(std::string_view name);
+// The product the headset's Android reports: the ro.product.* properties and
+// the android.os.Build fields read from them (MANUFACTURER, BRAND, MODEL,
+// DEVICE, PRODUCT). Its hardware (ro.hardware, BOARD) is not part of it.
+struct AndroidProduct {
+  std::string_view manufacturer, brand, model, device, name;
+};
+AndroidProduct android_product(const DeviceIdentity& device);
 // Original APK binary XML, not Store build targeting or translated metadata.
 std::string manifest_supported_devices(std::span<const std::byte> xml);
 // Each element of an APK's binary manifest, with its ancestors' tags and its

@@ -29,6 +29,7 @@ struct ApkProfile {
   // <activity-alias> elements (which some shells do not start), sorted.
   std::vector<std::string> activity_categories, alias_categories;
   std::vector<std::string> required_features, native_libraries;
+  std::vector<std::string> permissions;  // what the manifest asks (<uses-permission>)
   // ABI -> libraries of that slice that are Meta's platform loader under
   // another name (an SDK's renamed copy), found by what they export.
   std::map<std::string, std::vector<std::string>> platform_copies;
@@ -47,11 +48,60 @@ struct HostProfile {
   std::map<std::string, std::uint32_t> xr_extensions;
   bool vrapi = false;             // the device has a VrApi implementation (Meta's runtime stack)
   bool platform_service = false;  // the device has the Oculus Platform service
+  // A headset its games already know by its own make and model (Pico, Pimax:
+  // the vendors complete_launch_markers knows), where they ran before Venture
+  // presented another headset to them (presents_headset).
+  bool own_identity = false;
   // Manifest markers the device's shell needs to start an app in VR: intent
   // categories on the launch activity, and <application> meta-data.
   std::vector<std::string> launch_categories;
   std::vector<std::pair<std::string, std::string>> launch_metadata;
+  // For each of its ABIs that has one, the library the device's system-wide
+  // runtime manifest names (system_runtime_libraries): a game's loader opens
+  // the one for the game's ABI.
+  std::map<std::string, std::string> xr_system_libraries;
+  // Of xr_permission_names(), the ones the device defines (Android XR's).
+  std::vector<std::string> xr_permissions;
 };
+
+// The XR permissions a Quest game's Meta permissions stand for on another
+// headset's Android, which knows only its own (Android XR: developer.android.com
+// /develop/xr/permissions and /develop/xr/openxr/extensions; Meta's Horizon OS
+// docs for what each of its own grants). Of `requested`, each Meta permission
+// with a counterpart gives those of its counterparts in `defined`, once each, in
+// the table's order. Meta's with none (cloud anchor sharing, the boundary,
+// colocation, render models) give nothing; on a phone `defined` is empty.
+std::vector<std::string> xr_permissions(std::span<const std::string> requested, std::span<const std::string> defined);
+// Every Android permission the table can give: what a headset is asked whether it defines.
+std::vector<std::string_view> xr_permission_names();
+// What a game asks as it starts, with Android's prompt: of the XR permissions
+// Venture added to it (Plan::xr_permissions), those it does not hold
+// (`not_granted`) and that were not asked before (`asked`, kept per game).
+// Each is asked once: a denial stands, as it does for the game's own.
+std::vector<std::string> xr_permissions_to_ask(std::span<const std::string> added,
+                                               std::span<const std::string> not_granted,
+                                               std::span<const std::string> asked);
+
+// The runtime library named by the system-wide runtime manifest the Khronos
+// Android loader built for `abi` falls back to when no runtime broker answers:
+// in /product, /odm, /oem, /vendor and /system (under `root`), the first of
+// etc/openxr/1/active_runtime.<abi>.json and etc/openxr/1/active_runtime.json,
+// in the loader's order (PlatformGetGlobalRuntimeFileName). Empty when there is
+// none. Android's linker opens such a system library in an app only when the
+// app's manifest declares it (<uses-native-library>), as Android XR's runtime
+// requires.
+std::string system_runtime_library(std::string_view abi, const fs::path& root = "/");
+// system_runtime_library for each of `abis`, those that have one.
+std::map<std::string, std::string> system_runtime_libraries(std::span<const std::string> abis,
+                                                            const fs::path& root = "/");
+
+// Whether a game's process presents the headset it runs as in android.os.Build
+// (game/PlatformInit.java), from the game's choice (Settings::Emulated::identity):
+// "headset" yes, "device" no. Empty is automatic: yes on a device without VrApi
+// and without an identity of its own (Android XR, where Unreal picks a Quest
+// title's Vulkan profile by make and model, and phones); a Pico or a Pimax keeps
+// its own, which its games ran with. A Meta headset reports itself either way.
+bool presents_headset(const HostProfile& host, std::string_view identity);
 
 // A new headset can have no immersive apps visible to PackageManager.
 // Fill gaps in launch tags only. Hardware and runtime capabilities are probed.
@@ -92,6 +142,14 @@ struct Plan {
   // The platform loader is Venture's: the manifest declares its start-up
   // provider, lets the game see and call the Venture app, and use the network.
   bool platform_broker = false;
+  // System libraries the manifest declares (<uses-native-library>, not
+  // required) so the game's loader may open the device's OpenXR runtime.
+  std::vector<std::string> native_libraries;
+  // The headset's own XR permissions for the Meta ones the game asks
+  // (xr_permissions) that the game does not declare already: Venture declares
+  // them, and asks them once when the game starts (xr_permissions_to_ask).
+  // One the game declares itself is the game's to ask.
+  std::vector<std::string> xr_permissions;
   bool supplies_vrapi() const;
   bool supplies_xr_loader() const;
   std::vector<std::string> add_categories;
@@ -124,6 +182,10 @@ inline constexpr std::string_view kRuntimeBroker = "org.khronos.openxr.runtime_b
 inline constexpr std::string_view kSystemRuntimeBroker = "org.khronos.openxr.system_runtime_broker";
 inline constexpr std::string_view kRuntimeBrokers =
     "org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker";
+// The actions Khronos reserves for a runtime's and an API layer's service: their client side in the game (Monado's)
+// finds and binds its own package by them.
+inline constexpr std::string_view kRuntimeService = "org.khronos.openxr.OpenXRRuntimeService";
+inline constexpr std::string_view kLayerService = "org.khronos.openxr.OpenXRApiLayerService";
 inline constexpr std::string_view kOpenXrPermission = "org.khronos.openxr.permission.OPENXR";
 inline constexpr std::string_view kOpenXrSystemPermission = "org.khronos.openxr.permission.OPENXR_SYSTEM";
 // Whether a library's exports make it Meta's platform loader.

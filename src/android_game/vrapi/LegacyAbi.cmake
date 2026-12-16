@@ -24,7 +24,7 @@ if(ANDROID_ABI STREQUAL "armeabi-v7a")
     -Wl,--push-state,--no-as-needed venture_legacy_abi -Wl,--pop-state)
 else()
   # AArch64 uses the same LLVM exception ABI as our NDK.
-  # The NDK's unwinder marks _Unwind_Resume hidden even for shared
+  # The NDK's unwinder marks its entry points hidden even for shared
   # libraries. Use a private archive copy so the legacy plugin can reach
   # the exact same unwinder as the bridge without exposing other symbols.
   file(GLOB ndk_unwind "${VENTURE_ANDROID_NDK}/toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/aarch64/libunwind.a")
@@ -34,7 +34,9 @@ else()
   endif()
   set(unwind_copy ${CMAKE_CURRENT_BINARY_DIR}/libventure_unwind.a)
   add_custom_command(OUTPUT ${unwind_copy}
-    COMMAND ${CMAKE_OBJCOPY} --set-symbol-visibility=_Unwind_Resume=default ${ndk_unwind} ${unwind_copy}
+    COMMAND ${CMAKE_OBJCOPY} --set-symbol-visibility=_Unwind_Resume=default
+      --set-symbol-visibility=_Unwind_RaiseException=default
+      --set-symbol-visibility=_Unwind_DeleteException=default ${ndk_unwind} ${unwind_copy}
     DEPENDS ${ndk_unwind} VERBATIM)
   add_custom_target(venture_unwind_archive DEPENDS ${unwind_copy})
   add_dependencies(venture_vrapi venture_unwind_archive)
@@ -46,7 +48,20 @@ else()
     __cxa_allocate_exception __cxa_begin_catch __cxa_current_primary_exception
     __cxa_decrement_exception_refcount __cxa_end_catch __cxa_free_exception
     __cxa_increment_exception_refcount __cxa_rethrow __cxa_rethrow_primary_exception
-    __cxa_throw __cxa_uncaught_exceptions __cxa_pure_virtual __gxx_personality_v0)
+    __cxa_throw __cxa_uncaught_exceptions __cxa_pure_virtual __gxx_personality_v0
+    # And the rest of what Meta's libvrapi.so exported for Resident Evil 4's
+    # plugin: the dependent-exception and globals ABI, the demangler, the
+    # unwinder's raise and delete, and the standard exception types' type
+    # info, vtables and destructors (bad_array_length from bad_array_length.cpp).
+    __cxa_allocate_dependent_exception __cxa_free_dependent_exception __cxa_call_unexpected
+    __cxa_current_exception_type __cxa_demangle __cxa_get_globals __cxa_get_globals_fast
+    _Unwind_RaiseException _Unwind_DeleteException _ZTIv
+    _ZTISt8bad_cast _ZTVSt8bad_cast _ZNSt8bad_castD1Ev
+    _ZTISt9bad_alloc _ZTVSt9bad_alloc _ZNSt9bad_allocD1Ev
+    _ZTISt10bad_typeid _ZTVSt10bad_typeid _ZNSt10bad_typeidD1Ev
+    _ZTISt20bad_array_new_length _ZTVSt20bad_array_new_length _ZNSt20bad_array_new_lengthD1Ev
+    _ZTISt16bad_array_length _ZTVSt16bad_array_length _ZNSt16bad_array_lengthD1Ev)
+  target_sources(venture_vrapi PRIVATE ${CMAKE_CURRENT_LIST_DIR}/bad_array_length.cpp)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${venture_vrapi_map})
   file(READ ${venture_vrapi_map} symbols)
   foreach(name IN LISTS legacy_symbols)

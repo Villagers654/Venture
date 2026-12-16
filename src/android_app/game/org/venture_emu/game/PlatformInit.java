@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.game;
 
+import android.app.Activity;
+import android.app.Application;
 import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.content.Context;
@@ -11,12 +13,17 @@ import android.system.Os;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.Iterator;
 import java.util.Locale;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -62,7 +69,12 @@ public class PlatformInit extends ContentProvider {
     // as on the PC runtime. No access to a vendor service is needed.
     @SuppressWarnings("deprecation")
     private static void applyGameSettings(Context context, File obb) {
-        applyGameLanguage(context, obb);
+        JSONObject settings = readGameSettings(obb);
+        if (settings != null) {
+            applyGameLanguage(context, settings);
+            applyGameBuild(settings);
+            askXrPermissions(context, settings);
+        }
         // Some engines initialize the OpenXR loader with an Android
         // context, then omit the Activity from xrCreateInstance. Give the
         // layer the same app-owned directory in either case.
@@ -89,28 +101,85 @@ public class PlatformInit extends ContentProvider {
         }
     }
 
-    // This provider runs in the game process before Application.onCreate.
-    // Keep the OS and Venture's own UI locale unchanged.
-    @SuppressWarnings("deprecation")
-    private static void applyGameLanguage(Context context, File obb) {
-        if (obb == null) return;
+    /**
+     * The headset's own XR permissions the game was given in place of Meta's
+     * (native_host::xr_permissions), not granted yet: asked with Android's prompt
+     * once its first activity shows, since the game asks only Meta's.
+     */
+    private static void askXrPermissions(Context context, JSONObject settings) {
+        JSONArray names = settings.optJSONArray("xrPermissions");
+        if (names == null || names.length() == 0 || Build.VERSION.SDK_INT < 23) return;
+        if (!(context.getApplicationContext() instanceof Application)) return;
+        final String[] asked = new String[names.length()];
+        for (int i = 0; i < asked.length; i++) asked[i] = names.optString(i);
+        final Application application = (Application) context.getApplicationContext();
+        application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            @Override
+            public void onActivityResumed(Activity activity) {
+                application.unregisterActivityLifecycleCallbacks(this);
+                activity.requestPermissions(asked, XR_PERMISSIONS_REQUEST);
+            }
+
+            @Override public void onActivityCreated(Activity activity, Bundle state) {}
+            @Override public void onActivityStarted(Activity activity) {}
+            @Override public void onActivityPaused(Activity activity) {}
+            @Override public void onActivityStopped(Activity activity) {}
+            @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
+            @Override public void onActivityDestroyed(Activity activity) {}
+        });
+    }
+
+    // The request's code: the game's own onRequestPermissionsResult sees one it never asked and leaves it.
+    private static final int XR_PERMISSIONS_REQUEST = 0x5658;
+
+    // The settings Venture placed with the expansion files; null for a missing
+    // or incomplete file, which leaves the system defaults.
+    private static JSONObject readGameSettings(File obb) {
+        if (obb == null) return null;
         File settings = new File(obb, "venture-settings.json");
         long length = settings.length();
-        if (length <= 0 || length > 512 * 1024) return;
+        if (length <= 0 || length > 512 * 1024) return null;
         try (java.io.DataInputStream input = new java.io.DataInputStream(new FileInputStream(settings))) {
             byte[] bytes = new byte[(int) length];
             input.readFully(bytes);
-            String tag = new JSONObject(new String(bytes, "UTF-8")).optString("language", "");
-            if (tag.isEmpty()) return;
-            Locale locale = Locale.forLanguageTag(tag);
-            if (locale.getLanguage().isEmpty()) return;
-            Resources resources = context.getResources();
-            Configuration config = new Configuration(resources.getConfiguration());
-            config.setLocale(locale);
-            Locale.setDefault(locale);
-            resources.updateConfiguration(config, resources.getDisplayMetrics());
+            return new JSONObject(new String(bytes, "UTF-8"));
         } catch (java.io.IOException | org.json.JSONException ignored) {
-            // A missing or incomplete settings file leaves the system default.
+            return null;
+        }
+    }
+
+    // This provider runs in the game process before Application.onCreate.
+    // Keep the OS and Venture's own UI locale unchanged.
+    @SuppressWarnings("deprecation")
+    private static void applyGameLanguage(Context context, JSONObject settings) {
+        String tag = settings.optString("language", "");
+        if (tag.isEmpty()) return;
+        Locale locale = Locale.forLanguageTag(tag);
+        if (locale.getLanguage().isEmpty()) return;
+        Resources resources = context.getResources();
+        Configuration config = new Configuration(resources.getConfiguration());
+        config.setLocale(locale);
+        Locale.setDefault(locale);
+        resources.updateConfiguration(config, resources.getDisplayMetrics());
+    }
+
+    // The headset the game runs as, in this process only, before any of the
+    // game's code reads it (androidBuild: android.os.Build field to value, set
+    // by Venture on a headset that is not Meta's). The fields are static final
+    // but read at run time; ART lets an accessible Field set them.
+    private static void applyGameBuild(JSONObject settings) {
+        JSONObject fields = settings.optJSONObject("androidBuild");
+        if (fields == null) return;
+        for (Iterator<String> names = fields.keys(); names.hasNext(); ) {
+            String name = names.next();
+            try {
+                Field field = Build.class.getField(name);
+                if (field.getType() != String.class || !Modifier.isStatic(field.getModifiers())) continue;
+                field.setAccessible(true);
+                field.set(null, fields.getString(name));
+            } catch (ReflectiveOperationException | org.json.JSONException ignored) {
+                // The field keeps the device's value.
+            }
         }
     }
 
