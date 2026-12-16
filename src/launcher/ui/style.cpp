@@ -1,6 +1,5 @@
 #include "launcher/ui/style.h"
 #include "launcher/ui/text_scripts.h"
-#include "launcher/ui/touch_fling.h"
 #include "launcher/icon_font.h"
 #include "common/file_ops.h"
 #include "common/paths.h"
@@ -12,7 +11,6 @@
 #include <algorithm>
 #include <optional>
 #include <limits>
-#include <deque>
 #include <cctype>
 #include <chrono>
 #include <climits>
@@ -510,117 +508,20 @@ TouchTuning touch_tuning() {
   return aosp_touch_defaults(scale());
 }
 
-struct Touch {
-  bool down = false, scrolling = false;
-  // Something under the finger takes its drags itself (claim_touch, a scrollbar): no list scrolls then.
-  bool claimed = false;
-  std::uint64_t finger = 0;
-  float start_y = 0, last_y = 0, pending = 0;
-  ImGuiID candidate = 0, target = 0;
-  std::deque<std::pair<double, float>> samples;
-  struct Carry {
-    ImGuiID window = 0;
-    Fling fling;
-    bool started = false;  // where and when: the first frame after the finger left
-    float start = 0;
-    double began = 0;
-  };
-  std::optional<Carry> carry;
-} g_touch;
-
-// The innermost window under `w` that scrolls vertically.
-ImGuiWindow* scrollable(ImGuiWindow* w) {
-  for (; w; w = w->ParentWindow)
-    if (w->ScrollMax.y > 0.5f) return w;
-  return nullptr;
-}
-void scroll_to(ImGuiWindow* w, float y) { w->Scroll.y = std::clamp(y, 0.f, w->ScrollMax.y); }
+TouchScroll g_touch;
 }  // namespace
 
-void feed_touch(TouchPhase phase, std::uint64_t finger, float /*x*/, float y, std::uint64_t t_ns) {
-  auto& t = g_touch;
-  const double now = double(t_ns) * 1e-9;
-  const auto tuning = touch_tuning();
-  switch (phase) {
-    case TouchPhase::down:
-      if (t.down) return;
-      t = Touch{};
-      t.down = true;
-      t.finger = finger;
-      t.start_y = t.last_y = y;
-      t.samples.emplace_back(now, y);
-      break;
-    case TouchPhase::move:
-      if (!t.down || finger != t.finger) return;
-      t.samples.emplace_back(now, y);
-      while (t.samples.size() > 2 && now - t.samples.front().first > 0.2) t.samples.pop_front();
-      if (!t.scrolling && !t.claimed && t.candidate && std::abs(y - t.start_y) > tuning.slop) {
-        // A drag, not a tap: the content starts with the finger past the slop (as
-        // Android's ScrollView does), and what it pressed is let go unclicked.
-        t.scrolling = true;
-        t.target = t.candidate;
-        t.pending = y - t.start_y - std::copysign(tuning.slop, y - t.start_y);
-        ImGuiIO& io = ImGui::GetIO();
-        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
-        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
-      } else if (t.scrolling) {
-        t.pending += y - t.last_y;
-      }
-      t.last_y = y;
-      break;
-    case TouchPhase::up:
-    case TouchPhase::cancel:
-      if (!t.down || finger != t.finger) return;
-      // The finger's speed down the screen moves the content up.
-      if (t.scrolling && phase == TouchPhase::up) {
-        const std::vector<std::pair<double, float>> samples(t.samples.begin(), t.samples.end());
-        if (auto f = fling(-release_velocity(samples, now), tuning)) t.carry = Touch::Carry{t.target, *f};
-      }
-      t.down = false;
-      t.scrolling = false;
-      break;
-  }
+void feed_touch(TouchPhase phase, std::uint64_t finger, float x, float y, std::uint64_t t_ns) {
+  g_touch.feed(phase, finger, x, y, double(t_ns) * 1e-9, touch_tuning());
   request_motion();
 }
 
-bool touch_scrolling() { return g_touch.scrolling; }
+bool touch_scrolling() { return g_touch.scrolling(); }
 
-void claim_touch() {
-  if (g_touch.down && !g_touch.scrolling) g_touch.claimed = true;
-}
+void claim_touch() { g_touch.claim(); }
 
 void touch_scroll() {
-  auto& t = g_touch;
-  ImGuiContext& g = *GImGui;
-  if (t.down && !t.scrolling) {
-    ImGuiWindow* w = scrollable(g.HoveredWindow);
-    t.candidate = w ? w->ID : 0;
-    // A finger on a scrollbar drags the scrollbar.
-    if (w && ImGui::GetActiveID() && ImGui::GetActiveID() == ImGui::GetWindowScrollbarID(w, ImGuiAxis_Y))
-      t.claimed = true;
-  }
-  if (t.scrolling) ImGui::ClearActiveID();
-  // What the finger moved since the last frame, even the last moves before it left.
-  if (t.pending != 0.f && t.target) {
-    if (ImGuiWindow* w = ImGui::FindWindowByID(t.target)) scroll_to(w, w->Scroll.y - t.pending);
-    t.pending = 0;
-    request_motion();
-  }
-  if (auto& c = t.carry) {
-    ImGuiWindow* w = ImGui::FindWindowByID(c->window);
-    if (!w || t.down) {
-      c.reset();
-      return;
-    }
-    if (!c->started) c->started = true, c->start = w->Scroll.y, c->began = wall_time();
-    const double frac = c->fling.duration > 0 ? (wall_time() - c->began) / c->fling.duration : 1.0;
-    const float y = c->start + fling_progress(frac) * c->fling.distance;
-    scroll_to(w, y);
-    if (frac >= 1.0 || w->Scroll.y != y)
-      c.reset();
-    else
-      request_motion();
-  }
+  if (g_touch.frame(wall_time())) request_motion();
 }
 
 void apply_style() {

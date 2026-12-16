@@ -21,7 +21,7 @@ if(WIN32)
 endif()
 # Store links are looked up again once per version (core.cpp).
 target_compile_definitions(venture_launcher_core PRIVATE VENTURE_VERSION="${VENTURE_VERSION_FULL}")
-set(venture_gui_sources main.cpp app.cpp ui/style.cpp ui/views.cpp ui/chrome.cpp ui/logo.cpp ui/rich_text.cpp assets/texture_cache.cpp
+set(venture_gui_sources main.cpp app.cpp ui/style.cpp ui/touch_scroll.cpp ui/views.cpp ui/chrome.cpp ui/logo.cpp ui/rich_text.cpp assets/texture_cache.cpp
   assets/controller_art.cpp
   assets/render_model.cpp)
 if(ANDROID)

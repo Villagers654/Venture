@@ -4,6 +4,8 @@
 // white), one blue for primary actions, pill-shaped controls and light
 // selected states.
 #pragma once
+#include "launcher/ui/touch_scroll.h"
+
 #include <imgui.h>
 #include <cstdint>
 #include <string>
@@ -108,7 +110,6 @@ void smooth_scroll();
 // as a touch) drags whatever scrolls under it, and a flick carries on, as
 // Android's own lists do, with the device's own numbers for a finger
 // (ViewConfiguration; AOSP's defaults elsewhere).
-enum class TouchPhase { down, move, up, cancel };
 // Call from the SDL event loop for each finger event, in render coordinates,
 // before ImGui gets the mouse events SDL makes from it.
 void feed_touch(TouchPhase phase, std::uint64_t finger, float x, float y, std::uint64_t t_ns);
