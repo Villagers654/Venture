@@ -5702,7 +5702,7 @@ void App::check_update() {
 void App::check_os_sdk() {
   if (os_sdk_checked_ || !worker_) return;
   os_sdk_checked_ = true;
-  if (options_.offline || options_.launch_requested) return;
+  if (!settings_.check_updates || options_.offline || options_.launch_requested) return;
   worker_->submit([data = data_](std::stop_token stop) -> Worker::Completion {
     try {
       if (const auto r = http::get_metavr_os_sdk(stop); r.status == 200)

@@ -104,6 +104,9 @@ endif()
 if(VENTURE_BUILD_LAUNCHER)
   add_subdirectory(src/launcher)
 endif()
+if(WIN32)
+  include(cmake/WindowsVersion.cmake)
+endif()
 # The Quest compatibility OpenXR layer: shipped in the Android APK, built on
 # desktop hosts for its tests against the mock runtime.
 if(ANDROID OR (VENTURE_BUILD_TESTS AND VENTURE_BUILD_RUNTIME))

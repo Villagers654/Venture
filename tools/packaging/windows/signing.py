@@ -17,7 +17,11 @@ import argparse
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import os
+import subprocess
 import zipfile
+
+from build_installer import project_version
 
 MANIFEST = "release-files.json"
 
@@ -31,7 +35,27 @@ def own_programs(layout):
     return names
 
 
+def check_metadata(root, names):
+    """Reject mismatched Windows version resources before submitting a request."""
+    script = """
+    $ErrorActionPreference = 'Stop'
+    foreach ($path in (ConvertFrom-Json $env:VENTURE_SIGN_FILES)) {
+        $info = (Get-Item -LiteralPath $path).VersionInfo
+        if ($info.ProductName -cne 'Venture' -or
+            $info.ProductVersion -cne $env:VENTURE_SIGN_VERSION -or
+            $info.FileVersion -cne $env:VENTURE_SIGN_VERSION) {
+            throw "Invalid signing metadata for $path ($($info.ProductName), $($info.ProductVersion), $($info.FileVersion))"
+        }
+        Write-Output "$path - $($info.ProductName) $($info.ProductVersion)"
+    }
+    """
+    files = json.dumps([str((root / name).resolve()) for name in names])
+    subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], check=True,
+                   env=dict(os.environ, VENTURE_SIGN_FILES=files, VENTURE_SIGN_VERSION=project_version()))
+
+
 def pack(root, names, archive):
+    check_metadata(root, names)
     archive.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
         for name in names:

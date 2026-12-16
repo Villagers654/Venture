@@ -1,0 +1,16 @@
+Venture Privacy policy
+Venture stores settings, saves and backups on your device. Online services can see your IP address and the information Venture sends with each request.
+
+Updates and imported games
+Venture checks GitHub (https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) for new releases. For an imported game missing from your library, it can send the package name to OculusDB (https://oculusdb.rui2015.me/) to find its store page. Both features are on by default. You can turn off Check for updates and Look up imported games online in Settings.
+
+Your Meta account
+Sign-in opens Meta (https://www.meta.com/privacy/policy/) in your browser. Venture uses your session to retrieve your library and download games. Meta also provides store listings and artwork.
+
+Components, games and mods
+Venture can check Maven Central (https://www.sonatype.com/privacy-policy) for the latest Meta VR system version and download controller models from jsDelivr (https://www.jsdelivr.com/terms/privacy-policy). Optional components and mod files may come from GitHub or links supplied by mods. Games and mods can use their own online services and privacy policies.
+
+Debug reports
+If you upload a report, Venture sends diagnostic information and logs to dpaste (https://dpaste.com/about/) and requests a 90-day expiry. Anyone with the link can read the report. Review it before sharing the link publicly.
+
+https://venture-emu.org/code-signing/#privacy

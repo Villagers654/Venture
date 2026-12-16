@@ -14,7 +14,7 @@ using namespace Gdiplus;
 constexpr DWORD bg = 0xff1a1b1e, surface = 0xff25262a, raised = 0xff303236, pressed = 0xff3c3e43;
 constexpr DWORD accent = 0xff0064e0, hover = 0xff1a77f2, down = 0xff0054be;
 constexpr COLORREF text = RGB(228, 230, 235), secondary = RGB(168, 171, 178);
-enum Role { Frame, Page, Title, Success, Folder, Toggle, Primary, Secondary, Note, Progress };
+enum Role { Frame, Page, Title, Success, Folder, Toggle, Primary, Secondary, Note, Progress, Privacy };
 int dpi;
 ULONG_PTR token;
 HBRUSH background;
@@ -56,7 +56,7 @@ void paint(HWND window, HDC dc, Role role, RECT r) {
       g.FillEllipse(&knob, x + px(on ? 23 : 3), y + px(3), px(18), px(18));
       r.right = x - px(10);
       r.left = px(4);
-    } else if (role == Primary || role == Secondary || role == Folder) {
+    } else if (role == Primary || role == Secondary || role == Privacy || role == Folder) {
       pill(g, 1, 1, w - 2, h - 2, role == Primary ? blue : grey);
     } else if (role == Progress) {
       const int total = int(SendMessageW(window, PBM_GETRANGE, FALSE, 0));
@@ -106,7 +106,7 @@ void paint(HWND window, HDC dc, Role role, RECT r) {
     r.left += px(18);
     r.right -= px(86);
     SetTextColor(dc, secondary);
-  } else if (role == Primary || role == Secondary) {
+  } else if (role == Primary || role == Secondary || role == Privacy) {
     flags |= DT_CENTER;
   }
   DrawTextW(dc, label, -1, &r, flags);
@@ -213,6 +213,7 @@ extern "C" __declspec(dllexport) void __cdecl Style(HWND parent, int, wchar_t *,
       place(GetParent(window), Page, 0, 0, 544, 376);
       place(window, Success, 28, y, 488, 142);
       break;
+    case Privacy: place(window, Privacy, 28, y, 150, 37); break;
     case Secondary: place(window, Secondary, 130, y, 108, 44); break;
     case Primary: place(window, Primary, 250, y, 164, 44); break;
     case Folder: place(window, Folder, 28, y, 488, 44); break;

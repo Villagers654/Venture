@@ -154,7 +154,8 @@ def build_installer(layout, names, target, version, makensis, icon=None):
                         "-lgdiplus", "-lcomctl32", "-ldwmapi", "-lgdi32"], check=True)
         install, removal = nsis_lists(layout, names, Path(temporary))
         partial = target.with_name(target.name + ".partial")
-        defines = {"UI_DIR": temporary, "VERSION": version, "VERSION_QUAD": quad, "OUTFILE": str(partial),
+        defines = {"PRIVACY_FILE": str(HERE / "privacy.txt"),
+                   "UI_DIR": temporary, "VERSION": version, "VERSION_QUAD": quad, "OUTFILE": str(partial),
                    "INSTALL_FILES": str(install), "UNINSTALL_LIST": str(removal), "SIZE_KB": str(size_kb)}
         for component in set(OPTIONAL.values()):
             size = sum((layout / n).stat().st_size for n in names if OPTIONAL.get(n) == component)

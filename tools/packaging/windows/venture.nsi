@@ -40,7 +40,7 @@ VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${APP} installer"
-VIAddVersionKey "LegalCopyright" "MIT License"
+VIAddVersionKey "LegalCopyright" "Venture contributors"
 
 !ifndef ICON
   ; Generated from src/launcher/assets/venture.svg by venture-make-icon.
@@ -336,6 +336,16 @@ Section "Venture" SecMain
   FileClose $Removal
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  ${If} $SkipUpdates == 1
+  ${OrIf} $OfflineImports == 1
+    ClearErrors
+    ExecWait '"$INSTDIR\venture.exe" --setup-privacy $SkipUpdates $OfflineImports' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      Abort "Could not save online preferences. Please check your settings before launching Venture."
+    ${EndIf}
+  ${EndIf}
 
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\venture.exe"
   ${If} $CreateDesktop == ${BST_CHECKED}

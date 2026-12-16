@@ -14,6 +14,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   for (int i = 0; i < argc; ++i)
     args.push_back(venture::paths::utf8(venture::fs::path(argv[i])));
   LocalFree(argv);
+  // Apply only explicit opt-outs. Preserve all other settings on reinstall.
+  if (args.size() > 1 && args[1] == "--setup-privacy") {
+    if (args.size() != 4 || (args[2] != "0" && args[2] != "1") || (args[3] != "0" && args[3] != "1"))
+      return 1;
+    if (args[2] == "0" && args[3] == "0") return 0;
+    try {
+      const auto file = venture::paths::data_dir() / "settings.json";
+      auto settings = venture::fs::exists(file) ? venture::paths::read_json(file) : venture::Json::object();
+      if (!settings.is_object()) return 1;
+      if (args[2] == "1") settings["checkForUpdates"] = false;
+      if (args[3] == "1") settings["lookupImportsOnline"] = false;
+      venture::paths::atomic_write(file, settings.dump(2));
+      return 0;
+    } catch (const std::exception &) {
+      return 1;
+    }
+  }
   // Windows setup can prefetch the same verified component the launcher uses.
   if (args.size() == 3 && args[1] == "--install-layoutlib") {
     try {

@@ -3,6 +3,7 @@
 XPStyle on
 ChangeUI all "${NSISDIR}\Contrib\UIs\modern.exe"
 Page custom SetupPage DirectoryLeave
+Page custom OnlinePage
 Page instfiles "" ProgressPage
 Page custom ReadyPage
 UninstPage custom un.RemovePage
@@ -20,6 +21,10 @@ LoadLanguageFile "${NSISDIR}\Contrib\Language files\English.nlf"
 !define TOGGLE 5
 !define NOTE 8
 !define PROGRESS 9
+!define PRIVACY 10
+
+Var SkipUpdates
+Var OfflineImports
 
 Var Folder
 Var CreateDesktop
@@ -44,6 +49,8 @@ Function LoadComponents
   !insertmacro Preference Angle 1
   !insertmacro Preference Layoutlib 0
   StrCpy $CreateDesktop 0
+  StrCpy $SkipUpdates 0
+  StrCpy $OfflineImports 0
 FunctionEnd
 
 Function SelectedSize
@@ -121,7 +128,7 @@ Function SetupPage
   ${OrIf} ${FileExists} "$DESKTOP\${APP}.lnk"
     StrCpy $CreateDesktop 1
   ${EndIf}
-  !insertmacro BeginPage "&Install"
+  !insertmacro BeginPage "&Next"
   ${NSD_CreateBrowseButton} 0 0 100% 24 "$INSTDIR"
   Pop $Folder
   ${NSD_OnClick} $Folder BrowseFolder
@@ -134,6 +141,36 @@ Function SetupPage
 !endif
   !insertmacro Option CreateDesktop 250 "&Desktop shortcut"
   nsDialogs::Show
+FunctionEnd
+
+!insertmacro Changed SkipUpdates
+!insertmacro Changed OfflineImports
+
+!macro OnlineNote Y TEXT
+  ${NSD_CreateLabel} 0 0 100% 24 "${TEXT}"
+  Pop $Control
+  VentureUI::Style /NOUNLOAD $Control ${NOTE} ${Y}
+!macroend
+
+Function OnlinePage
+  !insertmacro Header "Online features" "&Install" 14
+  !insertmacro OnlineNote 56 "You can change these options anytime in Settings."
+  !insertmacro Option SkipUpdates 98 "&Skip automatic update checks"
+  !insertmacro OnlineNote 124 "Venture checks GitHub and Maven Central for updates."
+  !insertmacro Option OfflineImports 159 "&Keep imported game lookups offline"
+  !insertmacro OnlineNote 185 "OculusDB uses the package name to find the store page."
+  ${NSD_CreateButton} 0 0 100% 24 "&Privacy policy"
+  Pop $Control
+  ${NSD_OnClick} $Control OpenPrivacy
+  VentureUI::Style /NOUNLOAD $Control ${PRIVACY} 239
+  nsDialogs::Show
+FunctionEnd
+
+Function OpenPrivacy
+  Pop $Control
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\privacy.txt" "${PRIVACY_FILE}"
+  Exec '"$SYSDIR\notepad.exe" "$PLUGINSDIR\privacy.txt"'
 FunctionEnd
 
 Function BrowseFolder

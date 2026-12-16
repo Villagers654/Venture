@@ -171,7 +171,10 @@ jobs:
       # GitHub.com): it takes the zip as an artifact of this run, so SignPath verifies the origin.
       - name: Pack the programs for signing
         if: inputs.package && inputs.signing-policy != ''
-        run: python tools/packaging/windows/signing.py pack-layout dist/Venture-win64 dist/sign/programs.zip
+        run: |
+          python tools/packaging/windows/check_privacy.py dist/Venture-win64/venture.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/packaging/windows/signing.py pack-layout dist/Venture-win64 dist/sign/programs.zip
       - id: programs-artifact
         if: inputs.package && inputs.signing-policy != ''
         uses: actions/upload-artifact@v7
