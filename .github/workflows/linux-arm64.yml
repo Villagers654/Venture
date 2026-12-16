@@ -97,7 +97,7 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM main" |
             sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gdb cmake ninja-build pkg-config libssl-dev libsecret-1-dev \
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config libssl-dev libsecret-1-dev \
             clang-$LLVM lld-$LLVM llvm-$LLVM libc++-$LLVM-dev libc++abi-$LLVM-dev \
             libwayland-dev libxkbcommon-dev libegl-dev libdrm-dev libgbm-dev libx11-dev libxext-dev \
             libpipewire-0.3-dev libpulse-dev libasound2-dev libdbus-1-dev libudev-dev libusb-1.0-0-dev \
@@ -137,9 +137,6 @@ jobs:
           export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           export VK_ICD_FILENAMES=$VK_DRIVER_FILES
           ctest --test-dir build/linux-baseline -j 4 --timeout 900 --output-on-failure -E '^dynarmic$'
-      - name: Diagnose atomic failures
-        if: failure() && steps.build.outcome == 'success'
-        run: gdb -batch -ex 'set debuginfod enabled off' -ex 'handle SIGSEGV nostop noprint pass' -ex run -ex bt build/linux-baseline/bin/venture_jit_outlined_atomics_test
       # Every JIT case runs; the one that needs the x64 backend's inline fastmem
       # exclusives skips itself.
       - name: JIT tests
@@ -252,7 +249,7 @@ jobs:
         continue-on-error: true
         run: |
           printf '%s\n' 'FROM localhost/venture-linux-baseline:22.04' \
-            'RUN echo "Acquire::Retries \"10\";" > /etc/apt/apt.conf.d/80retries && apt-get update && apt-get install -y --no-install-recommends software-properties-common gpg-agent && add-apt-repository -y ppa:kisak/turtle && apt-get install -y --no-install-recommends mesa-vulkan-drivers && rm -rf /var/lib/apt/lists/* && dpkg-query -W mesa-vulkan-drivers | grep -q kisak' |
+            'RUN echo "Acquire::Retries \"10\";" > /etc/apt/apt.conf.d/80retries && apt-get update && apt-get install -y --no-install-recommends software-properties-common gpg-agent && (add-apt-repository -y ppa:kisak/turtle || { sleep 15 && add-apt-repository -y ppa:kisak/turtle; } || { sleep 30 && add-apt-repository -y ppa:kisak/turtle; }) && apt-get install -y --no-install-recommends mesa-vulkan-drivers && rm -rf /var/lib/apt/lists/* && dpkg-query -W mesa-vulkan-drivers | grep -q kisak' |
             podman build -t localhost/venture-linux-test -
           VENTURE_BASELINE_IMAGE=localhost/venture-linux-test tools/linux-baseline/baseline.sh run bash -c \
             "export TMPDIR=$RUNNER_TEMP/tests VK_DRIVER_FILES=\$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) &&

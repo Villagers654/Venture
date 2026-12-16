@@ -1763,6 +1763,11 @@ bool EmitInlineAtomicMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
     if (ctx.conf.HasHostFeature(HostFeature::LSE)) {
         // Venture: with FEAT_LSE the guest's atomic is the same host instruction
         // (acquire-release, as the loop), with the old value in Wscratch0.
+        if constexpr (compare_and_swap) {
+            // CASAL compares and returns in its first register. Record the
+            // fault site after this move so a fault reaches the fallback.
+            code.MOV(Xscratch0, value);
+        }
         const auto location = code.xptr<CodePtr>();
 #define VENTURE_LSE(NAME)                                       \
     if constexpr (bitsize == 8) {                               \
@@ -1803,8 +1808,6 @@ bool EmitInlineAtomicMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
             VENTURE_LSE(SWPAL);
             break;
         case Op::CompareAndSwap:
-            // CASAL compares and returns in its first register.
-            code.MOV(Xscratch0, value);
             if constexpr (bitsize == 8) {
                 code.CASALB(Wscratch0, desired.toW(), Xscratch2);
             } else if constexpr (bitsize == 16) {
