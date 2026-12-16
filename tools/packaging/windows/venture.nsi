@@ -337,10 +337,9 @@ Section "Venture" SecMain
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ${If} $SkipUpdates == 1
-  ${OrIf} $OfflineImports == 1
+  ${If} $OfflineImports == 1
     ClearErrors
-    ExecWait '"$INSTDIR\venture.exe" --setup-privacy $SkipUpdates $OfflineImports' $0
+    ExecWait '"$INSTDIR\venture.exe" --setup-offline-imports' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       Abort "Could not save online preferences. Please check your settings before launching Venture."

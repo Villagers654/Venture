@@ -101,7 +101,10 @@ jobs:
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" assets/* --clobber -R "$GITHUB_REPOSITORY"
           else
-            flags=(--draft --verify-tag --generate-notes --title "Venture ${version}")
+            notes="$RUNNER_TEMP/venture-notes.md"
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq '.body' > "$notes"
+            printf '\n[Code signing policy](https://venture-emu.org/code-signing/)\n' >> "$notes"
+            flags=(--draft --verify-tag --notes-file "$notes" --title "Venture ${version}")
             [[ "$version" == *-* ]] && flags+=(--prerelease)
             gh release create "$TAG" assets/* "${flags[@]}" -R "$GITHUB_REPOSITORY"
           fi

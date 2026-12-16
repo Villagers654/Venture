@@ -23,7 +23,6 @@ LoadLanguageFile "${NSISDIR}\Contrib\Language files\English.nlf"
 !define PROGRESS 9
 !define PRIVACY 10
 
-Var SkipUpdates
 Var OfflineImports
 
 Var Folder
@@ -49,7 +48,6 @@ Function LoadComponents
   !insertmacro Preference Angle 1
   !insertmacro Preference Layoutlib 0
   StrCpy $CreateDesktop 0
-  StrCpy $SkipUpdates 0
   StrCpy $OfflineImports 0
 FunctionEnd
 
@@ -143,7 +141,6 @@ Function SetupPage
   nsDialogs::Show
 FunctionEnd
 
-!insertmacro Changed SkipUpdates
 !insertmacro Changed OfflineImports
 
 !macro OnlineNote Y TEXT
@@ -154,11 +151,9 @@ FunctionEnd
 
 Function OnlinePage
   !insertmacro Header "Online features" "&Install" 14
-  !insertmacro OnlineNote 56 "You can change these options anytime in Settings."
-  !insertmacro Option SkipUpdates 98 "&Skip automatic update checks"
-  !insertmacro OnlineNote 124 "Venture checks GitHub and Maven Central for updates."
-  !insertmacro Option OfflineImports 159 "&Keep imported game lookups offline"
-  !insertmacro OnlineNote 185 "OculusDB uses the package name to find the store page."
+  !insertmacro OnlineNote 56 "You can change this option anytime in Settings."
+  !insertmacro Option OfflineImports 128 "&Keep imported game lookups offline"
+  !insertmacro OnlineNote 154 "OculusDB uses the package name to find the store page."
   ${NSD_CreateButton} 0 0 100% 24 "&Privacy policy"
   Pop $Control
   ${NSD_OnClick} $Control OpenPrivacy
