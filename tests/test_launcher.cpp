@@ -1900,6 +1900,7 @@ TEST_CASE("updates pick this platform's release file and its checksum") {
   const auto release = Json::parse(R"({"assets": [
     {"name": "SHA256SUMS", "size": 300, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/SHA256SUMS"},
     {"name": "Venture-9-linux-x86_64.AppImage", "size": 7, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/Venture-9-linux-x86_64.AppImage"},
+    {"name": "Venture-9-linux-aarch64.AppImage", "size": 7, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/Venture-9-linux-aarch64.AppImage"},
     {"name": "Venture-windows64-setup.exe", "size": 9, "browser_download_url": "https://evil.example/Venture-windows64-setup.exe"},
     {"name": "Venture-windows64.zip", "size": 8, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/Venture-windows64.zip"},
     {"name": "venture-9-android-arm64.apk", "size": 6, "browser_download_url": "https://github.com/Villagers654/Venture/releases/download/v9/venture-9-android-arm64.apk"}]})");
@@ -1908,7 +1909,11 @@ TEST_CASE("updates pick this platform's release file and its checksum") {
   CHECK(apk->name == "venture-9-android-arm64.apk");
   const auto image = update::pick(release, update::Method::appimage);
   REQUIRE(image);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  CHECK(image->name == "Venture-9-linux-aarch64.AppImage");
+#else
   CHECK(image->name == "Venture-9-linux-x86_64.AppImage");
+#endif
   CHECK(image->size == 7);
   // Only GitHub serves Venture's releases.
   CHECK_FALSE(update::pick(release, update::Method::installer));

@@ -476,7 +476,7 @@ def package(build, output, angle, strip, readobj):
     names = ["venture" + suffix, "venture-runtime" + suffix, "venture-framework.jar",
              "venture-java-bridge.jar"]
     if windows:
-        names += ["libEGL.dll", "libGLESv2.dll"]
+        names += ["libEGL.dll", "libGLESv2.dll", "eye-scale-titles.json", "steam-portraits.json"]
     elif angle:
         names += ["libEGL.so", "libGLESv2.so"]
     names += ["avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dll"] if windows else [

@@ -1,6 +1,8 @@
 // Guest stubs come from the process's guest entry: the SVC trap entry of the
 // Dynarmic engines unless an engine installs its own before the first stub.
 #include "cpu/guest_entry.h"
+#include "cpu/native_a64.h"
+#include "cpu/native_entry.h"
 
 #include <doctest/doctest.h>
 
@@ -88,9 +90,13 @@ TEST_CASE("an engine's entry is installed before the first stub and is fixed aft
   CHECK_THROWS_AS(used_trap.install(marked), std::logic_error);
 }
 
-TEST_CASE("the process writes trap stubs: no engine on this host installs another entry") {
-  CHECK(&guest_entry() == &trap_entry());
+TEST_CASE("the process writes stubs for the active engine") {
+  const GuestEntry* expected = &trap_entry();
+#if defined(__aarch64__)
+  if (guest_code_runs_natively()) expected = &native_entry();
+#endif
+  CHECK(&guest_entry() == expected);
   const auto code = guest_entry_stub(GuestIsa::a64, GuestStub::hle_call, 5, kSvcHleCallFastFp);
-  CHECK(code.words == guest_stub(GuestIsa::a64, GuestStub::hle_call, 5, kSvcHleCallFastFp).words);
-  CHECK_NOTHROW(set_guest_entry(trap_entry()));
+  CHECK(code.words == expected->stub(GuestIsa::a64, GuestStub::hle_call, 5, kSvcHleCallFastFp).words);
+  CHECK_NOTHROW(set_guest_entry(*expected));
 }

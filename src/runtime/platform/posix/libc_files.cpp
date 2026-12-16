@@ -127,7 +127,11 @@ int exists(const std::filesystem::path& p, bool follow) {
 }
 std::shared_ptr<File> open(const MappedPath& p, int flags, std::uint32_t mode, int* error) {
   // O_DIRECT is only a hint to a guest; host direct IO would demand aligned buffers.
-  auto fd = ::open(p.host.c_str(), (flags & ~O_DIRECT) | O_CLOEXEC, mode);
+  // Bionic uses generic Linux flag numbers. AArch64 Linux permutes these
+  // four bits. Ignore DIRECT and LARGEFILE on the 64-bit host.
+  const int native_flags = (flags & ~0740000) | ((flags & 0200000) ? O_DIRECTORY : 0) |
+                           ((flags & 0400000) ? O_NOFOLLOW : 0);
+  auto fd = ::open(p.host.c_str(), native_flags | O_CLOEXEC, mode);
   if (fd < 0) {
     *error = native_error();
     return {};

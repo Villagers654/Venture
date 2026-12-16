@@ -66,7 +66,7 @@ int entry(int x) { int total = 0; for (int i = 0; i < x; ++i) total += middle(i)
         (install / "plan.json").write_text(json.dumps({"package": "com.venture.fixture", "versionCode": 1,
                                                        "files": [{"kind": "apk", "name": "base.apk"}]}))
         env = {k: v for k, v in os.environ.items() if not k.startswith("VENTURE_")}
-        env.update(VENTURE_DATA_DIR=str(root / "data"), VENTURE_JIT_AOT_WORKERS="2")
+        env.update(VENTURE_DATA_DIR=str(root / "data"), VENTURE_JIT_AOT_WORKERS="2", VENTURE_CPU_ENGINE="dynarmic")
         cache = root / "data/cache/com.venture.fixture/1"
 
         def prepare(name):

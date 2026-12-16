@@ -14,8 +14,9 @@ if(TARGET venture AND TARGET venture-runtime)
     endif()
     include("${PROJECT_SOURCE_DIR}/cmake/AngleRoot.cmake")
   endif()
+  set(VENTURE_DIST_DIR "${PROJECT_SOURCE_DIR}/dist" CACHE PATH "Release layout and package output directory")
   set(venture_package_command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package_release.py"
-    --build "${CMAKE_BINARY_DIR}" --output "${PROJECT_SOURCE_DIR}/dist/${venture_package_name}"
+    --build "${CMAKE_BINARY_DIR}" --output "${VENTURE_DIST_DIR}/${venture_package_name}"
     --angle "${VENTURE_ANGLE_ROOT}" --strip "${CMAKE_STRIP}" ${venture_import_tools})
   add_custom_target(package-release COMMAND ${venture_package_command}
     DEPENDS venture venture-runtime VERBATIM)
@@ -23,7 +24,7 @@ if(TARGET venture AND TARGET venture-runtime)
     # Venture-windows64.zip and -setup.exe from the layout (docs/WINDOWS_RELEASE.md).
     add_custom_target(package-windows COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tools/packaging/windows/build_installer.py"
-      --layout "${PROJECT_SOURCE_DIR}/dist/${venture_package_name}" --output-dir "${PROJECT_SOURCE_DIR}/dist"
+      --layout "${VENTURE_DIST_DIR}/${venture_package_name}" --output-dir "${VENTURE_DIST_DIR}"
       ${venture_import_tools} VERBATIM)
     add_dependencies(package-windows package-release)
   endif()

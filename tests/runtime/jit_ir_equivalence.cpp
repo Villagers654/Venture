@@ -849,6 +849,7 @@ int main(int argc, char** argv) {
                     save(c, directory / "original.case");
                     save(reduced, directory / "reduced.case");
                     std::ofstream assembly_out(directory / "reduced.s"); write_assembly(reduced, assembly_out);
+                    write_assembly(reduced, std::cout);
                     const auto r = h.run_both_modes(reduced);
                     std::ofstream(directory / "difference.txt")
                         << "default passes: callbacks vs register cache + identity fastmem\ncheck_halt_on_memory_access: "

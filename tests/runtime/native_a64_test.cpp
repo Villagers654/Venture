@@ -61,7 +61,7 @@ TEST_CASE("native-a64 traps system calls from guest code mapped at a fixed addre
   for (const std::uint32_t initial : {kProtRead | kProtWrite | kProtExec, kProtRead | kProtWrite}) {
     CAPTURE(initial);
     std::int64_t mapped = -1;
-    for (GuestAddr candidate = 0x4000000000ull; candidate < 0x8000000000ull && mapped < 0; candidate += 0x100000000ull) {
+    for (GuestAddr candidate = 0x1000000000ull; candidate < 0x8000000000ull && mapped < 0; candidate += 0x100000000ull) {
       if (candidate >= arena_begin && candidate < arena_end) continue;
       mapped = AddressSpace::get().map(candidate, 65536, initial,
                                        kMapPrivate | kMapAnonymous | kMapFixed | kMapFixedNoReplace, nullptr, 0, "[fixed code]");

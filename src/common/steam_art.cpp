@@ -5,7 +5,11 @@
 #ifdef VENTURE_STEAM_ART
 #include "common/digest.h"
 #include "common/json.h"
+#ifdef _WIN32
+#include "common/paths.h"
+#else
 #include "steam_portraits.h"
+#endif
 #include <algorithm>
 #include <cstdint>
 #include <exception>
@@ -76,7 +80,12 @@ struct Framing {
 std::optional<Framing> known_framing(std::string_view package, std::string_view bytes) {
   static const Json table = [] {
     try {
+#ifdef _WIN32
+      const auto file = paths::executable().parent_path() / "steam-portraits.json";
+      return fs::exists(file) ? paths::read_json(file) : Json::object();
+#else
       return Json::parse(steam_portraits_json);
+#endif
     } catch (const std::exception &e) {
       log::error("steam", "Bundled portrait framings unreadable: {}", e.what());
       return Json::object();

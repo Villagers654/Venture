@@ -37,7 +37,7 @@ fs::path find(const fs::path &bin, const fs::path &data);
 // an arm64 build). Throws when the download or its check fails.
 using Progress = std::function<void(std::uint64_t done, std::uint64_t total)>;
 fs::path ensure(const fs::path &bin, const fs::path &data, std::stop_token stop = {},
-                const Progress &progress = {});
+                const Progress &progress = {}, const fs::path &local_archive = {});
 // Unpacks a downloaded archive into `target` (through a sibling temporary folder
 // and one rename); every member must stay inside it. Exposed for tests.
 void unpack(const fs::path &archive, const fs::path &target, std::stop_token stop = {});

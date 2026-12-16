@@ -1071,9 +1071,23 @@ TEST_CASE("the Android 2D component is found where a build or a release put it, 
   // Unpacked: found there.
   const auto archive = root / "component.zip";
   zip(archive, {{"layoutlib/layoutlib.jar", "jar"}, {"layoutlib/data/fonts/a.ttf", "font"}});
-  lc::unpack(archive, lc::folder(data, *m));
-  CHECK(lc::find(bin, data) == lc::folder(data, *m) / "layoutlib" / "layoutlib.jar");
-  CHECK(paths::read(lc::folder(data, *m) / "layoutlib/data/fonts/a.ttf", 64) == "font");
+  // Setup can use the adjacent archive only if it matches the release.
+  auto spec = paths::read_json(bin / "layoutlib.json");
+  spec["size"] = fs::file_size(archive);
+  paths::atomic_write(bin / "layoutlib.json", spec.dump());
+  CHECK_THROWS(lc::ensure(bin, data, {}, {}, archive));
+  CHECK(fs::exists(archive));
+  {
+    std::ifstream input(archive, std::ios::binary);
+    spec["sha256"] = digest::sha256(input);
+  }
+  paths::atomic_write(bin / "layoutlib.json", spec.dump());
+  const auto local = lc::manifest(bin);
+  REQUIRE(local);
+  CHECK(lc::ensure(bin, data, {}, {}, archive) == lc::folder(data, *local) / "layoutlib" / "layoutlib.jar");
+  CHECK(fs::exists(archive));
+  CHECK(lc::find(bin, data) == lc::folder(data, *local) / "layoutlib" / "layoutlib.jar");
+  CHECK(paths::read(lc::folder(data, *local) / "layoutlib/data/fonts/a.ttf", 64) == "font");
   // An archive member outside the folder, or one without layoutlib.jar, is refused.
   zip(archive, {{"../escape.txt", "x"}, {"layoutlib/layoutlib.jar", "jar"}});
   CHECK_THROWS(lc::unpack(archive, root / "other"));

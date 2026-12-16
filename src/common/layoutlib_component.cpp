@@ -73,16 +73,24 @@ void unpack(const fs::path &archive, const fs::path &target, std::stop_token sto
   fs::rename(temporary, target);
 }
 
-fs::path ensure(const fs::path &bin, const fs::path &data, std::stop_token stop, const Progress &progress) {
+fs::path ensure(const fs::path &bin, const fs::path &data, std::stop_token stop, const Progress &progress,
+                const fs::path &local_archive) {
   if (auto jar = find(bin, data); !jar.empty()) return jar;
   const auto m = manifest(bin);
   if (!m) return {};
   const auto target = folder(data, *m);
   const auto download = data / "components" / ("layoutlib-" + m->sha256.substr(0, 16) + ".zip");
-  log::info("layoutlib", "Downloading the Android 2D component ({} MB) from {}", m->size >> 20, m->url);
-  http::download_release(m->url, download, m->size, stop, [&](std::uint64_t done, std::uint64_t total) {
-    if (progress) progress(done, total);
-  });
+  // Setup may have the release archive beside it. Check a private copy
+  // through the same digest and extraction path as an online download.
+  if (!local_archive.empty() && fs::is_regular_file(local_archive) && fs::file_size(local_archive) == m->size) {
+    fs::create_directories(download.parent_path());
+    fs::copy_file(local_archive, download, fs::copy_options::overwrite_existing);
+  } else {
+    log::info("layoutlib", "Downloading the Android 2D component ({} MB) from {}", m->size >> 20, m->url);
+    http::download_release(m->url, download, m->size, stop, [&](std::uint64_t done, std::uint64_t total) {
+      if (progress) progress(done, total);
+    });
+  }
   {
     std::ifstream in(download, std::ios::binary);
     if (lower(digest::sha256(in)) != m->sha256) {

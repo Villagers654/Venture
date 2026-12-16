@@ -16,7 +16,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-!include MUI2.nsh
+!include WinMessages.nsh
 !include LogicLib.nsh
 !include WinVer.nsh
 !include x64.nsh
@@ -42,29 +42,13 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${APP} installer"
 VIAddVersionKey "LegalCopyright" "MIT License"
 
-!ifdef ICON
-  !define MUI_ICON "${ICON}"
-  !define MUI_UNICON "${ICON}"
+!ifndef ICON
+  ; Generated from src/launcher/assets/venture.svg by venture-make-icon.
+  !define ICON "venture.ico"
 !endif
-!define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\venture.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Start Venture"
-; The finish page's second checkbox creates an optional desktop shortcut.
-!define MUI_FINISHPAGE_SHOWREADME ""
-!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "Create a desktop shortcut"
-!define MUI_FINISHPAGE_SHOWREADME_FUNCTION DesktopShortcut
-
-!insertmacro MUI_PAGE_WELCOME
-; Leaving the folder page refuses a folder this account cannot write and
-; waits for Venture and its games to close (CheckInstallDir).
-!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
-!insertmacro MUI_PAGE_DIRECTORY
-!insertmacro MUI_PAGE_INSTFILES
-!insertmacro MUI_PAGE_FINISH
-!insertmacro MUI_UNPAGE_CONFIRM
-!insertmacro MUI_UNPAGE_INSTFILES
-!insertmacro MUI_LANGUAGE "English"
+Icon "${ICON}"
+UninstallIcon "${ICON}"
+!include "setup.nsh"
 
 ; Remove what a previous installation listed in uninstall.lst: files, then
 ; (non-recursively) directories, so nothing the installer did not place there
@@ -139,9 +123,11 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 ; 1 when Venture started this installer to update itself (/S /UPDATE): it waits
 ; for Venture to quit, then starts the new version.
 Var Update
+Var Removal
 
 Function .onInit
   SetRegView 64
+  Call LoadComponents
   StrCpy $Update 0
   ${GetParameters} $0
   ClearErrors
@@ -277,7 +263,7 @@ Function CheckInstallDir
   Call Writable
   Pop $0
   ${If} $0 != 1
-    MessageBox MB_ICONEXCLAMATION|MB_OK "Venture cannot be installed in $INSTDIR because this Windows account cannot write to it. Folders such as Program Files need administrator rights, and this installer never asks for them.$\r$\n$\r$\nChoose a folder you own, such as the default:$\r$\n$LOCALAPPDATA\Programs\Venture" /SD IDOK
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Choose a writable folder. This account cannot write to $INSTDIR." /SD IDOK
     StrCpy $0 cancel
     Return
   ${EndIf}
@@ -288,7 +274,7 @@ Function CheckInstallDir
       StrCpy $0 ok
       Return
     ${EndIf}
-    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "Venture, or a game it started, is still running from $INSTDIR, so its files cannot be replaced.$\r$\n$\r$\nClose Venture and any game it is running, then choose Retry.$\r$\n$\r$\nIn use: $0" /SD IDCANCEL IDRETRY retry
+    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "Close Venture and its games, then retry.$\r$\n$\r$\nIn use: $0" /SD IDCANCEL IDRETRY retry
     StrCpy $0 cancel
     Return
   retry:
@@ -306,12 +292,10 @@ Function un.onInit
   SetRegView 64
 FunctionEnd
 
-Function DesktopShortcut
-  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\venture.exe"
-FunctionEnd
-
 Section "Venture" SecMain
   SectionIn RO
+  DetailPrint "Installing Venture..."
+  SetDetailsPrint listonly
   ; An update from Venture: the launcher that started it quits right after.
   ; Up to 60 s for its files to be free.
   ${If} $Update == 1
@@ -342,12 +326,26 @@ Section "Venture" SecMain
     Call RemoveListed
   ${EndIf}
   SetOverwrite on
-  !include "${INSTALL_FILES}"
   SetOutPath "$INSTDIR"
-  File "/oname=uninstall.lst" "${UNINSTALL_LIST}"
+  ClearErrors
+  FileOpen $Removal "$INSTDIR\uninstall.lst" w
+  ${If} ${Errors}
+    Abort "Could not create the uninstall list."
+  ${EndIf}
+  !include "${INSTALL_FILES}"
+  FileClose $Removal
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\venture.exe"
+  ${If} $CreateDesktop == ${BST_CHECKED}
+    CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\venture.exe"
+  ${ElseIfNot} ${Silent}
+    ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
+    ${If} $0 == $INSTDIR
+      Delete "$DESKTOP\${APP}.lnk"
+    ${EndIf}
+  ${EndIf}
   WriteRegStr HKCU "${APP_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
@@ -358,13 +356,32 @@ Section "Venture" SecMain
   WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://venture-emu.org/"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
-  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" ${SIZE_KB}
+  Call SelectedSize
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
+  WriteRegDWORD HKCU "${APP_KEY}" "EyeScale" $EyeScale
+  WriteRegDWORD HKCU "${APP_KEY}" "SteamArt" $SteamArt
+  WriteRegDWORD HKCU "${APP_KEY}" "Angle" $Angle
+!ifdef LAYOUTLIB_MB
+  WriteRegDWORD HKCU "${APP_KEY}" "Layoutlib" $Layoutlib
+  ${If} $Layoutlib == 1
+    SetDetailsPrint both
+    DetailPrint "Installing Layoutlib..."
+    ClearErrors
+    ExecWait '"$INSTDIR\venture.exe" --install-layoutlib "$EXEDIR\Venture-layoutlib-windows64.zip"' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Layoutlib installation failed. Open a 2D app to retry." /SD IDOK
+    ${EndIf}
+  ${EndIf}
+!endif
   ${If} $Update == 1
     Exec '"$INSTDIR\venture.exe"'
   ${EndIf}
 SectionEnd
 
 Section "Uninstall"
+  DetailPrint "Uninstalling Venture..."
+  SetDetailsPrint listonly
   Push "$INSTDIR\uninstall.lst"
   Call un.RemoveListed
   Delete "$INSTDIR\uninstall.lst"

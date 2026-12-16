@@ -2,6 +2,7 @@
 #include "core/hle_runtime.h"
 #include "core/thread_runtime.h"
 #include "common/log.h"
+#include "cpu/native_a64.h"
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -35,6 +36,11 @@ TEST_CASE("a guest thread stopped by a runtime error is reported and ends the pr
   const std::string text{std::istreambuf_iterator<char>(input), {}};
   std::error_code ignored; std::filesystem::remove(path, ignored);
   CHECK(text.find("stopped by a runtime error: injected HLE failure") != std::string::npos);
+  if (guest_code_runs_natively()) {
+    // A direct host call leaves the caller's return address in the native context.
+    CHECK(text.find(std::format("  #00 {:#x}", outer + 12)) != std::string::npos);
+    return;
+  }
   CHECK(text.find("  #01 ") != std::string::npos);
   // The failing frame is a host call's thunk, named rather than left as a bare address.
   CHECK(text.find(std::format("  #00 {:#x} host call test!failing call", failing + 0x18)) != std::string::npos);

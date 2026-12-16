@@ -2,6 +2,7 @@
 #include "launcher/sign_in_diag.h"
 #include "launcher/sign_in_link.h"
 #ifdef _WIN32
+#include "common/layoutlib_component.h"
 #include <windows.h>
 
 #include <shellapi.h>
@@ -13,6 +14,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   for (int i = 0; i < argc; ++i)
     args.push_back(venture::paths::utf8(venture::fs::path(argv[i])));
   LocalFree(argv);
+  // Windows setup can prefetch the same verified component the launcher uses.
+  if (args.size() == 3 && args[1] == "--install-layoutlib") {
+    try {
+      const auto bin = venture::paths::executable().parent_path();
+      const auto archive = venture::paths::from_utf8(args[2]);
+      const auto jar = venture::layoutlib_component::ensure(bin, venture::paths::data_dir(), {}, {}, archive);
+      return jar.empty() ? 1 : 0;
+    } catch (const std::exception &) {
+      return 1;
+    }
+  }
   // A browser handing back Meta's sign-in address (sign_in_link.h).
   if (args.size() == 4 && args[1] == "--sign-in-callback")
     return venture::launcher::sign_in_link::deliver(venture::paths::from_utf8(args[2]), args[3]);

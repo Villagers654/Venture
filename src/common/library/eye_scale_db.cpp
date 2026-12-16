@@ -1,6 +1,10 @@
 #include "common/library/eye_scale_db.h"
 #include "common/log.h"
+#ifdef _WIN32
+#include "common/paths.h"
+#else
 #include "eye_scale_titles.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -103,7 +107,12 @@ Json record_json(const Record& r) {
 std::optional<Record> bundled(std::string_view package) {
   static const Json table = [] {
     try {
+#ifdef _WIN32
+      const auto file = paths::executable().parent_path() / "eye-scale-titles.json";
+      return fs::exists(file) ? paths::read_json(file) : Json::object();
+#else
       return Json::parse(eye_scale_titles_json);
+#endif
     } catch (const std::exception& e) {
       log::error("eye-scale", "Bundled title table unreadable: {}", e.what());
       return Json::object();

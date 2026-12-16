@@ -47,20 +47,20 @@ add_library(venture_common STATIC
   download/asset_files.cpp
 )
 target_include_directories(venture_common PUBLIC ${PROJECT_SOURCE_DIR}/src)
-# The eye scale database (the venture-eye-scale repository at its pinned commit,
-# cmake/SatelliteData.cmake) is compiled in.
+# Windows setup can omit either table. Other platforms embed both.
 include("${PROJECT_SOURCE_DIR}/cmake/SatelliteData.cmake")
 venture_satellite_file(venture_eye_scale_db EYE_SCALE)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${venture_eye_scale_db}")
-file(READ "${venture_eye_scale_db}" VENTURE_EYE_SCALE_TITLES)
-configure_file(library/eye_scale_titles.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/eye_scale_titles.h" @ONLY)
-# How Steam portraits frame known titles' store covers (common/steam_art.cpp):
-# the Steam art database (the venture-steam-art repository at its pinned commit)
-# is compiled in.
 venture_satellite_file(venture_steam_art_db STEAM_ART)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${venture_steam_art_db}")
-file(READ "${venture_steam_art_db}" VENTURE_STEAM_PORTRAITS)
-configure_file(steam_portraits.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/steam_portraits.h" @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${venture_eye_scale_db}" "${venture_steam_art_db}")
+if(WIN32)
+  configure_file("${venture_eye_scale_db}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/eye-scale-titles.json" COPYONLY)
+  configure_file("${venture_steam_art_db}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/steam-portraits.json" COPYONLY)
+else()
+  file(READ "${venture_eye_scale_db}" VENTURE_EYE_SCALE_TITLES)
+  configure_file(library/eye_scale_titles.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/eye_scale_titles.h" @ONLY)
+  file(READ "${venture_steam_art_db}" VENTURE_STEAM_PORTRAITS)
+  configure_file(steam_portraits.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/steam_portraits.h" @ONLY)
+endif()
 target_include_directories(venture_common PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(venture_common PUBLIC nlohmann_json::nlohmann_json CURL::libcurl PRIVATE miniz)
 if(VENTURE_BUILD_LAUNCHER)

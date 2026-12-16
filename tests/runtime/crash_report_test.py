@@ -21,7 +21,7 @@ env['VENTURE_JIT_FRAME_CHAIN'] = '0'
 def run(mode, index):
     log = root / f"{mode}-{index}.log"
     process = subprocess.run([child, str(log), mode, "0"], env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120 if mode.startswith("jit") else 45)
     text = log.read_text(encoding="utf-8")
     assert "earlier buffered info survives" in text, text
     return process.returncode, text

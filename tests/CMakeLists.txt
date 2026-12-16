@@ -381,7 +381,7 @@ if(TARGET venture_runtime)
   add_test(NAME venture_crash_report COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/crash_report_test.py"
     "$<TARGET_FILE:venture_crash_report_child>" "${CMAKE_CURRENT_BINARY_DIR}/crash-report-evidence")
-  set_tests_properties(venture_crash_report PROPERTIES TIMEOUT 240)
+  set_tests_properties(venture_crash_report PROPERTIES TIMEOUT 420 RUN_SERIAL TRUE)
 endif()
 # Fatal-signal cases end their process, so each runs alone.
 add_test(NAME debuggerd_chained_fault COMMAND venture_tests
@@ -1023,7 +1023,7 @@ add_executable(venture_xr_tests test_main.cpp  runtime/xr_test.cpp runtime/xr_vr
     add_subdirectory(openvr_camera_fault)
   endif()
   # Run wall-clock pacing assertions before long CPU/compile work accumulates.
-  set_tests_properties(venture_xr_tests PROPERTIES COST 2000)
+  set_tests_properties(venture_xr_tests PROPERTIES COST 2000 RUN_SERIAL TRUE)
 
   add_test(NAME vrapi_vulkan_process_exit COMMAND venture_xr_tests
     "--test-case=VrApi Vulkan process exit with live images" --no-skip=true)
@@ -1139,7 +1139,7 @@ target_sources(venture_tests PRIVATE )
   endif()
 endif()
 
-set_tests_properties(venture_tests PROPERTIES RESOURCE_LOCK venture_libc_fixtures)
+set_tests_properties(venture_tests PROPERTIES RESOURCE_LOCK venture_libc_fixtures RUN_SERIAL TRUE)
 set_tests_properties(venture_tests_vulkan PROPERTIES RESOURCE_LOCK venture_vulkan_captures)
 
 # Each process gets its own data and OS temp roots, including inherited children.

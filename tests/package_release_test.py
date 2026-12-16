@@ -29,6 +29,8 @@ assert actual == files | {"release-files.json"}
 assert not any(p.is_symlink() for p in layout.rglob("*"))
 assert "java/jdk/legal/java.logging/LICENSE" in files or os.name == "nt"
 expected = {"venture.exe", "venture-runtime.exe", "libEGL.dll", "libGLESv2.dll"} if os.name == "nt" else {"venture", "venture-runtime", "libEGL.so", "libGLESv2.so"}
+if os.name == "nt":
+    expected |= {"eye-scale-titles.json", "steam-portraits.json"}
 expected |= {"venture-framework.jar", "venture-java-bridge.jar", "LICENSE", "release-files.json"}
 expected |= {"avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dll"} if os.name == "nt" else {
     "libavutil.so.60", "libswresample.so.6", "libavcodec.so.62", "libavformat.so.62", "libswscale.so.9", "libsqlite3.so.0"}

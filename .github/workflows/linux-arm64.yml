@@ -119,6 +119,8 @@ jobs:
             linux-arm64-ccache-release-
       - name: Bootstrap (JDK, FFmpeg, ccache)
         run: python3 tools/bootstrap.py --jdk --ccache
+      - name: ANGLE
+        run: python3 tools/angle/fetch_angle.py --target linux-arm64
       - name: Save dependencies
         if: steps.deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -126,6 +128,7 @@ jobs:
           path: .deps/arm64-data/dev-cache/toolchains
           key: ${{ env.DEPS_KEY }}
       - name: Build
+        id: build
         run: >-
           cmake --preset linux-baseline $CACHE_ARGS -DVENTURE_BUILD_TESTS=ON &&
           cmake --build build/linux-baseline -j 4
@@ -134,9 +137,13 @@ jobs:
           export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           export VK_ICD_FILENAMES=$VK_DRIVER_FILES
           ctest --test-dir build/linux-baseline -j 4 --timeout 900 --output-on-failure -E '^dynarmic$'
+      - name: Diagnose atomic failures
+        if: failure() && steps.build.outcome == 'success'
+        run: gdb -batch -ex 'handle SIGSEGV nostop noprint pass' -ex run -ex bt build/linux-baseline/bin/venture_jit_outlined_atomics_test
       # Every JIT case runs; the one that needs the x64 backend's inline fastmem
       # exclusives skips itself.
       - name: JIT tests
+        if: '!cancelled() && steps.build.outcome == ''success'''
         run: build/linux-baseline/bin/venture_dynarmic_tests
       - name: Save compiler cache
         if: always()

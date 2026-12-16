@@ -429,7 +429,9 @@ TEST_CASE("core CPU CASP pairs and CAS with one register for both operands") {
       REQUIRE(cpu->run() == CpuExit::MemoryFault);
       CHECK(cpu->pc() == code.address);
       CHECK(cpu->fault().address == address);
-      CHECK(cpu->fault().write);
+      // A native read-modify-write may fault during the read phase.
+      CHECK_FALSE(cpu->fault().execute);
+      if (!guest_code_runs_natively()) CHECK(cpu->fault().write);
       CHECK(cpu->x(1) == 1);
       CHECK(cpu->x(2) == 77);
     }
