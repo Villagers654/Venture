@@ -14,14 +14,14 @@ target_compile_definitions(venture_imgui PUBLIC IMGUI_ENABLE_FREETYPE IMGUI_USE_
 include(${PROJECT_SOURCE_DIR}/cmake/I18n.cmake)
 i18n_add_library(venture_i18n SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/i18n)
 # The launcher without its window (core.h): the GUI and venture-cli share it.
-add_library(venture_launcher_core STATIC core.cpp debug_report.cpp diagnosis.cpp drives.cpp headset_check.cpp host_features.cpp import.cpp mods.cpp sign_in_diag.cpp sign_in_link.cpp store_link.cpp updater.cpp ui/rich_text_parse.cpp ui/text_scripts.cpp)
+add_library(venture_launcher_core STATIC core.cpp debug_report.cpp diagnosis.cpp drives.cpp headset_check.cpp host_features.cpp import.cpp mods.cpp sign_in_diag.cpp sign_in_link.cpp store_link.cpp updater.cpp ui/rich_text_parse.cpp ui/text_scripts.cpp ui/touch_fling.cpp)
 target_link_libraries(venture_launcher_core PUBLIC venture_common venture_ovrplatform venture_i18n)
 if(WIN32)
   target_link_libraries(venture_launcher_core PUBLIC ws2_32)  # sign_in_diag.cpp's test page
 endif()
 # Store links are looked up again once per version (core.cpp).
 target_compile_definitions(venture_launcher_core PRIVATE VENTURE_VERSION="${VENTURE_VERSION_FULL}")
-set(venture_gui_sources main.cpp app.cpp ui/style.cpp ui/views.cpp ui/chrome.cpp ui/logo.cpp ui/rich_text.cpp assets/texture_cache.cpp
+set(venture_gui_sources main.cpp app.cpp ui/style.cpp ui/touch_scroll.cpp ui/views.cpp ui/chrome.cpp ui/logo.cpp ui/rich_text.cpp assets/texture_cache.cpp
   assets/controller_art.cpp
   assets/render_model.cpp)
 if(ANDROID)

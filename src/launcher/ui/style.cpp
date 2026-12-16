@@ -4,8 +4,13 @@
 #include "common/file_ops.h"
 #include "common/paths.h"
 #include "common/system_fonts.h"
+#ifdef __ANDROID__
+#include "common/platform/android/jni.h"
+#endif
 
 #include <algorithm>
+#include <optional>
+#include <limits>
 #include <cctype>
 #include <chrono>
 #include <climits>
@@ -489,6 +494,34 @@ void smooth_scroll() {
     st.last_applied = cur_y;
   }
   st.last_frame = frame;
+}
+
+// --- touch scrolling ---------------------------------------------------------
+namespace {
+// The device's own numbers for a finger where it gives them, else AOSP's at the UI's scale.
+TouchTuning touch_tuning() {
+#ifdef __ANDROID__
+  static const std::optional<android::TouchConfig> device = android::touch_config();
+  if (device && device->slop > 0 && device->density > 0)
+    return {device->slop, device->min_fling, device->max_fling, device->friction, device->density};
+#endif
+  return aosp_touch_defaults(scale());
+}
+
+TouchScroll g_touch;
+}  // namespace
+
+void feed_touch(TouchPhase phase, std::uint64_t finger, float x, float y, std::uint64_t t_ns) {
+  g_touch.feed(phase, finger, x, y, double(t_ns) * 1e-9, touch_tuning());
+  request_motion();
+}
+
+bool touch_scrolling() { return g_touch.scrolling(); }
+
+void claim_touch() { g_touch.claim(); }
+
+void touch_scroll() {
+  if (g_touch.frame(wall_time())) request_motion();
 }
 
 void apply_style() {

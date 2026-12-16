@@ -27,6 +27,8 @@ add_executable(venture_tests
   launcher_settings_test.cpp
   launcher_text_test.cpp
   host_features_test.cpp
+  touch_fling_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/launcher/ui/touch_fling.cpp
 
   ${PROJECT_SOURCE_DIR}/src/launcher/ui/rich_text_parse.cpp
   ${PROJECT_SOURCE_DIR}/src/launcher/ui/text_scripts.cpp
@@ -75,7 +77,8 @@ if(NOT VENTURE_BUILD_RUNTIME)
     ${PROJECT_SOURCE_DIR}/src/runtime/cpu/guest_entry.cpp
     ${PROJECT_SOURCE_DIR}/src/runtime/cpu/stubs.cpp
     ${PROJECT_SOURCE_DIR}/src/runtime/cpu/native_entry.cpp
-    ${PROJECT_SOURCE_DIR}/src/launcher/headset_check.cpp)
+    ${PROJECT_SOURCE_DIR}/src/launcher/headset_check.cpp
+    touch_fling_test.cpp ${PROJECT_SOURCE_DIR}/src/launcher/ui/touch_fling.cpp)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
     # The native entry's routines run for real on an AArch64 host.
     enable_language(ASM)
@@ -84,6 +87,15 @@ if(NOT VENTURE_BUILD_RUNTIME)
   target_include_directories(venture_shared_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
   target_link_libraries(venture_shared_tests PRIVATE venture_common doctest::doctest miniz)
   add_test(NAME shared_code COMMAND venture_shared_tests --duration=true)
+endif()
+if(TARGET venture_imgui)
+  # A finger on the launcher's lists, against a real ImGui context.
+  foreach(_tests venture_tests venture_shared_tests)
+    if(TARGET ${_tests})
+      target_sources(${_tests} PRIVATE touch_scroll_test.cpp ${PROJECT_SOURCE_DIR}/src/launcher/ui/touch_scroll.cpp)
+      target_link_libraries(${_tests} PRIVATE venture_imgui)
+    endif()
+  endforeach()
 endif()
 if(TARGET venture_steam)
   target_sources(venture_tests PRIVATE runtime/steam_cpp_test.cpp)

@@ -882,6 +882,7 @@ void App::render_frame(bool clamp_dt, float refresh_hz) {
     last_frame_ns_ = now_ns;
   }
   ImGui::NewFrame();
+  ui::touch_scroll();
   // Anti-aliased edges a little wider than ImGui's one pixel: curves (pills,
   // rings, toggles) step less. Set after NewFrame, which resets it.
   ImGui::GetDrawListSharedData()->InitialFringeScale = 1.5f;
@@ -948,7 +949,22 @@ int App::run() {
     auto process = [&](SDL_Event &e) {
       // Pointer positions from window coordinates to pixels, ImGui's coordinates.
       SDL_ConvertEventToRenderCoordinates(renderer_, &e);
-      ImGui_ImplSDL3_ProcessEvent(&e);
+      // A finger on the screen drags what scrolls under it (ui::touch_scroll); while
+      // it does, the mouse SDL makes from it stays away from ImGui. A trackpad's
+      // fingers (indirect) scroll as its wheel does.
+      if (e.type >= SDL_EVENT_FINGER_DOWN && e.type <= SDL_EVENT_FINGER_CANCELED &&
+          SDL_GetTouchDeviceType(e.tfinger.touchID) == SDL_TOUCH_DEVICE_DIRECT) {
+        const auto phase = e.type == SDL_EVENT_FINGER_DOWN   ? ui::TouchPhase::down
+                           : e.type == SDL_EVENT_FINGER_UP     ? ui::TouchPhase::up
+                           : e.type == SDL_EVENT_FINGER_MOTION ? ui::TouchPhase::move
+                                                               : ui::TouchPhase::cancel;
+        ui::feed_touch(phase, e.tfinger.fingerID, e.tfinger.x, e.tfinger.y, e.common.timestamp);
+      }
+      const bool from_finger =
+          ((e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which == SDL_TOUCH_MOUSEID) ||
+           ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+            e.button.which == SDL_TOUCH_MOUSEID));
+      if (!(from_finger && ui::touch_scrolling())) ImGui_ImplSDL3_ProcessEvent(&e);
       if (e.type == SDL_EVENT_QUIT ||
           (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
            e.window.windowID == SDL_GetWindowID(window_))) {

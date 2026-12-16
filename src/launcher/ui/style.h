@@ -4,7 +4,10 @@
 // white), one blue for primary actions, pill-shaped controls and light
 // selected states.
 #pragma once
+#include "launcher/ui/touch_scroll.h"
+
 #include <imgui.h>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -101,6 +104,25 @@ void feed_wheel(float delta_y, float delta_x, bool precision);
 // pass ImGuiWindowFlags_NoScrollWithMouse). Syncs cleanly with scrollbar drags,
 // keyboard navigation, and programmatic SetScrollY / SetScrollHereY.
 void smooth_scroll();
+
+// --- Touch scrolling ----------------------------------------------------------
+// A finger (a touchscreen, or a headset's pinch on a panel, which Android gives
+// as a touch) drags whatever scrolls under it, and a flick carries on, as
+// Android's own lists do, with the device's own numbers for a finger
+// (ViewConfiguration; AOSP's defaults elsewhere).
+// Call from the SDL event loop for each finger event, in render coordinates,
+// before ImGui gets the mouse events SDL makes from it.
+void feed_touch(TouchPhase phase, std::uint64_t finger, float x, float y, std::uint64_t t_ns);
+// Whether a finger drags a list: the mouse events SDL makes from it are then
+// kept from ImGui, so nothing under it is pressed or clicked.
+bool touch_scrolling();
+// Called while an item that takes its own drags is pressed (a picture turned by
+// dragging it): the finger's drag stays the item's, no list takes it, as an
+// Android view asks with requestDisallowInterceptTouchEvent.
+void claim_touch();
+// Call each frame after ImGui::NewFrame: moves what the finger drags, or
+// carries a flick on.
+void touch_scroll();
 
 void apply_style();
 

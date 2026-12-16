@@ -7073,6 +7073,7 @@ void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float 
       ImGui::SetNextItemAllowOverlap();
       ImGui::InvisibleButton("##turn", {room1.x - room0.x, room1.y - room0.y});
       auto& stored = controller_turns_[image];
+      if (ImGui::IsItemActive()) claim_touch();  // a finger turns it, never scrolls the page
       const bool dragging = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.f);
       if (dragging) {
         const ImVec2 d = ImGui::GetIO().MouseDelta;
