@@ -81,6 +81,8 @@ jobs:
         run: '[[ "$TAG" == v* ]] && git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" >/dev/null || { echo "Run this on a v* tag or pass one"; exit 1; }'
       - uses: actions/download-artifact@v4
         with:
+          # Only release packages belong here. SignPath inputs contain unsigned binaries.
+          pattern: '{windows,linux,linux-arm64,venture-android-arm64}'
           path: assets
           merge-multiple: true
       # The arm64 Flatpak stays a build artifact of the run but is not released:
