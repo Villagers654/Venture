@@ -121,6 +121,20 @@ TEST_CASE("OS menu quit stops native and Java execution and preserves unclosed g
       java::ExecutionFreeze windows(std::chrono::milliseconds(400));
       env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "startPoller", "()V"));
       REQUIRE_FALSE(env->ExceptionCheck());
+      // A sleeping thread can evade every warmup sample. Observe the poller
+      // running once before measuring its CPU usage over two full windows.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      bool observed = false;
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (!windows.application_quiet(&error) && error.find("fixture-poller") != std::string::npos) {
+          observed = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "beginPolling", "()V"));
+      REQUIRE_FALSE(env->ExceptionCheck());
+      CHECK_MESSAGE(observed, error);
       const auto judged = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
       while (std::chrono::steady_clock::now() < judged) {
         windows.application_quiet(&error);

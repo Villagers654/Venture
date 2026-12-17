@@ -53,12 +53,15 @@ public final class MenuQuitTest {
   public static void stopSleeper() throws InterruptedException { sleeperStop = true; sleeper.join(); }
   // A poller: a little work between 1 ms sleeps, as 4XVR's MediaParamLib worker.
   public static volatile long polls;
-  private static volatile boolean pollerStop;
+  private static volatile boolean pollerStop, polling;
   private static Thread poller;
   public static void startPoller() {
     pollerStop = false;
+    polling = false;
     poller = new Thread(() -> {
       try {
+        // Stay runnable until the census has started this thread's CPU window.
+        while (!polling && !pollerStop) ++polls;
         while (!pollerStop) {
           final long until = System.nanoTime() + 20_000;
           while (System.nanoTime() < until) ++polls;
@@ -68,6 +71,7 @@ public final class MenuQuitTest {
     }, "fixture-poller");
     poller.start();
   }
+  public static void beginPolling() { polling = true; }
   public static void stopPoller() throws InterruptedException { pollerStop = true; poller.join(); }
   // An application thread that works without pause, as a save in Java does.
   private static volatile boolean spinnerStop;
