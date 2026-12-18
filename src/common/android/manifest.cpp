@@ -9,6 +9,7 @@
 #include <climits>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace venture::android {
@@ -278,8 +279,17 @@ bool uses_android_views(const fs::path &apk, std::string_view package) {
       parents.emplace(std::move(name), std::move(parent));
     }
   }
+  // An immersive app can draw its UI on a virtual display under a different
+  // Java namespace from its store ID. Count custom views alongside a
+  // Presentation, without counting unrelated engine or library widgets.
+  std::unordered_set<std::string_view> presentations;
+  for (const auto &[name, parent] : parents)
+    if (parent == "Landroid/app/Presentation;" && name.contains('/'))
+      presentations.insert(std::string_view(name).substr(0, name.rfind('/')));
   for (const auto &[name, first] : parents) {
-    if (!name.starts_with(own)) continue;
+    if (!name.starts_with(own) &&
+        (presentations.empty() || !presentations.contains(std::string_view(name).substr(0, name.rfind('/')))))
+      continue;
     // The first superclass the app does not define itself decides.
     auto parent = first;
     for (int depth = 0; depth < 64; ++depth) {

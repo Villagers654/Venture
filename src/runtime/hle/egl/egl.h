@@ -38,6 +38,7 @@ struct EglHostApi {
   PFNEGLBINDAPIPROC bind_api;
   PFNEGLWAITGLPROC wait_gl;
   PFNEGLWAITNATIVEPROC wait_native;
+  PFNEGLPRESENTATIONTIMEANDROIDPROC presentation_time;
 };
 const EglHostApi& egl_host_api();
 const GLubyte* gles_host_string(GLenum name);

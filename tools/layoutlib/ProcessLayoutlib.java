@@ -140,6 +140,9 @@ public class ProcessLayoutlib {
           if (host != null && matches(excluded, host)) { data = openNest(data); ++opened; }
           if (windowHandles.remove(cls)) data = addWindowHandle(data, cls);
           if (cls.equals("android/graphics/HardwareRenderer")) data = guardWindowCopy(data);
+          if (cls.equals("android/graphics/BaseRecordingCanvas")) data = guardPanelFills(data);
+          if (cls.equals("android/graphics/RenderNode") || cls.equals("android/graphics/RecordingCanvas") ||
+              cls.equals("android/view/ThreadedRenderer")) data = panelLayers(data, cls);
           if (delegatedNatives.remove(cls)) data = delegateNatives(data, cls, null);
           Set<String> methods = delegatedMethods.remove(cls);
           if (methods != null) data = delegateNatives(data, cls, methods);
@@ -567,7 +570,10 @@ public class ProcessLayoutlib {
             }
           };
         }
-        if (!valid && !release) return mv;
+        // Media3 sets the frame rate on SurfaceTexture windows. AOSP's two-argument
+        // overload delegates here, where checking mNativeObject would reject a live window.
+        boolean rate = name.equals("setFrameRate") && descriptor.equals("(FII)V");
+        if (!valid && !release && !rate) return mv;
         return new MethodVisitor(Opcodes.ASM9, mv) {
           @Override
           public void visitCode() {
@@ -578,7 +584,13 @@ public class ProcessLayoutlib {
             super.visitInsn(Opcodes.LCONST_0);
             super.visitInsn(Opcodes.LCMP);
             super.visitJumpInsn(Opcodes.IFEQ, aosp);
-            if (valid) {
+            if (rate) {
+              super.visitVarInsn(Opcodes.FLOAD, 1);
+              super.visitVarInsn(Opcodes.ILOAD, 2);
+              super.visitVarInsn(Opcodes.ILOAD, 3);
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/SurfaceHints", "checkFrameRate", "(FII)V", false);
+              super.visitInsn(Opcodes.RETURN);
+            } else if (valid) {
               super.visitInsn(Opcodes.ICONST_1);
               super.visitInsn(Opcodes.IRETURN);
             } else {
@@ -622,6 +634,88 @@ public class ProcessLayoutlib {
       }
     }, 0);
     if (!replacedTextureConstructor[0]) throw new IllegalStateException("window-handle: " + cls + "(SurfaceTexture) no longer calls nativeCreateFromSurfaceTexture");
+    return writer.toByteArray();
+  }
+
+  // Only Venture's virtual displays substitute rounded panels. Remember
+  // the outline (RenderNode has no getter), keep live child nodes, and
+  // prepare their layers after recording but before the RenderThread sync.
+  static byte[] panelLayers(byte[] data, String cls) {
+    String raster = "android/graphics/VenturePanelRaster";
+    String node = "Landroid/graphics/RenderNode;";
+    ClassReader reader = new ClassReader(data);
+    ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+    int[] patched = {0};
+    reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+      @Override
+      public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+        MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
+        boolean outline = name.equals("setOutline") && desc.equals("(Landroid/graphics/Outline;)Z");
+        boolean draw = name.equals("drawRenderNode") && desc.equals("(" + node + ")V");
+        if (!outline && !draw && !name.equals("draw")) return mv;
+        return new MethodVisitor(Opcodes.ASM9, mv) {
+          @Override public void visitCode() {
+            super.visitCode();
+            if (outline) {
+              super.visitVarInsn(Opcodes.ALOAD, 0);
+              super.visitVarInsn(Opcodes.ALOAD, 1);
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, raster, "noteOutline",
+                  "(" + node + "Landroid/graphics/Outline;)V", false);
+              ++patched[0];
+            } else if (draw) {
+              super.visitVarInsn(Opcodes.ALOAD, 1);
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, raster, "panelLayer", "(" + node + ")" + node, false);
+              super.visitVarInsn(Opcodes.ASTORE, 1);
+              ++patched[0];
+            }
+          }
+          @Override public void visitMethodInsn(int op, String owner, String method, String type, boolean itf) {
+            if (method.equals("syncAndDrawFrame") && type.equals("(Landroid/graphics/FrameInfo;)I")) {
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, raster, "prepareLayers", "()V", false);
+              ++patched[0];
+            }
+            super.visitMethodInsn(op, owner, method, type, itf);
+          }
+        };
+      }
+    }, 0);
+    if (patched[0] != 1) throw new IllegalStateException("Unexpected panel hooks for " + cls);
+    return writer.toByteArray();
+  }
+
+  // Let the CPU panel renderer replace a full-size, static fill. Preserve
+  // AOSP's argument checks and recording for all other Canvas operations.
+  static byte[] guardPanelFills(byte[] data) {
+    ClassReader reader = new ClassReader(data);
+    ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+    int[] patched = {0};
+    reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+      @Override
+      public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+        MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
+        if (!(name.equals("drawBitmap") && desc.equals(
+            "(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/Rect;Landroid/graphics/Paint;)V"))
+            && !(name.equals("drawRect") && desc.equals("(FFFFLandroid/graphics/Paint;)V"))) return mv;
+        ++patched[0];
+        return new MethodVisitor(Opcodes.ASM9, mv) {
+          @Override public void visitCode() {
+            super.visitCode();
+            org.objectweb.asm.Label aosp = new org.objectweb.asm.Label();
+            super.visitVarInsn(Opcodes.ALOAD, 0);
+            int index = 1;
+            for (org.objectweb.asm.Type t : org.objectweb.asm.Type.getArgumentTypes(desc))
+              super.visitVarInsn(t.getOpcode(Opcodes.ILOAD), index++);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, "android/graphics/VenturePanelRaster", name,
+                "(Landroid/graphics/Canvas;" + desc.substring(1, desc.length() - 1) + "Z", false);
+            super.visitJumpInsn(Opcodes.IFEQ, aosp);
+            super.visitInsn(Opcodes.RETURN);
+            super.visitLabel(aosp);
+            super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+          }
+        };
+      }
+    }, 0);
+    if (patched[0] != 2) throw new IllegalStateException("Missing BaseRecordingCanvas fill methods");
     return writer.toByteArray();
   }
 

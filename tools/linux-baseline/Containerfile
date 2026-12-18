@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       > /etc/apt/sources.list.d/deadsnakes.list && \
     apt-get update && apt-get install -y --no-install-recommends \
       clang-${LLVM} lld-${LLVM} llvm-${LLVM} libc++-${LLVM}-dev libc++abi-${LLVM}-dev \
-      libgcc-11-dev binutils make patch file git xz-utils gpgv pkg-config \
+      libgcc-11-dev binutils make nasm patch file git xz-utils gpgv pkg-config \
       python3 python3.12 \
       libssl-dev libsecret-1-dev \
       libwayland-dev libxkbcommon-dev libegl-dev libdrm-dev libgbm-dev libx11-dev libxext-dev \

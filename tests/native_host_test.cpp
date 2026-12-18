@@ -1009,6 +1009,12 @@ TEST_CASE("an app whose own classes extend Android views, or that bundles Compos
                                                                    {"Landroidx/appcompat/widget/LinearLayoutCompat;", "Landroid/widget/LinearLayout;"}})}}));
   CHECK(uses("com.example.game", {{"classes.dex", dex_with_parents({{"Lcom/example/Panel;", "Landroid/view/View;"}})}}));
   CHECK(uses("app.example", {{"classes.dex", dex_with_parents({{"Landroidx/compose/ui/platform/AndroidComposeView;", "Landroid/view/ViewGroup;"}})}}));
+  CHECK(uses("com.store.player", {{"classes.dex", dex_with_parents({
+      {"Lcom/video/ui/Panel;", "Landroid/app/Presentation;"},
+      {"Lcom/video/ui/Menu;", "Landroid/widget/LinearLayout;"}})}}));
+  CHECK_FALSE(uses("com.store.player", {{"classes.dex", dex_with_parents({
+      {"Lcom/video/ui/Panel;", "Landroid/app/Presentation;"},
+      {"Lcom/other/ui/Menu;", "Landroid/widget/LinearLayout;"}})}}));
   // Engine and library views, a GL surface or a non-view class of its own do not count.
   CHECK_FALSE(uses("com.studio.game", {{"classes.dex", dex_with_parents({{"Lcom/unity3d/player/UnityPlayer;", "Landroid/widget/FrameLayout;"},
                                                                            {"Landroidx/core/widget/NestedScrollView;", "Landroid/widget/FrameLayout;"},

@@ -825,7 +825,16 @@ void record_frame(const XrFrameEndInfo& info, const std::vector<XrSwapchainSubIm
                               q.x, q.y, q.z, o.x, o.y, o.z, o.w, quad.size.width, quad.size.height));
         } else if (header->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
           const auto& cylinder = *reinterpret_cast<const XrCompositionLayerCylinderKHR*>(header);
-          capture(cylinder.subImage, root / std::format("frame-{:06}-layer-{}-cylinder.png", frame, layer));
+          const auto& o = cylinder.pose.orientation;
+          const auto& q = cylinder.pose.position;
+          // An infinite radius is legal for a head-locked sky layer. JSON has no infinity.
+          auto radius = std::isfinite(cylinder.radius) ? std::format("{}", cylinder.radius) : "null";
+          capture(cylinder.subImage, root / std::format("frame-{:06}-layer-{}-cylinder.png", frame, layer),
+                  eye_name(cylinder.eyeVisibility),
+                  std::format(",\"cylinder\":{{\"position\":[{},{},{}],\"orientation\":[{},{},{},{}],"
+                              "\"radius\":{},\"angle\":{},\"aspect\":{}}}",
+                              q.x, q.y, q.z, o.x, o.y, o.z, o.w, radius, cylinder.centralAngle,
+                              cylinder.aspectRatio));
         } else if (header->type == XR_TYPE_COMPOSITION_LAYER_CUBE_KHR) {
           const auto& cube = *reinterpret_cast<const XrCompositionLayerCubeKHR*>(header);
           const auto& chain = chains.at(cube.swapchain);

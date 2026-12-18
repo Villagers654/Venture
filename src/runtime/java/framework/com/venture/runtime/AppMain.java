@@ -181,6 +181,7 @@ public final class AppMain {
             .newInstance();
     Components.attachApplication(env.application);
     HostDocuments.installIfGranted();
+    HostMedia.install();
     for (var provider : env.manifest.providers) {
       // ActivityThread installs only this process's enabled providers (and multiprocess ones);
       // a provider declared for another process, such as an SDK's ":isolate", starts there.

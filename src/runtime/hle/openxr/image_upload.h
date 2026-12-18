@@ -14,10 +14,12 @@ class ImageUpload {
   ImageUpload(const ImageUpload&) = delete;
   ImageUpload& operator=(const ImageUpload&) = delete;
   ~ImageUpload();
-  // Room for width * height RGBA8 pixels.
-  XrResult initialize(std::uint32_t width, std::uint32_t height);
+  // CPU-only producers can allocate their staging buffer up front. A
+  // Surface normally uses only GPU pictures, so defer it until needed.
+  XrResult initialize(std::uint32_t width, std::uint32_t height, bool stage = true);
+  XrResult ensure_staging();
   std::uint8_t* pixels() const { return static_cast<std::uint8_t*>(mapped_); }
-  // Copies the staging pixels into the whole of the chain's image 0 and releases it.
+  // Copies the staging pixels (or clears an empty Surface) into image 0.
   XrResult publish(Swapchain& chain);
   // Whether publish(chain, image) can import pictures from the media
   // decoder's device: the session device enables the import extension.
@@ -35,6 +37,7 @@ class ImageUpload {
   VkCommandBuffer command_{};
   VkFence fence_{};
   VkBuffer staging_{};
+  VkDeviceSize staging_size_ = 0;
   VkDeviceMemory memory_{};
   void* mapped_ = nullptr;
   bool coherent_ = false;

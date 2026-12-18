@@ -50,6 +50,8 @@ public final class NativeHost implements Host {
       int width, int height, int[] argb);
   // A software frame posted to a Surface's window (unpremultiplied ARGB, top row first); 0 or -errno.
   public static native int publishSurfacePixels(long handle, int width, int height, int[] argb);
+  // Direct ARGB_8888 bitmap storage (premultiplied RGBA bytes, row stride in bytes).
+  public static native int publishSurfaceBuffer(long handle, int width, int height, int stride, java.nio.ByteBuffer pixels);
   // A window whose producers publish finished frames for the 2D panel to composite (SurfaceView).
   public static native long createPanelSurface(int width, int height);
   public static native void resizeSurface(long handle, int width, int height);

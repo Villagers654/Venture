@@ -20,10 +20,9 @@ bool finish(JNIEnv* env) {
   }
   return !failed;
 }
-// Venture's classic framework takes the host display (its size, refresh
-// period and vsync pulses). A 2D app's framework is AOSP's on layoutlib, whose
-// display is the app's panel (docs/design/layoutlib.md): it has none of these
-// methods, and every call is skipped.
+// The classic framework takes the host's size and vsync pulses. AOSP on
+// layoutlib owns the panel geometry and frame clock. Both need the actual
+// display period so video players can align release times to the headset.
 bool framework_takes_display(JNIEnv* env) {
   static std::atomic<int> known{-1};
   if (const int value = known.load(std::memory_order_acquire); value >= 0) return value != 0;
@@ -100,7 +99,13 @@ bool map_time(JNIEnv* env, const Metadata& ids, std::int64_t time, std::int64_t&
 bool update_framework_display_period(std::int64_t period) {
   auto* env = host_env();
   if (!env) return false;
-  if (!framework_takes_display(env)) return false;
+  if (!framework_takes_display(env)) {
+    auto runtime = env->FindClass("com/venture/runtime/RuntimeEnvironment");
+    auto set = runtime ? env->GetStaticMethodID(runtime, "setDisplayPeriod", "(J)V") : nullptr;
+    if (set) env->CallStaticVoidMethod(runtime, set, static_cast<jlong>(period));
+    if (runtime) env->DeleteLocalRef(runtime);
+    return finish(env) && set;
+  }
   auto* ids = metadata(env);
   if (!ids) return false;
   // Establish the epoch during framework startup, before display-dependent

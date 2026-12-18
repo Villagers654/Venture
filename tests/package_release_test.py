@@ -22,7 +22,9 @@ assert layout_target != layout_parent and layout_target.is_relative_to(layout_pa
 sys.argv += ["--output", str(layout_target)]
 release.main()
 layout = Path(sys.argv[-1])
-files = set(json.loads((layout / "release-files.json").read_text())["files"])
+manifest = json.loads((layout / "release-files.json").read_text())
+assert manifest["files"] == list(manifest["metadata"]), "installed updaters require an array of paths"
+files = set(manifest["files"])
 actual = {p.relative_to(layout).as_posix() for p in layout.rglob("*") if p.is_file()}
 assert actual == files | {"release-files.json"}
 # jlink links legal notices on POSIX; the shipped layout must contain no links.
@@ -62,7 +64,8 @@ assert "java/jdk/bin/javac.exe" not in files and "java/jdk/bin/javac" not in fil
 # The shipped JRE carries JDK 21's SunEC: without it HTTPS offers no ECDHE and Google,
 # Firebase and most CDNs refuse the handshake (issue 168). Dev runs use the full JDK.
 jre_modules = next(l for l in (layout / "java/jdk/release").read_text().splitlines() if l.startswith("MODULES="))
-assert "jdk.crypto.ec" in jre_modules.split('"')[1].split(), jre_modules
+# 4XVR's SMB transport resolves java.rmi.UnmarshalException (issue 197).
+assert {"jdk.crypto.ec", "java.rmi"} <= set(jre_modules.split('"')[1].split()), jre_modules
 import subprocess
 try:
     security = subprocess.run([str(layout / "java/jdk/bin" / ("java.exe" if os.name == "nt" else "java")),
@@ -76,12 +79,19 @@ assert (layout / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
 assert (layout / "licenses/venture/MIT.txt").read_bytes() == (ROOT / "LICENSES/MIT.txt").read_bytes()
 assert (layout / "licenses/ffmpeg/LGPL-2.1.txt").read_bytes() == (ROOT / "LICENSES/LGPL-2.1.txt").read_bytes()
 media_recipe=json.loads((layout / "licenses/ffmpeg/venture-ffmpeg.json").read_text())
-from tools.ffmpeg.build_ffmpeg import COMPONENTS
+from tools.ffmpeg.build_ffmpeg import COMPONENTS, LOCK
 assert set(media_recipe["components"]) == COMPONENTS
+for notice in ("dav1d.txt", "nv-codec-headers.txt"):
+    assert (layout / "licenses/ffmpeg" / notice).read_bytes() == (ROOT / "LICENSES" / notice).read_bytes()
 # The source is a release asset (licenses/ffmpeg/SOURCE.txt names it and its hash).
-assert not (layout / "licenses/ffmpeg/ffmpeg-8.1.3.tar.xz").exists()
+assert media_recipe["recipe"]["version"] == LOCK["version"]
+archive = LOCK["strip"] + ".tar.xz"
+assert not (layout / "licenses/ffmpeg" / archive).exists()
 source_note = (layout / "licenses/ffmpeg/SOURCE.txt").read_text()
-assert media_recipe["recipe"]["sha256"] in source_note and "Venture-source-ffmpeg-8.1.3.tar.xz" in source_note
+assert LOCK["sha256"] in source_note and f"Venture-source-{archive}" in source_note
+patch = layout / "licenses/ffmpeg/av1-reconfigure.patch"
+assert media_recipe["source_patches"] == [patch.name] and patch.name in source_note
+assert hashlib.sha256(patch.read_bytes()).hexdigest() == LOCK["av1_reconfigure"]["patch_sha256"]
 assert (layout / "licenses/venture/0BSD.txt").read_bytes() == (ROOT / "LICENSES/0BSD.txt").read_bytes()
 assert (layout / "licenses/xbyak/COPYRIGHT").read_bytes() == (ROOT / "src/jit/xbyak/COPYRIGHT").read_bytes()
 for component in ("fmt", "mcl", "robin_map"):

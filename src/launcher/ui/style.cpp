@@ -968,7 +968,7 @@ bool filter_chip(const char* id_label, bool selected) {
     label = shown.substr(0, split);
     count = shown.substr(split + 2);
   }
-  const float count_gap = count.empty() ? 0.f : std::round(s(5));
+  const float count_gap = count.empty() ? 0.f : std::round(s(3));
   const float label_w = measure(font, kSmall + 1, label).x;
   const float count_w = count.empty() ? 0.f : measure(font, kSmall + 1, count).x;
   ImVec2 size{std::round(label_w + count_gap + count_w + s(32)), s(38)};  // the search field's height

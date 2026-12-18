@@ -2089,7 +2089,7 @@ TEST_CASE("pre-release assets are picked for each update method and processor") 
   CHECK_FALSE(update::pick(x86_only, update::Method::appimage, "aarch64"));
 }
 
-TEST_CASE("a zip copy's update swaps in the new release's files and removes the old ones at the next start") {
+TEST_CASE("a folder update replaces the launcher and removes obsolete files at the next start") {
   using namespace venture::launcher;
   const std::string base = "https://github.com/Villagers654/Venture/releases/download/v0.3.0-alpha.19/";
   const Json release{{"assets", Json::array({Json{{"name", "Venture-windows64.zip"}, {"size", 5},
@@ -2106,33 +2106,67 @@ TEST_CASE("a zip copy's update swaps in the new release's files and removes the 
     std::ofstream(file, std::ios::binary) << text;
   };
   auto read = [](const fs::path &file) { return venture::paths::read(file); };
-  write(root / "release-files.json", R"({"files":["venture.exe","lib/old.dll","lib/kept.dll"]})");
-  write(root / "venture.exe", "old exe");
+  std::string launcher;
+  bool use_array = false;
+  SUBCASE("Windows ZIP with metadata map") { launcher = "venture.exe"; }
+  SUBCASE("Linux tarball with metadata map") { launcher = "venture"; }
+  SUBCASE("Windows ZIP with path array") {
+    launcher = "venture.exe";
+    use_array = true;
+  }
+  SUBCASE("Linux tarball with path array") {
+    launcher = "venture";
+    use_array = true;
+  }
+  // Published releases used the metadata map directly. New packages also
+  // supply a path array so launchers already in the field can update.
+  auto manifest = [&](std::string_view extra) {
+    Json files = Json::object();
+    for (const auto &name : {launcher, std::string("lib/kept.dll"), std::string(extra)})
+      files[name] = {{"bytes", 7}, {"sha256", std::string(64, 'a')}};
+    return Json{{"files", files}}.dump();
+  };
+  write(root / "release-files.json", manifest("lib/old.dll"));
+  write(root / launcher, "old exe");
   write(root / "lib/old.dll", "dropped");
   write(root / "lib/kept.dll", "old kept");
   write(root / "settings-of-the-user.txt", "mine");
-  write(staged / "release-files.json", R"({"files":["venture.exe","lib/kept.dll","lib/new/added.dll"]})");
-  write(staged / "venture.exe", "new exe");
+  auto incoming = Json::parse(manifest("lib/new/added.dll"));
+  if (use_array) {
+    incoming["metadata"] = incoming.at("files");
+    incoming["files"] = Json::array({launcher, "lib/kept.dll", "lib/new/added.dll"});
+  }
+  write(staged / "release-files.json", incoming.dump());
+  write(staged / launcher, "new exe");
   write(staged / "lib/kept.dll", "new kept");
   write(staged / "lib/new/added.dll", "added");
-  update::swap_folder(staged, root);
-  CHECK(read(root / "venture.exe") == "new exe");
+  update::swap_folder(staged, root, launcher);
+  CHECK(read(root / launcher) == "new exe");
   CHECK(read(root / "lib/kept.dll") == "new kept");
   CHECK(read(root / "lib/new/added.dll") == "added");
   CHECK(read(root / "release-files.json").find("added.dll") != std::string::npos);
   CHECK_FALSE(fs::exists(root / "lib/old.dll"));
   // The replaced files wait aside (a running one cannot be deleted) until the next start.
-  CHECK(read(root / "venture.exe.old-update") == "old exe");
+  CHECK(read(root / (launcher + ".old-update")) == "old exe");
   CHECK(read(root / "lib/old.dll.old-update") == "dropped");
   update::finish_folder_update(root);
-  CHECK_FALSE(fs::exists(root / "venture.exe.old-update"));
+  CHECK_FALSE(fs::exists(root / (launcher + ".old-update")));
   CHECK_FALSE(fs::exists(root / "lib/old.dll.old-update"));
   CHECK_FALSE(fs::exists(root / "lib/kept.dll.old-update"));
   CHECK(read(root / "settings-of-the-user.txt") == "mine");
+  // A launcher present on disk but missing from the manifest used to restart the old build.
+  write(staged / launcher, "next exe");
+  const auto installed = read(root / "release-files.json");
+  for (auto invalid : {"{", R"({"files":{}})", R"({"files":{"lib/kept.dll":{}}})"}) {
+    write(staged / "release-files.json", invalid);
+    CHECK_THROWS(update::swap_folder(staged, root, launcher));
+    CHECK(read(root / "release-files.json") == installed);
+    CHECK(read(root / launcher) == "new exe");
+  }
   // A layout naming a file outside its folder is refused, and nothing changes.
-  write(staged / "release-files.json", R"({"files":["../escape.dll"]})");
-  CHECK_THROWS(update::swap_folder(staged, root));
-  CHECK(read(root / "venture.exe") == "new exe");
+  write(staged / "release-files.json", manifest("../escape.dll"));
+  CHECK_THROWS(update::swap_folder(staged, root, launcher));
+  CHECK(read(root / launcher) == "new exe");
   fs::remove_all(dir, ec);
 }
 

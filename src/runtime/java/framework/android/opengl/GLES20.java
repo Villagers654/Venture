@@ -49,6 +49,8 @@ public class GLES20 {
   public static native int glCheckFramebufferStatus(int target);
   public static native void glClear(int mask);
   public static native void glClearColor(float red, float green, float blue, float alpha);
+  public static native void glClearDepthf(float depth);
+  public static native void glGenerateMipmap(int target);
   public static native void glColorMask(boolean red, boolean green, boolean blue, boolean alpha);
   public static native void glCompileShader(int shader);
   public static native int glCreateProgram();
@@ -93,6 +95,17 @@ public class GLES20 {
   private static native void names(int op, int n, int[] names, int offset);
   private static native void integers(int op, int a, int b, int[] params, int offset);
   private static native void floats(int op, int location, int count, boolean transpose, float[] value, int offset);
+  private static native void integerVectors(int components, int location, int count, int[] values, int offset);
+  static void vectors(int components, int location, int count, int[] values, int offset) {
+    int elements = Math.max(1, components);
+    if (count < 0 || count > Integer.MAX_VALUE / elements) throw new IllegalArgumentException("invalid count");
+    array(values, offset, elements * count, "values");
+    integerVectors(components, location, count, values, offset);
+  }
+  public static void glUniform1iv(int location, int count, int[] v, int offset) { vectors(1, location, count, v, offset); }
+  public static void glUniform2iv(int location, int count, int[] v, int offset) { vectors(2, location, count, v, offset); }
+  public static void glUniform3iv(int location, int count, int[] v, int offset) { vectors(3, location, count, v, offset); }
+  public static void glUniform4iv(int location, int count, int[] v, int offset) { vectors(4, location, count, v, offset); }
   private static native void memory(int op, int a, int b, int c, int d, int e, int f, int g, int h, Object base, int offset);
   private static native void attribPointer(int index, int size, int type, boolean normalized, int stride, java.nio.Buffer pointer, int offset);
   public static void glShaderSource(int shader, String string) {

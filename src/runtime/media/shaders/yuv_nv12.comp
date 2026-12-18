@@ -1,0 +1,61 @@
+#version 450
+// Four Y samples per row and two UV pairs. The output is tightly packed
+// little-endian NV12 regardless of decoder alignment or chroma subsampling.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D luma;
+layout(binding = 1) uniform sampler2D chroma;
+layout(binding = 3) uniform sampler2D cr;
+layout(std430, binding = 4) writeonly buffer Output { uint words[]; };
+layout(push_constant) uniform Params {
+  ivec2 size;
+  int highBits;
+  int subsampling;  // 0 = NV12, 1 = NV16, 2 = planar 4:4:4
+  int fullRange;
+} p;
+
+uint packBytes(vec4 samples, bool uv) {
+  if (p.fullRange != 0) {
+    // Android buffer output is limited range.
+    return packUnorm4x8((samples * (uv ? 224.0 : 219.0) + 16.0) / 255.0);
+  }
+  if (p.highBits == 0) return packUnorm4x8(samples);
+  // P010/P016 and P210/P216 store the eight most significant bits in
+  // the high byte. Match CPU truncation without changing range or matrix.
+  uvec4 q = uvec4(round(samples * 65535.0)) >> 8;
+  return q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}
+
+vec2 yPair(ivec2 xy) {
+  return vec2(texelFetch(luma, xy, 0).r, texelFetchOffset(luma, xy, 0, ivec2(1, 0)).r);
+}
+
+vec2 uvPair(ivec2 xy) {
+  if (p.subsampling == 0) return texelFetch(chroma, xy, 0).rg;
+  // Sample the center of each 2x2 luma block. Linear filtering averages
+  // two vertical samples for 4:2:2 and four samples for 4:4:4.
+  vec2 pos = (vec2(xy * 2) + 1.0) / vec2(p.size);
+  if (p.subsampling == 1) return textureLod(chroma, pos, 0.0).rg;
+  return vec2(textureLod(chroma, pos, 0.0).r, textureLod(cr, pos, 0.0).r);
+}
+
+void yRow(int x, int y) {
+  // A width of 2 modulo 4 shares the last word with the next row.
+  // Only the earlier row writes it. A luma plane has an even row count.
+  x += (y * p.size.x) & 2;
+  if (x >= p.size.x) return;
+  ivec2 next = x + 2 == p.size.x ? ivec2(0, y + 1) : ivec2(x + 2, y);
+  words[(y * p.size.x + x) / 4] = packBytes(vec4(yPair(ivec2(x, y)), yPair(next)), false);
+}
+
+void main() {
+  int x = int(gl_GlobalInvocationID.x) * 4;
+  int y = int(gl_GlobalInvocationID.y);
+  if (x >= p.size.x || 2 * y >= p.size.y) return;
+  yRow(x, 2 * y);
+  yRow(x, 2 * y + 1);
+  x += (y * p.size.x) & 2;
+  if (x >= p.size.x) return;
+  ivec2 next = x + 2 == p.size.x ? ivec2(0, y + 1) : ivec2(x / 2 + 1, y);
+  vec2 tail = next.y * 2 < p.size.y ? uvPair(next) : vec2(0.0);
+  words[((p.size.y + y) * p.size.x + x) / 4] = packBytes(vec4(uvPair(ivec2(x / 2, y)), tail), true);
+}

@@ -5,6 +5,7 @@
 #include "gfx/shared_texture.h"
 #include "hle/gles/gles_state.h"
 #include "common/log.h"
+#include "platform/timed_wait.h"
 #include "av_telemetry.h"
 #include <format>
 
@@ -43,8 +44,19 @@ void JNICALL release(JNIEnv* env,jclass,jlong handle) {
   guard(env,[&]()->int {
     auto w=android::pin_native_window(handle);if(!w)return 0;
     std::function<void()> listener;
-    {std::lock_guard lock(w->lock);w->image_consumer=false;w->frame.reset();listener=std::move(w->frame_available);}
+    std::shared_ptr<gfx::SharedTextureStorage> storage;
+    {std::lock_guard lock(w->lock);w->image_consumer=false;w->frame.reset();listener=std::move(w->frame_available);
+      storage=std::move(w->texture_storage);}
+    w->texture_latched.notify_all();
     android::release(w.get());return 0;
+  });
+}
+void JNICALL listening(JNIEnv* env,jclass,jlong handle,jboolean enabled) {
+  guard(env,[&]()->int {
+    auto w=android::pin_native_window(handle);if(!w)return 0;
+    {std::lock_guard lock(w->lock);w->texture_listening=enabled;}
+    if(!enabled)w->texture_latched.notify_all();
+    return 0;
   });
 }
 void JNICALL size(JNIEnv* env,jclass,jlong handle,jint width,jint height) {
@@ -56,8 +68,14 @@ void JNICALL size(JNIEnv* env,jclass,jlong handle,jint width,jint height) {
 jlongArray JNICALL update(JNIEnv* env,jclass,jlong handle,jint texture,jlong serial) {
   return guard(env,[&]()->jlongArray {
     auto w=android::pin_native_window(handle);if(!w)throw std::runtime_error("SurfaceTexture released");
+    const auto start=av::enabled()?platform::steady_ns():0;
     std::shared_ptr<const android::SurfaceFrame> frame;
-    {std::lock_guard lock(w->lock);frame=w->frame;}
+    {std::lock_guard lock(w->lock);frame=w->frame;
+      if(frame && w->texture_serial!=frame->serial) {
+        w->texture_serial=frame->serial;
+        w->texture_latched.notify_all();
+      }
+    }
     if(!frame || frame->serial==std::uint64_t(serial))return nullptr;
     using namespace gfx;
     auto display=angle_function<PFNEGLGETCURRENTDISPLAYPROC,"eglGetCurrentDisplay">()();
@@ -65,10 +83,12 @@ jlongArray JNICALL update(JNIEnv* env,jclass,jlong handle,jint texture,jlong ser
     if(context==EGL_NO_CONTEXT)throw std::runtime_error("updateTexImage requires the attached GL context");
     auto bind=angle_function<PFNGLBINDTEXTUREPROC,"glBindTexture">();
     SharedTexture source;
+    std::shared_ptr<SharedTextureStorage> storage;
+    {std::lock_guard lock(w->lock);storage=std::move(w->texture_storage);}
     if(frame->image) {
-      // A decoder picture on the GPU: copied into a new texture on the GPU.
+      // Reuse the consumer's storage across updates, including codec seeks.
       std::string failure;
-      if(!shared_image_texture(*frame->image,&source,&failure)) {
+      if(!shared_image_texture(frame->image,storage,&source,&failure)) {
         // Later pictures arrive as pixels; this one is skipped.
         {std::lock_guard lock(w->lock);w->shared_image_consumer=false;}
         log::warn("media","SurfaceTexture cannot import GPU video pictures ({}); using CPU frames",failure);
@@ -104,13 +124,21 @@ jlongArray JNICALL update(JNIEnv* env,jclass,jlong handle,jint texture,jlong ser
     if(source.image!=EGL_NO_IMAGE_KHR) {
       bind(GL_TEXTURE_EXTERNAL_OES,texture);
       angle_function<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC,"glEGLImageTargetTexture2DOES">()(GL_TEXTURE_EXTERNAL_OES,source.image);
-      angle_function<PFNEGLDESTROYIMAGEKHRPROC,"eglDestroyImageKHR">()(display,source.image);
+      if(!frame->image)angle_function<PFNEGLDESTROYIMAGEKHRPROC,"eglDestroyImageKHR">()(display,source.image);
     }
     angle_function<PFNGLDELETETEXTURESPROC,"glDeleteTextures">()(1,&source.texture);
     if(source.image==EGL_NO_IMAGE_KHR)throw std::runtime_error("SurfaceTexture EGLImage upload failed");
     angle_function<PFNGLFLUSHPROC,"glFlush">()();
-    av::emit("surface_texture_update",std::format("\"texture\":{},\"serial\":{},\"pts_ns\":{},\"width\":{},\"height\":{},\"gpu\":{}",
-      texture,frame->serial,frame->timestamp_ns,frame->width,frame->height,bool(frame->image)));
+    if (frame->image) {
+      std::lock_guard lock(w->lock);
+      if (w->image_consumer && w->frame && w->frame->image)
+        w->texture_storage = std::move(storage);
+    }
+    if(!serial || (serial<120 && frame->serial>=120))
+      log::info("media","SurfaceTexture {} acquired frame {} ({}x{}, GPU={})",
+                texture,frame->serial,frame->width,frame->height,bool(frame->image));
+    if(av::enabled())av::emit("surface_texture_update",std::format("\"texture\":{},\"serial\":{},\"pts_ns\":{},\"width\":{},\"height\":{},\"gpu\":{},\"start_ns\":{}",
+      texture,frame->serial,frame->timestamp_ns,frame->width,frame->height,bool(frame->image),start));
     jlong values[]={static_cast<jlong>(frame->serial),frame->timestamp_ns};auto result=env->NewLongArray(2);
     if(result)env->SetLongArrayRegion(result,0,2,values);return result;
   });
@@ -122,7 +150,8 @@ void register_surface_textures(JNIEnv* env) {
   if(!declares_method(env,cls,"nativeCreate","()J",false)){env->DeleteLocalRef(cls);return;}
 #define METHOD(n,s,f) {const_cast<char*>(n),const_cast<char*>(s),reinterpret_cast<void*>(f)}
   const JNINativeMethod methods[]={METHOD("nativeCreate","()J",create),METHOD("nativeAcquire","(J)J",acquire),
-    METHOD("nativeRelease","(J)V",release),METHOD("nativeSize","(JII)V",size),METHOD("nativeUpdate","(JIJ)[J",update)};
+    METHOD("nativeRelease","(J)V",release),METHOD("nativeListening","(JZ)V",listening),
+    METHOD("nativeSize","(JII)V",size),METHOD("nativeUpdate","(JIJ)[J",update)};
 #undef METHOD
   env->RegisterNatives(cls,methods,std::size(methods));env->DeleteLocalRef(cls);
 }

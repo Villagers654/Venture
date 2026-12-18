@@ -153,7 +153,7 @@ Function OnlinePage
   !insertmacro Header "Online features" "&Install" 14
   !insertmacro OnlineNote 56 "You can change this option anytime in Settings."
   !insertmacro Option OfflineImports 128 "&Keep imported game lookups offline"
-  !insertmacro OnlineNote 154 "OculusDB uses the package name to find the store page."
+  !insertmacro OnlineNote 174 "OculusDB uses the package name to find the store page."
   ${NSD_CreateButton} 0 0 100% 24 "&Privacy policy"
   Pop $Control
   ${NSD_OnClick} $Control OpenPrivacy

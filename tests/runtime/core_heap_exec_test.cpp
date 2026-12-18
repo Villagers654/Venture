@@ -92,3 +92,17 @@ TEST_CASE("A64 guest memory lies below 512 GiB as on a Quest") {
   CHECK(mapped + (1ull << 20) <= quest_top);
   AddressSpace::get().free(mapped);
 }
+
+TEST_CASE("LemonLoader bootstrap slot is within A64 ADRP range of IL2CPP") {
+  auto& space = AddressSpace::get();
+  space.initialize(GuestIsa::a64);
+  constexpr std::uint64_t alignment = 65536, bootstrap_size = 4ull << 20, image_size = 256ull << 20;
+  const auto bootstrap = space.library_slot("libBootstrap.so", bootstrap_size, alignment);
+  const auto image = space.library_slot("libil2cpp.so", image_size, alignment);
+  REQUIRE(bootstrap);
+  REQUIRE(image);
+  CHECK(bootstrap % alignment == 0);
+  CHECK(bootstrap + bootstrap_size <= image);
+  CHECK(image + image_size - bootstrap < (1ull << 32));
+  CHECK(bootstrap == space.library_slot("libBootstrap.so", 1ull << 20, 4096));
+}

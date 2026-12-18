@@ -59,7 +59,7 @@ struct AndroidSurface {
       android::release(window);
     }
   }
-  XrResult initialize(std::uint32_t width, std::uint32_t height) { return upload.initialize(width, height); }
+  XrResult initialize(std::uint32_t width, std::uint32_t height) { return upload.initialize(width, height, false); }
   XrResult present(Swapchain& chain) {
     std::shared_ptr<const android::SurfaceFrame> frame;
     {
@@ -88,9 +88,13 @@ struct AndroidSurface {
       published_color = state().color_space;
       return XR_SUCCESS;
     }
+    if (frame) {
+      auto result = upload.ensure_staging();
+      if (XR_FAILED(result)) return result;
+    }
     auto* destination = upload.pixels();
     if (!frame) {
-      std::memset(destination, 0, std::size_t(width) * height * 4);
+      if (destination) std::memset(destination, 0, std::size_t(width) * height * 4);
     } else if (std::uint32_t(frame->width) == width && std::uint32_t(frame->height) == height &&
                frame->rgba.size() == std::size_t(width) * height * 4) {
       // Decoders convert to the swapchain's fixed extent: one copy, no sampling.

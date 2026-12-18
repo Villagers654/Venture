@@ -266,6 +266,20 @@ TEST_CASE("Platform progression preserves numerical leaderboard errors without d
   }
 }
 
+TEST_CASE("Platform leaderboard writes report an unconfigured board without exposing server text") {
+  ProgressionFixture f;
+  const auto message = f.call("ovr_Leaderboard_WriteEntry",
+                              R"({"error":{"code":12075,"message":"private"}})",
+                              {venture::h2g("race"), 1, 0, 0, 0}, 400);
+  REQUIRE(f.session.get(message, "ovr_Message_IsError") == 1);
+  const auto error = f.session.get(message, "ovr_Message_GetError");
+  CHECK(f.session.get(error, "ovr_Error_GetCode") == 12075);
+  CHECK(f.session.get(error, "ovr_Error_GetHttpCode") == 400);
+  CHECK(std::string(venture::g2h<char>(f.session.get(error, "ovr_Error_GetMessage"))) ==
+        "The requested leaderboard has not been configured.");
+  f.session.free_message(message);
+}
+
 TEST_CASE("Platform progression covers all leaderboard request shapes and borrowed models") {
   ProgressionFixture f;
   const char* name = "race & track";

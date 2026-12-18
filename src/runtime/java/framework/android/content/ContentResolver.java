@@ -136,6 +136,44 @@ public class ContentResolver {
     return result;
   }
   /** Files, the app's resources, and files the app's own providers open (openFile). */
+  public android.graphics.Bitmap loadThumbnail(android.net.Uri uri, android.util.Size size,
+                                               android.os.CancellationSignal signal) throws java.io.IOException {
+    if (signal != null) signal.throwIfCanceled();
+    int w = size.getWidth(), h = size.getHeight();
+    if (w < 1 || h < 1) throw new IllegalArgumentException("Invalid thumbnail size");
+    String type = getType(uri);
+    android.graphics.Bitmap result;
+    if (type != null && type.startsWith("image/")) {
+      var options = new android.graphics.BitmapFactory.Options();
+      options.inJustDecodeBounds = true;
+      try (var stream = openInputStream(uri)) {
+        android.graphics.BitmapFactory.decodeStream(stream, null, options);
+      }
+      if (signal != null) signal.throwIfCanceled();
+      options.inJustDecodeBounds = false;
+      options.inSampleSize = Math.max(1, Math.max(options.outWidth / w, options.outHeight / h));
+      try (var stream = openInputStream(uri)) {
+        result = android.graphics.BitmapFactory.decodeStream(stream, null, options);
+      }
+    } else {
+      try (var asset = openAssetFileDescriptor(uri, "r", signal);
+           var media = new android.media.MediaMetadataRetriever()) {
+        if (asset == null) throw new java.io.FileNotFoundException("Missing media descriptor");
+        long length = asset.getDeclaredLength();
+        media.setDataSource(asset.getFileDescriptor(), asset.getStartOffset(), length < 0 ? Long.MAX_VALUE : length);
+        if (signal != null) signal.throwIfCanceled();
+        result = media.getScaledFrameAtTime(-1, android.media.MediaMetadataRetriever.OPTION_PREVIOUS_SYNC, w, h);
+      } catch (IllegalArgumentException ex) {
+        throw new java.io.IOException("Cannot read preview", ex);
+      }
+    }
+    if (signal != null) signal.throwIfCanceled();
+    if (result == null) throw new java.io.IOException("No thumbnail available");
+    if (result.getWidth() <= w && result.getHeight() <= h) return result;
+    double ratio = Math.min((double) w / result.getWidth(), (double) h / result.getHeight());
+    return android.graphics.Bitmap.createScaledBitmap(result, Math.max(1, (int) (ratio * result.getWidth())),
+        Math.max(1, (int) (ratio * result.getHeight())), true);
+  }
   public final java.io.InputStream openInputStream(android.net.Uri uri) throws java.io.FileNotFoundException {
     java.util.Objects.requireNonNull(uri, "uri");
     String scheme = uri.getScheme();
@@ -172,6 +210,29 @@ public class ContentResolver {
     android.os.ParcelFileDescriptor descriptor = provider.openFile(uri, mode);
     if (descriptor == null) throw new java.io.FileNotFoundException("No file for " + uri);
     return descriptor;
+  }
+  public final android.content.res.AssetFileDescriptor openAssetFileDescriptor(android.net.Uri uri, String mode)
+      throws java.io.FileNotFoundException {
+    return openAssetFileDescriptor(uri, mode, null);
+  }
+  public final android.content.res.AssetFileDescriptor openAssetFileDescriptor(android.net.Uri uri, String mode,
+      android.os.CancellationSignal signal) throws java.io.FileNotFoundException {
+    if (signal != null) signal.throwIfCanceled();
+    var provider = provider(uri);
+    if (provider != null) return provider.openAssetFile(uri, mode, signal);
+    var descriptor = openFileDescriptor(uri, mode, signal);
+    return new android.content.res.AssetFileDescriptor(descriptor, 0, android.content.res.AssetFileDescriptor.UNKNOWN_LENGTH);
+  }
+  public final android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(android.net.Uri uri, String filter,
+      android.os.Bundle options) throws java.io.FileNotFoundException {
+    return openTypedAssetFileDescriptor(uri, filter, options, null);
+  }
+  public final android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(android.net.Uri uri, String filter,
+      android.os.Bundle options, android.os.CancellationSignal signal) throws java.io.FileNotFoundException {
+    if (signal != null) signal.throwIfCanceled();
+    var provider = provider(uri);
+    if (provider == null) throw new java.io.FileNotFoundException("No content provider for asset");
+    return provider.openTypedAssetFile(uri, java.util.Objects.requireNonNull(filter), options, signal);
   }
   public final java.io.OutputStream openOutputStream(android.net.Uri uri) throws java.io.FileNotFoundException {
     return openOutputStream(uri, "w");

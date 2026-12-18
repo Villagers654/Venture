@@ -355,6 +355,20 @@ TEST_CASE("Display timing distinguishes startup, measured modes and prediction j
   CHECK(timing.rate() == doctest::Approx(120));
 }
 
+TEST_CASE("The first XR period supersedes a fallback reported to a player during session startup") {
+  venture::xr::DisplayTiming timing;
+  CHECK(timing.rate_before_wait() == 0);
+  CHECK(timing.reported_rate() == doctest::Approx(90));
+  CHECK(timing.rate_before_wait() == doctest::Approx(90));
+  timing.observe(13'888'889, venture::xr::DisplayTiming::Source::predicted);
+  CHECK(timing.rate_before_wait() == doctest::Approx(72));
+  timing.restart();
+  CHECK(timing.rate_before_wait() == 0);
+  CHECK(timing.reported_rate() == doctest::Approx(72));
+  timing.reset();
+  CHECK(timing.rate_before_wait() == 0);
+}
+
 TEST_CASE("A remembered host period stands in until the host reports one") {
   using Source = venture::xr::DisplayTiming::Source;
   venture::xr::DisplayTiming timing;
@@ -6546,10 +6560,10 @@ TEST_CASE("Brief host focus dips stay hidden from the game; long ones and sessio
   const auto session = reinterpret_cast<XrSession>(std::uintptr_t{0x51});
   const auto other = reinterpret_cast<XrSession>(std::uintptr_t{0x52});
   std::deque<XrEventDataBuffer> host;
-  auto state = [](XrSession s, XrSessionState st) {
+  auto state = [](XrSession s, XrSessionState st, XrTime time = 0) {
     XrEventDataBuffer e{XR_TYPE_EVENT_DATA_BUFFER};
     auto& c = reinterpret_cast<XrEventDataSessionStateChanged&>(e);
-    c = {XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED, nullptr, s, st, 0};
+    c = {XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED, nullptr, s, st, time};
     return e;
   };
   auto state_of = [](const XrEventDataBuffer& e) {
@@ -6608,6 +6622,29 @@ TEST_CASE("Brief host focus dips stay hidden from the game; long ones and sessio
   host.push_back(state(session, XR_SESSION_STATE_FOCUSED));
   REQUIRE(dips.poll(session, now += 3'000'000'000, out, pull) == XR_SUCCESS);
   CHECK(state_of(out) == XR_SESSION_STATE_FOCUSED);
+  // No empty poll between the timeout and focus returning after sleep.
+  constexpr XrDuration half_hour = 1'800'000'000'000;
+  now += 2'000'000'000;
+  host.push_back(state(session, XR_SESSION_STATE_VISIBLE));
+  REQUIRE(dips.poll(session, now, out, pull) == XR_EVENT_UNAVAILABLE);
+  host.push_back(state(session, XR_SESSION_STATE_FOCUSED));
+  now += half_hour;
+  for (auto st : {XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED}) {
+    REQUIRE(dips.poll(session, now, out, pull) == XR_SUCCESS);
+    CHECK(state_of(out) == st);
+  }
+  // Both edges queued while the game was blocked. Only host time advanced.
+  now += 2'000'000'000;
+  host.push_back(state(session, XR_SESSION_STATE_VISIBLE, 100));
+  host.push_back(state(session, XR_SESSION_STATE_SYNCHRONIZED, 200));
+  host.push_back(state(session, XR_SESSION_STATE_VISIBLE, 100 + half_hour));
+  host.push_back(state(session, XR_SESSION_STATE_FOCUSED, 200 + half_hour));
+  late = false;
+  for (auto st : {XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED}) {
+    REQUIRE(dips.poll(session, now, out, pull, nullptr, &late) == XR_SUCCESS);
+    CHECK(state_of(out) == st);
+  }
+  CHECK(late);
   // Stopping during a dip delivers everything at once.
   now += 2'000'000'000;
   host.push_back(state(session, XR_SESSION_STATE_VISIBLE));

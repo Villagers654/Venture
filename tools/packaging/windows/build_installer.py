@@ -41,7 +41,13 @@ def load_layout(layout):
     manifest = layout / MANIFEST
     if not manifest.is_file():
         raise RuntimeError("Not a release layout (no " + MANIFEST + "): " + str(layout))
-    files = json.loads(manifest.read_text(encoding="utf-8"))["files"]
+    listing = json.loads(manifest.read_text(encoding="utf-8"))
+    files = listing["files"]
+    if isinstance(files, list):
+        metadata = listing.get("metadata")
+        if not isinstance(metadata, dict) or sorted(files) != sorted(metadata):
+            raise RuntimeError("Release file list differs from its metadata")
+        files = metadata
     actual = set()
     for path in layout.rglob("*"):
         if path.is_symlink():

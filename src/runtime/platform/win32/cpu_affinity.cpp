@@ -1,5 +1,6 @@
 #include "platform/cpu_affinity.h"
 #include <windows.h>
+#include <bit>
 #include <stdexcept>
 #include <thread>
 
@@ -26,7 +27,14 @@ std::vector<HostCpu> host_cpus() {
   }
   return out;
 }
-unsigned usable_cpu_count() { return std::max(1u, std::thread::hardware_concurrency()); }
+unsigned usable_cpu_count() {
+  // hardware_concurrency ignores process affinity. In a single processor
+  // group the process mask is authoritative, including under CPU limits.
+  DWORD_PTR process = 0, system = 0;
+  if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && process)
+    return static_cast<unsigned>(std::popcount(process));
+  return std::max(1u, std::thread::hardware_concurrency());
+}
 bool pin_current_thread(std::uint32_t index) {
   GROUP_AFFINITY affinity{};
   affinity.Group = static_cast<WORD>(index / 64);

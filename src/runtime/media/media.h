@@ -7,7 +7,9 @@
 #include <functional>
 #include <memory>
 #include <limits>
+#include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,12 +25,16 @@ inline constexpr int color_surface=0x7f000789, color_rgba=0x7f00a000, color_nv12
 // outputs it: luma then interleaved CbCr, stride and slice height rounded to even.
 inline constexpr int nv12_extent(int size) { return (size+1)&~1; }
 struct Input {
+  using ReadAt = std::function<std::int64_t(void*, std::uint64_t, std::int64_t)>;
   std::int64_t length = 0;
-  std::function<std::int64_t(void*, std::uint64_t, std::int64_t)> read_at;
+  ReadAt read_at;
   // An app callback source (MediaDataSource) read on demand, possibly over a
   // network: its identity hash samples it instead of reading it all.
   bool streamed = false;
 };
+// Position-based Android callbacks. A size of -1 means unknown. MediaPlayer
+// can share recent reads between its independent audio and video extractors.
+Input callback_input(std::int64_t length, Input::ReadAt read, bool share_tracks=false);
 Input file_input(std::shared_ptr<hle::libc::File>, std::int64_t offset, std::int64_t length);
 Input fd_input(int fd, std::int64_t offset, std::int64_t length);
 Input path_input(std::string_view path);
@@ -38,6 +44,18 @@ struct Track {
   int width = 0, height = 0, color_format = 0;
   std::int64_t duration_us = 0;
   std::vector<std::byte> config;
+  bool allow_frame_drop = true;
+  // Container metadata. Zero means unspecified for optional values.
+  int bit_rate = 0, rotation = 0, color_standard = 0, color_transfer = 0, color_range = 0;
+  std::int64_t frame_count = 0;
+  int frame_rate_milli = 0;
+  std::uint32_t channel_mask = 0;  // WAVE_FORMAT_EXTENSIBLE speaker order
+  int block_align = 0, coded_bits = 0;
+  // AVC High 10 and HEVC range extensions need a different hardware
+  // path from the usual NV12 / P010 profiles on some GPUs.
+  bool extended_yuv = false;
+  // Use packet ticks in display order for elementary or DTS-only video.
+  bool packet_clock = false;
 };
 struct Sample {
   std::vector<std::byte> bytes;
@@ -59,9 +77,22 @@ struct VideoFrame {
   std::shared_ptr<const gfx::SharedImage> image;
   int width = 0, height = 0;
   std::int64_t time_us = 0;
+  // releaseOutputBuffer(index, timestamp) assigns a new buffer timestamp.
+  // Keep the decoder's media PTS for scheduling and onFrameRendered.
+  std::optional<std::int64_t> render_timestamp_ns;
+  bool ordered = false;
+  // Stop waiting for the consumer as soon as this playback is flushed.
+  std::stop_token cancelled;
+  std::int64_t surface_timestamp_ns() const {
+    if (render_timestamp_ns) return *render_timestamp_ns;
+    if (time_us > INT64_MAX / 1000) return INT64_MAX;
+    if (time_us < INT64_MIN / 1000) return INT64_MIN + 1;
+    return time_us * 1000;
+  }
 };
 bool video_mime(std::string_view mime);
-// An audio mime with a decoder: AAC, MP3 ("audio/mpeg") or raw 16-bit PCM.
+bool hardware_decoder(std::string_view mime);
+// A supported compressed audio MIME type or 16-bit little-endian PCM.
 bool audio_mime(std::string_view mime);
 // Packet timestamps are rounded to microseconds. Round back to the nearest
 // sample when clipping the container origin/duration, avoiding one-frame loss.
@@ -90,6 +121,8 @@ class Extractor {
   int error() const;
   const std::string& source_hash() const;
  private:
+  friend class Player;
+  int open(Input, std::string_view same_source_hash);
   struct Impl;
   std::unique_ptr<Impl> impl;
 };
@@ -113,12 +146,6 @@ class Decoder {
   ~Decoder();
   // Hardware decode is preferred for large pictures, and for a Surface whose
   // consumer imports shared images, so pictures can stay on the GPU.
-  // High bitrate AVC can saturate the CPU even at HD/4K, including players
-  // reading ByteBuffers and Surfaces that cannot import shared images.
-  static bool prefer_hardware_readback(const Track& track) {
-    const auto pixels = std::int64_t(track.width) * track.height;
-    return pixels > 4096LL * 2160 || (track.mime == "video/avc" && pixels >= 1280LL * 720);
-  }
   int configure(const Track& track,bool surface=false,bool shared_images=false);
   int send(const Sample* sample);  // null drains EOS
   int receive(Pcm* output);       // 1 frame, 0 EAGAIN, -1 EOF, negative error
@@ -133,12 +160,13 @@ class Decoder {
   // shared_image, a GPU picture is converted on the GPU into output->image.
   int convert(const Picture& picture,VideoFrame* output,int output_width=0,int output_height=0,bool nv12=false,
               bool shared_image=false);
-  // The video decode backend: "software", "D3D11VA" or "Vulkan".
+  // The video decode backend: "software", "D3D11VA", "Vulkan", "VAAPI" or "NVDEC".
   std::string_view video_backend() const;
   std::int64_t video_conversion_us() const;
   void flush();
  private:
-  int open(const Track& track,bool surface,bool shared_images,bool allow_hardware);
+  enum class DecodePolicy { automatic, d3d11, nvdec_or_vaapi, software };
+  int open(const Track& track,bool surface,bool shared_images,DecodePolicy policy);
   struct Impl;
   std::unique_ptr<Impl> impl;
 };
@@ -178,8 +206,8 @@ class Codec {
   int queue(std::uint64_t index,std::uint64_t offset,std::uint64_t size,std::int64_t time,std::uint32_t flags);
   std::int64_t output(Info*,std::int64_t timeout_us);
   std::span<const std::byte> output_buffer(std::uint64_t index);
-  int release(std::uint64_t index,bool render,std::int64_t at_ns=0);
-  Track format() const;
+  int release(std::uint64_t index,bool render,std::optional<std::int64_t> at_ns=std::nullopt);
+  Track format(std::int64_t index=-1) const;
  private:
   struct Impl;
   std::shared_ptr<Impl> impl;

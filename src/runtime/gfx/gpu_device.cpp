@@ -10,6 +10,9 @@
 #include "gfx/gpu_device_internal.h"
 #include "gfx/queue_probe.h"
 #include "gfx/shared_image.h"
+#ifdef _WIN32
+#include "gfx/d3d11_images.h"
+#endif
 #include "gfx/vulkan_enumerate.h"
 #include "gfx/xr_vulkan_version.h"
 #include "platform/gfx_library.h"
@@ -863,9 +866,36 @@ void publish_host_gpu() {
   HostGpu host;
   std::memcpy(host.device_uuid.data(), id.deviceUUID, VK_UUID_SIZE);
   std::memcpy(host.driver_uuid.data(), id.driverUUID, VK_UUID_SIZE);
+  host.vendor_id = query.properties.vendorID;
+  host.device_id = query.properties.deviceID;
+  host.driver_version = query.properties.driverVersion;
+  // Prefer this physical device when FFmpeg creates its independent
+  // Vulkan device. Creating every preceding GPU can wake a sleeping GPU.
+  if (auto enumerate = vk<PFN_vkEnumeratePhysicalDevices>(gpu.instance, "vkEnumeratePhysicalDevices")) {
+    std::vector<VkPhysicalDevice> devices;
+    if (enumerate_vulkan(devices, [&](std::uint32_t* n, VkPhysicalDevice* p) {
+          return enumerate(gpu.instance, n, p);
+        }) >= 0) {
+      auto current = std::ranges::find(devices, gpu.physical_device);
+      if (current != devices.end()) {
+        host.vulkan_adapter = int(current - devices.begin());
+        host.vulkan_adapter_count = int(devices.size());
+      }
+    }
+  }
+  const bool sharing = std::ranges::find(device_enabled, shared_image_extension) != device_enabled.end();
+#ifdef _WIN32
+  if (id.deviceLUIDValid) {
+    if (sharing) probe_d3d11_images(host, id, gpu.get_instance_proc_addr, gpu.instance, gpu.physical_device);
+    for (const auto& adapter : platform::display_adapters())
+      if (!std::memcmp(adapter.luid.data(), id.deviceLUID, VK_LUID_SIZE)) {
+        host.dxgi_adapter = adapter.index;
+        break;
+      }
+  }
+#endif
   set_host_gpu(host);
-  note_shared_image_device(gpu.device,
-                           std::ranges::find(device_enabled, shared_image_extension) != device_enabled.end());
+  note_shared_image_device(gpu.device, sharing);
 }
 }  // namespace
 GpuDevice& gpu_device_state() { return gpu; }

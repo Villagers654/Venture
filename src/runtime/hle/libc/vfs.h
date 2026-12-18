@@ -153,6 +153,10 @@ class File {
   // writable (an expansion entry) does so here.
   virtual int prepare_write() { return 0; }
   virtual int sync() { return -err::einval; }
+  // Access hints are optional. Leave read-ahead and eviction to the host.
+  virtual int advise(std::int64_t, std::int64_t length, int advice) {
+    return length < 0 || advice < 0 || advice > 5 ? -err::einval : 0;
+  }
   virtual int set_times(const Timespec*) { return -err::enotsup; }
   virtual int chmod(std::uint32_t) { return -err::enotsup; }
   virtual std::int64_t control(int, std::uint64_t) { return -err::einval; }

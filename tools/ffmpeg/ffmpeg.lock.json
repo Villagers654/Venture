@@ -1,15 +1,55 @@
 {
-  "version": "8.1.3",
-  "url": "https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz",
-  "sha256": "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3",
-  "strip": "ffmpeg-8.1.3",
-  "signature_sha256": "5f2880c7fea01f8694d30cb9d06362f77241ee67ce5926b157a226b18f08a538",
+  "version": "8.1.4",
+  "url": "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz",
+  "sha256": "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac",
+  "strip": "ffmpeg-8.1.4",
+  "av1_reconfigure": {
+    "source_sha256": "ca2fde764f6d3a3f8a691b392efe330a28b0dec300086ddef97462f38d540ff1",
+    "patch_sha256": "bc260dd2ad06b9c465c4fd63685e9362776a9771c3ea0b364d9782516ecb06d6"
+  },
+  "signature_sha256": "d794de75a9c52410b1c4bcebcd71ce1605e1745abcd210c3ffeb346f4ddce819",
   "key_url": "https://ffmpeg.org/ffmpeg-devel.asc",
   "key_sha256": "397b3becedcd5a98769967ff1ff8501ddc89f8368b8f766e4701377d7dbaabe5",
   "fingerprint": "FCF986EA15E6E293A5644F10B4322F04D67658D8",
+  "dav1d": {
+    "url": "https://download.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz",
+    "sha256": "ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e",
+    "strip": "dav1d-1.5.5",
+    "license_sha256": "dd92c3c2247c5651606fc23a5e2d6a1ebc5ace9a3e49cbde0e12f05ad1cb1ee5"
+  },
+  "nv_codec_headers": {
+    "url": "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n13.0.19.0.tar.gz",
+    "sha256": "86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116",
+    "strip": "nv-codec-headers-n13.0.19.0",
+    "license_sha256": "3a163da5a02f2e4e80628a3800144eacf02432ccda0900b9392335dae380dcb1",
+    "headers_sha256": {
+      "dynlink_cuda.h": "2c74cf9b0ace0503ca18d2c43645d6cb1ec0dd7ea7163f7880bba5141586f275",
+      "dynlink_cuviddec.h": "1244165ea5521d4be865995eb1c49b8910f755d0ca35004e1c4010ef7f612143",
+      "dynlink_loader.h": "307713c9e46ab1d3fcb9c456dde8da2967a11003d951cd0efdf1329678ff0934",
+      "dynlink_nvcuvid.h": "2141dade75f3178520092dce2c02df9b47c4b19036b56bb9316bd83a07bf16f1",
+      "nvEncodeAPI.h": "4fe4094541ef0f8a13249d97a8692dc5f835a6e9dd42eeadb3e2f7321d54dc7e"
+    }
+  },
+  "meson": {
+    "url": "https://files.pythonhosted.org/packages/ce/99/f2e4780865ebabda14ab03b98def0bf27c021efaf7ec7138c1dbbf1c72cb/meson-1.10.2.tar.gz",
+    "sha256": "7890287d911dd4ee1ebd0efb61ed0321bfcd87c725df923a837cf90c6508f96b",
+    "strip": "meson-1.10.2"
+  },
+  "windows_pkgconf": {
+    "url": "https://archive.ubuntu.com/ubuntu/pool/universe/p/pkgconf/pkgconf_1.8.0.orig.tar.xz",
+    "sha256": "ef9c7e61822b7cb8356e6e9e1dca58d9556f3200d78acab35e4347e9d4c2bbaf",
+    "strip": "pkgconf-1.8.0"
+  },
+  "windows_nasm": {
+    "url": "https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip",
+    "sha256": "3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6",
+    "strip": "nasm-2.16.03",
+    "exe_sha256": "a93276636266516421cc9b422f47476c21f7a2949f1ae251556b2f1d33a3be04"
+  },
   "windows_flags": [
+    "--x86asmexe=../nasm/nasm.exe",
     "--enable-d3d11va",
-    "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,vp9_d3d11va,vp9_d3d11va2,av1_d3d11va,av1_d3d11va2"
+    "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,vp9_d3d11va,vp9_d3d11va2,av1_d3d11va,av1_d3d11va2,mpeg2_d3d11va,mpeg2_d3d11va2,vc1_d3d11va,vc1_d3d11va2,wmv3_d3d11va,wmv3_d3d11va2"
   ],
   "flags": [
     "--enable-shared",
@@ -25,29 +65,42 @@
     "--disable-network",
     "--disable-avdevice",
     "--disable-avfilter",
-    "--disable-x86asm",
     "--enable-avutil",
     "--enable-avcodec",
     "--enable-avformat",
-    "--enable-decoder=aac",
-    "--enable-demuxer=mov",
-    "--enable-demuxer=mp3",
-    "--enable-demuxer=flac",
-    "--enable-decoder=mp3float",
-    "--enable-parser=mpegaudio",
-    "--enable-decoder=opus,ac3,eac3,flac",
-    "--enable-parser=av1,opus,ac3,flac",
+    "--enable-demuxer=mov,matroska,mpegts,mpegps,avi,asf,ogg,flv,ivf,dv",
+    "--enable-demuxer=mp3,flac,aac,ac3,eac3,dts,dtshd,truehd,h264,hevc,av1,obu,mpegvideo",
+    "--enable-decoder=aac,aac_latm,mp1float,mp2float,mp3float,opus,vorbis,ac3,eac3,flac,alac,dca,truehd,wmav1,wmav2",
+    "--enable-libdav1d",
+    "--enable-decoder=h264,hevc,vp8,vp9,av1,libdav1d,mpeg1video,mpeg2video,mpeg4,h263,mjpeg,vc1,wmv3,theora",
+    "--enable-decoder=wmv1,wmv2,msmpeg4v3,flv,vp6f,prores,dnxhd,dvvideo,ffv1,huffyuv",
+    "--enable-parser=mpegaudio,aac,aac_latm,opus,vorbis,ac3,flac,dca,mlp",
+    "--enable-parser=av1,h264,hevc,vp8,vp9,mpegvideo,mpeg4video,h263,mjpeg,vc1",
     "--enable-swscale",
     "--enable-swresample",
-    "--enable-decoder=h264,hevc,vp8,vp9,av1",
-    "--enable-demuxer=matroska",
     "--enable-vulkan",
     "--enable-hwaccel=h264_vulkan,hevc_vulkan,vp9_vulkan,av1_vulkan",
+    "--enable-ffnvcodec",
+    "--enable-nvdec",
+    "--enable-hwaccel=h264_nvdec,hevc_nvdec,av1_nvdec,vp9_nvdec,vp8_nvdec,mpeg1_nvdec,mpeg2_nvdec,mpeg4_nvdec,mjpeg_nvdec,vc1_nvdec,wmv3_nvdec",
     "--extra-cflags=-I../vulkan-headers/include"
   ],
   "vulkan_headers": {
     "url": "https://github.com/KhronosGroup/Vulkan-Headers/archive/c46850864f4661461b0f6cb9922c058ffea4915e.tar.gz",
     "sha256": "539ff8eaa4abf22fddbd98225c68a0c5ddb940075a4048c8b7f5d04449070a4e",
     "strip": "Vulkan-Headers-c46850864f4661461b0f6cb9922c058ffea4915e"
-  }
+  },
+  "libva": {
+    "url": "https://github.com/intel/libva/archive/refs/tags/2.14.0.tar.gz",
+    "sha256": "f21152a2170edda9d1c4dd463d52eaf62b553e83e553c0a946654523cca86d5e",
+    "strip": "libva-2.14.0",
+    "version": "1.14.0",
+    "license_sha256": "6f1eb72fe83b54cde01580730ff77b2a60780229c52ae588ad572fcd63b3e9a7",
+    "loader_sha256": "3749bc9a055fcbd69a3fdf0b1278e2f81df197ba0a5dbec915176c97f7826fa8"
+  },
+  "linux_flags": [
+    "--enable-vaapi",
+    "--enable-libdrm",
+    "--enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,vp8_vaapi,av1_vaapi,mpeg2_vaapi,mpeg4_vaapi,h263_vaapi,mjpeg_vaapi,vc1_vaapi,wmv3_vaapi"
+  ]
 }

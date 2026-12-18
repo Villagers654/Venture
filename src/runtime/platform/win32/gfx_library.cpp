@@ -36,6 +36,7 @@ std::vector<DisplayAdapter> display_adapters() {
           // memory and are not GPUs a runtime renders on.
           (desc.DedicatedVideoMemory || desc.DedicatedSystemMemory)) {
         DisplayAdapter a;
+        a.index = static_cast<int>(i);
         const int n = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr, nullptr);
         if (n > 1) {
           a.name.resize(std::size_t(n - 1));

@@ -20,7 +20,7 @@ public final class EGL14 {
   public static EGLConfig ventureConfig(long h) { return new EGLConfig(h); }
   public static EGLSurface ventureSurface(long h) { return h == 0 ? EGL_NO_SURFACE : new EGLSurface(h); }
   public static EGLContext ventureContext(long h) { return h == 0 ? EGL_NO_CONTEXT : new EGLContext(h); }
-  private static long handle(EGLObjectHandle object) {
+  static long handle(EGLObjectHandle object) {
     if (object == null) throw new IllegalArgumentException("null EGL handle");
     return object.getNativeHandle();
   }
@@ -171,6 +171,7 @@ public final class EGL14 {
   private static native boolean getConfigAttrib(long display, long config, int attribute, int[] value);
   private static native long createWindow(long display, long config, long window, int[] attrs);
   private static native boolean swapBuffers(long display, long surface);
+  static native boolean presentationTime(long display, long surface, long timeNs);
   private static native boolean swapInterval(long display, int interval);
   private static native boolean querySurface(long display, long surface, int attribute, int[] value);
   private static native boolean surfaceAttrib(long display, long surface, int attribute, int value);

@@ -880,6 +880,28 @@ public final class FrameworkTest {
     check(!opened.get(), "a Bluetooth MIDI device does not open");
   }
   // Process-local system services: PendingIntent kinds, alarms, notifications, OBB storage.
+  private static void mediaScanner(android.content.Context context) throws Exception {
+    var scanned = new LinkedBlockingQueue<String>();
+    android.media.MediaScannerConnection.OnScanCompletedListener listener =
+        (path, uri) -> scanned.add(uri == null ? path : uri.toString());
+    String[] paths = {"/sdcard/Movies/a.mp4", "/sdcard/Movies/b.mp4"};
+    android.media.MediaScannerConnection.scanFile(context, paths, null, listener);
+    for (String path : paths)
+      check(path.equals(scanned.poll(2, TimeUnit.SECONDS)), "scan completes in order without a MediaStore URI");
+
+    var client = new android.media.MediaScannerConnection.MediaScannerConnectionClient() {
+      @Override public void onMediaScannerConnected() { scanned.add("connected"); }
+      @Override public void onScanCompleted(String path, android.net.Uri uri) { listener.onScanCompleted(path, uri); }
+    };
+    var scanner = new android.media.MediaScannerConnection(context, client);
+    scanner.connect();
+    check(scanner.isConnected() && "connected".equals(scanned.poll()), "scanner connects");
+    scanner.scanFile(paths[0], "video/mp4");
+    check(paths[0].equals(scanned.poll(2, TimeUnit.SECONDS)), "individual scan completes");
+    scanner.disconnect();
+    check(!scanner.isConnected(), "scanner disconnects");
+  }
+
   private static void platformServices(android.content.Context context) throws Exception {
     var thread = new HandlerThread("platform-services");
     thread.start();
@@ -4112,6 +4134,7 @@ public final class FrameworkTest {
     broadcasts();
     cancelledBroadcasts();
     platformServices(obbContext);
+    mediaScanner(obbContext);
     usbAndMidi(obbContext);
     // UE 5.4 BatteryReceiver/VolumeReceiver register with API 26 flags on the GameThread.
     var battery = obbContext.registerReceiver(null, new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED),
@@ -4508,6 +4531,47 @@ public final class FrameworkTest {
     check(providerError, "ContentResolver preserves provider Errors");
     check(providerWarnings.size() == 2 && providerWarnings.stream().noneMatch(s -> s.contains("private") || s.contains("content://")),
         "provider MIME failures warn without exposing URI or provider details");
+    com.venture.runtime.HostMedia.install();
+    {
+      var mediaResolver = obbContext.getContentResolver();
+      var movies = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES).toPath();
+      Files.createDirectories(movies.resolve("private"));
+      Files.writeString(movies.resolve("test.mp4"), "movie");
+      Files.writeString(movies.resolve("private/.nomedia"), "");
+      Files.writeString(movies.resolve("private/hidden.mp4"), "hidden");
+      Files.writeString(movies.resolve("note.txt"), "not a movie");
+      String bucket;
+      try (var cursor = mediaResolver.query(android.net.Uri.parse("content://media/external/file"),
+          new String[]{"bucket_id", "bucket_display_name", "media_type"}, "media_type IN (1, 3)", null, null)) {
+        check(cursor != null && cursor.moveToFirst() && cursor.getCount() == 1 &&
+              cursor.getString(1).equals("Movies") && cursor.getInt(2) == 3, "media folders skip hidden files");
+        bucket = cursor.getString(0);
+      }
+      android.net.Uri video;
+      try (var cursor = mediaResolver.query(android.net.Uri.parse("content://media/external/video/media"),
+          new String[]{"_id", "_display_name", "_size", "volume_name", "_data"},
+          "bucket_id = ?", new String[]{bucket}, "date_added DESC")) {
+        check(cursor.moveToFirst() && cursor.getString(1).equals("test.mp4") && cursor.getLong(2) == 5 &&
+              cursor.getString(4).equals("/storage/emulated/0/Movies/test.mp4"), "media metadata uses guest paths");
+        video = android.net.Uri.parse("content://media/" + cursor.getString(3) + "/video/media/" + cursor.getLong(0));
+      }
+      try (var asset = mediaResolver.openAssetFileDescriptor(video, "r")) {
+        check(asset.getLength() == 5 && mediaResolver.getType(video).equals("video/mp4"), "media asset is seekable");
+      }
+      try (var asset = mediaResolver.openTypedAssetFileDescriptor(video, "video/*", null)) {
+        check(asset.getLength() == 5, "typed media asset opens with a matching filter");
+      }
+      try {
+        mediaResolver.openTypedAssetFileDescriptor(video, "image/*", null);
+        throw new AssertionError("video opened as image");
+      } catch (java.io.FileNotFoundException expected) {}
+      try {
+        mediaResolver.openFileDescriptor(video, "w");
+        throw new AssertionError("media provider allowed writes");
+      } catch (java.io.FileNotFoundException expected) {}
+      Files.delete(movies.resolve("test.mp4"));
+      check(mediaResolver.getType(video) == null, "a removed movie cannot be opened by stale ID");
+    }
     RuntimeEnvironment.get().contentProviders.clear();
     check(RuntimeEnvironment.toGuestPath(Environment.getDataDirectory().toString()).equals("/data"),
         "Environment.getDataDirectory projects the Android data partition");
@@ -4777,6 +4841,17 @@ public final class FrameworkTest {
     Handler handler = new Handler(thread.getLooper());
     List<Long> times = new CopyOnWriteArrayList<>();
     CountDownLatch done = new CountDownLatch(1);
+    var displays = new android.hardware.display.DisplayManager();
+    var cachedDisplay = displays.getDisplay(0);
+    var displayRates = new CopyOnWriteArrayList<Float>();
+    var listener = new android.hardware.display.DisplayManager.DisplayListener() {
+      public void onDisplayAdded(int id) {}
+      public void onDisplayRemoved(int id) {}
+      public void onDisplayChanged(int id) {
+        if (id == 0) displayRates.add(cachedDisplay.getRefreshRate());
+      }
+    };
+    displays.registerDisplayListener(listener, handler);
     long first = System.nanoTime();
     android.view.Choreographer.dispatchHostVsync(first, original);
     handler.post(() -> {
@@ -4788,12 +4863,17 @@ public final class FrameworkTest {
           else choreographer.postFrameCallback(this);
         }
       });
-      handler.postDelayed(() -> RuntimeEnvironment.setDisplayPeriod(changed), 50);
+      handler.postDelayed(() -> {
+        RuntimeEnvironment.setDisplayPeriod(changed);
+        RuntimeEnvironment.setDisplayPeriod(changed);
+      }, 50);
     });
     boolean finished = done.await(5, TimeUnit.SECONDS);
+    displays.unregisterDisplayListener(listener);
     thread.quitSafely();
     thread.join(3000);
     check(finished, "mode events rearm pending Android callbacks without another XR pulse");
+    check(displayRates.equals(List.of(2.5f)), "one mode callback with the cached display's updated rate " + displayRates);
     check((times.get(0) - first) % changed == 0, "pending callback uses the new display grid " + times);
     check(times.get(1) - times.get(0) >= changed, "fallback preserves the changed period " + times);
   }

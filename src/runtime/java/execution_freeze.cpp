@@ -188,6 +188,16 @@ bool in_host_query(jvmtiEnv* ti, jthread thread, jint state) {
     if (c == "Lcom/venture/runtime/layoutlib/PanelHost;") return m == "nativeEvents";
     // The gamepad thread polls the host's pads in nativeWait the same way.
     if (c == "Lcom/venture/runtime/Gamepads;") return m == "nativeWait";
+    // A player can poll local file and volume metadata until suspension.
+    // These JDK natives only return metadata. They cannot
+    // mutate a save or do more work before returning to suspended Java.
+    if (c == "Lsun/nio/fs/WindowsNativeDispatcher;")
+      return m == "GetVolumePathName0" || m == "GetFileAttributesEx0";
+    if (c == "Ljava/io/WinNTFileSystem;" || c == "Ljava/io/UnixFileSystem;")
+      return m == "getBooleanAttributes0";
+    // The async codec worker only waits on a condition variable here. It
+    // returns to Java before dequeuing buffers or delivering callbacks.
+    if (c == "Landroid/media/MediaCodec;") return m == "nativeWaitForActivity";
     return c == "Lcom/venture/runtime/NativeHost;" && std::ranges::find(queries, m) != std::end(queries);
   });
 }

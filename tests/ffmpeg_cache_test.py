@@ -17,8 +17,17 @@ from tools.remove_worktree import remove_tree
 
 
 class CacheTest(unittest.TestCase):
-
-
+    def test_av1_patch_is_the_compiled_translation_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            (build / 'libavcodec').mkdir()
+            deps = build / 'libavcodec/av1dec.d'
+            template = 'libavcodec/av1dec.o: {}libavcodec/av1dec.c \\\n  src/libavcodec/av1dec.h\n'
+            deps.write_text(template.format(''))
+            ffmpeg.verify_av1_object(build)
+            deps.write_text(template.format('src/'))
+            with self.assertRaisesRegex(RuntimeError, 'AV1 reconfiguration'):
+                ffmpeg.verify_av1_object(build)
 
     def test_cache_corruption_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -33,10 +42,14 @@ class CacheTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b'fixture')
                 hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-            manifest = dict(lock_sha256=ffmpeg.LOCK_HASH, source_patches=[], recipe=dict(sha256=ffmpeg.LOCK['sha256'],
-                version=ffmpeg.LOCK['version'], flags=ffmpeg.LOCK['flags']+['--prefix=../install']+(ffmpeg.LOCK['windows_flags'] if os.name=='nt' else []),
+            manifest = dict(lock_sha256=ffmpeg.LOCK_HASH, source_patches=['av1-reconfigure.patch'], recipe=dict(sha256=ffmpeg.LOCK['sha256'],
+                av1_reconfigure=ffmpeg.LOCK['av1_reconfigure'],
+                version=ffmpeg.LOCK['version'], flags=ffmpeg.LOCK['flags']+['--prefix=../install']+(ffmpeg.LOCK['windows_flags'] if os.name=='nt' else ffmpeg.LOCK['linux_flags']),
+                dav1d=ffmpeg.LOCK['dav1d'], nv_codec_headers=ffmpeg.LOCK['nv_codec_headers'],
                 signature_fingerprint=ffmpeg.LOCK['fingerprint']), components=sorted(ffmpeg.COMPONENTS),
                 artifacts={n: hashes[n] for n in names}, headers={'include/libavcodec/avcodec.h': hashes['include/libavcodec/avcodec.h']})
+            if os.name != 'nt':
+                manifest['recipe']['libva'] = ffmpeg.LOCK['libva']
             (install / 'venture-ffmpeg.json').write_text(json.dumps(manifest))
             (install / names[0]).write_bytes(b'corrupt')
             with self.assertRaisesRegex(RuntimeError, 'cache file changed'):

@@ -143,7 +143,7 @@ public final class Panel {
   private Bitmap image;
   private Canvas canvas;
   private android.view.Surface output;
-  private int[] outputPixels;
+  private static final ThreadLocal<java.nio.ByteBuffer> outputPixels = new ThreadLocal<>();
   private final Handler main = new Handler(Looper.getMainLooper());
   private boolean compositeScheduled;
   private VentureWindow pointerTarget;
@@ -162,7 +162,6 @@ public final class Panel {
     this.height = height;
     image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
     canvas = new Canvas(image);
-    outputPixels = null;
   }
 
   /** A virtual display's new Surface or size (VirtualDisplay.setSurface, resize). */
@@ -328,13 +327,18 @@ public final class Panel {
     if (!isDefault() && dump == null && windows.size() == 1 && surfaces.isEmpty()) {
       VentureWindow window = windows.get(0);
       android.graphics.Rect bounds = window.bounds();
-      Bitmap frame = window.frame();
-      if (!window.stopped() && frame != null && frame.getWidth() >= width && frame.getHeight() >= height &&
+      var pixels = window.framePixels();
+      if (!window.stopped() && pixels != null &&
           bounds.left == 0 && bounds.top == 0 &&
           bounds.right == width && bounds.bottom == height &&
           (window.params().flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) == 0) {
         ++frames;
-        publish(frame);
+        if (output != null && output.ventureNativeWindow() != 0) {
+          int result = com.venture.runtime.NativeHost.publishSurfaceBuffer(
+              output.ventureNativeWindow(), width, height, window.frameStride(), pixels);
+          if (result < 0 && frames == 1)
+            android.util.Log.w("Panel", "Display " + display.getDisplayId() + " cannot post to its Surface: " + result);
+        }
         return;
       }
     }
@@ -389,12 +393,22 @@ public final class Panel {
   private void publish(Bitmap frame) {
     android.view.Surface surface = output;
     if (surface == null || surface.ventureNativeWindow() == 0) return;
-    if (outputPixels == null) outputPixels = new int[width * height];
-    frame.getPixels(outputPixels, 0, width, 0, 0, width, height);
-    int result = com.venture.runtime.NativeHost.publishSurfacePixels(surface.ventureNativeWindow(), width, height,
-        outputPixels);
+    int result = publishBitmap(surface.ventureNativeWindow(), frame, width, height);
     if (result < 0 && frames == 1)
       android.util.Log.w("Panel", "Display " + display.getDisplayId() + " cannot post to its Surface: " + result);
+  }
+
+  // All windows drawn by one looper share the scratch buffer. The native
+  // publisher owns its frame before it notifies any (possibly reentrant) listener.
+  static int publishBitmap(long window, Bitmap frame, int width, int height) {
+    java.nio.ByteBuffer pixels = outputPixels.get();
+    if (pixels == null || pixels.capacity() < frame.getByteCount()) {
+      pixels = java.nio.ByteBuffer.allocateDirect(frame.getByteCount());
+      outputPixels.set(pixels);
+    }
+    pixels.clear();
+    frame.copyPixelsToBuffer(pixels);
+    return com.venture.runtime.NativeHost.publishSurfaceBuffer(window, width, height, frame.getRowBytes(), pixels);
   }
 
   // Pointer input, in panel pixels. Android's input dispatcher sends a gesture to

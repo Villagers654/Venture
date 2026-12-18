@@ -7,6 +7,7 @@
 #include "core/guest_storage.h"
 #include "core/process.h"
 #include "media/media.h"
+#include "media/codec_surface.h"
 #include "android/native_window.h"
 #include <array>
 #include <algorithm>
@@ -168,8 +169,6 @@ struct DataSource {
   GuestAddr user = 0, read = 0, size = 0, close = 0;
 };
 android::Handles<DataSource> sources("AMediaDataSource");
-// A source of unknown size (getSize absent or negative) is read to its end
-// once, bounded like every extractor source, and served from host memory.
 int extractor_custom(Extractor* p, DataSource* source) {
   auto d=sources.get(source);if(!extractors.get(p))return invalid_object;
   if(!d)return invalid_parameter;
@@ -179,22 +178,11 @@ int extractor_custom(Extractor* p, DataSource* source) {
   std::int64_t length=-1;
   if(get_size)length=a32_guest()?static_cast<std::int32_t>(caller().call32(get_size,a32::CallBuilder32{}.pointer(c->user)).x0)
                                  :static_cast<std::int64_t>(caller().call(get_size,{c->user}));
-  media::Input input{length,[c](void* out,std::uint64_t size,std::int64_t pos){return custom_read(*c,out,size,pos);}};
-  if(length<0) {
-    auto bytes=std::make_shared<std::vector<std::byte>>();
-    for(std::int64_t got=1;got>0;) {
-      if(bytes->size()>=512*1024*1024){log::warn("media","AMediaDataSource of unknown size exceeds bounded region limit");return media::unsupported;}
-      bytes->resize(bytes->size()+65536);
-      got=custom_read(*c,bytes->data()+bytes->size()-65536,65536,static_cast<std::int64_t>(bytes->size()-65536));
-      bytes->resize(bytes->size()-65536+static_cast<std::size_t>(std::clamp<std::int64_t>(got,0,65536)));
-      if(got<0){log::warn("media","AMediaDataSource read failed: {}",got);return media::unsupported;}
-    }
-    input={static_cast<std::int64_t>(bytes->size()),[bytes](void* out,std::uint64_t size,std::int64_t pos) {
-      if(pos<0 || static_cast<std::uint64_t>(pos)>bytes->size())return std::int64_t(-1);
-      auto n=std::min<std::uint64_t>(size,bytes->size()-pos);std::memcpy(out,bytes->data()+pos,n);return static_cast<std::int64_t>(n);
-    }};
-  }
-  log::info("media","AMediaDataSource source of {} bytes{}",input.length,length<0?", size unknown: buffered":"");
+  auto input=media::callback_input(length<0?-1:length,[c](void* out,std::uint64_t size,std::int64_t pos) {
+    const auto n=custom_read(*c,out,size,pos);
+    return n==-1?std::int64_t(0):n; // AMediaDataSource uses -1 for end of stream.
+  });
+  log::info("media","AMediaDataSource on demand, length={}",input.length);
   return extractor_open(p,std::move(input),std::move(c));
 }
 std::uint64_t track_count(Extractor* p) {
@@ -209,6 +197,17 @@ Format* make_track_format(const media::Track& track) {
   if(track.width)format_set(f,"width",std::int32_t(track.width));
   if(track.height)format_set(f,"height",std::int32_t(track.height));
   if(track.color_format)format_set(f,"color-format",std::int32_t(track.color_format));
+  if(track.frame_rate_milli)format_set(f,"frame-rate",std::int32_t((track.frame_rate_milli+500)/1000));
+  if(track.packet_clock)format_set(f,"vendor.venture.packet-clock",std::int32_t(1));
+  if(track.extended_yuv)format_set(f,"vendor.venture.extended-yuv",std::int32_t(1));
+  if(track.bit_rate)format_set(f,"bitrate",std::int32_t(track.bit_rate));
+  if(track.block_align)format_set(f,"vendor.venture.block-align",std::int32_t(track.block_align));
+  if(track.coded_bits)format_set(f,"vendor.venture.coded-bits",std::int32_t(track.coded_bits));
+  if(track.channel_mask)format_set(f,"vendor.venture.speaker-mask",std::int32_t(track.channel_mask));
+  if(track.rotation)format_set(f,"rotation-degrees",std::int32_t(track.rotation));
+  if(track.color_standard)format_set(f,"color-standard",std::int32_t(track.color_standard));
+  if(track.color_range)format_set(f,"color-range",std::int32_t(track.color_range));
+  if(track.color_transfer)format_set(f,"color-transfer",std::int32_t(track.color_transfer));
   if(!track.config.empty())set_buffer(f,"csd-0",track.config.data(),track.config.size());
   // Android's WAVExtractor: raw tracks are 16-bit PCM.
   if(track.mime=="audio/raw")format_set(f,"pcm-encoding",std::int32_t(2));
@@ -279,11 +278,7 @@ std::pair<media::Codec::Sink,media::Codec::Extent> surface_sink(void* surface) {
   if(!window)return {};
   auto* raw=window.get();android::acquire(raw);
   auto owner=std::shared_ptr<android::NativeWindow>(raw,[pin=std::move(window)](android::NativeWindow* p){(void)pin;android::release(p);});
-  return {[owner](media::VideoFrame& f) {
-    if(f.image)return android::publish_window_image(owner.get(),std::move(f.image),f.width,f.height,f.time_us*1000);
-    return android::publish_window_rgba(owner.get(),std::move(f.rgba),f.width,f.height,f.time_us*1000);
-  },[owner]{return media::Codec::Target(android::window_consumer_extent(owner.get()),
-                                        android::window_shared_image_consumer(owner.get()));}};
+  return media::codec_surface(std::move(owner));
 }
 Codec* codec_new(const char* mime) {
   log::info("media","AMediaCodec_createDecoderByType mime={}",mime?mime:"<null>");
@@ -309,6 +304,20 @@ int codec_configure(Codec* p,Format* format,void* surface,void* crypto,std::uint
     auto mime=text("mime");if(!mime)return invalid_parameter;track.mime=*mime;
     track.rate=number("sample-rate");track.channels=number("channel-count");
     track.width=number("width");track.height=number("height");
+    track.color_standard=number("color-standard");
+    track.color_transfer=number("color-transfer");
+    track.color_range=number("color-range");
+    track.packet_clock=number("vendor.venture.packet-clock")!=0;
+    track.extended_yuv=number("vendor.venture.extended-yuv")!=0;
+    track.bit_rate=number("bitrate");track.block_align=number("vendor.venture.block-align");
+    track.coded_bits=number("vendor.venture.coded-bits");
+    track.channel_mask=std::uint32_t(number("vendor.venture.speaker-mask"));
+    if(auto it=f->values.find("frame-rate");it!=f->values.end()) {
+      auto rate=std::get_if<float>(&it->second);
+      auto hz=rate?*rate:float(number("frame-rate"));
+      if(hz>0 && hz<=1000)track.frame_rate_milli=int(hz*1000+0.5f);
+    }
+    if(f->values.contains("allow-frame-drop"))track.allow_frame_drop=number("allow-frame-drop")!=0;
     for(auto key:{"csd-0","csd-1","csd-2"}) {
       auto it=f->values.find(key);
       if(it!=f->values.end())if(auto bytes=std::get_if<std::vector<std::byte>>(&it->second))

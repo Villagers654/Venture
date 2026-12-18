@@ -11,7 +11,27 @@
 #include <cstring>
 
 namespace venture::android {
+// Retain one spare CPU buffer. A reader can keep a published frame during
+// composition, so recycle only on the last release, never on the next post.
+struct FrameCache {
+  std::mutex mutex;
+  std::unique_ptr<SurfaceFrame> spare;
+};
 namespace {
+std::shared_ptr<SurfaceFrame> cpu_frame(NativeWindow& window) {
+  if (!window.cpu_frames) window.cpu_frames = std::make_shared<FrameCache>();
+  auto cache = window.cpu_frames;
+  std::unique_ptr<SurfaceFrame> frame;
+  {
+    std::lock_guard lock(cache->mutex);
+    frame = std::move(cache->spare);
+  }
+  if (!frame) frame = std::make_unique<SurfaceFrame>();
+  return {frame.release(), [cache](SurfaceFrame* released) {
+    std::lock_guard lock(cache->mutex);
+    cache->spare.reset(released);
+  }};
+}
 std::mutex registry_lock;
 std::unordered_map<GuestAddr, std::shared_ptr<NativeWindow>> registry;
 std::atomic<CpuPresenter> presenter{nullptr};
@@ -21,23 +41,30 @@ int pixel_size(int format) { return format == 1 || format == 2 ? 4 : format == 4
 // Either copies `rgba` or, with `owned`, takes those pixels.
 int publish_locked(NativeWindow& window, std::span<const std::uint8_t> rgba,
                    std::int32_t width, std::int32_t height, bool bottom_up, std::int64_t timestamp_ns = std::numeric_limits<std::int64_t>::min(),
-                   std::vector<std::uint8_t>* owned = nullptr) {
+                   std::vector<std::uint8_t>* owned = nullptr, std::uint32_t stride_bytes = 0) {
   if (!window.image_consumer) return 0;
-  auto size = std::uint64_t(width) * height * 4;
-  if (width <= 0 || height <= 0 || size > INT32_MAX || rgba.size() != size) return -err::invalid;
+  if (width <= 0 || height <= 0) return -err::invalid;
+  const auto row = std::uint64_t(width) * 4, size = row * height;
+  const auto stride = stride_bytes ? stride_bytes : row;
+  if (size > INT32_MAX || stride < row || rgba.size() != stride * (height - 1) + row) return -err::invalid;
   try {
-    auto frame = std::make_shared<SurfaceFrame>();
+    auto frame = cpu_frame(window);
     frame->width = width; frame->height = height;frame->timestamp_ns=timestamp_ns==std::numeric_limits<std::int64_t>::min()?
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count():timestamp_ns;
     frame->serial = window.frame ? window.frame->serial + 1 : 1;
     if (owned) {
-      frame->rgba = std::move(*owned);
+      // The producer can fill the retired frame again without allocating
+      // and clearing another full-resolution image. Held frames remain
+      // immutable until the last reader releases them to the cache.
+      frame->rgba.swap(*owned);
     } else {
       frame->rgba.resize(size);
-      for (int y = 0; y < height; ++y)
-        std::memcpy(frame->rgba.data() + std::size_t(y) * width * 4,
-            rgba.data() + std::size_t(bottom_up ? height - 1 - y : y) * width * 4,
-            std::size_t(width) * 4);
+      if (!bottom_up && stride == row) {
+        std::memcpy(frame->rgba.data(), rgba.data(), size);
+      } else {
+        for (int y = 0; y < height; ++y)
+          std::memcpy(frame->rgba.data() + y * row, rgba.data() + (bottom_up ? height - 1 - y : y) * stride, row);
+      }
     }
     window.frame = std::move(frame);
     return 0;
@@ -139,6 +166,7 @@ int lock_window(NativeWindow* ptr, WindowBuffer* out, Rect* dirty) {
 int unlock_window(NativeWindow* ptr) {
   auto win = pin_native_window(h2g(ptr));
   if (!win) return -err::invalid;
+  std::shared_ptr<gfx::SharedTextureStorage> retired;
   std::unique_lock lock(win->lock);
   if (!win->cpu_locked) return -err::invalid;
   if (win->image_consumer) {
@@ -164,6 +192,7 @@ int unlock_window(NativeWindow* ptr) {
       } catch (const std::bad_alloc&) { result = -err::no_memory; }
     }
     if (result) return result;
+    retired = std::move(win->texture_storage);
   }
   if (!win->image_consumer)
     if (auto fn = presenter.load())
@@ -180,14 +209,19 @@ bool has_window_image_consumer(NativeWindow* window) {
   return window->image_consumer;
 }
 int publish_window_rgba(NativeWindow* window, std::span<const std::uint8_t> rgba,
-                        std::int32_t width, std::int32_t height, bool bottom_up, std::int64_t timestamp_ns) {
+                        std::int32_t width, std::int32_t height, bool bottom_up, std::int64_t timestamp_ns,
+                        std::uint32_t stride_bytes) {
   std::function<void()> notify;
+  // Switching to CPU frames retires the previous GPU copy and releases the
+  // decoder's last picture. Destroy the EGLImage outside the window lock.
+  std::shared_ptr<gfx::SharedTextureStorage> retired;
   int result;
   {
     std::lock_guard lock(window->lock);
-    result=publish_locked(*window, rgba, width, height, bottom_up,timestamp_ns);
+    result=publish_locked(*window, rgba, width, height, bottom_up, timestamp_ns, nullptr, stride_bytes);
     if(!result && window->frame) {
       notify=window->frame_available;
+      retired = std::move(window->texture_storage);
     }
   }
   if(notify)notify();
@@ -196,11 +230,15 @@ int publish_window_rgba(NativeWindow* window, std::span<const std::uint8_t> rgba
 int publish_window_rgba(NativeWindow* window, std::vector<std::uint8_t>&& rgba,
                         std::int32_t width, std::int32_t height, std::int64_t timestamp_ns) {
   std::function<void()> notify;
+  std::shared_ptr<gfx::SharedTextureStorage> retired;
   int result;
   {
     std::lock_guard lock(window->lock);
     result = publish_locked(*window, rgba, width, height, false, timestamp_ns, &rgba);
-    if (!result && window->frame) notify = window->frame_available;
+    if (!result && window->frame) {
+      notify = window->frame_available;
+      retired = std::move(window->texture_storage);
+    }
   }
   if (notify) notify();
   return result;
@@ -223,6 +261,7 @@ int publish_window_image(NativeWindow* window, std::shared_ptr<const gfx::Shared
       frame->timestamp_ns = timestamp_ns;
       frame->serial = window->frame ? window->frame->serial + 1 : 1;
       frame->image = std::move(image);
+      window->cpu_frames.reset();
       window->frame = std::move(frame);
     } catch (const std::bad_alloc&) { return -err::no_memory; }
     notify = window->frame_available;

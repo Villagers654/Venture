@@ -31,7 +31,10 @@ public final class RuntimeEnvironment {
     displayPeriod = period;
     RuntimeEnvironment e = current;
     if (e != null) e.refreshRate = (float)(1_000_000_000d / period);
-    if (changed) Components.displayPeriodChanged(period);
+    if (changed) {
+      Components.displayPeriodChanged(period);
+      if (e != null) android.hardware.display.DisplayManager.ventureDisplayChanged();
+    }
   }
   public volatile boolean hostVsync;
   private RuntimeEnvironment(String[] args) {

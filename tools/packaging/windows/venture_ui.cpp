@@ -177,7 +177,7 @@ void init(HWND parent) {
   BOOL dark = TRUE;
   DwmSetWindowAttribute(parent, 20, &dark, sizeof(dark));
   SetWindowSubclass(parent, themed, 1, Frame);
-  for (int id : {3, 1028, 1034, 1035, 1037, 1038, 1039, 1045, 1256})
+  for (int id : {1028, 1034, 1035, 1037, 1038, 1039, 1045, 1256})
     ShowWindow(GetDlgItem(parent, id), SW_HIDE);
   RECT outer, inner;
   GetWindowRect(parent, &outer);
@@ -187,6 +187,8 @@ void init(HWND parent) {
              outer.bottom - outer.top + dy, FALSE);
   place(GetDlgItem(parent, 1), Primary, 398, 310, 118, 42);
   place(GetDlgItem(parent, 2), Secondary, 280, 310, 106, 42);
+  // NSIS controls Back's visibility as the wizard changes pages.
+  place(GetDlgItem(parent, 3), Secondary, 28, 310, 106, 42);
 }
 
 // NSIS Unicode stack ABI. A plug-in argument is a GlobalAlloc'd list node.

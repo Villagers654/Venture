@@ -9,6 +9,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -19,7 +20,7 @@
 
 #include "core/guest.h"
 
-namespace venture::gfx { struct SharedImage; }
+namespace venture::gfx { struct SharedImage; struct SharedTextureStorage; }
 namespace venture::android {
 
 struct SurfaceFrame {
@@ -31,6 +32,7 @@ struct SurfaceFrame {
   std::shared_ptr<const gfx::SharedImage> image;
 };
 
+struct FrameCache;
 struct NativeWindow {
   std::uint32_t magic = 0x5157494e;  // 'QWIN', validated on every guest-supplied pointer
   std::atomic<std::int32_t> refs{1};
@@ -60,7 +62,14 @@ struct NativeWindow {
   // The consumer imports GPU frames (SurfaceFrame::image) on the host GPU.
   bool shared_image_consumer = false;
   std::shared_ptr<const SurfaceFrame> frame;
+  std::shared_ptr<FrameCache> cpu_frames;
   std::function<void()> frame_available;
+  // A SurfaceTexture can poll or register a frame listener. Both acknowledge
+  // the frame in updateTexImage, but only listener delivery can be ordered.
+  bool texture_listening = false;
+  std::uint64_t texture_serial = 0;
+  std::condition_variable_any texture_latched;
+  std::shared_ptr<gfx::SharedTextureStorage> texture_storage;
   float requested_frame_rate = 0;
   ~NativeWindow();
 };
@@ -91,8 +100,10 @@ int unlock_window(NativeWindow*);
 bool has_window_image_consumer(NativeWindow*);
 int publish_window_rgba(NativeWindow*, std::span<const std::uint8_t> rgba,
                         std::int32_t width, std::int32_t height, bool bottom_up = false,
-                        std::int64_t timestamp_ns = std::numeric_limits<std::int64_t>::min());
-// Publishes a top-down frame by taking its pixels, without a copy.
+                        std::int64_t timestamp_ns = std::numeric_limits<std::int64_t>::min(),
+                        std::uint32_t stride_bytes = 0);
+// Publishes a top-down frame by taking its pixels. The moved-from vector
+// may receive a retired frame's storage for reuse by the same producer.
 int publish_window_rgba(NativeWindow*, std::vector<std::uint8_t>&& rgba,
                         std::int32_t width, std::int32_t height, std::int64_t timestamp_ns);
 // A decoder's output size for this window: {0,0} (the producer's own size)

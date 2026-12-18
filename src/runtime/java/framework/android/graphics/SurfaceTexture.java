@@ -14,9 +14,22 @@ public class SurfaceTexture {
   private long listenerGeneration;
   private boolean callbackPending;
   private final android.os.Looper creator=android.os.Looper.myLooper();
+  // A texture created by a GL executor often has no Looper. Do not couple
+  // its frame delivery to rendering a virtual display on the UI thread.
+  // Android allows an arbitrary callback thread for an unspecified handler.
+  private static final class FrameEvents {
+    static final android.os.Handler handler = start();
+    private static android.os.Handler start() {
+      var worker = new android.os.HandlerThread("SurfaceTexture-events");
+      worker.setDaemon(true);
+      worker.start();
+      return new android.os.Handler(worker.getLooper());
+    }
+  }
   private native long nativeCreate();
   private static native long nativeAcquire(long handle);
   private static native void nativeRelease(long handle);
+  private static native void nativeListening(long handle,boolean listening);
   private static native void nativeSize(long handle,int width,int height);
   private static native long[] nativeUpdate(long handle,int texture,long serial);
   public SurfaceTexture(int texture){this(texture,false);}
@@ -37,9 +50,11 @@ public class SurfaceTexture {
   public void setOnFrameAvailableListener(OnFrameAvailableListener listener){setOnFrameAvailableListener(listener,null);}
   public synchronized void setOnFrameAvailableListener(OnFrameAvailableListener listener,android.os.Handler handler){
     live();
-    var looper=creator!=null?creator:android.os.Looper.getMainLooper();
+    var target=listener==null?null:handler!=null?handler:
+        creator!=null?new android.os.Handler(creator):FrameEvents.handler;
     synchronized(eventLock){this.listener=listener;++listenerGeneration;callbackPending=false;
-      this.handler=handler!=null?handler:looper==null?null:new android.os.Handler(looper);}
+      this.handler=target;}
+    nativeListening(handle,listener!=null && this.handler!=null);
   }
   private void postFrameAvailable(){
     final android.os.Handler target;final long token;

@@ -139,6 +139,11 @@ int sync_file(int fd) {
   auto f = FdTable::get().file(fd);
   return static_cast<int>(result(f ? f->sync() : -err::ebadf));
 }
+int advise_file(int fd, std::int64_t offset, std::int64_t length, int advice) {
+  auto f = FdTable::get().file(fd);
+  // posix_fadvise returns errors directly without setting errno.
+  return f ? -f->advise(offset, length, advice) : err::ebadf;
+}
 int truncate_fd(int fd, std::int64_t size) {
   auto f = FdTable::get().file(fd);
   return static_cast<int>(result(!f                       ? -err::ebadf
@@ -748,6 +753,8 @@ void register_files(HleLibrary& lib) {
   B("ioctl", ioctl_file);
   B("fsync", sync_file);
   B("fdatasync", sync_file);
+  B("posix_fadvise", advise_file);
+  B("posix_fadvise64", advise_file);
   B("ftruncate", truncate_fd);
   B("ftruncate64", truncate_fd);
   B("truncate", truncate_file);

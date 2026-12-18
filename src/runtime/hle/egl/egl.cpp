@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <format>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,6 +21,8 @@
 #include "core/process.h"
 #include "core/profile.h"
 #include "gfx/dispatch.h"
+#include "gfx/shared_texture.h"
+#include "av_telemetry.h"
 #include "gfx/a32_handles.h"
 #include "hle/gles/gles_state.h"
 
@@ -31,6 +34,8 @@ bool initialized = false;
 struct Surface {
   android::NativeWindow* window = nullptr;
   EGLint render_buffer = EGL_BACK_BUFFER;
+  std::shared_ptr<FramebufferPool> framebuffer_pool;
+  std::int64_t timestamp_ns = std::numeric_limits<std::int64_t>::min();
   ~Surface() {
     if (window) android::release(window);
   }
@@ -207,7 +212,7 @@ void build_extensions(EGLDisplay d) {
       if (!extension_string.empty()) extension_string += ' ';
       extension_string += name;
     }
-  extension_string += " EGL_IMG_context_priority";
+  extension_string += " EGL_IMG_context_priority EGL_ANDROID_presentation_time";
 }
 
 #define VENTURE_EGL_DECLARE
@@ -451,10 +456,19 @@ EGLDisplay guest_eglGetCurrentDisplay() {
 EGLSurface guest_eglGetCurrentSurface(EGLint which) {
   return host<PFNEGLGETCURRENTSURFACEPROC>("eglGetCurrentSurface", which);
 }
+EGLBoolean guest_eglPresentationTimeANDROID(EGLDisplay d, EGLSurface s, EGLnsecsANDROID time) {
+  std::lock_guard lock(state_lock);
+  if (!valid_display(d) || !valid_surface(s)) return EGL_FALSE;
+  // A guest window is backed by an offscreen ANGLE pbuffer. Store the
+  // timestamp on the producer until its next swap posts the window frame.
+  surfaces.at(s)->timestamp_ns = time;
+  return EGL_TRUE;
+}
 EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_surface(s)) return EGL_FALSE;
-  auto* window = surfaces.at(s)->window;
+  const auto surface = surfaces.at(s);
+  auto* window = surface->window;
   if (window && android::has_window_image_consumer(window)) {
     // The pbuffer is this window's GPU producer, not a separate presentation
     // sink. Snapshot its completed default framebuffer into the same window
@@ -470,9 +484,7 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
     if (width <= 0 || height <= 0 || std::uint64_t(width) * height > INT32_MAX / 4) {
       fail(EGL_BAD_ALLOC, "Surface producer dimensions"); return EGL_FALSE;
     }
-    std::vector<std::uint8_t> rgba;
-    try { rgba.resize(std::size_t(width) * height * 4); }
-    catch (const std::bad_alloc&) { fail(EGL_BAD_ALLOC, "Surface producer allocation"); return EGL_FALSE; }
+    const auto start = av::enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (read != s && !host<PFNEGLMAKECURRENTPROC>("eglMakeCurrent", d, s, s, context)) return EGL_FALSE;
     auto get = angle_function<PFNGLGETINTEGERVPROC>("glGetIntegerv");
     auto bind = angle_function<PFNGLBINDFRAMEBUFFERPROC>("glBindFramebuffer");
@@ -481,36 +493,71 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
     GLint framebuffer{}, alignment{}, pbo{}, row_length{}, skip_rows{}, skip_pixels{}, default_read_buffer{};
     GLenum target = version >= 3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
     get(version >= 3 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &framebuffer);
-    get(GL_PACK_ALIGNMENT, &alignment);
-    if (version >= 3) {
-      get(GL_PIXEL_PACK_BUFFER_BINDING, &pbo);
-      get(GL_PACK_ROW_LENGTH, &row_length); get(GL_PACK_SKIP_ROWS, &skip_rows); get(GL_PACK_SKIP_PIXELS, &skip_pixels);
-      angle_function<PFNGLBINDBUFFERPROC>("glBindBuffer")(GL_PIXEL_PACK_BUFFER, 0);
-      pixel_store(GL_PACK_ROW_LENGTH, 0); pixel_store(GL_PACK_SKIP_ROWS, 0); pixel_store(GL_PACK_SKIP_PIXELS, 0);
-    }
     bind(target, 0);
     if (version >= 3) {
       get(GL_READ_BUFFER, &default_read_buffer);
       angle_function<PFNGLREADBUFFERPROC>("glReadBuffer")(GL_BACK);
     }
-    pixel_store(GL_PACK_ALIGNMENT, 1);
-    angle_function<PFNGLREADPIXELSPROC>("glReadPixels")(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    auto error = angle_function<PFNGLGETERRORPROC>("glGetError")();
-    pixel_store(GL_PACK_ALIGNMENT, alignment);
+    std::shared_ptr<const SharedImage> image;
+    std::vector<std::uint8_t> rgba;
+    GLenum error = GL_NO_ERROR;
+    try {
+      if (window->fixed_consumer_extent && android::window_shared_image_consumer(window) &&
+          android::window_consumer_extent(window) == std::pair{width, height}) {
+        image = share_framebuffer(surface->framebuffer_pool, width, height);
+        // Errors from a rejected internal import are not guest GL errors.
+        for (int i = 0; i < 8 && angle_function<PFNGLGETERRORPROC>("glGetError")() != GL_NO_ERROR; ++i) {}
+      }
+      if (!image) {
+        rgba.resize(std::size_t(width) * height * 4);
+        get(GL_PACK_ALIGNMENT, &alignment);
+        if (version >= 3) {
+          get(GL_PIXEL_PACK_BUFFER_BINDING, &pbo);
+          get(GL_PACK_ROW_LENGTH, &row_length); get(GL_PACK_SKIP_ROWS, &skip_rows); get(GL_PACK_SKIP_PIXELS, &skip_pixels);
+          angle_function<PFNGLBINDBUFFERPROC>("glBindBuffer")(GL_PIXEL_PACK_BUFFER, 0);
+          pixel_store(GL_PACK_ROW_LENGTH, 0); pixel_store(GL_PACK_SKIP_ROWS, 0); pixel_store(GL_PACK_SKIP_PIXELS, 0);
+        }
+        pixel_store(GL_PACK_ALIGNMENT, 1);
+        angle_function<PFNGLREADPIXELSPROC>("glReadPixels")(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        error = angle_function<PFNGLGETERRORPROC>("glGetError")();
+        pixel_store(GL_PACK_ALIGNMENT, alignment);
+        if (version >= 3) {
+          angle_function<PFNGLBINDBUFFERPROC>("glBindBuffer")(GL_PIXEL_PACK_BUFFER, pbo);
+          pixel_store(GL_PACK_ROW_LENGTH, row_length); pixel_store(GL_PACK_SKIP_ROWS, skip_rows); pixel_store(GL_PACK_SKIP_PIXELS, skip_pixels);
+        }
+      }
+    } catch (const std::bad_alloc&) {
+      error = GL_OUT_OF_MEMORY;
+    }
     if (version >= 3) angle_function<PFNGLREADBUFFERPROC>("glReadBuffer")(default_read_buffer);
     bind(target, framebuffer);
-    if (version >= 3) {
-      angle_function<PFNGLBINDBUFFERPROC>("glBindBuffer")(GL_PIXEL_PACK_BUFFER, pbo);
-      pixel_store(GL_PACK_ROW_LENGTH, row_length); pixel_store(GL_PACK_SKIP_ROWS, skip_rows); pixel_store(GL_PACK_SKIP_PIXELS, skip_pixels);
-    }
     if (read != s && !host<PFNEGLMAKECURRENTPROC>("eglMakeCurrent", d, draw, read, context)) return EGL_FALSE;
-    if (error != GL_NO_ERROR || android::publish_window_rgba(window, rgba, width, height, true)) {
-      log::error("egl", "Surface producer readback failed: GL=0x{:x}", error);
+    // The XR Surface compositor samples GL rows bottom first and performs
+    // its own flip. Pass ownership of those rows directly. ImageReader and
+    // SurfaceTexture expect top-down Android buffers.
+    const bool shared = bool(image);
+    auto publish = [&] {
+      if (image)
+        return android::publish_window_image(window, std::move(image), width, height, surface->timestamp_ns);
+      if (window->fixed_consumer_extent)
+        return android::publish_window_rgba(window, std::move(rgba), width, height, surface->timestamp_ns);
+      return android::publish_window_rgba(window, rgba, width, height, true, surface->timestamp_ns);
+    };
+    if (error != GL_NO_ERROR || publish()) {
+      log::error("egl", "Surface producer failed: GL=0x{:x}", error);
       fail(EGL_BAD_ALLOC, "Surface producer publication"); return EGL_FALSE;
+    }
+    if (av::enabled()) {
+      auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+      av::emit("egl_surface_post", std::format("\"width\":{},\"height\":{},\"gpu\":{},\"duration_ns\":{}",
+                                             width, height, shared, elapsed.count()));
     }
   }
   auto ok = host<PFNEGLSWAPBUFFERSPROC>("eglSwapBuffers", d, s);
-  if (ok) ++frames;
+  if (ok) {
+    surface->timestamp_ns = std::numeric_limits<std::int64_t>::min();
+    ++frames;
+  }
   return ok;
 }
 EGLBoolean guest_eglSwapInterval(EGLDisplay d, EGLint interval) {
@@ -834,7 +881,7 @@ const EglHostApi& egl_host_api() {
     guest_eglGetCurrentSurface, guest_eglQueryContext, guest_eglQueryString,
     guest_eglGetConfigs, guest_eglGetConfigAttrib, guest_eglCreateWindowSurface, guest_eglSwapBuffers,
     guest_eglSwapInterval, guest_eglQuerySurface, guest_eglSurfaceAttrib, guest_eglReleaseThread,
-    guest_eglBindAPI, guest_eglWaitGL, guest_eglWaitNative};
+    guest_eglBindAPI, guest_eglWaitGL, guest_eglWaitNative, guest_eglPresentationTimeANDROID};
   return api;
 }
 }  // namespace venture::gfx

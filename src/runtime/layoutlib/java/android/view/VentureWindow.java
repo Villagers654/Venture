@@ -20,9 +20,12 @@ public final class VentureWindow extends ViewRootImpl {
   private final Panel panel;
   private ThreadedRenderer threaded;
   private LayoutlibRenderer renderer;
+  private android.graphics.VenturePanelRaster panelRaster;
   private int rendererWidth, rendererHeight;
   private Bitmap frame;
   private int frameWidth;
+  private ByteBuffer framePixels;
+  private boolean bitmapStale;
   private boolean attached, removed, stopped, dirty = true;
   private final android.app.Activity owner;
   private final Rect bounds = new Rect();
@@ -74,7 +77,20 @@ public final class VentureWindow extends ViewRootImpl {
   public WindowManager.LayoutParams params() { return mWindowAttributes; }
   public View view() { return mView; }
   public Rect bounds() { return bounds; }
-  public Bitmap frame() { return frame; }
+  // A virtual display usually publishes the ImageReader rows directly.
+  // Materialize a bitmap only if another window, a SurfaceView or a capture
+  // requires the panel to blend this window with other content.
+  public ByteBuffer framePixels() { return framePixels; }
+  public int frameStride() { return frameWidth * 4; }
+  public Bitmap frame() {
+    if (bitmapStale) {
+      if (frame == null) frame = Bitmap.createBitmap(frameWidth, rendererHeight, Bitmap.Config.ARGB_8888);
+      framePixels.rewind();
+      frame.copyPixelsFromBuffer(framePixels);
+      bitmapStale = false;
+    }
+    return frame;
+  }
   public boolean removed() { return removed; }
 
   /** The activity whose context added this window (a presentation's), or null. */
@@ -218,24 +234,47 @@ public final class VentureWindow extends ViewRootImpl {
       rendererHeight = height;
       renderer.setup(width, height, host);
       frame = null;
+      framePixels = null;
+      bitmapStale = false;
     }
     if (mAttachInfo.mTreeObserver.dispatchOnPreDraw()) {
       scheduleTraversals();  // a listener asked to redraw first
       return;
     }
     mAttachInfo.mDrawingTime = SystemClock.uptimeMillis();
-    renderer.draw(java.util.List.of(host));
+    if (panel.isDefault()) renderer.draw(java.util.List.of(host));
+    else {
+      if (panelRaster == null) panelRaster = new android.graphics.VenturePanelRaster();
+      panelRaster.drawPanel(renderer, host);
+    }
     ByteBuffer pixels = renderer.getBuffer();
+    if (pixels == null) {
+      scheduleTraversals();
+      return;
+    }
     try {
-      // Rows may be padded: the frame bitmap is as wide as a row, and the
-      // panel draws its window-sized part.
-      int rowPixels = renderer.getRowStride() / 4;
-      if (frame == null || frameWidth != rowPixels || frame.getHeight() != height) {
-        frameWidth = rowPixels;
-        frame = Bitmap.createBitmap(rowPixels, height, Bitmap.Config.ARGB_8888);
-      }
+      // ImageReader may pad rows and omit the last row's padding.
+      int stride = renderer.getRowStride();
       pixels.rewind();
-      if (pixels.remaining() >= frame.getByteCount()) frame.copyPixelsFromBuffer(pixels);
+      if (stride < width * 4 || (stride & 3) != 0 ||
+          pixels.remaining() < (long)(height - 1) * stride + width * 4) return;
+      if (frameWidth != stride / 4) {
+        frameWidth = stride / 4;
+        frame = null;
+        framePixels = null;
+      }
+      if (!panel.isDefault() || pixels.remaining() < (long) stride * height) {
+        int bytes = Math.multiplyExact(stride, height);
+        if (framePixels == null) framePixels = ByteBuffer.allocateDirect(bytes);
+        framePixels.clear();
+        pixels.limit(Math.min(pixels.limit(), bytes));
+        framePixels.put(pixels).clear();
+        bitmapStale = true;
+      } else {
+        if (frame == null) frame = Bitmap.createBitmap(frameWidth, height, Bitmap.Config.ARGB_8888);
+        frame.copyPixelsFromBuffer(pixels);
+        bitmapStale = false;
+      }
     } finally {
       renderer.releaseBuffer();
     }
@@ -264,7 +303,11 @@ public final class VentureWindow extends ViewRootImpl {
     die(true);
     if (renderer != null) renderer.destroy();
     renderer = null;
+    panelRaster = null;
     threaded = null;
+    framePixels = null;
+    frame = null;
+    bitmapStale = false;
     panel.windowRemoved(this);
   }
 

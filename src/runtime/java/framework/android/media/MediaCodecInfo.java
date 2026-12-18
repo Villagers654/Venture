@@ -1,8 +1,8 @@
 package android.media;
 
 /**
- * Android API 32 codec metadata. MediaCodecList lists the host's software
- * decoders (FFmpeg) under AOSP's c2.android names; there are no encoders.
+ * Android API 32 codec metadata. A hardware-capable host decoder can fall
+ * back to CPU decoding for unsupported stream profiles.
  */
 public final class MediaCodecInfo {
   private final String name;
@@ -15,9 +15,9 @@ public final class MediaCodecInfo {
   public String getCanonicalName() { return canonical; }
   public boolean isAlias() { return !name.equals(canonical); }
   public boolean isEncoder() { return false; }
-  public boolean isVendor() { return false; }
-  public boolean isSoftwareOnly() { return true; }
-  public boolean isHardwareAccelerated() { return false; }
+  public boolean isVendor() { return isHardwareAccelerated(); }
+  public boolean isSoftwareOnly() { return !isHardwareAccelerated(); }
+  public boolean isHardwareAccelerated() { return canonical.startsWith("c2.venture."); }
   public String[] getSupportedTypes() { return new String[] {type}; }
   public CodecCapabilities getCapabilitiesForType(String mime) {
     if (!type.equalsIgnoreCase(mime)) throw new IllegalArgumentException("codec does not support type");

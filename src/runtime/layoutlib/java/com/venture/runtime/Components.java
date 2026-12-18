@@ -53,7 +53,9 @@ public final class Components {
   public static void resume(Activity activity) { VentureActivities.resume(activity); }
   public static void deliverResult(Activity activity) { VentureActivities.deliverResult(activity); }
 
-  public static void displayPeriodChanged(long period) {}
+  public static void displayPeriodChanged(long period) {
+    Layoutlib.displayPeriodChanged(period);
+  }
 
   public static android.view.Display defaultDisplay() { return Layoutlib.display(); }
 

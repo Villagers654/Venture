@@ -391,6 +391,7 @@ public class HostContext extends ContextStubs {
     return checkPermission(permission, android.os.Process.myPid(), android.os.Process.myUid());
   }
   @Override public int checkCallingPermission(String permission) {
+    if (Binder.getCallingPid() == android.os.Process.myPid()) return PackageManager.PERMISSION_DENIED;
     return checkPermission(permission, Binder.getCallingPid(), Binder.getCallingUid());
   }
   @Override public int checkCallingOrSelfPermission(String permission) {
@@ -401,7 +402,8 @@ public class HostContext extends ContextStubs {
       throw new SecurityException((message != null ? message + ": " : "") + "requires " + permission);
   }
   @Override public void enforceCallingPermission(String permission, String message) {
-    enforcePermission(permission, Binder.getCallingPid(), Binder.getCallingUid(), message);
+    if (checkCallingPermission(permission) != PackageManager.PERMISSION_GRANTED)
+      throw new SecurityException((message != null ? message + ": " : "") + "requires " + permission);
   }
   @Override public void enforceCallingOrSelfPermission(String permission, String message) {
     enforcePermission(permission, Binder.getCallingPid(), Binder.getCallingUid(), message);

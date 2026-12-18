@@ -10,17 +10,24 @@ struct DisplayTiming {
   enum class Source { unknown, remembered, predicted, host };
   std::atomic<std::int64_t> period{default_period};
   Source source = Source::unknown;
+  bool reported = false;
   std::int64_t candidate = 0;
   unsigned stable_frames = 0;
   float rate() const { return float(1e9 / double(period.load())); }
+  // The first measured period is a change if a guest has already used
+  // the fallback to initialize its own presentation clock.
+  float reported_rate() { reported = true; return rate(); }
+  float rate_before_wait() const { return source == Source::unknown && !reported ? 0 : rate(); }
   // A new XR session needs fresh knowledge, but the physical display and
   // Android consumers retain the last known period across session teardown.
   void restart() {
+    reported = false;
     if (source != Source::remembered) source = Source::unknown;
     candidate = 0;
     stable_frames = 0;
   }
   void reset() {
+    reported = false;
     period = default_period;
     source = Source::unknown;
     candidate = 0;

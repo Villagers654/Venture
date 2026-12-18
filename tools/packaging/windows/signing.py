@@ -108,9 +108,10 @@ def main():
     if args.action == "unpack-layout":
         manifest = root / MANIFEST
         listing = json.loads(manifest.read_text(encoding="utf-8"))
+        records = listing["metadata"] if isinstance(listing["files"], list) else listing["files"]
         for name in names:
             data = (root / name).read_bytes()
-            listing["files"][name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            records[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         manifest.write_text(json.dumps(listing, indent=2) + "\n")
 
 

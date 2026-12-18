@@ -45,8 +45,8 @@ public class ContentProviderClient implements AutoCloseable {
   }
   public android.content.res.AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeTypeFilter, Bundle opts,
       CancellationSignal signal) throws java.io.FileNotFoundException {
-    return new android.content.res.AssetFileDescriptor(provider.openFile(uri, "r"), 0,
-        android.content.res.AssetFileDescriptor.UNKNOWN_LENGTH);
+    if (signal != null) signal.throwIfCanceled();
+    return provider.openTypedAssetFile(uri, mimeTypeFilter, opts, signal);
   }
   public ContentProvider getLocalContentProvider() { return provider; }
   public synchronized boolean release() {

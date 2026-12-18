@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -42,6 +43,11 @@ class SharedImageImports {
     allocate_ = reinterpret_cast<PFN_vkAllocateMemory>(resolve("vkAllocateMemory"));
     free_ = reinterpret_cast<PFN_vkFreeMemory>(resolve("vkFreeMemory"));
     bind_ = reinterpret_cast<PFN_vkBindImageMemory>(resolve("vkBindImageMemory"));
+#ifdef _WIN32
+    requirements_ = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(resolve("vkGetImageMemoryRequirements"));
+    win32_properties_ = reinterpret_cast<PFN_vkGetMemoryWin32HandlePropertiesKHR>(
+        resolve("vkGetMemoryWin32HandlePropertiesKHR"));
+#endif
   }
   // The image (UNDEFINED layout on first import), or VK_NULL_HANDLE. Imports
   // of allocations the producer has freed are released here.
@@ -95,6 +101,25 @@ class SharedImageImports {
     dedicated.pNext = &handle;
     VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicated, shared.allocation_size,
                                   shared.memory_type};
+#ifdef _WIN32
+    // A D3D texture doesn't come with Vulkan allocation metadata. Query the
+    // actual importing device, once per shared texture, before binding it.
+    if (handle.handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT ||
+        handle.handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT) {
+      if (!requirements_ || !win32_properties_) return fail(entry, VK_ERROR_EXTENSION_NOT_PRESENT, failure);
+      VkMemoryWin32HandlePropertiesKHR bits{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+      result = win32_properties_(device_, handle.handleType, handle.handle, &bits);
+      if (result != VK_SUCCESS) return fail(entry, result, failure);
+      VkMemoryRequirements requirements{};
+      requirements_(device_, entry.image, &requirements);
+      const auto compatible = requirements.memoryTypeBits & bits.memoryTypeBits;
+      if (!compatible) return fail(entry, VK_ERROR_INVALID_EXTERNAL_HANDLE, failure);
+      const auto host = host_gpu();
+      const auto local = host ? compatible & host->local_memory : 0;
+      allocate.memoryTypeIndex = std::uint32_t(std::countr_zero(local ? local : compatible));
+      allocate.allocationSize = requirements.size;
+    }
+#endif
     result = allocate_(device_, &allocate, nullptr, &entry.memory);
     if (result != VK_SUCCESS) {
 #ifndef _WIN32
@@ -136,6 +161,10 @@ class SharedImageImports {
   PFN_vkAllocateMemory allocate_ = nullptr;
   PFN_vkFreeMemory free_ = nullptr;
   PFN_vkBindImageMemory bind_ = nullptr;
+#ifdef _WIN32
+  PFN_vkGetImageMemoryRequirements requirements_ = nullptr;
+  PFN_vkGetMemoryWin32HandlePropertiesKHR win32_properties_ = nullptr;
+#endif
   std::vector<Entry> entries_;
   std::uint64_t clock_ = 0;
 };

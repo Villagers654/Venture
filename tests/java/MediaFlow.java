@@ -70,6 +70,31 @@ public class MediaFlow {
       unblock.countDown();codec.release();surface.release();texture.release();thread.quitSafely();thread.join(2000);
     }
   }
+  // A GL executor has no Looper. Frame processing can proceed while the
+  // main thread is still drawing a control panel or waiting on this test.
+  private static String callbackWithoutLooper() {
+    CountDownLatch called=new CountDownLatch(1);
+    var failure=new java.util.concurrent.atomic.AtomicReference<String>();
+    var executor=new Thread(()->{
+      var texture=new android.graphics.SurfaceTexture(true);
+      try {
+        var producer=Thread.currentThread();
+        texture.setOnFrameAvailableListener(t->{
+          if(Thread.currentThread()==producer || android.os.Looper.myLooper()==android.os.Looper.getMainLooper())
+            failure.set("texture notification ran on the producer or UI thread");
+          called.countDown();
+        });
+        var notify=texture.getClass().getDeclaredMethod("postFrameAvailable");
+        notify.setAccessible(true);
+        notify.invoke(texture);
+        if(!called.await(3,TimeUnit.SECONDS))failure.set("looper-less texture notification stalled");
+      } catch(Throwable e){failure.set(e.toString());}
+      finally{texture.release();}
+    },"surface-executor-test");
+    executor.start();
+    try{executor.join(5000);}catch(InterruptedException e){Thread.currentThread().interrupt();return "interrupted";}
+    return executor.isAlive() || called.getCount()!=0 && failure.get()==null?"texture executor failed":failure.get();
+  }
   // Publication runs on the decoder worker. A consumer may hold its texture
   // monitor while joining that worker during release; publication must finish.
   private static String callbackMonitor() {
@@ -153,6 +178,7 @@ public class MediaFlow {
     var reader=android.media.ImageReader.newInstance(128,72,format,3);
     HandlerThread events=new HandlerThread("image-reader-test");events.start();
     var images=new java.util.concurrent.LinkedBlockingQueue<Object>();
+    AtomicInteger received=new AtomicInteger();
     try {
       if(reader.getSurface()==null || !reader.getSurface().isValid())return "reader surface";
       reader.setOnImageAvailableListener(r->{
@@ -174,6 +200,14 @@ public class MediaFlow {
               if(planes.length!=1 || planes[0].getPixelStride()!=4 || planes[0].getRowStride()!=128*4){images.add("rgba plane");return;}
               var pixels=planes[0].getBuffer();
               if(pixels.remaining()!=128*72*4){images.add("rgba size");return;}
+              if(received.getAndIncrement()==0) {
+                int p=(16*128+120)*4;
+                int green=pixels.get(p+1)&255,blue=pixels.get(p+2)&255;
+                if(Math.abs(green-215)>4 || Math.abs(blue-241)>4) {
+                  images.add("full-range BT.709 patch G="+green+" B="+blue);
+                  return;
+                }
+              }
               int low=255,high=0;
               for(int n=0;n<pixels.remaining();n+=4){int v=pixels.get(n)&0xff;low=Math.min(low,v);high=Math.max(high,v);}
               images.add(Integer.valueOf(high-low));
@@ -184,7 +218,14 @@ public class MediaFlow {
       },new Handler(events.getLooper()));
       codec=android.media.MediaCodec.createDecoderByType("video/avc");
       var mediaFormat=android.media.MediaFormat.createVideoFormat("video/avc",128,72);
+      mediaFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD,MediaFormat.COLOR_STANDARD_BT709);
+      mediaFormat.setInteger(MediaFormat.KEY_COLOR_RANGE,MediaFormat.COLOR_RANGE_FULL);
+      mediaFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER,MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
       mediaFormat.setByteBuffer("csd-0",java.nio.ByteBuffer.wrap(config));codec.configure(mediaFormat,reader.getSurface(),null,0);codec.start();
+      var output=codec.getOutputFormat();
+      if(output.getInteger(MediaFormat.KEY_COLOR_STANDARD,0)!=MediaFormat.COLOR_STANDARD_BT709 ||
+         output.getInteger(MediaFormat.KEY_COLOR_TRANSFER,0)!=MediaFormat.COLOR_TRANSFER_SDR_VIDEO ||
+         output.getInteger(MediaFormat.KEY_COLOR_RANGE,0)!=MediaFormat.COLOR_RANGE_FULL)return "Surface color "+output;
       var info=new android.media.MediaCodec.BufferInfo();int input=0,frames=0;boolean queuedEos=false,eos=false;
       long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
       int range=0;
@@ -269,7 +310,9 @@ public class MediaFlow {
     try {
       codec=android.media.MediaCodec.createDecoderByType("video/avc");
       var info=codec.getCodecInfo();
-      if(info==null || !info.getName().equals(codec.getName()) || !"c2.android.avc.decoder".equals(info.getName())
+      if(info==null || !info.getName().equals(codec.getName())
+         || info.isHardwareAccelerated()==info.isSoftwareOnly()
+         || !(info.isHardwareAccelerated()?"c2.venture.avc.decoder":"c2.android.avc.decoder").equals(info.getName())
          || info.isEncoder() || info.isAlias() || !codec.getCanonicalName().equals(info.getName()))return "codec info "+info;
       var caps=info.getCapabilitiesForType("video/avc");
       var formats=java.util.Arrays.stream(caps.colorFormats).boxed().toList();
@@ -278,15 +321,18 @@ public class MediaFlow {
       try {
         var aliasInfo=alias.getCodecInfo();
         if(!aliasInfo.getName().equals("OMX.google.h264.decoder") || !aliasInfo.isAlias()
-           || !"c2.android.avc.decoder".equals(alias.getCanonicalName()))return "alias info";
+           || !info.getName().equals(alias.getCanonicalName())
+           || info.isHardwareAccelerated()!=aliasInfo.isHardwareAccelerated())return "alias info";
       } finally {alias.release();}
       var format=android.media.MediaFormat.createVideoFormat("video/avc",128,72);
       format.setInteger("color-format",android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar);
+      format.setInteger(MediaFormat.KEY_COLOR_RANGE,MediaFormat.COLOR_RANGE_FULL);
       format.setByteBuffer("csd-0",java.nio.ByteBuffer.wrap(config));codec.configure(format,null,null,0);
       try{codec.getInputBuffers();return "buffer arrays before start";}catch(IllegalStateException expected){}
       codec.start();
       var output=codec.getOutputFormat();
       if(output.getInteger("color-format")!=19 || output.getInteger("stride")!=128 || output.getInteger("slice-height")!=72)return "planar output format "+output;
+      if(output.getInteger(MediaFormat.KEY_COLOR_RANGE,0)!=MediaFormat.COLOR_RANGE_LIMITED)return "planar output range "+output;
       var inputs=codec.getInputBuffers();var outputs=codec.getOutputBuffers();
       if(inputs.length!=1 || inputs[0]==null || outputs.length!=1 || outputs[0]==null || outputs[0].capacity()<128*72*3/2)return "legacy arrays";
       var buffer=new android.media.MediaCodec.BufferInfo();int input=0,frames=0;boolean queuedEos=false,eos=false;
@@ -307,6 +353,7 @@ public class MediaFlow {
           if(buffer.offset!=0 || buffer.size!=128*72*3/2)return "planar frame size "+buffer.size;
           var bytes=outputs[index];
           if(bytes.position()!=0 || bytes.remaining()!=buffer.size)return "legacy output window";
+          if(frames==1 && Math.abs((bytes.get(16*128+120)&255)-162)>2)return "planar luma range";
           // The legacy array and the Image both carry I420 for this frame.
           var image=codec.getOutputImage(index);if(image==null)return "no output image";
           var planes=image.getPlanes();int offset=0;
@@ -336,8 +383,37 @@ public class MediaFlow {
       var format=extractor.getTrackFormat(0);
       if(!"video/avc".equals(format.getString("mime")) || format.getInteger("width")!=128 || format.getInteger("height")!=72)return "extractor format "+format;
       if(format.getByteBuffer("csd-0")==null)return "extractor csd-0";
+      try (var preview = new android.media.MediaMetadataRetriever()) {
+        preview.setDataSource(file.getFD());
+        if (!"yes".equals(preview.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)) ||
+            !"128".equals(preview.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)) ||
+            !"72".equals(preview.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)) ||
+            !"1000".equals(preview.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)) ||
+            preview.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != null)
+          return "preview metadata";
+        var full = preview.getFrameAtTime();
+        if (full == null || full.getWidth() != 128 || full.getHeight() != 72 || full.getPixel(4, 4) >>> 24 != 255)
+          return "preview bitmap";
+        var thumb = preview.getScaledFrameAtTime(500000, android.media.MediaMetadataRetriever.OPTION_CLOSEST, 64, 64);
+        if (thumb == null || thumb.getWidth() != 64 || thumb.getHeight() != 36)
+          return "preview aspect ratio";
+        if (preview.getFrameAtTime(0) == null) return "preview seek backwards";
+        try {
+          preview.getFrameAtTime(0, 4);
+          return "invalid frame option accepted";
+        } catch (IllegalArgumentException expected) {}
+      }
       extractor.selectTrack(0);
       var heap=java.nio.ByteBuffer.allocate(1<<20);var direct=java.nio.ByteBuffer.allocateDirect(1<<20);
+      var slice=direct.position(9).slice();
+      slice.put(3,(byte)93);
+      int first=extractor.readSampleData(slice,4);
+      if(first<=0 || slice.get(3)!=93 || extractor.readSampleData(heap,0)!=first || !slice.equals(heap))
+        return "direct sample slice";
+      try{extractor.readSampleData(slice.asReadOnlyBuffer(),0);return "writable read-only sample";}
+      catch(java.nio.ReadOnlyBufferException expected){}
+      try{extractor.readSampleData(slice,1<<20);return "oversized sample accepted";}
+      catch(IllegalArgumentException expected){}
       int samples=0;
       do {
         long time=extractor.getSampleTime();
@@ -371,19 +447,101 @@ public class MediaFlow {
         do {if(streamed.readSampleData(heap,0)<=0)return "source extractor sample";streamedSamples++;} while(streamed.advance());
         if(streamedSamples!=12 || reads.get()==0)return "source extractor samples "+streamedSamples+" reads "+reads.get();
       } finally {streamed.release();}
+      // Playback on a callback source must be lazy, even if no size was
+      // provided. Limit the reads so an eager copy fails promptly.
+      var pulls=new AtomicInteger();
+      var unknown=new android.media.MediaDataSource() {
+        @Override public int readAt(long position,byte[] buffer,int offset,int size) throws java.io.IOException {
+          if(pulls.incrementAndGet()>8)throw new java.io.IOException("excessive callback reads");
+          if(position>=bytes.length)return -1;
+          int count=(int)Math.min(size,bytes.length-position);
+          System.arraycopy(bytes,(int)position,buffer,offset,count);
+          return count;
+        }
+        @Override public long getSize(){return -1;}
+        @Override public void close(){}
+      };
+      var callbackPlayer=new MediaPlayer();
+      try {
+        callbackPlayer.setDataSource(unknown);
+        if(pulls.get()!=0)return "eager source copy";
+        callbackPlayer.prepare();
+        if(callbackPlayer.getVideoWidth()!=128 || callbackPlayer.getVideoHeight()!=72 || pulls.get()==0)
+          return "callback player preparation";
+        callbackPlayer.start();
+      } finally {callbackPlayer.release();}
       player.setDataSource(file.getFD(),0,file.getChannel().size());player.prepare();
       var tracks=player.getTrackInfo();
       if(tracks.length!=1 || tracks[0].getTrackType()!=MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO ||
          tracks[0].getFormat()!=null || !"und".equals(tracks[0].getLanguage()))return "track info";
       player.selectTrack(0);
       if(player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO)!=0)return "selected video track";
-      return null;
+      var directory=new java.io.File(fixture).getParentFile();
+      try(var ts=new FileInputStream(new java.io.File(directory,"pattern-clock.ts"))) {
+        var transport=new android.media.MediaExtractor();
+        try {
+          transport.setDataSource(ts.getFD(),0,ts.getChannel().size());
+          transport.selectTrack(1);transport.selectTrack(0);
+          int[] counts=new int[2];
+          do {counts[transport.getSampleTrackIndex()]++;} while(transport.advance());
+          if(counts[0]!=12 || counts[1]!=13)return "transport counts "+counts[0]+"/"+counts[1];
+        } finally {transport.release();}
+      }
+      return resize(new java.io.File(directory,"pattern-switch.h264"));
     } catch(Throwable e){return "video tracks: "+e;}
     finally {extractor.release();player.release();}
+  }
+  // MediaCodec's legacy array grows on the first resize, then uses only
+  // the valid range when the decoded pictures get smaller again.
+  private static String resize(java.io.File fixture) throws Exception {
+    var extractor=new android.media.MediaExtractor();
+    var codec=MediaCodec.createDecoderByType("video/avc");
+    try(var file=new FileInputStream(fixture)) {
+      extractor.setDataSource(file.getFD(),0,file.getChannel().size());
+      extractor.selectTrack(0);
+      var format=extractor.getTrackFormat(0);
+      format.setInteger(MediaFormat.KEY_COLOR_FORMAT,19);
+      codec.configure(format,null,null,0);codec.start();
+      var outputs=codec.getOutputBuffers();
+      var info=new MediaCodec.BufferInfo();
+      int frames=0,formats=0,arrays=0;
+      boolean draining=false;
+      long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+      while(System.nanoTime()<deadline) {
+        int index=draining?-1:codec.dequeueInputBuffer(1000);
+        if(index>=0) {
+          int size=extractor.readSampleData(codec.getInputBuffer(index),0);
+          if(size<0){codec.queueInputBuffer(index,0,0,0,MediaCodec.BUFFER_FLAG_END_OF_STREAM);draining=true;}
+          else{codec.queueInputBuffer(index,0,size,extractor.getSampleTime(),0);extractor.advance();}
+        }
+        index=codec.dequeueOutputBuffer(info,1000);
+        if(index==MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED){arrays++;outputs=codec.getOutputBuffers();continue;}
+        int w=frames>=6 && frames<12?192:128,h=w*9/16;
+        if(index==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+          if(frames!=formats*6 || codec.getOutputFormat().getInteger("width")!=w)return "premature resize at "+frames;
+          ++formats;continue;
+        }
+        if(index<0)continue;
+        boolean eos=(info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0;
+        if(!eos) {
+          var out=codec.getOutputFormat(index);
+          if(out.getInteger("stride")!=w || out.getInteger("slice-height")!=h ||
+             info.size!=w*h*3/2 || outputs[index].remaining()!=info.size)return "wrong resized layout at "+frames;
+          var image=codec.getOutputImage(index);
+          if(image==null || image.getWidth()!=w || image.getHeight()!=h ||
+             image.getPlanes()[0].getRowStride()!=w)return "wrong resized image at "+frames;
+          ++frames;
+        }
+        codec.releaseOutputBuffer(index,false);
+        if(eos)return frames==18 && formats==3 && arrays==1?null:"resize counts "+frames+"/"+formats+"/"+arrays;
+      }
+      return "resize timeout";
+    } finally {codec.release();extractor.release();}
   }
   // Callback arrival includes JVM/codec/worker startup; this only guards hangs.
   private static final int HANG_SECONDS = 120;
   public static String run(String fixture) {
+    String offscreen=callbackWithoutLooper();if(offscreen!=null)return offscreen;
     String callbackFailure=callbackMonitor();if(callbackFailure!=null)return callbackFailure;
     HandlerThread thread = new HandlerThread("media-flow-test"); thread.start();
     CountDownLatch done = new CountDownLatch(1);
@@ -391,6 +549,13 @@ public class MediaFlow {
     new Handler(thread.getLooper()).post(() -> {
       MediaPlayer player = new MediaPlayer();
       try (FileInputStream file = new FileInputStream(fixture)) {
+        var byUri=new android.media.MediaExtractor();
+        try {
+          byUri.setDataSource(null, android.net.Uri.fromFile(new java.io.File(fixture)), null);
+          if(byUri.getTrackCount()!=1)throw new AssertionError("file URI track count");
+        } finally {
+          byUri.release();
+        }
         file.getChannel().position(17);
         player.setDataSource(file.getFD(), 0, file.getChannel().size());
         player.prepare();

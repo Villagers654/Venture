@@ -125,10 +125,17 @@ add_custom_command(TARGET venture-runtime POST_BUILD
     "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/LGPL-2.1.txt"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VENTURE_FFMPEG_ROOT}/venture-ffmpeg.json"
     "$<TARGET_FILE_DIR:venture-runtime>/venture-ffmpeg.json"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VENTURE_FFMPEG_BASE}/archive/ffmpeg-8.1.3.tar.xz"
-    "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/ffmpeg-8.1.3.tar.xz"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VENTURE_FFMPEG_BASE}/archive/${venture_ffmpeg_archive}"
+    "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/${venture_ffmpeg_archive}"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VENTURE_FFMPEG_BASE}/signature/release.asc"
-    "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/ffmpeg-8.1.3.tar.xz.asc" VERBATIM)
+    "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/${venture_ffmpeg_archive}.asc" VERBATIM)
+foreach(notice IN ITEMS dav1d.txt nv-codec-headers.txt libva.txt vaapi.c av1-reconfigure.patch)
+  if(EXISTS "${VENTURE_FFMPEG_ROOT}/share/licenses/${notice}")
+    add_custom_command(TARGET venture-runtime POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VENTURE_FFMPEG_ROOT}/share/licenses/${notice}"
+        "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/${notice}" VERBATIM)
+  endif()
+endforeach()
 target_link_libraries(venture-runtime PRIVATE venture_common OpenXR::openxr_loader)
 target_link_libraries(venture-runtime PRIVATE venture_steam)
 target_link_libraries(venture-runtime PRIVATE venture_ovrplatform)

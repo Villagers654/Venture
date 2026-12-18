@@ -1,6 +1,8 @@
 #include "../mock_openxr_runtime/control.h"
 #include "android/native_window.h"
 #include "gfx/gpu_device.h"
+#include "gfx/shared_texture.h"
+#include "hle/egl/egl.h"
 #include "shared_image_test_support.h"
 #include "hle/openxr/state.h"
 #include "java/jvm.h"
@@ -106,6 +108,32 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
   CHECK(window->width == 4);
   CHECK(window->height == 2);
   CHECK(window->fixed_consumer_extent);
+  // Padded layoutlib rows omit the padding after the last row. Reuse
+  // storage only after every outstanding compositor read has ended.
+  std::vector<std::uint8_t> padded(36, 20);
+  padded[20] = 51;
+  REQUIRE(android::publish_window_rgba(window.get(), padded, 4, 2, false, 1, 20) == 0);
+  auto held = window->frame;
+  REQUIRE(held->rgba.size() == 32);
+  CHECK(held->rgba[16] == 51);
+  for (int i = 0; i < 5; ++i) {
+    padded[20] = std::uint8_t(i);
+    REQUIRE(android::publish_window_rgba(window.get(), padded, 4, 2, true, i, 20) == 0);
+    CHECK(window->frame->rgba[0] == i);
+  }
+  CHECK(held->rgba[16] == 51);
+  CHECK(android::publish_window_rgba(window.get(), padded, 4, 2, false, 0, 21) < 0);
+  auto* previous_storage = window->frame->rgba.data();
+  std::vector<std::uint8_t> owned_pixels(32, 72);
+  auto* original_storage = owned_pixels.data();
+  REQUIRE(android::publish_window_rgba(window.get(), std::move(owned_pixels), 4, 2, 6) == 0);
+  CHECK(window->frame->rgba.data() == original_storage);
+  owned_pixels.assign(32, 73);
+  REQUIRE(android::publish_window_rgba(window.get(), std::move(owned_pixels), 4, 2, 7) == 0);
+  CHECK(owned_pixels.data() == previous_storage);
+  CHECK(window->frame->rgba[0] == 73);
+  CHECK(held->rgba[16] == 51);
+  window->frame.reset();
   std::uint32_t count = 17, index{};
   CHECK(xg::xrEnumerateSwapchainImages(chain, 0, &count, nullptr) == XR_ERROR_VALIDATION_FAILURE);
   CHECK(xg::xrAcquireSwapchainImage(chain, nullptr, &index) == XR_ERROR_VALIDATION_FAILURE);
@@ -227,6 +255,64 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
   } else {
     MESSAGE("Shared-image import not available on this Vulkan device; GPU picture path not exercised");
   }
+  // A GL video processor renders to the XR window on ANGLE's device. Read
+  // the other device's copy, including after reusing the same allocation.
+  const auto& egl = gfx::egl_host_api();
+  auto display = egl.get_display(EGL_DEFAULT_DISPLAY);
+  REQUIRE(egl.initialize(display, nullptr, nullptr));
+  const EGLint attributes[]{EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+  EGLConfig config{};
+  EGLint configs{};
+  REQUIRE(egl.choose_config(display, attributes, &config, 1, &configs));
+  REQUIRE(configs == 1);
+  const EGLint context_attrs[]{EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+  auto context = egl.create_context(display, config, EGL_NO_CONTEXT, context_attrs);
+  REQUIRE(context);
+  auto ws = egl.create_window(display, config, address, nullptr);
+  REQUIRE(ws);
+  REQUIRE(egl.make_current(display, ws, ws, context));
+  const bool gpu_path = shared_images && gfx::gl_imports_shared_images();
+  GLuint texture{};
+  gfx::angle_function<PFNGLGENTEXTURESPROC>("glGenTextures")(1, &texture);
+  gfx::angle_function<PFNGLBINDTEXTUREPROC>("glBindTexture")(GL_TEXTURE_2D, texture);
+  gfx::angle_function<PFNGLPIXELSTOREIPROC>("glPixelStorei")(GL_PACK_ROW_LENGTH, 13);
+  gfx::angle_function<PFNGLREADBUFFERPROC>("glReadBuffer")(GL_NONE);
+  for (int i = 0; i < 7; ++i) {
+    // Simulate a compositor refusing a shared picture and exercise fallback.
+    if (i == 6) window->shared_image_consumer = false;
+    gfx::angle_function<PFNGLCLEARCOLORPROC>("glClearColor")(i / 15.0f, 0.4f, 0.6f, 1.0f);
+    gfx::angle_function<PFNGLCLEARPROC>("glClear")(GL_COLOR_BUFFER_BIT);
+    REQUIRE(egl.presentation_time(display, ws, i * 10000));
+    REQUIRE(egl.swap_buffers(display, ws));
+    REQUIRE(window->frame);
+    CHECK(window->frame->timestamp_ns == i * 10000);
+    CHECK(bool(window->frame->image) == (gpu_path && i != 6));
+    auto get = gfx::angle_function<PFNGLGETINTEGERVPROC>("glGetIntegerv");
+    GLint value{};
+    get(GL_TEXTURE_BINDING_2D, &value);
+    CHECK(value == GLint(texture));
+    get(GL_PACK_ROW_LENGTH, &value);
+    CHECK(value == 13);
+    get(GL_READ_BUFFER, &value);
+    CHECK(value == GL_NONE);
+    CHECK(gfx::angle_function<PFNGLGETERRORPROC>("glGetError")() == GL_NO_ERROR);
+    // The compositor need not sample every produced buffer.
+    if (i == 3) continue;
+    REQUIRE(xg::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
+    REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+    end.displayTime = frame.predictedDisplayTime;
+    REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+    test::XrImageFixture reader(producer_gpu);
+    auto& published = hle::openxr::state().swapchains.at(chain);
+    reader.last_destination = published.host_images.at(published.host_index).image;
+    const std::array<std::uint8_t, 4> expected{std::uint8_t(i * 17), 102, 153, 255};
+    CHECK(reader.read_pixel(3, 1) == expected);
+  }
+  gfx::angle_function<PFNGLDELETETEXTURESPROC>("glDeleteTextures")(1, &texture);
+  REQUIRE(egl.make_current(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+  REQUIRE(egl.destroy_surface(display, ws));
+  REQUIRE(egl.destroy_context(display, context));
   REQUIRE(xg::xrDestroySwapchain(chain) == XR_SUCCESS);
   CHECK_FALSE(env->CallBooleanMethod(static_cast<jobject>(surface), valid));
   REQUIRE_FALSE(env->ExceptionCheck());

@@ -756,10 +756,17 @@ if(WIN32)
 endif()
 
 if(TARGET venture_audio)
-  add_executable(venture_media_tests test_main.cpp runtime/media_test.cpp runtime/android_test_support.cpp runtime/audio_test_support.cpp)
+  add_executable(venture_media_tests test_main.cpp runtime/media_test.cpp runtime/media_sample.cpp
+    runtime/android_test_support.cpp runtime/audio_test_support.cpp)
   target_include_directories(venture_media_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
   target_include_directories(venture_media_tests SYSTEM PRIVATE "${VENTURE_FFMPEG_ROOT}/include")
   target_link_libraries(venture_media_tests PRIVATE venture_audio venture_android doctest::doctest)
+  if(TARGET venture_native_a64_interpose)
+    # AMediaDataSource callbacks execute guest code with Bionic TLS. As in
+    # venture-runtime, host signal handlers (including the sampler) need
+    # the native engine to restore the host thread pointer on entry.
+    target_link_libraries(venture_media_tests PRIVATE venture_native_a64_interpose)
+  endif()
   target_compile_definitions(venture_media_tests PRIVATE VENTURE_MEDIA_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/tone-aac.mp4")
   target_compile_definitions(venture_media_tests PRIVATE VENTURE_VIDEO_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/pattern-h264.mp4")
   target_compile_definitions(venture_media_tests PRIVATE VENTURE_AV_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/pattern-av.mp4")
@@ -768,6 +775,8 @@ if(TARGET venture_audio)
   target_compile_definitions(venture_media_tests PRIVATE VENTURE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media")
   venture_stage_media(venture_media_tests)
   add_test(NAME media_audio COMMAND venture_media_tests)
+  add_test(NAME media_sample COMMAND venture_media_tests "--test-case=media sample*")
+  set_tests_properties(media_sample PROPERTIES TIMEOUT 150)
   add_executable(venture_a32_media_tests runtime/a32_memory_main.cpp runtime/a32_media_test.cpp)
   target_include_directories(venture_a32_media_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
   target_link_libraries(venture_a32_media_tests PRIVATE venture_audio venture_android doctest::doctest)
@@ -811,6 +820,9 @@ if(TARGET venture_java)
   add_executable(venture_media_java_tests test_main.cpp runtime/media_java_test.cpp runtime/android_test_support.cpp)
   target_include_directories(venture_media_java_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
   target_link_libraries(venture_media_java_tests PRIVATE venture_java_framework doctest::doctest)
+  if(TARGET venture_native_a64_interpose)
+    target_link_libraries(venture_media_java_tests PRIVATE venture_native_a64_interpose)
+  endif()
   target_compile_definitions(venture_media_java_tests PRIVATE
     VENTURE_TEST_JAVA_HOME="${VENTURE_JAVA_HOME}" VENTURE_TEST_FRAMEWORK_JAR="${VENTURE_FRAMEWORK_JAR}"
     VENTURE_MEDIA_JAVA_CLASSES="${media_java_classes}" VENTURE_MEDIA_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/tone-aac.mp4")

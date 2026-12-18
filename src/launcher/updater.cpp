@@ -260,12 +260,19 @@ std::vector<std::string> release_files(const fs::path &layout) {
   const auto text = paths::read(layout / "release-files.json", 16 << 20);
   const auto manifest = Json::parse(text, nullptr, false);
   std::vector<std::string> files;
-  if (manifest.is_object() && manifest.contains("files") && manifest["files"].is_array())
-    for (const auto &f : manifest["files"])
-      if (f.is_string()) files.push_back(f.get<std::string>());
+  const auto &entries = field(manifest, "files");
+  if (entries.is_object()) {
+    // Earlier packages mapped each relative path directly to its size and SHA-256.
+    for (auto it = entries.begin(); it != entries.end(); ++it) files.push_back(it.key());
+  } else if (entries.is_array()) {
+    for (const auto &f : entries) {
+      if (!f.is_string()) throw std::runtime_error(i18n::tr("The update is not a Venture release."));
+      files.push_back(f.get<std::string>());
+    }
+  }
   for (const auto &f : files) {
-    const auto path = layout / paths::from_utf8(f);
-    if (f.empty() || !paths::within(layout, path))
+    const auto relative = paths::from_utf8(f);
+    if (f.empty() || relative.has_root_path() || !paths::within(layout, layout / relative))
       throw std::runtime_error(i18n::tr("The update names a file outside Venture's folder."));
   }
   return files;
@@ -319,8 +326,11 @@ std::string process_id() {
 }
 }  // namespace
 
-void swap_folder(const fs::path &staged, const fs::path &root) {
+void swap_folder(const fs::path &staged, const fs::path &root, std::string_view launcher) {
   const auto incoming = release_files(staged);
+  // An executable in the archive is insufficient: only listed files are moved.
+  if (std::ranges::find(incoming, launcher) == incoming.end())
+    throw std::runtime_error(i18n::tr("The update is not a Venture release."));
   std::vector<std::string> outgoing;
   try {
     outgoing = release_files(root);
@@ -346,6 +356,8 @@ void swap_folder(const fs::path &staged, const fs::path &root) {
     names.push_back("release-files.json");
     for (const auto &name : names) {
       const auto from = staged / paths::from_utf8(name), to = root / paths::from_utf8(name);
+      if (!paths::within(root, to))
+        throw std::runtime_error(i18n::tr("The update names a file outside Venture's folder."));
       std::error_code ec;
       fs::create_directories(to.parent_path());
       if (fs::exists(to, ec)) {
@@ -394,7 +406,7 @@ void apply(Method method, const fs::path &file, bool unattended) {
     const auto root = paths::executable().parent_path();
     const auto staged = root / ".update";
     extract_release(file, staged);
-    swap_folder(staged, root);
+    swap_folder(staged, root, kLauncher);
     std::error_code ec;
     fs::remove_all(staged, ec);
     fs::remove(file, ec);

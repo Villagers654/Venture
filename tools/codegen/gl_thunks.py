@@ -41,7 +41,7 @@ eglSurfaceAttrib eglBindTexImage eglReleaseTexImage
 eglCreateSyncKHR eglDestroySyncKHR eglClientWaitSyncKHR eglGetSyncAttribKHR eglWaitSyncKHR
 eglCreateImageKHR eglDestroyImageKHR
 eglCreateSync eglDestroySync eglClientWaitSync eglGetSyncAttrib eglWaitSync
-eglCreateImage eglDestroyImage'''.split()
+eglCreateImage eglDestroyImage eglPresentationTimeANDROID'''.split()
 
 def gl_check(name):
     """The ASTC fallback framebuffer check a command needs (gfx/dispatch.h GlCheck)."""
@@ -137,6 +137,7 @@ def generate(gl_path, egl_path, output, a32_output=None):
             'GLintptr': 'Long', 'GLsizeiptr': 'SSize', 'GLintptrARB': 'Long', 'GLsizeiptrARB': 'SSize',
             'GLint64': 'I64', 'GLint64EXT': 'I64', 'GLuint64': 'U64', 'GLuint64EXT': 'U64',
             'EGLAttrib': 'Long', 'EGLAttribKHR': 'Long', 'EGLTime': 'U64', 'EGLTimeKHR': 'U64', 'EGLTimeNV': 'U64',
+            'EGLnsecsANDROID': 'I64',
             'EGLint': 'I32', 'EGLenum': 'U32', 'EGLBoolean': 'U32',
         }
         def a32_type(e, result=False):

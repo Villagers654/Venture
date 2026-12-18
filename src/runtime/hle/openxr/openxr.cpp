@@ -1240,8 +1240,7 @@ XrResult xrWaitFrame(XrSession handle, const XrFrameWaitInfo *info, XrFrameState
       return XR_ERROR_VALIDATION_FAILURE;
     std::lock_guard sl(session().mutex);
     if (state().reconnect.phase == ResumePhase::waiting) return XR_ERROR_SESSION_NOT_RUNNING;
-    previous_rate = session().display_timing.source == xr::DisplayTiming::Source::unknown
-        ? 0 : session().display_timing.rate();
+    previous_rate = session().display_timing.rate_before_wait();
   }
   auto result = session().wait(info, out);
   if (result == XR_ERROR_SESSION_LOST || result == XR_ERROR_INSTANCE_LOST || result == XR_SESSION_LOSS_PENDING) {

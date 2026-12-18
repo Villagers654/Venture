@@ -107,7 +107,7 @@ XrResult display_refresh_rate(XrSession handle, float *out) {
                                        DisplayTiming::Source::host);
     }
   }
-  *out = session().display_timing.rate();
+  *out = session().display_timing.reported_rate();
   return XR_SUCCESS;
 }
 

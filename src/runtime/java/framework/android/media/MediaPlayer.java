@@ -10,7 +10,7 @@ public class MediaPlayer {
   private long generation;
   private long peer;
   private boolean sourced, prepared, preparing, completionPosted, stopped;
-  private static native long nativeSource(String path, java.io.FileDescriptor fd, long offset, long length);
+  private static native long nativeSource(String path, java.io.FileDescriptor fd, long offset, long length, MediaDataSource callback);
   private static native int nativeControl(long peer, int operation, long value);
   private static native long nativeQuery(long peer, int operation);
   private static native void nativeVolume(long peer, float left, float right);
@@ -202,9 +202,9 @@ public class MediaPlayer {
     }, "Venture-media-prepare");
     worker.setDaemon(true); worker.start();
   }
-  private void source(String path, java.io.FileDescriptor fd, long offset, long length) throws java.io.IOException {
+  private void source(String path, java.io.FileDescriptor fd, long offset, long length, MediaDataSource callback) throws java.io.IOException {
     query(); if (sourced) throw new IllegalStateException("MediaPlayer source already set");
-    try { peer = nativeSource(path, fd, offset, length); }
+    try { peer = nativeSource(path, fd, offset, length, callback); }
     catch (UnsatisfiedLinkError missing) { throw new java.io.IOException("Host audio media backend unavailable", missing); }
     if (peer == 0) throw new java.io.IOException("Unsupported audio media source");
     sourced = true; fresh = false;
@@ -212,7 +212,7 @@ public class MediaPlayer {
     nativeControl(peer, 5, looping ? 1 : 0); nativeVolume(peer, leftVolume, rightVolume);
   }
   public synchronized void setDataSource(String path) throws java.io.IOException {
-    java.util.Objects.requireNonNull(path); source(path, null, 0, Long.MAX_VALUE);
+    java.util.Objects.requireNonNull(path); source(path, null, 0, Long.MAX_VALUE, null);
   }
   public synchronized void setDataSource(java.io.FileDescriptor fd) throws java.io.IOException {
     setDataSource(fd, 0, Long.MAX_VALUE);
@@ -221,7 +221,7 @@ public class MediaPlayer {
     java.util.Objects.requireNonNull(fd);
     if (!fd.valid()) throw new java.io.IOException("Invalid media file descriptor");
     if (offset < 0 || length < 0) throw new IllegalArgumentException("Invalid media region");
-    source(null, fd, offset, length);
+    source(null, fd, offset, length, null);
   }
   public synchronized void setDataSource(String path, java.util.Map<String,String> headers) throws java.io.IOException {
     if (headers != null && !headers.isEmpty()) throw new java.io.IOException("Media network protocols unavailable");
@@ -230,7 +230,11 @@ public class MediaPlayer {
   public synchronized void setDataSource(android.content.Context context, android.net.Uri uri) throws java.io.IOException {
     java.util.Objects.requireNonNull(context); java.util.Objects.requireNonNull(uri);
     if (uri.getScheme() == null || "file".equals(uri.getScheme())) setDataSource(uri.getPath());
-    else throw new java.io.IOException("Media URI provider unavailable");
+    else try (var asset = context.getContentResolver().openAssetFileDescriptor(uri, "r")) {
+      if (asset == null) throw new java.io.FileNotFoundException("Media URI has no descriptor");
+      long length = asset.getLength();
+      setDataSource(asset.getFileDescriptor(), asset.getStartOffset(), length < 0 ? Long.MAX_VALUE : length);
+    }
   }
   public static MediaPlayer create(android.content.Context context, android.net.Uri uri) {
     MediaPlayer player = new MediaPlayer();
@@ -270,7 +274,6 @@ public class MediaPlayer {
   private final int audioSession = sessions.getAndIncrement();
   private AudioAttributes attributes;
   private int streamType = AudioManager.STREAM_MUSIC;
-  private java.io.FileInputStream copiedSource;
   public int getAudioSessionId() { return audioSession; }
   public void setAudioSessionId(int sessionId) { live(); }
   public synchronized void setAudioAttributes(AudioAttributes attributes) {
@@ -281,16 +284,7 @@ public class MediaPlayer {
   // The screen stays on while a VR application runs.
   public void setScreenOnWhilePlaying(boolean screenOn) {}
   public void setWakeMode(android.content.Context context, int mode) {}
-  /** The host decoder reads files: a callback source is copied to a temporary file first. */
   public synchronized void setDataSource(MediaDataSource source) throws java.io.IOException {
-    var stream = MediaDataSourceCopy.open(java.util.Objects.requireNonNull(source));
-    try {
-      setDataSource(stream.getFD());
-    } catch (java.io.IOException | RuntimeException failure) {
-      stream.close();
-      throw failure;
-    }
-    if (copiedSource != null) copiedSource.close();
-    copiedSource = stream;
+    source(null, null, 0, java.util.Objects.requireNonNull(source).getSize(), source);
   }
 }

@@ -10,10 +10,10 @@
 
 // Updating Venture in place from its newest GitHub release on the update
 // channel (stable: full releases only; experimental: pre-releases too): the Windows
-// installer reinstalls over this copy and starts it again, a Windows zip copy swaps
-// in the new release's files and restarts, an AppImage replaces itself, the
+// installer reinstalls over this copy and starts it again, writable folders
+// (Windows ZIP or Linux tarball) swap in the new files and restart, an AppImage replaces itself, the
 // headset APK installs over itself through PackageInstaller. Other
-// packages (deb, rpm, tarball, a build) keep the release page; Flatpak updates
+// packages (deb, rpm, a build) keep the release page; Flatpak updates
 // through Flatpak.
 namespace venture::launcher::update {
 enum class Method { page, installer, appimage, apk, folder };
@@ -68,8 +68,8 @@ bool android_refuses(std::string_view tag, std::string_view current);
 
 // The release's file for `method`; none for the page.
 std::optional<Asset> pick(const Json &release, Method method);
-// The same for a given processor ("x86_64" or "aarch64"), which only the
-// AppImage depends on. Exposed for tests.
+// The same for a given processor ("x86_64" or "aarch64") for Linux tarballs
+// and AppImages. Exposed for tests.
 std::optional<Asset> pick(const Json &release, Method method, std::string_view arch);
 // The release's SHA256SUMS file.
 std::optional<Asset> sums(const Json &release);
@@ -82,7 +82,7 @@ fs::path fetch(const Asset &file, const Asset &sums, const fs::path &folder, std
 // Starts the downloaded update. The launcher quits right after, and the new
 // version starts once it has. `unattended`: the installer runs without its pages,
 // waits for this launcher to quit and starts Venture again (installers from this
-// release on; an older release's installer shows its pages). A zip copy's files are
+// release on; an older release's installer shows its pages). A folder copy's files are
 // swapped here: each running file is renamed aside (Windows lets a running file be
 // renamed, not replaced) and the new one moved in; finish_folder_update removes the
 // old ones at the next start. An APK installs over the running app, which Android
@@ -92,7 +92,7 @@ void apply(Method method, const fs::path &file, bool unattended = true);
 // Swaps the release layout `staged` (a folder holding release-files.json) into
 // `root`, the folder of the running copy; files of the old release that the new
 // one lacks are renamed aside too. Restores every file on failure. Exposed for tests.
-void swap_folder(const fs::path &staged, const fs::path &root);
+void swap_folder(const fs::path &staged, const fs::path &root, std::string_view launcher);
 // At start: removes the files a folder update renamed aside under `root`.
 void finish_folder_update(const fs::path &root);
 }  // namespace venture::launcher::update

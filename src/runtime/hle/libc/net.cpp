@@ -75,6 +75,7 @@ struct PipeState {
   ReadinessSource readiness;
 };
 class PipeFile final : public File {
+  int advise(std::int64_t, std::int64_t, int) override { return -err::espipe; }
  public:
   bool epoll_supported() const override { return true; }
   PipeFile(std::shared_ptr<PipeState> state, bool write)

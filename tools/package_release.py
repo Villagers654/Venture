@@ -502,13 +502,22 @@ def package(build, output, angle, strip, readobj):
     # section 6(d)): each release carries the pinned upstream archive and its
     # signature as assets, instead of an 11 MB copy in every package.
     recipe = json.loads((bin_dir / "venture-ffmpeg.json").read_text())["recipe"]
+    for key, notice in (("dav1d", "dav1d.txt"), ("nv_codec_headers", "nv-codec-headers.txt"),
+                        ("libva", "libva.txt"), ("libva", "vaapi.c"),
+                        ("av1_reconfigure", "av1-reconfigure.patch")):
+        if key in recipe:
+            copy(bin_dir / "LICENSES" / notice, output / "licenses/ffmpeg" / notice)
     (output / "licenses/ffmpeg/SOURCE.txt").write_text(
         f"FFmpeg {recipe['version']}, built with the configuration in venture-ffmpeg.json.\n\n"
-        "Its complete source is the upstream release archive, attached to every Venture release\n"
+        "The upstream source archive is attached to every Venture release\n"
         f"as Venture-source-ffmpeg-{recipe['version']}.tar.xz with FFmpeg's signature (.asc):\n"
         "https://github.com/Villagers654/Venture/releases\n\n"
         f"SHA-256 {recipe['sha256']}\n"
-        f"Upstream: https://ffmpeg.org/releases/ffmpeg-{recipe['version']}.tar.xz\n", encoding="utf-8")
+        f"Upstream: https://ffmpeg.org/releases/ffmpeg-{recipe['version']}.tar.xz\n"
+        + ("Apply av1-reconfigure.patch with patch -p1 in the extracted source tree before building.\n"
+           if "av1_reconfigure" in recipe else "")
+        + ("The Linux build includes the optional VA-API loader in vaapi.c.\n" if "libva" in recipe else ""),
+        encoding="utf-8")
     if windows:
         copy(bin_dir / "java/venture-java.exe", output / "java/venture-java.exe")
     agent = "java/agent/venture-jvmti-agent" + (".dll" if windows else ".so")
@@ -615,7 +624,10 @@ def package(build, output, angle, strip, readobj):
         layoutlib_component(output, windows)
     files = {p.relative_to(output).as_posix(): {"bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
              for p in sorted(output.rglob("*")) if p.is_file()}
-    (output / "release-files.json").write_text(json.dumps({"files": files}, indent=2) + "\n")
+    # Already-shipped ZIP and tarball updaters only move paths in a JSON array.
+    # Keep the integrity records separately for signing and installer verification.
+    manifest = {"files": list(files), "metadata": files}
+    (output / "release-files.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Release layout: {len(files) + 1} files, {sum(v['bytes'] for v in files.values()) / 1048576:.1f} MiB")
 
 

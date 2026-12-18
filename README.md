@@ -82,6 +82,9 @@ It's built on other people's work, and we're grateful for it. Code from these pr
 | [0BSD](LICENSES/0BSD.txt) | [Dynarmic](https://github.com/merryhime/dynarmic), by merryhime (MerryMage) and its contributors |
 | [MIT](LICENSES/MIT.txt) | [musl](https://musl.libc.org/), by Rich Felker et al. |
 | [LGPL-2.1](LICENSES/LGPL-2.1.txt) | [FFmpeg](https://ffmpeg.org/), by the FFmpeg developers |
+| [BSD-2-Clause](LICENSES/dav1d.txt) | [dav1d](https://code.videolan.org/videolan/dav1d), by VideoLAN and the dav1d authors, built into FFmpeg for AV1 software decoding |
+| [MIT](LICENSES/nv-codec-headers.txt) | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers), used by FFmpeg for NVIDIA hardware decoding |
+| [MIT](LICENSES/libva.txt) | [libva](https://github.com/intel/libva) headers for Linux hardware decoding |
 | [Apache-2.0](LICENSES/Apache-2.0.txt) | [layoutlib](https://developer.android.com/studio), from the Android Open Source Project (Android Studio's layout renderer), with the [Android framework](https://source.android.com/) code it is built from |
 | [BSD-3-Clause](LICENSES/BSD-3-Clause.txt) | [Skia](https://skia.org/), by Google and the Skia authors, inside layoutlib's native library (its other components' licenses ship beside it in `layoutlib/licenses`) |
 

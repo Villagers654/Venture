@@ -115,6 +115,26 @@ public final class Bitmap implements android.os.Parcelable {
     return result;
   }
   // ARGB_8888 pixels in Android's memory order: R, G, B, A bytes, premultiplied.
+  public void copyPixelsFromBuffer(java.nio.Buffer src) {
+    if (recycled) throw new IllegalStateException("Bitmap recycled");
+    if (!mutable) throw new IllegalStateException("Bitmap is immutable");
+    int w = getWidth(), h = getHeight();
+    if (!(src instanceof java.nio.ByteBuffer bytes)) throw new RuntimeException("unsupported Buffer subclass");
+    if (bytes.remaining() < (long) w * h * 4) throw new RuntimeException("Buffer not large enough for pixels");
+    int[] row = new int[w];
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        int r = bytes.get() & 255, g = bytes.get() & 255, b = bytes.get() & 255, a = bytes.get() & 255;
+        if (a != 0 && a != 255) {
+          r = Math.min(255, (r * 255 + a / 2) / a);
+          g = Math.min(255, (g * 255 + a / 2) / a);
+          b = Math.min(255, (b * 255 + a / 2) / a);
+        }
+        row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+      }
+      image.setRGB(0, y, w, 1, row, 0, w);
+    }
+  }
   public void copyPixelsToBuffer(java.nio.Buffer dst) {
     if (recycled) throw new IllegalStateException("Bitmap recycled");
     int w = getWidth(), h = getHeight();

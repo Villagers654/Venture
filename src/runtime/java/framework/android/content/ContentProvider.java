@@ -99,6 +99,29 @@ public abstract class ContentProvider {
       android.os.CancellationSignal signal) throws java.io.FileNotFoundException {
     return openFile(uri, mode);
   }
+  public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri uri, String mode)
+      throws java.io.FileNotFoundException {
+    var descriptor = openFile(uri, mode);
+    return descriptor == null ? null : new android.content.res.AssetFileDescriptor(descriptor, 0,
+        android.content.res.AssetFileDescriptor.UNKNOWN_LENGTH);
+  }
+  public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri uri, String mode,
+      android.os.CancellationSignal signal) throws java.io.FileNotFoundException {
+    return openAssetFile(uri, mode);
+  }
+  public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri uri, String filter,
+      android.os.Bundle options) throws java.io.FileNotFoundException {
+    if (!"*/*".equals(filter)) {
+      String type = getType(uri);
+      if (type == null || !ClipDescription.compareMimeTypes(type, filter))
+        throw new java.io.FileNotFoundException("No matching media type");
+    }
+    return openAssetFile(uri, "r");
+  }
+  public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri uri, String filter,
+      android.os.Bundle options, android.os.CancellationSignal signal) throws java.io.FileNotFoundException {
+    return openTypedAssetFile(uri, filter, options);
+  }
   public void onLowMemory() {}
   public void onTrimMemory(int level) {}
   public void onConfigurationChanged(android.content.res.Configuration newConfig) {}

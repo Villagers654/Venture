@@ -32,10 +32,7 @@ public class Surface implements AutoCloseable {
   // AOSP Surface.setFrameRate: a hint to the compositor, validated like
   // Surface::setFrameRate. The XR runtime owns the display rate here.
   public void setFrameRate(float frameRate, int compatibility, int changeFrameRateStrategy) {
-    if (!(frameRate >= 0) || Float.isInfinite(frameRate)
-        || (compatibility != FRAME_RATE_COMPATIBILITY_DEFAULT && compatibility != FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-        || (changeFrameRateStrategy != CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS && changeFrameRateStrategy != CHANGE_FRAME_RATE_ALWAYS))
-      throw new IllegalArgumentException("Invalid argument to Surface.setFrameRate()");
+    com.venture.runtime.SurfaceHints.checkFrameRate(frameRate, compatibility, changeFrameRateStrategy);
     if (!isValid()) throw new IllegalStateException("Surface has been released.");
   }
   public synchronized long ventureNativeWindow() {

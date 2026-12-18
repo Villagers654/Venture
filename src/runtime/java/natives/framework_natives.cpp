@@ -5,6 +5,7 @@
 #include <atomic>
 #include <array>
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -501,6 +502,26 @@ jint JNICALL publish_surface(JNIEnv* env, jclass, jlong address, jint width, jin
   });
 }
 
+// A Surface buffer, unlike Bitmap.getPixels(), carries premultiplied RGBA.
+// Preserve it through ImageReader: straight white at low alpha becomes an
+// opaque white panel over a movie in a premultiplied XR composition layer.
+jint JNICALL publish_surface_buffer(JNIEnv* env, jclass, jlong address, jint width, jint height, jint stride,
+                                    jobject source) {
+  return guarded(env, [&]() -> jint {
+    auto window = android::pin_native_window(static_cast<GuestAddr>(address));
+    if (!window) return -19;
+    const auto row = std::int64_t(width) * 4;
+    if (!source || width <= 0 || height <= 0 || stride < row ||
+        std::int64_t(height - 1) * stride + row > env->GetDirectBufferCapacity(source) ||
+        row * height > INT32_MAX) return -22;
+    auto* src = static_cast<const std::uint8_t*>(env->GetDirectBufferAddress(source));
+    if (!src) return -22;
+    const auto size = std::size_t(height - 1) * stride + row;
+    return android::publish_window_rgba(window.get(), {src, size}, width, height, false,
+                                        std::numeric_limits<std::int64_t>::min(), stride);
+  });
+}
+
 jint JNICALL copy_surface(JNIEnv* env, jclass, jlong address, jint left, jint top, jint right, jint bottom,
                            jint width, jint height, jintArray destination) {
   return guarded(env, [&]() -> jint {
@@ -589,6 +610,8 @@ void register_natives(JNIEnv* env) {
        reinterpret_cast<void*>(copy_surface)},
       {const_cast<char*>("publishSurfacePixels"), const_cast<char*>("(JII[I)I"),
        reinterpret_cast<void*>(publish_surface)},
+      {const_cast<char*>("publishSurfaceBuffer"), const_cast<char*>("(JIIILjava/nio/ByteBuffer;)I"),
+       reinterpret_cast<void*>(publish_surface_buffer)},
       {const_cast<char*>("createPanelSurface"), const_cast<char*>("(II)J"),
        reinterpret_cast<void*>(create_panel_surface)},
       {const_cast<char*>("resizeSurface"), const_cast<char*>("(JII)V"),

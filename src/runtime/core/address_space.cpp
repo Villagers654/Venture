@@ -598,6 +598,15 @@ GuestAddr AddressSpace::library_slot(std::string_view soname, std::uint64_t size
   // second quarter (64 in a 1 TiB arena).
   constexpr std::uint64_t slot_size = 4ull << 30;
   if (a32_policy || size > slot_size || !alignment || alignment > slot_size) return 0;
+  // LemonLoader loads its bootstrap before IL2CPP. Keep Dobby's hooks within
+  // ADRP range (4 GiB) so they use ADRP/ADD/BR. The 16-byte far jump otherwise
+  // puts the high word of its literal over the next IL2CPP entry in BONELAB
+  // (#245). Leave IL2CPP at its usual address and respect occupied mappings.
+  constexpr std::uint64_t bootstrap_gap = 64ull << 20;
+  if (soname == "libBootstrap.so" && size <= bootstrap_gap && alignment <= bootstrap_gap) {
+    const auto il2cpp = library_slot("libil2cpp.so", size, alignment);
+    return il2cpp ? il2cpp - bootstrap_gap : 0;
+  }
   std::uint64_t hash = 0xcbf29ce484222325ull;
   for (const char c : soname) hash = (hash ^ std::uint8_t(c)) * 0x100000001b3ull;
   auto& s = state();

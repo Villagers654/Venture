@@ -90,6 +90,17 @@ public final class Layoutlib {
   public static synchronized void start() {
     if (started) return;
     started = true;
+    // Layoutlib stubs Binder's caller identity to zero. There are no remote
+    // Binder transactions in this process. As on Android outside an IPC,
+    // checkCallingOrSelfPermission must see the hosted app's own identity.
+    var caller = new com.android.tools.layoutlib.create.MethodAdapter() {
+      @Override public int onInvokeI(String method, boolean isStatic, Object receiver) {
+        return method.equals("android.os.Binder#getCallingPid()I")
+            ? android.os.Process.myPid() : android.os.Process.myUid();
+      }
+    };
+    com.android.tools.layoutlib.create.OverrideMethod.setMethodListener("android.os.Binder#getCallingPid()I", caller);
+    com.android.tools.layoutlib.create.OverrideMethod.setMethodListener("android.os.Binder#getCallingUid()I", caller);
     long begin = System.nanoTime();
     String data = path("data");
     // The framework build's own properties (layoutlib's build.prop), then the
@@ -241,6 +252,7 @@ public final class Layoutlib {
   }
 
   /** The panel's display. */
+  private static DisplayInfo panelInfo;
   public static synchronized Display display() {
     if (display == null) {
       DisplayInfo info = new DisplayInfo();
@@ -254,9 +266,18 @@ public final class Layoutlib {
       info.displayCutout = DisplayCutout.NO_CUTOUT;
       info.name = "Venture panel";
       info.state = Display.STATE_ON;
+      panelInfo = info;
       display = new Display(null, Display.DEFAULT_DISPLAY, info, RuntimeEnvironment.resources());
     }
     return display;
+  }
+
+  // Android Media3 reads the cached default Display again on a mode event.
+  // Keep its panel geometry but replace the mode before notifying listeners.
+  public static synchronized void displayPeriodChanged(long period) {
+    if (panelInfo != null)
+      panelInfo.supportedModes = new Display.Mode[] {
+          new Display.Mode(1, PANEL_WIDTH, PANEL_HEIGHT, (float) (1_000_000_000d / period))};
   }
 
   // Virtual displays' DisplayInfo, which their Display objects read.
@@ -319,9 +340,7 @@ public final class Layoutlib {
     android.graphics.Bitmap bitmap = windowBitmaps.get(window);
     if (bitmap == null) return;
     int width = bitmap.getWidth(), height = bitmap.getHeight();
-    int[] pixels = new int[width * height];
-    bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
-    com.venture.runtime.NativeHost.publishSurfacePixels(window, width, height, pixels);
+    Panel.publishBitmap(window, bitmap, width, height);
   }
 
   /** Surface.release of a Surface holding a Venture window (tools/layoutlib/ProcessLayoutlib window-handle). */

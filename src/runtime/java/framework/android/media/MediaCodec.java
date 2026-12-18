@@ -27,7 +27,9 @@ public final class MediaCodec {
   private volatile long callbackGeneration;
   private OnFrameRenderedListener frameListener;
   private android.os.Handler frameHandler;
-  private volatile long outputPts;
+  // One timestamp per simultaneously dequeued Surface picture. ByteBuffer
+  // output uses slot zero.
+  private final long[] outputPts=new long[4];
   private final String mime;
   private String name;
   private CodecImage outputImage;
@@ -45,14 +47,18 @@ public final class MediaCodec {
   private long[] heldOutput;
   private int heldIndex=-1;
   private static native long nativeCreate(String mime);
+  static native boolean nativeHardwareDecoder(String mime);
   private static native int nativeConfigure(long peer, String mime, int width, int height,
-      int rate, int channels, byte[] config, android.view.Surface surface);
+      int rate, int channels, byte[] config, android.view.Surface surface, boolean allowFrameDrop,
+      int frameRateMilli, boolean packetClock, int bitRate, int blockAlign, int codedBits, int speakerMask,
+      boolean extendedYuv, int standard, int transfer, int range);
   private static native long nativeControl(long peer,int operation,long value);
+  private static native void nativeWaitForActivity(long peer);
   private static native ByteBuffer nativeBuffer(long peer,boolean input,int index);
   private static native int nativeImage(long peer,int index,ByteBuffer target);
   private static native int nativeQueue(long peer,int index,int offset,int size,long pts,int flags);
   private static native int nativeOutput(long peer,long timeout,long[] info);
-  private static native int nativeRender(long peer,int index,boolean render,long at);
+  private static native int nativeRender(long peer,int index,boolean render,boolean timed,long at);
   private static native int nativeSurface(long peer,android.view.Surface surface);
   private static native void nativeRelease(long peer);
   private MediaCodec(String mime) throws java.io.IOException {
@@ -67,7 +73,8 @@ public final class MediaCodec {
   public static MediaCodec createByCodecName(String name) throws java.io.IOException {
     String lower = name.toLowerCase(java.util.Locale.ROOT);
     if (lower.contains("encoder")) throw new java.io.IOException("Media encoding unavailable");
-    String mime = lower.contains("avc") || lower.contains("h264") ? "video/avc"
+    String mime = MediaCodecList.typeForName(name);
+    if (mime == null) mime = lower.contains("avc") || lower.contains("h264") ? "video/avc"
         : lower.contains("hevc") || lower.contains("h265") ? "video/hevc"
         : lower.contains("vp9") ? "video/x-vnd.on2.vp9" : lower.contains("vp8") ? "video/x-vnd.on2.vp8"
         : lower.contains("av1") ? "video/av01"
@@ -108,7 +115,18 @@ public final class MediaCodec {
       var buffer=format.getByteBuffer("csd-"+i).duplicate();byte[] data=new byte[buffer.remaining()];buffer.get(data);bytes.writeBytes(data);
     }
     check(nativeConfigure(peer,format.getString(MediaFormat.KEY_MIME),format.getInteger("width",0),
-        format.getInteger("height",0),format.getInteger("sample-rate",0),format.getInteger("channel-count",0),bytes.toByteArray(),surface));
+        format.getInteger("height",0),format.getInteger("sample-rate",0),format.getInteger("channel-count",0),bytes.toByteArray(),surface,
+        format.getInteger(MediaFormat.KEY_ALLOW_FRAME_DROP,1)!=0,
+        Math.round(format.getNumber(MediaFormat.KEY_FRAME_RATE,0).floatValue()*1000),
+        format.getInteger("vendor.venture.packet-clock",0)!=0,
+        format.getNumber(MediaFormat.KEY_BIT_RATE,0).intValue(),
+        format.getInteger("vendor.venture.block-align",0),
+        format.getInteger("vendor.venture.coded-bits",0),
+        format.getInteger("vendor.venture.speaker-mask",0),
+        format.getInteger("vendor.venture.extended-yuv",0)!=0,
+        format.getInteger(MediaFormat.KEY_COLOR_STANDARD,0),
+        format.getInteger(MediaFormat.KEY_COLOR_TRANSFER,0),
+        format.getInteger(MediaFormat.KEY_COLOR_RANGE,0)));
     this.format=format;
     int color=format.getInteger(MediaFormat.KEY_COLOR_FORMAT,0);
     planarFormat=surface==null && mime.startsWith("video/") && (color==MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
@@ -166,17 +184,22 @@ public final class MediaCodec {
         if(input>=0){final int index=(int)input;handler.post(()->{if(generation==callbackGeneration)cb.onInputBufferAvailable(this,index);});}
         else if(input<-1){fail(cb,handler,(int)input);continue;}
         int output=nativeOutput(id,0,values);
-        if(output==INFO_OUTPUT_FORMAT_CHANGED){handler.post(()->{MediaFormat f;try{f=getOutputFormat();}catch(IllegalStateException e){return;}if(generation==callbackGeneration)cb.onOutputFormatChanged(this,f);});}
+        if(output==INFO_OUTPUT_FORMAT_CHANGED){
+          // Snapshot now. By the time the handler runs we may already
+          // have dequeued pictures of a different size.
+          MediaFormat f=getOutputFormat();
+          handler.post(()->{if(generation==callbackGeneration)cb.onOutputFormatChanged(this,f);});
+        }
         else if(output>=0){
           if(values[1]>0 && planarFormat!=0)values[1]=planarSize();
-          var info=new BufferInfo();info.set((int)values[0],(int)values[1],values[2],(int)values[3]);outputPts=values[2];
+          var info=new BufferInfo();info.set((int)values[0],(int)values[1],values[2],(int)values[3]);outputPts[output]=values[2];
           final int index=output;handler.post(()->{if(generation==callbackGeneration)cb.onOutputBufferAvailable(this,index,info);});
         }else if(output<-3)fail(cb,handler,output);
         else if(input<0 && output==INFO_TRY_AGAIN_LATER)idlePeer=id;
       }
       // Wait for either buffer without claiming one or holding the monitor
       // Media3 needs to flush/restart. A release joins this thread first.
-      if(idlePeer!=0)nativeControl(idlePeer,7,2000);
+      if(idlePeer!=0)nativeWaitForActivity(idlePeer);
     }
   }
   private void fail(Callback cb,android.os.Handler handler,int code){
@@ -211,10 +234,11 @@ public final class MediaCodec {
         target.limit((int)Math.min(target.capacity(),values[0]+values[1])).position((int)Math.min(values[0],target.limit()));
       }
     }
-    info.set((int)values[0],(int)values[1],values[2],(int)values[3]);outputPts=values[2];return index;
+    info.set((int)values[0],(int)values[1],values[2],(int)values[3]);outputPts[index]=values[2];return index;
   }
   private int planarSize(){
-    int width=(int)nativeControl(peer,4,0),height=(int)nativeControl(peer,5,0);
+    long sizeBits=nativeControl(peer,4,-1);
+    int width=(int)(sizeBits>>>32),height=(int)sizeBits;
     return width<=0 || height<=0?0:width*height+2*((width+1)/2)*((height+1)/2);
   }
   // The output buffer's bytes in the configured layout: the host NV12 or audio data, or I420.
@@ -231,13 +255,14 @@ public final class MediaCodec {
   public Image getInputImage(int index){live();return null;}
   public synchronized Image getOutputImage(int index){
     live();if(!mime.startsWith("video/"))return null;
-    int width=(int)nativeControl(peer,4,0),height=(int)nativeControl(peer,5,0);
+    long sizeBits=nativeControl(peer,4,index);
+    int width=(int)(sizeBits>>>32),height=(int)sizeBits;
     if(width<=0 || height<=0)return null;
     int size=width*height+2*((width+1)/2)*((height+1)/2);
     dropImage();
     if(imageBuffer==null || imageBuffer.capacity()!=size)imageBuffer=ByteBuffer.allocateDirect(size);
     if(nativeImage(peer,index,imageBuffer)!=0)return null;
-    return outputImage=new CodecImage(imageBuffer,width,height,outputPts*1000);
+    return outputImage=new CodecImage(imageBuffer,width,height,outputPts[index]*1000);
   }
   private void dropImage(){if(outputImage!=null)outputImage.close();outputImage=null;}
   // One output frame as YUV_420_888 (the AImageReader layout): a full Y plane, then quarter-size
@@ -287,7 +312,7 @@ public final class MediaCodec {
   public synchronized ByteBuffer[] getOutputBuffers(){
     legacyArrays();
     // Surface output has no CPU buffers (AOSP returns null entries).
-    if(legacyOutputs==null)legacyOutputs=new ByteBuffer[]{null};
+    if(legacyOutputs==null)legacyOutputs=new ByteBuffer[isSurfaceOutput()?outputPts.length:1];
     if(legacyOutputs[0]==null && !isSurfaceOutput()) {
       int size=!mime.startsWith("video/")?65536:planarFormat!=0?planarSize():nv12Size();
       if(size>0)legacyOutputs[0]=ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder());
@@ -296,16 +321,18 @@ public final class MediaCodec {
   }
   private boolean isSurfaceOutput(){return nativeControl(peer,6,0)==MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface;}
   private int nv12Size(){
-    int width=(int)nativeControl(peer,4,0),height=(int)nativeControl(peer,5,0);
+    long sizeBits=nativeControl(peer,4,-1);
+    int width=(int)(sizeBits>>>32),height=(int)sizeBits;
     return width<=0 || height<=0?0:((width+1)&~1)*((height+1)&~1)*3/2;
   }
   public synchronized void queueInputBuffer(int index,int offset,int size,long pts,int flags){live();if(offset<0 || size<0)throw new IllegalArgumentException();check(nativeQueue(peer,index,offset,size,pts,flags));}
-  public synchronized void releaseOutputBuffer(int index,boolean render){live();dropImage();check(nativeRender(peer,index,render,0));if(render)frameRendered();}
-  public synchronized void releaseOutputBuffer(int index,long renderTimestampNs){live();dropImage();check(nativeRender(peer,index,true,renderTimestampNs));frameRendered();}
-  private void frameRendered(){
+  public synchronized void releaseOutputBuffer(int index,boolean render){live();dropImage();long pts=timestamp(index);check(nativeRender(peer,index,render,false,0));if(render)frameRendered(pts);}
+  public synchronized void releaseOutputBuffer(int index,long renderTimestampNs){live();dropImage();long pts=timestamp(index);check(nativeRender(peer,index,true,true,renderTimestampNs));frameRendered(pts);}
+  private long timestamp(int index){return index>=0 && index<outputPts.length?outputPts[index]:0;}
+  private void frameRendered(long pts){
     var listener=frameListener;var handler=frameHandler;
     if(listener==null)return;
-    long pts=outputPts,now=System.nanoTime();
+    long now=System.nanoTime();
     handler.post(()->listener.onFrameRendered(this,pts,now));
   }
   public synchronized void setOnFrameRenderedListener(OnFrameRenderedListener listener,android.os.Handler handler){
@@ -330,18 +357,27 @@ public final class MediaCodec {
     throw new CryptoException(CryptoException.ERROR_UNSUPPORTED_OPERATION,"Protected content decoding unavailable");
   }
   public synchronized void setOutputSurface(android.view.Surface surface){live();check(nativeSurface(peer,java.util.Objects.requireNonNull(surface)));}
-  public synchronized MediaFormat getOutputFormat(){live();if(format==null)throw new IllegalStateException();
+  public MediaFormat getOutputFormat(){return getOutputFormat(-1);}
+  public synchronized MediaFormat getOutputFormat(int index){live();if(format==null)throw new IllegalStateException();
     if(mime.startsWith("video/")) {
-      int width=(int)nativeControl(peer,4,0),height=(int)nativeControl(peer,5,0);
+      long sizeBits=nativeControl(peer,4,index);
+      int width=(int)(sizeBits>>>32),height=(int)sizeBits;
       var output=MediaFormat.createVideoFormat("video/raw",width,height);
       if(planarFormat!=0){output.setInteger("color-format",planarFormat);output.setInteger("stride",width);output.setInteger("slice-height",height);}
       else{output.setInteger("color-format",(int)nativeControl(peer,6,0));output.setInteger("stride",(width+1)&~1);output.setInteger("slice-height",(height+1)&~1);}
+      int standard=format.getInteger(MediaFormat.KEY_COLOR_STANDARD,0);
+      int transfer=format.getInteger(MediaFormat.KEY_COLOR_TRANSFER,0);
+      int range=format.getInteger(MediaFormat.KEY_COLOR_RANGE,0);
+      if(standard!=0)output.setInteger(MediaFormat.KEY_COLOR_STANDARD,standard);
+      if(transfer!=0)output.setInteger(MediaFormat.KEY_COLOR_TRANSFER,transfer);
+      if(range!=0)output.setInteger(MediaFormat.KEY_COLOR_RANGE,
+          output.getInteger(MediaFormat.KEY_COLOR_FORMAT)==MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+              ? range : MediaFormat.COLOR_RANGE_LIMITED);
       output.setInteger("crop-left",0);output.setInteger("crop-top",0);output.setInteger("crop-right",width-1);output.setInteger("crop-bottom",height-1);return output;
     }
     // Surround input decodes to stereo PCM: the host decoder folds it down.
     var output=MediaFormat.createAudioFormat("audio/raw",format.getInteger("sample-rate"),Math.min(format.getInteger("channel-count"),2));output.setInteger("pcm-encoding",2);return output;
   }
-  public MediaFormat getOutputFormat(int index){return getOutputFormat();}
   public MediaFormat getInputFormat(){live();return format;}
   public void setVideoScalingMode(int mode){live();if(mode!=1 && mode!=2)throw new IllegalArgumentException();}
   // Encoder input: AOSP throws IllegalStateException unless configured with CONFIGURE_FLAG_ENCODE,

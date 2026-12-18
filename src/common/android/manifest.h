@@ -43,7 +43,8 @@ bool launches_2d(const Manifest &m);
 // Whether the app's code draws Android views, so even an immersive app needs
 // AOSP's View stack (layoutlib, docs/design/layoutlib.md): it bundles Jetpack
 // Compose UI, or classes in its own package (the manifest package's first two
-// segments) extend android.view.View or an android.widget class, as 4XVR's
+// segments) or a Presentation subclass's package extend android.view.View
+// or an android.widget class, as 4XVR's
 // menus extend LinearLayout and render into VR textures. Engine games define
 // their views in the engine's packages, if at all.
 bool uses_android_views(const fs::path &apk, std::string_view package);

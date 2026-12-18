@@ -395,7 +395,7 @@ def main() -> None:
     parser.add_argument("--ndk", action="store_true", help="also provision the pinned Android NDK")
     parser.add_argument("--platform-sdk", action="store_true", help="provision pinned Platform ABI generator inputs")
     parser.add_argument("--angle", action="store_true", help="install the pinned ANGLE build (venture-angle release)")
-    parser.add_argument("--ffmpeg", action="store_true", help="explicitly rebuild pinned shared LGPL audio-only FFmpeg")
+    parser.add_argument("--ffmpeg", action="store_true", help="explicitly rebuild pinned shared LGPL FFmpeg")
     parser.add_argument("--jdk", action="store_true", help="provision pinned JDK 21, dex2jar and ASM (Windows/Linux x64 and arm64)")
     parser.add_argument("--linux-arm64", action="store_true",
                         help="provision the Linux arm64 cross sysroot and target JDK (tools/linux_arm64/sysroot.py)")

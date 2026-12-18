@@ -98,6 +98,31 @@ TEST_CASE("guest completed file writes are visible before close and completion m
   CHECK(call("unlink", {h2g(marker.c_str())}) == 0);
 }
 
+TEST_CASE("posix_fadvise accepts read-only cache hints and returns errors directly") {
+  Thread thread;
+  const auto path = process_config().guest_data_dir() + "/font-cache";
+  const auto fd = call("open", {h2g(path.c_str()), 0100, 0600});
+  REQUIRE(fd >= 0);
+  const auto reader = std::uint64_t(fd);
+  int pipes[2];
+  REQUIRE(call("pipe2", {h2g(pipes), 0}) == 0);
+  // SKYBOX's subtitle renderer advises a read-only font cache (issue 198).
+  *thread.thread.errno_location() = err::enoent;
+  for (const auto* name : {"posix_fadvise", "posix_fadvise64"}) {
+    for (unsigned advice = 0; advice <= 5; ++advice)
+      CHECK(call(name, {reader, 0, 0, advice}) == 0);
+    CHECK(call(name, {reader, 0, 1ULL << 33, 3}) == 0);
+    CHECK(call(name, {reader, 0, UINT64_MAX, 0}) == err::einval);
+    CHECK(call(name, {reader, 0, 0, 6}) == err::einval);
+    CHECK(call(name, {UINT64_MAX, 0, 0, 0}) == err::ebadf);
+    CHECK(call(name, {std::uint64_t(pipes[0]), 0, 0, 0}) == err::espipe);
+    CHECK(*thread.thread.errno_location() == err::enoent);
+  }
+  for (int pipe_fd : pipes) CHECK(call("close", {std::uint64_t(pipe_fd)}) == 0);
+  CHECK(call("close", {reader}) == 0);
+  CHECK(call("unlink", {h2g(path.c_str())}) == 0);
+}
+
 TEST_CASE("positioned file IO preserves guest and exported descriptor offsets") {
   Thread thread;
   const auto path = process_config().guest_data_dir() + "/positioned-io.bin";

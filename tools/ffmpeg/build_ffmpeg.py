@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fetch, authenticate and build the approved LGPL media dependency."""
 from pathlib import Path
+import difflib
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import argparse
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools import bootstrap
+from tools.ffmpeg import dav1d, vaapi
 
 LOCK_FILE = Path(__file__).with_name('ffmpeg.lock.json')
 LOCK_HASH = hashlib.sha256(LOCK_FILE.read_bytes()).hexdigest()
@@ -25,15 +27,26 @@ LOCK = json.loads(LOCK_FILE.read_text())
 HOST_TARGET = 'win32-x64' if os.name == 'nt' else (
     'linux-arm64' if bootstrap.ARM64_LINUX else sys.platform + '-x64')
 TARGET = HOST_TARGET
-COMPONENTS = {'CONFIG_AAC_DECODER', 'CONFIG_H264_DECODER', 'CONFIG_HEVC_DECODER',
-              'CONFIG_VP8_DECODER', 'CONFIG_VP9_DECODER', 'CONFIG_MOV_DEMUXER',
-              'CONFIG_MATROSKA_DEMUXER', 'CONFIG_VP9_PARSER', 'CONFIG_VP9_SUPERFRAME_SPLIT_BSF',
-              'CONFIG_MP3_DEMUXER', 'CONFIG_MP3FLOAT_DECODER', 'CONFIG_MPEGAUDIO_PARSER',
-              'CONFIG_H264_VULKAN_HWACCEL', 'CONFIG_HEVC_VULKAN_HWACCEL', 'CONFIG_VP9_VULKAN_HWACCEL',
-              'CONFIG_AV1_DECODER', 'CONFIG_AV1_PARSER', 'CONFIG_AV1_VULKAN_HWACCEL',
-              'CONFIG_OPUS_DECODER', 'CONFIG_OPUS_PARSER', 'CONFIG_AC3_DECODER', 'CONFIG_EAC3_DECODER',
-              'CONFIG_AC3_PARSER', 'CONFIG_FLAC_DECODER', 'CONFIG_FLAC_PARSER', 'CONFIG_FLAC_DEMUXER'}
-WINDOWS_COMPONENTS = {'CONFIG_'+codec+'_'+entry+'_HWACCEL' for codec in ('H264','HEVC','VP9','AV1')
+# Independent of the configure flags. Include the dependencies selected by
+# FFmpeg, and continue to reject every protocol, muxer, encoder and filter.
+APPROVED = {
+    'DEMUXER': 'MOV MATROSKA MPEGTS MPEGPS AVI ASF OGG FLV IVF MP3 FLAC AAC AC3 EAC3 DTS DTSHD TRUEHD '
+               'H264 HEVC AV1 OBU MPEGVIDEO DV',
+    'DECODER': 'AAC AAC_LATM MP1FLOAT MP2FLOAT MP3FLOAT OPUS VORBIS AC3 EAC3 FLAC ALAC DCA TRUEHD WMAV1 WMAV2 '
+               'WMV1 WMV2 MSMPEG4V3 FLV VP6 VP6F PRORES DNXHD DVVIDEO FFV1 HUFFYUV '
+               'H264 HEVC VP8 VP9 AV1 LIBDAV1D MPEG1VIDEO MPEG2VIDEO MPEG4 H263 MJPEG VC1 WMV3 THEORA VP3',
+    'PARSER': 'MPEGAUDIO AAC AAC_LATM OPUS VORBIS AC3 FLAC DCA MLP AV1 H264 HEVC VP8 VP9 MPEGVIDEO '
+              'MPEG4VIDEO H263 MJPEG VC1',
+    'BSF': 'VP9_SUPERFRAME_SPLIT AV1_FRAME_MERGE',
+    'HWACCEL': 'H264_VULKAN HEVC_VULKAN VP9_VULKAN AV1_VULKAN '
+               'H264_NVDEC HEVC_NVDEC AV1_NVDEC VP9_NVDEC VP8_NVDEC MPEG1_NVDEC MPEG2_NVDEC '
+               'MPEG4_NVDEC MJPEG_NVDEC VC1_NVDEC WMV3_NVDEC',
+}
+COMPONENTS = {f'CONFIG_{name}_{kind}' for kind, names in APPROVED.items() for name in names.split()}
+LINUX_COMPONENTS = {'CONFIG_' + codec + '_VAAPI_HWACCEL'
+                    for codec in ('H264','HEVC','VP9','VP8','AV1','MPEG2','MPEG4','H263','MJPEG','VC1','WMV3')}
+WINDOWS_COMPONENTS = {'CONFIG_'+codec+'_'+entry+'_HWACCEL'
+                      for codec in ('H264','HEVC','VP9','AV1','MPEG2','VC1','WMV3')
                       for entry in ('D3D11VA','D3D11VA2')}
 
 
@@ -42,7 +55,7 @@ def configure_target(target):
     global TARGET, BASE, COMPONENTS, WINDOWS_TARGET
     TARGET = target
     WINDOWS_TARGET = target == 'win32-x64'
-    COMPONENTS = BASE_COMPONENTS | (WINDOWS_COMPONENTS if WINDOWS_TARGET else set())
+    COMPONENTS = BASE_COMPONENTS | (WINDOWS_COMPONENTS if WINDOWS_TARGET else LINUX_COMPONENTS)
     BASE = bootstrap.TOOLCHAINS / ('ffmpeg-' + target + '-' + LOCK_HASH)
 
 
@@ -72,15 +85,28 @@ def validate_cache(base):
         manifest['recipe']['signature_fingerprint'] != LOCK['fingerprint'] or
         manifest['recipe']['sha256'] != LOCK['sha256'] or
         manifest['recipe']['version'] != LOCK['version'] or
+        manifest['recipe'].get('dav1d') != LOCK['dav1d'] or
+        manifest['recipe'].get('nv_codec_headers') != LOCK['nv_codec_headers'] or
         manifest['recipe']['flags'][:len(LOCK['flags'])] != LOCK['flags'] or
         (WINDOWS_TARGET and manifest['recipe']['flags'][len(LOCK['flags'])+1:len(LOCK['flags'])+1+len(LOCK['windows_flags'])] != LOCK['windows_flags']) or
-        manifest['source_patches'] != [] or
+        (not WINDOWS_TARGET and (manifest['recipe'].get('libva') != LOCK['libva'] or
+                                 manifest['recipe']['flags'][-len(LOCK['linux_flags']):] != LOCK['linux_flags'])) or
+        manifest['recipe'].get('av1_reconfigure') != LOCK['av1_reconfigure'] or
+        manifest['source_patches'] != ['av1-reconfigure.patch'] or
         set(manifest['components']) != COMPONENTS):
         raise RuntimeError('FFmpeg cache recipe does not match the pinned lock')
     expected = dict(manifest['artifacts'])
     if set(expected) != library_names() or not manifest['headers']:
         raise RuntimeError('Incomplete FFmpeg cache manifest')
+    if not WINDOWS_TARGET:
+        expected['share/licenses/libva.txt'] = LOCK['libva']['license_sha256']
+        expected['share/licenses/vaapi.c'] = LOCK['libva']['loader_sha256']
     expected.update(manifest['headers'])
+    for name, digest in LOCK['nv_codec_headers']['headers_sha256'].items():
+        expected['include/ffnvcodec/' + name] = digest
+    expected['share/licenses/dav1d.txt'] = LOCK['dav1d']['license_sha256']
+    expected['share/licenses/av1-reconfigure.patch'] = LOCK['av1_reconfigure']['patch_sha256']
+    expected['share/licenses/nv-codec-headers.txt'] = LOCK['nv_codec_headers']['license_sha256']
     for name, digest in expected.items():
         path = install / name
         if not path.resolve().is_relative_to(install.resolve()) or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
@@ -189,6 +215,41 @@ def git_bash():
     raise RuntimeError('FFmpeg needs Git for Windows bash')
 
 
+def av1_reconfigure(source, build):
+    """Overlay one translation unit. Keep the authenticated source tree pristine.
+
+    FFmpeg 8.1.4 keeps an undersized AV1 hardware session across a sequence
+    change. See FFmpeg 51538457af0 and PR 24980. Retire this overlay when the
+    pinned release renegotiates for both format and size changes.
+    """
+    original = (source / 'libavcodec/av1dec.c').read_text(encoding='utf-8')
+    addition = Path(__file__).with_name('av1_reconfigure.inc').read_text(encoding='utf-8')
+    header = '        case AV1_OBU_SEQUENCE_HEADER:\n'
+    modified = original.replace(header, header + addition)
+    patch = ''.join(difflib.unified_diff(original.splitlines(True), modified.splitlines(True),
+                                         'a/libavcodec/av1dec.c', 'b/libavcodec/av1dec.c'))
+    pin = LOCK['av1_reconfigure']
+    if (hashlib.sha256(modified.encode()).hexdigest() != pin['source_sha256'] or
+            hashlib.sha256(patch.encode()).hexdigest() != pin['patch_sha256']):
+        raise RuntimeError('Unexpected AV1 source or patch')
+    overlay = build / 'libavcodec/av1dec.c'
+    overlay.parent.mkdir(exist_ok=True)
+    if not overlay.exists() or overlay.read_bytes() != modified.encode():
+        overlay.write_bytes(modified.encode())
+    return patch.encode()
+
+
+def verify_av1_object(build):
+    # The compiler writes a dependency file for every object in this
+    # recipe. If VPATH picked the upstream source, the binary still links
+    # but can submit a larger AV1 picture to the old hardware surface.
+    deps = build / 'libavcodec/av1dec.d'
+    inputs = deps.read_text(encoding='utf-8').replace('\\\n', ' ').split()
+    units = [(build / name).resolve() for name in inputs if Path(name).name == 'av1dec.c']
+    if units != [(build / 'libavcodec/av1dec.c').resolve()]:
+        raise RuntimeError('FFmpeg did not compile the AV1 reconfiguration patch')
+
+
 def build_dependency():
     BASE.mkdir(parents=True, exist_ok=True)
     # Use the existing downloader inside the shared toolchain cache.
@@ -282,10 +343,18 @@ def build_dependency():
         if sysroot_link.resolve() != sysroot.resolve():
             raise RuntimeError('FFmpeg sysroot junction differs from the pinned sysroot')
         target_flags = '--target=aarch64-linux-gnu --sysroot=../sysroot'
-        flags += ['--target-os=linux', '--arch=aarch64', '--enable-cross-compile', '--pkg-config=false',
+        flags += ['--target-os=linux', '--arch=aarch64', '--enable-cross-compile',
                   '--extra-cflags='+target_flags, '--extra-ldflags='+target_flags+' -fuse-ld=lld']
     if os.name == 'nt':
         if WINDOWS_TARGET:
+            # Keep FFmpeg's runtime-dispatched SIMD for software decode and
+            # pixel conversion. NASM is a build tool only.
+            nasm = BASE / 'nasm'
+            spec = LOCK['windows_nasm']
+            if not nasm.exists():
+                bootstrap.download('nasm', spec, nasm)
+            if hashlib.sha256((nasm / 'nasm.exe').read_bytes()).hexdigest() != spec['exe_sha256']:
+                raise RuntimeError('Pinned NASM executable changed')
             flags += LOCK['windows_flags']
         tools = ROOT / '.deps/llvm-mingw/bin'
         compiler_link = BASE / 'llvm-mingw'
@@ -308,14 +377,48 @@ def build_dependency():
         buffer = ctypes.create_unicode_buffer(32768)
         if not ctypes.windll.kernel32.GetShortPathNameW(str(shell/'sh.exe'), buffer, len(buffer)):
             raise RuntimeError('Cannot resolve the configure shell for GNU Make')
-        make_flags = ['SHELL='+buffer.value.replace('\\', '/')]
+        # The codec object list exceeds the Windows shell's 8191 character
+        # limit, including on Linux cross builds. Make can write the linker
+        # arguments directly instead of using a long shell echo. Only write
+        # when LINK is called (not when Make exports its variables).
+        make_flags = ['SHELL='+buffer.value.replace('\\', '/'), 'RESPONSE_FILES=no',
+                      'LINK=$(if $(1),$(file >$@.objs,$(1))$(LD) @$@.objs)']
+        if WINDOWS_TARGET:
+            # The DLL export command takes the same list.
+            make_flags += ['SLIB_CREATE_DEF_CMD=$$(file >$$@.exports.sh,'
+                           'EXTERN_PREFIX="$(EXTERN_PREFIX)" AR="$(AR_CMD)" NM="$(NM_CMD)" '
+                           'sh $(SRC_PATH)/compat/windows/makedef $(SUBDIR)lib$(NAME).ver '
+                           '$(OBJS) > $$(@:$(SLIBSUF)=.def))sh $$@.exports.sh']
         make = str(tools/'mingw32-make.exe')
     else:
         flags += ['--cc=clang', '--cxx=clang++', '--host-cc=clang']
         make = 'make'
         bash = 'bash'
-    recipe = dict(version=LOCK['version'], sha256=LOCK['sha256'], flags=flags,
-                  signature_fingerprint=LOCK['fingerprint'])
+    flags += ['--pkg-config=' + dav1d.build(BASE, LOCK, env, TARGET != HOST_TARGET)]
+    # The headers supply the dynamic driver loader. No CUDA SDK or driver is
+    # needed to build or start Venture, including on non-NVIDIA hosts.
+    nv_headers = BASE / 'nv-codec-headers'
+    if not nv_headers.exists():
+        bootstrap.download('nv-codec-headers', LOCK['nv_codec_headers'], nv_headers)
+    # libavcodec and Venture both load driver entry points dynamically.
+    # Publish the same verified ABI declarations for both builds.
+    nv_include = nv_headers / 'include/ffnvcodec'
+    for name, digest in LOCK['nv_codec_headers']['headers_sha256'].items():
+        if hashlib.sha256((nv_include / name).read_bytes()).hexdigest() != digest:
+            raise RuntimeError('Pinned nv-codec-headers file changed: ' + name)
+    pc_dir = nv_headers / 'lib/pkgconfig'
+    pc_dir.mkdir(parents=True, exist_ok=True)
+    pc = (nv_headers / 'ffnvcodec.pc.in').read_text()
+    (pc_dir / 'ffnvcodec.pc').write_text(pc.replace('@@PREFIX@@', '${pcfiledir}/../..'))
+    env['PKG_CONFIG_LIBDIR'] += os.pathsep + pc_dir.as_posix()
+    if not WINDOWS_TARGET:
+        vaapi.build(BASE, LOCK['libva'], env, target_flags.split() if TARGET != HOST_TARGET else [])
+        flags += LOCK['linux_flags']
+    recipe = dict(version=LOCK['version'], sha256=LOCK['sha256'], flags=flags, dav1d=LOCK['dav1d'],
+                  av1_reconfigure=LOCK['av1_reconfigure'],
+                  nv_codec_headers=LOCK['nv_codec_headers'], signature_fingerprint=LOCK['fingerprint'])
+    if not WINDOWS_TARGET:
+        recipe['libva'] = LOCK['libva']
     marker = build / 'venture-build-recipe.json'
     if marker.exists() and json.loads(marker.read_text())!=recipe:
         raise RuntimeError('FFmpeg recipe changed; use a fresh owned build directory')
@@ -323,9 +426,25 @@ def build_dependency():
     if not (build/'config.h').exists():
         subprocess.run([str(bash), '-c', command], cwd=build, env=env, check=True)
         marker.write_text(json.dumps(recipe, indent=2)+'\n')
+    patch = av1_reconfigure(source, build)
+    # Make looks for local source files before VPATH. The overlay needs
+    # the same quoted includes as the original file in src/libavcodec.
+    make_flags.append('--eval=libavcodec/av1dec.o: CFLAGS += -iquote src/libavcodec')
     subprocess.run([make, *make_flags, '-j4'], cwd=build, env=env, check=True)
+    verify_av1_object(build)
     subprocess.run([make, *make_flags, 'install'], cwd=build, env=env, check=True)
+    (install / 'include/ffnvcodec').mkdir(exist_ok=True, parents=True)
+    for name in LOCK['nv_codec_headers']['headers_sha256']:
+        shutil.copyfile(nv_include / name, install / 'include/ffnvcodec' / name)
+    (install / 'share/licenses').mkdir(exist_ok=True, parents=True)
+    (install / 'share/licenses/av1-reconfigure.patch').write_bytes(patch)
+    shutil.copyfile(BASE / 'dav1d/COPYING', install / 'share/licenses/dav1d.txt')
+    if not WINDOWS_TARGET:
+        vaapi.install(BASE, install)
+    shutil.copyfile(ROOT / 'LICENSES/nv-codec-headers.txt', install / 'share/licenses/nv-codec-headers.txt')
     config = (build/'config.h').read_text()
+    if TARGET.endswith('-x64') and '#define HAVE_X86ASM 1' not in config:
+        raise RuntimeError('Missing x86 assembly in FFmpeg (NASM required)')
     for name in ['GPL', 'NONFREE', 'VERSION3']:
         if '#define CONFIG_'+name+' 0' not in config:
             raise RuntimeError('Unapproved FFmpeg license configuration: '+name)
@@ -356,16 +475,23 @@ def build_dependency():
     pending.write_text(json.dumps(dict(lock_sha256=LOCK_HASH,
         recipe=recipe, components=restricted, headers=headers,
         artifacts=artifacts, imports=imports, source_url=LOCK['url'],
-        source_tree_sha256=source_tree_hash, source_patches=[]), indent=2)+'\n')
+        source_tree_sha256=source_tree_hash, source_patches=['av1-reconfigure.patch']), indent=2)+'\n')
     pending.replace(published)
     print('Verified LGPL FFmpeg build:', install, flush=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--rebuild', action='store_true')
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--rebuild', action='store_true')
+    action.add_argument('--cached-install', action='store_true',
+                        help='print the verified install path if available, without building or changing links')
     parser.add_argument('--target', choices=sorted({HOST_TARGET, 'linux-arm64'}), default=HOST_TARGET,
                         help='build target (default: the host); linux-arm64 cross-builds with the pinned sysroot')
     arguments = parser.parse_args()
     configure_target(arguments.target)
-    provision(arguments.rebuild)
+    if arguments.cached_install:
+        if (BASE / install_name() / 'venture-ffmpeg.json').is_file():
+            print(validate_cache(BASE).as_posix())
+    else:
+        provision(arguments.rebuild)

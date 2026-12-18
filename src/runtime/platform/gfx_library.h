@@ -18,6 +18,7 @@ const char* vulkan_library_name();
 struct DisplayAdapter {
   std::string name;
   std::array<std::uint8_t, 8> luid{};
+  int index = -1;  // Original DXGI ordinal, before filtering virtual adapters.
 };
 std::vector<DisplayAdapter> display_adapters();
 }  // namespace venture::platform

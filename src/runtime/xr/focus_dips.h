@@ -36,19 +36,28 @@ class FocusDips {
         note(session, out, now);
         return XR_SUCCESS;
       }
+      // On wake the very first host event may already be FOCUSED.
+      if (!held_.empty() && now - held_since_ > kMaxDipNs) {
+        if (late) *late = true;
+        release_held();
+        continue;
+      }
       out = {XR_TYPE_EVENT_DATA_BUFFER};
       const XrResult result = host(out);
-      if (result != XR_SUCCESS) {
-        if (!held_.empty() && now - held_since_ > kMaxDipNs) {
-          if (late) *late = true;
-          release_held();
-          continue;
-        }
-        return result;
-      }
+      if (result != XR_SUCCESS) return result;
       const int state = state_of(session, out);
       if (state < 0) return result;  // other events and other sessions pass at once
       if (!held_.empty()) {
+        // The whole break can also be queued in one poll. Compare host
+        // timestamps with each other, never with the local polling clock.
+        const auto start = reinterpret_cast<const XrEventDataSessionStateChanged&>(held_.front()).time;
+        const auto end = reinterpret_cast<const XrEventDataSessionStateChanged&>(out).time;
+        if (start > 0 && end > start && end - start > kMaxDipNs) {
+          if (late) *late = true;
+          held_.push_back(out);
+          release_held();
+          continue;
+        }
         if (state == XR_SESSION_STATE_FOCUSED) {
           if (hidden) *hidden = {now - held_since_, held_.size() + 1};
           held_.clear();

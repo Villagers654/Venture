@@ -1,4 +1,5 @@
 #include "core/process_exit.h"
+#include "core/os_quit.h"
 #include "core/document_roots.h"
 #include "core/launch_payload.h"
 #include "java/natives/runtime_bridge.h"
@@ -148,9 +149,19 @@ jbyteArray JNICALL system_property(JNIEnv* env, jobject, jstring key) {
 }
 void JNICALL poll_looper(JNIEnv* env, jclass, jlong handle, jint timeout) {
   guarded(env, [&] {
-    auto looper = android::pin_looper(g2h<android::Looper>(handle));
-    if (!looper || looper.get() != android::thread_looper()) throw std::invalid_argument("Looper polled from wrong thread");
-    looper->poll(timeout, nullptr, nullptr, nullptr);
+    try {
+      auto looper = android::pin_looper(g2h<android::Looper>(handle));
+      if (!looper || looper.get() != android::thread_looper()) throw std::invalid_argument("Looper polled from wrong thread");
+      looper->poll(timeout, nullptr, nullptr, nullptr);
+    } catch (const ProcessExit& exit) {
+      if (exit.status || !os_quit::requested() || os_quit::call_depth) throw;
+      // The terminal OS stop interrupts idle HandlerThreads in poll().
+      // Raising ThreadDeath here invokes application crash handlers during
+      // the final save barrier (Depthray writes and syncs one log per
+      // thread). Leave the looper parked for JVMTI suspension instead.
+      // A nested guest call must still unwind to drain active_calls.
+      while (os_quit::requested()) os_quit::stopping.wait(true);
+    }
   });
 }
 // Avatar SDK 1 driver for com.oculus.avatar.loader.EntryPoint.
@@ -558,7 +569,10 @@ jobject to_surface(void*, android::NativeWindow* window) {
   if (adopt) {
     android::acquire(window);
     result = env->CallStaticObjectMethod(cls, adopt, static_cast<jlong>(h2g(window)));
-    if (!result) android::release(window);
+    if (env->ExceptionCheck() || !result) {
+      android::release(window);
+      result = nullptr;
+    }
   }
   if (cls) env->DeleteLocalRef(cls);
   return result;
