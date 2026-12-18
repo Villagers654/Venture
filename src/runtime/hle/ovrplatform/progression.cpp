@@ -370,8 +370,29 @@ Result execute(Provider& provider, const Operation& op, const RequestArgs& args,
     return {failure(ErrorCode::invalid_argument)};
   }
   auto response = provider.graph_request({std::string(endpoint), fields, {}, {}, {}, page, policy.retry_reads}, stop);
-  if (auto error = http_response_error(response))
+  if (auto error = http_response_error(response)) {
+    // Games distinguish leaderboard rejections from transport failures
+    // by both the SDK code and the message, including on writes (#240).
+    // The response message can contain private data. Copy only the number.
+    if ((endpoint == "leaderboard-entries" || endpoint == "leaderboard-write") &&
+        response.status == 400 && error.code == ErrorCode::unavailable) {
+      const auto body = Json::parse(response.body, nullptr, false);
+      if (body.is_object() && body.contains("error") && body["error"].is_object()) {
+        const auto& detail = body["error"];
+        if (detail.contains("code") && detail["code"].is_number_integer() && detail["code"] > 0 &&
+            detail["code"] <= std::numeric_limits<std::int32_t>::max()) {
+          error.service_code = detail["code"].get<std::int32_t>();
+          if (error.service_code == 12074)
+            error.message = "This player has no rank on the leaderboard.";
+          else if (error.service_code == 12075)
+            error.message = "The requested leaderboard has not been configured.";
+          else
+            error.message = "The leaderboard service declined the request.";
+        }
+      }
+    }
     return {std::move(error)};
+  }
   std::string_view stage = "json";
   try {
     Result result;

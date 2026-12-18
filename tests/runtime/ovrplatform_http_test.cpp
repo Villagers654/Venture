@@ -245,6 +245,41 @@ constexpr const char* empty_entries = R"({"data":[],"summary":{"total_count":0}}
 constexpr const char* entry_response = R"({"data":[{"id":"888","user":{"id":"999","alias":"fixture-alias","display_name":"Fixture name","presence_status":"ONLINE","profile_url":"https://example.test/picture"},"rank":2,"score":"-9223372036854775808","timestamp":1720000000,"display_score":"1:23.456","extra_data_base64":"AP8BAA==","supplementary_metric":{"id":"777","metric":-5}}],"summary":{"total_count":"12345678901"},"paging":{"next":"https://graph.oculus.com/v1.20/leaderboard_entries?after=next","previous":"https://graph.oculus.com/v1.20/leaderboard_entries?before=prev"}})";
 }
 
+TEST_CASE("Platform progression preserves numerical leaderboard errors without disclosing the response") {
+  ProgressionFixture f;
+  const char* name = "race";
+  const auto check = [&](std::string response, std::int32_t code) {
+    const auto message = f.call("ovr_Leaderboard_GetEntries", std::move(response),
+                                {venture::h2g(name), 5, 0, 1}, 400);
+    REQUIRE(f.session.get(message, "ovr_Message_IsError") == 1);
+    const auto error = f.session.get(message, "ovr_Message_GetError");
+    CHECK(static_cast<std::int32_t>(f.session.get(error, "ovr_Error_GetCode")) == code);
+    CHECK(f.session.get(error, "ovr_Error_GetHttpCode") == 400);
+    const std::string text(venture::g2h<char>(f.session.get(error, "ovr_Error_GetMessage")));
+    CHECK(text.find("private") == std::string::npos);
+    f.session.free_message(message);
+  };
+  check(R"({"error":{"code":12074,"message":"private"}})", 12074);
+  check(R"({"error":{"code":12075,"message":"private"}})", 12075);
+  for (const auto* invalid : {"0", "-20001", "4294967297", "12074.1", "null", R"("12074")"}) {
+    check(std::string(R"({"error":{"code":)") + invalid + "}}", static_cast<std::int32_t>(ErrorCode::unavailable));
+  }
+}
+
+TEST_CASE("Platform leaderboard writes report an unconfigured board without exposing server text") {
+  ProgressionFixture f;
+  const auto message = f.call("ovr_Leaderboard_WriteEntry",
+                              R"({"error":{"code":12075,"message":"private"}})",
+                              {venture::h2g("race"), 1, 0, 0, 0}, 400);
+  REQUIRE(f.session.get(message, "ovr_Message_IsError") == 1);
+  const auto error = f.session.get(message, "ovr_Message_GetError");
+  CHECK(f.session.get(error, "ovr_Error_GetCode") == 12075);
+  CHECK(f.session.get(error, "ovr_Error_GetHttpCode") == 400);
+  CHECK(std::string(venture::g2h<char>(f.session.get(error, "ovr_Error_GetMessage"))) ==
+        "The requested leaderboard has not been configured.");
+  f.session.free_message(message);
+}
+
 TEST_CASE("Platform progression covers all leaderboard request shapes and borrowed models") {
   ProgressionFixture f;
   const char* name = "race & track";

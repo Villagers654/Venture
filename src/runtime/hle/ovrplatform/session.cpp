@@ -729,7 +729,7 @@ Handle Session::pop() {
   Handle error = 0, payload = 0;
   if (c.result.error) {
     error = graph->node(
-        {Kind::error, static_cast<std::uint64_t>(static_cast<std::int64_t>(c.result.error.code)),
+        {Kind::error, static_cast<std::uint64_t>(static_cast<std::int64_t>(c.result.error.sdk_code())),
          static_cast<std::uint64_t>(c.result.error.http_status),
          graph->string(c.result.error.message)},
         impl_->serial++);

@@ -33,6 +33,10 @@ struct Error {
   ErrorCode code = ErrorCode::none;
   std::int32_t http_status = 0;
   std::string message;
+  // Preserve a service-supplied SDK error for the guest. Keep Venture's
+  // classification for local retry, sign-in and cancellation handling.
+  std::int32_t service_code = 0;
+  std::int32_t sdk_code() const { return service_code > 0 ? service_code : static_cast<std::int32_t>(code); }
   explicit operator bool() const { return code != ErrorCode::none; }
 };
 Error failure(ErrorCode code);

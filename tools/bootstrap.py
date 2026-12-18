@@ -55,6 +55,7 @@ JAVA_DEPENDENCIES = {
     },
     "asm": {
         "url": "https://repo.maven.apache.org/maven2/org/ow2/asm/asm/9.8/asm-9.8.jar",
+        "mirror": "https://maven-central.storage-download.googleapis.com/maven2/org/ow2/asm/asm/9.8/asm-9.8.jar",
         "sha256": "876eab6a83daecad5ca67eb9fcabb063c97b5aeb8cf1fca7a989ecde17522051",
         "file": "asm.jar", "bin": "",
     },
@@ -297,7 +298,10 @@ def download(name: str, spec: dict, destination: Path) -> None:
             with tempfile.NamedTemporaryFile(dir=DOWNLOAD_CACHE, delete=False) as out:
                 temporary = Path(out.name)
                 try:
-                    with urllib.request.urlopen(spec["url"], timeout=600) as response:
+                    # Shared CI addresses sometimes hit Maven Central's rate limit.
+                    # Both sources must match the same pinned digest below.
+                    url = spec.get("mirror", spec["url"]) if attempt % 2 == 0 else spec["url"]
+                    with urllib.request.urlopen(url, timeout=600) as response:
                         shutil.copyfileobj(response, out)
                     break
                 except OSError as error:
