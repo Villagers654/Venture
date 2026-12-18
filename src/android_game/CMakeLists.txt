@@ -56,6 +56,17 @@ target_link_options(venture_platform_loader PRIVATE -Wl,--no-undefined -Wl,--exc
   -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/platform/exports.map)
 set_property(TARGET venture_platform_loader APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/platform/exports.map)
 
+# libventure_gles.so: the game's GLES contexts without KHR_no_error, which the
+# headset's OpenXR runtime cannot share (gles/context.cpp). Loaded by
+# PlatformInit before the game's own code and global (-z global), so the game's
+# libraries bind its eglCreateContext first; it exports nothing else.
+add_library(venture_gles SHARED gles/context.cpp)
+target_include_directories(venture_gles PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(venture_gles PRIVATE log ${CMAKE_DL_LIBS})
+target_link_options(venture_gles PRIVATE -Wl,-z,global -Wl,--no-undefined -Wl,--exclude-libs,ALL
+  -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/gles/exports.map)
+set_property(TARGET venture_gles APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gles/exports.map)
+
 # libvrapi.so: the VrApi core (src/runtime/hle/vrapi, shared with the PC
 # runtime) on the headset's OpenXR runtime, reached through the Khronos Android
 # loader linked in. The game renders with its own GLES context into the
