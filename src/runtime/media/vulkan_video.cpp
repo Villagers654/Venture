@@ -46,6 +46,9 @@ namespace {
 namespace nv12 {
 #include "yuv_nv12_comp.inc"
 }
+namespace mapped420 {
+#include "yuv_mapped_comp.inc"
+}
 
 using Uuid = std::array<std::uint8_t, 16>;
 VkPhysicalDeviceIDProperties identity(AVVulkanDeviceContext* hw, Uuid* device, Uuid* driver) {
@@ -69,6 +72,9 @@ struct DeviceState {
   AVBufferRef* device = nullptr;  // process lifetime, like the host device
   AVBufferRef* cuda = nullptr;
   bool cuda_attempted = false;
+#ifdef _WIN32
+  std::optional<gfx::HostGpu> standalone;
+#endif
 #ifdef VENTURE_VAAPI
   AVBufferRef* va = nullptr;
   bool va_attempted = false, va_matched = false;
@@ -203,7 +209,7 @@ struct DecodeBuffers {
     if (total > budget || pool.size() >= 24) return {};
     auto b = std::make_shared<MappedBuffer>();
     b->context = context;
-    if (!b->create(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    if (!b->create(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
       unavailable = true;
       return {};
@@ -288,6 +294,7 @@ struct Upload {
   bool matches(const AVFrame& f) const {
     return width == f.width && height == f.height && format == f.format;
   }
+  VkFormat plane_formats[3]{};
   bool create(const std::shared_ptr<Context>& context, const AVFrame& f, int depth, bool planar) {
     width = f.width;
     height = f.height;
@@ -302,18 +309,28 @@ struct Upload {
       const auto h = i && desc->log2_chroma_h ? (height+1)/2 : height;
       const auto type = pair ? (depth > 8 ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM)
                              : (depth > 8 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM);
-      auto& plane = planes[i];
-      plane.context = context;
-      if (!plane.allocate(w, h, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, false, type))
-        return false;
+      plane_formats[i] = type;
       stride[i] = w * (pair ? 2 : 1) * (depth > 8 ? 2 : 1);
       regions[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      regions[i].imageExtent = plane.info.extent;
+      regions[i].imageExtent = {std::uint32_t(w), std::uint32_t(h), 1};
       regions[i].bufferOffset = bytes;
       bytes = (bytes + VkDeviceSize(stride[i])*h + 255) & ~VkDeviceSize(255);
     }
     staging.context = context;
     staging_size = bytes;
+    return true;
+  }
+  // The native-size planar shader reads the mapped decoder buffer
+  // itself. Allocate tiled planes only for uploads that need the sampler.
+  bool allocate_planes() {
+    if (planes[0].image) return true;
+    for (int i = 0; i < count; ++i) {
+      auto& plane = planes[i];
+      plane.context = staging.context;
+      auto extent = regions[i].imageExtent;
+      if (!plane.allocate(extent.width, extent.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                          false, plane_formats[i])) return false;
+    }
     return true;
   }
   // Cropping may move a plane off a valid VkBufferImageCopy boundary.
@@ -383,10 +400,11 @@ struct Slot : gfx::SharedImageTarget<Context> {
     auto& c = *context;
     if (view) c.vkDestroyImageView(c.device, view, nullptr);
   }
-  bool create(std::uint32_t width, std::uint32_t height, bool exported) {
+  bool create(std::uint32_t width, std::uint32_t height, bool exported, bool sampled) {
     auto& c = *context;
-    if (!allocate(width, height, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, exported))
-      return false;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (sampled) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!allocate(width, height, usage, exported)) return false;
     VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view_info.image = image;
     view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -404,6 +422,11 @@ struct Conversion {
   std::int32_t planar;
 };
 static_assert(sizeof(Conversion) == 76);
+struct MappedConversion {
+  float matrix[12];
+  std::int32_t width, height, y, u, v, y_pitch, uv_pitch;
+};
+static_assert(sizeof(MappedConversion) == sizeof(Conversion));
 
 int sample_depth(AVPixelFormat format) {
   switch (format) {
@@ -461,6 +484,9 @@ AVBufferRef* device_reference(Library& library) {
       Uuid previous{};
       identity(vulkan_context(state.device), &previous, nullptr);
       if (previous != *state.target) {
+#ifdef _WIN32
+        state.standalone.reset();
+#endif
         a.av_buffer_unref(&state.cuda);
         state.cuda_attempted = false;
         a.av_buffer_unref(&state.device);
@@ -517,6 +543,47 @@ AVBufferRef* device_reference(Library& library) {
     }
   }
   return state.device ? a.av_buffer_ref(state.device) : nullptr;
+}
+
+std::optional<gfx::HostGpu> presentation_gpu(Library& library, bool shared) {
+  auto host = gfx::host_gpu();
+#ifdef _WIN32
+  // DXGI's default adapter can be different from Vulkan's first device.
+  // Avoid a download + cross-adapter upload per frame on a standalone
+  // Surface. Keep this local to video, so XR can still select any device.
+  if (!host) {
+    if (shared) {
+      auto* ref = device_reference(library);
+      if (!ref) return {};
+      library.impl->av_buffer_unref(&ref);
+    }
+    auto& state = device_state();
+    std::lock_guard lock(state.mutex);
+    if (!state.device) return {};
+    if (!state.standalone) {
+      auto* hw = vulkan_context(state.device);
+      gfx::HostGpu gpu;
+      auto id = identity(hw, &gpu.device_uuid, &gpu.driver_uuid);
+      gpu.dxgi_adapter = gfx::dxgi_adapter_index(id);
+      gfx::probe_d3d11_images(gpu, id, hw->get_proc_addr, hw->inst, hw->phys_dev);
+      if (auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+              hw->get_proc_addr(hw->inst, "vkGetPhysicalDeviceProperties"))) {
+        VkPhysicalDeviceProperties properties{};
+        get(hw->phys_dev, &properties);
+        gpu.vendor_id = properties.vendorID;
+        gpu.device_id = properties.deviceID;
+        gpu.driver_version = properties.driverVersion;
+        log::info("media", "Standalone Surface GPU: {} (DXGI adapter {})", properties.deviceName, gpu.dxgi_adapter);
+      }
+      state.standalone = gpu;
+    }
+    host = state.standalone;
+  }
+#else
+  (void)library;
+  (void)shared;
+#endif
+  return host;
 }
 
 AVBufferRef* cuda_reference(Library& library, bool known_adapter_only) {
@@ -740,6 +807,7 @@ struct Converter::Impl {
   std::uint32_t ring_width = 0, ring_height = 0;
   bool ring_exported = false;
   VkPipeline pack_pipeline = VK_NULL_HANDLE;
+  VkPipeline mapped_pipeline = VK_NULL_HANDLE;
   std::array<std::shared_ptr<MappedBuffer>, 2> readbacks;
 
   ~Impl() {
@@ -747,6 +815,7 @@ struct Converter::Impl {
     auto& c = *context;
     // convert waits for every successful submission. The fence may be
     // unsignalled if initialization or submission failed.
+    if (mapped_pipeline) c.vkDestroyPipeline(c.device, mapped_pipeline, nullptr);
     if (pack_pipeline) c.vkDestroyPipeline(c.device, pack_pipeline, nullptr);
     if (descriptor_pool) c.vkDestroyDescriptorPool(c.device, descriptor_pool, nullptr);
     if (pipeline) c.vkDestroyPipeline(c.device, pipeline, nullptr);
@@ -802,12 +871,11 @@ struct Converter::Impl {
                                              1, &set_layout};
     return c.vkAllocateDescriptorSets(c.device, &set_allocate, &set) == VK_SUCCESS;
   }
-  bool ensure_pipeline(bool packed) {
-    VkPipeline& output = packed ? pack_pipeline : pipeline;
+  template<std::size_t N>
+  bool ensure_pipeline(VkPipeline& output, const std::uint32_t (&code)[N]) {
     if (output) return true;
     auto& c = *context;
-    const auto* code = packed ? nv12::decode_shader : decode_shader;
-    const auto bytes = packed ? sizeof(nv12::decode_shader) : sizeof(decode_shader);
+    const auto bytes = sizeof(code);
     VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
                                          bytes, code};
     VkShaderModule module{};
@@ -832,8 +900,12 @@ struct Converter::Impl {
     return ring.acquire([&]() -> std::shared_ptr<Slot> {
       auto created = std::make_shared<Slot>();
       created->context = context;
-      if (!created->create(width, height, exported)) return nullptr;
-      return created;
+      if (created->create(width, height, exported, exported)) return created;
+      // Some drivers allow only a transfer from an exportable image.
+      if (!exported) return nullptr;
+      created = std::make_shared<Slot>();
+      created->context = context;
+      return created->create(width, height, true, false) ? created : nullptr;
     });
   }
   std::shared_ptr<MappedBuffer> acquire_readback(VkDeviceSize size) {
@@ -922,12 +994,12 @@ bool Converter::Impl::convert(AVFrame* f, int width, int height, std::shared_ptr
     Library::Impl& api;
     AVFrame* frame = nullptr;
     ~Unmap() { if (frame) api.av_frame_free(&frame); }
-  } mapped{*library->impl};
+  } va_mapping{*library->impl};
   if (f->format == AV_PIX_FMT_VAAPI) {
     if (!va_import) va_import = std::make_unique<vaapi::Import>(*library);
-    mapped.frame = va_import->map(f);
-    if (!mapped.frame) return false;
-    f = mapped.frame;
+    va_mapping.frame = va_import->map(f);
+    if (!va_mapping.frame) return false;
+    f = va_mapping.frame;
   }
 #endif
   if (!f->data[0]) return false;
@@ -962,17 +1034,7 @@ bool Converter::Impl::convert(AVFrame* f, int width, int height, std::shared_ptr
     if (!exported || no_d3d_import) return false;
     const bool fresh = !d3d || !d3d->matches(*frames, width, height);
     if (fresh) {
-      auto host = gfx::host_gpu();
-      if (!host) {
-        // A standalone decoder (e.g. media_sample) has no rendering device.
-        if (auto* ref = device_reference(*library)) {
-          auto* hw = vulkan_context(ref);
-          auto& gpu = host.emplace();
-          const auto id = identity(hw, &gpu.device_uuid, &gpu.driver_uuid);
-          gfx::probe_d3d11_images(gpu, id, hw->get_proc_addr, hw->inst, hw->phys_dev);
-          library->impl->av_buffer_unref(&ref);
-        }
-      }
+      auto host = presentation_gpu(*library, true);
       d3d = std::make_unique<D3D11Surface>();
       if (!host || !d3d->create(*frames, width, height, *host)) d3d.reset();
     }
@@ -1032,7 +1094,22 @@ bool Converter::Impl::convert(AVFrame* f, int width, int height, std::shared_ptr
   }
   auto& c = *context;
   if (exported && !c.exportable) return false;
-  if (!ensure_pipeline(packed != nullptr)) return false;
+  // Four pixels per word, two rows per block. Every Vulkan 1.3 driver
+  // supports storage buffer ranges of at least 128 MiB. Only decode
+  // buffers from get_buffer2 have the required usage and coherent memory.
+  const bool mapped = direct && (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) &&
+      width % 8 == 0 && height % 2 == 0 &&
+      direct->size <= (128ULL << 20) && !packed && width == f->width && height == f->height &&
+      !f->crop_top && !f->crop_bottom && !f->crop_left && !f->crop_right &&
+      f->linesize[1] == f->linesize[2] && !((f->linesize[0] | f->linesize[1]) & 3) &&
+      ensure_pipeline(mapped_pipeline, mapped420::decode_shader);
+  if (software && !mapped && !upload->allocate_planes()) {
+    upload.reset();
+    failed = true;
+    return false;
+  }
+  if (!mapped && !(packed ? ensure_pipeline(pack_pipeline, nv12::decode_shader) :
+                             ensure_pipeline(pipeline, decode_shader))) return false;
   std::shared_ptr<Slot> slot;
   if (!packed) {
     slot = acquire(std::uint32_t(width), std::uint32_t(height), exported);
@@ -1046,7 +1123,7 @@ bool Converter::Impl::convert(AVFrame* f, int width, int height, std::shared_ptr
 
   auto* frame = native ? reinterpret_cast<AVVkFrame*>(f->data[0]) : nullptr;
   const bool multiplane = frame && frame->img[1] == VK_NULL_HANDLE;
-  const int plane_count = planar ? 3 : 2;
+  const int plane_count = mapped ? 0 : planar ? 3 : 2;
   auto plane_image = [&](int plane) {
     if (software) return upload->planes[plane].image;
     if (nvdec) return cuda->image(plane);
@@ -1088,14 +1165,20 @@ bool Converter::Impl::convert(AVFrame* f, int width, int height, std::shared_ptr
     writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 4, 0, 1,
                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffer, nullptr};
   }
-  c.vkUpdateDescriptorSets(c.device, 4, writes, 0, nullptr);
+  if (mapped) {
+    // Only the target image and the planar input at binding 4 are used.
+    buffer = {direct->buffer, 0, direct->size};
+    writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 4, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffer, nullptr};
+    c.vkUpdateDescriptorSets(c.device, 2, writes + 2, 0, nullptr);
+  } else c.vkUpdateDescriptorSets(c.device, 4, writes, 0, nullptr);
 
   if (c.vkResetCommandBuffer(command, 0) != VK_SUCCESS) return false;
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                  VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
   if (c.vkBeginCommandBuffer(command, &begin) != VK_SUCCESS) return false;
 
-  if (software) upload->record(command, *f, direct.get());
+  if (software && !mapped) upload->record(command, *f, direct.get());
   const int images = multiplane ? 1 : plane_count;
   if (vk_frames) vk_frames->lock_frame(frames, frame);
   struct FrameLock {
@@ -1137,7 +1220,7 @@ bool Converter::Impl::convert(AVFrame* f, int width, int height, std::shared_ptr
   dependency.imageMemoryBarrierCount = std::uint32_t(images + (slot ? 1 : 0));
   dependency.pImageMemoryBarriers = barriers;
   c.vkCmdPipelineBarrier2(command, &dependency);
-  c.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, packed ? pack_pipeline : pipeline);
+  c.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, mapped ? mapped_pipeline : packed ? pack_pipeline : pipeline);
   c.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
   if (packed) {
     const std::int32_t params[] = {width, height, depth > 8, planar ? 2 : half_height ? 0 : 1,
@@ -1153,8 +1236,16 @@ bool Converter::Impl::convert(AVFrame* f, int width, int height, std::shared_ptr
     push.scale[1] = float((source->height - double(source->crop_top) - double(source->crop_bottom)) / image_height);
     push.size[0] = width;
     push.size[1] = height;
-    c.vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    c.vkCmdDispatch(command, (std::uint32_t(width) + 15) / 16, (std::uint32_t(height) + 15) / 16, 1);
+    if (mapped) {
+      auto offset = [&](int i) { return int((std::uintptr_t(f->data[i]) - std::uintptr_t(direct->mapped)) / 4); };
+      MappedConversion m{{}, width, height, offset(0), offset(1), offset(2), f->linesize[0]/4, f->linesize[1]/4};
+      std::memcpy(m.matrix, &push, sizeof(m.matrix));
+      c.vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(m), &m);
+      c.vkCmdDispatch(command, (std::uint32_t(width) + 63) / 64, (std::uint32_t(height) + 15) / 16, 1);
+    } else {
+      c.vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+      c.vkCmdDispatch(command, (std::uint32_t(width) + 15) / 16, (std::uint32_t(height) + 15) / 16, 1);
+    }
 
     VkImageMemoryBarrier2 done{};
     done = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};

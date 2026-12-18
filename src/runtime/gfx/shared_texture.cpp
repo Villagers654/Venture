@@ -10,6 +10,7 @@
 #include "gfx/shared_image_import.h"
 
 #include "gfx/xr_images.h"
+#include "hle/gles/gles_state.h"
 
 namespace venture::gfx {
 namespace {
@@ -31,9 +32,10 @@ PFN_vkVoidFunction device_proc(const char* name) {
 }
 template <class T> T vk(const char* name) { return reinterpret_cast<T>(device_proc(name)); }
 
-// ANGLE and the copy use the same queue. GL can sample immediately after
-// the barrier in submission order. Keep both resources alive and defer the
-// CPU wait to command buffer reuse, by which time it is usually complete.
+// ANGLE and image transfers use the same queue. GL can sample immediately
+// after the acquire or copy in submission order. Keep the previous picture
+// alive until the release fence signals, deferring the CPU wait to command
+// buffer reuse, by which time it is usually complete.
 struct Copier {
   std::mutex lock;
   SharedImageImports imports;
@@ -125,9 +127,8 @@ struct Copier {
     if (result != VK_SUCCESS) return fail("vkQueueSubmit", result);
     return true;
   }
-  // Copies `source` (released to EXTERNAL in GENERAL) into `target`, whose
-  // current layout is `from`, leaving it in `to`.
-  bool copy(VkImage source, VkImage target, VkImageLayout from, VkImageLayout to, std::uint32_t width,
+  // Copy the whole source (released to EXTERNAL in GENERAL) into target.
+  bool copy(VkImage source, VkImage target, VkImageLayout to, std::uint32_t width,
             std::uint32_t height, std::string* error) {
     return submit([&](GpuDevice& gpu) {
       VkImageMemoryBarrier barriers[2]{{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}};
@@ -138,11 +139,11 @@ struct Copier {
       barriers[0].dstQueueFamilyIndex = gpu.queue_family;
       barriers[0].image = source;
       barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-      // ANGLE releases the previous reads of the EGLImage on this queue.
-      barriers[1].srcAccessMask = from == VK_IMAGE_LAYOUT_UNDEFINED ? 0 :
-                                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+      // The semaphore retires previous reads. Discard the entire target.
+      // A new, unwritten ANGLE texture still has UNDEFINED layout even
+      // when the device uses GENERAL for all subsequent accesses.
       barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-      barriers[1].oldLayout = from;
+      barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
       barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
       barriers[1].srcQueueFamilyIndex = barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       barriers[1].image = target;
@@ -170,7 +171,7 @@ struct Copier {
   bool release(VkImage source, VkImageLayout from, std::string* error) {
     return submit([&](GpuDevice& gpu) {
       VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-      barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+      barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
       barrier.oldLayout = from;
       barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
       barrier.srcQueueFamilyIndex = gpu.queue_family;
@@ -205,6 +206,170 @@ bool gl_imports_shared_images() {
   return supported;
 }
 
+// An EGLImage made from an application VkImage borrows it. ANGLE holds
+// the sibling, but does not own the VkImage or its memory. Keep the lease
+// with the GL object, including surviving bindings in shared contexts.
+struct ExternalTexture {
+  SharedImageImports imports;
+  std::shared_ptr<const SharedImage> active;
+  VkImage source = VK_NULL_HANDLE;
+  EGLImageKHR image = EGL_NO_IMAGE_KHR;
+  bool disabled = false;
+
+  ~ExternalTexture() { retire(); }
+  void retire() {
+    if (!active) return;
+    // The last reference was removed by texture deletion, replacement
+    // or context teardown. A released EGL context has already flushed.
+    // There is no following latch to return this slot to the producer.
+    if (angle_function<PFNEGLGETCURRENTCONTEXTPROC, "eglGetCurrentContext">()() != EGL_NO_CONTEXT)
+      angle_function<PFNGLFLUSHPROC, "glFlush">()();
+    auto& state = copier();
+    {
+      std::lock_guard lock(state.lock);
+      // Discard the previous contents. Each producer overwrites the
+      // whole picture. Retire reads before destroying the import.
+      if (state.finish() && state.release(source, VK_IMAGE_LAYOUT_UNDEFINED, nullptr)) {
+        state.pending = std::move(active);
+        state.finish();
+      }
+    }
+    angle_function<PFNEGLDESTROYIMAGEKHRPROC, "eglDestroyImageKHR">()(angle_display(), image);
+    image = EGL_NO_IMAGE_KHR;
+    source = VK_NULL_HANDLE;
+    imports.clear();
+    active.reset();
+  }
+
+  // GL_TEXTURE_2D is bound to a private, temporary name. Transfer
+  // ownership on that sibling without disturbing the external binding.
+  bool sample(const std::shared_ptr<const SharedImage>& input, GLuint texture) {
+    const auto& picture = *input;
+    if (disabled || !(picture.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || picture.allocation.expired()) return false;
+    if (active && active->id == picture.id) return true;
+    auto& state = copier();
+    std::lock_guard lock(state.lock);
+    if (!state.initialize() || !state.finish()) return false;
+    if (!active) imports.bind(gpu_device().device, device_proc);
+    VkImage next = imports.import(picture);
+    if (!next) { disabled = true; return false; }
+    VkExternalMemoryImageCreateInfo external{};
+    const auto info = SharedImageImports::create_info(picture, external);
+    const auto display = angle_display();
+    const auto ptr = std::uint64_t(reinterpret_cast<std::uintptr_t>(&info));
+    const EGLint attributes[]{EGL_VULKAN_IMAGE_CREATE_INFO_HI_ANGLE, EGLint(ptr >> 32),
+                              EGL_VULKAN_IMAGE_CREATE_INFO_LO_ANGLE, EGLint(ptr), EGL_NONE};
+    auto sibling = angle_function<PFNEGLCREATEIMAGEKHRPROC, "eglCreateImageKHR">()(
+        display, EGL_NO_CONTEXT, EGL_VULKAN_IMAGE_ANGLE, &next, attributes);
+    if (!sibling) { disabled = true; return false; }
+    auto attach = angle_function<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC, "glEGLImageTargetTexture2DOES">();
+    auto destroy = angle_function<PFNEGLDESTROYIMAGEKHRPROC, "eglDestroyImageKHR">();
+    auto acquire = angle_function<AcquireTextures, "glAcquireTexturesANGLE">();
+    GLenum previous = GL_NONE;
+    VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (active) {
+      attach(GL_TEXTURE_2D, image);
+      angle_function<TransferTextures, "glReleaseTexturesANGLE">()(1, &texture, &previous);
+      try {
+        from = xr_released_layout(previous);
+      } catch (const std::exception&) {
+        acquire(1, &texture, &previous);
+        destroy(display, sibling);
+        disabled = true;
+        return false;
+      }
+    }
+    // Both transitions run after ANGLE's last use. The producer can
+    // reuse the previous allocation as soon as this submission retires.
+    if (!state.submit([&](GpuDevice& gpu) {
+      VkImageMemoryBarrier barriers[2]{{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}};
+      auto& b = barriers[0];
+      b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      b.dstQueueFamilyIndex = gpu.queue_family;
+      b.image = next;
+      b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      if (source) {
+        auto& old = barriers[1];
+        old.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        old.oldLayout = from;
+        old.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        old.srcQueueFamilyIndex = gpu.queue_family;
+        old.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        old.image = source;
+        old.subresourceRange = b.subresourceRange;
+      }
+      vk<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(state.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, source ? 2 : 1, barriers);
+    }, nullptr)) {
+      if (active) acquire(1, &texture, &previous);
+      destroy(display, sibling);
+      disabled = true;
+      return false;
+    }
+    attach(GL_TEXTURE_2D, sibling);
+    const GLenum layout = GL_LAYOUT_GENERAL_EXT;
+    acquire(1, &texture, &layout);
+    if (!active) log::info("media", "Sampling imported video texture {}x{}", picture.width, picture.height);
+    state.pending = active ? std::move(active) : input;
+    if (image) destroy(display, image);
+    source = next;
+    image = sibling;
+    active = input;
+    return true;
+  }
+};
+
+std::shared_ptr<ExternalTexture> bind_external_texture(GLuint name) {
+  angle_function<PFNGLBINDTEXTUREPROC, "glBindTexture">()(GL_TEXTURE_EXTERNAL_OES, name);
+  auto* context = current_gl_dispatch_state();
+  if (!context) return {};
+  auto get = angle_function<PFNGLGETINTEGERVPROC, "glGetIntegerv">();
+  GLint unit{}, bound{};
+  get(GL_ACTIVE_TEXTURE, &unit);
+  get(GL_TEXTURE_BINDING_EXTERNAL_OES, &bound);
+  if (GLuint(bound) != name) return {};  // invalid bind leaves the old object in place
+  auto& units = context->external_units;
+  if (!name) {
+    units.erase(unit);
+    return {};
+  }
+  std::shared_ptr<ExternalTexture> object;
+  {
+    auto& group = *context->textures;
+    std::lock_guard lock(group.lock);
+    auto& entry = group.external[name];
+    if (!entry) entry = std::make_shared<ExternalTexture>();
+    object = entry;
+  }
+  units[unit] = object;
+  return object;
+}
+
+void external_textures_deleted(GLsizei n, const GLuint* names) {
+  auto* context = current_gl_dispatch_state();
+  if (!context || !names || n < 1) return;
+  auto& group = *context->textures;
+  for (GLsizei i = 0; i < n; ++i) {
+    std::shared_ptr<ExternalTexture> removed;
+    {
+      std::lock_guard lock(group.lock);
+      if (group.external.empty()) break;
+      auto it = group.external.find(names[i]);
+      if (it == group.external.end()) continue;
+      removed = std::move(it->second);
+      group.external.erase(it);
+    }
+    std::erase_if(context->external_units, [&](const auto& unit) { return unit.second == removed; });
+  }
+}
+
+void attach_external_image(const std::shared_ptr<ExternalTexture>& binding, EGLImageKHR image) {
+  angle_function<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC, "glEGLImageTargetTexture2DOES">()(GL_TEXTURE_EXTERNAL_OES, image);
+  if (binding && binding->image != image) binding->retire();
+}
+
 struct SharedTextureStorage {
   EGLDisplay display = EGL_NO_DISPLAY;
   EGLContext context = EGL_NO_CONTEXT;
@@ -222,6 +387,7 @@ struct SharedTextureStorage {
 };
 
 bool shared_image_texture(const std::shared_ptr<const SharedImage>& input,
+                          const std::shared_ptr<ExternalTexture>& binding,
                           std::shared_ptr<SharedTextureStorage>& storage, SharedTexture* out, std::string* error) {
   const auto& picture = *input;
   *out = {};
@@ -248,6 +414,14 @@ bool shared_image_texture(const std::shared_ptr<const SharedImage>& input,
   auto parameter = angle_function<PFNGLTEXPARAMETERIPROC, "glTexParameteri">();
   parameter(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   parameter(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  if (binding && binding->sample(input, texture)) {
+    bind(GL_TEXTURE_2D, GLuint(previous));
+    storage.reset();
+    out->texture = texture;
+    out->image = binding->image;
+    out->direct = true;
+    return true;
+  }
   if (storage && storage->display == display && storage->context == context &&
       storage->width == picture.width && storage->height == picture.height) {
     angle_function<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC, "glEGLImageTargetTexture2DOES">()(
@@ -283,12 +457,6 @@ bool shared_image_texture(const std::shared_ptr<const SharedImage>& input,
   // Vulkan owns the texture between release and acquire (ANGLE_vulkan_image).
   GLenum released = GL_NONE;
   angle_function<TransferTextures, "glReleaseTexturesANGLE">()(1, &texture, &released);
-  VkImageLayout from;
-  try {
-    from = xr_released_layout(released);
-  } catch (const std::exception& e) {
-    return discard(e.what());
-  }
   const auto to = angle_uses_general_layout() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   bool copied = false;
   std::string failure;
@@ -301,7 +469,7 @@ bool shared_image_texture(const std::shared_ptr<const SharedImage>& input,
       VkResult import_result = VK_SUCCESS;
       const VkImage source = state.imports.import(picture, &import_result);
       if (!source) failure = "import failed: VkResult=" + std::to_string(int(import_result));
-      else copied = state.copy(source, target, from, to, picture.width, picture.height, &failure);
+      else copied = state.copy(source, target, to, picture.width, picture.height, &failure);
       if (copied) {
         state.pending = input;
         state.destination = image;

@@ -43,6 +43,9 @@
 #include <iostream>
 #include <thread>
 #include <tuple>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 // Generated dispatch functions use XRAPI_CALL alone. On Android ARM32
 // OpenXR specifies the VFP calling convention via XRAPI_ATTR instead.
@@ -321,6 +324,24 @@ std::int64_t last_gpu_wait_ns = 0;
 // i.e. the frame's unused time. A paced 90 Hz frame log then still shows how
 // much faster than the period the application could have run.
 std::atomic<std::int64_t> last_pace_sleep_ns{0};
+// A normal Windows sleep can last a 15.6 ms system tick, making even
+// an idle 90/144 Hz display miss its own deadlines. Leave the process
+// timer resolution alone so the application keeps its normal behavior.
+void sleep_for_display(std::int64_t ns) {
+#ifdef _WIN32
+  struct Timer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */,
+                                          TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ~Timer() { if (handle) CloseHandle(handle); }
+  };
+  thread_local Timer timer;
+  LARGE_INTEGER due{};
+  due.QuadPart = -(ns / 100 + (ns % 100 != 0));
+  if (timer.handle && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) &&
+      WaitForSingleObject(timer.handle, INFINITE) == WAIT_OBJECT_0) return;
+#endif
+  std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+}
 // Bound a wait like a GPU watchdog would (the Windows TDR default is 2 s): a
 // hung device must not hang the app thread inside xrWaitFrame forever.
 constexpr std::uint64_t gpu_wait_bound_ns = 2'000'000'000;
@@ -1939,7 +1960,7 @@ XrResult m_xrWaitFrame(XrSession, const XrFrameWaitInfo *, XrFrameState *out) {
     const auto delay = predicted - lead - start;
     lock.unlock();
     if (delay > 0) {
-      std::this_thread::sleep_for(std::chrono::nanoseconds(delay));
+      sleep_for_display(delay);
       last_pace_sleep_ns = venture::xr::native_now_ns() - start;
     }
   }

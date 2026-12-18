@@ -31,8 +31,12 @@ struct PendingUpload {
   bool three = false, blocks = false;
   std::shared_ptr<TextureJob> job;
 };
+struct ExternalTexture;
 struct TextureGroup {
   std::recursive_mutex lock;
+  // A SurfaceTexture can be released before its GL name. A deleted GL
+  // name can in turn survive as a binding in another shared context.
+  std::unordered_map<GLuint, std::shared_ptr<ExternalTexture>> external;
   std::map<std::tuple<GLuint, GLenum, GLint>, TextureLevel> levels;
   std::uint64_t generation = 0;
   // In call order; uploads of one texture are applied in this order.
@@ -104,6 +108,7 @@ struct GlContextState {
   // Textures bound per unit to the targets ASTC fallback textures can have
   // (2D, cube map, 2D array, cube map array), for pending uploads.
   std::vector<std::array<GLuint, 4>> texture_units;
+  std::unordered_map<GLint, std::shared_ptr<ExternalTexture>> external_units;
   GLuint active_texture_unit = 0;
   GLint texture_unit_count = -1;
   int active_render_timer = -1;

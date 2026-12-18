@@ -17,6 +17,7 @@ XrResult ImageUpload::checked(VkResult result, const char* operation) const {
 }
 ImageUpload::~ImageUpload() {
   if (!binding_.device) return;
+  if (pending_) finish();
   imports_.clear();
   if (mapped_) vk<PFN_vkUnmapMemory>("vkUnmapMemory")(binding_.device, memory_);
   if (staging_) vk<PFN_vkDestroyBuffer>("vkDestroyBuffer")(binding_.device, staging_, nullptr);
@@ -85,8 +86,10 @@ XrResult ImageUpload::ensure_staging() {
   return checked(vk<PFN_vkMapMemory>("vkMapMemory")(binding_.device, memory_, 0, VK_WHOLE_SIZE, 0, &mapped_), "vkMapMemory");
 }
 XrResult ImageUpload::publish(Swapchain& chain) {
-  HostQueueLock lock(session().uses_shared_gpu);
-  if (!lock) return XR_ERROR_RUNTIME_FAILURE;
+  if (pending_) {
+    const auto result = finish();
+    if (XR_FAILED(result)) return result;
+  }
   if (mapped_ && !coherent_) {
     VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, memory_, 0, VK_WHOLE_SIZE};
     auto result = checked(vk<PFN_vkFlushMappedMemoryRanges>("vkFlushMappedMemoryRanges")(binding_.device, 1, &range),
@@ -134,7 +137,7 @@ XrResult ImageUpload::publish(Swapchain& chain) {
   ++chain.release_serial;
   return XR_SUCCESS;
 }
-XrResult ImageUpload::submit() {
+XrResult ImageUpload::submit(const std::shared_ptr<const gfx::SharedImage>& source) {
   auto result = checked(vk<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(command_), "vkEndCommandBuffer");
   if (XR_FAILED(result)) return result;
   result = checked(vk<PFN_vkResetFences>("vkResetFences")(binding_.device, 1, &fence_), "vkResetFences");
@@ -142,17 +145,33 @@ XrResult ImageUpload::submit() {
   VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   info.commandBufferCount = 1;
   info.pCommandBuffers = &command_;
-  result = checked(vk<PFN_vkQueueSubmit>("vkQueueSubmit")(queue_, 1, &info, fence_), "vkQueueSubmit");
+  {
+    HostQueueLock lock(session().uses_shared_gpu);
+    if (!lock) return XR_ERROR_RUNTIME_FAILURE;
+    result = checked(vk<PFN_vkQueueSubmit>("vkQueueSubmit")(queue_, 1, &info, fence_), "vkQueueSubmit");
+  }
   if (XR_FAILED(result)) return result;
-  return checked(vk<PFN_vkWaitForFences>("vkWaitForFences")(binding_.device, 1, &fence_, VK_TRUE, UINT64_MAX),
-                 "vkWaitForFences");
+  // The next presentation pass uses this same queue. Retain the import
+  // until command buffer reuse instead of blocking xrEndFrame on the GPU.
+  // CPU staging pixels can be rewritten immediately and need the wait now.
+  pending_ = source;
+  return source ? XR_SUCCESS : finish();
 }
-XrResult ImageUpload::publish(Swapchain& chain, const gfx::SharedImage& shared) {
+XrResult ImageUpload::finish() {
+  auto result = checked(vk<PFN_vkWaitForFences>("vkWaitForFences")(binding_.device, 1, &fence_, VK_TRUE, UINT64_MAX),
+                        "vkWaitForFences");
+  pending_.reset();
+  return result;
+}
+XrResult ImageUpload::publish(Swapchain& chain, const std::shared_ptr<const gfx::SharedImage>& picture) {
+  const auto& shared = *picture;
   if (!shared_images_ || shared.device_uuid != device_uuid_ || shared.width != chain.info.width ||
       shared.height != chain.info.height || shared.format != VK_FORMAT_R8G8B8A8_UNORM)
     return XR_ERROR_VALIDATION_FAILURE;
-  HostQueueLock lock(session().uses_shared_gpu);
-  if (!lock) return XR_ERROR_RUNTIME_FAILURE;
+  if (pending_) {
+    const auto result = finish();
+    if (XR_FAILED(result)) return result;
+  }
   VkResult failure = VK_SUCCESS;
   const VkImage source = imports_.import(shared, &failure);
   if (!source) {
@@ -204,7 +223,7 @@ XrResult ImageUpload::publish(Swapchain& chain, const gfx::SharedImage& shared) 
   done.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   vk<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(command_, VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
-  result = submit();
+  result = submit(picture);
   if (XR_FAILED(result)) return result;
   chain.released_index = index;
   ++chain.release_serial;

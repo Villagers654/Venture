@@ -48,6 +48,7 @@ if(WIN32)
   target_sources(venture_runtime PRIVATE platform/win32/file_activity.cpp)
   target_sources(venture_runtime PRIVATE platform/win32/audio_timer.cpp)
   target_sources(venture_runtime PRIVATE platform/win32/timed_wait.cpp)
+  target_sources(venture_runtime PRIVATE platform/win32/gfx_library.cpp)
   target_sources(venture_runtime PRIVATE platform/win32/profile.cpp)
   target_sources(venture_runtime PRIVATE platform/win32/runtime_qos.cpp)
   target_sources(venture_runtime PRIVATE platform/win32/cpu_affinity.cpp)
@@ -62,6 +63,7 @@ else()
   target_sources(venture_runtime PRIVATE platform/posix/file_activity.cpp)
   target_sources(venture_runtime PRIVATE platform/posix/audio_timer.cpp)
   target_sources(venture_runtime PRIVATE platform/posix/timed_wait.cpp)
+  target_sources(venture_runtime PRIVATE platform/posix/gfx_library.cpp)
   target_sources(venture_runtime PRIVATE platform/posix/profile.cpp)
   target_sources(venture_runtime PRIVATE platform/posix/runtime_qos.cpp)
   target_sources(venture_runtime PRIVATE platform/posix/cpu_affinity.cpp)
@@ -129,7 +131,7 @@ add_custom_command(TARGET venture-runtime POST_BUILD
     "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/${venture_ffmpeg_archive}"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VENTURE_FFMPEG_BASE}/signature/release.asc"
     "$<TARGET_FILE_DIR:venture-runtime>/LICENSES/${venture_ffmpeg_archive}.asc" VERBATIM)
-foreach(notice IN ITEMS dav1d.txt nv-codec-headers.txt libva.txt vaapi.c av1-reconfigure.patch)
+foreach(notice IN ITEMS dav1d.txt nv-codec-headers.txt libva.txt vaapi.c video-decode.patch)
   if(EXISTS "${VENTURE_FFMPEG_ROOT}/share/licenses/${notice}")
     add_custom_command(TARGET venture-runtime POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VENTURE_FFMPEG_ROOT}/share/licenses/${notice}"

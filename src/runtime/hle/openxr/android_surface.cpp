@@ -72,7 +72,7 @@ struct AndroidSurface {
     if (frame && frame->image) {
       // A decoder's GPU picture at the swapchain's size: one GPU copy, no
       // pixels through system memory.
-      auto result = upload.publish(chain, *frame->image);
+      auto result = upload.publish(chain, frame->image);
       if (result == XR_ERROR_VALIDATION_FAILURE) {
         // Keep the last published image, and have producers send pixels.
         if (!shared_image_rejected)

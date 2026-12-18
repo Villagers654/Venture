@@ -247,10 +247,15 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
     const std::array<std::uint8_t, 4> expected{51, 102, 153, 255};
     CHECK(reader.read_pixel(3, 1) == expected);
     CHECK(android::window_shared_image_consumer(window.get()));
-    // The window lets go of the picture with its next frame; the import
-    // cache must not keep the producer's reference.
+    // A submitted GPU copy can outlive the window's last reference.
+    // Reusing the uploader for a CPU frame must retire that copy and
+    // return its allocation to the producer.
     std::vector<std::uint8_t> rgba(4 * 2 * 4, 0);
     REQUIRE(android::publish_window_rgba(window.get(), rgba, 4, 2) == 0);
+    REQUIRE(xg::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
+    REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+    end.displayTime = frame.predictedDisplayTime;
+    REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
     CHECK(picture.use_count() == 1);
   } else {
     MESSAGE("Shared-image import not available on this Vulkan device; GPU picture path not exercised");

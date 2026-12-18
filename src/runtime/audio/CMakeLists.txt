@@ -26,7 +26,7 @@ endif()
 if(VENTURE_FFMPEG_VERSION VERSION_LESS 8.1.4)
   target_compile_definitions(venture_audio PRIVATE VENTURE_LEGACY_FFMPEG_AVC=1)
 endif()
-if(NOT EXISTS "${VENTURE_FFMPEG_ROOT}/share/licenses/av1-reconfigure.patch")
+if(NOT EXISTS "${VENTURE_FFMPEG_ROOT}/share/licenses/video-decode.patch")
   # Older local media bundles can submit a larger AV1 frame to an undersized
   # GPU session. Use dav1d with GPU presentation until they are updated.
   target_compile_definitions(venture_audio PRIVATE VENTURE_LEGACY_FFMPEG_AV1=1)
@@ -42,7 +42,7 @@ if(NOT TARGET Python3::Interpreter)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
 endif()
 set(media_generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
-foreach(media_shader IN ITEMS yuv_rgba yuv_nv12)
+foreach(media_shader IN ITEMS yuv_rgba yuv_nv12 yuv_mapped)
   set(module ${media_generated}/${media_shader}_comp)
   set(source ${PROJECT_SOURCE_DIR}/src/runtime/media/shaders/${media_shader}.comp)
   add_custom_command(OUTPUT ${module}.inc

@@ -8,6 +8,7 @@
 #include <vector>
 #include "common/log.h"
 #include "gfx/angle.h"
+#include "gfx/shared_texture.h"
 #include "hle/egl/egl.h"
 #include "java/jvm.h"
 
@@ -229,7 +230,10 @@ void JNICALL gl_names(JNIEnv* env, jclass, jint op, jint n, jintArray names, jin
     case 1: GL(PFNGLGENBUFFERSPROC, glGenBuffers)(n, values.data()); break;
     case 2: GL(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers)(n, values.data()); break;
     case 3: GL(PFNGLGENRENDERBUFFERSPROC, glGenRenderbuffers)(n, values.data()); break;
-    case 4: GL(PFNGLDELETETEXTURESPROC, glDeleteTextures)(n, values.data()); break;
+    case 4:
+      GL(PFNGLDELETETEXTURESPROC, glDeleteTextures)(n, values.data());
+      gfx::external_textures_deleted(n, values.data());
+      break;
     case 5: GL(PFNGLDELETEBUFFERSPROC, glDeleteBuffers)(n, values.data()); break;
     case 6: GL(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers)(n, values.data()); break;
     case 7: GL(PFNGLDELETERENDERBUFFERSPROC, glDeleteRenderbuffers)(n, values.data()); break;
@@ -367,6 +371,11 @@ jint JNICALL gl_attrib_location(JNIEnv* env, jclass, jint program, jstring name)
 jint JNICALL gl_uniform_location(JNIEnv* env, jclass, jint program, jstring name) {
   return GL(PFNGLGETUNIFORMLOCATIONPROC, glGetUniformLocation)(program, utf8(env, name).c_str());
 }
+void JNICALL gl_bind_texture(JNIEnv* env, jclass, jint target, jint texture) {
+  if (target == GL_TEXTURE_EXTERNAL_OES)
+    guarded(env, [&] { return gfx::bind_external_texture(texture); });
+  else GL(PFNGLBINDTEXTUREPROC, glBindTexture)(target, texture);
+}
 void JNICALL gl_bind_attrib_location(JNIEnv* env, jclass, jint program, jint index, jstring name) {
   GL(PFNGLBINDATTRIBLOCATIONPROC, glBindAttribLocation)(program, index, utf8(env, name).c_str());
 }
@@ -438,7 +447,7 @@ void register_natives(JNIEnv* env) {
     FORWARD(glBindBuffer, "(II)V", PFNGLBINDBUFFERPROC, void, jint, jint),
     FORWARD(glBindFramebuffer, "(II)V", PFNGLBINDFRAMEBUFFERPROC, void, jint, jint),
     FORWARD(glBindRenderbuffer, "(II)V", PFNGLBINDRENDERBUFFERPROC, void, jint, jint),
-    FORWARD(glBindTexture, "(II)V", PFNGLBINDTEXTUREPROC, void, jint, jint),
+    METHOD("glBindTexture", "(II)V", gl_bind_texture),
     FORWARD(glBlendFunc, "(II)V", PFNGLBLENDFUNCPROC, void, jint, jint),
     FORWARD(glCheckFramebufferStatus, "(I)I", PFNGLCHECKFRAMEBUFFERSTATUSPROC, jint, jint),
     FORWARD(glClear, "(I)V", PFNGLCLEARPROC, void, jint),

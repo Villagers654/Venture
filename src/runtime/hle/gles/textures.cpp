@@ -8,6 +8,7 @@
 #include "common/log.h"
 #include "core/process.h"
 #include "gfx/texture_decode.h"
+#include "gfx/shared_texture.h"
 #include "hle/gles/gles_state.h"
 #include "core/memory_pressure.h"
 
@@ -638,6 +639,7 @@ void delete_textures(GLsizei n, const GLuint* ids) {
       }
     }
   delete_buffer_textures(n, ids);
+  external_textures_deleted(n, ids);
 }
 void tex_image2(GLenum t, GLint l, GLint f, GLsizei w, GLsizei h, GLint b,
                 GLenum format, GLenum type, const void* p) {
@@ -809,6 +811,10 @@ void active_texture(GLenum unit) {
     state->active_texture_unit = unit - GL_TEXTURE0;
 }
 void bind_texture(GLenum target, GLuint texture) {
+  if (target == GL_TEXTURE_EXTERNAL_OES) {
+    bind_external_texture(texture);
+    return;
+  }
   angle_function<PFNGLBINDTEXTUREPROC, "glBindTexture">()(target, texture);
   const int slot = unit_slot(target);
   auto* state = current_gl_dispatch_state();

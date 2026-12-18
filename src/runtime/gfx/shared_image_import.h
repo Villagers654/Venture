@@ -49,6 +49,22 @@ class SharedImageImports {
         resolve("vkGetMemoryWin32HandlePropertiesKHR"));
 #endif
   }
+  // ANGLE needs the exact creation parameters to borrow a VkImage.
+  // The returned chain references the caller's external descriptor.
+  static VkImageCreateInfo create_info(const SharedImage& shared, VkExternalMemoryImageCreateInfo& external) {
+    external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, shared.handle_type};
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VkFormat(shared.format);
+    info.extent = {shared.width, shared.height, 1};
+    info.mipLevels = info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = shared.usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return info;
+  }
   // The image (UNDEFINED layout on first import), or VK_NULL_HANDLE. Imports
   // of allocations the producer has freed are released here.
   VkImage import(const SharedImage& shared, VkResult* failure = nullptr) {
@@ -72,18 +88,8 @@ class SharedImageImports {
       entries_.erase(oldest);
     }
     Entry entry{shared.id, clock_, shared.allocation};
-    VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
-                                             shared.handle_type};
-    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external};
-    info.imageType = VK_IMAGE_TYPE_2D;
-    info.format = VkFormat(shared.format);
-    info.extent = {shared.width, shared.height, 1};
-    info.mipLevels = info.arrayLayers = 1;
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
-    info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = shared.usage;
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkExternalMemoryImageCreateInfo external{};
+    const auto info = create_info(shared, external);
     auto result = create_image_(device_, &info, nullptr, &entry.image);
     if (result != VK_SUCCESS) return fail(entry, result, failure);
     VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, entry.image,

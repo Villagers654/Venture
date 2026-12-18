@@ -1,6 +1,7 @@
 #include "java/execution_freeze.h"
 
 #include <chrono>
+#include <thread>
 #include <unordered_map>
 #include "java/jvm.h"
 #include "java/internal.h"
@@ -384,6 +385,7 @@ bool ExecutionFreeze::freeze(std::string* error) {
   jthread* threads = nullptr;
   status = p.ti->GetAllThreads(&count, &threads);
   if (status != JVMTI_ERROR_NONE) { env->DeleteLocalRef(current); return fail("JVMTI thread census", status); }
+  const auto drain_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
   bool complete = true;
   std::string blocker;  // the first application thread still running native code
   for (jint i = 0; i < count; ++i) {
@@ -420,6 +422,20 @@ bool ExecutionFreeze::freeze(std::string* error) {
             } else complete = false;
           }
         }
+        auto active_native = [&](jint state) {
+          return (state & JVMTI_THREAD_STATE_IN_NATIVE) &&
+                 !(state & (JVMTI_THREAD_STATE_WAITING | JVMTI_THREAD_STATE_SLEEPING |
+                            JVMTI_THREAD_STATE_BLOCKED_ON_MONITOR_ENTER)) &&
+                 !in_application_native(p.ti, env, threads[i], state) &&
+                 !in_network_wait(p.ti, threads[i], state) && !in_host_query(p.ti, threads[i], state);
+        };
+        // A player can still be finishing a database call or UI draw.
+        // Let short calls return before suspension, sharing one time
+        // budget across threads. The post-suspension check is authoritative.
+        jint before{};
+        while (app_thread && std::chrono::steady_clock::now() < drain_end &&
+               p.ti->GetThreadState(threads[i], &before) == JVMTI_ERROR_NONE && active_native(before))
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
         status = p.ti->SuspendThread(threads[i]);
         if (status == JVMTI_ERROR_NONE) {
           auto ref = static_cast<jthread>(env->NewGlobalRef(threads[i]));
@@ -438,11 +454,7 @@ bool ExecutionFreeze::freeze(std::string* error) {
           jint suspended_frames = -1;
           const bool java_left = p.ti->GetFrameCount(threads[i], &suspended_frames) == JVMTI_ERROR_NONE &&
                                  suspended_frames == 0;
-          if (app_thread && !java_left && (state & JVMTI_THREAD_STATE_IN_NATIVE) &&
-              !(state & (JVMTI_THREAD_STATE_WAITING | JVMTI_THREAD_STATE_SLEEPING |
-                         JVMTI_THREAD_STATE_BLOCKED_ON_MONITOR_ENTER)) &&
-              !in_application_native(p.ti, env, threads[i], state) && !in_network_wait(p.ti, threads[i], state) &&
-              !in_host_query(p.ti, threads[i], state)) {
+          if (app_thread && !java_left && active_native(state)) {
             complete = false;
             if (blocker.empty()) blocker = describe(p.ti, threads[i], state);
           }

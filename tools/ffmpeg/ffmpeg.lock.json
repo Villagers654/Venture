@@ -3,9 +3,12 @@
   "url": "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz",
   "sha256": "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac",
   "strip": "ffmpeg-8.1.4",
-  "av1_reconfigure": {
-    "source_sha256": "ca2fde764f6d3a3f8a691b392efe330a28b0dec300086ddef97462f38d540ff1",
-    "patch_sha256": "bc260dd2ad06b9c465c4fd63685e9362776a9771c3ea0b364d9782516ecb06d6"
+  "video_decode_patch": {
+    "source_sha256": {
+      "libavcodec/av1dec.c": "ca2fde764f6d3a3f8a691b392efe330a28b0dec300086ddef97462f38d540ff1",
+      "libavutil/hwcontext_vulkan.c": "c22c79badd3c65ddfdc0fc38b48260f15adb3451ed776e8b1d796655bd6458e4"
+    },
+    "patch_sha256": "ed28eadc926a6f523257cf1bced184ca65f2d321a98fe8c488b26ad1edaabf08"
   },
   "signature_sha256": "d794de75a9c52410b1c4bcebcd71ce1605e1745abcd210c3ffeb346f4ddce819",
   "key_url": "https://ffmpeg.org/ffmpeg-devel.asc",

@@ -62,7 +62,7 @@ struct HostGpu {
   struct Extent {
     std::uint32_t width = 0, height = 0;
     bool fits(std::uint32_t w, std::uint32_t h) const { return w <= width && h <= height; }
-  } d3d11_kmt, d3d11_nt;
+  } d3d11_kmt, d3d11_nt, d3d11_kmt_sampled, d3d11_nt_sampled;
   std::uint32_t local_memory = 0;
 #endif
 };

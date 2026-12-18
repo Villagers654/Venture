@@ -1,0 +1,45 @@
+#version 450
+// Sample cached 8-bit planar 4:2:0 directly from the decoder's buffer.
+// Each invocation handles four columns by two rows at native resolution.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 2, rgba8) uniform writeonly image2D target;
+layout(std430, binding = 4) readonly buffer Input { uint words[]; };
+layout(push_constant) uniform Params {
+  vec4 r, g, b;
+  ivec2 size;
+  int y, cb, cr, yPitch, uvPitch; // word offsets and strides
+} p;
+
+// The two chroma samples belong to one 32-bit word. Read just the one
+// neighbouring word needed for bilinear reconstruction. Clamp at edges.
+vec4 chroma(int offset, int x) {
+  int i = offset + (x >> 3);
+  vec4 value = unpackUnorm4x8(words[i]);
+  vec4 samples;
+  if ((x & 4) == 0)
+    samples = vec4(x > 0 ? unpackUnorm4x8(words[i-1]).w : value.x, value.xyz);
+  else
+    samples = vec4(value.yzw, x+4 < p.size.x ? unpackUnorm4x8(words[i+1]).x : value.w);
+  return mix(samples.yyzz, samples.xzyw, 0.25);
+}
+
+void row(ivec2 pos, vec4 u, vec4 v) {
+  vec4 y = unpackUnorm4x8(words[p.y + pos.y * p.yPitch + (pos.x >> 2)]) * p.r.x;
+  vec4 r = y + v*p.r.z + p.r.w;
+  vec4 g = y + u*p.g.y + v*p.g.z + p.g.w;
+  vec4 b = y + u*p.b.y + p.b.w;
+  for (int i = 0; i < 4; ++i)
+    imageStore(target, pos + ivec2(i, 0), vec4(r[i], g[i], b[i], 1.0));
+}
+
+void main() {
+  ivec2 pos = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 2);
+  if (any(greaterThanEqual(pos, p.size))) return;
+  int u = p.cb + (pos.y >> 1)*p.uvPitch;
+  int v = p.cr + (pos.y >> 1)*p.uvPitch;
+  vec4 cb = chroma(u, pos.x), cr = chroma(v, pos.x);
+  int up = pos.y == 0 ? 0 : p.uvPitch;
+  int down = pos.y+2 < p.size.y ? p.uvPitch : 0;
+  row(pos, mix(cb, chroma(u-up, pos.x), 0.25), mix(cr, chroma(v-up, pos.x), 0.25));
+  row(pos+ivec2(0,1), mix(cb, chroma(u+down, pos.x), 0.25), mix(cr, chroma(v+down, pos.x), 0.25));
+}

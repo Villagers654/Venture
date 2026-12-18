@@ -42,6 +42,12 @@ class D3D11Processor {
            input_width == frames.width && input_height == frames.height && width == w && height == h;
   }
  protected:
+  bool adapter_desc(DXGI_ADAPTER_DESC& desc) const {
+    Ptr<IDXGIDevice> dxgi;
+    Ptr<IDXGIAdapter> adapter;
+    return SUCCEEDED(device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+           SUCCEEDED(adapter->GetDesc(&desc));
+  }
   bool configure(const AVHWFramesContext& frames, int w, int h, DXGI_FORMAT output, const std::uint8_t* luid) {
     auto* hw = static_cast<AVD3D11VADeviceContext*>(frames.device_ctx->hwctx);
     input_device = hw->device;
@@ -49,11 +55,8 @@ class D3D11Processor {
         FAILED(hw->device_context->QueryInterface(IID_PPV_ARGS(&processor_context))))
       return false;
     if (luid) {
-      Ptr<IDXGIDevice> dxgi;
-      Ptr<IDXGIAdapter> adapter;
       DXGI_ADAPTER_DESC desc{};
-      if (FAILED(device.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) ||
-          FAILED(adapter->GetDesc(&desc)) || std::memcmp(&desc.AdapterLuid, luid, sizeof(LUID)) ||
+      if (!adapter_desc(desc) || std::memcmp(&desc.AdapterLuid, luid, sizeof(LUID)) ||
           !completion.create(hw->device, hw->device_context)) return false;
     }
     input_width = frames.width;
@@ -114,20 +117,29 @@ class D3D11Nv12 : public D3D11Processor {
   // matching coefficients on both sides. Some drivers reject a BT.2020
   // pair even for simple P010 truncation. Keep RGB presentation separate.
   static constexpr auto output = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
-  static DXGI_COLOR_SPACE_TYPE input(const AVFrame& f) {
-    return f.color_range == AVCOL_RANGE_JPEG ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709 : output;
-  }
   AVPixelFormat format = AV_PIX_FMT_NONE;
   DXGI_COLOR_SPACE_TYPE source = output;
+  bool full = false;
  public:
   bool matches(const AVHWFramesContext& frames, const AVFrame& f) const {
-    return format == frames.sw_format && source == input(f) &&
+    return format == frames.sw_format && full == (f.color_range == AVCOL_RANGE_JPEG) &&
            D3D11Processor::matches(frames, f.width, f.height);
   }
   bool create(const AVHWFramesContext& frames, const AVFrame& f) {
     if (!configure(frames, f.width, f.height, DXGI_FORMAT_NV12, nullptr)) return false;
     format = frames.sw_format;
-    source = input(f);
+    full = f.color_range == AVCOL_RANGE_JPEG;
+    if (full) {
+      // Intel's full-to-studio YUV blit filters chroma even at 1:1.
+      // Keep the fast P010 truncation but normalize in nv12::convert,
+      // which preserves each sample. NV12 needs no blit in that case.
+      DXGI_ADAPTER_DESC desc{};
+      if (adapter_desc(desc) && desc.VendorId == 0x8086) {
+        if (format == AV_PIX_FMT_NV12) return false;
+      } else {
+        source = DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709;
+      }
+    }
     Ptr<ID3D11VideoProcessorEnumerator1> capabilities;
     BOOL supported = FALSE;
     const auto from = format == AV_PIX_FMT_P010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
@@ -145,6 +157,7 @@ class D3D11Nv12 : public D3D11Processor {
     return SUCCEEDED(device->CreateTexture2D(&d, nullptr, &texture)) &&
            SUCCEEDED(video->CreateVideoProcessorOutputView(texture.Get(), formats.Get(), &out, &view));
   }
+  bool normalized() const { return source != output; }
   ID3D11Texture2D* convert(const AVHWFramesContext& frames, const AVFrame& f) {
     return blit(frames, f, view.Get(), source, output) ? texture.Get() : nullptr;
   }
@@ -159,13 +172,17 @@ class D3D11Surface : public D3D11Processor {
     ~Slot() { if (nt) CloseHandle(nt); }
   };
   SurfacePool<Slot> slots;
-  bool nt_handles = false;
+  bool nt_handles = false, sampled = false;
   gfx::HostGpu gpu;
  public:
   bool create(const AVHWFramesContext& frames, int w, int h, const gfx::HostGpu& host) {
     gpu = host;
-    nt_handles = !gpu.d3d11_kmt.fits(UINT(w), UINT(h));
-    if (nt_handles && !gpu.d3d11_nt.fits(UINT(w), UINT(h))) return false;
+    // Prefer a directly sampleable import. Keep the GPU copy path
+    // available on drivers that can import a transfer source only.
+    const bool kmt = gpu.d3d11_kmt_sampled.fits(UINT(w), UINT(h));
+    sampled = kmt || gpu.d3d11_nt_sampled.fits(UINT(w), UINT(h));
+    nt_handles = sampled ? !kmt : !gpu.d3d11_kmt.fits(UINT(w), UINT(h));
+    if (!sampled && nt_handles && !gpu.d3d11_nt.fits(UINT(w), UINT(h))) return false;
     return configure(frames, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, gpu.luid.data());
   }
 
@@ -200,6 +217,7 @@ class D3D11Surface : public D3D11Processor {
       shared.height = d.Height;
       shared.format = VK_FORMAT_R8G8B8A8_UNORM;
       shared.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      if (sampled) shared.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
       shared.handle_type = nt_handles ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT
                                      : VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
       shared.handle = reinterpret_cast<std::intptr_t>(handle);

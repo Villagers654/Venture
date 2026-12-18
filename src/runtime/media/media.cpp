@@ -908,7 +908,7 @@ bool hardware_decoder(std::string_view mime) {
   if (!codec) return false;
 #ifdef _WIN32
   if (preference != "vulkan" && preference != "cuda" && preference != "vaapi" && offers(api, codec, AV_HWDEVICE_TYPE_D3D11VA)) {
-    auto host = gfx::host_gpu();
+    auto host = vulkan_video::presentation_gpu(*lib, false);
     if (auto device = d3d11_device(api, host ? host->dxgi_adapter : -1)) {
       bool supported = d3d11_supports(device, id);
       api.av_buffer_unref(&device);
@@ -1011,7 +1011,7 @@ int Decoder::open(const Track& t,bool surface,bool shared_images,DecodePolicy po
   const bool use_gpu=pixels>=1024LL*576 || av1 || (surface && sd_engine && pixels>=640LL*360);
   const bool gpu_allowed=video && (use_gpu || !preference.empty()) && hardware_video_allowed();
   if(allow_hardware && gpu_allowed && preference!="software") {
-    const auto host=gfx::host_gpu();
+    const auto host=vulkan_video::presentation_gpu(*s.library,s.shared_consumer);
     const bool nvdec=policy!=DecodePolicy::d3d11 && allow_nvdec(preference,codec->id) &&
                      offers(a,codec,AV_HWDEVICE_TYPE_CUDA);
     const bool vaapi=allow_vaapi(preference) && offers(a,codec,AV_HWDEVICE_TYPE_VAAPI);
@@ -1382,7 +1382,7 @@ int Decoder::Impl::convert(AVFrame* f,VideoFrame* out,int output_width,int outpu
         const bool create=!slot || !slot->matches(frames,*f,high);
         if(create)slot=std::make_shared<D3D11Readback>(library,frames,*f,high);
         if(!slot->download(*f,planes,packed))break;
-        if(packed)planes.color_range=AVCOL_RANGE_MPEG;
+        if(packed && nv12_processor->normalized())planes.color_range=AVCOL_RANGE_MPEG;
         f=&planes;
         // A tightly packed mapping already has Android's byte layout.
         // Keep it mapped until the last reference to this output is gone.

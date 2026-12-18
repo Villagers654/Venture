@@ -504,7 +504,7 @@ def package(build, output, angle, strip, readobj):
     recipe = json.loads((bin_dir / "venture-ffmpeg.json").read_text())["recipe"]
     for key, notice in (("dav1d", "dav1d.txt"), ("nv_codec_headers", "nv-codec-headers.txt"),
                         ("libva", "libva.txt"), ("libva", "vaapi.c"),
-                        ("av1_reconfigure", "av1-reconfigure.patch")):
+                        ("video_decode_patch", "video-decode.patch")):
         if key in recipe:
             copy(bin_dir / "LICENSES" / notice, output / "licenses/ffmpeg" / notice)
     (output / "licenses/ffmpeg/SOURCE.txt").write_text(
@@ -514,8 +514,8 @@ def package(build, output, angle, strip, readobj):
         "https://github.com/Villagers654/Venture/releases\n\n"
         f"SHA-256 {recipe['sha256']}\n"
         f"Upstream: https://ffmpeg.org/releases/ffmpeg-{recipe['version']}.tar.xz\n"
-        + ("Apply av1-reconfigure.patch with patch -p1 in the extracted source tree before building.\n"
-           if "av1_reconfigure" in recipe else "")
+        + ("Apply video-decode.patch with patch -p1 in the extracted source tree before building.\n"
+           if "video_decode_patch" in recipe else "")
         + ("The Linux build includes the optional VA-API loader in vaapi.c.\n" if "libva" in recipe else ""),
         encoding="utf-8")
     if windows:

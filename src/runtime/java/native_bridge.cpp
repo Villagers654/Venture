@@ -518,11 +518,14 @@ void bind_class(JNIEnv* env, jclass cls) {
         visible.push_back(lib);
   }
   if (visible.empty()) return;
-  auto encoded = mangle(from_modified_utf8(owner));
-  bool relevant = false;
-  for (const auto& lib : visible)
-    for (const auto& [name, addr] : lib->exports)
-      if (name.starts_with("Java_" + encoded + "_")) relevant = true;
+  // This runs for every class loaded by the app, including on decoder
+  // threads. The exported names are sorted. Only the first possible match
+  // can establish whether reflection and binding are needed.
+  const auto prefix = "Java_" + mangle(from_modified_utf8(owner)) + "_";
+  const bool relevant = std::ranges::any_of(visible, [&](const auto& lib) {
+    const auto it = lib->exports.lower_bound(prefix);
+    return it != lib->exports.end() && it->first.starts_with(prefix);
+  });
   if (!relevant) return;
   binding.insert(owner);
   struct Erase {

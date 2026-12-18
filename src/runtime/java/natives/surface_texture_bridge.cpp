@@ -82,13 +82,14 @@ jlongArray JNICALL update(JNIEnv* env,jclass,jlong handle,jint texture,jlong ser
     auto context=angle_function<PFNEGLGETCURRENTCONTEXTPROC,"eglGetCurrentContext">()();
     if(context==EGL_NO_CONTEXT)throw std::runtime_error("updateTexImage requires the attached GL context");
     auto bind=angle_function<PFNGLBINDTEXTUREPROC,"glBindTexture">();
+    auto binding=bind_external_texture(GLuint(texture));
     SharedTexture source;
     std::shared_ptr<SharedTextureStorage> storage;
     {std::lock_guard lock(w->lock);storage=std::move(w->texture_storage);}
     if(frame->image) {
       // Reuse the consumer's storage across updates, including codec seeks.
       std::string failure;
-      if(!shared_image_texture(frame->image,storage,&source,&failure)) {
+      if(!shared_image_texture(frame->image,binding,storage,&source,&failure)) {
         // Later pictures arrive as pixels; this one is skipped.
         {std::lock_guard lock(w->lock);w->shared_image_consumer=false;}
         log::warn("media","SurfaceTexture cannot import GPU video pictures ({}); using CPU frames",failure);
@@ -122,8 +123,7 @@ jlongArray JNICALL update(JNIEnv* env,jclass,jlong handle,jint texture,jlong ser
     // updateTexImage implicitly binds the attached external texture. Publish
     // writes before a shared render context samples its EGLImage sibling.
     if(source.image!=EGL_NO_IMAGE_KHR) {
-      bind(GL_TEXTURE_EXTERNAL_OES,texture);
-      angle_function<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC,"glEGLImageTargetTexture2DOES">()(GL_TEXTURE_EXTERNAL_OES,source.image);
+      attach_external_image(binding,source.image);
       if(!frame->image)angle_function<PFNEGLDESTROYIMAGEKHRPROC,"eglDestroyImageKHR">()(display,source.image);
     }
     angle_function<PFNGLDELETETEXTURESPROC,"glDeleteTextures">()(1,&source.texture);
@@ -137,8 +137,8 @@ jlongArray JNICALL update(JNIEnv* env,jclass,jlong handle,jint texture,jlong ser
     if(!serial || (serial<120 && frame->serial>=120))
       log::info("media","SurfaceTexture {} acquired frame {} ({}x{}, GPU={})",
                 texture,frame->serial,frame->width,frame->height,bool(frame->image));
-    if(av::enabled())av::emit("surface_texture_update",std::format("\"texture\":{},\"serial\":{},\"pts_ns\":{},\"width\":{},\"height\":{},\"gpu\":{},\"start_ns\":{}",
-      texture,frame->serial,frame->timestamp_ns,frame->width,frame->height,bool(frame->image),start));
+    if(av::enabled())av::emit("surface_texture_update",std::format("\"texture\":{},\"serial\":{},\"pts_ns\":{},\"width\":{},\"height\":{},\"gpu\":{},\"direct\":{},\"start_ns\":{}",
+      texture,frame->serial,frame->timestamp_ns,frame->width,frame->height,bool(frame->image),source.direct,start));
     jlong values[]={static_cast<jlong>(frame->serial),frame->timestamp_ns};auto result=env->NewLongArray(2);
     if(result)env->SetLongArrayRegion(result,0,2,values);return result;
   });

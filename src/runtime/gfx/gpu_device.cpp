@@ -885,14 +885,8 @@ void publish_host_gpu() {
   }
   const bool sharing = std::ranges::find(device_enabled, shared_image_extension) != device_enabled.end();
 #ifdef _WIN32
-  if (id.deviceLUIDValid) {
-    if (sharing) probe_d3d11_images(host, id, gpu.get_instance_proc_addr, gpu.instance, gpu.physical_device);
-    for (const auto& adapter : platform::display_adapters())
-      if (!std::memcmp(adapter.luid.data(), id.deviceLUID, VK_LUID_SIZE)) {
-        host.dxgi_adapter = adapter.index;
-        break;
-      }
-  }
+  host.dxgi_adapter = dxgi_adapter_index(id);
+  if (sharing) probe_d3d11_images(host, id, gpu.get_instance_proc_addr, gpu.instance, gpu.physical_device);
 #endif
   set_host_gpu(host);
   note_shared_image_device(gpu.device, sharing);

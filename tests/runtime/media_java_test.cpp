@@ -16,6 +16,7 @@
 #include "android/native_window.h"
 #include "gfx/angle.h"
 #include "gfx/shared_texture.h"
+#include "hle/egl/egl.h"
 #include "shared_image_test_support.h"
 #include <cstdlib>
 #include <array>
@@ -42,12 +43,14 @@ static void check_surface_texture_gl(JNIEnv* env) {
   const EGLint ca[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE},pa[]={EGL_WIDTH,2,EGL_HEIGHT,2,EGL_NONE};
   auto context=EGL_CALL(PFNEGLCREATECONTEXTPROC,"eglCreateContext",display,config,EGL_NO_CONTEXT,ca);
   REQUIRE(context!=EGL_NO_CONTEXT);
+  gles_context_created(context);
   auto surface=EGL_CALL(PFNEGLCREATEPBUFFERSURFACEPROC,"eglCreatePbufferSurface",display,config,pa);
   REQUIRE(surface!=EGL_NO_SURFACE);
-  REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,context));
+  REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,context));gles_context_bound(context);
   auto consumer=EGL_CALL(PFNEGLCREATECONTEXTPROC,"eglCreateContext",display,config,context,ca);REQUIRE(consumer!=EGL_NO_CONTEXT);
+  gles_context_created(consumer,context);
   GLuint texture=0;GL_CALL(PFNGLGENTEXTURESPROC,"glGenTextures",1,&texture);
-  GL_CALL(PFNGLBINDTEXTUREPROC,"glBindTexture",GL_TEXTURE_EXTERNAL_OES,texture);
+  bind_external_texture(texture);
   GL_CALL(PFNGLTEXPARAMETERIPROC,"glTexParameteri",GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
   auto cls=env->FindClass("android/graphics/SurfaceTexture");REQUIRE(cls);
   auto object=env->NewObject(cls,env->GetMethodID(cls,"<init>","(I)V"),jint(texture));REQUIRE(object);
@@ -72,7 +75,7 @@ static void check_surface_texture_gl(JNIEnv* env) {
   for(int channel=0;channel<2;++channel) {
     std::vector<std::uint8_t> rgba(16,0);for(int pixel=0;pixel<4;++pixel){rgba[pixel*4+channel]=255;rgba[pixel*4+3]=255;}
     REQUIRE(android::publish_window_rgba(window.get(),rgba,2,2,false,channel*1000)==0);
-    GL_CALL(PFNGLBINDTEXTUREPROC,"glBindTexture",GL_TEXTURE_EXTERNAL_OES,0);
+    bind_external_texture(0);
     env->CallVoidMethod(object,env->GetMethodID(cls,"updateTexImage","()V"));
     if(env->ExceptionCheck())env->ExceptionDescribe();REQUIRE_FALSE(env->ExceptionCheck());
     auto timestamp=env->CallLongMethod(object,env->GetMethodID(cls,"getTimestamp","()J"));REQUIRE_FALSE(env->ExceptionCheck());
@@ -84,22 +87,23 @@ static void check_surface_texture_gl(JNIEnv* env) {
     GLint row=0,bound=0;GL_CALL(PFNGLGETINTEGERVPROC,"glGetIntegerv",GL_UNPACK_ROW_LENGTH,&row);CHECK(row==7);
     GL_CALL(PFNGLGETINTEGERVPROC,"glGetIntegerv",GL_PIXEL_UNPACK_BUFFER_BINDING,&bound);CHECK(bound==unpack);
     CHECK(GL_CALL(PFNGLGETERRORPROC,"glGetError")==GL_NO_ERROR);
-    REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,consumer));
-    GL_CALL(PFNGLBINDTEXTUREPROC,"glBindTexture",GL_TEXTURE_EXTERNAL_OES,texture);
+    REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,consumer));gles_context_bound(consumer);
+    bind_external_texture(texture);
     GL_CALL(PFNGLUSEPROGRAMPROC,"glUseProgram",program);GL_CALL(PFNGLVIEWPORTPROC,"glViewport",0,0,2,2);
     GL_CALL(PFNGLDRAWARRAYSPROC,"glDrawArrays",GL_TRIANGLES,0,3);
     GL_CALL(PFNGLREADPIXELSPROC,"glReadPixels",0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel.data());
     CHECK(pixel[channel]==255);CHECK(pixel[1-channel]==0);
-    REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,context));
+    REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,context));gles_context_bound(context);
   }
   // A decoder's GPU picture, exported by another device on this GPU, reaches
   // the external texture by a GPU copy.
   CHECK(android::window_shared_image_consumer(window.get())==gl_imports_shared_images());
+  std::weak_ptr<test::ExportedImage> last;
   if(gl_imports_shared_images()) {
     test::ExportedImage exported(gpu_device(),2,2,{{0.2f,0.4f,0.6f,1.0f}});
     auto picture=std::make_shared<SharedImage>(exported.shared);
     REQUIRE(android::publish_window_image(window.get(),picture,2,2,5000)==0);
-    GL_CALL(PFNGLBINDTEXTUREPROC,"glBindTexture",GL_TEXTURE_EXTERNAL_OES,0);
+    bind_external_texture(0);
     env->CallVoidMethod(object,env->GetMethodID(cls,"updateTexImage","()V"));
     if(env->ExceptionCheck())env->ExceptionDescribe();REQUIRE_FALSE(env->ExceptionCheck());
     CHECK(env->CallLongMethod(object,env->GetMethodID(cls,"getTimestamp","()J"))==5000);
@@ -114,15 +118,43 @@ static void check_surface_texture_gl(JNIEnv* env) {
     std::vector<std::uint8_t> rgba(16,0);
     REQUIRE(android::publish_window_rgba(window.get(),rgba,2,2,false,6000)==0);
     CHECK(picture.use_count()==1);
+    // The final image supports direct sampling. The consumer context
+    // still has this texture bound when the producer deletes its name.
+    auto direct=std::make_shared<test::ExportedImage>(gpu_device(),2,2,VkClearColorValue{{.8f,.6f,.4f,1.f}},true);
+    direct->shared.allocation=direct;
+    last=direct;
+    auto view=std::shared_ptr<const SharedImage>(direct,&direct->shared);
+    REQUIRE(android::publish_window_image(window.get(),view,2,2,7000)==0);
+    env->CallVoidMethod(object,env->GetMethodID(cls,"updateTexImage","()V"));
+    REQUIRE_FALSE(env->ExceptionCheck());
+    REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,consumer));
+    gles_context_bound(consumer);
+    bind_external_texture(texture);
+    REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,context));
+    gles_context_bound(context);
   } else MESSAGE("GL shared-image import unavailable; GPU picture path not exercised");
   env->CallVoidMethod(object,env->GetMethodID(cls,"release","()V"));REQUIRE_FALSE(env->ExceptionCheck());android::release(window.get());
   env->DeleteLocalRef(object);env->DeleteLocalRef(cls);
   GL_CALL(PFNGLDELETEPROGRAMPROC,"glDeleteProgram",program);GL_CALL(PFNGLDELETESHADERPROC,"glDeleteShader",vertex);GL_CALL(PFNGLDELETESHADERPROC,"glDeleteShader",fragment);
-  GL_CALL(PFNGLDELETETEXTURESPROC,"glDeleteTextures",1,&texture);
+  GL_CALL(PFNGLDELETETEXTURESPROC,"glDeleteTextures",1,&texture);external_textures_deleted(1,&texture);
+  if(gl_imports_shared_images()) {
+    REQUIRE_FALSE(last.expired());
+    REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,consumer));
+    gles_context_bound(consumer);
+    GL_CALL(PFNGLDRAWARRAYSPROC,"glDrawArrays",GL_TRIANGLES,0,3);
+    std::array<std::uint8_t,4> pixel{};
+    GL_CALL(PFNGLREADPIXELSPROC,"glReadPixels",0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel.data());
+    CHECK(pixel==std::array<std::uint8_t,4>{204,153,102,255});
+    bind_external_texture(0);
+    CHECK(last.expired());
+    CHECK(GL_CALL(PFNGLGETERRORPROC,"glGetError")==GL_NO_ERROR);
+    REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,context));
+    gles_context_bound(context);
+  }
   GL_CALL(PFNGLDELETEBUFFERSPROC,"glDeleteBuffers",1,&unpack);
-  EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
-  EGL_CALL(PFNEGLDESTROYSURFACEPROC,"eglDestroySurface",display,surface);EGL_CALL(PFNEGLDESTROYCONTEXTPROC,"eglDestroyContext",display,context);
-  EGL_CALL(PFNEGLDESTROYCONTEXTPROC,"eglDestroyContext",display,consumer);
+  EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);gles_context_bound(EGL_NO_CONTEXT);
+  EGL_CALL(PFNEGLDESTROYSURFACEPROC,"eglDestroySurface",display,surface);EGL_CALL(PFNEGLDESTROYCONTEXTPROC,"eglDestroyContext",display,context);gles_context_destroyed(context);
+  EGL_CALL(PFNEGLDESTROYCONTEXTPROC,"eglDestroyContext",display,consumer);gles_context_destroyed(consumer);
 #undef EGL_CALL
 #undef GL_CALL
 }
@@ -154,10 +186,11 @@ static void measure_surface_texture_rate(JNIEnv* env) {
   std::vector<std::int64_t> acquired_stamps(order?rows:0);
   const EGLint ca[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE},pa[]={EGL_WIDTH,columns,EGL_HEIGHT,rows,EGL_NONE};
   auto context=EGL_CALL(PFNEGLCREATECONTEXTPROC,"eglCreateContext",display,config,EGL_NO_CONTEXT,ca);REQUIRE(context!=EGL_NO_CONTEXT);
+  gles_context_created(context);
   auto surface=EGL_CALL(PFNEGLCREATEPBUFFERSURFACEPROC,"eglCreatePbufferSurface",display,config,pa);REQUIRE(surface!=EGL_NO_SURFACE);
-  REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,context));
+  REQUIRE(EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,surface,surface,context));gles_context_bound(context);
   GLuint texture=0;GL_CALL(PFNGLGENTEXTURESPROC,"glGenTextures",1,&texture);
-  GL_CALL(PFNGLBINDTEXTUREPROC,"glBindTexture",GL_TEXTURE_EXTERNAL_OES,texture);
+  bind_external_texture(texture);
   GL_CALL(PFNGLTEXPARAMETERIPROC,"glTexParameteri",GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
   auto cls=env->FindClass("android/graphics/SurfaceTexture");REQUIRE(cls);
   auto object=env->NewObject(cls,env->GetMethodID(cls,"<init>","(I)V"),jint(texture));REQUIRE(object);
@@ -369,9 +402,9 @@ static void measure_surface_texture_rate(JNIEnv* env) {
   if(const char* count=std::getenv("VENTURE_MEDIA_EXPECT_FRAMES"))CHECK(outputs==std::strtoull(count,nullptr,10));
   env->CallVoidMethod(object,env->GetMethodID(cls,"release","()V"));android::release(window.get());
   env->DeleteLocalRef(object);env->DeleteLocalRef(cls);
-  GL_CALL(PFNGLDELETEPROGRAMPROC,"glDeleteProgram",program);GL_CALL(PFNGLDELETETEXTURESPROC,"glDeleteTextures",1,&texture);
-  EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
-  EGL_CALL(PFNEGLDESTROYSURFACEPROC,"eglDestroySurface",display,surface);EGL_CALL(PFNEGLDESTROYCONTEXTPROC,"eglDestroyContext",display,context);
+  GL_CALL(PFNGLDELETEPROGRAMPROC,"glDeleteProgram",program);GL_CALL(PFNGLDELETETEXTURESPROC,"glDeleteTextures",1,&texture);external_textures_deleted(1,&texture);
+  EGL_CALL(PFNEGLMAKECURRENTPROC,"eglMakeCurrent",display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);gles_context_bound(EGL_NO_CONTEXT);
+  EGL_CALL(PFNEGLDESTROYSURFACEPROC,"eglDestroySurface",display,surface);EGL_CALL(PFNEGLDESTROYCONTEXTPROC,"eglDestroyContext",display,context);gles_context_destroyed(context);
 #undef EGL_CALL
 #undef GL_CALL
 }

@@ -264,7 +264,7 @@ int reference(const media::Track& track, const std::vector<media::Sample>& packe
     ctx->hw_device_ctx = media::vulkan_video::cuda_reference(*library);
     REQUIRE(ctx->hw_device_ctx);
   } else if (backend == "D3D11VA") {
-    const auto host = venture::gfx::host_gpu();
+    const auto host = media::vulkan_video::presentation_gpu(*library, shared);
     std::string index = host && host->dxgi_adapter >= 0 ? std::to_string(host->dxgi_adapter) : "";
     REQUIRE(a.av_hwdevice_ctx_create(&ctx->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA,
                                      index.empty() ? nullptr : index.c_str(), nullptr, 0) == 0);

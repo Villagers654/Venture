@@ -210,7 +210,23 @@ TEST_CASE("OS menu quit stops native and Java execution and preserves unclosed g
     CHECK_FALSE(census.application_quiet(&error, &syncing));
     CHECK(syncing);
     CHECK(error.find("sync0") != std::string::npos);
-    release = true;
+    // A stuck save still blocks shutdown. A sync that finishes while
+    // the stop is being requested must be allowed to return to Java.
+    {
+      java::ExecutionFreeze blocked;
+      error.clear();
+      CHECK_FALSE(blocked.freeze(&error));
+      CHECK(error.find("sync0") != std::string::npos);
+    }
+    {
+      java::ExecutionFreeze completing;
+      std::jthread finish([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        release = true;
+      });
+      CHECK_MESSAGE(completing.freeze(&error), error);
+      CHECK(release.load());
+    }
     env->CallStaticVoidMethod(app, env->GetStaticMethodID(app, "joinSync", "()V"));
     REQUIRE_FALSE(env->ExceptionCheck());
     CHECK_MESSAGE(census.application_quiet(&error, &syncing), error);

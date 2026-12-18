@@ -42,7 +42,8 @@ struct ExportedImage {
   template <class F> F vk(const char* name) {
     return reinterpret_cast<F>(gpu.get_instance_proc_addr(gpu.instance, name));
   }
-  ExportedImage(venture::gfx::GpuDevice& g, std::uint32_t width, std::uint32_t height, VkClearColorValue color) : gpu(g) {
+  ExportedImage(venture::gfx::GpuDevice& g, std::uint32_t width, std::uint32_t height, VkClearColorValue color,
+                bool sampled = false) : gpu(g) {
     float priority = 1;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = gpu.queue_family;
@@ -70,6 +71,7 @@ struct ExportedImage {
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (sampled) info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     REQUIRE(vk<PFN_vkCreateImage>("vkCreateImage")(device, &info, nullptr, &image) == VK_SUCCESS);
     VkMemoryRequirements requirements{};
     vk<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(device, image, &requirements);

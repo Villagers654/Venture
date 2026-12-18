@@ -14,10 +14,7 @@ add_library(venture_gfx STATIC
   angle.cpp anisotropy.cpp blob_cache.cpp foveation.cpp foveation_vulkan.cpp gpu_device.cpp multiview_resolve.cpp pipeline_trace.cpp spirv_precision.cpp queue_probe.cpp queue_sync.cpp dispatch.cpp texture_decode.cpp xr_images.cpp shared_texture.cpp a32_handles.cpp
   ../hle/egl/egl.cpp ../hle/gles/gles.cpp ../hle/gles/gles_a32.cpp ../hle/gles/buffers.cpp ../hle/gles/textures.cpp
   ${generated}/gl_dispatch.cpp ${generated}/egl_dispatch.inc)
-if(WIN32)
-  target_sources(venture_gfx PRIVATE ../platform/win32/gfx_library.cpp)
-else()
-  target_sources(venture_gfx PRIVATE ../platform/posix/gfx_library.cpp)
+if(NOT WIN32)
   target_link_libraries(venture_gfx PRIVATE ${CMAKE_DL_LIBS})
 endif()
 target_include_directories(venture_gfx PUBLIC ${PROJECT_SOURCE_DIR}/src/runtime)

@@ -166,14 +166,11 @@ std::array<std::uint8_t, 16> constant_block(std::uint8_t r, std::uint8_t g,
   return {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
           r,    r,    g,    g,    b,    b,    a,    a};
 }
-std::array<std::uint8_t, 4> sample_texture(GLuint texture) {
+std::array<std::uint8_t, 4> render_pixel(const char* fs, GLuint texture) {
   const char* vs =
       "#version 300 es\nvoid main(){ vec2 "
       "p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); "
       "gl_Position=vec4(p*2.0-1.0,0,1); }";
-  const char* fs =
-      "#version 300 es\nprecision highp float; uniform sampler2D source; out "
-      "vec4 color; void main(){color=texture(source,vec2(0.5));}";
   GLuint shaders[2]{};
   for (int i = 0; i < 2; ++i) {
     shaders[i] = static_cast<GLuint>(
@@ -202,9 +199,14 @@ std::array<std::uint8_t, 4> sample_texture(GLuint texture) {
        GL_TEXTURE_2D, output, 0);
   REQUIRE(call("glCheckFramebufferStatus", GL_FRAMEBUFFER) ==
           GL_FRAMEBUFFER_COMPLETE);
-  call("glBindTexture", GL_TEXTURE_2D, texture);
-  call("glTexParameteri", GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-  call("glTexParameteri", GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  if (texture) {
+    call("glBindTexture", GL_TEXTURE_2D, texture);
+    call("glTexParameteri", GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    call("glTexParameteri", GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  } else {
+    call("glClearColor", 1.f, 0.f, 0.f, 1.f);
+    call("glClear", GL_COLOR_BUFFER_BIT);
+  }
   call("glViewport", 0, 0, 1, 1);
   call("glDrawArrays", GL_TRIANGLES, 0, 3);
   std::array<std::uint8_t, 4> pixel{};
@@ -217,7 +219,21 @@ std::array<std::uint8_t, 4> sample_texture(GLuint texture) {
   for (auto shader : shaders) call("glDeleteShader", shader);
   return pixel;
 }
+std::array<std::uint8_t, 4> sample_texture(GLuint texture) {
+  const char* fs =
+      "#version 300 es\nprecision highp float; uniform sampler2D source; out "
+      "vec4 color; void main(){color=texture(source,vec2(0.5));}";
+  return render_pixel(fs, texture);
+}
 }  // namespace
+TEST_CASE("GLES framebuffer fetch reads the previous offscreen color") {
+  if (!have_angle()) return;
+  EglSession egl;
+  const auto pixel = render_pixel(
+      "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\n"
+      "precision highp float; layout(location=0) inout vec4 color; void main(){color=color.grba;}", 0);
+  CHECK(pixel == std::array<std::uint8_t, 4>{0, 255, 0, 255});
+}
 TEST_CASE("GLES shadow maps preserve data and report mapping state with native validity fallback") {
   if (!have_angle()) return;
   EglSession egl;

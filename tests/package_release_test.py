@@ -89,9 +89,9 @@ archive = LOCK["strip"] + ".tar.xz"
 assert not (layout / "licenses/ffmpeg" / archive).exists()
 source_note = (layout / "licenses/ffmpeg/SOURCE.txt").read_text()
 assert LOCK["sha256"] in source_note and f"Venture-source-{archive}" in source_note
-patch = layout / "licenses/ffmpeg/av1-reconfigure.patch"
+patch = layout / "licenses/ffmpeg/video-decode.patch"
 assert media_recipe["source_patches"] == [patch.name] and patch.name in source_note
-assert hashlib.sha256(patch.read_bytes()).hexdigest() == LOCK["av1_reconfigure"]["patch_sha256"]
+assert hashlib.sha256(patch.read_bytes()).hexdigest() == LOCK["video_decode_patch"]["patch_sha256"]
 assert (layout / "licenses/venture/0BSD.txt").read_bytes() == (ROOT / "LICENSES/0BSD.txt").read_bytes()
 assert (layout / "licenses/xbyak/COPYRIGHT").read_bytes() == (ROOT / "src/jit/xbyak/COPYRIGHT").read_bytes()
 for component in ("fmt", "mcl", "robin_map"):

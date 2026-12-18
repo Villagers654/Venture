@@ -145,7 +145,11 @@ void init_display() {
   // Some Quest shaders rely on zeroed locals. The hyperspace effect in Tales
   // from the Galaxy's Edge increments three uninitialized signed counters up
   // to four. Starting far below zero can hang the GPU when the shutters open.
-  static const char* feature_overrides[]{"allowMultisampledRenderToTextureEmulation",
+  // ANGLE disables framebuffer fetch on desktop Intel because Vulkan WSI
+  // images may lack input-attachment usage. Venture uses pbuffers and
+  // offscreen textures. Skybox requires fetch for its startup shader.
+  static const char* feature_overrides[]{"supportsShaderFramebufferFetch",
+                                         "allowMultisampledRenderToTextureEmulation",
                                          "exposeES32ForTesting", kInitShaderVariables, nullptr};
   // warmUpPipelineCacheAtLink builds placeholder pipelines after every link,
   // and saving a program binary waits for them. Engines that save each

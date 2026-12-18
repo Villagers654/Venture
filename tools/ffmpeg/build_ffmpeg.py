@@ -91,8 +91,8 @@ def validate_cache(base):
         (WINDOWS_TARGET and manifest['recipe']['flags'][len(LOCK['flags'])+1:len(LOCK['flags'])+1+len(LOCK['windows_flags'])] != LOCK['windows_flags']) or
         (not WINDOWS_TARGET and (manifest['recipe'].get('libva') != LOCK['libva'] or
                                  manifest['recipe']['flags'][-len(LOCK['linux_flags']):] != LOCK['linux_flags'])) or
-        manifest['recipe'].get('av1_reconfigure') != LOCK['av1_reconfigure'] or
-        manifest['source_patches'] != ['av1-reconfigure.patch'] or
+        manifest['recipe'].get('video_decode_patch') != LOCK['video_decode_patch'] or
+        manifest['source_patches'] != ['video-decode.patch'] or
         set(manifest['components']) != COMPONENTS):
         raise RuntimeError('FFmpeg cache recipe does not match the pinned lock')
     expected = dict(manifest['artifacts'])
@@ -105,7 +105,7 @@ def validate_cache(base):
     for name, digest in LOCK['nv_codec_headers']['headers_sha256'].items():
         expected['include/ffnvcodec/' + name] = digest
     expected['share/licenses/dav1d.txt'] = LOCK['dav1d']['license_sha256']
-    expected['share/licenses/av1-reconfigure.patch'] = LOCK['av1_reconfigure']['patch_sha256']
+    expected['share/licenses/video-decode.patch'] = LOCK['video_decode_patch']['patch_sha256']
     expected['share/licenses/nv-codec-headers.txt'] = LOCK['nv_codec_headers']['license_sha256']
     for name, digest in expected.items():
         path = install / name
@@ -215,39 +215,53 @@ def git_bash():
     raise RuntimeError('FFmpeg needs Git for Windows bash')
 
 
-def av1_reconfigure(source, build):
-    """Overlay one translation unit. Keep the authenticated source tree pristine.
-
-    FFmpeg 8.1.4 keeps an undersized AV1 hardware session across a sequence
-    change. See FFmpeg 51538457af0 and PR 24980. Retire this overlay when the
-    pinned release renegotiates for both format and size changes.
-    """
-    original = (source / 'libavcodec/av1dec.c').read_text(encoding='utf-8')
-    addition = Path(__file__).with_name('av1_reconfigure.inc').read_text(encoding='utf-8')
-    header = '        case AV1_OBU_SEQUENCE_HEADER:\n'
-    modified = original.replace(header, header + addition)
-    patch = ''.join(difflib.unified_diff(original.splitlines(True), modified.splitlines(True),
-                                         'a/libavcodec/av1dec.c', 'b/libavcodec/av1dec.c'))
-    pin = LOCK['av1_reconfigure']
-    if (hashlib.sha256(modified.encode()).hexdigest() != pin['source_sha256'] or
-            hashlib.sha256(patch.encode()).hexdigest() != pin['patch_sha256']):
-        raise RuntimeError('Unexpected AV1 source or patch')
-    overlay = build / 'libavcodec/av1dec.c'
-    overlay.parent.mkdir(exist_ok=True)
-    if not overlay.exists() or overlay.read_bytes() != modified.encode():
-        overlay.write_bytes(modified.encode())
-    return patch.encode()
+# Keep the authenticated tree pristine. Both adjustments are specific to
+# the pinned decoder, and are shipped together as a reproducible diff.
+DECODE_UNITS = ('libavcodec/av1dec.c', 'libavutil/hwcontext_vulkan.c')
 
 
-def verify_av1_object(build):
-    # The compiler writes a dependency file for every object in this
-    # recipe. If VPATH picked the upstream source, the binary still links
-    # but can submit a larger AV1 picture to the old hardware surface.
-    deps = build / 'libavcodec/av1dec.d'
-    inputs = deps.read_text(encoding='utf-8').replace('\\\n', ' ').split()
-    units = [(build / name).resolve() for name in inputs if Path(name).name == 'av1dec.c']
-    if units != [(build / 'libavcodec/av1dec.c').resolve()]:
-        raise RuntimeError('FFmpeg did not compile the AV1 reconfiguration patch')
+def decode_patch(source, build):
+    changes = []
+    pin = LOCK['video_decode_patch']
+    for name in DECODE_UNITS:
+        original = (source / name).read_text(encoding='utf-8')
+        if name == 'libavcodec/av1dec.c':
+            # FFmpeg 8.1.4 reuses an undersized AV1 session on a sequence
+            # change. See FFmpeg 51538457af0 and PR 24980.
+            addition = Path(__file__).with_name('av1_reconfigure.inc').read_text(encoding='utf-8')
+            header = '        case AV1_OBU_SEQUENCE_HEADER:\n'
+            modified = original.replace(header, header + addition)
+        else:
+            # VUID-VkImageCreateInfo-pNext-06811: decoder allocations have
+            # narrower capabilities than the same formats used for filtering.
+            addition = Path(__file__).with_name('vulkan_decode.inc').read_text(encoding='utf-8')
+            header = '    /* Defaults */\n    if (!hwctx->nb_layers)'
+            modified = original.replace(header, addition.rstrip() + '\n\n' + header)
+            modified = modified.replace('if (!is_lone_dpb && !drm_mod_with_video)',
+                                        'if (!decode_target && !is_lone_dpb && !drm_mod_with_video)')
+        if hashlib.sha256(modified.encode()).hexdigest() != pin['source_sha256'][name]:
+            raise RuntimeError(f'Unexpected patched FFmpeg source: {name}')
+        changes.extend(difflib.unified_diff(original.splitlines(True), modified.splitlines(True),
+                                            'a/' + name, 'b/' + name))
+        overlay = build / name
+        overlay.parent.mkdir(exist_ok=True)
+        if not overlay.exists() or overlay.read_bytes() != modified.encode():
+            overlay.write_bytes(modified.encode())
+    patch = ''.join(changes).encode()
+    if hashlib.sha256(patch).hexdigest() != pin['patch_sha256']:
+        raise RuntimeError('Unexpected FFmpeg decode patch')
+    return patch
+
+
+def verify_decode_objects(build):
+    # If VPATH picked the upstream source, the binary still links but
+    # reintroduces unsafe hardware surface reuse.
+    for name in DECODE_UNITS:
+        unit = build / name
+        deps = unit.with_suffix('.d')
+        inputs = deps.read_text(encoding='utf-8').replace('\\\n', ' ').split()
+        if [(build / path).resolve() for path in inputs if Path(path).name == unit.name] != [unit.resolve()]:
+            raise RuntimeError(f'FFmpeg did not compile patched {name}')
 
 
 def build_dependency():
@@ -415,7 +429,7 @@ def build_dependency():
         vaapi.build(BASE, LOCK['libva'], env, target_flags.split() if TARGET != HOST_TARGET else [])
         flags += LOCK['linux_flags']
     recipe = dict(version=LOCK['version'], sha256=LOCK['sha256'], flags=flags, dav1d=LOCK['dav1d'],
-                  av1_reconfigure=LOCK['av1_reconfigure'],
+                  video_decode_patch=LOCK['video_decode_patch'],
                   nv_codec_headers=LOCK['nv_codec_headers'], signature_fingerprint=LOCK['fingerprint'])
     if not WINDOWS_TARGET:
         recipe['libva'] = LOCK['libva']
@@ -426,18 +440,19 @@ def build_dependency():
     if not (build/'config.h').exists():
         subprocess.run([str(bash), '-c', command], cwd=build, env=env, check=True)
         marker.write_text(json.dumps(recipe, indent=2)+'\n')
-    patch = av1_reconfigure(source, build)
-    # Make looks for local source files before VPATH. The overlay needs
-    # the same quoted includes as the original file in src/libavcodec.
-    make_flags.append('--eval=libavcodec/av1dec.o: CFLAGS += -iquote src/libavcodec')
+    patch = decode_patch(source, build)
+    # Make resolves the local sources before VPATH. Their quoted includes
+    # still need the original sibling headers.
+    for unit in map(Path, DECODE_UNITS):
+        make_flags.append(f'--eval={unit.with_suffix(".o").as_posix()}: CFLAGS += -iquote src/{unit.parent}')
     subprocess.run([make, *make_flags, '-j4'], cwd=build, env=env, check=True)
-    verify_av1_object(build)
+    verify_decode_objects(build)
     subprocess.run([make, *make_flags, 'install'], cwd=build, env=env, check=True)
     (install / 'include/ffnvcodec').mkdir(exist_ok=True, parents=True)
     for name in LOCK['nv_codec_headers']['headers_sha256']:
         shutil.copyfile(nv_include / name, install / 'include/ffnvcodec' / name)
     (install / 'share/licenses').mkdir(exist_ok=True, parents=True)
-    (install / 'share/licenses/av1-reconfigure.patch').write_bytes(patch)
+    (install / 'share/licenses/video-decode.patch').write_bytes(patch)
     shutil.copyfile(BASE / 'dav1d/COPYING', install / 'share/licenses/dav1d.txt')
     if not WINDOWS_TARGET:
         vaapi.install(BASE, install)
@@ -475,7 +490,7 @@ def build_dependency():
     pending.write_text(json.dumps(dict(lock_sha256=LOCK_HASH,
         recipe=recipe, components=restricted, headers=headers,
         artifacts=artifacts, imports=imports, source_url=LOCK['url'],
-        source_tree_sha256=source_tree_hash, source_patches=['av1-reconfigure.patch']), indent=2)+'\n')
+        source_tree_sha256=source_tree_hash, source_patches=['video-decode.patch']), indent=2)+'\n')
     pending.replace(published)
     print('Verified LGPL FFmpeg build:', install, flush=True)
 

@@ -7,22 +7,26 @@
 // readback buffer for CPU consumers. Works on any Vulkan 1.3 driver offering
 // the codec's video decode extension (Windows and Linux, any vendor).
 #pragma once
+#include "gfx/shared_image.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 struct AVBufferRef;
 struct AVCodecContext;
 struct AVFrame;
-namespace venture::gfx { struct SharedImage; }
 namespace venture::media {
 class Library;
 namespace vulkan_video {
 // A new reference to the process-wide FFmpeg Vulkan device on the host GPU
 // (gfx::host_gpu() when known), or null when Vulkan or the device is unusable.
 AVBufferRef* device_reference(Library&);
+// Before the renderer starts, shared Surfaces use FFmpeg's Vulkan GPU.
+// ByteBuffer decoders can reuse its identity without creating a device.
+std::optional<gfx::HostGpu> presentation_gpu(Library&, bool shared);
 // Derived by device UUID so the CUDA interop path never crosses adapters.
 AVBufferRef* cuda_reference(Library&, bool known_adapter_only = false);
 // The selected Linux display must offer a decoder for this codec.

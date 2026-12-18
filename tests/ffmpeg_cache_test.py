@@ -17,17 +17,21 @@ from tools.remove_worktree import remove_tree
 
 
 class CacheTest(unittest.TestCase):
-    def test_av1_patch_is_the_compiled_translation_unit(self):
+    def test_compiler_uses_patched_decoders(self):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
-            (build / 'libavcodec').mkdir()
-            deps = build / 'libavcodec/av1dec.d'
-            template = 'libavcodec/av1dec.o: {}libavcodec/av1dec.c \\\n  src/libavcodec/av1dec.h\n'
-            deps.write_text(template.format(''))
-            ffmpeg.verify_av1_object(build)
-            deps.write_text(template.format('src/'))
-            with self.assertRaisesRegex(RuntimeError, 'AV1 reconfiguration'):
-                ffmpeg.verify_av1_object(build)
+            for unit in map(Path, ffmpeg.DECODE_UNITS):
+                deps = (build / unit).with_suffix('.d')
+                deps.parent.mkdir(exist_ok=True)
+                deps.write_text(f'{unit.stem}.o: {unit.as_posix()} \\\n  src/config.h\n')
+            ffmpeg.verify_decode_objects(build)
+            for unit in map(Path, ffmpeg.DECODE_UNITS):
+                deps = (build / unit).with_suffix('.d')
+                text = deps.read_text()
+                deps.write_text(text.replace(': ', ': src/'))
+                with self.assertRaisesRegex(RuntimeError, unit.name):
+                    ffmpeg.verify_decode_objects(build)
+                deps.write_text(text)
 
     def test_cache_corruption_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -42,8 +46,8 @@ class CacheTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b'fixture')
                 hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-            manifest = dict(lock_sha256=ffmpeg.LOCK_HASH, source_patches=['av1-reconfigure.patch'], recipe=dict(sha256=ffmpeg.LOCK['sha256'],
-                av1_reconfigure=ffmpeg.LOCK['av1_reconfigure'],
+            manifest = dict(lock_sha256=ffmpeg.LOCK_HASH, source_patches=['video-decode.patch'], recipe=dict(sha256=ffmpeg.LOCK['sha256'],
+                video_decode_patch=ffmpeg.LOCK['video_decode_patch'],
                 version=ffmpeg.LOCK['version'], flags=ffmpeg.LOCK['flags']+['--prefix=../install']+(ffmpeg.LOCK['windows_flags'] if os.name=='nt' else ffmpeg.LOCK['linux_flags']),
                 dav1d=ffmpeg.LOCK['dav1d'], nv_codec_headers=ffmpeg.LOCK['nv_codec_headers'],
                 signature_fingerprint=ffmpeg.LOCK['fingerprint']), components=sorted(ffmpeg.COMPONENTS),

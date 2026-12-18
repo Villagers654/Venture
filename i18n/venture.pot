@@ -3842,29 +3842,32 @@ msgid "The downloaded update did not match its checksum. Try again."
 msgstr ""
 
 #: src/launcher/updater.cpp:269
-#: src/launcher/updater.cpp:292
+#: src/launcher/updater.cpp:314
+#: src/launcher/updater.cpp:318
+#: src/launcher/updater.cpp:333
+msgid "The update is not a Venture release."
+msgstr ""
+
+#: src/launcher/updater.cpp:276
+#: src/launcher/updater.cpp:299
+#: src/launcher/updater.cpp:360
 msgid "The update names a file outside Venture's folder."
 msgstr ""
 
-#: src/launcher/updater.cpp:295
+#: src/launcher/updater.cpp:302
 #, python-brace-format
 msgid "Could not write {0}."
 msgstr ""
 
-#: src/launcher/updater.cpp:299
+#: src/launcher/updater.cpp:306
 #, python-brace-format
 msgid "Could not write {0}. Is the disk full?"
 msgstr ""
 
-#: src/launcher/updater.cpp:307
-#: src/launcher/updater.cpp:311
-msgid "The update is not a Venture release."
-msgstr ""
-
-#: src/launcher/updater.cpp:411
+#: src/launcher/updater.cpp:423
 msgid "This copy of Venture updates from the release page."
 msgstr ""
 
-#: src/launcher/updater.cpp:413
+#: src/launcher/updater.cpp:425
 msgid "Could not find this AppImage."
 msgstr ""
