@@ -38,6 +38,19 @@ struct ApkProfile {
 ApkProfile profile(const Manifest& manifest, std::span<const std::string> entry_names);
 ApkProfile profile(const fs::path& apk);
 
+// An installed app that offers OpenXR API layers to the games Venture adapts:
+// a service for the action Khronos reserves for API layers and their
+// components (kApiLayerService), with each layer's standard manifest where a
+// loader reads it inside an APK (kImplicitLayers) and its library, named by a
+// bare file name, in the APK's lib/<abi>/.
+inline constexpr std::string_view kApiLayerService = "org.khronos.openxr.OpenXRApiLayerService";
+inline constexpr std::string_view kImplicitLayers = "assets/openxr/1/api_layers/implicit.d/";
+struct LayerProvider {
+  std::string package, version;  // its versionName
+  std::int64_t updated = 0;      // when Android last installed or updated it (ms): then the games are adapted again
+  fs::path apk;
+};
+
 // What the headset reports about itself, probed on the device by Venture's
 // companion (Build.SUPPORTED_ABIS, SDK_INT, the runtime's negotiated version
 // and xrEnumerateInstanceExtensionProperties, its installed services).
@@ -62,6 +75,7 @@ struct HostProfile {
   std::map<std::string, std::string> xr_system_libraries;
   // Of xr_permission_names(), the ones the device defines (Android XR's).
   std::vector<std::string> xr_permissions;
+  std::vector<LayerProvider> layer_providers;
 };
 
 // The XR permissions a Quest game's Meta permissions stand for on another
@@ -150,6 +164,10 @@ struct Plan {
   // them, and asks them once when the game starts (xr_permissions_to_ask).
   // One the game declares itself is the game's to ask.
   std::vector<std::string> xr_permissions;
+  // The game takes the OpenXR API layers installed apps offer (a device that is
+  // not Meta's, an OpenXR game), and the apps whose layers it gets beside Venture's.
+  bool takes_layers = false;
+  std::vector<LayerProvider> layer_providers;
   bool supplies_vrapi() const;
   bool supplies_xr_loader() const;
   std::vector<std::string> add_categories;

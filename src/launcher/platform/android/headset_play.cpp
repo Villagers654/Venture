@@ -36,6 +36,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 
 namespace venture::launcher::headset {
@@ -44,7 +45,7 @@ namespace nh = venture::android::native_host;
 namespace {
 // Changes whenever Venture's adaptation of a game changes, so a new Venture
 // reinstalls the games it adapted with the older one.
-constexpr std::string_view kAdaptation = VENTURE_VERSION " android-xr-15";
+constexpr std::string_view kAdaptation = VENTURE_VERSION " android-xr-16";
 
 jmethodID method(JNIEnv* env, const char* name, const char* signature) {
   if (!jni::ready() || !jni::classes().installer) throw std::runtime_error("Venture's installer is unavailable.");
@@ -169,6 +170,19 @@ void replace_runtime(nh::HostProfile& host, std::string& runtime) {
   log::warn("headset", "the OpenXR runtime is {}, not the device's", runtime);
 }
 
+// The installed apps offering OpenXR API layers, as they are now: one installed
+// or updated while Venture runs has moved to another APK, and the probe's copy
+// would point at the old one.
+std::vector<nh::LayerProvider> layer_providers() {
+  std::vector<nh::LayerProvider> out;
+  const auto rows = parse_json(call("layerProviders", "()Ljava/lang/String;"));
+  for (const auto& provider : rows.is_array() ? rows : Json::array())
+    if (provider.is_object() && !str(provider, "apk").empty())
+      out.push_back({str(provider, "package"), str(provider, "version"),
+                     static_cast<std::int64_t>(number(provider, "updated")), paths::from_utf8(str(provider, "apk"))});
+  return out;
+}
+
 Probe probe() {
   Probe out;
   auto& host = out.host;
@@ -211,6 +225,7 @@ Probe probe() {
         jni::classes().installer, method(env, "permissionDefined", "(Ljava/lang/String;)Z"), text(env, name));
     if (jni::take_exception(env).empty() && defined) host.xr_permissions.emplace_back(name);
   }
+  host.layer_providers = layer_providers();
   // A VrApi implementation is a system library any app may load.
   if (void* vrapi = dlopen("libvrapi.so", RTLD_NOW | RTLD_LOCAL)) {
     host.vrapi = true;
@@ -275,11 +290,18 @@ Json read_permissions(const fs::path& file) {
   }
   return Json::object();
 }
-std::string stamp(const meta::Plan& plan) {
+// `layers`: the apps whose OpenXR layers the game takes (native_host::Plan::takes_layers), none for one that takes
+// none: a new build of one, or another app offering them, adapts those games again, and only those.
+std::string stamp(const meta::Plan& plan, const std::vector<nh::LayerProvider>* layers) {
   // A patched APK and its restored original share the same store build.
   const auto* apk = first(plan, "apk");
-  return plan.binary_id + " " + std::string(kAdaptation) + " " + (apk ? apk->sha256 : "") +
-         (g_runtime_file.empty() ? "" : " smoke");
+  auto out = plan.binary_id + " " + std::string(kAdaptation) + " " + (apk ? apk->sha256 : "") +
+             (g_runtime_file.empty() ? "" : " smoke");
+  if (layers) {
+    out += " layers";
+    for (const auto& provider : *layers) out += " " + provider.package + ":" + std::to_string(provider.updated);
+  }
+  return out;
 }
 std::string read_text(const fs::path& file) {
   std::ifstream in(file, std::ios::binary);
@@ -335,7 +357,11 @@ Installed installed(const meta::Plan& plan, const fs::path& data) {
   out.ours = env->CallStaticBooleanMethod(jni::classes().installer,
                                           method(env, "signedByUs", "(Ljava/lang/String;)Z"), package);
   check(jni::take_exception(env));
-  out.current = out.version == version_code(plan) && out.ours && read_text(stamp_file(data, plan.package)) == stamp(plan);
+  const auto written = read_text(stamp_file(data, plan.package));
+  const auto bare = stamp(plan, nullptr);
+  // A game that takes layers is current with the apps offering them now.
+  const auto now = written.starts_with(bare + " layers") ? std::optional(layer_providers()) : std::nullopt;
+  out.current = out.version == version_code(plan) && out.ours && written == (now ? stamp(plan, &*now) : bare);
   return out;
 }
 
@@ -489,7 +515,9 @@ void play(const library::Install& install, const std::string& account, const fs:
   if (!previous.current) {
     status("Preparing the game for this headset\xE2\x80\xA6");
     const auto profile = nh::profile(apk);
-    const auto adapted = nh::plan(profile, host());
+    auto now = host();
+    now.layer_providers = layer_providers();
+    const auto adapted = nh::plan(profile, now);
     if (!adapted.blockers.empty()) throw std::runtime_error(adapted.blockers.front());
     // An ARM32 game runs natively where the CPU has a 32-bit mode (the plan
     // then picks armeabi-v7a); only a CPU without one is left.
@@ -559,7 +587,7 @@ void play(const library::Install& install, const std::string& account, const fs:
     }
     const auto stamp_path = stamp_file(data, package);
     fs::create_directories(stamp_path.parent_path());
-    paths::atomic_write(stamp_path, stamp(plan));
+    paths::atomic_write(stamp_path, stamp(plan, adapted.takes_layers ? &adapted.layer_providers : nullptr));
     auto permissions = read_permissions(permissions_file(data, package));
     permissions["added"] = adapted.xr_permissions;
     paths::atomic_write(permissions_file(data, package), permissions.dump());
