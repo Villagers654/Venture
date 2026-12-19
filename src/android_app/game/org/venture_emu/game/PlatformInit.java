@@ -47,9 +47,17 @@ public class PlatformInit extends ContentProvider {
         }
     }
 
+    // Only games receiving Venture's XR loader also receive libventure_gles.
+    public static final class WithXr extends PlatformInit {
+        @Override
+        public boolean onCreate() {
+            loadGles();
+            return super.onCreate();
+        }
+    }
+
     @Override
     public boolean onCreate() {
-        loadGles();
         Context context = getContext();
         if (context == null) return false;
         File obb = context.getObbDir();
@@ -76,7 +84,7 @@ public class PlatformInit extends ContentProvider {
         try {
             System.loadLibrary("venture_gles");
         } catch (UnsatisfiedLinkError e) {
-            // A game adapted before it existed keeps running as it did.
+            android.util.Log.w("Venture", "[gles] Could not load the EGL context workaround", e);
         }
     }
 

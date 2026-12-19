@@ -498,7 +498,9 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
     }) - root.children.begin();
     root.children.insert(root.children.begin() + index, before.begin(), before.end());
     application = &root.children[std::size_t(index) + before.size()];
-    const auto startup = plan.platform_broker ? kPlatformProvider : kSettingsProvider;
+    const auto startup = !plan.platform_broker ? kSettingsProvider
+                         : khronos_loader      ? kPlatformXrProvider
+                                               : kPlatformProvider;
     if (!has(*application, "provider", startup)) {
       auto provider = named("provider", std::string(startup));
       provider.set(kAuthoritiesId, "authorities", package + ".venture_platform");

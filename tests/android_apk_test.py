@@ -589,12 +589,14 @@ def complete_entries():
         'assets/game/classes.dex': (b'dex\n035', deflated),
         'assets/game/lib/arm64-v8a/libovrplatformloader.so': (a64, deflated),
         'assets/game/lib/arm64-v8a/libvrapi.so': (a64, deflated),
+        'assets/game/lib/arm64-v8a/libventure_gles.so': (a64, deflated),
         'assets/game/lib/arm64-v8a/libvrintegrationloader.so': (a64, deflated),
         'assets/game/platform_alias.so': (a64, deflated),
         'assets/game/meta/com.oculus.os.dex': (b'dex\n035', deflated),
         'assets/game/meta/horizonos.supplement.hzplatformclientcore.dex': (b'dex\n035', deflated),
         'assets/game/lib/armeabi-v7a/libovrplatformloader.so': (a32, deflated),
         'assets/game/lib/armeabi-v7a/libvrapi.so': (a32, deflated),
+        'assets/game/lib/armeabi-v7a/libventure_gles.so': (a32, deflated),
         'assets/game/lib/armeabi-v7a/libvrintegrationloader.so': (a32, deflated),
         'assets/game/lib/armeabi-v7a/libventure_legacy_abi.so': (a32, deflated),
         'assets/game/lib/armeabi-v7a/platform_alias.so': (a32, deflated),
@@ -640,6 +642,15 @@ class CheckApk(unittest.TestCase):
         del entries['classes.dex']
         write_apk(self.apk, entries)
         self.assertIn('missing classes.dex', check_apk.check(self.apk))
+
+    def test_missing_gles_library(self):
+        for abi in ('arm64-v8a', 'armeabi-v7a'):
+            with self.subTest(abi=abi):
+                entries = complete_entries()
+                name = f'assets/game/lib/{abi}/libventure_gles.so'
+                del entries[name]
+                write_apk(self.apk, entries)
+                self.assertIn(f'missing {name}', check_apk.check(self.apk))
 
     def test_compressed_library(self):
         entries = complete_entries()

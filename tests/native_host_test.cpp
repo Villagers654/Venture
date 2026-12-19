@@ -1150,9 +1150,10 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
   CHECK_FALSE(edit.bytes.contains("lib/armeabi-v7a/libunity.so"));
   auto untouched = plan;
   untouched.replace.clear();
-  CHECK_FALSE(android::adapt_game(game, untouched, venture_apk, work).bytes.contains("lib/arm64-v8a/libunity.so"));
+  const auto platform_only = android::adapt_game(game, untouched, venture_apk, work);
+  CHECK_FALSE(platform_only.bytes.contains("lib/arm64-v8a/libunity.so"));
+  CHECK_FALSE(platform_only.files.contains("lib/arm64-v8a/libventure_gles.so"));
   REQUIRE(edit.files.contains("lib/arm64-v8a/libovrplatformloader.so"));
-  // Every game, for the GLES contexts PlatformInit makes it load first.
   REQUIRE(edit.files.contains("lib/arm64-v8a/libventure_gles.so"));
   REQUIRE(edit.bytes.contains("lib/arm64-v8a/libOVRPlatformRenamed.so"));
   CHECK(android::elf::soname(edit.bytes.at("lib/arm64-v8a/libOVRPlatformRenamed.so")) == "libOVRPlatformRenamed.so");
@@ -1165,6 +1166,9 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
   CHECK_FALSE(edit.bytes.contains("classes4.dex"));
   const auto doc = android::axml::parse(edit.bytes.at("AndroidManifest.xml"));
   CHECK(child(doc.root, "queries"));
+  const auto* app = child(doc.root, "application");
+  REQUIRE(app);
+  CHECK(child(*app, "provider", nh::kPlatformXrProvider));
 
   // An ARM32 game gets the 32-bit libraries the APK carries, its own OpenXR
   // loader included; other ABIs have none.

@@ -32,6 +32,7 @@ REQUIRED = {
     "assets/game/classes.dex": None,
     "assets/game/lib/arm64-v8a/libovrplatformloader.so": None,
     "assets/game/lib/arm64-v8a/libvrapi.so": None,
+    "assets/game/lib/arm64-v8a/libventure_gles.so": None,
     "assets/game/lib/arm64-v8a/libvrintegrationloader.so": None,
     "assets/game/platform_alias.so": None,
     "assets/game/meta/com.oculus.os.dex": None,
@@ -39,6 +40,7 @@ REQUIRED = {
     # The same for ARM32 games on CPUs that still run AArch32: one APK, both ABIs.
     "assets/game/lib/armeabi-v7a/libovrplatformloader.so": None,
     "assets/game/lib/armeabi-v7a/libvrapi.so": None,
+    "assets/game/lib/armeabi-v7a/libventure_gles.so": None,
     "assets/game/lib/armeabi-v7a/libvrintegrationloader.so": None,
     "assets/game/lib/armeabi-v7a/libventure_legacy_abi.so": None,
     "assets/game/lib/armeabi-v7a/platform_alias.so": None,
