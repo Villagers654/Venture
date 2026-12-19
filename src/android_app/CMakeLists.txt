@@ -56,7 +56,8 @@ file(GLOB_RECURSE venture_sdl_java_files CONFIGURE_DEPENDS ${venture_sdl_java}/*
 # sources, built by a sub-build of this tree with the 32-bit NDK toolchain.
 include(ExternalProject)
 set(venture_a32_dir ${CMAKE_BINARY_DIR}/armeabi-v7a)
-set(venture_a32_libraries ovrplatformloader vrapi vrintegrationloader venture_platform_alias openxr_loader venture_quest_layer venture_legacy_abi)
+set(venture_a32_libraries ovrplatformloader vrapi vrintegrationloader venture_platform_alias openxr_loader venture_quest_layer venture_legacy_abi
+  venture_gles)
 if(VENTURE_TEST_FIXED_POSE)
   set(venture_audit_target venture_xr_audit)
   list(APPEND venture_a32_libraries venture_xr_audit)
@@ -102,14 +103,14 @@ ExternalProject_Add(venture_game_libraries_a32
   CMAKE_GENERATOR Ninja
   CMAKE_CACHE_ARGS ${venture_a32_cache}
   BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target venture_platform_loader venture_vrapi venture_vrintegration
-    venture_platform_alias venture_openxr_loader venture_quest_layer ${venture_audit_target}
+    venture_platform_alias venture_openxr_loader venture_quest_layer venture_gles ${venture_audit_target}
     venture_test_game venture_test_game_vrapi venture_test_game_ovrplatformloader
   INSTALL_COMMAND ""
   BUILD_ALWAYS ON
   BUILD_BYPRODUCTS ${venture_a32_outputs} ${venture_a32_test_game}
   USES_TERMINAL_BUILD ON)
 set(venture_a32_assets)
-foreach(name ovrplatformloader vrapi vrintegrationloader openxr_loader venture_quest_layer venture_legacy_abi)
+foreach(name ovrplatformloader vrapi vrintegrationloader openxr_loader venture_quest_layer venture_legacy_abi venture_gles)
   list(APPEND venture_a32_assets --asset game/lib/armeabi-v7a/lib${name}.so=${venture_a32_dir}/bin/lib${name}.so)
 endforeach()
 list(APPEND venture_a32_assets
@@ -137,6 +138,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --asset game/lib/arm64-v8a/$<TARGET_FILE_NAME:venture_platform_loader>=$<TARGET_FILE:venture_platform_loader>
     --asset game/lib/arm64-v8a/$<TARGET_FILE_NAME:venture_vrapi>=$<TARGET_FILE:venture_vrapi>
     --asset game/lib/arm64-v8a/$<TARGET_FILE_NAME:venture_vrintegration>=$<TARGET_FILE:venture_vrintegration>
+    --asset game/lib/arm64-v8a/$<TARGET_FILE_NAME:venture_gles>=$<TARGET_FILE:venture_gles>
     --asset game/platform_alias.so=$<TARGET_FILE:venture_platform_alias>
     ${venture_a32_assets}
     --strip ${CMAKE_STRIP}
@@ -150,6 +152,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --work ${CMAKE_CURRENT_BINARY_DIR}/apk-work
     --out ${venture_apk}
   DEPENDS venture venture_quest_layer venture_platform_loader venture_vrapi venture_vrintegration venture_openxr_loader
+    venture_gles
     ${venture_audit_target} ${venture_audit_java}
     venture_platform_alias venture_game_libraries_a32 ${venture_a32_outputs} ${CMAKE_CURRENT_SOURCE_DIR}/AndroidManifest.xml
     ${venture_app_java} ${venture_app_res} ${venture_sdl_java_files} ${venture_game_java} ${venture_game_meta_java}

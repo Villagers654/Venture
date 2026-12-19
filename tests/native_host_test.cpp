@@ -6,6 +6,7 @@
 #include "common/android/axml.h"
 #include "common/android/dex.h"
 #include "common/android/elf.h"
+#include "android_game/gles/no_error.h"
 #include "common/android/game_adapter.h"
 #include "common/android/manifest.h"
 #include "common/android/native_host.h"
@@ -1117,6 +1118,8 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
                           {"assets/game/lib/arm64-v8a/libvrapi.so", bytes_of("venture vrapi")},
                           {"assets/game/lib/arm64-v8a/libovrplatformloader.so", bytes_of("venture platform")},
                           {"assets/game/lib/arm64-v8a/libopenxr_loader.so", bytes_of("khronos loader")},
+                          {"assets/game/lib/arm64-v8a/libventure_gles.so", bytes_of("venture gles")},
+                          {"assets/game/lib/armeabi-v7a/libventure_gles.so", bytes_of("venture gles 32")},
                           {"assets/game/platform_alias.so", stub},
                           {"assets/game/lib/armeabi-v7a/libvrapi.so", bytes_of("venture vrapi 32")},
                           {"assets/game/lib/armeabi-v7a/libventure_legacy_abi.so", bytes_of("armv7 gnu support")},
@@ -1149,6 +1152,8 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
   untouched.replace.clear();
   CHECK_FALSE(android::adapt_game(game, untouched, venture_apk, work).bytes.contains("lib/arm64-v8a/libunity.so"));
   REQUIRE(edit.files.contains("lib/arm64-v8a/libovrplatformloader.so"));
+  // Every game, for the GLES contexts PlatformInit makes it load first.
+  REQUIRE(edit.files.contains("lib/arm64-v8a/libventure_gles.so"));
   REQUIRE(edit.bytes.contains("lib/arm64-v8a/libOVRPlatformRenamed.so"));
   CHECK(android::elf::soname(edit.bytes.at("lib/arm64-v8a/libOVRPlatformRenamed.so")) == "libOVRPlatformRenamed.so");
   // Venture's classes, and only the Meta package the game does not define.
@@ -1177,6 +1182,9 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
   CHECK(contents(edit32.files.at("lib/armeabi-v7a/libventure_legacy_abi.so")) == "armv7 gnu support");
   CHECK_FALSE(edit.files.contains("lib/arm64-v8a/libventure_legacy_abi.so"));
   REQUIRE(edit32.files.contains("lib/armeabi-v7a/libovrplatformloader.so"));
+  REQUIRE(edit32.files.contains("lib/armeabi-v7a/libventure_gles.so"));
+  CHECK(contents(edit32.files.at("lib/armeabi-v7a/libventure_gles.so")) == "venture gles 32");
+  CHECK_FALSE(edit32.files.contains("lib/arm64-v8a/libventure_gles.so"));
   CHECK(contents(edit32.files.at("lib/armeabi-v7a/libovrplatformloader.so")) == "venture platform 32");
   REQUIRE(edit32.files.contains("lib/armeabi-v7a/libopenxr_loader.so"));
   CHECK(contents(edit32.files.at("lib/armeabi-v7a/libopenxr_loader.so")) == "khronos loader 32");
@@ -1189,6 +1197,27 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
   fs::remove(venture_apk, ec);
   fs::remove(game, ec);
   fs::remove_all(work, ec);
+}
+
+TEST_CASE("a game's GLES context is made without KHR_no_error, which the headset's runtime cannot share") {
+  using venture::gles::kNone;
+  using venture::gles::without_no_error;
+  using List = std::vector<std::int32_t>;
+  List out;
+  // The Walking Dead: Saints & Sinners' kind: version, priority and no error; only the last pair goes.
+  const std::int32_t asked[]{0x3098, 3, 0x30FB, 2, 0x31B3, 1, 0x3100, 0x3102, kNone};
+  CHECK(without_no_error(asked, out));
+  CHECK(out == List{0x3098, 3, 0x30FB, 2, 0x3100, 0x3102, kNone});
+  // A context without it is made as asked.
+  const std::int32_t plain[]{0x3098, 3, kNone};
+  CHECK_FALSE(without_no_error(plain, out));
+  CHECK(out == List{0x3098, 3, kNone});
+  CHECK_FALSE(without_no_error(nullptr, out));
+  CHECK(out == List{kNone});
+  // Pairs are read as pairs: a value that happens to be the attribute's code stays.
+  const std::int32_t value_like[]{0x3100, 0x31B3, kNone};
+  CHECK_FALSE(without_no_error(value_like, out));
+  CHECK(out == List{0x3100, 0x31B3, kNone});
 }
 
 TEST_CASE("OpenXR discovery fills gaps in existing broker queries exactly once") {

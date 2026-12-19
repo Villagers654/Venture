@@ -39,6 +39,7 @@ public class PlatformInit extends ContentProvider {
     public static final class SettingsOnly extends PlatformInit {
         @Override
         public boolean onCreate() {
+            loadGles();
             Context context = getContext();
             if (context == null) return false;
             applyGameSettings(context, context.getObbDir());
@@ -48,6 +49,7 @@ public class PlatformInit extends ContentProvider {
 
     @Override
     public boolean onCreate() {
+        loadGles();
         Context context = getContext();
         if (context == null) return false;
         File obb = context.getObbDir();
@@ -63,6 +65,19 @@ public class PlatformInit extends ContentProvider {
                 obb == null ? null : obb.getAbsolutePath(), Build.VERSION.SDK_INT, PlatformBroker.class);
         PlatformBroker.start(context);
         return true;
+    }
+
+    /**
+     * Venture's libventure_gles.so, before any of the game's own libraries:
+     * the game's GLES contexts are then made without KHR_no_error, which the
+     * headset's OpenXR runtime cannot share (android_game/gles/context.cpp).
+     */
+    static void loadGles() {
+        try {
+            System.loadLibrary("venture_gles");
+        } catch (UnsatisfiedLinkError e) {
+            // A game adapted before it existed keeps running as it did.
+        }
     }
 
     // The manifest remains the source of truth for hand-only input, just

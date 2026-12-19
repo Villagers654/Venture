@@ -1,0 +1,4 @@
+{
+  global: eglCreateContext;
+  local: *;
+};
