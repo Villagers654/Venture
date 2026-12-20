@@ -593,8 +593,11 @@ public class PackageManager {
       "BLUETOOTH_CONNECT", "BLUETOOTH_ADVERTISE", "UWB_RANGING");
   public PermissionInfo getPermissionInfo(String permission, int flags) throws NameNotFoundException {
     final String platform = "android.permission.";
-    if (permission == null || !permission.startsWith(platform) || permission.length() == platform.length())
+    if (permission == null || !permission.startsWith(platform) || permission.length() == platform.length()) {
+      var declared = model == null ? null : model.definedPermission(permission);
+      if (declared != null) return declared;
       throw new NameNotFoundException(permission);
+    }
     var info = new PermissionInfo();
     info.name = permission;
     info.packageName = "android";
