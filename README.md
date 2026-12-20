@@ -4,7 +4,7 @@
 
 # Venture
 
-**The Meta Quest emulator for PC VR, Steam Frame, and more.**
+**The Meta Quest emulator for PC, Steam Frame, and more.**
 
 Play the Meta Quest games you own on your PC or non-Meta headset, at full speed and resolution.<br>
 No virtual machine. Free and open source.
