@@ -625,10 +625,11 @@ void App::choose_import(bool folder) {
   }
 }
 
-void App::choose_save_folder(const std::string &app_id) {
+void App::choose_game_folder(const std::string &app_id, FolderUse use) {
   struct Pick {
     App *app;
     std::string id;
+    FolderUse use;
   };
   auto picked = [](void *data, const char *const *files, int) {
     std::unique_ptr<Pick> pick(static_cast<Pick *>(data));
@@ -639,11 +640,11 @@ void App::choose_save_folder(const std::string &app_id) {
     if (!*files) return;  // cancelled
     {
       std::lock_guard lock(pick->app->import_mutex_);
-      pick->app->save_picks_.emplace_back(pick->id, paths::from_utf8(*files));
+      pick->app->folder_picks_.push_back({pick->id, paths::from_utf8(*files), pick->use});
     }
     pick->app->wake();
   };
-  SDL_ShowOpenFolderDialog(picked, new Pick{this, app_id}, window_, nullptr, false);
+  SDL_ShowOpenFolderDialog(picked, new Pick{this, app_id, use}, window_, nullptr, false);
 }
 
 void App::choose_controls_file(bool save, const std::string &game) {
@@ -694,14 +695,27 @@ void App::take_controls_files() {
 
 void App::take_import_picks() {
   std::vector<fs::path> picks;
-  std::vector<std::pair<std::string, fs::path>> save_picks;
+  std::vector<FolderPick> folder_picks;
   {
     std::lock_guard lock(import_mutex_);
     picks.swap(import_picks_);
-    save_picks.swap(save_picks_);
+    folder_picks.swap(folder_picks_);
   }
   for (auto &p : picks) scan_local(p);
-  for (auto &[id, folder] : save_picks) action([&] { import_saves_later(id, folder); });
+  for (auto &[id, folder, use] : folder_picks)
+    action([&] {
+      if (use == FolderUse::saves) {
+        import_saves_later(id, folder);
+        return;
+      }
+      const auto path = fs::canonical(folder);
+      if (!fs::is_directory(path) || path == path.root_path())
+        throw std::runtime_error(i18n::tr("Choose a folder inside the drive."));
+      auto next = settings_;
+      next.shared_folders[id] = paths::utf8(path);
+      apply_settings(std::move(next), false);
+      notice_ = i18n::tr("The folder will appear as removable storage on the next launch.");
+    });
   std::vector<ModPick> mod_picks;
   {
     std::lock_guard lock(import_mutex_);
@@ -1130,6 +1144,7 @@ int App::run() {
         action([&] { request_install(*g); });
       if (v == "save-backups" || v == "save-backups-menu" || v == "save-restore") save_backup_target_ = options_.smoke_select;
       if (options_.smoke_view == "saves") save_import_target_ = options_.smoke_select;
+      if (v == "share-folder") share_target_ = options_.smoke_select;
       if (v == "headset-check-preview")
         headset_check_ = "Headset: Quest 3\n\nSummit Trails\nInstalled";
       if (v == "install-preview" && g) install_ask_ = {g->id, g->name};

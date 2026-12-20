@@ -198,6 +198,28 @@ TEST_CASE("Sidebar collapsed state survives a settings round trip") {
   settings.save(profile.root);
   CHECK_FALSE(library::Settings::load(profile.root).sidebar_collapsed);
 }
+TEST_CASE("A shared PC folder follows just its library entry until revoked") {
+  Profile profile;
+  auto settings = library::Settings::load(profile.root);
+  const auto folder = paths::utf8(profile.root / "3D Movies");
+  settings.shared_folders["player"] = folder;
+  settings.shared_folders["invalid"] = "../outside";
+  settings.shared_folders["drive"] = paths::utf8(profile.root.root_path());
+  settings.save(profile.root);
+  auto loaded = library::Settings::load(profile.root);
+  REQUIRE(loaded.shared_folders.size() == 1);
+  auto share = [&](std::string_view id) {
+    for (const auto &[key, value] : library::launch_environment(loaded, id))
+      if (key == "VENTURE_SHARED_FOLDER") return value;
+    return std::string("missing");
+  };
+  CHECK(share("player") == folder);
+  CHECK(share("other").empty());
+  loaded.shared_folders.clear();
+  loaded.save(profile.root);
+  loaded = library::Settings::load(profile.root);
+  CHECK(share("player").empty());
+}
 TEST_CASE("Pinned game updates survive a settings round trip") {
   Profile profile;
   auto settings = library::Settings::load(profile.root);

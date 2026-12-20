@@ -479,7 +479,8 @@ void settings_section(std::string &out, const fs::path &data, const std::string 
   }
 
   out += "Launch environment from these settings:\n";
-  for (const auto &[key, value] : environment) out += std::format("  {}={}\n", key, value);
+  for (const auto &[key, value] : environment)
+    out += std::format("  {}={}\n", key, key == "VENTURE_SHARED_FOLDER" && !value.empty() ? "(shared)" : value);
 }
 
 void log_section(std::string &out, const fs::path &file, size_t limit) {
@@ -1691,6 +1692,12 @@ fs::path write_debug_report(const DebugReport &request) {
   for (const char *name : {"settings.json", "host-displays.json", "passthrough.json"}) {
     if (!request.runtime && std::string_view(name) != "settings.json") continue;
     std::string text = read_file(request.data / name);
+    if (std::string_view(name) == "settings.json" && text.find("sharedFolders") != std::string::npos) {
+      auto settings = Json::parse(text, nullptr, false);
+      if (!settings.is_object()) continue;
+      settings.erase("sharedFolders");
+      text = settings.dump(2);
+    }
     if (text.empty()) continue;
     out += std::format("\n=== {} ===\n{}", name, text);
     if (text.back() != '\n') out += '\n';

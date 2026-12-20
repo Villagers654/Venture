@@ -2,6 +2,7 @@
 #include "cpu_topology.h"
 #include "system_fonts.h"
 #include "core/address_space.h"
+#include "core/document_roots.h"
 #include "core/process_image.h"
 #include "core/thread_api.h"
 #include "platform/process_info.h"
@@ -23,9 +24,14 @@ bool proc_directory(std::string_view p, std::vector<Dirent>* out) {
   }
   // These mount parents exist on Android independently of app directories.
   // Recursive directory creation reaches external storage through them.
-  else if (p == "/storage")
+  else if (p == "/storage") {
     names = {{"emulated", 4}, {"self", 4}};
-  else if (p == "/storage/emulated")
+    // Native file browsers scan /storage directly instead of using StorageManager.
+    if (out) {
+      const auto roots = document_roots::snapshot();
+      for (const auto& root : *roots) names.emplace_back(root.second.substr(p.size() + 1), 4);
+    }
+  } else if (p == "/storage/emulated")
     names = {{"0", 4}};
   else if (p == "/storage/self")
     names = {{"primary", 4}};

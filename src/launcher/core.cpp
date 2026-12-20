@@ -278,8 +278,9 @@ void Core::uninstall(const library::Install &install) {
       if (failure.empty()) failure = e.what();
     }
   // A pinned version's Steam and library choices go with it.
-  if (install.plan.pinned && (settings_.steam_skip.erase(install.id()) | settings_.hidden.erase(install.id())))
-    settings_.save(data_);
+  bool changed = install.plan.pinned && (settings_.steam_skip.erase(install.id()) | settings_.hidden.erase(install.id()));
+  if (failure.empty() && settings_.shared_folders.erase(install.id())) changed = true;
+  if (changed) settings_.save(data_);
   rescan();
   if (!failure.empty()) throw std::runtime_error(failure);
 }

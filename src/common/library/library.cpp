@@ -1011,6 +1011,12 @@ Settings Settings::load(const fs::path &data) {
           path.is_absolute() && path.lexically_normal() != s.games)
         s.libraries.push_back(path.lexically_normal());
   s.display = display_from_json(field(j, "display"), false);
+  if (const auto &folders = field(j, "sharedFolders"); folders.is_object())
+    for (const auto &[id, folder] : folders.items())
+      if (!id.empty() && folder.is_string()) {
+        const auto path = paths::from_utf8(folder.get<std::string>()).lexically_normal();
+        if (path.is_absolute() && path != path.root_path()) s.shared_folders[id] = paths::utf8(path);
+      }
   if (const auto &games_display = field(j, "gameDisplay"); games_display.is_object())
     for (const auto &[id, value] : games_display.items())
       if (auto d = display_from_json(value, true); d != game_display_defaults()) s.game_display[id] = d;
@@ -1103,6 +1109,7 @@ void Settings::save(const fs::path &data) const {
   Json games_display = Json::object();
   for (const auto &[id, d] : game_display)
     if (d != game_display_defaults()) games_display[id] = display_to_json(d);
+  if (!shared_folders.empty()) j["sharedFolders"] = shared_folders;
   if (!games_display.empty()) j["gameDisplay"] = std::move(games_display);
   if (!vulkan_layers.empty()) j["vulkanLayers"] = vulkan_layers;
   if (!libraries.empty()) {
@@ -1143,7 +1150,9 @@ std::vector<std::pair<std::string, std::string>> launch_environment(const Settin
                                                                     bool automation) {
   // VENTURE_LOG_LEVEL: the launcher's log level, 0 (trace) to 4 (error).
   std::vector<std::pair<std::string, std::string>> environment{{"VENTURE_LOG_LEVEL", std::to_string(s.log_level)}};
-  // Always set, so an inherited value never overrides the setting.
+  // Always set, so an inherited value never grants access to another game.
+  const auto folder = s.shared_folders.find(std::string(app_id));
+  environment.push_back({"VENTURE_SHARED_FOLDER", folder == s.shared_folders.end() ? "" : folder->second});
   environment.push_back({"VENTURE_PASSTHROUGH", s.passthrough ? "1" : "0"});
   // The player's controls (the game's own when it has them).
   environment.push_back({"VENTURE_CONTROLS", controls::encode(s.controls_for(app_id))});

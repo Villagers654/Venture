@@ -13,6 +13,7 @@ if(TARGET venture-framework)
       "${CMAKE_CURRENT_SOURCE_DIR}/ColdRestartTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/LifecycleTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/LocalServicesTest.java"
+      "${CMAKE_CURRENT_SOURCE_DIR}/SharedFolderTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/PreferencesTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/AssetReadTraceTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/RecordingHost.java"
@@ -26,7 +27,7 @@ if(TARGET venture-framework)
       "${CMAKE_CURRENT_SOURCE_DIR}/AndroidKeyStoreTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/InstrumentationProbe.java"
     DEPENDS "${VENTURE_FRAMEWORK_JAR}" FrameworkTest.java AbiProfileTest.java VMStackTest.java ProcessExitTest.java ProcessCommandsTest.java
-      ColdRestartTest.java LifecycleTest.java LocalServicesTest.java PreferencesTest.java AssetReadTraceTest.java RecordingHost.java TestNatives.java GraphicsTest.java ThermalTest.java MenuQuitTest.java SQLiteTest.java WebkitTest.java DownloadManagerTest.java AndroidKeyStoreTest.java InstrumentationProbe.java VERBATIM)
+      ColdRestartTest.java LifecycleTest.java LocalServicesTest.java SharedFolderTest.java PreferencesTest.java AssetReadTraceTest.java RecordingHost.java TestNatives.java GraphicsTest.java ThermalTest.java MenuQuitTest.java SQLiteTest.java WebkitTest.java DownloadManagerTest.java AndroidKeyStoreTest.java InstrumentationProbe.java VERBATIM)
   add_custom_target(venture_framework_tests ALL DEPENDS "${framework_test_classes}/FrameworkTest.class")
   if(WIN32)
     set(framework_classpath "${VENTURE_FRAMEWORK_JAR}\;${framework_test_classes}")
@@ -35,6 +36,12 @@ if(TARGET venture-framework)
   endif()
 
   add_test(NAME framework_java COMMAND "${VENTURE_JAVA}" -Xverify:all -cp "${framework_classpath}" FrameworkTest)
+
+  set(shared_movies "${CMAKE_CURRENT_BINARY_DIR}/Shared Movies")
+  file(MAKE_DIRECTORY "${shared_movies}")
+  file(WRITE "${shared_movies}/movie.mp4" "sample")
+  add_test(NAME framework_shared_folder COMMAND "${VENTURE_JAVA}" -Xverify:all -cp "${framework_classpath}" SharedFolderTest)
+  set_tests_properties(framework_shared_folder PROPERTIES ENVIRONMENT "VENTURE_SHARED_FOLDER=${shared_movies}" TIMEOUT 30)
 
   add_test(NAME framework_preferences COMMAND "${VENTURE_JAVA}" -Xverify:all -cp "${framework_classpath}" PreferencesTest)
   set_tests_properties(framework_preferences PROPERTIES TIMEOUT 30)

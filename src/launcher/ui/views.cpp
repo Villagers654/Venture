@@ -690,6 +690,7 @@ void App::draw() {
   draw_android_2d();
   draw_experimental_switch();
   draw_flatpak_steamvr();
+  draw_share_folder();
   draw_save_import();
   draw_save_backups();
   draw_save_export();
@@ -2099,6 +2100,9 @@ void App::draw_game_page(const std::vector<download::Job>& jobs) {
         const bool data_folders = shows(Feature::game_data_folders);
         if (tools && data_folders && menu_item(tr("Show save data"), icons::folder, false, true)) open_data(false);
         if (tools && data_folders && menu_item(tr("Show game data"), icons::folder, false, true)) open_data(true);
+        if (tools && data_folders && shows(Feature::import_folder) &&
+            menu_item(tr("Share PC folder\xE2\x80\xA6"), icons::folder, false, !running))
+          share_target_ = g.id;
         if (tools && !pinned && shows(Feature::save_transfer) &&
             menu_item(tr("Save backups"), icons::save, false, true))
           save_backup_target_ = g.id;
@@ -4950,7 +4954,7 @@ void App::draw_import() {
       float inner = ImGui::GetContentRegionAvail().x;
       auto& grid = library_grid();
       if (!grid.saves) {
-        auto& picker = grid.saves.emplace();
+        auto& picker = grid.saves.emplace(LibraryGrid::SavePicker{});
         for (size_t i = 0; i < grid.tiles.size(); ++i)
           if (grid.tiles[i].installed) picker.order.push_back(i);
         std::sort(picker.order.begin(), picker.order.end(), [&](size_t a, size_t b) {
@@ -4977,7 +4981,7 @@ void App::draw_import() {
         ImGui::SetCursorPos({row.x + inner - fw - hw - tw - s(20), row.y});
         const char* replaces = tr("Replaces the game's saves in Venture; the current ones are kept in a backup.");
         if (button((std::string(tr("From a folder")) + "##saves-page").c_str(), icons::folder, Tone::secondary, {fw, s(kControlH)}, !running))
-          choose_save_folder(save_game_);
+          choose_game_folder(save_game_, FolderUse::saves);
         if (ImGui::IsItemHovered())
           tooltip(replaces);
         ImGui::SameLine(0, s(10));
@@ -5648,6 +5652,37 @@ void App::draw_save_backups() {
   end_dialog();
 }
 
+void App::draw_share_folder() {
+  if (share_target_.empty()) return;
+  if (!ImGui::IsPopupOpen("Share PC folder")) ImGui::OpenPopup("Share PC folder");
+  if (!begin_dialog("Share PC folder", 520)) return;
+  const auto* g = game(share_target_);
+  const auto current = settings_.shared_folders.find(share_target_);
+  const bool shared = current != settings_.shared_folders.end();
+  std::string message = tr("The app can read, change and delete files in this folder and its subfolders. "
+                           "Look for the folder under removable storage the next time you launch the app.");
+  if (shared) message += "\n\n" + current->second;
+  dialog_text(g ? trf("Share a PC folder with {0}", g->name) : std::string(tr("Share PC folder")),
+              message, dialog_icon::info(icons::folder));
+  bool stop = false;
+  const int clicked = dialog_footer({{tr("Cancel")}, {shared ? tr("Change folder") : tr("Choose folder"),
+                                                     Tone::primary, true, icons::folder}}, [&](float h) {
+    if (shared) stop = button(tr("Stop sharing"), 0, Tone::danger, {button_width(tr("Stop sharing")), h});
+  });
+  if (clicked == 1) choose_game_folder(share_target_, FolderUse::share);
+  if (stop) action([&] {
+    auto next = settings_;
+    next.shared_folders.erase(share_target_);
+    apply_settings(std::move(next), false);
+    notice_ = tr("Folder sharing stopped.");
+  });
+  if (stop || clicked >= 0 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    share_target_.clear();
+    ImGui::CloseCurrentPopup();
+  }
+  end_dialog();
+}
+
 void App::draw_save_import() {
   if (!save_import_target_.empty() && !ImGui::IsPopupOpen("Import save data")) ImGui::OpenPopup("Import save data");
   if (begin_dialog("Import save data", 480)) {
@@ -5660,7 +5695,7 @@ void App::draw_save_import() {
                                        {tr("From headset"), Tone::primary, true, icons::download}}, [&](float h) {
       cancel = button(tr("Cancel"), 0, Tone::secondary, {std::max(s(96), button_width(tr("Cancel"))), h});
     });
-    if (clicked == 0) choose_save_folder(save_import_target_);
+    if (clicked == 0) choose_game_folder(save_import_target_, FolderUse::saves);
     if (clicked == 1) action([id = save_import_target_, this] { import_saves_later(id, {}); });
     if (cancel || clicked >= 0 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       save_import_target_.clear();

@@ -1,5 +1,6 @@
 #include "libc_b/test.h"
 #include "common/file_ops.h"
+#include "core/document_roots.h"
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -15,6 +16,31 @@
 using namespace venture;
 using namespace venture::hle::libc;
 using namespace venture::test::libc_b;
+
+TEST_CASE("Native players can discover a shared folder under /storage and read a movie") {
+  Thread thread;
+  struct RestoreRoots {
+    std::shared_ptr<const document_roots::Roots> saved = document_roots::snapshot();
+    ~RestoreRoots() { std::atomic_store(&document_roots::current_roots(), saved); }
+  } restore;
+  const auto movies = process_config().data_dir.parent_path() / "Shared Movies";
+  std::filesystem::create_directories(movies);
+  std::ofstream(movies / "movie.mp4", std::ios::binary) << "sample";
+  REQUIRE(document_roots::mount("A123-B456", movies));
+  std::vector<Dirent> entries;
+  REQUIRE(proc_directory("/storage", &entries));
+  CHECK(std::ranges::any_of(entries, [](const Dirent& d) {
+    return d.type == 4 && std::string_view(d.name) == "A123-B456";
+  }));
+  const auto fd = fd_open("/storage/A123-B456/movie.mp4", 0, 0);
+  REQUIRE(fd >= 0);
+  char bytes[6]{};
+  CHECK(fd_read(fd, bytes, sizeof(bytes)) == 6);
+  CHECK(std::string_view(bytes, sizeof(bytes)) == "sample");
+  CHECK(call("close", {std::uint64_t(fd)}) == 0);
+  std::filesystem::remove(movies / "movie.mp4");
+  std::filesystem::remove(movies);
+}
 
 TEST_CASE("Android external storage parents support recursive directory creation") {
   Thread thread;

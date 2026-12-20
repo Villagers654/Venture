@@ -244,6 +244,8 @@ struct Settings {
   // own, by app id (its Settings tab); a game's empty choices follow the global ones.
   DisplaySettings display;
   std::map<std::string, DisplaySettings> game_display;
+  // One PC directory per library entry, mounted as removable storage at launch.
+  std::map<std::string, std::string> shared_folders;
   bool runtime_override() const;
   // `games` first, then the other library folders.
   std::vector<fs::path> roots() const;

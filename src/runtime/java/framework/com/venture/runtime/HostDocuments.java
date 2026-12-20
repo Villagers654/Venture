@@ -42,6 +42,8 @@ public final class HostDocuments extends ContentProvider {
 
   private static final Map<String, File> roots = new LinkedHashMap<>();
   private static boolean loaded;
+  // The launcher owns this grant. Never save it or auto-grant its drive.
+  private static String sharedId;
 
   /** Installs the provider under its authority (once per process). */
   public static void install() {
@@ -132,6 +134,23 @@ public final class HostDocuments extends ContentProvider {
   private static void load() {
     if (loaded) return;
     loaded = true;
+    loadPickedRoots();
+    String path = HostEnvironment.getenv("VENTURE_SHARED_FOLDER");
+    if (path == null || path.isEmpty()) return;
+    try {
+      File folder = new File(path);
+      if (!folder.isAbsolute() || !folder.isDirectory()) return;
+      folder = folder.getCanonicalFile();
+      if (folder.getParentFile() == null || roots.containsValue(folder)) return;
+      sharedId = volumeId(folder);
+      roots.put(sharedId, folder);
+      mount(sharedId, folder);
+    } catch (IOException e) {
+      android.util.Log.w("HostDocuments", "Cannot open shared PC folder: " + e);
+    }
+  }
+
+  private static void loadPickedRoots() {
     Path file = store();
     if (file == null || !Files.exists(file)) return;
     try {
@@ -164,7 +183,8 @@ public final class HostDocuments extends ContentProvider {
     try {
       Files.createDirectories(file.getParent());
       List<String> lines = new ArrayList<>();
-      for (var entry : roots.entrySet()) lines.add(entry.getKey() + "\t" + entry.getValue().getPath());
+      for (var entry : roots.entrySet())
+        if (!entry.getKey().equals(sharedId)) lines.add(entry.getKey() + "\t" + entry.getValue().getPath());
       Path temp = Files.createTempFile(file.getParent(), "roots-", ".tmp");
       try {
         Files.write(temp, lines, StandardCharsets.UTF_8);

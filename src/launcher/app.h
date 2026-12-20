@@ -303,8 +303,16 @@ private:
   void choose_import(bool folder);
   // Import save data: the game whose dialog is open, and folder picks for it.
   std::string save_import_target_;
-  std::vector<std::pair<std::string, fs::path>> save_picks_;
-  void choose_save_folder(const std::string &app_id);
+  std::string share_target_;
+  void draw_share_folder();
+  enum class FolderUse { saves, share };
+  struct FolderPick {
+    std::string id;
+    fs::path folder;
+    FolderUse use;
+  };
+  std::vector<FolderPick> folder_picks_;
+  void choose_game_folder(const std::string &app_id, FolderUse use);
   // Mods: a dropped file goes to its game's mods (add_mod_file), else to the
   // import page; "Add mods" on a game's Mods tab picks files for that game.
   void take_dropped(const fs::path &file);

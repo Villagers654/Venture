@@ -2,6 +2,7 @@
 #include "launcher/debug_report.h"
 #include "launcher/diagnosis.h"
 #include "common/process.h"
+#include "common/paths.h"
 #include "common/library/library.h"
 #include <doctest/doctest.h>
 #include <chrono>
@@ -372,7 +373,12 @@ TEST_CASE("debug report: the game's overrides, effective settings and launch env
   CHECK(text.find("  VENTURE_JIT_PTC=0\n") != std::string::npos);
   CHECK(text.find("  VENTURE_TEXTURE_COMPRESSION=auto\n") != std::string::npos);
 
+  auto settings = library::Settings::load(data);
+  settings.shared_folders["5678"] = paths::utf8(data / "private-movie-directory");
+  settings.save(data);
   text = report("5678");
+  CHECK(text.find("private-movie-directory") == std::string::npos);
+  CHECK(text.find("VENTURE_SHARED_FOLDER=(shared)") != std::string::npos);
   CHECK(text.find("Game overrides:\n  texture compression: auto\n  texture compression threshold: 70%\n") !=
         std::string::npos);
   CHECK(text.find("  texture compression: Automatic (game override), threshold 70% (game override)") !=
