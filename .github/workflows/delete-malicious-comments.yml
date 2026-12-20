@@ -1,0 +1,44 @@
+name: Delete malicious issue comments
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  moderate:
+    if: >-
+      !github.event.issue.pull_request &&
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            // Venture #253. Require both the execution chain and this exact host.
+            // Match a whole line so Markdown quotes and inline discussions survive.
+            const host = /^(?:\(\s*["']sfcsc\{0\}\.\{1\}bs["']\s*-f\s*["']an["']\s*,\s*["']s["']\s*\)|["']?(?:https?:\/\/)?sfcscan\.sbs\/?["']?)$/i;
+            const command = /^(?:iex|Invoke-Expression)\s*\(\s*(?:irm|Invoke-RestMethod)\s+(\S.*)\)\s*;?$/i;
+            function matches(body) {
+              const lines = body.split(/\r?\n/).map(line => line.trim())
+                .filter(line => line && !/^```(?:powershell|pwsh|ps1)?$/i.test(line));
+              const match = command.exec(lines.pop() || '');
+              if (!match || !host.test(match[1].trimEnd())) return false;
+              if (!lines.length) return true;
+
+              // Keep reports and warnings even when they reproduce the code block.
+              const intro = lines.join(' ');
+              if (/\b(?:not|never|don['’]?t|avoid|warning|malicious|malware|scam|unsafe|suspicious|dangerous)\b/i.test(intro)) return false;
+              // Require an imperative, not "someone told me to paste this".
+              return /(?:^|[.!:]\s+)(?:open powershell(?: \([^)]*\))? and )?(?:please )?(?:paste|run|execute) (?:this|the following)(?: command)?(?: in powershell)?\s*:?$/i.test(intro);
+            }
+
+            const { comment } = context.payload;
+            if (!matches(comment.body || '')) return;
+            const target = { ...context.repo, comment_id: comment.id };
+            // An edit while the job was queued may have removed the command.
+            const { data: current } = await github.rest.issues.getComment(target);
+            if (current.body !== comment.body) return;
+            await github.rest.issues.deleteComment(target);
