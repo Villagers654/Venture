@@ -338,7 +338,9 @@ int prepare_game(const std::filesystem::path& game, const std::string& package, 
       conversion.apk = venture::paths::utf8(config.apk);
       conversion.package = config.package;
       conversion.cache = venture::paths::utf8(config.cache_dir / "java");
-      conversion.framework_jars = {venture::paths::utf8(support.framework), venture::paths::utf8(support.bridge)};
+      const bool layoutlib = support.use_layoutlib(config.launches_2d);
+      conversion.framework_jars = support.framework_jars(layoutlib);
+      venture::log::info("prepare", "APK Java framework: {}", layoutlib ? "layoutlib" : "Venture");
       conversion.hierarchy_metadata = {venture::paths::utf8(support.hierarchy)};
       venture::java::ConvertedApk converted;
       std::string error;

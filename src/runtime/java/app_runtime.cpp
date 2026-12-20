@@ -384,14 +384,11 @@ void launch_android_app(const AppLaunchOptions& options) {
   register_graphics_natives();
   // A 2D app (its launch activity is a panel, not immersive) runs on Android
   // Studio's layoutlib where the build has it (docs/design/layoutlib.md).
-  std::vector<std::string> framework_jars{paths::utf8(support.framework), paths::utf8(support.bridge)};
   // A release's layoutlib is a component the launcher downloads once the player agrees
   // (common/layoutlib_component.h); support_files() finds it, or the build tree's.
-  const auto& support_2d = support;
-  const bool layoutlib = process_config().launches_2d && std::filesystem::is_regular_file(support.framework_2d) &&
-                         !support_2d.layoutlib.empty() && std::filesystem::is_regular_file(support_2d.layoutlib);
+  const bool layoutlib = support.use_layoutlib(process_config().launches_2d);
+  const auto framework_jars = support.framework_jars(layoutlib);
   if (layoutlib) {
-    framework_jars = {paths::utf8(support.framework_2d), paths::utf8(support_2d.layoutlib), paths::utf8(support.bridge)};
     log::info("launch", "Starting HotSpot with the Android 2D framework (layoutlib) and verified class loading");
   } else {
     if (process_config().launches_2d)
@@ -401,7 +398,7 @@ void launch_android_app(const AppLaunchOptions& options) {
   JvmOptions jvm{paths::utf8(options.java_home), framework_jars,
                  {"-Dventure.displayPeriodNs=" +
                      std::to_string(xr::display_timing_state().period.load())}};
-  if (layoutlib) jvm.extra_options.push_back("-Dventure.layoutlib=" + paths::utf8(support_2d.layoutlib.parent_path()));
+  if (layoutlib) jvm.extra_options.push_back("-Dventure.layoutlib=" + paths::utf8(support.layoutlib.parent_path()));
   if (process_config().embedded_java_scripts)
     jvm.agent_path = paths::utf8(support.agent);
   // Settings > Game language. Engines read the language from Java's default
