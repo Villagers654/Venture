@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest a new feature or an improvement to Venture.
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to do?
+      description: Describe when this would help and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: feature
+    attributes:
+      label: What would you like Venture to do?
+      description: Give an example of how you'd use the feature.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Share any relevant games, headsets, screenshots or workarounds.
