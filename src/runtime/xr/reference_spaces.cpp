@@ -6,14 +6,18 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <utility>
 
 namespace venture::xr {
 namespace {
+// A gravity-aligned space's up axis has at least this much of STAGE's.
+constexpr float kUprightMinUpY = 0.99f;
+// A LOCAL origin further than this below the head is on the floor, not at the head.
+constexpr float kLocalAtHeadMaxDropM = 0.5f;
+
 std::mutex mutex;
-// Per session and requested type: nullopt when the host's own space is upright,
-// else the replacement origin in STAGE.
-std::map<std::pair<XrSession, XrReferenceSpaceType>, std::optional<XrPosef>> spaces;
+// Per session: nullopt when the host's own LOCAL and LOCAL_FLOOR are used, else
+// the LOCAL origin in STAGE that replaces both (LOCAL_FLOOR is the floor below it).
+std::map<XrSession, std::optional<XrPosef>> origins;
 
 XrSpace create(XrSession session, XrReferenceSpaceType type) {
   XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, type, {{0, 0, 0, 1}, {0, 0, 0}}};
@@ -30,36 +34,47 @@ bool locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocationFlags neede
   return true;
 }
 
-std::optional<XrPosef> measure(XrSession session, XrReferenceSpaceType type) {
+// Both spaces are measured together, on the first request for either: they share
+// one origin, and a host that needs one replaced is not trusted with the other.
+std::optional<XrPosef> measure(XrSession session) {
   XrTime now{};
   std::int64_t monotonic{};
   if (XR_FAILED(clock_sample(&now, &monotonic))) return std::nullopt;
-  const auto space = create(session, type), stage = create(session, XR_REFERENCE_SPACE_TYPE_STAGE),
+  // LOCAL_FLOOR is absent on a host without XR_EXT_local_floor.
+  const auto local = create(session, XR_REFERENCE_SPACE_TYPE_LOCAL),
+             floor = create(session, XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR),
+             stage = create(session, XR_REFERENCE_SPACE_TYPE_STAGE),
              view = create(session, XR_REFERENCE_SPACE_TYPE_VIEW);
   std::optional<XrPosef> origin;
-  XrPosef where{}, head{};
+  XrPosef local_at{}, floor_at{}, head{};
   constexpr auto placed = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
   // A space the host cannot place against STAGE is left as it is.
-  if (locate(space, stage, now, placed, where)) {
-    const auto up = rotate(where.orientation, {0, 1, 0});
-    const bool tracked = locate(view, stage, now, placed, head);
-    if (up.y < 0.99f) {
-      // Head position and heading when tracked, else the host origin's place.
-      origin = tracked ? XrPosef{yaw_only(head.orientation), head.position} : XrPosef{{0, 0, 0, 1}, where.position};
-      if (type == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR) origin->position.y = 0;
-      log::warn("xr", "Host reference space {} is not upright (up [{:+.2f},{:+.2f},{:+.2f}] in STAGE); the game gets "
-                "STAGE at [{:.2f},{:.2f},{:.2f}] instead", int(type), up.x, up.y, up.z, origin->position.x,
-                origin->position.y, origin->position.z);
-    } else if (type == XR_REFERENCE_SPACE_TYPE_LOCAL && tracked && head.position.y - where.position.y > 0.5f) {
-      // LOCAL starts at the head on a Quest. SteamVR on a WMR headset puts it on the floor, at
-      // STAGE's origin, and Batman: Arkham Shadow's camera turned NaN.
-      origin = XrPosef{yaw_only(head.orientation), head.position};
-      log::warn("xr", "Host LOCAL space is {:.2f} m below the head; the game gets STAGE at [{:.2f},{:.2f},{:.2f}] "
-                "instead", head.position.y - where.position.y, origin->position.x, origin->position.y,
-                origin->position.z);
-    }
+  const bool has_local = locate(local, stage, now, placed, local_at),
+             has_floor = locate(floor, stage, now, placed, floor_at);
+  const bool tracked = locate(view, stage, now, placed, head);
+  const auto up_of = [](const XrPosef& pose) { return rotate(pose.orientation, {0, 1, 0}); };
+  const bool local_turned = has_local && up_of(local_at).y < kUprightMinUpY;
+  if (local_turned || (has_floor && up_of(floor_at).y < kUprightMinUpY)) {
+    const auto type = local_turned ? XR_REFERENCE_SPACE_TYPE_LOCAL : XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR;
+    const auto& where = local_turned ? local_at : floor_at;
+    const auto up = up_of(where);
+    // Head position and heading when tracked, else the host origin's place.
+    origin = tracked ? XrPosef{yaw_only(head.orientation), head.position} : XrPosef{{0, 0, 0, 1}, where.position};
+    log::warn("xr", "Host reference space {} is not upright (up [{:+.2f},{:+.2f},{:+.2f}] in STAGE); the game gets "
+              "STAGE at [{:.2f},{:.2f},{:.2f}] instead, and the floor below it for LOCAL_FLOOR", int(type), up.x, up.y,
+              up.z, origin->position.x, origin->position.y, origin->position.z);
+  } else if (has_local && tracked && head.position.y - local_at.position.y > kLocalAtHeadMaxDropM) {
+    // LOCAL starts at the head on a Quest. SteamVR puts it on the floor, at STAGE's origin, while
+    // its seated origin is the standing one (a WMR headset; Virtual Desktop's driver with no
+    // guardian), and Batman: Arkham Shadow's camera turned NaN. Such a host's LOCAL_FLOOR is
+    // replaced too: SteamVR started by the game turned both over seconds after they measured
+    // upright, and BodyCombat's floor-level view with them.
+    origin = XrPosef{yaw_only(head.orientation), head.position};
+    log::warn("xr", "Host LOCAL space is {:.2f} m below the head; the game gets STAGE at [{:.2f},{:.2f},{:.2f}] "
+              "instead, and the floor below it for LOCAL_FLOOR", head.position.y - local_at.position.y,
+              origin->position.x, origin->position.y, origin->position.z);
   }
-  for (auto s : {space, stage, view})
+  for (auto s : {local, floor, stage, view})
     if (s) xrDestroySpace(s);
   return origin;
 }
@@ -79,12 +94,12 @@ XrReferenceSpaceCreateInfo upright_reference_space(XrSession session, XrReferenc
   std::optional<XrPosef> origin;
   {
     std::lock_guard lock(mutex);
-    const auto key = std::pair(session, info.referenceSpaceType);
-    auto it = spaces.find(key);
-    if (it == spaces.end()) it = spaces.emplace(key, measure(session, info.referenceSpaceType)).first;
+    auto it = origins.find(session);
+    if (it == origins.end()) it = origins.emplace(session, measure(session)).first;
     origin = it->second;
   }
   if (origin) {
+    if (info.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR) origin->position.y = 0;
     info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
     info.poseInReferenceSpace = compose(*origin, info.poseInReferenceSpace);
   }
@@ -93,6 +108,6 @@ XrReferenceSpaceCreateInfo upright_reference_space(XrSession session, XrReferenc
 
 void forget_reference_spaces(XrSession session) {
   std::lock_guard lock(mutex);
-  std::erase_if(spaces, [session](const auto& entry) { return entry.first.first == session; });
+  origins.erase(session);
 }
 } // namespace venture::xr

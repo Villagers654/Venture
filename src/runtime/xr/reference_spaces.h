@@ -6,7 +6,9 @@ namespace venture::xr {
 // setup returns them upside down against STAGE (the head's up axis is -Y,
 // Batman: Arkham Shadow's camera turned NaN). Such a host's LOCAL becomes STAGE
 // at the head (yaw only) as measured on first use, LOCAL_FLOOR the floor below
-// it. A host LOCAL on the floor (SteamVR on WMR) also becomes STAGE at the head.
+// it. A host LOCAL on the floor (SteamVR on WMR, or with Virtual Desktop's
+// driver) also becomes STAGE at the head, and its LOCAL_FLOOR the floor below:
+// SteamVR turned both over after they had measured upright.
 // Other types and hosts are returned unchanged.
 XrReferenceSpaceCreateInfo upright_reference_space(XrSession, XrReferenceSpaceCreateInfo);
 void forget_reference_spaces(XrSession);
