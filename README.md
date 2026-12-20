@@ -44,17 +44,6 @@ No virtual machine. Free and open source.
 3. Pick a game in your library and choose **Install**.
 4. Start your headset's runtime, then choose **Play**.
 
-### Play local videos from a PC folder
-
-On desktop, open the player in your library and choose **… → Share PC folder… → Choose folder**.
-Select a folder you trust the app to read, change and delete files in. Launch the player and look
-for the folder by name under removable storage. Players that enumerate Android storage volumes
-can open movies directly, without copying them or setting up a network share.
-
-The choice applies to this library entry across accounts. Close the player and return to
-**Share PC folder…** to change the folder or stop sharing. This leaves your files in place.
-Access granted separately through the app’s own file picker is independent.
-
 ### Mixed reality (passthrough)
 
 Supported games show your surroundings by default. To stay in VR, turn off **Settings → Runtime → Passthrough (mixed reality)**. See [Mixed Reality](https://github.com/Villagers654/Venture/wiki/Mixed-Reality) for supported setups and streaming options.
