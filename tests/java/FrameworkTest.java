@@ -2913,6 +2913,32 @@ public final class FrameworkTest {
         && packageManager.getPermissionInfo("android.permission.INTERNET", 0).getProtection()
             == android.content.pm.PermissionInfo.PROTECTION_NORMAL,
         "platform permissions report Android's protection levels");
+    var localManifest = manifestNode("manifest", "package", "test.metadata");
+    var localPermission = manifestNode("permission", "name", "test.metadata.RECEIVER",
+        "label", "Private receiver", "permissionGroup", "test.group");
+    localPermission.attributes.put("protectionLevel", new BinaryResources.Value(16, 2, null));
+    localManifest.children.add(localPermission);
+    localManifest.children.add(manifestNode("permission", "name", "android.permission.RECORD_AUDIO"));
+    localManifest.children.add(manifestNode("uses-permission", "name", "vendor.permission.OTHER"));
+    localManifest.children.add(manifestNode("application"));
+    var metadataModel = new PackageModel(localManifest);
+    check(!metadataModel.permissions.contains("test.metadata.RECEIVER"), "a definition is not a request");
+    check(metadataModel.permissions.contains("vendor.permission.OTHER"), "uses-permission adds a request");
+    var metadataPM = new android.content.pm.PackageManager(metadataModel);
+    var receiver = metadataPM.getPermissionInfo("test.metadata.RECEIVER", 0);
+    check(receiver.protectionLevel == android.content.pm.PermissionInfo.PROTECTION_SIGNATURE
+        && receiver.packageName.equals("test.metadata") && receiver.group.equals("test.group")
+        && receiver.nonLocalizedLabel.equals("Private receiver")
+        && metadataPM.checkPermission("test.metadata.RECEIVER", "test.metadata") == -1,
+        "permission definition supplies metadata but does not grant or request the permission");
+    receiver.protectionLevel = 0;
+    check(metadataPM.getPermissionInfo("test.metadata.RECEIVER", 0).getProtection() == 2
+        && metadataPM.getPermissionInfo("android.permission.RECORD_AUDIO", 0).getProtection() == 1,
+        "metadata is copied and the application cannot override platform permission levels");
+    boolean vendorUnknown = false;
+    try { metadataPM.getPermissionInfo("vendor.permission.OTHER", 0); }
+    catch (android.content.pm.PackageManager.NameNotFoundException expected) { vendorUnknown = true; }
+    check(vendorUnknown, "a uses-permission alone cannot supply vendor permission metadata");
     // Every declared permission is granted from install, runtime ones too (CitraVR's
     // microphone and camera); an undeclared one is not.
     var micManifest = manifestNode("manifest", "package", "test.mic");

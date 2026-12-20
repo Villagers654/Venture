@@ -22,6 +22,15 @@ public final class PackageModel {
   public record ServiceFilter(ServiceInfo service, IntentFilter filter) {}
   public final List<ServiceFilter> serviceFilters = new ArrayList<>();
   public final Set<String> permissions = new HashSet<>();
+  // <permission> defines metadata. Only <uses-permission> adds a request.
+  private final Map<String, PermissionInfo> definitions = new HashMap<>();
+  public PermissionInfo definedPermission(String name) {
+    var definition = definitions.get(name);
+    if (definition == null) return null;
+    var copy = new PermissionInfo(definition);
+    copy.labelRes = definition.labelRes;
+    return copy;
+  }
   public String launcher;
   public PackageModel(byte[] binary) {
     this(BinaryResources.xml(binary));
@@ -53,7 +62,17 @@ public final class PackageModel {
     for (var n : manifest.children)
       if (n.name.equals("uses-permission"))
         permissions.add(n.text("name", ""));
-      else if (n.name.equals("uses-feature")) {
+      else if (n.name.equals("permission")) {
+        String name = n.text("name", "");
+        if (name.isEmpty() || name.startsWith("android.permission.")) continue;
+        var declared = new PermissionInfo();
+        declared.name = name;
+        declared.packageName = info.packageName;
+        declared.group = n.text("permissionGroup", null);
+        declared.protectionLevel = n.integer("protectionLevel", PermissionInfo.PROTECTION_NORMAL);
+        label(declared, n);
+        definitions.putIfAbsent(name, declared);
+      } else if (n.name.equals("uses-feature")) {
         // Unity reads these (GET_CONFIGURATIONS) to enable the Quest system keyboard
         // (oculus.software.overlay_keyboard); without them it reported the keyboard
         // disabled and name entry never opened (Pinball Universe, #160).
