@@ -42,6 +42,8 @@ struct EglHostApi {
 };
 const EglHostApi& egl_host_api();
 const GLubyte* gles_host_string(GLenum name);
+const GLubyte* gles_host_string_i(GLenum name, GLuint index);
+GLint gles_host_extension_count();
 GLenum gles_host_error();
 // Context lifecycle hooks keep extension strings and callback userdata alive
 // through EGL's deferred destruction of contexts current on other threads.
