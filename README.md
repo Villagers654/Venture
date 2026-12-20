@@ -4,9 +4,9 @@
 
 # Venture
 
-**A Meta Quest emulator for PC VR.**
+**A Meta Quest emulator for PC VR, Steam Frame, and more.**
 
-Play the Meta Quest games you own on your PC headset, at full PC speed and resolution.<br>
+Play the Meta Quest games you own on your PC or non-Meta headset, at full speed and resolution.<br>
 No virtual machine. Free and open source.
 
 [**Download**](https://github.com/Villagers654/Venture/releases/latest) · [Compatibility wiki](https://github.com/Villagers654/Venture/wiki/Compatibility) · [Website](https://venture-emu.org/) · [Report an issue](https://github.com/Villagers654/Venture/issues) · [Discord](https://discord.gg/Ey9hHszvwa)
@@ -20,8 +20,8 @@ No virtual machine. Free and open source.
 ## Why Venture
 
 - **Fast.** Venture had the highest average fps and 1% lows in all seven games we compared.
-- **Compatible.** Over 100 Quest games are confirmed playable on PC.
-- **Straight to your hardware.** Every game runs as an ordinary PC process that renders on your GPU and talks to your headset through OpenXR.
+- **Compatible.** Over 150 Quest games are confirmed playable on PC.
+- **Straight to your hardware.** Every game runs as an ordinary process that renders on your GPU and talks to your headset through OpenXR.
 - **Simple.** Sign in with Meta, install, press Play. Your games can show up in your Steam library too.
 
 <picture>
@@ -36,7 +36,7 @@ No virtual machine. Free and open source.
   <img src="docs/media/lows-light.png" width="100%" alt="1% low fps in seven games: Venture is faster in every one">
 </picture>
 
-### Install and play
+### Install and play (Windows)
 
 1. Download `Venture-windows64-setup.exe` from [Releases](https://github.com/Villagers654/Venture/releases/latest) and run it.
    On Linux, install the package for your distribution (`.deb`, `.rpm`, AUR `venture-bin`, AppImage or Flatpak), or extract the `.tar.gz` anywhere.
