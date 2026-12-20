@@ -1104,5 +1104,13 @@ void stop_headset() {
   if (c.started) c.changed.wait_for(lock, std::chrono::seconds(3), [&] { return c.finished; });
 }
 
-bool in_headset() { return showing.load(std::memory_order_relaxed); }
+bool in_headset(bool include_immersive) {
+  if (showing.load(std::memory_order_relaxed)) return true;
+  if (!include_immersive) return false;
+  // Immersive apps present Android windows on virtual displays in their
+  // own session. The same system keyboard is available over those windows.
+  auto& s = session();
+  std::lock_guard lock(s.mutex);
+  return s.running && s.owner != SessionOwner::panel && XR_SUCCEEDED(s.lost);
+}
 }  // namespace venture::xr::panel

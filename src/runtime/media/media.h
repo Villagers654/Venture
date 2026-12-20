@@ -147,6 +147,8 @@ class Decoder {
   // Hardware decode is preferred for large pictures, and for a Surface whose
   // consumer imports shared images, so pictures can stay on the GPU.
   int configure(const Track& track,bool surface=false,bool shared_images=false);
+  // A metadata request converts just one selected picture to RGBA.
+  int configure_preview(const Track& track);
   int send(const Sample* sample);  // null drains EOS
   int receive(Pcm* output);       // 1 frame, 0 EAGAIN, -1 EOF, negative error
   // 2 means a picture older than discard_before_us was decoded but not
@@ -165,7 +167,7 @@ class Decoder {
   std::int64_t video_conversion_us() const;
   void flush();
  private:
-  enum class DecodePolicy { automatic, d3d11, nvdec_or_vaapi, software };
+  enum class DecodePolicy { automatic, preview, d3d11, nvdec_or_vaapi, software };
   int open(const Track& track,bool surface,bool shared_images,DecodePolicy policy);
   struct Impl;
   std::unique_ptr<Impl> impl;

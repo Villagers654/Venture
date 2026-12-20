@@ -63,6 +63,11 @@ void keep_installed_apk(meta::Plan &plan, const meta::Plan &installed,
                         const fs::path &directory);
 void uninstall_addon(const fs::path &root, const Install &install,
                      std::string_view sku);
+std::vector<meta::Game> visible_games(const std::vector<meta::Game> &games,
+                                      const meta::AccountIndex &accounts,
+                                      const std::vector<Install> &installs);
+// The live build from Details wins over the newest catalog version across accounts.
+bool newer_build(const Install &install, const meta::Details *details, uint64_t catalog_version);
 std::vector<std::string> owning_accounts(const std::vector<meta::Game> &games,
                                          const meta::AccountIndex &accounts,
                                          std::string_view app_id);

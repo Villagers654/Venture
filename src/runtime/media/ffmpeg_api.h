@@ -8,6 +8,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/dict.h>
 #include <libavutil/display.h>
 #include <libavutil/samplefmt.h>
 #include <libavutil/pixdesc.h>
@@ -39,6 +40,7 @@ struct Library::Impl {
   bool ready = false;
 #define MEDIA_FUNCTIONS(X) \
   X(avutil_version) X(avcodec_version) X(avformat_version) \
+  X(av_dict_set) X(av_dict_free) \
   X(av_malloc) X(av_free) X(av_max_alloc) X(av_rescale_q) X(av_log_set_level) X(av_display_rotation_get) \
   X(avio_alloc_context) X(avio_context_free) X(avformat_alloc_context) \
   X(av_find_input_format) X(avformat_open_input) X(avformat_find_stream_info) \

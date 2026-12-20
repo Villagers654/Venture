@@ -452,7 +452,9 @@ jobjectArray JNICALL java_pick(JNIEnv* env, jclass, jint kind, jstring name, jbo
   return out;
 }
 
-jboolean JNICALL java_in_headset(JNIEnv*, jclass) { return in_headset() ? JNI_TRUE : JNI_FALSE; }
+jboolean JNICALL java_in_headset(JNIEnv*, jclass, jboolean include_immersive) {
+  return in_headset(include_immersive == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
 
 void register_natives(JNIEnv* env) {
   auto cls = env->FindClass("com/venture/runtime/layoutlib/PanelHost");
@@ -465,7 +467,7 @@ void register_natives(JNIEnv* env) {
       {const_cast<char*>("nativeTitle"), const_cast<char*>("(Ljava/lang/String;)V"), reinterpret_cast<void*>(java_title)},
       {const_cast<char*>("nativeEvents"), const_cast<char*>("()[I"), reinterpret_cast<void*>(java_events)},
       {const_cast<char*>("nativeClose"), const_cast<char*>("()V"), reinterpret_cast<void*>(java_close)},
-      {const_cast<char*>("nativeInHeadset"), const_cast<char*>("()Z"), reinterpret_cast<void*>(java_in_headset)},
+      {const_cast<char*>("nativeInHeadset"), const_cast<char*>("(Z)Z"), reinterpret_cast<void*>(java_in_headset)},
       {const_cast<char*>("nativePick"), const_cast<char*>("(ILjava/lang/String;Z)[Ljava/lang/String;"), reinterpret_cast<void*>(java_pick)},
   };
   if (env->RegisterNatives(cls, methods, jint(std::size(methods))) != JNI_OK) {

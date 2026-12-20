@@ -184,6 +184,9 @@ protected:
   std::optional<Session> session_;
   std::string account_scope_;
   uint64_t epoch_ = 0;
+  // The UI keeps a sorted snapshot across frames. Advance on changes to the
+  // catalog, accounts, installations and update or visibility metadata.
+  uint64_t library_revision_ = 1;
   std::vector<meta::Game> games_;
   std::vector<library::Install> installs_;
   std::map<std::string, meta::Details> details_;

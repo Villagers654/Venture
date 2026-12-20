@@ -971,7 +971,6 @@ android.system.Os.inet_pton (ILjava/lang/String;)Ljava/net/InetAddress;
 android.system.Os.ioctlInt (Ljava/io/FileDescriptor;I)I
 android.system.Os.ioctlRet (Ljava/io/FileDescriptor;I)I
 android.system.Os.listen (Ljava/io/FileDescriptor;I)V
-android.system.Os.lseek (Ljava/io/FileDescriptor;JI)J
 android.system.Os.lstat (Ljava/lang/String;)Landroid/system/StructStat;
 android.system.Os.memfd_create (Ljava/lang/String;I)Ljava/io/FileDescriptor;
 android.system.Os.mmap (JJIILjava/io/FileDescriptor;J)J

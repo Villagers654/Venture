@@ -947,6 +947,10 @@ int Decoder::configure(const Track& t,bool surface,bool shared_images) {
   std::lock_guard lock(impl->conversion_mutex);
   return open(t,surface,shared_images,DecodePolicy::automatic);
 }
+int Decoder::configure_preview(const Track& t) {
+  std::lock_guard lock(impl->conversion_mutex);
+  return open(t,false,false,DecodePolicy::preview);
+}
 int Decoder::open(const Track& t,bool surface,bool shared_images,DecodePolicy policy) {
   auto& s=*impl;
   s.retry.reset();
@@ -1017,8 +1021,22 @@ int Decoder::open(const Track& t,bool surface,bool shared_images,DecodePolicy po
     const bool vaapi=allow_vaapi(preference) && offers(a,codec,AV_HWDEVICE_TYPE_VAAPI);
     const bool extended=t.extended_yuv && preference.empty() &&
                         (codec->id==AV_CODEC_ID_H264 || codec->id==AV_CODEC_ID_HEVC);
+#ifdef _WIN32
+    // Creating another Vulkan device can stall an active NVIDIA graphics
+    // queue. Give thumbnails the same device order as the movie so opening
+    // it reuses that device. Keep Vulkan's lower CPU cost at UHD and above.
+    const bool nvidia=host && host->vendor_id==0x10de && host->vulkan_adapter_count>0;
+    const bool interactive=s.shared_consumer || (nvidia && policy==DecodePolicy::preview);
+    const bool short_setup=interactive && nvidia && preference.empty() &&
+        host->dxgi_adapter>=0 && pixels<3840LL*1600 &&
+        (host->d3d11_kmt_sampled.fits(t.width,t.height) || host->d3d11_nt_sampled.fits(t.width,t.height));
+#else
+    const bool interactive=s.shared_consumer;
+    constexpr bool short_setup=false;
+#endif
     auto try_vulkan=[&] {
-      if(policy!=DecodePolicy::automatic || s.codec->hw_device_ctx || preference=="d3d11va" || preference=="cuda" || preference=="vaapi" ||
+      if((policy!=DecodePolicy::automatic && policy!=DecodePolicy::preview) || s.codec->hw_device_ctx ||
+         preference=="d3d11va" || preference=="cuda" || preference=="vaapi" ||
          !offers(a,codec,AV_HWDEVICE_TYPE_VULKAN))return;
       if(auto device=vulkan_video::device_reference(*s.library)) {
         // A Vulkan device forces slice-only decoding below, even if FFmpeg
@@ -1046,7 +1064,7 @@ int Decoder::open(const Track& t,bool surface,bool shared_images,DecodePolicy po
       s.codec->hw_device_ctx=d3d11_device(a,adapter);
       // Many adapters expose AVC decoding but stop at 4096. Let the
       // software decoder use its own thread budget on larger streams.
-      if(s.codec->hw_device_ctx && t.mime=="video/avc" && (t.width>4096 || t.height>4096) &&
+      if(s.codec->hw_device_ctx && (short_setup || (t.mime=="video/avc" && (t.width>4096 || t.height>4096))) &&
          !d3d11_supports(s.codec->hw_device_ctx,codec->id,t.width,t.height))
         a.av_buffer_unref(&s.codec->hw_device_ctx);
       if(!s.codec->hw_device_ctx)
@@ -1079,13 +1097,13 @@ int Decoder::open(const Track& t,bool surface,bool shared_images,DecodePolicy po
 #endif
     // Avoid hundreds of ms of setup for a known unsuitable Vulkan device.
     // NVIDIA D3D11VA also accepts AVC beyond its Vulkan Video extent.
-    const bool prefer_d3d11=host && (host->vendor_id==0x8086 ||
+    const bool prefer_d3d11=host && (short_setup || host->vendor_id==0x8086 ||
         vulkan_video::blocked_driver(host->vendor_id,host->device_id,host->driver_version,t.mime) ||
         (host->vendor_id==0x10de && t.mime=="video/avc" && (t.width>4096 || t.height>4096)));
     if(!extended) {
       // Vulkan packs AV1 directly into mapped NV12. D3D11 needs an
       // additional processing and staging pass for Main 10.
-      if((s.shared_consumer || (av1 && !surface)) && !prefer_d3d11){try_vulkan();try_d3d11();}
+      if((interactive || (av1 && !surface)) && !prefer_d3d11){try_vulkan();try_d3d11();}
       else{try_d3d11();try_vulkan();}
     }
     try_nvdec(false);

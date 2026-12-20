@@ -110,7 +110,38 @@ private:
     size_t last_index = 0;
   };
   int library_columns_ = 0;
-  std::map<std::string, GridCardPos> library_card_pos_;
+  struct LibraryGrid {
+    struct Tile {
+      meta::Game game;
+      std::string sort_name, store_id;
+      bool hidden, installed, partial, newer, pinned;
+      GridCardPos position;
+    };
+    uint64_t revision = 0;
+    size_t hidden = 0, listed = 0, installed = 0, updates = 0;
+    std::vector<Tile> tiles;
+    std::map<std::string, size_t, std::less<>> index;
+    const Tile *find(std::string_view id) const {
+      auto it = index.find(id);
+      return it == index.end() ? nullptr : &tiles[it->second];
+    }
+    std::vector<size_t> order;
+    // The Import page lists every installed game, including hidden entries.
+    // Name pointers stay valid for the lifetime of this immutable tile list.
+    struct SavePicker {
+      std::vector<size_t> order;
+      std::vector<const char *> names;
+      int selected = 0;
+    };
+    std::optional<SavePicker> saves;
+    float last_scroll = 0;
+    std::string active_id;
+    size_t active = SIZE_MAX;
+    int sort = -1;
+    std::string search;
+    bool installed_only = false, updates_only = false;
+  } library_grid_;
+  LibraryGrid &library_grid();
   std::map<int, SDL_Texture *> logos_; // rasterized logo by pixel size
   SDL_Texture *logo(int pixels);
   std::map<int, SDL_Texture *> steam_logos_;
@@ -332,10 +363,9 @@ private:
   void draw_import_items(ImportScan &scan, bool device, float width);
   void theme();
   void draw();
-  void draw_library();
-  void draw_details();
+  void draw_library(const std::vector<download::Job> &jobs);
   void download_progress(const download::Job& job, float width);
-  void draw_downloads();
+  void draw_downloads(const std::vector<download::Job> &jobs);
   void draw_settings();
   ControlsEdit controls_, game_controls_;
   int controls_hover_ = -1;  // hand * kQuestCount + Quest input under the pointer
@@ -397,15 +427,16 @@ private:
   // Settings' text fields applied (launcher::Core::apply_settings).
   void save_settings(bool announce = true);
   void report_smoke();
+  void request_art(std::string_view id);
   // Cover art (or a placeholder) filling `size` at the cursor; `zoom` > 0 crops
   // in.
   void art(std::string_view id, ImVec2 size, float rounding, float zoom = 0,
            ImDrawFlags corners = 0);
-  void draw_sidebar();
+  void draw_sidebar(const std::vector<download::Job> &jobs);
   void draw_titlebar();
   void toggle_sidebar();
   void render_frame(bool clamp_dt, float refresh_hz);
-  void draw_game_page();
+  void draw_game_page(const std::vector<download::Job> &jobs);
   void draw_toast();
   void draw_chrome();
   // side_x > 0 puts the details in a column of side_w that far right of the description,

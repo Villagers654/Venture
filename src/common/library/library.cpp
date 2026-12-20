@@ -13,6 +13,8 @@
 #include <fstream>
 #include <mutex>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 namespace venture::library {
 std::vector<std::string> install_problems(const fs::path &directory, const meta::Plan &plan) {
@@ -368,6 +370,85 @@ std::vector<Install> superseded(const std::vector<Install> &installs) {
       if (number(Json(v.plan.version_code)) < code) result.push_back(v);
   }
   return result;
+}
+std::vector<meta::Game> visible_games(const std::vector<meta::Game> &games,
+                                      const meta::AccountIndex &accounts,
+                                      const std::vector<Install> &installs) {
+  // Ownership can come from a different account's copy of the same listing.
+  // Index it once per snapshot instead of searching the catalog for each tile.
+  std::unordered_set<std::string_view> owned;
+  std::unordered_map<std::string_view, const meta::Game *> listings;
+  for (const auto &g : games) {
+    listings.try_emplace(g.id, &g);
+    if (g.owned && std::ranges::find(accounts.accounts, g.ownership_account, &meta::Account::account_id) !=
+                       accounts.accounts.end())
+      owned.insert(g.id);
+  }
+  std::unordered_set<std::string> installed, seen;
+  for (const auto &i : installs)
+    installed.insert(i.id());
+  std::vector<meta::Game> out;
+  out.reserve(owned.size() + installs.size());
+  for (const auto &g : games)
+    if (g.owned && (!g.system || installed.contains(g.id)) && owned.contains(meta::base_app(g.id)) &&
+        seen.insert(g.id).second)
+      out.push_back(g);
+  for (const auto &i : installs)
+    if (seen.insert(i.id()).second) {
+      auto old = listings.find(i.plan.app_id);
+      // A pinned version: its game's listing, named with its version.
+      if (i.plan.pinned) {
+        meta::Game g;
+        if (old != listings.end())
+          g = *old->second;
+        g.owned = false;
+        g.id = i.id();
+        g.name = (g.name.empty() ? i.plan.package : g.name) + " (" + i.plan.version + ")";
+        out.push_back(std::move(g));
+        continue;
+      }
+      // An import keyed by its package shows its store link's listing.
+      if (old == listings.end() && !i.plan.store_app_id.empty())
+        if (auto linked = listings.find(i.plan.store_app_id); linked != listings.end()) {
+          out.push_back(*linked->second);
+          out.back().id = i.id();
+          out.back().owned = false;
+          continue;
+        }
+      if (old != listings.end()) {
+        out.push_back(*old->second);
+        out.back().owned = false;
+      } else {
+        // The APK's own label, else until a store listing arrives:
+        // "com.studio.my_game" -> "My game".
+        meta::Game g;
+        g.id = i.plan.app_id;
+        if (!i.label.empty()) {
+          g.name = i.label;
+          out.push_back(g);
+          continue;
+        }
+        auto last = i.plan.package.substr(i.plan.package.rfind('.') + 1);
+        for (auto &ch : last)
+          if (ch == '_' || ch == '-')
+            ch = ' ';
+        if (!last.empty())
+          last[0] = char(std::toupper(static_cast<unsigned char>(last[0])));
+        g.name = last.empty() ? i.plan.package : last;
+        out.push_back(g);
+      }
+    }
+  return out;
+}
+bool newer_build(const Install &install, const meta::Details *details, uint64_t catalog_version) {
+  if (!install.complete || install.plan.pinned)
+    return false;
+  const auto current = number(Json(install.plan.version_code));
+  if (!details)
+    return current && catalog_version > current;
+  const auto live = number(Json(details->version_code));
+  return live && current ? live > current
+                         : (!details->live_id.empty() && details->live_id != install.plan.binary_id);
 }
 std::vector<std::string> owning_accounts(const std::vector<meta::Game> &games,
                                          const meta::AccountIndex &accounts,

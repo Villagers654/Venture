@@ -138,21 +138,22 @@ public final class PanelHost {
     }
   }
 
-  /**
-   * The panel is shown in the headset (Venture's own XR session for the app,
-   * panel_window.h): the system keyboard and the in-panel document picker are
-   * used there; on the desktop alone the PC keyboard and the host's dialogs are.
-   */
-  public static boolean inHeadset() {
+  /** The standalone panel can show its own document picker in the headset. */
+  public static boolean inHeadset() { return inHeadset(false); }
+
+  /** The keyboard can also be shown over an immersive app's own session. */
+  public static boolean hasSystemKeyboard() { return inHeadset(true); }
+
+  private static boolean inHeadset(boolean includeImmersive) {
     if (!nativeHost) return false;
     try {
-      return nativeInHeadset();
+      return nativeInHeadset(includeImmersive);
     } catch (UnsatisfiedLinkError notInThisHost) {
       return false;
     }
   }
 
-  private static native boolean nativeInHeadset();
+  private static native boolean nativeInHeadset(boolean includeImmersive);
 
   private static native void nativeClose();
 

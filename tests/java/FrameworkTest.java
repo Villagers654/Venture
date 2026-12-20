@@ -2014,6 +2014,8 @@ public final class FrameworkTest {
       int key = SystemKeyboard.keyIndex(name);
       check(key >= 0, "the keyboard has a " + name + " key");
       SystemKeyboard.onHostEvent(SystemKeyboard.PRESS, 1, key, SystemKeyboard.layout());
+      if (name.equals("close") || name.equals("action"))
+        check(SystemKeyboard.isShown(), "dismissal waits for trigger release");
       SystemKeyboard.onHostEvent(SystemKeyboard.RELEASE, 1, key, SystemKeyboard.layout());
     };
     check(!input.showSoftInput(new android.view.View(context), 0) && !SystemKeyboard.isShown() && !input.isActive(),
@@ -3022,6 +3024,28 @@ public final class FrameworkTest {
       Files.writeString(from, "new"); Files.writeString(to, "old");
       android.system.Os.rename(from.toString(), to.toString());
       check(!Files.exists(from) && Files.readString(to).equals("new"), "Os.rename replaces the target file");
+      java.io.FileDescriptor fd;
+      try (var file = new java.io.FileInputStream(to.toFile())) {
+        fd = file.getFD();
+        check(file.read() == 'n' && android.system.Os.lseek(fd, 0, android.system.OsConstants.SEEK_CUR) == 1,
+            "Os.lseek observes the owner's position");
+        check(android.system.Os.lseek(fd, -1, android.system.OsConstants.SEEK_END) == 2 && file.read() == 'w',
+            "Os.lseek positions the original stream");
+        check(android.system.Os.lseek(fd, 0, android.system.OsConstants.SEEK_SET) == 0 && file.read() == 'n',
+            "Os.lseek can rewind the same descriptor");
+        try {
+          android.system.Os.lseek(fd, -2, android.system.OsConstants.SEEK_CUR);
+          check(false, "negative seek succeeded");
+        } catch (android.system.ErrnoException e) {
+          check(e.errno == android.system.OsConstants.EINVAL && file.read() == 'e', "invalid seek keeps position");
+        }
+      }
+      try {
+        android.system.Os.lseek(fd, 0, android.system.OsConstants.SEEK_CUR);
+        check(false, "closed descriptor seek succeeded");
+      } catch (android.system.ErrnoException e) {
+        check(e.errno == android.system.OsConstants.EBADF, "closed descriptor reports EBADF");
+      }
       try {
         android.system.Os.rename(from.toString(), to.toString());
         check(false, "Os.rename of a missing file fails");

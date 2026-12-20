@@ -4,7 +4,9 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.os.SystemClock;
+import com.venture.runtime.SystemKeyboard;
 import com.venture.runtime.layoutlib.Panel;
+import com.venture.runtime.layoutlib.PanelHost;
 import java.nio.ByteBuffer;
 
 /**
@@ -25,11 +27,12 @@ public final class VentureWindow extends ViewRootImpl {
   private Bitmap frame;
   private int frameWidth;
   private ByteBuffer framePixels;
+  private ByteBuffer padded;
   private boolean bitmapStale;
   private boolean attached, removed, stopped, dirty = true;
   private final android.app.Activity owner;
   private final Rect bounds = new Rect();
-  private final Choreographer.FrameCallback traversal = frameTime -> traverse();
+  private final Runnable traversal = this::traverse;
 
   public VentureWindow(Context context, Display display, Panel panel) {
     this(context, display, panel, new Session());
@@ -43,12 +46,12 @@ public final class VentureWindow extends ViewRootImpl {
   }
 
   /**
-   * The window manager's session as this window sees it. Only the window ID is
-   * answered: View.getWindowId asks the session for it, and AOSP and AndroidX
-   * transitions compare the IDs of the windows views are in.
+   * The window manager's session as this window sees it. AOSP and AndroidX
+   * transitions compare window IDs. InsetsController sends IME requests here.
    */
-  private static final class Session extends IWindowSession.Default {
+  private static final class Session extends IWindowSession.Default implements SystemKeyboard.Owner {
     VentureWindow window;
+    private boolean imeRequested;
     private final java.util.List<IWindowFocusObserver> observers = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final IWindowId id = new IWindowId.Stub() {
       @Override public void registerFocusObserver(IWindowFocusObserver observer) { observers.add(observer); }
@@ -57,6 +60,36 @@ public final class VentureWindow extends ViewRootImpl {
     };
 
     @Override public IWindowId getWindowId(android.os.IBinder window) { return id; }
+
+    // Compose and other modern editors use WindowInsetsController directly,
+    // without going through InputMethodManager.showSoftInput.
+    @Override public void updateRequestedVisibleTypes(IWindow client, int types,
+        android.view.inputmethod.ImeTracker.Token token) {
+      boolean show = (types & WindowInsets.Type.ime()) != 0;
+      if (imeRequested == show) return;
+      imeRequested = show;
+      if (window == null || window.mView == null) return;
+      if (!show) SystemKeyboard.windowClosed(window.mView);
+      else if (!window.stopped && !window.removed && PanelHost.hasSystemKeyboard())
+        SystemKeyboard.show(window.mView.findFocus(), this);
+    }
+
+    // Clear the request when the user dismisses the keyboard so another
+    // tap on the same editor can request it again.
+    private void dismissIme() {
+      if (imeRequested && !window.removed) window.getInsetsController().hide(WindowInsets.Type.ime());
+    }
+    @Override public void onAction() { dismissIme(); }
+
+    @Override public void onClose() {
+      // Spatial panels can capture controller clicks while editing. End
+      // that edit without immediately refocusing the same text field.
+      if (imeRequested && !window.panel.isDefault() && window.mView != null) {
+        View focused = window.mView.findFocus();
+        if (focused != null) focused.clearFocusInternal(null, true, false);
+      }
+      dismissIme();
+    }
 
     void focusChanged(boolean focused, android.os.IBinder token) {
       for (IWindowFocusObserver observer : observers) {
@@ -83,13 +116,31 @@ public final class VentureWindow extends ViewRootImpl {
   public ByteBuffer framePixels() { return framePixels; }
   public int frameStride() { return frameWidth * 4; }
   public Bitmap frame() {
-    if (bitmapStale) {
-      if (frame == null) frame = Bitmap.createBitmap(frameWidth, rendererHeight, Bitmap.Config.ARGB_8888);
-      framePixels.rewind();
-      frame.copyPixelsFromBuffer(framePixels);
-      bitmapStale = false;
-    }
+    if (bitmapStale) copyBitmap(framePixels);
     return frame;
+  }
+
+  private void copyBitmap(ByteBuffer pixels) {
+    if (frame == null) frame = Bitmap.createBitmap(frameWidth, rendererHeight, Bitmap.Config.ARGB_8888);
+    pixels.rewind();
+    if (pixels.remaining() < frame.getByteCount()) {
+      // ImageReader may omit the last row's padding. Bitmap needs it.
+      if (padded == null || padded.capacity() < frame.getByteCount())
+        padded = ByteBuffer.allocateDirect(frame.getByteCount());
+      pixels = padded.clear().put(pixels).rewind();
+    }
+    frame.copyPixelsFromBuffer(pixels);
+    bitmapStale = false;
+  }
+
+  // LayoutlibRenderer owns one acquired Image. Its rows stay valid for
+  // subsequent composites until we return it before the next draw or resize.
+  private void releaseFrame() {
+    if (framePixels == null) return;
+    framePixels = null;
+    if (bitmapStale) frame = null;
+    bitmapStale = false;
+    renderer.releaseBuffer();
   }
   public boolean removed() { return removed; }
 
@@ -127,7 +178,7 @@ public final class VentureWindow extends ViewRootImpl {
     }
     if (!stopped) scheduleTraversals();
     // A stopped window's text field no longer takes the system keyboard.
-    if (stopped && host != null) com.venture.runtime.SystemKeyboard.windowClosed(host);
+    if (stopped && host != null) SystemKeyboard.windowClosed(host);
     panel.windowStopped(this);
   }
 
@@ -144,7 +195,9 @@ public final class VentureWindow extends ViewRootImpl {
     dirty = true;
     if (!mTraversalScheduled && !removed && !stopped) {
       mTraversalScheduled = true;
-      mChoreographer.postFrameCallback(traversal);
+      // Run after this frame's animation callbacks, as ViewRootImpl does.
+      // A frame callback here defers their invalidations to the next tick.
+      mChoreographer.postCallback(Choreographer.CALLBACK_TRAVERSAL, traversal, null);
     }
   }
 
@@ -152,7 +205,7 @@ public final class VentureWindow extends ViewRootImpl {
   void unscheduleTraversals() {
     if (mTraversalScheduled) {
       mTraversalScheduled = false;
-      mChoreographer.removeFrameCallback(traversal);
+      mChoreographer.removeCallbacks(Choreographer.CALLBACK_TRAVERSAL, traversal, null);
     }
   }
 
@@ -230,18 +283,19 @@ public final class VentureWindow extends ViewRootImpl {
     int width = Math.max(1, bounds.width()), height = Math.max(1, bounds.height());
     if (renderer == null) return;
     if (width != rendererWidth || height != rendererHeight) {
+      releaseFrame();
       rendererWidth = width;
       rendererHeight = height;
       renderer.setup(width, height, host);
       frame = null;
-      framePixels = null;
-      bitmapStale = false;
+      padded = null;
     }
     if (mAttachInfo.mTreeObserver.dispatchOnPreDraw()) {
       scheduleTraversals();  // a listener asked to redraw first
       return;
     }
     mAttachInfo.mDrawingTime = SystemClock.uptimeMillis();
+    releaseFrame();
     if (panel.isDefault()) renderer.draw(java.util.List.of(host));
     else {
       if (panelRaster == null) panelRaster = new android.graphics.VenturePanelRaster();
@@ -261,22 +315,15 @@ public final class VentureWindow extends ViewRootImpl {
       if (frameWidth != stride / 4) {
         frameWidth = stride / 4;
         frame = null;
-        framePixels = null;
       }
-      if (!panel.isDefault() || pixels.remaining() < (long) stride * height) {
-        int bytes = Math.multiplyExact(stride, height);
-        if (framePixels == null) framePixels = ByteBuffer.allocateDirect(bytes);
-        framePixels.clear();
-        pixels.limit(Math.min(pixels.limit(), bytes));
-        framePixels.put(pixels).clear();
+      if (!panel.isDefault() && pixels.isDirect()) {
+        framePixels = pixels;
         bitmapStale = true;
       } else {
-        if (frame == null) frame = Bitmap.createBitmap(frameWidth, height, Bitmap.Config.ARGB_8888);
-        frame.copyPixelsFromBuffer(pixels);
-        bitmapStale = false;
+        copyBitmap(pixels);
       }
     } finally {
-      renderer.releaseBuffer();
+      if (framePixels == null) renderer.releaseBuffer();
     }
     dirty = false;
     panel.windowDrawn(this);
@@ -291,21 +338,26 @@ public final class VentureWindow extends ViewRootImpl {
     ((Session) mWindowSession).focusChanged(focused, mAttachInfo.mWindowToken);
     // As AOSP's input method manager does, a window whose soft input mode asks
     // for a visible keyboard gets it on its focused text field (in the headset).
-    if (focused && mView != null && com.venture.runtime.layoutlib.PanelHost.inHeadset())
-      com.venture.runtime.SystemKeyboard.windowFocused(mView, mWindowAttributes.softInputMode);
+    if (focused && mView != null && PanelHost.hasSystemKeyboard())
+      SystemKeyboard.windowFocused(mView, mWindowAttributes.softInputMode);
   }
 
   public void remove() {
     if (removed) return;
     removed = true;
-    if (mView != null) com.venture.runtime.SystemKeyboard.windowClosed(mView);
+    if (mView != null) SystemKeyboard.windowClosed(mView);
     unscheduleTraversals();
+    releaseFrame();
     die(true);
-    if (renderer != null) renderer.destroy();
+    if (renderer != null) {
+      renderer.destroy();
+      renderer.reset();
+    }
     renderer = null;
+    if (panelRaster != null) panelRaster.close();
     panelRaster = null;
     threaded = null;
-    framePixels = null;
+    padded = null;
     frame = null;
     bitmapStale = false;
     panel.windowRemoved(this);

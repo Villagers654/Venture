@@ -117,6 +117,73 @@ TEST_CASE("entitlements support nodes and edges while retaining completeness") {
   c["page_info"] = {{"has_next_page", "false"}};
   CHECK_THROWS(meta::parse_library(j));
 }
+TEST_CASE("large libraries retain the first listing per owned game and installed variants") {
+  meta::AccountIndex accounts;
+  accounts.accounts.emplace_back().account_id = "current";
+  std::vector<meta::Game> games;
+  for (int i = 0; i < 537; ++i) {
+    auto& g = games.emplace_back();
+    g.id = std::to_string(100000 + i);
+    g.name = "Game " + std::to_string(i);
+    g.owned = true;
+    g.ownership_account = "current";
+  }
+  games.front().ownership_account = "removed";
+  games.push_back(games.front());
+  games.back().ownership_account = "current";
+  games.back().name = "Duplicate";
+  games[1].system = games[2].system = true;
+  games[3].ownership_account = "removed";
+  games[4].owned = false;
+
+  library::Install system, pinned, linked;
+  system.plan.app_id = "100002";
+  pinned.plan.app_id = "100000";
+  pinned.plan.pinned = true;
+  pinned.plan.binary_id = "123456";
+  pinned.plan.version = "v1";
+  linked.plan.app_id = "com.example.import";
+  linked.plan.store_app_id = "100004";
+  const auto visible = library::visible_games(games, accounts, {system, pinned, linked});
+  REQUIRE(visible.size() == 536);
+  CHECK(visible[0].name == "Game 0");
+  CHECK(visible[1].id == "100002");
+  CHECK(visible[2].id == "100005");
+  CHECK(visible[533].id == "100536");
+  CHECK(visible[534].id == pinned.id());
+  CHECK(visible[534].name == "Game 0 (v1)");
+  CHECK_FALSE(visible[534].owned);
+  CHECK(visible.back().id == linked.id());
+  CHECK(visible.back().name == "Game 4");
+  CHECK_FALSE(visible.back().owned);
+}
+
+TEST_CASE("library update badges prefer live details and skip incomplete or versioned installs") {
+  library::Install install;
+  install.plan.version_code = "20";
+  install.plan.binary_id = "100000";
+  install.complete = true;
+  CHECK(library::newer_build(install, nullptr, 21));
+  CHECK_FALSE(library::newer_build(install, nullptr, 20));
+  meta::Details details;
+  details.version_code = "19";
+  details.live_id = "200000";
+  CHECK_FALSE(library::newer_build(install, &details, 21));
+  details.version_code = "22";
+  CHECK(library::newer_build(install, &details, 19));
+  install.plan.version_code.clear();
+  CHECK_FALSE(library::newer_build(install, nullptr, 21));
+  CHECK(library::newer_build(install, &details, 0));
+  details.live_id = install.plan.binary_id;
+  CHECK_FALSE(library::newer_build(install, &details, 0));
+  install.plan.version_code = "20";
+  install.plan.pinned = true;
+  CHECK_FALSE(library::newer_build(install, &details, 21));
+  install.plan.pinned = false;
+  install.complete = false;
+  CHECK_FALSE(library::newer_build(install, nullptr, 21));
+}
+
 TEST_CASE("the library lists Gear VR and Go apps, never Rift ones") {
   auto gear = Json{{"id", "1091161604315290"}, {"display_name", "Gear"}, {"platform", "ANDROID"},
                    {"latest_supported_binary", {{"__typename", "AndroidBinary"}, {"package_name", "com.example.gear"}, {"id", "1172913769473406"}}}};

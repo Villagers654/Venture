@@ -579,8 +579,6 @@ void App::tick() {
   take_import_picks();
   take_controls_files();
   textures_->drain();
-  for (auto &g : visible_games())
-    textures_->request(g, !options_.offline, store_id_of(g.id));
 }
 #ifndef __ANDROID__
 // SDL's dialogs give paths here (launcher/document_picker.h).
@@ -781,7 +779,7 @@ void App::report_smoke() {
               shows(Feature::controls), shows(Feature::display), shows(Feature::game_settings),
               shows(Feature::game_mods), shows(Feature::game_language), shows(Feature::desktop_mirror));
     log::info("launcher", "Library check signedIn={} installed={} visible={} artworkTextures={}",
-              session_.has_value(), installs_.size(), visible_games().size(), textures_->size());
+              session_.has_value(), installs_.size(), visible_games().size(), textures_->uploaded());
     return;
   }
 #endif
@@ -791,7 +789,9 @@ void App::report_smoke() {
               {"games", visible_games().size()},
               {"installed", std::ranges::count_if(
                                 installs_, [](auto &i) { return i.complete; })},
-              {"artworkTextures", textures_->size()},
+              {"artworkTextures", textures_->uploaded()},
+              {"artworkPrepared", textures_->size()},
+              {"drawVertices", ImGui::GetDrawData() ? ImGui::GetDrawData()->TotalVtxCount : 0},
               {"liveDetails", details_.size()},
               {"playAttempted", smoke_played_},
               {"playRequestedUnixMs", smoke_play_requested_unix_ms_},
@@ -892,6 +892,7 @@ void App::render_frame(bool clamp_dt, float refresh_hz) {
   SDL_SetRenderDrawColor(renderer_, 26, 27, 30, 255);
   SDL_RenderClear(renderer_);
   ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
+  textures_->end_frame();
 }
 int App::run() {
   exit_signal = 0;

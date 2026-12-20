@@ -341,7 +341,7 @@ bool preview(media::Extractor& input,int index,std::int64_t us,int option,int wi
     }
   }
   media::Decoder decoder;
-  if(decoder.configure(track)!=0)return false;
+  if(decoder.configure_preview(track)!=0)return false;
   std::shared_ptr<media::Decoder::Picture> best;
   bool drained=false;
   for(;;) {

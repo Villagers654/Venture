@@ -224,12 +224,16 @@ public final class SystemKeyboard {
       case PRESS -> {
         if (at != layout || a < 0 || a > 1 || b < 0 || b >= keys.length) return;
         pressed[a] = b;
-        activate(keys[b]);
+        // A key that can dismiss the keyboard must consume the whole
+        // trigger pull, or its press also clicks the panel underneath.
+        if (keys[b].code != CLOSE && keys[b].code != ACTION) activate(keys[b]);
       }
       case RELEASE -> {
         if (a < 0 || a > 1 || pressed[a] < 0) return;
+        Key key = keys[pressed[a]];
         pressed[a] = -1;
         if (!deleteHeld() && main != null) main.removeCallbacks(REPEAT);
+        if (key.code == CLOSE || key.code == ACTION) activate(key);
       }
       case TEXT -> {
         if (!Character.isValidCodePoint(a) || Character.isISOControl(a)) return;

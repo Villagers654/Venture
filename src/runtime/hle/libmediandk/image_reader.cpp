@@ -65,6 +65,13 @@ struct Image {
   std::uint64_t planes_size = 0;
   ~Image() {
     if (planes) AddressSpace::get().free(planes);
+    // A concurrent AImage_getHardwareBuffer holds a reference until its
+    // upload is complete. Only then can another image reuse our slot.
+    if (reader) {
+      std::lock_guard lock(reader->mutex);
+      --reader->acquired;
+      if (slot != SIZE_MAX) reader->slots[slot].busy = false;
+    }
   }
 };
 android::Handles<Image> images("AImage");
@@ -242,14 +249,7 @@ int set_removed_listener(Reader* p, const GuestAddr*) {
   return readers.get(p) ? 0 : invalid_object;
 }
 
-void image_delete(Image* p) {
-  auto i = images.get(p);
-  if (!i) return;
-  images.erase(p);
-  std::lock_guard lock(i->reader->mutex);
-  --i->reader->acquired;
-  if (i->slot != SIZE_MAX) i->reader->slots[i->slot].busy = false;
-}
+void image_delete(Image* p) { images.erase(p); }
 void image_delete_async(Image* p, int fence) {
   // The image takes the release fence (AOSP AImageReader::releaseImageLocked
   // wraps it in a Fence that closes it). Closing a sync file waits for its
@@ -416,12 +416,17 @@ int image_buffer(Image* p, GuestAddr* out) {
         return unsupported;
       }
     }
-    i->slot = slot;
+    const auto buffer = s.buffer;  // a concurrent acquisition may grow slots while unlocked
     reader_lock.unlock();
-    if (!android::write_hardware_buffer(s.buffer, f.rgba)) {
+    if (!android::write_hardware_buffer(buffer, f.rgba)) {
+      reader_lock.lock();
+      r.slots[slot].busy = false;
       log::warn("media", "AImage_getHardwareBuffer: writing the {}x{} frame failed", f.width, f.height);
       return unsupported;
     }
+    i->slot = slot;
+    *out = buffer;
+    return 0;
   }
   std::lock_guard reader_lock(r.mutex);
   *out = r.slots[i->slot].buffer;  // not acquired for the caller, as on Android

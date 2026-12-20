@@ -1,11 +1,59 @@
 package android.system;
 
 import com.venture.runtime.RuntimeEnvironment;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.lang.ref.WeakReference;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.WeakHashMap;
 
 public final class Os {
   private Os() {}
+
+  // A FileInputStream on an existing descriptor shares its position and is
+  // closed with the owning stream. Attach one per descriptor, not one per
+  // seek. Neither side of this table should keep a closed file alive.
+  private static final WeakHashMap<FileDescriptor, WeakReference<FileChannel>> channels = new WeakHashMap<>();
+
+  private static FileChannel channel(FileDescriptor fd) {
+    synchronized (channels) {
+      var ref = channels.get(fd);
+      FileChannel channel = ref == null ? null : ref.get();
+      if (channel == null) {
+        channel = new FileInputStream(fd).getChannel();
+        channels.put(fd, new WeakReference<>(channel));
+      }
+      return channel;
+    }
+  }
+
+  // ImageDecoder checks seekability with SEEK_CUR and seeks to the start
+  // of an asset region before passing its descriptor to the native decoder.
+  public static long lseek(FileDescriptor fd, long offset, int whence) throws ErrnoException {
+    if (fd == null || !fd.valid()) throw new ErrnoException("lseek", OsConstants.EBADF);
+    synchronized (fd) {
+      try {
+        FileChannel file = channel(fd);
+        long base = switch (whence) {
+          case OsConstants.SEEK_SET -> 0L;
+          case OsConstants.SEEK_CUR -> file.position();
+          case OsConstants.SEEK_END -> file.size();
+          default -> throw new ErrnoException("lseek", OsConstants.EINVAL);
+        };
+        long position = Math.addExact(base, offset);
+        if (position < 0) throw new ErrnoException("lseek", OsConstants.EINVAL);
+        if (whence != OsConstants.SEEK_CUR || offset != 0) file.position(position);
+        return position;
+      } catch (ArithmeticException overflow) {
+        throw new ErrnoException("lseek", OsConstants.EINVAL, overflow);
+      } catch (IOException e) {
+        throw new ErrnoException("lseek", fd.valid() ? OsConstants.ESPIPE : OsConstants.EBADF, e);
+      }
+    }
+  }
 
   // AOSP libcore android/system/Os.java delegates to the process's bionic setenv.
   public static void setenv(String name, String value, boolean overwrite) throws ErrnoException {

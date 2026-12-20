@@ -1,3 +1,10 @@
+# Limit vertex processing to each command's actual range in a build-local
+# copy of the pinned SDL3 renderer. Keep the shared ImGui sources read-only.
+set(venture_sdl_renderer ${CMAKE_CURRENT_BINARY_DIR}/generated/imgui_impl_sdlrenderer3.cpp)
+add_custom_command(OUTPUT ${venture_sdl_renderer}
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ui/imgui_sdl_renderer.py"
+          "${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp" "${venture_sdl_renderer}"
+  DEPENDS ui/imgui_sdl_renderer.py ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp VERBATIM)
 add_library(venture_imgui STATIC
   ${imgui_SOURCE_DIR}/imgui.cpp
   ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -5,7 +12,7 @@ add_library(venture_imgui STATIC
   ${imgui_SOURCE_DIR}/imgui_widgets.cpp
   ${imgui_SOURCE_DIR}/misc/cpp/imgui_stdlib.cpp
   ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
-  ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
+  ${venture_sdl_renderer}
   ${imgui_SOURCE_DIR}/misc/freetype/imgui_freetype.cpp)
 target_include_directories(venture_imgui SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends ${imgui_SOURCE_DIR}/misc/cpp ${imgui_SOURCE_DIR}/misc/freetype)
 target_link_libraries(venture_imgui PUBLIC SDL3::SDL3-static freetype)

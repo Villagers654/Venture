@@ -519,7 +519,13 @@ AVBufferRef* device_reference(Library& library) {
       const int index = attempt == 0 ? first : attempt == first ? 0 : attempt;
       AVBufferRef* device = nullptr;
       const std::string selection = forced && *forced ? std::string(forced) : std::to_string(index);
-      auto result = a.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VULKAN, selection.c_str(), nullptr, 0);
+      // NVIDIA can expose dozens of compute queues. Creating all of them
+      // stalls graphics on the same adapter when a library opens its first
+      // preview. Keep one queue per family, including the video engine.
+      AVDictionary* options = nullptr;
+      if (host && host->vendor_id == 0x10de) a.av_dict_set(&options, "limit_queues", "1", 0);
+      auto result = a.av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VULKAN, selection.c_str(), options, 0);
+      a.av_dict_free(&options);
       if (result < 0) {
         if (!host || !host->vulkan_adapter_count || (forced && *forced)) break;
         continue;  // An older adapter may not support FFmpeg's Vulkan features.

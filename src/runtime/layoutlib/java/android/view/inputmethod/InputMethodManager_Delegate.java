@@ -53,7 +53,7 @@ public class InputMethodManager_Delegate {
 
   private static boolean show(View view, ResultReceiver result) {
     boolean was = SystemKeyboard.isShown();
-    boolean headset = PanelHost.inHeadset();
+    boolean headset = PanelHost.hasSystemKeyboard();
     boolean shown = headset && SystemKeyboard.show(view);
     android.util.Log.d("InputMethod", "showSoftInput for " + (view != null ? view.getClass().getName() : "no view")
         + (shown ? ": the system keyboard" : headset ? ": no text to edit" : ": the desktop's keyboard types"));

@@ -637,22 +637,37 @@ public class ProcessLayoutlib {
     return writer.toByteArray();
   }
 
-  // Only Venture's virtual displays substitute rounded panels. Remember
-  // the outline (RenderNode has no getter), keep live child nodes, and
-  // prepare their layers after recording but before the RenderThread sync.
+  // Only Venture's virtual displays substitute panel layers. Track recorded
+  // commands and changes to live children separately: setAlpha, position
+  // changes etc. don't re-record a display list. Prepare the layers after
+  // recording and before the RenderThread sync.
   static byte[] panelLayers(byte[] data, String cls) {
     String raster = "android/graphics/VenturePanelRaster";
     String node = "Landroid/graphics/RenderNode;";
+    String canvas = "Landroid/graphics/RecordingCanvas;";
+    boolean renderNode = cls.equals("android/graphics/RenderNode");
     ClassReader reader = new ClassReader(data);
     ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
     int[] patched = {0};
     reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+      @Override public void visitEnd() {
+        if (renderNode)
+          super.visitField(0, "ventureContent", "L" + raster + "$Content;", null, null).visitEnd();
+        super.visitEnd();
+      }
       @Override
       public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
         MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
         boolean outline = name.equals("setOutline") && desc.equals("(Landroid/graphics/Outline;)Z");
         boolean draw = name.equals("drawRenderNode") && desc.equals("(" + node + ")V");
-        if (!outline && !draw && !name.equals("draw")) return mv;
+        boolean begin = renderNode && name.equals("beginRecording") && desc.equals("(II)" + canvas);
+        boolean property = renderNode && (access & Opcodes.ACC_STATIC) == 0 && desc.endsWith(")Z")
+            && (name.startsWith("set") || name.startsWith("offset") || name.equals("resetPivot"));
+        boolean invalidate = renderNode && (name.equals("discardDisplayList") || name.equals("addAnimator")
+            || name.equals("registerVectorDrawableAnimator") || name.equals("setIsTextureView"));
+        boolean live = cls.equals("android/graphics/RecordingCanvas") && name.startsWith("draw") && !draw;
+        if (!outline && !draw && !name.equals("draw") && !begin && !property && !invalidate && !live)
+          return mv;
         return new MethodVisitor(Opcodes.ASM9, mv) {
           @Override public void visitCode() {
             super.visitCode();
@@ -663,11 +678,28 @@ public class ProcessLayoutlib {
                   "(" + node + "Landroid/graphics/Outline;)V", false);
               ++patched[0];
             } else if (draw) {
+              super.visitVarInsn(Opcodes.ALOAD, 0);
               super.visitVarInsn(Opcodes.ALOAD, 1);
-              super.visitMethodInsn(Opcodes.INVOKESTATIC, raster, "panelLayer", "(" + node + ")" + node, false);
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, raster, "panelLayer", "(" + canvas + node + ")" + node, false);
               super.visitVarInsn(Opcodes.ASTORE, 1);
               ++patched[0];
+            } else if (invalidate || live) {
+              super.visitVarInsn(Opcodes.ALOAD, 0);
+              if (live) super.visitFieldInsn(Opcodes.GETFIELD, cls, "mNode", node);
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, raster, "uncacheable", "(" + node + ")V", false);
             }
+          }
+          @Override public void visitInsn(int op) {
+            if (begin && op == Opcodes.ARETURN) {
+              super.visitVarInsn(Opcodes.ALOAD, 0);
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, raster, "begin", "(" + node + ")V", false);
+            } else if (property && op == Opcodes.IRETURN) {
+              super.visitInsn(Opcodes.DUP);
+              super.visitVarInsn(Opcodes.ALOAD, 0);
+              super.visitInsn(name.equals("setAlpha") ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, raster, "changed", "(Z" + node + "Z)V", false);
+            }
+            super.visitInsn(op);
           }
           @Override public void visitMethodInsn(int op, String owner, String method, String type, boolean itf) {
             if (method.equals("syncAndDrawFrame") && type.equals("(Landroid/graphics/FrameInfo;)I")) {
@@ -693,13 +725,26 @@ public class ProcessLayoutlib {
       @Override
       public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
         MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
-        if (!(name.equals("drawBitmap") && desc.equals(
+        boolean fill = (name.equals("drawBitmap") && desc.equals(
             "(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/Rect;Landroid/graphics/Paint;)V"))
-            && !(name.equals("drawRect") && desc.equals("(FFFFLandroid/graphics/Paint;)V"))) return mv;
-        ++patched[0];
+            || (name.equals("drawRect") && desc.equals("(FFFFLandroid/graphics/Paint;)V"));
+        // Matrix and mesh draws bypass RecordingCanvas.throwIfCannotDraw.
+        boolean bitmap = name.startsWith("drawBitmap") && desc.startsWith("(Landroid/graphics/Bitmap;");
+        boolean patch = name.equals("drawPatch") && desc.startsWith("(Landroid/graphics/NinePatch;");
+        if (!fill && !bitmap && !patch) return mv;
+        if (fill) ++patched[0];
         return new MethodVisitor(Opcodes.ASM9, mv) {
           @Override public void visitCode() {
             super.visitCode();
+            if (bitmap || patch) {
+              super.visitVarInsn(Opcodes.ALOAD, 0);
+              super.visitVarInsn(Opcodes.ALOAD, 1);
+              if (patch) super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "android/graphics/NinePatch",
+                  "getBitmap", "()Landroid/graphics/Bitmap;", false);
+              super.visitMethodInsn(Opcodes.INVOKESTATIC, "android/graphics/VenturePanelRaster", "noteBitmap",
+                  "(Landroid/graphics/Canvas;Landroid/graphics/Bitmap;)V", false);
+            }
+            if (!fill) return;
             org.objectweb.asm.Label aosp = new org.objectweb.asm.Label();
             super.visitVarInsn(Opcodes.ALOAD, 0);
             int index = 1;

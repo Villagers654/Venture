@@ -59,8 +59,8 @@ void start_headset();
 void release_headset();
 // The OS quit's XR shutdown: the panel's session and thread end (blocks briefly).
 void stop_headset();
-// The panel is shown in the headset (its session is running).
-bool in_headset();
+// The keyboard can also be shown over an immersive app's own session.
+bool in_headset(bool include_immersive);
 
 // ---- Geometry (pure, panel_xr.cpp) ------------------------------------------------
 // Where a panel `width_m` wide opens: ahead of the head along its heading, a

@@ -18,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <type_traits>
+#include <vector>
 
 #include "android/hardware_buffer.h"
 #include "common/log.h"
@@ -205,11 +206,13 @@ std::uint64_t ahb_usage(VkImageUsageFlags usage, VkImageCreateFlags flags, bool 
   return result;
 }
 
+struct Upload;
 struct Payload final : android::GpuPayload {
   std::shared_ptr<MemoryHandle> handle;
   VkDeviceSize size = 0;
   std::uint32_t memory_type = 0;
   VkImageCreateInfo image{};  // canonical; pNext is null
+  mutable std::unique_ptr<Upload> upload;  // only AImageReader producers, under the allocator queue lock
 };
 struct Image {
   VkDevice device{};
@@ -255,6 +258,11 @@ std::shared_ptr<const Payload> payload(GuestAddr buffer, android::HardwareBuffer
 struct AllocatorDevice {
   VkDevice device{};
   PFN_vkGetDeviceProcAddr gdpa{};
+  std::uint32_t family{};
+  template <class F>
+  F fn(const char* name) const {
+    return reinterpret_cast<F>(gdpa(device, name));
+  }
 };
 const AllocatorDevice* allocator_device() {
   static AllocatorDevice state;
@@ -266,7 +274,21 @@ const AllocatorDevice* allocator_device() {
       auto create = reinterpret_cast<PFN_vkCreateDevice>(gpu.get_instance_proc_addr(gpu.instance, "vkCreateDevice"));
       float priority = 1;
       VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+      // Reader uploads are full-image transfers. Use a dedicated copy
+      // engine when available so they can overlap the guest's rendering.
+      auto families = physical_fn<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+          gpu.physical_device, "vkGetPhysicalDeviceQueueFamilyProperties");
+      std::uint32_t count = 0;
+      families(gpu.physical_device, &count, nullptr);
+      std::vector<VkQueueFamilyProperties> props(count);
+      families(gpu.physical_device, &count, props.data());
       queue.queueFamilyIndex = gpu.queue_family;
+      for (std::uint32_t i = 0; i < count; ++i)
+        if (props[i].queueCount && (props[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+            !(props[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
+          queue.queueFamilyIndex = i;
+          break;
+        }
       queue.queueCount = 1;
       queue.pQueuePriorities = &priority;
       const char* extensions[]{memory_handle_extension()};
@@ -276,12 +298,18 @@ const AllocatorDevice* allocator_device() {
       info.enabledExtensionCount = 1;
       info.ppEnabledExtensionNames = extensions;
       VkDevice device{};
-      if (auto r = create(gpu.physical_device, &info, nullptr, &device); r != VK_SUCCESS) {
+      auto r = create(gpu.physical_device, &info, nullptr, &device);
+      if (r != VK_SUCCESS && queue.queueFamilyIndex != gpu.queue_family) {
+        queue.queueFamilyIndex = gpu.queue_family;
+        r = create(gpu.physical_device, &info, nullptr, &device);
+      }
+      if (r != VK_SUCCESS) {
         log::warn("vulkan", "AHardwareBuffer allocator device unavailable ({})", int(r));
         return;
       }
       state.gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
           gpu.get_instance_proc_addr(gpu.instance, "vkGetDeviceProcAddr"));
+      state.family = queue.queueFamilyIndex;
       state.device = device;  // process lifetime
     } catch (const std::exception& e) {
       log::warn("vulkan", "AHardwareBuffer allocator device unavailable: {}", e.what());
@@ -351,9 +379,147 @@ std::shared_ptr<const android::GpuPayload> allocate_buffer(const android::Hardwa
   return result;
 }
 
-// Producer writes (AImageReader frames) go through the allocator device's
-// own queue: an image bound to an import of the payload receives a staged
-// copy, then is released to external queues in GENERAL layout for the guest.
+// Writes on the allocator queue are synchronous. Share the mapped transfer
+// buffer across readers and slots, including their recorded copy commands.
+// A larger writer starts a new size class without invalidating smaller copies.
+struct Staging {
+  AllocatorDevice a;
+  VkBuffer buffer{};
+  VkDeviceMemory memory{};
+  void* mapped{};
+  VkDeviceSize size{};
+
+  ~Staging() {
+    if (mapped) a.fn<PFN_vkUnmapMemory>("vkUnmapMemory")(a.device, memory);
+    if (buffer) a.fn<PFN_vkDestroyBuffer>("vkDestroyBuffer")(a.device, buffer, nullptr);
+    if (memory) a.fn<PFN_vkFreeMemory>("vkFreeMemory")(a.device, memory, nullptr);
+  }
+  bool create(VkDeviceSize bytes) {
+    const auto device = a.device;
+    auto& gpu = gfx::gpu_device();
+    size = std::bit_ceil(bytes);
+    VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer_info.size = size;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (a.fn<PFN_vkCreateBuffer>("vkCreateBuffer")(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements requirements{};
+    a.fn<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(device, buffer, &requirements);
+    VkPhysicalDeviceMemoryProperties properties{};
+    physical_fn<PFN_vkGetPhysicalDeviceMemoryProperties>(gpu.physical_device, "vkGetPhysicalDeviceMemoryProperties")(
+        gpu.physical_device, &properties);
+    constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    std::optional<std::uint32_t> type;
+    for (std::uint32_t i = 0; i < properties.memoryTypeCount && !type; ++i)
+      if ((requirements.memoryTypeBits & (1u << i)) && (properties.memoryTypes[i].propertyFlags & host) == host)
+        type = i;
+    if (!type) return false;
+    VkMemoryAllocateInfo staging_allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, *type};
+    if (a.fn<PFN_vkAllocateMemory>("vkAllocateMemory")(device, &staging_allocation, nullptr, &memory) != VK_SUCCESS)
+      return false;
+    if (a.fn<PFN_vkBindBufferMemory>("vkBindBufferMemory")(device, buffer, memory, 0) != VK_SUCCESS) return false;
+    return a.fn<PFN_vkMapMemory>("vkMapMemory")(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
+  }
+};
+
+// A reader reuses the same external allocation for each turn of a slot.
+// Import and record once, then just update the pixels and resubmit. Discard
+// the prior contents on every full overwrite and release in GENERAL as before.
+struct Upload {
+  AllocatorDevice a;
+  std::shared_ptr<Staging> staging;
+  VkImage image{};
+  VkDeviceMemory memory{};
+  VkCommandPool pool{};
+  VkCommandBuffer commands{};
+  VkFence fence{};
+  VkQueue queue{};
+
+  ~Upload() {
+    if (fence) a.fn<PFN_vkDestroyFence>("vkDestroyFence")(a.device, fence, nullptr);
+    if (pool) a.fn<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(a.device, pool, nullptr);
+    if (image) a.fn<PFN_vkDestroyImage>("vkDestroyImage")(a.device, image, nullptr);
+    if (memory) a.fn<PFN_vkFreeMemory>("vkFreeMemory")(a.device, memory, nullptr);
+  }
+  bool create(const Payload& p, VkDeviceSize bytes) {
+    const auto device = a.device;
+    static std::weak_ptr<Staging> available;
+    staging = available.lock();
+    if (!staging || staging->size < bytes) {
+      staging = std::make_shared<Staging>();
+      staging->a = a;
+      if (!staging->create(bytes)) return false;
+      available = staging;
+    }
+    VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+                                             VkExternalMemoryHandleTypeFlags(memory_handle_type())};
+    auto info = p.image;
+    info.pNext = &external;
+    if (a.fn<PFN_vkCreateImage>("vkCreateImage")(device, &info, nullptr, &image) != VK_SUCCESS) return false;
+    auto import = import_memory_handle(*p.handle);
+    if (!import) return false;
+    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, image};
+    import->pNext = reinterpret_cast<const VkBaseInStructure*>(&dedicated);
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, import.get(), p.size, p.memory_type};
+    auto allocate = a.fn<PFN_vkAllocateMemory>("vkAllocateMemory");
+    if (allocate(device, &allocation, nullptr, &memory) != VK_SUCCESS) return false;
+    memory_handle_imported(*import);
+    if (a.fn<PFN_vkBindImageMemory>("vkBindImageMemory")(device, image, memory, 0) != VK_SUCCESS) return false;
+    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, a.family};
+    if (a.fn<PFN_vkCreateCommandPool>("vkCreateCommandPool")(device, &pool_info, nullptr, &pool) != VK_SUCCESS)
+      return false;
+    VkCommandBufferAllocateInfo command_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
+                                             VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    if (a.fn<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(device, &command_info, &commands) != VK_SUCCESS)
+      return false;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (a.fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin) != VK_SUCCESS) return false;
+    auto barrier = a.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    VkImageMemoryBarrier to_copy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                 nullptr,
+                                 0,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                                 VK_IMAGE_LAYOUT_UNDEFINED,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_QUEUE_FAMILY_IGNORED,
+                                 VK_QUEUE_FAMILY_IGNORED,
+                                 image,
+                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    barrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+            &to_copy);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = p.image.extent;
+    a.fn<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging->buffer, image,
+                                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    VkImageMemoryBarrier release{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                 nullptr,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                                 0,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_IMAGE_LAYOUT_GENERAL,
+                                 a.family,
+                                 VK_QUEUE_FAMILY_EXTERNAL,
+                                 image,
+                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
+            1, &release);
+    if (a.fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(commands) != VK_SUCCESS) return false;
+    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (a.fn<PFN_vkCreateFence>("vkCreateFence")(device, &fence_info, nullptr, &fence) != VK_SUCCESS) return false;
+    a.fn<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(device, a.family, 0, &queue);
+    return true;
+  }
+  bool write(std::span<const std::uint8_t> rgba) {
+    std::memcpy(staging->mapped, rgba.data(), rgba.size());
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &commands;
+    if (a.fn<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &submit, fence) != VK_SUCCESS) return false;
+    return a.fn<PFN_vkWaitForFences>("vkWaitForFences")(a.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
+           a.fn<PFN_vkResetFences>("vkResetFences")(a.device, 1, &fence) == VK_SUCCESS;
+  }
+};
+
 bool write_buffer(const android::GpuPayload& target, std::span<const std::uint8_t> rgba) {
   auto* p = dynamic_cast<const Payload*>(&target);
   auto* a = allocator_device();
@@ -363,113 +529,15 @@ bool write_buffer(const android::GpuPayload& target, std::span<const std::uint8_
     return false;
   static std::mutex queue_mutex;  // the allocator device's single queue
   std::lock_guard lock(queue_mutex);
-  auto fn = [a](const char* name) { return a->gdpa(a->device, name); };
-  auto& gpu = gfx::gpu_device();
-  const auto device = a->device;
-  VkImage image{};
-  VkDeviceMemory memory{}, staging_memory{};
-  VkBuffer staging{};
-  VkCommandPool pool{};
-  VkFence fence{};
-  bool done = false;
-  [&] {
-    VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
-                                             VkExternalMemoryHandleTypeFlags(memory_handle_type())};
-    auto info = p->image;
-    info.pNext = &external;
-    if (reinterpret_cast<PFN_vkCreateImage>(fn("vkCreateImage"))(device, &info, nullptr, &image) != VK_SUCCESS) return;
-    auto import = import_memory_handle(*p->handle);
-    if (!import) return;
-    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, image};
-    import->pNext = reinterpret_cast<const VkBaseInStructure*>(&dedicated);
-    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, import.get(), p->size, p->memory_type};
-    auto allocate = reinterpret_cast<PFN_vkAllocateMemory>(fn("vkAllocateMemory"));
-    if (allocate(device, &allocation, nullptr, &memory) != VK_SUCCESS) return;
-    memory_handle_imported(*import);
-    if (reinterpret_cast<PFN_vkBindImageMemory>(fn("vkBindImageMemory"))(device, image, memory, 0) != VK_SUCCESS)
-      return;
-    VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    buffer_info.size = rgba.size();
-    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    if (reinterpret_cast<PFN_vkCreateBuffer>(fn("vkCreateBuffer"))(device, &buffer_info, nullptr, &staging) !=
-        VK_SUCCESS)
-      return;
-    VkMemoryRequirements requirements{};
-    reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(fn("vkGetBufferMemoryRequirements"))(device, staging,
-                                                                                              &requirements);
-    VkPhysicalDeviceMemoryProperties properties{};
-    physical_fn<PFN_vkGetPhysicalDeviceMemoryProperties>(gpu.physical_device, "vkGetPhysicalDeviceMemoryProperties")(
-        gpu.physical_device, &properties);
-    constexpr VkMemoryPropertyFlags host =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    std::optional<std::uint32_t> type;
-    for (std::uint32_t i = 0; i < properties.memoryTypeCount && !type; ++i)
-      if ((requirements.memoryTypeBits & (1u << i)) && (properties.memoryTypes[i].propertyFlags & host) == host)
-        type = i;
-    if (!type) return;
-    VkMemoryAllocateInfo staging_allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, *type};
-    if (allocate(device, &staging_allocation, nullptr, &staging_memory) != VK_SUCCESS) return;
-    if (reinterpret_cast<PFN_vkBindBufferMemory>(fn("vkBindBufferMemory"))(device, staging, staging_memory, 0) !=
-        VK_SUCCESS)
-      return;
-    void* mapped = nullptr;
-    if (reinterpret_cast<PFN_vkMapMemory>(fn("vkMapMemory"))(device, staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped) !=
-        VK_SUCCESS)
-      return;
-    std::memcpy(mapped, rgba.data(), rgba.size());
-    reinterpret_cast<PFN_vkUnmapMemory>(fn("vkUnmapMemory"))(device, staging_memory);
-    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-                                      VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, gpu.queue_family};
-    if (reinterpret_cast<PFN_vkCreateCommandPool>(fn("vkCreateCommandPool"))(device, &pool_info, nullptr, &pool) !=
-        VK_SUCCESS)
-      return;
-    VkCommandBufferAllocateInfo command_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
-                                             VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer commands{};
-    if (reinterpret_cast<PFN_vkAllocateCommandBuffers>(fn("vkAllocateCommandBuffers"))(device, &command_info,
-                                                                                        &commands) != VK_SUCCESS)
-      return;
-    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-                                   VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    reinterpret_cast<PFN_vkBeginCommandBuffer>(fn("vkBeginCommandBuffer"))(commands, &begin);
-    auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(fn("vkCmdPipelineBarrier"));
-    VkImageMemoryBarrier to_copy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image,
-                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    barrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
-            &to_copy);
-    VkBufferImageCopy region{};
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = p->image.extent;
-    reinterpret_cast<PFN_vkCmdCopyBufferToImage>(fn("vkCmdCopyBufferToImage"))(
-        commands, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    VkImageMemoryBarrier release{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, gpu.queue_family,
-                                 VK_QUEUE_FAMILY_EXTERNAL, image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
-            1, &release);
-    if (reinterpret_cast<PFN_vkEndCommandBuffer>(fn("vkEndCommandBuffer"))(commands) != VK_SUCCESS) return;
-    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (reinterpret_cast<PFN_vkCreateFence>(fn("vkCreateFence"))(device, &fence_info, nullptr, &fence) != VK_SUCCESS)
-      return;
-    VkQueue queue{};
-    reinterpret_cast<PFN_vkGetDeviceQueue>(fn("vkGetDeviceQueue"))(device, gpu.queue_family, 0, &queue);
-    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &commands;
-    if (reinterpret_cast<PFN_vkQueueSubmit>(fn("vkQueueSubmit"))(queue, 1, &submit, fence) != VK_SUCCESS) return;
-    done = reinterpret_cast<PFN_vkWaitForFences>(fn("vkWaitForFences"))(device, 1, &fence, VK_TRUE, UINT64_MAX) ==
-           VK_SUCCESS;
-  }();
-  if (fence) reinterpret_cast<PFN_vkDestroyFence>(fn("vkDestroyFence"))(device, fence, nullptr);
-  if (pool) reinterpret_cast<PFN_vkDestroyCommandPool>(fn("vkDestroyCommandPool"))(device, pool, nullptr);
-  if (staging) reinterpret_cast<PFN_vkDestroyBuffer>(fn("vkDestroyBuffer"))(device, staging, nullptr);
-  auto free = reinterpret_cast<PFN_vkFreeMemory>(fn("vkFreeMemory"));
-  if (staging_memory) free(device, staging_memory, nullptr);
-  if (image) reinterpret_cast<PFN_vkDestroyImage>(fn("vkDestroyImage"))(device, image, nullptr);
-  if (memory) free(device, memory, nullptr);
-  return done;
+  if (!p->upload) {
+    auto upload = std::make_unique<Upload>();
+    upload->a = *a;
+    if (!upload->create(*p, rgba.size())) return false;
+    p->upload = std::move(upload);
+  }
+  if (p->upload->write(rgba)) return true;
+  p->upload.reset();
+  return false;
 }
 
 VkResult VKAPI_CALL image_properties2(VkPhysicalDevice p, const VkPhysicalDeviceImageFormatInfo2* info,

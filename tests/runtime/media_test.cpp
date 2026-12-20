@@ -1651,12 +1651,19 @@ TEST_CASE("AImageReader queues window frames as CPU images in RGBA and YUV_420_8
   REQUIRE(call("AImage_getPlaneData",{image,0,h2g(&data),h2g(&length)})==0);
   REQUIRE(length==32);CHECK(g2h<std::uint8_t>(data)[31]==3);
   GuestAddr none=0;CHECK(call("AImageReader_acquireNextImage",{reader,h2g(&none)})==-30001);
+  GuestAddr first_buffer=0,second_buffer=0,reused=0;
+  REQUIRE(call("AImage_getHardwareBuffer",{image,h2g(&first_buffer)})==0);
+  REQUIRE(first_buffer);
   for(int n=0;n<2;++n)REQUIRE(android::publish_window_rgba(native,pixels,4,2)==0);
   GuestAddr second=0,third=0;
   REQUIRE(call("AImageReader_acquireNextImage",{reader,h2g(&second)})==0);
+  REQUIRE(call("AImage_getHardwareBuffer",{second,h2g(&second_buffer)})==0);
+  CHECK(second_buffer!=first_buffer);
   CHECK(call("AImageReader_acquireNextImage",{reader,h2g(&third)})==-30002);  // maxImages acquired
   call("AImage_delete",{image});
   REQUIRE(call("AImageReader_acquireNextImage",{reader,h2g(&third)})==0);
+  REQUIRE(call("AImage_getHardwareBuffer",{third,h2g(&reused)})==0);
+  CHECK(reused==first_buffer);  // only the released image's slot is available
   call("AImage_delete",{second});call("AImage_delete",{third});
   call("AImageReader_delete",{reader});
   CHECK(call("AImageReader_getWindow",{reader,h2g(&window)})==-10003);

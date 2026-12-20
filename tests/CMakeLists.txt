@@ -165,6 +165,8 @@ if(VENTURE_BUILD_LAUNCHER)
   endif()
   add_test(NAME launcher_settings_cli COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/launcher_settings_test.py"
     "$<TARGET_FILE:venture-cli>")
+  add_test(NAME launcher_library_scroll COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/launcher_library_test.py"
+    "$<TARGET_FILE:venture>")
   add_dependencies(venture_passthrough_launch_probe venture-cli)
 endif()
 if(VENTURE_BUILD_LAUNCHER AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

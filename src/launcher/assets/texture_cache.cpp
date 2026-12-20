@@ -5,12 +5,17 @@
 #define STBI_ONLY_PNG
 #define STBI_ONLY_GIF
 #define STBI_MAX_DIMENSIONS 8192
+#if defined(__ARM_NEON) && !defined(STBI_NEON)
+#define STBI_NEON
+#endif
 #include <stb_image.h>
 #include <webp/decode.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <memory>
+#include <thread>
 #include <vector>
 namespace venture::launcher {
 namespace {
@@ -18,12 +23,26 @@ namespace {
 // display; the full cover is only kept for the games last viewed.
 constexpr int kTileWidth = 640, kSmallestWidth = 160, kFullWidth = 2560;
 constexpr size_t kFullCovers = 2;
+// Enough for about a hundred 640x360 covers and their smaller levels.
+// The current viewport always fits, even on a very large display.
+constexpr size_t kTileBudget = 128 * 1024 * 1024;
+constexpr size_t kPendingCovers = 16, kSpareTextures = 12;
+// Leave capacity for the UI on small CPUs. At least one worker is always
+// available for reading cached files, even with slow store requests.
+const unsigned kCoverWorkers = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 4u);
 // Graph's hero banner is 3.33:1; the store's landscape cover is 16:9.
 bool banner(int w, int h) { return h > 0 && w > h * 2.4; }
 
+bool recent_miss(const fs::path &file) {
+  std::error_code ec;
+  auto checked = fs::last_write_time(file, ec);
+  return !ec && fs::file_time_type::clock::now() - checked < std::chrono::hours(24 * 7);
+}
+
 struct Image {
-  std::shared_ptr<std::vector<uint8_t>> rgba;
+  std::shared_ptr<uint8_t[]> rgba;
   int w = 0, h = 0;
+  size_t bytes() const { return size_t(w) * h * 4; }
 };
 
 bool is_webp(const std::string &bytes) {
@@ -49,12 +68,8 @@ Image decode(const std::string &bytes) {
                          : stbi_load_from_memory(encoded, int(bytes.size()), &w, &h, &c, 4);
   if (!pixels)
     throw std::runtime_error("Could not decode the cover image.");
-  Image out{std::make_shared<std::vector<uint8_t>>(pixels, pixels + size_t(w) * h * 4), w, h};
-  if (webp)
-    WebPFree(pixels);
-  else
-    stbi_image_free(pixels);
-  return out;
+  // Keep the decoder's allocation until the last level using it is uploaded.
+  return {std::shared_ptr<uint8_t[]>(pixels, webp ? WebPFree : stbi_image_free), w, h};
 }
 
 // Area-average resampling in linear light: every source pixel contributes by
@@ -100,13 +115,49 @@ uint8_t to_srgb(float l) {
   }();
   return table[size_t(std::clamp(l, 0.f, 1.f) * 4096.f + 0.5f)];
 }
-Image resample(const Image &src, int dw, int dh) {
-  if (dw == src.w && dh == src.h)
-    return src;
+// Mip levels and common cover sizes shrink by an integer factor.
+// Accumulate each box directly, with the same linear-light weights as the
+// general filter, without allocating taps or a full intermediate image.
+template <int N> Image reduce(const Image &src) {
+  const int w = src.w / N, h = src.h / N;
+  Image out{std::make_shared_for_overwrite<uint8_t[]>(size_t(w) * h * 4), w, h};
   const auto &lin = to_linear();
+  // For powers of two the weights are exact, so one final division gives
+  // the same result. For thirds preserve the general filter's rounding.
+  constexpr bool exact = (N & (N - 1)) == 0;
+  constexpr float weight = exact ? 1.f : 1.f / N;
+  constexpr float scale = exact ? 1.f / (N * N) : 1.f;
+  uint8_t *d = out.rgba.get();
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x, d += 4) {
+      float acc[4] = {};
+      for (int j = 0; j < N; ++j) {
+        const auto *p = src.rgba.get() + (size_t(y * N + j) * src.w + x * N) * 4;
+        float row[4] = {};
+        for (int i = 0; i < N; ++i, p += 4) {
+          row[0] += lin[p[0]] * weight;
+          row[1] += lin[p[1]] * weight;
+          row[2] += lin[p[2]] * weight;
+          row[3] += p[3] * weight;
+        }
+        for (int k = 0; k < 4; ++k) acc[k] += row[k] * weight;
+      }
+      for (int k = 0; k < 3; ++k) d[k] = to_srgb(acc[k] * scale);
+      d[3] = uint8_t(std::clamp(acc[3] * scale + 0.5f, 0.f, 255.f));
+    }
+  return out;
+}
+Image resample(const Image &src, int dw, int dh) {
+  if (dw == src.w && dh == src.h) return src;
+  if (dw * 2 == src.w && dh * 2 == src.h) return reduce<2>(src);
+  if (dw * 3 == src.w && dh * 3 == src.h) return reduce<3>(src);
+  if (dw * 4 == src.w && dh * 4 == src.h) return reduce<4>(src);
+  const auto &lin = to_linear();
+  Image out{std::make_shared_for_overwrite<uint8_t[]>(size_t(dw) * dh * 4), dw, dh};
+  const uint8_t *s = src.rgba.get();
+  uint8_t *d = out.rgba.get();
   auto tx = taps(src.w, dw), ty = taps(src.h, dh);
-  std::vector<float> rows(size_t(dw) * src.h * 4);
-  const uint8_t *s = src.rgba->data();
+  auto rows = std::make_unique_for_overwrite<float[]>(size_t(dw) * src.h * 4);
   for (int y = 0; y < src.h; ++y)
     for (int x = 0; x < dw; ++x) {
       float acc[4] = {};
@@ -119,8 +170,6 @@ Image resample(const Image &src, int dw, int dh) {
       }
       std::copy(acc, acc + 4, &rows[(size_t(y) * dw + x) * 4]);
     }
-  Image out{std::make_shared<std::vector<uint8_t>>(size_t(dw) * dh * 4), dw, dh};
-  uint8_t *d = out.rgba->data();
   for (int y = 0; y < dh; ++y)
     for (int x = 0; x < dw; ++x) {
       float acc[4] = {};
@@ -145,7 +194,7 @@ Image fit_width(const Image &src, int width) {
 
 SDL_Texture *upload(SDL_Renderer *renderer, const Image &image) {
   SDL_Surface *surface = SDL_CreateSurfaceFrom(image.w, image.h, SDL_PIXELFORMAT_RGBA32,
-                                               image.rgba->data(), image.w * 4);
+                                               image.rgba.get(), image.w * 4);
   if (!surface)
     return nullptr;
   SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
@@ -157,19 +206,23 @@ SDL_Texture *upload(SDL_Renderer *renderer, const Image &image) {
 
 // Box-downsample to a tiny image and blur it; stretched back up with linear
 // filtering this gives a cheap, smooth "frosted" backdrop.
-std::vector<uint8_t> blurred_thumbnail(const uint8_t *rgba, int w, int h,
-                                       int out_w, int out_h) {
+Image blurred_thumbnail(const Image &src, int out_w, int out_h) {
+  const int w = src.w, h = src.h;
   std::vector<float> acc(size_t(out_w) * out_h * 4, 0.f);
   std::vector<float> count(size_t(out_w) * out_h, 0.f);
   for (int y = 0; y < h; ++y) {
-    int oy = std::min(out_h - 1, y * out_h / h);
-    for (int x = 0; x < w; ++x) {
-      int ox = std::min(out_w - 1, x * out_w / w);
+    int oy = y * out_h / h;
+    const auto *p = src.rgba.get() + size_t(y) * w * 4;
+    int x = 0;
+    for (int ox = 0; ox < out_w; ++ox) {
+      // Compute the span once per output column instead of dividing per pixel.
+      const int end = ((ox + 1) * w + out_w - 1) / out_w;
       size_t o = size_t(oy) * out_w + ox;
-      const uint8_t *p = rgba + (size_t(y) * w + x) * 4;
-      for (int k = 0; k < 4; ++k)
-        acc[o * 4 + k] += p[k];
-      count[o] += 1;
+      count[o] += float(end - x);
+      int sum[4] = {};
+      for (; x < end; ++x, p += 4)
+        for (int k = 0; k < 4; ++k) sum[k] += p[k];
+      for (int k = 0; k < 4; ++k) acc[o * 4 + k] += sum[k];
     }
   }
   for (size_t i = 0; i < count.size(); ++i)
@@ -202,77 +255,113 @@ std::vector<uint8_t> blurred_thumbnail(const uint8_t *rgba, int w, int h,
           acc[(size_t(y) * out_w + x) * 4 + k] = sum / n;
         }
   }
-  std::vector<uint8_t> out(acc.size());
+  Image out{std::make_shared_for_overwrite<uint8_t[]>(acc.size()), out_w, out_h};
   for (size_t i = 0; i < acc.size(); ++i)
-    out[i] = uint8_t(std::clamp(acc[i], 0.f, 255.f));
+    out.rgba[i] = uint8_t(std::clamp(acc[i], 0.f, 255.f));
   return out;
 }
 } // namespace
+// CPU levels are prepared together, but a tile normally uses just one of
+// them. Upload a level on its first draw and release its pixel buffer then.
+struct TextureCache::Cover {
+  struct Level {
+    Image image;
+    Texture texture{nullptr, SDL_DestroyTexture};
+    SDL_Texture *get(TextureCache &cache) {
+      if (image.rgba) {
+        auto it = std::ranges::find_if(cache.spare_, [&](const Texture &t) {
+          return t->w == image.w && t->h == image.h;
+        });
+        if (it != cache.spare_.end()) {
+          texture = std::move(*it);
+          cache.spare_.erase(it);
+          if (!SDL_UpdateTexture(texture.get(), nullptr, image.rgba.get(), image.w * 4))
+            texture.reset();
+        }
+        if (!texture) texture.reset(upload(cache.renderer_, image));
+        image.rgba.reset();
+      }
+      return texture.get();
+    }
+  };
+  std::vector<Level> levels; // widest first
+  size_t level_for(float width) const {
+    size_t index = levels.size() - 1;
+    while (index && levels[index].image.w < width) --index;
+    return index;
+  }
+  Level ambient;
+  int source_width = 0;
+  Texture full{nullptr, SDL_DestroyTexture};
+  bool full_requested = false;
+  uint64_t used = 0, last_draw = 0;
+  size_t bytes = 0;
+};
 TextureCache::TextureCache(SDL_Renderer *r, fs::path data,
                            std::function<void()> wake)
-    : renderer_(r), directory_(data / "cache/art"), worker_(std::move(wake)) {}
-TextureCache::~TextureCache() {
-  worker_.stop();
-  for (auto &[id, cover] : covers_) {
-    for (auto *t : cover.levels)
-      SDL_DestroyTexture(t);
-    if (cover.full)
-      SDL_DestroyTexture(cover.full);
-  }
-  for (auto &[id, texture] : ambient_)
-    SDL_DestroyTexture(texture);
+    : renderer_(r), directory_(data / "cache/art"), worker_(std::move(wake), kCoverWorkers) {}
+TextureCache::~TextureCache() { worker_.stop(); }
+size_t TextureCache::uploaded() const {
+  return std::ranges::count_if(covers_, [](const auto &entry) {
+    return std::ranges::any_of(entry.second->levels, [](const auto &level) { return bool(level.texture); });
+  });
 }
-SDL_Texture *TextureCache::ambient(std::string_view id) const {
-  auto i = ambient_.find(std::string(id));
-  return i == ambient_.end() ? nullptr : i->second;
+SDL_Texture *TextureCache::ambient(std::string_view id) {
+  auto i = covers_.find(id);
+  if (i == covers_.end()) return nullptr;
+  i->second->last_draw = draw_;
+  return i->second->ambient.get(*this);
 }
-SDL_Texture *TextureCache::get(std::string_view id, float width) {
-  auto i = covers_.find(std::string(id));
-  if (i == covers_.end() || i->second.levels.empty())
+float TextureCache::aspect(std::string_view id, float width) const {
+  auto it = covers_.find(id);
+  if (it == covers_.end()) return 0;
+  const Cover &c = *it->second;
+  if (c.full && width > c.levels.front().image.w * 1.05f)
+    return float(c.full->w) / c.full->h;
+  const auto &image = c.levels[c.level_for(width)].image;
+  return float(image.w) / image.h;
+}
+SDL_Texture *TextureCache::get(std::string_view id, float width, bool full_size) {
+  auto i = covers_.find(id);
+  if (i == covers_.end())
     return nullptr;
-  Cover &c = i->second;
-  float widest = 0;
-  SDL_GetTextureSize(c.levels.front(), &widest, nullptr);
+  Cover &c = *i->second;
+  c.last_draw = draw_;
+  const int widest = c.levels.front().image.w;
   if (width > widest * 1.05f && c.source_width > widest) {
     if (c.full) {
-      c.used = ++frame_;
-      return c.full;
+      c.used = ++full_use_;
+      return c.full.get();
     }
-    if (!c.full_requested) {
+    if (full_size && !c.full_requested) {
       c.full_requested = true;
-      load_full(i->first);
+      load_full(i->first, i->second);
     }
-    return c.levels.front();
   }
-  for (auto it = c.levels.rbegin(); it != c.levels.rend(); ++it) {
-    float w = 0;
-    SDL_GetTextureSize(*it, &w, nullptr);
-    if (w >= width)
-      return *it;
-  }
-  return c.levels.front();
+  if (auto *texture = c.levels[c.level_for(width)].get(*this)) return texture;
+  // A failed upload can still fall back to another prepared level.
+  for (auto &level : c.levels)
+    if (auto *texture = level.get(*this)) return texture;
+  return nullptr;
 }
-void TextureCache::load_full(const std::string &id) {
+void TextureCache::load_full(const std::string &id, std::weak_ptr<Cover> target) {
   auto file = directory_ / (id + ".image");
-  worker_.submit([this, id, file](std::stop_token) -> Worker::Completion {
+  worker_.submit([this, id, file, target](std::stop_token) -> Worker::Completion {
     try {
       auto image = fit_width(decode(paths::read(file, 20 * 1024 * 1024)), kFullWidth);
-      return [this, id, image] {
-        auto i = covers_.find(id);
-        if (i == covers_.end())
-          return;
-        i->second.full = upload(renderer_, image);
-        i->second.used = ++frame_;
+      return [this, target, image] {
+        auto cover = target.lock();
+        if (!cover) return; // evicted or replaced while decoding
+        cover->full.reset(upload(renderer_, image));
+        cover->used = ++full_use_;
         // Only the covers of the last few game pages stay at full size.
-        std::vector<std::pair<int, Cover *>> full;
+        std::vector<Cover *> full;
         for (auto &[key, c] : covers_)
-          if (c.full)
-            full.push_back({c.used, &c});
-        std::ranges::sort(full, {}, &std::pair<int, Cover *>::first);
+          if (c->full) full.push_back(c.get());
+        std::ranges::sort(full, {}, &Cover::used);
         for (size_t k = 0; k + kFullCovers < full.size(); ++k) {
-          SDL_DestroyTexture(full[k].second->full);
-          full[k].second->full = nullptr;
-          full[k].second->full_requested = false;
+          full[k]->full.reset();
+          full[k]->full_requested = false;
         }
       };
     } catch (...) {
@@ -282,105 +371,153 @@ void TextureCache::load_full(const std::string &id) {
   });
 }
 void TextureCache::drain() {
-  for (auto *t : retired_)
-    SDL_DestroyTexture(t);
+  // SDL's Vulkan renderer submits a batch on texture destruction. Reuse a
+  // bounded set of matching allocations after presenting the previous frame.
+  // Twelve 640x360 RGBA textures add at most 10.55 MiB to the tile budget.
+  auto recycle = [&](Texture &t) {
+    if (t && t->format == SDL_PIXELFORMAT_RGBA32 && t->w * t->h <= kTileWidth * kTileWidth * 9 / 16) {
+      if (spare_.size() == kSpareTextures) spare_.erase(spare_.begin());
+      spare_.push_back(std::move(t));
+    }
+  };
+  for (auto &cover : retired_) {
+    for (auto &level : cover->levels) recycle(level.texture);
+    recycle(cover->ambient.texture);
+  }
   retired_.clear();
   worker_.drain();
+}
+void TextureCache::end_frame() {
+  if (tile_bytes_ > kTileBudget) {
+    std::vector<std::pair<uint64_t, std::string_view>> old;
+    for (const auto &[id, c] : covers_)
+      if (c->last_draw != draw_)
+        old.emplace_back(c->last_draw, id);
+    std::ranges::sort(old);
+    for (auto [last_draw, id] : old) {
+      if (tile_bytes_ <= kTileBudget) break;
+      forget(id);
+    }
+  }
+  ++draw_;
 }
 void TextureCache::forget(std::string_view id) {
   const std::string key(id);
   if (auto c = covers_.find(key); c != covers_.end()) {
-    std::ranges::copy(c->second.levels, std::back_inserter(retired_));
-    if (c->second.full)
-      retired_.push_back(c->second.full);
+    tile_bytes_ -= c->second->bytes;
+    retired_.push_back(std::move(c->second));
     covers_.erase(c);
   }
-  if (auto a = ambient_.find(key); a != ambient_.end()) {
-    retired_.push_back(a->second);
-    ambient_.erase(a);
-  }
   requested_.erase(key);
+  needs_network_.erase(key);
+}
+void TextureCache::retry() {
+  // Retry misses on refresh without submitting two reads of the same file.
+  std::erase_if(requested_, [&](const auto &id) { return !pending_.contains(id); });
+}
+bool TextureCache::can_request(std::string_view id) {
+  if (auto it = covers_.find(id); it != covers_.end()) {
+    it->second->last_draw = draw_; // The grid may be prefetching this row.
+    return false;
+  }
+  // A fast scroll should not leave hundreds of decodes ahead of the new
+  // viewport. Each completion wakes the UI to request the next visible tiles.
+  if (pending_.size() >= kPendingCovers || requested_.contains(id) || pending_.contains(id))
+    return false;
+  return fetching_ < kCoverWorkers / 2 || !needs_network_.contains(id);
 }
 void TextureCache::request(const meta::Game &game, bool allow_network, std::string_view store_id) {
   // A Meta app id, or an import's package whose cover came from its APK or,
   // linked to its store listing, from the store.
-  const std::string source = digits(game.id, 5) ? game.id : digits(store_id, 5) ? std::string(store_id) : std::string();
-  if ((!digits(game.id, 5) && !paths::safe_package(game.id)) || covers_.contains(game.id) ||
-      !requested_.insert(game.id).second)
-    return;
+  if (!can_request(game.id)) return;
+  const bool listed = digits(game.id, 5);
+  if (!listed && !paths::safe_package(game.id)) return;
+  const std::string source = listed ? game.id : digits(store_id, 5) ? std::string(store_id) : std::string();
+  requested_.insert(game.id);
+  pending_.insert(game.id);
   allow_network = allow_network && !source.empty();
-  worker_.submit([this, game, source, allow_network](std::stop_token stop) -> Worker::Completion {
+  const bool network_slot = needs_network_.erase(game.id) && allow_network;
+  if (network_slot) ++fetching_;
+  worker_.submit([this, id = game.id, image_uri = game.image, source,
+                  allow_network, network_slot](std::stop_token stop) -> Worker::Completion {
+    auto finish = [this, id, network_slot] {
+      pending_.erase(id);
+      if (network_slot) --fetching_;
+    };
     try {
-      auto file = directory_ / (game.id + ".image");
-      auto no_cover = directory_ / (game.id + ".nocover");
+      auto file = directory_ / (id + ".image");
       std::string bytes;
       int w = 0, h = 0;
       if (fs::exists(file))
         bytes = paths::read(file, 20 * 1024 * 1024);
       // Earlier versions cached Graph's wide hero banner, which a 16:9 tile
       // crops. Fetch the landscape cover; the banner stays as Steam's hero.
-      bool wide = !bytes.empty() && info(bytes, w, h) && banner(w, h);
+      const bool wide = allow_network && !bytes.empty() && info(bytes, w, h) && banner(w, h);
+      if (allow_network && (bytes.empty() || wide) && !network_slot) {
+        // Ask for a network slot on the next draw, only if the cover is
+        // still wanted. Never queue a long line of offscreen downloads.
+        return [this, id] {
+          pending_.erase(id);
+          if (requested_.erase(id)) needs_network_.insert(id);
+        };
+      }
       // A page without a cover is asked again after a week.
-      std::error_code ec;
-      auto checked = fs::last_write_time(no_cover, ec);
-      bool recent_miss = !ec && fs::file_time_type::clock::now() - checked < std::chrono::hours(24 * 7);
-      if ((bytes.empty() || wide) && allow_network && !recent_miss) {
+      if (network_slot && (bytes.empty() || wide) && !recent_miss(directory_ / (id + ".nocover"))) {
         try {
           auto uri = meta::Store({}, stop).cover(source);
           std::string fresh = uri.empty() ? std::string() : http::get_image(uri, stop);
           int fw = 0, fh = 0;
           if (!fresh.empty() && info(fresh, fw, fh) && !banner(fw, fh)) {
-            if (wide && !fs::exists(directory_ / (game.id + "_hero.image")))
-              paths::atomic_write(directory_ / (game.id + "_hero.image"), bytes);
+            if (wide && !fs::exists(directory_ / (id + "_hero.image")))
+              paths::atomic_write(directory_ / (id + "_hero.image"), bytes);
             paths::atomic_write(file, fresh);
             bytes = std::move(fresh);
           } else if (uri.empty()) {
-            paths::atomic_write(no_cover, "");
+            paths::atomic_write(directory_ / (id + ".nocover"), "");
           }
         } catch (...) {
           if (stop.stop_requested())
-            return {};
-          log::warn("artwork", "No store cover for application {}.", game.id);
+            return finish;
+          log::warn("artwork", "No store cover for application {}.", id);
         }
       }
-      if (bytes.empty()) {
-        if (!allow_network)
-          return {};
-        auto uri = game.image;
+      const bool fetch = bytes.empty();
+      if (fetch) {
+        if (!network_slot)
+          return finish;
+        auto uri = image_uri;
         if (uri.empty())
           uri = meta::Store({}, stop).artwork(source).image;
         if (uri.empty())
-          return {};
+          return finish;
         bytes = http::get_image(uri, stop);
-        (void)decode(bytes); // validate before caching
-        paths::atomic_write(file, bytes);
       }
       auto image = decode(bytes);
-      std::vector<Image> levels{fit_width(image, kTileWidth)};
-      while (levels.back().w / 2 >= kSmallestWidth)
-        levels.push_back(resample(levels.back(), levels.back().w / 2,
-                                  std::max(1, levels.back().h / 2)));
-      constexpr int kAmbientW = 48, kAmbientH = 27;
-      Image blur{std::make_shared<std::vector<uint8_t>>(blurred_thumbnail(
-                     image.rgba->data(), image.w, image.h, kAmbientW, kAmbientH)),
-                 kAmbientW, kAmbientH};
-      return [this, id = game.id, levels, source = image.w, blur] {
-        if (auto t = upload(renderer_, blur))
-          ambient_[id] = t;
-        Cover cover;
-        cover.source_width = source;
-        for (auto &level : levels)
-          if (auto t = upload(renderer_, level))
-            cover.levels.push_back(t);
-        if (!cover.levels.empty())
-          covers_[id] = std::move(cover);
+      if (fetch) paths::atomic_write(file, bytes); // cache only after validation
+      auto cover = std::make_shared<Cover>();
+      cover->source_width = image.w;
+      auto level = fit_width(image, kTileWidth);
+      for (;;) {
+        cover->bytes += level.bytes();
+        cover->levels.push_back({std::move(level)});
+        const auto &last = cover->levels.back().image;
+        if (last.w / 2 < kSmallestWidth) break;
+        level = resample(last, last.w / 2, std::max(1, last.h / 2));
+      }
+      cover->ambient.image = blurred_thumbnail(image, 48, 27);
+      cover->bytes += cover->ambient.image.bytes();
+      return [this, id, cover, finish] {
+        finish();
+        if (!requested_.erase(id)) return; // forgotten while decoding
+        tile_bytes_ += cover->bytes;
+        covers_.emplace(id, cover);
       };
     } catch (const std::runtime_error &e) {
-      log::warn("artwork", "Application {}: {}", game.id, e.what());
-      return {};
+      log::warn("artwork", "Application {}: {}", id, e.what());
+      return finish;
     } catch (...) {
-      log::warn("artwork", "Could not load artwork for application {}.", game.id);
-      return {};
+      log::warn("artwork", "Could not load artwork for application {}.", id);
+      return finish;
     }
   });
 }

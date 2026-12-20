@@ -417,33 +417,59 @@ void App::theme() {
   apply_style();
 }
 
+void App::request_art(std::string_view id) {
+  id = meta::base_app(id);
+  if (!textures_->can_request(id)) return;
+  // A linked import uses its store listing for the image URL but keeps its
+  // package as the cache key. The library has already resolved these links.
+  if (library_grid_.revision == library_revision_) {
+    if (const auto* tile = library_grid_.find(id)) {
+      textures_->request(tile->game, !options_.offline, tile->store_id);
+      return;
+    }
+  }
+  // Downloads, imports and pinned versions can refer to an unlisted app.
+  const auto store = store_id_of(id);
+  if (const auto* listing = game(id)) {
+    textures_->request(*listing, !options_.offline, store);
+  } else {
+    meta::Game entry;
+    entry.id = id;
+    if (!store.empty() && store != id)
+      if (const auto* linked = game(store)) entry.image = linked->image;
+    textures_->request(entry, !options_.offline, store);
+  }
+}
+
 void App::art(std::string_view id, ImVec2 size, float rounding, float zoom, ImDrawFlags corners) {
   id = meta::base_app(id);  // a pinned version shows its game's artwork
   ImVec2 p = ImGui::GetCursorScreenPos();
   ImVec2 q{p.x + size.x, p.y + size.y};
+  if (!ImGui::IsRectVisible(p, q)) {
+    ImGui::Dummy(size);
+    return;
+  }
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  float want = (q.x - p.x) * (1 + zoom);
-  if (SDL_Texture* texture = textures_->get(id, want)) {
-    float w = 0, h = 0;
-    SDL_GetTextureSize(texture, &w, &h);
-    float aspect = size.x / size.y, source = w / h;
-    // An app icon (an import without a banner) sits whole on a blur of itself rather than cropped to the tile.
-    if (source < 1.25f && aspect > 1.5f) {
+  const float want = (q.x - p.x) * (1 + zoom);
+  const float aspect = size.x / size.y;
+  const float source = textures_->aspect(id, want);
+  const bool icon = source < 1.25f && aspect > 1.5f;
+  const float side = std::round((q.y - p.y) * 0.72f);
+  // A wide banner uses only part of its width. Size the upload for the
+  // visible crop, or just the square icon in the middle of its backdrop.
+  const float width = icon ? side : want * std::max(1.f, source / aspect);
+  const bool full_size = !selected_.empty() && id == meta::base_app(selected_);
+  if (SDL_Texture* texture = source ? textures_->get(id, width, full_size) : nullptr) {
+    if (icon) {
       dl->AddRectFilled(p, q, color::surface_hi, rounding, corners);
       if (SDL_Texture* ambient = textures_->ambient(id))
         draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(ambient)), p, q, {0.25f, 0.3f}, {0.75f, 0.7f},
                    color::alpha(IM_COL32_WHITE, 0.55f), rounding, corners);
-      float side = std::round((q.y - p.y) * 0.72f);
       ImVec2 a{std::round((p.x + q.x - side) * 0.5f), std::round((p.y + q.y - side) * 0.5f)};
-      draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(textures_->get(id, side))), a, {a.x + side, a.y + side},
+      draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(texture)), a, {a.x + side, a.y + side},
                  {0, 0}, {1, 1}, IM_COL32_WHITE, side * 0.18f);
       ImGui::Dummy(size);
       return;
-    }
-    // A wide banner cropped to the tile shows only part of its width; pick the level by the visible part.
-    if (source > aspect) {
-      texture = textures_->get(id, want * source / aspect);
-      SDL_GetTextureSize(texture, &w, &h);
     }
     ImVec2 uv0{0, 0}, uv1{1, 1};
     if (source > aspect) {
@@ -463,6 +489,7 @@ void App::art(std::string_view id, ImVec2 size, float rounding, float zoom, ImDr
     }
     draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(texture)), p, q, uv0, uv1, IM_COL32_WHITE, rounding, corners);
   } else {
+    request_art(id);
     // Placeholder until the cover arrives: a quiet tile with a game glyph.
     dl->AddRectFilled(p, q, color::surface_hi, rounding, corners);
     draw_glyph(dl, icons::game, std::clamp(size.y / scale_ * 0.22f, 14.f, 40.f), {(p.x + q.x) * 0.5f, (p.y + q.y) * 0.5f},
@@ -525,7 +552,8 @@ void App::draw() {
   const float body_h = std::max(1.f, vp->WorkSize.y - top_h);
   if (show_titlebar()) draw_titlebar();
 
-  draw_sidebar();
+  const auto jobs = downloads_->snapshot();
+  draw_sidebar(jobs);
   ImGui::SameLine(0, 0);
 
   const float content_w = std::max(1.f, vp->WorkSize.x - sidebar_width_);
@@ -628,11 +656,11 @@ void App::draw() {
   }
 
   if (page_ == 0 && !selected_.empty())
-    draw_game_page();
+    draw_game_page(jobs);
   else
     switch (page_) {
-      case 0: draw_library(); break;
-      case 1: draw_downloads(); break;
+      case 0: draw_library(jobs); break;
+      case 1: draw_downloads(jobs); break;
       case 2: draw_settings(); smoke_pages_.settings |= tour; break;
       case 3: draw_account(); break;
       case 4: draw_import(); break;
@@ -885,7 +913,7 @@ void App::draw_toast() {
   if (!toast_.empty() && now - toast_since_ > 7.0) notice_.clear();
 }
 
-void App::draw_sidebar() {
+void App::draw_sidebar(const std::vector<download::Job>& jobs) {
   constexpr float kExpandedW = 212.f, kCollapsedW = 62.f;
   const float w_unscaled = spring("sidebar-width", settings_.sidebar_collapsed ? kCollapsedW : kExpandedW, 0.14f);
   const float expand = std::clamp((w_unscaled - kCollapsedW) / (kExpandedW - kCollapsedW), 0.f, 1.f);
@@ -936,7 +964,6 @@ void App::draw_sidebar() {
     gap(6);
   }
 
-  auto jobs = downloads_->snapshot();
   auto active = std::ranges::count_if(jobs, [](auto& j) {
     return j.state == download::State::downloading || j.state == download::State::queued ||
            j.state == download::State::checking;
@@ -1124,12 +1151,58 @@ void App::draw_sidebar() {
 }
 
 // ---------------------------------------------------------------------------
-void App::draw_library() {
-  auto all = visible_games();
-  auto jobs = downloads_->snapshot();
-  // Hidden entries are left out unless the player shows them (the chip below).
-  const auto hidden_count = std::ranges::count_if(all, [&](auto& g) { return hidden(g.id); });
-  std::erase_if(all, [&](auto& g) { return !settings_.listed(g.id); });
+App::LibraryGrid& App::library_grid() {
+  if (library_grid_.revision == library_revision_) return library_grid_;
+  // These values change on library events, never as a result of scrolling.
+  // Keep indices into our own snapshot, not references into a mutable scan.
+  LibraryGrid next;
+  next.revision = library_revision_;
+  next.active_id = library_grid_.active_id;
+  struct Installed {
+    const library::Install* install;
+    uint64_t latest = 0;
+  };
+  std::unordered_map<std::string, Installed> installs;
+  for (const auto& i : installs_) {
+    auto [it, added] = installs.try_emplace(i.id(), Installed{&i});
+    if (!added && !it->second.install->complete && i.complete) it->second.install = &i;
+  }
+  for (const auto& g : games_)
+    if (auto it = installs.find(g.id); it != installs.end())
+      it->second.latest = std::max(it->second.latest, number(Json(g.live_version_code)));
+  auto games = visible_games();
+  next.tiles.reserve(games.size());
+  for (auto& g : games) {
+    const bool is_hidden = hidden(g.id);
+    const bool listed = !is_hidden || settings_.show_hidden;
+    if (is_hidden) ++next.hidden;
+    if (listed) ++next.listed;
+    auto it = installs.find(g.id);
+    const bool local = it != installs.end() && it->second.install->complete;
+    const bool pinned = local && update_pinned(g.id);
+    bool newer = false;
+    if (local) {
+      if (listed) ++next.installed;
+      auto detail = details_.find(g.id);
+      newer = library::newer_build(*it->second.install, detail == details_.end() ? nullptr : &detail->second,
+                                   it->second.latest);
+      if (listed && newer && !pinned) ++next.updates;
+    }
+    std::string store = it == installs.end() ? std::string() : it->second.install->plan.store_app_id;
+    next.index.emplace(g.id, next.tiles.size());
+    const auto* old = library_grid_.find(g.id);
+    auto name = lowercase(g.name);
+    next.tiles.push_back({std::move(g), std::move(name), std::move(store), is_hidden, local,
+                          !local && it != installs.end(), newer, pinned, old ? old->position : GridCardPos{}});
+  }
+  library_grid_ = std::move(next);
+  return library_grid_;
+}
+
+void App::draw_library(const std::vector<download::Job>& jobs) {
+  auto& grid = library_grid();
+  auto& all = grid.tiles;
+  const auto hidden_count = grid.hidden;
 
   // Header: title left; search, sort and refresh at the end of the filter row.
   float top = ImGui::GetCursorPosY();
@@ -1190,18 +1263,26 @@ void App::draw_library() {
   ImGui::SetCursorPosY(after_title + s(kTitleGap));
 
   // Filter chips; "Updates" appears when installed unpinned games have newer builds.
-  const auto updates_count = std::ranges::count_if(all, [&](auto& g) {
-    auto job = download::base_job(jobs, g.id);
-    const bool dl_active = job && (job->state == download::State::downloading ||
-                                   job->state == download::State::queued || job->state == download::State::checking);
-    return installed(g.id) != nullptr && !dl_active && update_available(g.id);
-  });
+  size_t updates_count = grid.updates;
+  const auto in_progress = [](const download::Job& job) {
+    return job.state == download::State::downloading || job.state == download::State::queued ||
+           job.state == download::State::checking;
+  };
+  // Match base_job's first base install per library id. Exclude active
+  // downloads by walking the queue, even when every game has an update.
+  std::unordered_map<std::string, const download::Job*> base_jobs;
+  for (const auto& job : jobs) {
+    if (!job.sku.empty() || !job.asset_id.empty()) continue;
+    const auto id = job.pinned ? meta::version_id(job.app_id, job.binary_id) : job.app_id;
+    if (!base_jobs.try_emplace(id, &job).second || !in_progress(job)) continue;
+    const auto* tile = grid.find(id);
+    if (tile && tile->newer && !tile->pinned && (!tile->hidden || settings_.show_hidden)) --updates_count;
+  }
   if (!updates_count) updates_only_ = false;
   if (!all.empty() || hidden_count) {
-    auto installed_count = std::ranges::count_if(all, [&](auto& g) { return installed(g.id) != nullptr; });
     // i18n: Library filter chips; {0} is how many games each shows.
-    std::string all_label = trf("All  {0}", all.size()) + "##all";
-    std::string installed_label = trf("Installed  {0}", installed_count) + "##installed";
+    std::string all_label = trf("All  {0}", grid.listed) + "##all";
+    std::string installed_label = trf("Installed  {0}", grid.installed) + "##installed";
     // The choice is remembered (settings.json libraryInstalledOnly).
     if (filter_chip(all_label.c_str(), !settings_.installed_only && !updates_only_)) {
       updates_only_ = false;
@@ -1229,30 +1310,73 @@ void App::draw_library() {
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + s(2));
   }
 
-  std::erase_if(all, [&](auto& g) {
-    if (!search::matches(search_, g.name)) return true;
-    if (updates_only_) return !update_available(g.id);
-    return settings_.installed_only && !installed(g.id);
-  });
-  std::sort(all.begin(), all.end(), [&](auto& a, auto& b) {
-    if (sort_ && a.recent != b.recent) return a.recent > b.recent;
-    // Installed games first when nothing was played yet, like the headset.
-    if (sort_ && (installed(a.id) != nullptr) != (installed(b.id) != nullptr)) return installed(a.id) != nullptr;
-    return lowercase(a.name) < lowercase(b.name);
-  });
+  auto& order = grid.order;
+  const bool refilter = grid.search != search_ || grid.sort != sort_ ||
+                        grid.installed_only != settings_.installed_only || grid.updates_only != updates_only_;
+  if (refilter) {
+    grid.search = search_;
+    grid.sort = sort_;
+    grid.installed_only = settings_.installed_only;
+    grid.updates_only = updates_only_;
+    order.clear();
+    order.reserve(all.size());
+    for (size_t i = 0; i < all.size(); ++i) {
+      const auto& tile = all[i];
+      if (tile.hidden && !settings_.show_hidden) continue;
+      if (updates_only_ ? !tile.newer || tile.pinned : settings_.installed_only && !tile.installed) continue;
+      if (search_.empty() || search::matches(search_, tile.game.name)) order.push_back(i);
+    }
+    std::sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+      const auto& a = all[left];
+      const auto& b = all[right];
+      if (sort_ && a.game.recent != b.game.recent) return a.game.recent > b.game.recent;
+      // Installed games first when nothing was played yet, like the headset.
+      if (sort_ && a.installed != b.installed) return a.installed;
+      return a.sort_name < b.sort_name;
+    });
+    grid.active = SIZE_MAX;
+    if (!grid.active_id.empty()) {
+      auto it = std::ranges::find_if(order, [&](size_t i) { return all[i].game.id == grid.active_id; });
+      if (it != order.end()) grid.active = size_t(it - order.begin());
+    }
+  }
+
+  const float grid_w = stable_grid_w;
+  const float gap_x = std::round(s(20)), gap_y = std::round(s(22));
+  const float min_card = s(236);
+  int columns = std::max(1, int((grid_w + gap_x) / (min_card + gap_x)));
+  if (library_columns_ > 0 && std::abs(columns - library_columns_) == 1) {
+    // Hysteresis prevents column-count oscillation right on a breakpoint during resize.
+    const float boundary = std::max(columns, library_columns_) * (min_card + gap_x) - gap_x;
+    if (std::abs(grid_w - boundary) < s(14)) columns = library_columns_;
+  }
+  const bool cols_changed = library_columns_ > 0 && library_columns_ != columns;
+  library_columns_ = columns;
+  const float step_x = (grid_w + gap_x) / float(columns);
+  const float avg_card_w = (grid_w - gap_x * (columns - 1)) / float(columns);
+  const float art_h = std::round(avg_card_w * 9.f / 16.f);
+  const float card_h = art_h + std::round(s(58));
+  const int rows = int((order.size() + columns - 1) / columns);
+  const float pitch = card_h + gap_y;
 
   // The grid's padding only makes room for the hover ring and lift, so the
   // child starts that much further out and the tiles line up with the title.
   const float ring = s(8);
   const float grid_avail_h = std::max(1.f, ImGui::GetContentRegionAvail().y + ring);
   ImGui::SetCursorPos({pad_x - ring, ImGui::GetCursorPosY() - ring});
+  // Supply the full height up front so ImGui clamps the scroll position in
+  // this frame, even when a search or resize removes hundreds of rows.
+  if (rows)
+    ImGui::SetNextWindowContentSize({0, std::round(s(8)) + rows * pitch + s(12)});
+  else if (refilter)
+    ImGui::SetNextWindowScroll({-1, 0});
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {ring, ring});
   ImGui::BeginChild("Game grid", {stable_content_w + ring * 2, grid_avail_h}, ImGuiChildFlags_AlwaysUseWindowPadding,
                     ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PopStyleVar();
   smooth_scroll();
 
-  if (all.empty()) {
+  if (order.empty()) {
     gap(80);
     if (refreshing_)
       empty_state(icons::library, tr("Finding your games\xE2\x80\xA6"), "");
@@ -1284,21 +1408,6 @@ void App::draw_library() {
     }
   }
 
-  const float grid_w = stable_grid_w;
-  const float gap_x = std::round(s(20)), gap_y = std::round(s(22));
-  const float min_card = s(236);
-  int columns = std::max(1, int((grid_w + gap_x) / (min_card + gap_x)));
-  if (library_columns_ > 0 && std::abs(columns - library_columns_) == 1) {
-    // Hysteresis prevents column-count oscillation right on a breakpoint during resize.
-    const float boundary = std::max(columns, library_columns_) * (min_card + gap_x) - gap_x;
-    if (std::abs(grid_w - boundary) < s(14)) columns = library_columns_;
-  }
-  const bool cols_changed = library_columns_ > 0 && library_columns_ != columns;
-  library_columns_ = columns;
-  const float step_x = (grid_w + gap_x) / float(columns);
-  const float avg_card_w = (grid_w - gap_x * (columns - 1)) / float(columns);
-  const float art_h = std::round(avg_card_w * 9.f / 16.f);
-  const float card_h = art_h + std::round(s(58));
   ImVec2 start = ImGui::GetCursorScreenPos();
   // Room above the first row for a hovered card's lift and focus ring (3.5 + 3 px
   // plus the 2 px stroke), which the scroll region would otherwise clip.
@@ -1306,16 +1415,27 @@ void App::draw_library() {
   ImDrawList* gdl = ImGui::GetWindowDrawList();
   const int cur_frame = ImGui::GetFrameCount();
   const float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.f / 1000.f, 1.f / 20.f);
-  for (size_t i = 0; i < all.size(); ++i) {
-    auto& g = all[i];
+  // Include a row on either side for the hover shadow and animated reflow.
+  const int first_row = std::clamp(int((gdl->GetClipRectMin().y - start.y) / pitch) - 1, 0, rows);
+  const int end_row = std::clamp(int((gdl->GetClipRectMax().y - start.y) / pitch) + 2, 0, rows);
+  const size_t first = std::min(order.size(), size_t(first_row) * columns);
+  const size_t end = std::min(order.size(), size_t(end_row) * columns);
+  // An active pointer grab or popup must still see a release outside the viewport.
+  const size_t active = std::exchange(grid.active, SIZE_MAX);
+  grid.active_id.clear();
+  const bool extra = active < order.size() && (active < first || active >= end);
+  for (size_t slot = first; slot < end + extra; ++slot) {
+    const size_t i = slot == end ? active : slot;
+    auto& tile = all[order[i]];
+    const auto& g = tile.game;
     const int col = int(i % size_t(columns)), row = int(i / size_t(columns));
     const float x0 = std::round(col * step_x);
     const float x1 = col == columns - 1 ? std::round(grid_w) : std::round((col + 1) * step_x - gap_x);
     const float card_w = std::max(s(80), x1 - x0);
     const float target_x = x0;
     const float target_y = float(row) * (card_h + gap_y);
-    auto& cp = library_card_pos_[g.id];
-    const bool continuous = (cur_frame - cp.last_frame <= 2);
+    auto& cp = tile.position;
+    const bool continuous = cur_frame - cp.last_frame <= 2 && std::abs(cp.y - target_y) < grid_avail_h;
     if (continuous && options_.screenshot.empty() && (cols_changed || cp.last_index != i)) {
       // Smoothly spring-glide cards into their new slots on column reflow, sort, or filter.
       cp.ox = cp.x - target_x;
@@ -1347,10 +1467,17 @@ void App::draw_library() {
     bool clicked = ImGui::InvisibleButton("card", {card_w, card_h});
     bool hovered = ImGui::IsItemHovered();
     bool held = ImGui::IsItemActive();
+    // Test the animated position, including the lifted shadow.
+    const float margin = s(24);
+    if (!held && !clicked && !ImGui::IsPopupOpen("card-menu") &&
+        !ImGui::IsRectVisible({p.x - margin, p.y - margin}, {p.x + card_w + margin, p.y + card_h + margin})) {
+      ImGui::PopID();
+      continue;
+    }
     // Right-click: hide the entry from the library, or bring a hidden one back.
     // --smoke-view library-menu opens it on the first card for screenshots,
     // library-menu-hidden on the first hidden one.
-    const bool is_hidden = hidden(g.id);
+    const bool is_hidden = tile.hidden;
     // --smoke-view library-hover shows the first card hovered (its hide button),
     // library-hover-hidden the first hidden one (its Unhide button).
     static bool smoke_hover = options_.smoke_view.starts_with("library-hover");
@@ -1371,16 +1498,16 @@ void App::draw_library() {
     if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     float t = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 18);
     float press = anim(ImGui::GetID("press"), held ? 1.f : 0.f, 34);
-    const auto* local = installed(g.id);
+    const bool local = tile.installed;
     bool running = running_.contains(g.id) && running_[g.id].process.active();
-    auto job = download::base_job(jobs, g.id);
-    bool downloading = job && (job->state == download::State::downloading ||
-                               job->state == download::State::queued || job->state == download::State::checking);
+    auto found = base_jobs.find(g.id);
+    const auto* job = found == base_jobs.end() ? nullptr : found->second;
+    bool downloading = job && in_progress(*job);
     // An installed game with a newer build: a prominent pill badge in the top-right
     // corner that updates it, plus Update in the right-click menu. Pinned games show
     // a quiet lock mark instead of nagging with update prompts.
-    const bool pinned_upd = local && update_pinned(g.id);
-    const bool newer_build = local && !downloading && newer_build_available(g.id);
+    const bool pinned_upd = tile.pinned;
+    const bool newer_build = !downloading && tile.newer;
     const bool update = newer_build && !pinned_upd;
     const bool can_update = update && !running && session_ && !options_.offline;
 
@@ -1536,7 +1663,7 @@ void App::draw_library() {
       else if (job && job->state == download::State::failed)
         status = tr("Needs attention"), status_col = color::warning, dot_col = color::warning;
       else if (!local)
-        status = installed(g.id, false) ? tr("Partly downloaded") : tr("Not installed");
+        status = tile.partial ? tr("Partly downloaded") : tr("Not installed");
       // An update shows as the pill on the cover, not in this line.
       else if (const auto tr_s = g.trial_seconds ? trial(g.id) : library::TrialStatus{}; tr_s.trial)
         status = trial_label(tr_s), status_col = tr_s.ended ? color::warning : color::accent_text;
@@ -1557,6 +1684,10 @@ void App::draw_library() {
     draw_text(gdl, fonts().regular, kSmall, {std::round(sx), sy}, status_col,
               ellipsize(fonts().regular, kSmall, status, card_w - (sx - p.x)));
     if (clicked) select(g.id);
+    if (held || ImGui::IsPopupOpen("card-menu")) {
+      grid.active = i;
+      grid.active_id = g.id;
+    }
     ImGui::SetNextWindowPos(card_menu_at_, ImGuiCond_Appearing);
     if (begin_menu("card-menu")) {
       if (update && menu_item(tr("Update"), icons::update, false, can_update))
@@ -1570,10 +1701,17 @@ void App::draw_library() {
     }
     ImGui::PopID();
   }
-  if (!all.empty()) {
-    int rows = int((all.size() + columns - 1) / columns);
-    ImGui::SetCursorScreenPos({start.x, start.y + rows * (card_h + gap_y)});
-    ImGui::Dummy({grid_w, s(12)});
+  if (!order.empty()) {
+    // Fill the adjacent rows only after visible covers have had first choice
+    // of the bounded decode queue. Keep them warm for direction changes.
+    const float travel = ImGui::GetScrollY() - grid.last_scroll;
+    grid.last_scroll = ImGui::GetScrollY();
+    // At more than a row per frame, give large covers another two frames
+    // to decode in the direction of travel.
+    const size_t prefetch_first = size_t(std::max(0, first_row - (travel < -pitch ? 4 : 1))) * columns;
+    const size_t prefetch_end = std::min(order.size(), size_t(end_row + (travel > pitch ? 4 : 1)) * columns);
+    for (size_t i = prefetch_first; i < prefetch_end; ++i) request_art(all[order[i]].game.id);
+    if (options_.smoke_view == "library-end") ImGui::SetScrollY(ImGui::GetScrollMaxY());
   }
   if (const float sy = ImGui::GetScrollY(); sy > 1.f) {
     const ImVec2 wp = ImGui::GetWindowPos();
@@ -1583,8 +1721,6 @@ void App::draw_library() {
 }
 
 // ---------------------------------------------------------------------------
-void App::draw_details() { draw_game_page(); }
-
 // The game page's download block: percentage and time left over the bar,
 // transferred size and speed under it. Paused progress is drawn muted.
 void App::download_progress(const download::Job& job, float width) {
@@ -1648,21 +1784,20 @@ void App::download_progress(const download::Job& job, float width) {
   }
 }
 
-void App::draw_game_page() {
-  auto list = visible_games();
-  auto it = std::ranges::find_if(list, [&](auto& g) { return g.id == selected_; });
-  if (it == list.end()) {
+void App::draw_game_page(const std::vector<download::Job>& jobs) {
+  const auto* tile = library_grid().find(selected_);
+  if (!tile) {
     selected_.clear();
     return;
   }
-  auto g = *it;
+  const auto& g = tile->game;
   const auto* local = installed(g.id);
   const auto* partial = installed(g.id, false);
   auto detail = details_.find(g.id);
-  bool update = update_available(g.id);
+  bool update = tile->newer && !tile->pinned;
   // --smoke-view running shows a running game's page for screenshots.
   bool running = (running_.contains(g.id) && running_[g.id].process.active()) || options_.smoke_view == "running";
-  auto job = download::base_job(downloads_->snapshot(), g.id);
+  auto job = download::base_job(jobs, g.id);
   bool downloading = job && (job->state == download::State::downloading || job->state == download::State::queued ||
                              job->state == download::State::checking);
 
@@ -1932,6 +2067,7 @@ void App::draw_game_page() {
       if (begin_menu("game-menu")) {
         if (tools && !pinned && menu_item(tr("Check for updates"), icons::refresh, false, session_ && !options_.offline)) {
           details_.erase(g.id);
+          ++library_revision_;
           select(g.id);
         }
         if (local && !pinned &&
@@ -2974,10 +3110,10 @@ void App::draw_addons(const meta::Game& g, float width) {
 }
 
 // ---------------------------------------------------------------------------
-void App::draw_downloads() {
+void App::draw_downloads(const std::vector<download::Job>& jobs) {
+  const float after_title = ImGui::GetCursorPosY() + s(kHeaderHeight + kTitleGap);
   page_title(tr("Downloads"));
-  title_gap();
-  auto jobs = downloads_->snapshot();
+  ImGui::SetCursorPosY(std::round(after_title));
   if (jobs.empty()) {
     // Centred in the page below the title; the block's height comes from the last frame.
     auto* storage = ImGui::GetStateStorage();
@@ -2995,12 +3131,19 @@ void App::draw_downloads() {
   }
   float w = std::min(ImGui::GetContentRegionAvail().x, s(kPageWidth));
   begin_card("downloads", w, {20, 6});
+  const ImVec2 origin = ImGui::GetCursorScreenPos();
+  const float row_w = ImGui::GetContentRegionAvail().x;
+  const float spacing = ImGui::GetStyle().ItemSpacing.y;
+  float y = origin.y;
   for (size_t index = 0; index < jobs.size(); ++index) {
-    auto& j = jobs[index];
+    const auto& j = jobs[index];
+    const ImVec2 p{origin.x, y};
+    const float h = s(j.error.empty() ? 96 : 116);
+    // Round the stride once. Truncating every screen position changes the
+    // height of the queue as rows scroll above zero at fractional scales.
+    y += std::round(h + s(1) + spacing);
+    if (!ImGui::IsRectVisible(p, {p.x + row_w, y - spacing})) continue;
     ImGui::PushID(int(index));
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    float row_w = ImGui::GetContentRegionAvail().x;
-    float h = s(j.error.empty() ? 96 : 116);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float thumb_h = std::round(s(63)), thumb_w = std::round(s(112));
     const ImVec2 thumb_p{p.x, std::round(p.y + (h - thumb_h) * 0.5f)};
@@ -3060,10 +3203,10 @@ void App::draw_downloads() {
       if (icon_button("sooner", icons::chevron_up, nullptr, 36, index > 0)) downloads_->move(j, -1);
     }
     if (index + 1 < jobs.size()) hline(dl, p.x, right, p.y + h);
-    ImGui::SetCursorScreenPos({p.x, p.y + h + s(1)});
-    ImGui::Dummy({row_w, 0});
     ImGui::PopID();
   }
+  ImGui::SetCursorScreenPos({origin.x, y - spacing});
+  ImGui::Dummy({row_w, 0});
   end_card();
 }
 
@@ -4805,24 +4948,31 @@ void App::draw_import() {
     begin_card("import-saves", w, {22, 18});
     {
       float inner = ImGui::GetContentRegionAvail().x;
-      std::vector<meta::Game> games;
-      for (const auto& g : visible_games())
-        if (installed(g.id)) games.push_back(g);
-      std::ranges::sort(games, {}, [](const meta::Game& g) { return lowercase(g.name); });
-      if (games.empty()) {
+      auto& grid = library_grid();
+      if (!grid.saves) {
+        auto& picker = grid.saves.emplace();
+        for (size_t i = 0; i < grid.tiles.size(); ++i)
+          if (grid.tiles[i].installed) picker.order.push_back(i);
+        std::sort(picker.order.begin(), picker.order.end(), [&](size_t a, size_t b) {
+          return grid.tiles[a].sort_name < grid.tiles[b].sort_name;
+        });
+        for (size_t i : picker.order) {
+          const auto& g = grid.tiles[i].game;
+          if (g.id == save_game_) picker.selected = int(picker.names.size());
+          picker.names.push_back(g.name.c_str());
+        }
+      }
+      auto& picker = *grid.saves;
+      if (picker.order.empty()) {
         text(fonts().regular, kSmall, color::text3, tr("Install or import a game first."), false);
       } else {
-        auto current = std::ranges::find(games, save_game_, &meta::Game::id);
-        int index = current == games.end() ? 0 : int(current - games.begin());
-        std::vector<const char*> names;
-        for (const auto& g : games) names.push_back(g.name.c_str());
         float fw = row_button_w(tr("From a folder"), icons::folder), hw = row_button_w(tr("From headset"), icons::download),
               tw = row_button_w(tr("To headset"), icons::save);
         ImVec2 row = ImGui::GetCursorPos();
         ImGui::SetCursorPos(row);
-        dropdown("save-game", "", names.data(), int(names.size()), &index,
+        dropdown("save-game", "", picker.names.data(), int(picker.names.size()), &picker.selected,
                  std::min(s(360), inner - fw - hw - tw - s(30)));
-        save_game_ = games[index].id;
+        save_game_ = grid.tiles[picker.order[picker.selected]].game.id;
         const bool running = running_.contains(save_game_) && running_[save_game_].process.active();
         ImGui::SetCursorPos({row.x + inner - fw - hw - tw - s(20), row.y});
         const char* replaces = tr("Replaces the game's saves in Venture; the current ones are kept in a backup.");

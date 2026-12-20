@@ -233,7 +233,16 @@ public final class Panel {
     scheduleComposite();
   }
 
-  public void windowDrawn(VentureWindow window) { scheduleComposite(); }
+  public void windowDrawn(VentureWindow window) {
+    // No other window can contribute to this frame. Publish it now so a
+    // second panel's traversal cannot hold up this panel's animation.
+    if (!compositeScheduled && singleWindowPanel()) composite();
+    else scheduleComposite();
+  }
+
+  private boolean singleWindowPanel() {
+    return !isDefault() && dump == null && windows.size() == 1 && surfaces.isEmpty();
+  }
 
   /** A window stopped or restarted: it leaves or rejoins the composite and focus. */
   public void windowStopped(VentureWindow window) {
@@ -324,7 +333,7 @@ public final class Panel {
     // Spatial UI panels commonly consist of a single full-display window.
     // Publishing its pixels directly preserves transparency and avoids a
     // clear and blend of the entire panel on every animation frame.
-    if (!isDefault() && dump == null && windows.size() == 1 && surfaces.isEmpty()) {
+    if (singleWindowPanel()) {
       VentureWindow window = windows.get(0);
       android.graphics.Rect bounds = window.bounds();
       var pixels = window.framePixels();

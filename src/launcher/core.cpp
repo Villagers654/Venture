@@ -203,19 +203,13 @@ bool Core::newer_build_available(std::string_view id) const {
   const auto *local = installed(id);
   if (!local || !meta::version_binary(id).empty())
     return false;
-  auto detail = details_.find(std::string(id));
-  if (detail == details_.end()) {
-    // Until the details are read: a newer version code in the library listing.
-    const auto current = number(Json(local->plan.version_code));
-    uint64_t live = 0;
-    for (const auto &g : games_)
-      if (g.id == id)
-        live = std::max(live, number(Json(g.live_version_code)));
-    return current && live > current;
-  }
-  auto live = number(Json(detail->second.version_code)), current = number(Json(local->plan.version_code));
-  return live && current ? live > current
-                         : (!detail->second.live_id.empty() && detail->second.live_id != local->plan.binary_id);
+  if (auto detail = details_.find(std::string(id)); detail != details_.end())
+    return library::newer_build(*local, &detail->second, 0);
+  uint64_t live = 0;
+  for (const auto &g : games_)
+    if (g.id == id)
+      live = std::max(live, number(Json(g.live_version_code)));
+  return library::newer_build(*local, nullptr, live);
 }
 bool Core::update_available(std::string_view id) const {
   return !update_pinned(id) && newer_build_available(id);
@@ -342,6 +336,7 @@ void Core::apply_settings(library::Settings next, bool announce) {
     addon_errors_.clear();
   }
   settings_ = std::move(next);
+  ++library_revision_;
   if (downloads_) downloads_->set_parallel(unsigned(settings_.parallel_downloads));
   {
     std::lock_guard lock(adb_mutex_);
@@ -364,12 +359,14 @@ void Core::error(std::string message) {
   log::warn("launcher", "{}", notice_);
 }
 void Core::save_library() {
+  ++library_revision_;
   if (options_.launch_requested) return; // The visible UI owns the shared catalog.
   library::save(data_ / "library.json", games_);
   if (worker_ && !scanning_ && !options_.launch_requested) sync_steam();
 }
 void Core::reload_accounts() {
   account_index_ = vault_.index();
+  ++library_revision_;
   accounts_.clear();
   for (const auto &a : account_index_.accounts) {
     AccountView view{a.key,
@@ -758,6 +755,7 @@ void Core::write_store_link(const std::string &package, const std::string &store
   }
   if (!changed)
     return;
+  ++library_revision_;
   // The APK's own art gives way to the listing's, and comes back (from the
   // APK, on the rescan) when the link goes.
   std::error_code ec;
@@ -974,60 +972,7 @@ meta::Game *Core::game(std::string_view id) {
   return nullptr;
 }
 std::vector<meta::Game> Core::visible_games() const {
-  std::vector<meta::Game> out;
-  std::set<std::string> seen;
-  for (auto &g : games_)
-    if (g.owned && (!g.system || installed(g.id, false)) && !game_owners(g.id).empty() &&
-        seen.insert(g.id).second) {
-      out.push_back(g);
-    }
-  for (auto &i : installs_)
-    if (seen.insert(i.id()).second) {
-      auto old = std::ranges::find_if(
-          games_, [&](auto &g) { return g.id == i.plan.app_id; });
-      // A pinned version: its game's listing, named with its version.
-      if (i.plan.pinned) {
-        meta::Game g;
-        if (old != games_.end())
-          g = *old;
-        g.owned = false;
-        g.id = i.id();
-        g.name = (g.name.empty() ? i.plan.package : g.name) + " (" + i.plan.version + ")";
-        out.push_back(std::move(g));
-        continue;
-      }
-      // An import keyed by its package shows its store link's listing.
-      if (old == games_.end() && !i.plan.store_app_id.empty())
-        if (auto linked = std::ranges::find(games_, i.plan.store_app_id, &meta::Game::id); linked != games_.end()) {
-          out.push_back(*linked);
-          out.back().id = i.id();
-          out.back().owned = false;
-          continue;
-        }
-      if (old != games_.end()) {
-        out.push_back(*old);
-        out.back().owned = false;
-      } else {
-        // The APK's own label, else until a store listing arrives:
-        // "com.studio.my_game" -> "My game".
-        meta::Game g;
-        g.id = i.plan.app_id;
-        if (!i.label.empty()) {
-          g.name = i.label;
-          out.push_back(g);
-          continue;
-        }
-        auto last = i.plan.package.substr(i.plan.package.rfind('.') + 1);
-        for (auto &ch : last)
-          if (ch == '_' || ch == '-')
-            ch = ' ';
-        if (!last.empty())
-          last[0] = char(std::toupper(static_cast<unsigned char>(last[0])));
-        g.name = last.empty() ? i.plan.package : last;
-        out.push_back(g);
-      }
-    }
-  return out;
+  return library::visible_games(games_, account_index_, installs_);
 }
 void Core::rescan() {
   // A change made while a scan runs (a store link written) may be missed by
@@ -1099,6 +1044,7 @@ void Core::rescan() {
                     previous->plan.binary_id != next->plan.binary_id);
           });
           installs_ = result;
+          ++library_revision_;
           remove_superseded(installs_);
           steam_scan_reliable_ = reliable;
           if (!options_.launch_requested) sync_steam();
@@ -1263,6 +1209,7 @@ void Core::select(std::string id) {
               return;
             details_pending_.erase(app);
             details_[app] = d;
+            ++library_revision_;
             refresh_addons(app);
             if (auto g = game(app)) {
               if (!d.game.description.empty())
@@ -1302,6 +1249,7 @@ void Core::sign_in() {
   refreshing_ = false;
   details_pending_.clear();
   details_.clear();
+  ++library_revision_;
   addons_.clear();
   addons_pending_.clear();
   addon_errors_.clear();
@@ -1360,6 +1308,7 @@ void Core::sign_out() {
   account_scope_.clear();
   signing_in_ = verifying_ = refreshing_ = false;
   details_.clear();
+  ++library_revision_;
   details_pending_.clear();
   detail_errors_.clear();
   addons_.clear();
@@ -1486,6 +1435,7 @@ void Core::set_update_pinned(std::string_view app_id, bool pinned) {
   if (!meta::version_binary(app_id).empty()) return;
   const std::string id(app_id);
   if (pinned == settings_.pinned_updates.contains(id)) return;
+  ++library_revision_;
   if (pinned) settings_.pinned_updates.insert(id);
   else settings_.pinned_updates.erase(id);
   settings_.save(data_);
@@ -1521,6 +1471,7 @@ void Core::request_developer_posts(std::string_view app_id, bool force) {
 void Core::set_hidden(std::string_view app_id, bool hidden) {
   const std::string id(app_id);
   if (hidden == settings_.hidden.contains(id)) return;
+  ++library_revision_;
   if (hidden) settings_.hidden.insert(id);
   else settings_.hidden.erase(id);
   // Unhiding the last hidden entry the library lists ends Show hidden: the
@@ -1532,6 +1483,7 @@ void Core::set_hidden(std::string_view app_id, bool hidden) {
 }
 void Core::set_show_hidden(bool show) {
   if (show == settings_.show_hidden) return;
+  ++library_revision_;
   settings_.show_hidden = show;
   settings_.save(data_);
 }
