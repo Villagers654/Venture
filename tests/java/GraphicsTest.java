@@ -5,7 +5,24 @@ public final class GraphicsTest {
   private static void check(boolean value, String message) {
     if (!value) throw new AssertionError(message + " EGL error=" + EGL14.eglGetError());
   }
+  private static boolean matchesExtensions(String list, int count, java.util.function.IntFunction<String> indexed) {
+    check(list != null, "null extension string");
+    String trimmed = list.trim();
+    String[] names = trimmed.isEmpty() ? new String[0] : trimmed.split(" +");
+    if (names.length != count) return false;
+    for (int i = 0; i < count; ++i)
+      if (!names[i].equals(indexed.apply(i))) return false;
+    return true;
+  }
   public static void validate() {
+    String[] sample = {"GL_A", "GL_B"};
+    for (String empty : new String[]{"", "   "}) {
+      check(matchesExtensions(empty, 0, i -> sample[i]), "empty extension list");
+      check(!matchesExtensions(empty, 1, i -> sample[i]), "incorrect empty extension count");
+    }
+    check(matchesExtensions(" GL_A  GL_B ", 2, i -> sample[i]), "extension order");
+    check(!matchesExtensions("GL_A GL_B", 1, i -> sample[i]), "incorrect extension count");
+    check(!matchesExtensions("GL_A GL_B", 2, i -> sample[1 - i]), "incorrect extension order");
     check(EGL14.eglGetError() == EGL14.EGL_SUCCESS, "initial EGL error");
     int[] version = {-99, -99, -99, -99};
     check(!EGL14.eglInitialize(EGL14.EGL_NO_DISPLAY, version, 1, version, 2), "invalid display rejected");
@@ -90,6 +107,16 @@ public final class GraphicsTest {
     EGLContext es3 = EGL14.eglCreateContext(display, configs[1], EGL14.EGL_NO_CONTEXT,
         new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE}, 0);
     check(es3 != EGL14.EGL_NO_CONTEXT && EGL14.eglMakeCurrent(display, surface, surface, es3), "ES 3 context");
+    String extensions = GLES20.glGetString(GLES20.GL_EXTENSIONS);
+    int[] counts = {-1, -1, -1};
+    GLES30.glGetIntegerv(GLES30.GL_NUM_EXTENSIONS, counts, 1);
+    check(counts[0] == -1 && counts[2] == -1, "extension count offset");
+    check(matchesExtensions(extensions, counts[1], i -> GLES30.glGetStringi(GLES30.GL_EXTENSIONS, i)),
+        "guest extension count and order");
+    check(GLES30.glGetError() == 0, "extension enumeration");
+    for (int i : new int[]{-1, counts[1]})
+      check(GLES30.glGetStringi(GLES30.GL_EXTENSIONS, i) == null && GLES30.glGetError() == 0x0501
+          && GLES30.glGetError() == 0, "invalid extension index");
     java.nio.IntBuffer arrays = java.nio.IntBuffer.allocate(1);
     android.opengl.GLES30.glGenVertexArrays(1, arrays);
     android.opengl.GLES30.glBindVertexArray(arrays.get(0));

@@ -249,7 +249,12 @@ void JNICALL gl_integers(JNIEnv* env, jclass, jint op, jint a, jint b, jintArray
   GLint values[64]{};
   env->GetIntArrayRegion(params, offset, count, values);
   switch (op) {
-    case 0: GL(PFNGLGETINTEGERVPROC, glGetIntegerv)(a, values); break;
+    case 0:
+      // The guest extension list is filtered and can include emulated formats.
+      // Keep the count consistent with both Java and native glGetStringi.
+      if (a == GL_NUM_EXTENSIONS) values[0] = gfx::gles_host_extension_count();
+      else GL(PFNGLGETINTEGERVPROC, glGetIntegerv)(a, values);
+      break;
     case 1: GL(PFNGLGETSHADERIVPROC, glGetShaderiv)(a, b, values); break;
     case 2: GL(PFNGLGETPROGRAMIVPROC, glGetProgramiv)(a, b, values); break;
     case 3: GL(PFNGLGETTEXPARAMETERIVPROC, glGetTexParameteriv)(a, b, values); break;
@@ -401,6 +406,12 @@ jstring JNICALL get_string(JNIEnv* env, jclass, jint name) {
     return value ? env->NewStringUTF(reinterpret_cast<const char*>(value)) : nullptr;
   });
 }
+jstring JNICALL get_string_i(JNIEnv* env, jclass, jint name, jint index) {
+  return guarded(env, [&]() -> jstring {
+    const auto* value = gfx::gles_host_string_i(name, static_cast<GLuint>(index));
+    return value ? env->NewStringUTF(reinterpret_cast<const char*>(value)) : nullptr;
+  });
+}
 void register_natives(JNIEnv* env) {
   auto cls = env->FindClass("android/opengl/EGL14");
   if (!cls) return;
@@ -493,7 +504,8 @@ void register_natives(JNIEnv* env) {
   if (env->ExceptionCheck()) return;
   cls = env->FindClass("android/opengl/GLES30");
   if (!cls) return;
-  const JNINativeMethod gl30[]{FORWARD(glBindVertexArray, "(I)V", PFNGLBINDVERTEXARRAYPROC, void, jint),
+  const JNINativeMethod gl30[]{METHOD("glGetStringi", "(II)Ljava/lang/String;", get_string_i),
+                              FORWARD(glBindVertexArray, "(I)V", PFNGLBINDVERTEXARRAYPROC, void, jint),
                               FORWARD(glReadBuffer, "(I)V", PFNGLREADBUFFERPROC, void, jint)};
   env->RegisterNatives(cls, gl30, std::size(gl30));
   env->DeleteLocalRef(cls);

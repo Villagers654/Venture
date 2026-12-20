@@ -545,6 +545,14 @@ void get_program_binary(GLuint program, GLsizei size, GLsizei* length, GLenum* f
 const GLubyte* gles_host_string(GLenum name) {
   return get_string(name);
 }
+const GLubyte* gles_host_string_i(GLenum name, GLuint index) {
+  return get_string_i(name, index);
+}
+GLint gles_host_extension_count() {
+  GLint count = 0;
+  get_integer(GL_NUM_EXTENSIONS, &count);
+  return count;
+}
 GLenum gles_host_error() { return get_error(); }
 void gles_context_created(EGLContext context, EGLContext share, bool no_error) {
   std::lock_guard lock(context_lock);
