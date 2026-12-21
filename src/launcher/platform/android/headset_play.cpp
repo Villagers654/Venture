@@ -72,9 +72,10 @@ jstring java_path(JNIEnv* env, const fs::path& path) { return jni::java_string(e
 jstring text(JNIEnv* env, std::string_view value) { return jni::java_string(env, value); }
 
 // The OpenXR runtime's version and extensions, through the app's own copy of
-// the Khronos loader (lib/arm64-v8a/libopenxr_loader.so).
+// the Khronos loader, mapped directly from the uncompressed game asset.
 void probe_xr(nh::HostProfile& host, std::string& runtime) {
-  void* loader = dlopen("libopenxr_loader.so", RTLD_NOW | RTLD_LOCAL);
+  const auto path = paths::utf8(jni::app().apk) + "!/assets/game/lib/arm64-v8a/libopenxr_loader.so";
+  void* loader = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!loader) {
     log::warn("headset", "the Khronos loader did not load: {}", dlerror());
     return;

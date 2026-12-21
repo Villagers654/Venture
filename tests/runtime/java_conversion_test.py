@@ -342,6 +342,7 @@ public class Holder {
             with zipfile.ZipFile(apk, "w") as archive:
                 archive.write(dex, "classes.dex")
             _, report = convert(apk, "com.venture.missing", root / "cache")
+            self.assertNotIn("blocking_failure", report)
             self.assertFalse(report["ready"])
             self.assertTrue(report["translation_complete"])
             _, cached = convert(apk, "com.venture.missing", root / "cache")
@@ -375,6 +376,15 @@ public class Holder {
             self.assertFalse(invalid["ready"])
             self.assertFalse(invalid["translation_complete"])
             self.assertTrue(any(f.get("kind") == "java.lang.IncompatibleClassChangeError" for f in invalid["failures"]))
+            self.assertEqual(invalid["blocking_failure"]["kind"], "java.lang.IncompatibleClassChangeError")
+            # Even a cache hit must include the error in the runtime result file.
+            result_file = root / "result.json"
+            args = [str(apk), "--package", "com.venture.missing", "--cache", str(root / "cache"),
+                    "--framework", str(framework), "--result-file", str(result_file)]
+            run = subprocess.run(driver_command(build_tools(), args), env=java_environment(), capture_output=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertEqual(json.loads(result_file.read_text(encoding="utf-8"))["blocking_failure"],
+                             invalid["blocking_failure"])
             # The runtime's per-package cache keeps only the generation in use:
             # each Venture update would otherwise leave another copy behind.
             runtime_cache = root / "runtime" / "com.venture.missing" / "7" / "java"

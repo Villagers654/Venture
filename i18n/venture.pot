@@ -3560,6 +3560,40 @@ msgstr ""
 msgid "Stylus force"
 msgstr ""
 
+#. Buttons on this controller push the opposite controller's stick.
+#: src/launcher/ui/views.cpp:7055
+msgid "Right stick up"
+msgstr ""
+
+#. Buttons on this controller push the opposite controller's stick.
+#: src/launcher/ui/views.cpp:7055
+msgid "Left stick up"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:7056
+msgid "Right stick down"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:7056
+msgid "Left stick down"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:7057
+msgid "Right stick left"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:7057
+msgid "Left stick left"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:7058
+msgid "Right stick right"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:7058
+msgid "Left stick right"
+msgstr ""
+
 #: src/launcher/ui/views.cpp:7148
 #: src/launcher/ui/views.cpp:7153
 msgid "Custom controls for this game"
@@ -3713,6 +3747,11 @@ msgstr ""
 #. Controls page, a section of the Add input menu: rows for the thumbstick. Shown in capitals.
 #: src/launcher/ui/views.cpp:7792
 msgid "STICK"
+msgstr ""
+
+#. Buttons on this controller that move the opposite stick.
+#: src/launcher/ui/views.cpp:7803
+msgid "OTHER STICK"
 msgstr ""
 
 #. Controls page, a section of the Add input menu: rows that touch a button or the trigger. Shown in capitals.

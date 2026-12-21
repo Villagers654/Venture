@@ -20,14 +20,16 @@ namespace venture::controls {
 // rows from Stick touch on are extras that take buttons and are empty by default:
 // Stick touch, X/A touch, Y/B touch and Trigger touch add buttons that touch that
 // input beside its own sensor, and Stick up, down, left and right push the stick
-// all the way that way while one of their buttons is held (push_stick). The last
+// all the way that way while one of their buttons is held (push_stick). The next
 // seven are the Touch Pro and Touch Plus sensors an OpenXR game may read (VrApi
 // has no place for them): a host with them gives the game its own, and these rows
 // add inputs beside them (a button gives a full value, an analog input its value).
 enum class Quest : int {
   primary, secondary, menu, stick, stick_click, trigger, grip, thumbrest,
   stick_touch, stick_up, stick_down, stick_left, stick_right, primary_touch, secondary_touch, trigger_touch,
-  thumb_proximity, trigger_proximity, trigger_curl, trigger_slide, trigger_force, thumbrest_force, stylus_force, count
+  thumb_proximity, trigger_proximity, trigger_curl, trigger_slide, trigger_force, thumbrest_force, stylus_force,
+  // Indexed by the physical hand so button selection and conflicts stay local.
+  other_stick_up, other_stick_down, other_stick_left, other_stick_right, count
 };
 inline constexpr int kQuestCount = int(Quest::count);
 // A row that pushes the stick one way.
@@ -35,7 +37,7 @@ inline constexpr bool is_direction(Quest q) { return q >= Quest::stick_up && q <
 // An extra row: empty by default, its inputs added beside the Touch input's own.
 inline constexpr bool is_extra(Quest q) { return q >= Quest::stick_touch; }
 // A Touch Pro or Touch Plus sensor's row.
-inline constexpr bool is_pro_plus(Quest q) { return q >= Quest::thumb_proximity; }
+inline constexpr bool is_pro_plus(Quest q) { return q >= Quest::thumb_proximity && q <= Quest::stylus_force; }
 // The extra row whose buttons also touch a Touch input (stick, X/A, Y/B, trigger), or Quest::count.
 inline constexpr Quest touch_row(Quest q) {
   return q == Quest::stick ? Quest::stick_touch
@@ -99,6 +101,11 @@ inline constexpr std::array<QuestInput, kQuestCount> kQuestInputs{{
     {Quest::trigger_force, "Trigger force", "Trigger force", "/input/trigger/force", "/input/trigger/force"},
     {Quest::thumbrest_force, "Thumbrest force", "Thumbrest force", "/input/thumbrest/force", "/input/thumbrest/force"},
     {Quest::stylus_force, "Stylus force", "Stylus force", "/input/stylus_fb/force", "/input/stylus_fb/force"},
+    // Internal paths for buttons driving the opposite stick. Only their resolved host paths reach OpenXR.
+    {Quest::other_stick_up, "Right stick up", "Left stick up", "/input/other_stick/dpad_up", "/input/other_stick/dpad_up"},
+    {Quest::other_stick_down, "Right stick down", "Left stick down", "/input/other_stick/dpad_down", "/input/other_stick/dpad_down"},
+    {Quest::other_stick_left, "Right stick left", "Left stick left", "/input/other_stick/dpad_left", "/input/other_stick/dpad_left"},
+    {Quest::other_stick_right, "Right stick right", "Left stick right", "/input/other_stick/dpad_right", "/input/other_stick/dpad_right"},
 }};
 
 // Where the game sees a controller in the hand: a shift in millimetres and a turn
@@ -642,7 +649,8 @@ std::vector<Conflict> conflicts(const Resolved& resolved, MenuMode mode);
 // Row keys: primary, secondary, stick, stickClick, trigger, grip, thumbrest,
 // stickTouch, stickUp, stickDown, stickLeft, stickRight, primaryTouch, secondaryTouch,
 // triggerTouch, thumbProximity, triggerProximity, triggerCurl, triggerSlide,
-// triggerForce, thumbrestForce, stylusForce.
+// triggerForce, thumbrestForce, stylusForce, otherStickUp, otherStickDown,
+// otherStickLeft, otherStickRight (the other stick is opposite the source hand).
 std::string encode(const Config& config);
 // Malformed text or entries are ignored, never fatal.
 Config decode(std::string_view text);

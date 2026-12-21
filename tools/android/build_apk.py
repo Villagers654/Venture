@@ -4,7 +4,7 @@ command-line build tools only (no Gradle, no Android Studio).
 
   build_apk.py --build-tools DIR --android-jar FILE --java-home DIR
                --manifest FILE --res DIR --java DIR [--java DIR ...]
-               --lib FILE [--lib FILE ...] [--asset DEST=FILE ...]
+               --lib FILE [--lib FILE ...] [--asset DEST=FILE ...] [--stored-asset DEST=FILE ...]
                --min-sdk N --target-sdk N --version NAME --out FILE.apk
                [--keystore FILE] [--work DIR]
 
@@ -113,6 +113,8 @@ def main() -> None:
     parser.add_argument("--abi", default="arm64-v8a", help="the ABI folder --lib libraries go in")
     parser.add_argument("--strip", type=Path, help="llvm-strip: libraries and the layer go in without debug info")
     parser.add_argument("--asset", action="append", default=[], help="DEST=FILE, DEST relative to assets/")
+    parser.add_argument("--stored-asset", action="append", default=[],
+                        help="DEST=FILE, stored uncompressed under assets/ for direct loading")
     parser.add_argument("--asset-dex", action="append", default=[],
                         help="DEST=SOURCE[,SOURCE...]: Java sources (folders or files) dexed into assets/DEST")
     parser.add_argument("--asset-dex-sourcepath", action="append", default=[], type=Path,
@@ -224,6 +226,10 @@ def main() -> None:
             apk.write(dex, dex.name, compress_type=zipfile.ZIP_DEFLATED)
         for lib in libs:
             apk.write(lib, f"lib/{args.abi}/{lib.name}", compress_type=zipfile.ZIP_STORED)
+        for spec in args.stored_asset:
+            dest, _, source = spec.partition("=")
+            asset = stripped(Path(source), work / "stored" / dest)
+            apk.write(asset, f"assets/{dest}", compress_type=zipfile.ZIP_STORED)
     aligned = work / "aligned.apk"
     run([exe(tools, "zipalign"), "-f", "-P", "16", "4", unaligned, aligned])
 

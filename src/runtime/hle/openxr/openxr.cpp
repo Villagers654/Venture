@@ -107,6 +107,10 @@ class PresentationLayers {
           flip_ = true;
         continue;
       }
+      // Non-identity transforms were drawn locally. An identity node must
+      // not cost a copy of the eyes or reach a host lacking the extension.
+      if (p->type == XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR &&
+          !host_xr().enabled_extensions.contains("XR_KHR_composition_layer_color_scale_bias")) continue;
       // Depth in a chain the host has no format for stays the guest's.
       if (guest_only_depth(p)) continue;
       const StructureInfo* metadata = nullptr;
@@ -1723,6 +1727,12 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   std::deque<std::vector<std::byte>> separated_quads;
   UnderlayAlpha underlay{.opacity = passthrough.underlay_opacity, .key = passthrough.key};
   bool underlay_pending = passthrough.underlay_opacity < 1 || passthrough.key;
+  // SteamVR's OpenVR compositor treats quads as overlays on a scene and
+  // can ignore colour scale on a projection even when the extension is
+  // exposed. Bake transforms into the pixels once on that path.
+  const bool steamvr = host_xr().runtime_name.starts_with("SteamVR");
+  const bool local_color = steamvr ||
+      !host_xr().enabled_extensions.contains("XR_KHR_composition_layer_color_scale_bias");
   // Takes one host layer: copies its chain, validates it and maps its swapchains.
   auto append = [&](const XrCompositionLayerBaseHeader* layer, bool converted) -> XrResult {
     const bool passthrough_layer = layer && layer->type == XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB;
@@ -1784,6 +1794,22 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
         eye.height = std::max(eye.height, std::uint32_t(rect.extent.height));
       }
     }
+    // InputChain has removed disabled nodes and checked for cycles. Only
+    // pay for local composition during an actual fade or colour adjustment.
+    if (layer->next && local_color && !underlay_pending && !passthrough.force_opaque) {
+      for (auto* n = static_cast<const XrBaseInStructure*>(layer->next); n; n = n->next) {
+        if (n->type != XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR) continue;
+        const auto& color = *reinterpret_cast<const XrCompositionLayerColorScaleBiasKHR*>(n);
+        const auto& s = color.colorScale;
+        const auto& b = color.colorBias;
+        if (s.r == 1 && s.g == 1 && s.b == 1 && s.a == 1 &&
+            b.r == 0 && b.g == 0 && b.b == 0 && b.a == 0) break;
+        if (!SphereLayers::drawable(layer)) break;
+        if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION)
+          return drawn_spheres.add_projection(*reinterpret_cast<const XrCompositionLayerProjection*>(layer), layers);
+        return drawn_spheres.add(layer, layers);
+      }
+    }
     const auto* mapped = static_cast<const XrCompositionLayerBaseHeader*>(rects.layer(layer));
     if (std::exchange(underlay_pending, false) && (mapped->layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT)) {
       // The first layer over the world: its host copy carries the opacity in its
@@ -1833,6 +1859,9 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   // are drawn with that projection into one projection layer. Not with a
   // color key or reconstruction opacity, which the host copy of the lowest
   // layer carries.
+  // Loading screens can consist solely of panels and backdrops. Give
+  // SteamVR a scene for such frames, preserving their submission order.
+  std::uint32_t drawable_end = i;
   std::uint32_t underlay_top = info->layerCount;
   if (!underlay_pending)
     for (std::uint32_t j = i; j < info->layerCount; ++j) {
@@ -1845,7 +1874,11 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
       }
       // Drawn here, so only the guest's enabled extensions count (the host's need not).
       if (XR_FAILED(validate_chain(layer->next, false, layer->type, true))) break;
+      drawable_end = j + 1;
     }
+  if (steamvr && !passthrough.first_layer && !passthrough.force_opaque && drawable_end == info->layerCount)
+    for (; i < drawable_end; ++i)
+      if (auto result = drawn_spheres.add(info->layers[i], layers); XR_FAILED(result)) return result;
   for (; i <= underlay_top && underlay_top < info->layerCount; ++i) {
     const auto* layer = info->layers[i];
     const auto result = i < underlay_top ? drawn_spheres.add(layer, layers)
@@ -1897,6 +1930,7 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
         // Cylinders (SteamVR has none), cubes and equirects the host cannot
         // take are drawn into a projection layer at their true geometry.
         if (!converted && sphere_layer_type(layer->type)) {
+          if (auto result = validate_chain(layer->next, false, layer->type, true); XR_FAILED(result)) return result;
           if (auto result = drawn_spheres.add(layer, layers); XR_FAILED(result)) return result;
           continue;
         }
@@ -1922,7 +1956,9 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
     // (CitraVR sets it on every layer) and upside down without it.
     r.flip_rows = (rects.flipped.contains(chain) != bool(r.android_surface)) && r.info.sampleCount == 1;
   }
-  foveate_eye_views(layers, info->displayTime);
+  // Foveation describes what the game rendered. A host crop changes the
+  // rect and a locally composited projection is still a viewless placeholder.
+  foveate_eye_views({info->layers, info->layerCount}, info->displayTime);
   if (venture::environment::getenv("VENTURE_XR_SWAPCHAIN_STATS")) {
     const auto ever = std::count_if(state().swapchains.begin(), state().swapchains.end(),
         [](const auto& entry) { return entry.second.ever_submitted; });

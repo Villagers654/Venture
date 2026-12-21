@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 namespace venture::hle::vrapi {
 namespace {
@@ -128,6 +129,14 @@ XrResult initialize_input() {
        "/input/thumbstick/dpad_left"},
       {&input.stick_right, "stick_right", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_right",
        "/input/thumbstick/dpad_right"},
+      {&input.other_stick_up, "other_stick_up", XR_ACTION_TYPE_BOOLEAN_INPUT,
+       "/input/other_stick/dpad_up", "/input/other_stick/dpad_up"},
+      {&input.other_stick_down, "other_stick_down", XR_ACTION_TYPE_BOOLEAN_INPUT,
+       "/input/other_stick/dpad_down", "/input/other_stick/dpad_down"},
+      {&input.other_stick_left, "other_stick_left", XR_ACTION_TYPE_BOOLEAN_INPUT,
+       "/input/other_stick/dpad_left", "/input/other_stick/dpad_left"},
+      {&input.other_stick_right, "other_stick_right", XR_ACTION_TYPE_BOOLEAN_INPUT,
+       "/input/other_stick/dpad_right", "/input/other_stick/dpad_right"},
       // Bound below, only where the player's controls use pad halves the host cannot bind.
       {&input.pad, "trackpad", XR_ACTION_TYPE_VECTOR2F_INPUT, nullptr, nullptr},
       {&input.pad_press, "trackpad_press", XR_ACTION_TYPE_BOOLEAN_INPUT, nullptr, nullptr},
@@ -496,13 +505,16 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
       return success;
     }
     // Pad halves the host cannot bind, split here from the pad and its press.
-    std::array<bool, controls::kQuestCount> half{};
-    if (i.pad) {
-      XrActionStateGetInfo pi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, i.pad, i.hands[hand]};
+    auto halves = [&](int source) {
+      std::array<bool, controls::kQuestCount> half{};
+      if (!i.pad || venture::xr::host_dpad()) return half;
+      XrActionStateGetInfo pi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, i.pad, i.hands[source]};
       XrActionStateVector2f at{XR_TYPE_ACTION_STATE_VECTOR2F};
       if (XR_SUCCEEDED(::xrGetActionStateVector2f(session().handle, &pi, &at)) && at.isActive)
-        half = venture::xr::split_pad(i.profile_names[hand], hand, at.currentState, button(i.pad_press, hand));
-    }
+        half = venture::xr::split_pad(i.profile_names[source], source, at.currentState, button(i.pad_press, source));
+      return half;
+    };
+    const auto half = halves(hand);
     using controls::Quest;
     auto pad = [&](Quest q) { return half[std::size_t(q)]; };
     // The player's tuning and toggles for this hand's controller.
@@ -554,10 +566,19 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
       }
     }
     // The direction rows' buttons push the stick all the way; the thumb is on it.
-    const bool up = button(i.stick_up, hand) || pad(Quest::stick_up),
-               down = button(i.stick_down, hand) || pad(Quest::stick_down),
-               left = button(i.stick_left, hand) || pad(Quest::stick_left),
-               right = button(i.stick_right, hand) || pad(Quest::stick_right);
+    const auto source = 1 - hand;
+    const auto other_controls = venture::xr::resolved_controls(i.profile_names[source]);
+    std::optional<std::array<bool, controls::kQuestCount>> other_half;
+    auto other = [&](XrAction action, Quest q) {
+      if (!other_controls || other_controls->rows[source][std::size_t(q)].empty()) return false;
+      if (button(action, source)) return true;
+      if (!other_half) other_half = halves(source);
+      return (*other_half)[std::size_t(q)];
+    };
+    const bool up = button(i.stick_up, hand) || pad(Quest::stick_up) || other(i.other_stick_up, Quest::other_stick_up);
+    const bool down = button(i.stick_down, hand) || pad(Quest::stick_down) || other(i.other_stick_down, Quest::other_stick_down);
+    const bool left = button(i.stick_left, hand) || pad(Quest::stick_left) || other(i.other_stick_left, Quest::other_stick_left);
+    const bool right = button(i.stick_right, hand) || pad(Quest::stick_right) || other(i.other_stick_right, Quest::other_stick_right);
     if (up || down || left || right) {
       const auto raw = controls::push_stick(remote->raw_joystick.x, remote->raw_joystick.y, up, down, left, right);
       const auto shaped = controls::push_stick(remote->joystick.x, remote->joystick.y, up, down, left, right);

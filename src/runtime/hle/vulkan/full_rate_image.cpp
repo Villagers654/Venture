@@ -58,12 +58,11 @@ struct FullRateImage::Impl {
           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT};
       VkPhysicalDeviceProperties2 host{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &density};
       properties(physical, &host);
-      // A map Venture fills with its pattern has the finest texels the GPU
-      // takes (a power of two, as the GPU derives its texel size from the map
-      // and framebuffer sizes), so its regions follow the pattern closely;
-      // otherwise the coarsest: the smallest map.
-      const bool filled = filled_density;
-      const auto texel = filled ? density.minFragmentDensityTexelSize : density.maxFragmentDensityTexelSize;
+      // Match the injected grid. A 16x16 minimum would otherwise mean
+      // filling and uploading four times as many texels as a 32x32 grid
+      // on each gaze change. Static maps stay at the coarsest size.
+      const auto texel = filled_density ? gfx::foveation::density_texel_size(density)
+                                        : density.maxFragmentDensityTexelSize;
       const auto x = std::bit_ceil(std::max(1u, texel.width));
       const auto y = std::bit_ceil(std::max(1u, texel.height));
       width = eye_width / x + (eye_width % x != 0);

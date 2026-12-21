@@ -143,7 +143,9 @@ add_custom_command(OUTPUT ${venture_apk}
     ${venture_a32_assets}
     --strip ${CMAKE_STRIP}
     --lib $<TARGET_FILE:venture>
-    --lib $<TARGET_FILE:venture_openxr_loader>
+    # Keep the 2D launcher free of VR entry libraries (#264). The headset
+    # check loads the same page-aligned asset that ARM64 games receive.
+    --stored-asset game/lib/arm64-v8a/libopenxr_loader.so=$<TARGET_FILE:venture_openxr_loader>
     --asset quest_layer/$<TARGET_FILE_NAME:venture_quest_layer>=$<TARGET_FILE:venture_quest_layer>
     --asset quest_layer/venture_quest_layer.json=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/venture_quest_layer.json
     --min-sdk ${VENTURE_ANDROID_API}

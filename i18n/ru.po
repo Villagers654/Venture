@@ -3651,6 +3651,38 @@ msgstr "Сила нажатия на упор для пальца"
 msgid "Stylus force"
 msgstr "Сила нажатия стилуса"
 
+#: src/launcher/ui/views.cpp:7055
+msgid "Right stick up"
+msgstr "Правый стик вверх"
+
+#: src/launcher/ui/views.cpp:7055
+msgid "Left stick up"
+msgstr "Левый стик вверх"
+
+#: src/launcher/ui/views.cpp:7056
+msgid "Right stick down"
+msgstr "Правый стик вниз"
+
+#: src/launcher/ui/views.cpp:7056
+msgid "Left stick down"
+msgstr "Левый стик вниз"
+
+#: src/launcher/ui/views.cpp:7057
+msgid "Right stick left"
+msgstr "Правый стик влево"
+
+#: src/launcher/ui/views.cpp:7057
+msgid "Left stick left"
+msgstr "Левый стик влево"
+
+#: src/launcher/ui/views.cpp:7058
+msgid "Right stick right"
+msgstr "Правый стик вправо"
+
+#: src/launcher/ui/views.cpp:7058
+msgid "Left stick right"
+msgstr "Левый стик вправо"
+
 #: src/launcher/ui/views.cpp:7148
 #: src/launcher/ui/views.cpp:7153
 msgid "Custom controls for this game"
@@ -3805,6 +3837,10 @@ msgstr "Добавить ввод"
 #: src/launcher/ui/views.cpp:7792
 msgid "STICK"
 msgstr "СТИК"
+
+#: src/launcher/ui/views.cpp:7803
+msgid "OTHER STICK"
+msgstr "ДРУГОЙ СТИК"
 
 #. Controls page, a section of the Add input menu: rows that touch a button or the trigger. Shown in capitals.
 #: src/launcher/ui/views.cpp:7794

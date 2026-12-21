@@ -165,6 +165,20 @@ bool color_format(VkFormat format) {
   }
 }
 }  // namespace
+static void apply_layer_options(SphereLayers::Sphere& s, const void* nodes) {
+  // Color scale and bias apply to the texels before blending.
+  for (auto* next = static_cast<const XrBaseInStructure*>(nodes); next; next = next->next)
+    if (next->type == XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR &&
+        enabled("XR_KHR_composition_layer_color_scale_bias")) {
+      const auto& color = *reinterpret_cast<const XrCompositionLayerColorScaleBiasKHR*>(next);
+      s.color_scale = color.colorScale, s.color_bias = color.colorBias;
+    } else if (next->type == XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB &&
+               enabled("XR_FB_composition_layer_image_layout")) {
+      s.flip = reinterpret_cast<const XrCompositionLayerImageLayoutFB*>(next)->flags &
+               XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
+    }
+}
+
 bool sphere_layer_type(XrStructureType type) {
   return type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR || type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR ||
          type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR || type == XR_TYPE_COMPOSITION_LAYER_CUBE_KHR;
@@ -204,17 +218,7 @@ XrResult SphereLayers::add(const XrCompositionLayerBaseHeader* layer,
     s.flags = e.layerFlags, s.space = e.space, s.eye = e.eyeVisibility, s.pose = {e.orientation, {0, 0, 0}};
     s.sub.swapchain = e.swapchain, s.sub.imageArrayIndex = e.imageArrayIndex;
   }
-  // Color scale and bias apply to the texels before blending.
-  for (auto* next = static_cast<const XrBaseInStructure*>(layer->next); next; next = next->next)
-    if (next->type == XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR &&
-        enabled("XR_KHR_composition_layer_color_scale_bias")) {
-      const auto& color = *reinterpret_cast<const XrCompositionLayerColorScaleBiasKHR*>(next);
-      s.color_scale = color.colorScale, s.color_bias = color.colorBias;
-    } else if (next->type == XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB &&
-               enabled("XR_FB_composition_layer_image_layout")) {
-      s.flip = reinterpret_cast<const XrCompositionLayerImageLayoutFB*>(next)->flags &
-               XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
-    }
+  apply_layer_options(s, layer->next);
   if (!valid_handle(s.sub.swapchain, "XrSwapchain")) return XR_ERROR_VALIDATION_FAILURE;
   const auto& chain = state().swapchains.at(s.sub.swapchain);
   // An Android Surface chain's buffers are sampled bottom row first, as on a
@@ -233,7 +237,7 @@ XrResult SphereLayers::add(const XrCompositionLayerBaseHeader* layer,
   }
   static std::set<XrStructureType> reported;
   if (layer->type != XR_TYPE_COMPOSITION_LAYER_QUAD && reported.insert(layer->type).second)
-    log::info("xr", "Host lacks {}; drawing layer type {} into a projection layer",
+    log::info("xr", "Drawing {} layer type {} into a projection layer",
               layer->type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR    ? "XR_KHR_composition_layer_equirect"
               : layer->type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR ? "XR_KHR_composition_layer_equirect2"
               : layer->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR  ? "XR_KHR_composition_layer_cylinder"
@@ -279,19 +283,15 @@ XrResult SphereLayers::add_projection(const XrCompositionLayerProjection& projec
                                       std::vector<const XrCompositionLayerBaseHeader*>& layers) {
   if (!drawable(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection)))
     return XR_ERROR_VALIDATION_FAILURE;
-  bool vflip = false;
-  if (enabled("XR_FB_composition_layer_image_layout"))
-    for (auto* next = static_cast<const XrBaseInStructure*>(projection.next); next; next = next->next)
-      if (next->type == XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB)
-        vflip = reinterpret_cast<const XrCompositionLayerImageLayoutFB*>(next)->flags &
-                XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
+  Sphere options{};
+  apply_layer_options(options, projection.next);
   for (std::uint32_t i = 0; i < 2; ++i) {
     const auto& view = projection.views[i];
     const auto& chain = state().swapchains.at(view.subImage.swapchain);
     if (view.subImage.imageArrayIndex >= chain.info.arraySize * chain.info.faceCount)
       return XR_ERROR_VALIDATION_FAILURE;
   }
-  if (runs_.empty() || layers.empty() ||
+  if (runs_.empty() || runs_.back().topped || layers.empty() ||
       layers.back() != reinterpret_cast<const XrCompositionLayerBaseHeader*>(&runs_.back().projection)) {
     auto& run = runs_.emplace_back();
     layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&run.projection));
@@ -301,7 +301,7 @@ XrResult SphereLayers::add_projection(const XrCompositionLayerProjection& projec
   run.top_space = projection.space;
   for (std::uint32_t i = 0; i < 2; ++i) {
     const auto& view = projection.views[i];
-    Sphere s{};
+    Sphere s = options;
     s.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
     s.flags = projection.layerFlags;
     s.space = projection.space;
@@ -309,12 +309,11 @@ XrResult SphereLayers::add_projection(const XrCompositionLayerProjection& projec
     s.sub = view.subImage;
     s.pose = view.pose;
     s.fov = view.fov;
-    s.flip = vflip;
     run.spheres.push_back(s);
     run.top_views[i] = {XR_TYPE_VIEW, nullptr, view.pose, view.fov};
   }
   static bool reported = false;
-  if (!std::exchange(reported, true))
+  if (run.spheres.size() > 2 && !std::exchange(reported, true))
     log::info("xr", "Layers under a projection layer that blends by source alpha (underlays): drawing them and "
               "the projection into one projection layer");
   return XR_SUCCESS;

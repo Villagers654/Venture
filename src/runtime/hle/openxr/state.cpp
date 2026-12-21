@@ -153,9 +153,10 @@ bool extends_structure(const StructureInfo &child, XrStructureType parent) {
     }
   return false;
 }
-// Extensions whose structures Venture applies itself and never forwards.
+// Extensions whose structures Venture can apply without host support.
 static bool applied_locally(std::string_view extension) {
   return extension == "XR_FB_composition_layer_image_layout" ||
+         extension == "XR_KHR_composition_layer_color_scale_bias" ||
          (extension == "XR_FB_passthrough" && local_passthrough());
 }
 XrResult validate_chain(const void *next, bool host_only, XrStructureType parent,
@@ -268,6 +269,11 @@ std::map<std::string, std::uint32_t> capabilities() {
   for (const auto &extension : quest_xr::kExtensions)
     if (extension.isa == quest_xr::Isa::any || a64)
       result.emplace(extension.name, extension.version);
+  // The desktop compositor can sample all six faces and apply per-layer
+  // colour transforms even when the host runtime cannot. Native Android
+  // runtimes do their own composition, so keep these out of the shim list.
+  result["XR_KHR_composition_layer_cube"] = XR_KHR_composition_layer_cube_SPEC_VERSION;
+  result["XR_KHR_composition_layer_color_scale_bias"] = XR_KHR_composition_layer_color_scale_bias_SPEC_VERSION;
   if (xr_images())
     result["XR_KHR_opengl_es_enable"] = 10;
   if (process_config().isa() == GuestIsa::a64 && java::host_vm() && android::surface_bridge().to_surface) {

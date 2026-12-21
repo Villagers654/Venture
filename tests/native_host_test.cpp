@@ -1176,9 +1176,11 @@ TEST_CASE("a game is adapted from the assets the Venture APK carries") {
     std::ifstream in(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in), {});
   };
+  plan.replace.push_back({"libopenxr_loader.so", nh::Supply::openxr_loader});
+  const auto edit64 = android::adapt_game(game, plan, venture_apk, work);
+  CHECK(contents(edit64.files.at("lib/arm64-v8a/libopenxr_loader.so")) == "khronos loader");
   auto arm32 = plan;
   arm32.abi = "armeabi-v7a";
-  arm32.replace.push_back({"libopenxr_loader.so", nh::Supply::openxr_loader});
   const auto edit32 = android::adapt_game(game, arm32, venture_apk, work);
   REQUIRE(edit32.files.contains("lib/armeabi-v7a/libvrapi.so"));
   CHECK(edit32.bytes.at("lib/armeabi-v7a/libunity.so") == bytes_of(provider + suffix));

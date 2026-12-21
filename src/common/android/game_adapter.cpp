@@ -71,12 +71,9 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
   };
   const std::string assets(kGameAssets), lib = "lib/" + plan.abi + "/", ours = assets + "lib/" + plan.abi + "/";
   const auto loader = std::string(native_host::kPlatformLoader);
-  // Where the APK keeps each library for this ABI: the 64-bit OpenXR loader
-  // and Quest layer are the app's own, the 32-bit ones sit with the other
-  // 32-bit game libraries.
+  // The 64-bit platform alias and Quest layer live outside the per-ABI game assets.
   const bool a64 = plan.abi == kArm64;
   const std::string alias_asset = a64 ? assets + "platform_alias.so" : ours + "platform_alias.so",
-                    openxr_loader = a64 ? "lib/arm64-v8a/libopenxr_loader.so" : ours + "libopenxr_loader.so",
                     quest_layer = a64 ? "assets/quest_layer/libventure_quest_layer.so" : ours + "libventure_quest_layer.so";
 
   ApkEdit edit;
@@ -93,8 +90,7 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
         edit.files[lib + r.library] = file(ours + "libvrapi.so");
         if (!a64) edit.files[lib + "libventure_legacy_abi.so"] = file(ours + "libventure_legacy_abi.so");
         break;
-      // The app's own copy, which its headset check loads too.
-      case native_host::Supply::openxr_loader: edit.files[lib + r.library] = file(openxr_loader); break;
+      case native_host::Supply::openxr_loader: edit.files[lib + r.library] = file(ours + "libopenxr_loader.so"); break;
       // Meta's loader becomes Venture's; any other platform library becomes an
       // alias of it, so the game has one Platform instance.
       case native_host::Supply::platform:

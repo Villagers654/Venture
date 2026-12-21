@@ -53,6 +53,7 @@ struct Input {
   XrAction touch_trigger{}, touch_stick{}, touch_a{}, touch_b{}, touch_rest{};
   // The player's buttons for the stick's directions (controls::push_stick).
   XrAction stick_up{}, stick_down{}, stick_left{}, stick_right{};
+  XrAction other_stick_up{}, other_stick_down{}, other_stick_left{}, other_stick_right{};
   // Without XR_EXT_dpad_binding: the pad and its press, split into halves here.
   XrAction pad{}, pad_press{};
   // Each hand's host profile (its offset and halves), refreshed when the host

@@ -19,13 +19,14 @@ import zipfile
 from pathlib import Path
 
 PAGE = 16 * 1024
+XR_LOADER = "assets/game/lib/arm64-v8a/libopenxr_loader.so"
 REQUIRED = {
     "AndroidManifest.xml": None,
     "classes.dex": None,
     "resources.arsc": zipfile.ZIP_STORED,  # Android 11+ refuses a compressed table (targetSdk 30+)
     "lib/arm64-v8a/libventure.so": zipfile.ZIP_STORED,
     # The Khronos loader: the headset check uses it, and games whose loader Venture supplies get it.
-    "lib/arm64-v8a/libopenxr_loader.so": zipfile.ZIP_STORED,
+    XR_LOADER: zipfile.ZIP_STORED,
     "assets/quest_layer/libventure_quest_layer.so": None,
     "assets/quest_layer/venture_quest_layer.json": None,
     # What the app adds to the games it installs (Platform loader and its classes, VrApi).
@@ -89,6 +90,10 @@ def check(apk: Path) -> list[str]:
             elif stored is not None and info.compress_type != stored:
                 problems.append(f"{name} must be stored uncompressed")
         for name, info in entries.items():
+            if name.startswith("lib/") and name.endswith("/libopenxr_loader.so"):
+                problems.append(f"{name}: the 2D launcher must keep the OpenXR loader in assets")
+            if name == XR_LOADER and data_offset(apk, info) % PAGE:
+                problems.append(f"{name} is not aligned to 16 KiB")
             if name.startswith("lib/") and name.endswith(".so"):
                 if not name.startswith("lib/arm64-v8a/"):
                     problems.append(f"{name}: the APK carries arm64-v8a only")

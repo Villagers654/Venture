@@ -1923,12 +1923,35 @@ TEST_CASE("Stick buttons push a VrApi game's stick and touch it") {
   CHECK((game.read(script, 1).touches & 0x20u) == 0);
 }
 
+TEST_CASE("Buttons on either hand drive the opposite VrApi stick and release independently") {
+  venture::test::ScopedMenuMode automatic("");
+  constexpr const char* kTouch = "/interaction_profiles/oculus/touch_controller";
+  Config config;
+  config[kTouch].rows[1][int(Quest::stick_right)] = Inputs{"/input/b/click"};
+  config[kTouch].rows[0][int(Quest::other_stick_left)] = Inputs{"/input/y/click"};
+  config[kTouch].rows[1][int(Quest::other_stick_down)] = Inputs{"/input/a/click"};
+  ScopedControls controls(encode(config));
+  VrApiGame game(kTouch);
+  MockXrScript script{};
+  press(script.left, "/input/y/click");
+  CHECK(game.read(script, 1).joystick.x == -1);
+  CHECK(game.read(script, 0).joystick.x == 0);
+  press(script.right, "/input/b/click");
+  CHECK(game.read(script, 1).joystick.x == 0);
+  script.left = {};
+  CHECK(game.read(script, 1).joystick.x == 1);
+  CHECK(game.read(MockXrScript{}, 1).joystick.x == 0);
+  press(script.right, "/input/a/click");
+  CHECK(game.read(script, 0).joystick.y == -1);
+}
+
 TEST_CASE("Stick buttons push an OpenXR game's stick, its halves and its touch") {
   venture::test::ScopedMenuMode automatic("");
   constexpr const char* kIndex = "/interaction_profiles/valve/index_controller";
   Config config;
   config[kIndex].rows[1][int(Quest::stick_up)] = Inputs{"/input/b/click"};
   config[kIndex].rows[1][int(Quest::stick_right)] = Inputs{"/input/trackpad/dpad_right"};
+  config[kIndex].rows[0][int(Quest::other_stick_left)] = Inputs{"/input/a/click"};
   ScopedControls controls(encode(config));
   ventureMockXrSetProfile(kIndex);
   venture::test::XrImageFixture interop;
@@ -2016,6 +2039,18 @@ TEST_CASE("Stick buttons push an OpenXR game's stick, its halves and its touch")
   CHECK(stick().y == doctest::Approx(1));
   CHECK(pressed(north));  // the stick's upper half, from the pushed stick
   CHECK(pressed(touched));
+  press(script.left, "/input/a/click");
+  sync_with(script);
+  CHECK(stick().x == doctest::Approx(-std::sqrt(0.5f)));
+  CHECK(stick().y == doctest::Approx(std::sqrt(0.5f)));
+  script.right = {};
+  sync_with(script);
+  CHECK(stick().x == -1);
+  CHECK(stick().y == 0);
+  CHECK(pressed(touched));
+  sync_with(MockXrScript{});
+  CHECK(stick().x == 0);
+  CHECK_FALSE(pressed(touched));
   // A trackpad half as Stick right, with the real stick held down a little.
   script = {};
   press(script.right, "/input/trackpad/dpad_right");

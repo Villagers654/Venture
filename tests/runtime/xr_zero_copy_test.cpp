@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <thread>
 #include <doctest/doctest.h>
 #include "xr_zero_copy_setting.h"
@@ -34,13 +35,18 @@ struct ZeroCopyScene {
   VkCommandPool pool{};
   template <class T> T fn(const char* name) { return reinterpret_cast<T>(get(binding.instance, name)); }
   // `color_space`: the game enables XR_FB_color_space.
-  explicit ZeroCopyScene(bool color_space = false) {
+  explicit ZeroCopyScene(bool color_space = false, bool layer_extensions = false) {
     namespace g = venture::hle::openxr::guest;
-    const char* names[]{"XR_KHR_vulkan_enable2", "XR_FB_composition_layer_image_layout", "XR_FB_color_space"};
+    std::vector<const char*> names{"XR_KHR_vulkan_enable2", "XR_FB_composition_layer_image_layout"};
+    if (color_space) names.push_back("XR_FB_color_space");
+    if (layer_extensions) {
+      names.push_back("XR_KHR_composition_layer_color_scale_bias");
+      names.push_back("XR_KHR_composition_layer_cube");
+    }
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    ci.enabledExtensionCount = color_space ? 3 : 2;
-    ci.enabledExtensionNames = names;
+    ci.enabledExtensionCount = std::uint32_t(names.size());
+    ci.enabledExtensionNames = names.data();
     REQUIRE(g::xrCreateInstance(&ci, &instance) == XR_SUCCESS);
     auto& gpu = venture::gfx::gpu_device();
     binding = {XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR, nullptr, gpu.instance, gpu.physical_device, gpu.device,
@@ -77,7 +83,7 @@ struct ZeroCopyScene {
     return info;
   }
   // The game's rendering: slice l of `image` cleared to (seed, .25 + .5 l, .6, .8).
-  void render(VkImage image, float seed) {
+  void render(VkImage image, float seed, std::uint32_t layers = 2) {
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
                                    VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
     VkCommandBuffer command{};
@@ -89,13 +95,13 @@ struct ZeroCopyScene {
     barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2};
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
     barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     const auto transition = fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
     transition(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
                nullptr, 1, &barrier);
-    for (std::uint32_t layer = 0; layer < 2; ++layer) {
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
       const VkClearColorValue color{{seed, .25f + .5f * float(layer), .6f, .8f}};
       const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1};
       fn<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(command, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -123,7 +129,8 @@ struct ZeroCopyScene {
     REQUIRE(g::xrAcquireSwapchainImage(chain, nullptr, &index) == XR_SUCCESS);
     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
     REQUIRE(g::xrWaitSwapchainImage(chain, &wait) == XR_SUCCESS);
-    render(venture::hle::openxr::state().swapchains.at(chain).images.at(index).image, seed);
+    auto& record = venture::hle::openxr::state().swapchains.at(chain);
+    render(record.images.at(index).image, seed, record.info.arraySize * record.info.faceCount);
     REQUIRE(g::xrReleaseSwapchainImage(chain, nullptr) == XR_SUCCESS);
     return index;
   }
@@ -162,6 +169,97 @@ struct ZeroCopyScene {
   }
 };
 } // namespace
+
+TEST_CASE("XR draws fades and loading cubes without host layer extensions") {
+  namespace g = venture::hle::openxr::guest;
+  namespace ox = venture::hle::openxr;
+  ZeroCopySetting setting("0");
+  auto& host = venture::xr::host_xr().enabled_extensions;
+  struct Restore {
+    std::set<std::string>& host;
+    std::set<std::string>::node_type node;
+    ~Restore() { if (node) host.insert(std::move(node)); }
+  };
+  const char* color = "XR_KHR_composition_layer_color_scale_bias";
+  const char* cube = "XR_KHR_composition_layer_cube";
+  Restore restore_color{host, host.extract(color)}, restore_cube{host, host.extract(cube)};
+  REQUIRE(ox::capabilities().contains(color));
+  REQUIRE(ox::capabilities().contains(cube));
+  ZeroCopyScene scene(false, true);
+  auto info = scene.info();
+  XrSwapchain chain{};
+  auto submit = [&](const XrCompositionLayerBaseHeader* layer) {
+    XrFrameState frame{XR_TYPE_FRAME_STATE};
+    REQUIRE(g::xrWaitFrame(scene.session, nullptr, &frame) == XR_SUCCESS);
+    REQUIRE(g::xrBeginFrame(scene.session, nullptr) == XR_SUCCESS);
+    XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, frame.predictedDisplayTime,
+                       XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 1, &layer};
+    REQUIRE(g::xrEndFrame(scene.session, &end) == XR_SUCCESS);
+  };
+  auto check_eyes = [&](bool black) {
+    XrSwapchainSubImage eyes[2]{};
+    REQUIRE(ventureMockXrLastSubImages(eyes, 2) == 2);
+    for (auto eye : eyes) {
+      auto image = reinterpret_cast<VkImage>(ventureMockXrReleasedImage(eye.swapchain));
+      REQUIRE(image);
+      eye.imageRect.offset = {eye.imageRect.extent.width / 2, eye.imageRect.extent.height / 2};
+      eye.imageRect.extent = {1, 1};
+      std::vector<unsigned char> pixel;
+      std::string error;
+      REQUIRE(venture::xr::read_eye(scene.binding, scene.get, image, VK_FORMAT_R8G8B8A8_SRGB, eye, pixel, &error));
+      REQUIRE(pixel.size() == 4);
+      CHECK((pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0) == black);
+      CHECK(pixel[3] == 255);
+    }
+  };
+  SUBCASE("projection colour changes without another image release") {
+    REQUIRE(g::xrCreateSwapchain(scene.session, &info, &chain) == XR_SUCCESS);
+    scene.draw(chain, .5f);
+    XrCompositionLayerProjectionView views[2]{};
+    for (std::uint32_t i = 0; i < 2; ++i)
+      views[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, nullptr, {{0, 0, 0, 1}, {}},
+                  {-.7f, .7f, .7f, -.7f}, {chain, {{0, 0}, {8, 8}}, i}};
+    XrCompositionLayerColorScaleBiasKHR fade{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
+    XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION, &fade, 0, scene.space, 2, views};
+    fade.colorScale = {0, 0, 0, 1};
+    submit(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection));
+    check_eyes(true);
+    fade.colorBias.r = .5f;
+    submit(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection));
+    check_eyes(false);
+    fade.colorScale = {1, 1, 1, 1};
+    fade.colorBias = {};
+    submit(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection));
+    XrSwapchainSubImage eyes[2]{};
+    REQUIRE(ventureMockXrLastSubImages(eyes, 2) == 2);
+    CHECK(eyes[0].swapchain == ox::state().swapchains.at(chain).host_handle);
+  }
+  SUBCASE("a loading panel with no projection on an overlay compositor") {
+    auto& runtime = venture::xr::host_xr().runtime_name;
+    struct RestoreName {
+      std::string& name;
+      std::string previous;
+      ~RestoreName() { name = previous; }
+    } restore{runtime, runtime};
+    runtime = "SteamVR/OpenXR";
+    REQUIRE(g::xrCreateSwapchain(scene.session, &info, &chain) == XR_SUCCESS);
+    scene.draw(chain, .5f);
+    REQUIRE(scene.present(chain, true) == XR_SUCCESS);
+    CHECK(ventureMockXrLastQuads(nullptr, 0) == 0);
+    check_eyes(false);
+  }
+  SUBCASE("six-face loading backdrop") {
+    info.faceCount = 6;
+    info.arraySize = 1;
+    REQUIRE(g::xrCreateSwapchain(scene.session, &info, &chain) == XR_SUCCESS);
+    scene.draw(chain, .5f);
+    XrCompositionLayerCubeKHR backdrop{XR_TYPE_COMPOSITION_LAYER_CUBE_KHR, nullptr, 0, scene.space,
+                                      XR_EYE_VISIBILITY_BOTH, chain, 0, {0, 0, 0, 1}};
+    submit(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&backdrop));
+    check_eyes(false);
+  }
+  CHECK(g::xrDestroySwapchain(chain) == XR_SUCCESS);
+}
 
 TEST_CASE("XR reconnect replaces a host lost just after SYNCHRONIZED and preserves guest rendering") {
   namespace g = venture::hle::openxr::guest;

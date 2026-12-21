@@ -1933,7 +1933,27 @@ TEST_CASE("XR layer sizing uses runtime pixels, honors allocation limits and rej
   quad.subImage.swapchain = XR_NULL_HANDLE;
   quad.size.height = 0;
   CHECK(xg::xrGetRecommendedLayerResolutionMETA(session, &info, &out) == XR_ERROR_VALIDATION_FAILURE);
+
+  // GOLF+ sizes a projection on the render thread while the main thread
+  // waits ahead and replaces the app space.
+  views[0].subImage.swapchain = views[1].subImage.swapchain = XR_NULL_HANDLE;
+  info.layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+  REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+  XrFrameState next{XR_TYPE_FRAME_STATE};
+  REQUIRE(xg::xrWaitFrame(session, nullptr, &next) == XR_SUCCESS);
+  REQUIRE(next.predictedDisplayTime > frame.predictedDisplayTime);
+  CHECK(xg::xrGetRecommendedLayerResolutionMETA(session, &info, &out) == XR_SUCCESS);
   REQUIRE(xg::xrDestroySpace(space) == XR_SUCCESS);
+  CHECK(xg::xrGetRecommendedLayerResolutionMETA(session, &info, &out) == XR_SUCCESS);
+  // An empty submission releases the retired space and advances the frame.
+  XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, frame.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE};
+  REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+  CHECK(xg::xrGetRecommendedLayerResolutionMETA(session, &info, &out) == XR_ERROR_TIME_INVALID);
+  info.predictedDisplayTime = next.predictedDisplayTime;
+  CHECK(xg::xrGetRecommendedLayerResolutionMETA(session, &info, &out) == XR_ERROR_HANDLE_INVALID);
+  REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+  end.displayTime = next.predictedDisplayTime;
+  REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
   REQUIRE(xg::xrDestroySession(session) == XR_SUCCESS);
   REQUIRE(xg::xrDestroyInstance(instance) == XR_SUCCESS);
   venture::xr::install_xr_images(nullptr);
@@ -2780,11 +2800,11 @@ TEST_CASE("XR draws quads under a source-alpha projection with it, so they show 
   const float quarter = std::numbers::pi_v<float> / 4;
   script.view_fov = std::array{-quarter, quarter, quarter, -quarter};
   ventureMockXrSetScript(&script);
-  const char* extensions[]{"XR_KHR_opengl_es_enable"};
+  const char* extensions[]{"XR_KHR_opengl_es_enable", "XR_KHR_composition_layer_color_scale_bias"};
   XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
   create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
   create.enabledExtensionNames = extensions;
-  create.enabledExtensionCount = 1;
+  create.enabledExtensionCount = 2;
   XrInstance instance{};
   REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
   xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
@@ -2896,6 +2916,16 @@ TEST_CASE("XR draws quads under a source-alpha projection with it, so they show 
   CHECK(pixel(0, -0.25f, 0.2f) == clear);  // left of the moved quad, in the hole
   CHECK(pixel(0, 0.25f, 0.2f) == green);
   quad.pose.position.x = 0;
+  // The projection's fade applies to the eye image before blending.
+  // The panel seen through the transparent half stays red.
+  XrCompositionLayerColorScaleBiasKHR fade{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
+  fade.colorScale = {0, 0, 0, 1};
+  projection.next = &fade;
+  submit({quad_layer, projection_layer});
+  const Pixel black{0, 0, 0, 255};
+  CHECK(pixel(0, -0.25f, 0.2f) == red);
+  CHECK(pixel(1, 0.25f, 0.2f) == black);
+  projection.next = nullptr;
   // A quad over the projection, or under an opaque one, reaches the host as submitted.
   submit({projection_layer, quad_layer});
   CHECK(ventureMockXrLastQuads(nullptr, 0) == 1);
@@ -3695,7 +3725,11 @@ TEST_CASE("XR input-chain filtering preserves an enabled tail and guest memory")
     auto& host = venture::xr::host_xr().enabled_extensions;
     auto node = host.extract(extension);
     REQUIRE_FALSE(node.empty());
-    CHECK(copy.copy(&quad, false) == XR_ERROR_FEATURE_UNSUPPORTED);
+    CHECK(ox::capabilities().contains(extension));
+    REQUIRE(copy.copy(&quad, false) == XR_SUCCESS);
+    const auto* local = static_cast<const XrCompositionLayerQuad*>(copy.head());
+    REQUIRE(local->next != nullptr);
+    CHECK(static_cast<const XrCompositionLayerColorScaleBiasKHR*>(local->next)->colorScale.r == 0.25f);
     host.insert(std::move(node));
   }
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);

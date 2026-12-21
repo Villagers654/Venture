@@ -85,6 +85,8 @@ public final class ApkCache {
         result.put("translation_complete", report.getOrDefault("translation_complete", false));
         result.put("classes", report.get("jar_classes"));
         result.put("failures", report.get("failure_count"));
+        // A later preparation can prune this generation before a debug report is collected.
+        if (report.containsKey("blocking_failure")) result.put("blocking_failure", report.get("blocking_failure"));
         result.put("seconds", round(seconds(started), 3));
         String text = dumps(result, false, -1);
         if (resultFile != null) Files.writeString(absolute(Path.of(resultFile)), text, StandardCharsets.UTF_8);
@@ -317,10 +319,18 @@ public final class ApkCache {
             // a deferred class still fails verification/linkage if actually reached.
             boolean deferred = true;
             Set<String> frameworkClasses = classNames(framework);
-            for (Object o : failures) deferred &= deferredLinkage((Map<?, ?>) o, frameworkClasses);
+            for (Object failure : failures) {
+                if (!deferredLinkage((Map<?, ?>) failure, frameworkClasses)) {
+                    report.put("blocking_failure", failure);
+                    deferred = false;
+                    break;
+                }
+            }
             report.put("translation_complete", Files.exists(merged) && deferred);
         } catch (Exception e) {
-            failures.add(map("stage", "pipeline", "detail", message(e)));
+            var failure = map("stage", "pipeline", "detail", message(e));
+            failures.add(failure);
+            report.put("blocking_failure", failure);
         }
         report.put("seconds", round(seconds(started), 3));
         Map<String, Object> rounded = new LinkedHashMap<>();

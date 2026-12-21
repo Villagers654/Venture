@@ -22,13 +22,13 @@ namespace venture::hle::openxr {
 bool sphere_layer_type(XrStructureType);
 class SphereLayers {
  public:
-  // Takes one layer of a sphere type, or a quad under a projection; a run's
+  // Takes one layer of a sphere type or a quad. A run's
   // first layer appends its projection placeholder to `layers`.
   XrResult add(const XrCompositionLayerBaseHeader*, std::vector<const XrCompositionLayerBaseHeader*>& layers);
   // Whether `add` and `add_projection` can draw this layer: a quad or sphere
   // type, or a projection, whose swapchains can be sampled.
   static bool drawable(const XrCompositionLayerBaseHeader*);
-  // Takes the projection layer over the layers just added, as the run's top.
+  // A projection can stand alone (a fade) or cover the preceding underlays.
   XrResult add_projection(const XrCompositionLayerProjection&,
                           std::vector<const XrCompositionLayerBaseHeader*>& layers);
   // After the guest chains are prepared: draws every run into its host chain

@@ -157,7 +157,7 @@ struct Device {
   // GPU derives its texel size from the map and framebuffer sizes, between
   // density_min and density_max.
   bool inject = false;
-  std::uint32_t density_min = 1, density_max = 1;
+  VkExtent2D density_min{1, 1}, density_max{1, 1};
   PFN_vkTransitionImageLayoutEXT vkTransitionImageLayout = nullptr;
   PFN_vkCopyMemoryToImageEXT vkCopyMemoryToImage = nullptr;
   PFN_vkCmdEndRenderPass vkCmdEndRenderPass = nullptr;
@@ -454,10 +454,11 @@ VkImageView eye_map_view(Device& d, const EyeEntry& entry, std::uint32_t base, s
   // sizes (the power of two at or above their ratio): the eye map only where
   // that is its texel, so the pattern lands where it is meant to.
   if (d.inject) {
-    const auto derived = [&](std::uint32_t pixels, std::uint32_t map) {
-      return std::clamp(std::bit_ceil(std::max(1u, pixels / map)), d.density_min, d.density_max);
+    const auto derived = [](std::uint32_t pixels, std::uint32_t map, std::uint32_t lo, std::uint32_t hi) {
+      return std::clamp(std::bit_ceil(std::max(1u, pixels / map)), lo, hi);
     };
-    if (derived(width, s.map->width) != d.texel.width || derived(height, s.map->height) != d.texel.height)
+    if (derived(width, s.map->width, d.density_min.width, d.density_max.width) != d.texel.width ||
+        derived(height, s.map->height, d.density_min.height, d.density_max.height) != d.texel.height)
       return VK_NULL_HANDLE;
   }
   const auto first = entry.first_layer + base;
@@ -657,11 +658,14 @@ std::optional<std::uint32_t> add_density_attachment(Pass2& p) {
 // depth attachment. Its target may be the game's own (an HDR image it later
 // copies into its eye images), so it is foveated even when it is not an eye image.
 bool scene_pass(const Pass2& p) {
+  // Some renderers draw the two eyes in separate subpasses. The rate
+  // attachment covers the entire pass, including both of those views.
+  std::uint32_t views = 0;
   for (const auto& sub : p.subpasses)
-    if (sub.colorAttachmentCount && sub.viewMask == 3 && sub.pDepthStencilAttachment &&
+    if (sub.colorAttachmentCount && sub.pDepthStencilAttachment &&
         sub.pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED)
-      return true;
-  return false;
+      views |= sub.viewMask;
+  return views == 3;
 }
 // How deep the pass's multiview views reach (view_reach over its subpasses).
 std::uint32_t pass_reach(const Pass2& p) {
@@ -1222,8 +1226,15 @@ void begin_density_rendering(Device& d, VkCommandBuffer command, const VkRenderi
   VkRenderingFragmentDensityMapAttachmentInfoEXT density{
       VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT};
   VkRenderingInfo copy = *info;
+  // A leading density node with a null image is a placeholder, just like
+  // VK_ATTACHMENT_UNUSED in a render pass. Replace it without duplicating
+  // the node or disturbing any following extensions.
+  const auto* head = static_cast<const VkBaseInStructure*>(info->pNext);
+  if (head && head->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT &&
+      !reinterpret_cast<const VkRenderingFragmentDensityMapAttachmentInfoEXT*>(head)->imageView)
+    copy.pNext = head->pNext;
   bool own = false;
-  for (auto* p = static_cast<const VkBaseInStructure*>(info->pNext); p; p = p->pNext)
+  for (auto* p = static_cast<const VkBaseInStructure*>(copy.pNext); p; p = p->pNext)
     own |= p->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR ||
            p->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT;
   const bool drawn = info->colorAttachmentCount && info->pDepthAttachment && info->pDepthAttachment->imageView;
@@ -1252,7 +1263,7 @@ void begin_density_rendering(Device& d, VkCommandBuffer command, const VkRenderi
     if (view) {
       density.imageView = view;
       density.imageLayout = kDensityLayout;
-      density.pNext = info->pNext;
+      density.pNext = copy.pNext;
       copy.pNext = &density;
     }
   }
@@ -1466,6 +1477,16 @@ void add_to_device(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkPhysic
   out.info.ppEnabledExtensionNames = out.extensions.data();
 }
 
+VkExtent2D density_texel_size(const VkPhysicalDeviceFragmentDensityMapPropertiesEXT& maps) {
+  const auto size = [](std::uint32_t min, std::uint32_t max) {
+    const auto lo = std::bit_ceil(std::max(1u, min));
+    return std::clamp(kDensityTexel, lo, std::max(lo, std::bit_floor(max)));
+  };
+  const auto& min = maps.minFragmentDensityTexelSize;
+  const auto& max = maps.maxFragmentDensityTexelSize;
+  return {size(min.width, max.width), size(min.height, max.height)};
+}
+
 std::uint32_t rate_texel_size(const VkPhysicalDeviceFragmentShadingRatePropertiesKHR& rates) {
   // The largest square texel the GPU takes, at most 16: the smallest map.
   auto size = std::min({rates.maxFragmentShadingRateAttachmentTexelSize.width,
@@ -1550,12 +1571,11 @@ void register_device(VkDevice device, VkPhysicalDevice physical, PFN_vkGetInstan
       VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &maps};
       reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(instance, "vkGetPhysicalDeviceProperties2"))(
           physical, &properties);
-      d->density_min = std::bit_ceil(std::max(1u, maps.minFragmentDensityTexelSize.width));
-      d->density_max = std::max(d->density_min, std::bit_floor(std::max(1u, maps.maxFragmentDensityTexelSize.width)));
-      const auto size = std::clamp(kDensityTexel, d->density_min, d->density_max);
-      d->texel = {size, size};
+      d->density_min = maps.minFragmentDensityTexelSize;
+      d->density_max = maps.maxFragmentDensityTexelSize;
+      d->texel = density_texel_size(maps);
       log::info("gfx", "Foveation: {} with density maps ({}x{} pixels per texel), written with Venture's pattern on the CPU",
-                eye_tracked() ? "eye-tracked" : "fixed", size, size);
+                eye_tracked() ? "eye-tracked" : "fixed", d->texel.width, d->texel.height);
     }
   } else if (active) {
     VkPhysicalDeviceFragmentShadingRatePropertiesKHR rates{

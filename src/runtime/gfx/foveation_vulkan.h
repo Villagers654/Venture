@@ -94,6 +94,8 @@ void register_device(VkDevice device, VkPhysicalDevice physical, PFN_vkGetInstan
 // (`properties` its VkPhysicalDeviceFragmentShadingRatePropertiesKHR): the
 // largest square it takes, at most 16.
 std::uint32_t rate_texel_size(const VkPhysicalDeviceFragmentShadingRatePropertiesKHR& properties);
+// Shared by injected maps and the maps returned to XR_FB_foveation_vulkan.
+VkExtent2D density_texel_size(const VkPhysicalDeviceFragmentDensityMapPropertiesEXT& properties);
 void release_device(VkDevice device);
 bool device_active(VkDevice device);
 // Passes on the device keep their density maps (register_device's native_density).

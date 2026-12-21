@@ -55,6 +55,10 @@ std::optional<Quest> row_of(std::string_view action, bool& known) {
       {"pro_trigger_slide", Quest::trigger_slide}, {"plus_trigger_slide", Quest::trigger_slide},
       {"plus_trigger_force", Quest::trigger_force}, {"pro_thumbrest_force", Quest::thumbrest_force},
       {"pro_stylus_force", Quest::stylus_force},
+      {"other_thumbstick_up", Quest::other_stick_up},
+      {"other_thumbstick_down", Quest::other_stick_down},
+      {"other_thumbstick_left", Quest::other_stick_left},
+      {"other_thumbstick_right", Quest::other_stick_right},
   };
   known = true;
   for (const auto& r : kRows)

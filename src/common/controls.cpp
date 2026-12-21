@@ -9,7 +9,8 @@ constexpr std::string_view kKeys[kQuestCount]{"primary",    "secondary", "menu",
                                               "trigger",    "grip",      "thumbrest", "stickTouch", "stickUp",
                                               "stickDown",  "stickLeft", "stickRight", "primaryTouch", "secondaryTouch",
                                               "triggerTouch", "thumbProximity", "triggerProximity", "triggerCurl",
-                                              "triggerSlide", "triggerForce", "thumbrestForce", "stylusForce"};
+                                              "triggerSlide", "triggerForce", "thumbrestForce", "stylusForce",
+                                              "otherStickUp", "otherStickDown", "otherStickLeft", "otherStickRight"};
 constexpr std::string_view kModes[]{"automatic", "button", "hold", "chord", "off"};
 
 // "/input/trackpad/dpad_up" -> "/input/trackpad"; "/input/a/click" -> "/input/a".
@@ -338,6 +339,10 @@ std::vector<std::string> host_bindings(std::string_view guest, const Profile& p,
   else if (c == "/input/thumbstick/dpad_down") q = Quest::stick_down;
   else if (c == "/input/thumbstick/dpad_left") q = Quest::stick_left;
   else if (c == "/input/thumbstick/dpad_right") q = Quest::stick_right;
+  else if (c == "/input/other_stick/dpad_up") q = Quest::other_stick_up;
+  else if (c == "/input/other_stick/dpad_down") q = Quest::other_stick_down;
+  else if (c == "/input/other_stick/dpad_left") q = Quest::other_stick_left;
+  else if (c == "/input/other_stick/dpad_right") q = Quest::other_stick_right;
   // Boolean actions may bind to the parent path of an analog input.
   else if (c == "/input/trigger" || c == "/input/trigger/value") q = Quest::trigger;
   else if (c == "/input/trigger/touch") q = Quest::trigger, part = Part::touch;

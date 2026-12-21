@@ -251,7 +251,6 @@ def screen(apk: Path, abi: str, venture: Path) -> str:
         expected["libventure_xr_audit.so"] = assets + "libventure_xr_audit.so"
         expected["libventure_legacy_abi.so"] = assets + "libventure_legacy_abi.so"
         if abi == "arm64-v8a":
-            expected["libopenxr_loader.so"] = libs + "libopenxr_loader.so"
             expected["libventure_quest_layer.so"] = "assets/quest_layer/libventure_quest_layer.so"
         names = set(archive.namelist())
         # Venture ships local Java implementations of classes such as

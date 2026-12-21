@@ -63,9 +63,9 @@ XrResult xrGetRecommendedLayerResolutionMETA(XrSession handle,
   if (XR_FAILED(result)) return result;
   {
     std::lock_guard sl(session().mutex);
-    const auto latest = std::max(session().frame.predictedDisplayTime,
-        session().pending_wait ? session().pending_frame.predictedDisplayTime : XrTime{});
-    if (info->predictedDisplayTime <= 0 || info->predictedDisplayTime < latest)
+    // A pipelined xrWaitFrame can already have returned N+1 while the
+    // render thread sizes N. Session::frame advances when N is finished.
+    if (info->predictedDisplayTime <= 0 || info->predictedDisplayTime < session().frame.predictedDisplayTime)
       return XR_ERROR_TIME_INVALID;
   }
   const auto* layer = info->layer;
@@ -76,7 +76,9 @@ XrResult xrGetRecommendedLayerResolutionMETA(XrSession handle,
     out->recommendedImageDimensions = {0, 0};
     return XR_SUCCESS;
   }
-  if (!valid_handle(layer->space, "XrSpace")) return invalid(HandleField::space, !layer->space, int(layer->type));
+  // Match xrEndFrame when a recenter replaced the render thread's space.
+  if (!valid_handle(layer->space, "XrSpace") && !std::ranges::contains(state().retired_spaces, layer->space))
+    return invalid(HandleField::space, !layer->space, int(layer->type));
   // The layer is only inspected here. Its own type must be enabled, while its
   // next chain ignores unknown and unenabled nodes (OpenXR Â§2.9.7); OVRPlugin
   // chains XrCompositionLayerImageLayoutFB without enabling that extension.

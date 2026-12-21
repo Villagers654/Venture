@@ -922,6 +922,23 @@ void run_density_foveation() {
   CHECK(fake::density_at(scene_map, 16, 16, combined) == 255);
   CHECK(fake::density_at(scene_map, 0, 0, combined) < 255);
 
+  // Two single-eye subpasses over the same stereo target use the same
+  // scene map as a single multiview subpass.
+  VkSubpassDescription2 split[] = {subpass, subpass};
+  split[0].viewMask = 1;
+  split[1].viewMask = 2;
+  auto split_info = rpci;
+  split_info.subpassCount = 2;
+  split_info.pSubpasses = split;
+  VkRenderPass split_pass{};
+  REQUIRE(create_pass(dev, &split_info, nullptr, &split_pass) == VK_SUCCESS);
+  auto split_frame = fci;
+  split_frame.renderPass = split_pass;
+  VkFramebuffer split_buffer{};
+  REQUIRE(hooked<PFN_vkCreateFramebuffer>("vkCreateFramebuffer")(dev, &split_frame, nullptr, &split_buffer) == VK_SUCCESS);
+  REQUIRE(fake::framebuffer_views.size() == 3);
+  CHECK(fake::viewed(fake::framebuffer_views[2]) == scene_map);
+
   // An eye swapchain's first pattern waits while a pass that reads a density
   // map is being recorded, and is written when it ends.
   VkImage eye_image{};
@@ -965,6 +982,20 @@ void run_density_foveation() {
   REQUIRE(fake::rendering_density);
   CHECK(fake::viewed(fake::rendering_density) == eye_map);
   end_rendering(command);
+  VkRenderingFragmentDensityMapAttachmentInfoEXT placeholder{
+      VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT};
+  rendering.pNext = &placeholder;
+  begin_rendering(command, &rendering);
+  REQUIRE(fake::rendering_density);
+  CHECK(fake::viewed(fake::rendering_density) == eye_map);
+  CHECK(!placeholder.imageView);
+  end_rendering(command);
+  placeholder.imageView = fake::framebuffer_views[2];
+  placeholder.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+  begin_rendering(command, &rendering);
+  CHECK(fake::rendering_density == placeholder.imageView);
+  end_rendering(command);
+  rendering.pNext = nullptr;
   rendering.pDepthAttachment = nullptr;
   begin_rendering(command, &rendering);
   CHECK(!fake::rendering_density);
@@ -1003,5 +1034,15 @@ TEST_CASE("Foveation fills a swapchain's density map with its pattern on a GPU w
   run_density_map();
 }
 TEST_CASE("Foveation renders with density maps instead of shading-rate attachments on a tiler") {
+  VkPhysicalDeviceFragmentDensityMapPropertiesEXT maps{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT};
+  maps.minFragmentDensityTexelSize = {16, 16};
+  maps.maxFragmentDensityTexelSize = {512, 512};
+  CHECK(fov::density_texel_size(maps).width == 32);
+  CHECK(fov::density_texel_size(maps).height == 32);
+  maps.minFragmentDensityTexelSize = {64, 8};
+  maps.maxFragmentDensityTexelSize = {128, 16};
+  CHECK(fov::density_texel_size(maps).width == 64);
+  CHECK(fov::density_texel_size(maps).height == 16);
   run_density_foveation();
 }

@@ -1056,6 +1056,10 @@ TEST_CASE("Controls stick buttons are saved, read back and carried by controls f
   touch.rows[1][int(Quest::stick_down)] = Inputs{"/input/a/click", "/input/thumbrest/touch"};
   touch.rows[0][int(Quest::stick_touch)] = Inputs{"/input/x/click"};
   touch.rows[0][int(Quest::stick_left)] = Inputs{};
+  touch.rows[0][int(Quest::other_stick_left)] = Inputs{"/input/y/click"};
+  touch.rows[1][int(Quest::other_stick_down)] = Inputs{"/input/a/click"};
+  CHECK(bind("/user/hand/left/input/other_stick/dpad_left", kTouch, &touch) == "/user/hand/left/input/y/click");
+  CHECK(bind("/user/hand/right/input/other_stick/dpad_down", kTouch, &touch) == "/user/hand/right/input/a/click");
   const auto text = encode(config);
   CHECK(text.find(R"("stickUp":"/input/b/click")") != std::string::npos);
   CHECK(text.find(R"("stickDown":["/input/a/click","/input/thumbrest/touch"])") != std::string::npos);

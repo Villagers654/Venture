@@ -446,7 +446,7 @@ pid: 45, tid: 56 >>> org.my.game <<<
         with tempfile.TemporaryDirectory() as temp:
             apk = Path(temp) / "test.apk"
             with zipfile.ZipFile(apk, "w") as archive:
-                archive.writestr("lib/arm64-v8a/libopenxr_loader.so", b"Venture fixed pose runtime active")
+                archive.writestr("assets/game/lib/arm64-v8a/libopenxr_loader.so", b"Venture fixed pose runtime active")
             headset_sweep.verify_runtime(apk)
             with zipfile.ZipFile(apk, "a") as archive:
                 archive.writestr("assets/game/lib/armeabi-v7a/libvrapi.so", b"physical")
@@ -583,7 +583,7 @@ def complete_entries():
         'resources.arsc': (b'table', stored),
         'classes.dex': (b'dex\n035', deflated),
         'lib/arm64-v8a/libventure.so': (b'\x7fELF' + b'\0' * 100, stored),
-        'lib/arm64-v8a/libopenxr_loader.so': (b'\x7fELF' + b'\0' * 100, stored),
+        'assets/game/lib/arm64-v8a/libopenxr_loader.so': (a64, stored),
         'assets/quest_layer/libventure_quest_layer.so': (b'\x7fELF', deflated),
         'assets/quest_layer/venture_quest_layer.json': (b'{}', deflated),
         'assets/game/classes.dex': (b'dex\n035', deflated),
@@ -665,11 +665,25 @@ class CheckApk(unittest.TestCase):
         write_apk(self.apk, entries)
         self.assertIn('lib/x86_64/libventure.so: the APK carries arm64-v8a only', check_apk.check(self.apk))
 
+    def test_headset_check_needs_uncompressed_loader(self):
+        entries = complete_entries()
+        name = 'assets/game/lib/arm64-v8a/libopenxr_loader.so'
+        entries[name] = (elf(183), zipfile.ZIP_DEFLATED)
+        write_apk(self.apk, entries)
+        self.assertIn(f'{name} must be stored uncompressed', check_apk.check(self.apk))
+
+    def test_launcher_excludes_xr_entry_library(self):
+        entries = complete_entries()
+        entries['lib/arm64-v8a/libopenxr_loader.so'] = (elf(183), zipfile.ZIP_STORED)
+        write_apk(self.apk, entries)
+        self.assertTrue(any('2D launcher' in problem for problem in check_apk.check(self.apk)))
+
     def test_misaligned_library(self):
         entries = complete_entries()
         with zipfile.ZipFile(self.apk, 'w') as z:
             for name, (data, method) in entries.items():
                 z.writestr(zipfile.ZipInfo(name), data, compress_type=method)
+        self.assertIn('assets/game/lib/arm64-v8a/libopenxr_loader.so is not aligned to 16 KiB', check_apk.check(self.apk))
         self.assertIn('lib/arm64-v8a/libventure.so is not aligned to 16 KiB', check_apk.check(self.apk))
 
     def test_unsigned(self):

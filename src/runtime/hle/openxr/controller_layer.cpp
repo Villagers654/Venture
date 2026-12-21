@@ -33,6 +33,7 @@ enum Input : std::uint8_t {
   thumbrest_touch, haptic, unbound_pose,
   // The player's buttons for the stick's directions, merged into the stick (push_stick).
   stick_up, stick_down, stick_left, stick_right,
+  other_stick_up, other_stick_down, other_stick_left, other_stick_right,
   // A pad and its press, read where the host has no XR_EXT_dpad_binding: Venture
   // splits it into the halves the player's controls use (split_pads).
   pad, pad_press,
@@ -82,6 +83,10 @@ constexpr Fixed kInputs[input_count]{
     {"thumbstick_down", "Thumbstick down", kBool, "/input/thumbstick/dpad_down", "/input/thumbstick/dpad_down"},
     {"thumbstick_left", "Thumbstick left", kBool, "/input/thumbstick/dpad_left", "/input/thumbstick/dpad_left"},
     {"thumbstick_right", "Thumbstick right", kBool, "/input/thumbstick/dpad_right", "/input/thumbstick/dpad_right"},
+    {"other_thumbstick_up", "Other thumbstick up", kBool, "/input/other_stick/dpad_up", "/input/other_stick/dpad_up"},
+    {"other_thumbstick_down", "Other thumbstick down", kBool, "/input/other_stick/dpad_down", "/input/other_stick/dpad_down"},
+    {"other_thumbstick_left", "Other thumbstick left", kBool, "/input/other_stick/dpad_left", "/input/other_stick/dpad_left"},
+    {"other_thumbstick_right", "Other thumbstick right", kBool, "/input/other_stick/dpad_right", "/input/other_stick/dpad_right"},
     {"trackpad", "Trackpad", kVector, "/input/trackpad", "/input/trackpad", Host::pad},
     {"trackpad_press", "Trackpad press", kBool, "/input/trackpad/click", "/input/trackpad/click", Host::pad},
     {"pro_thumbrest_force", "Thumb rest force (Touch Pro)", kFloat, "/input/thumbrest/force", "/input/thumbrest/force", Host::pro},
@@ -389,6 +394,8 @@ void build_plans() {
   // The direction buttons push a stick the game reads.
   for (const auto direction : {stick_up, stick_down, stick_left, stick_right})
     L.used[direction] = L.used[stick];
+  for (const auto direction : {other_stick_up, other_stick_down, other_stick_left, other_stick_right})
+    L.used[direction] = L.used[stick] || L.used[stick_touch];
   // The player's press point reads the analog twin, a toggle the boolean one.
   L.used[trigger] = L.used[trigger_press] = L.used[trigger] || L.used[trigger_press];
   L.used[squeeze] = L.used[squeeze_press] = L.used[squeeze] || L.used[squeeze_press];
@@ -703,6 +710,10 @@ void split_pads() {
         case Quest::stick_down: targets = {stick_down, stick_touch}; break;
         case Quest::stick_left: targets = {stick_left, stick_touch}; break;
         case Quest::stick_right: targets = {stick_right, stick_touch}; break;
+        case Quest::other_stick_up: targets = {other_stick_up}; break;
+        case Quest::other_stick_down: targets = {other_stick_down}; break;
+        case Quest::other_stick_left: targets = {other_stick_left}; break;
+        case Quest::other_stick_right: targets = {other_stick_right}; break;
         case Quest::primary_touch: targets = {primary_touch}; break;
         case Quest::secondary_touch: targets = {secondary_touch}; break;
         case Quest::trigger_touch: targets = {trigger_touch}; break;
@@ -741,6 +752,21 @@ void shape_inputs(XrTime now) {
       const auto v = venture::controls::shape_stick(t, in[stick].vector.x, in[stick].vector.y);
       in[stick].vector = {v[0], v[1]};
     }
+    // Read the opposite hand's physical actions without changing its own stick.
+    const auto& other = L.inputs[std::size_t(1 - hand)];
+    auto merge = [&](Input direction, const InputState& source) {
+      if (!source.active) return;
+      for (const auto target : {direction, stick_touch}) {
+        auto& out = in[target];
+        out.active = true;
+        out.value = std::max(out.value, source.value);
+        out.changed = std::max(out.changed, source.changed);
+      }
+    };
+    merge(stick_up, other[other_stick_up]);
+    merge(stick_down, other[other_stick_down]);
+    merge(stick_left, other[other_stick_left]);
+    merge(stick_right, other[other_stick_right]);
     // The direction rows' buttons push the stick all the way (after the dead zone:
     // a button is already all the way). A stick the host leaves unbound becomes
     // active through them.

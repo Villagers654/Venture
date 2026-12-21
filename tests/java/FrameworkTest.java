@@ -1,4 +1,5 @@
 import android.os.*;
+import android.text.style.TtsSpan;
 import com.venture.runtime.*;
 import java.nio.file.*;
 import java.util.*;
@@ -307,6 +308,14 @@ public final class FrameworkTest {
     editor.setText("abcd"); editor.setSelection(1, 3); editor.append("ef");
     check(editor.getSelectionStart() == 1 && editor.getSelectionEnd() == 3 && clickedState.get(1), "editor selection callback and retained spans");
     check(editor.getText().toString().equals("abcdef"), "TextView append edits its existing buffer");
+    TtsSpan.Builder<?> pronunciation = new TtsSpan.VerbatimBuilder("abc");
+    var spoken = pronunciation.setIntArgument("count", 3).setLongArgument("id", 1L << 34).build();
+    editor.getText().setSpan(spoken, 0, 3, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    var speech = editor.getText().getSpans(0, 3, android.text.ParcelableSpan.class);
+    check(speech.length == 1 && speech[0] == spoken && "android.type.verbatim".equals(spoken.getType())
+        && "abc".equals(spoken.getArgs().getString("android.arg.verbatim"))
+        && spoken.getArgs().getInt("count") == 3 && spoken.getArgs().getLong("id") == 1L << 34,
+        "TTS builders preserve pronunciation metadata on editable text");
     // Unreal's keyboard watcher queries the suggestion spans when the field is initialized.
     var suggestion = new android.text.style.SuggestionSpan(java.util.Locale.ROOT,
         new String[]{"Kino"}, android.text.style.SuggestionSpan.FLAG_EASY_CORRECT);

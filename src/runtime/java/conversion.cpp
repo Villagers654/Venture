@@ -85,6 +85,11 @@ bool convert_apk(const ConversionOptions& options, ConvertedApk* output, std::st
         output->translation_complete = (code == 0 || code == 2) && result.value("translation_complete", false);
       }
       if (!code && result.at("ready").get<bool>()) return true;
+      if (result.contains("blocking_failure")) {
+        auto detail = result.at("blocking_failure").dump(-1, ' ', true);
+        if (detail.size() > 4096) detail = detail.substr(0, 4096) + "...";
+        log::error("java", "APK conversion blocked by {}", detail);
+      }
     }
     // The debug report reads the failures from the report this names. Without
     // one, the converter stopped early and its own output says why.

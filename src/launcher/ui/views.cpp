@@ -7050,7 +7050,12 @@ void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float 
         // i18n: Controls page row (Touch Pro sensor): how hard the thumb presses the thumb rest.
         {mark("Thumbrest force"), mark("Thumbrest force")},
         // i18n: Controls page row (Touch Pro sensor): how hard the stylus tip on the controller's base is pressed.
-        {mark("Stylus force"), mark("Stylus force")}};
+        {mark("Stylus force"), mark("Stylus force")},
+        // i18n: Buttons on this controller push the opposite controller's stick.
+        {mark("Right stick up"), mark("Left stick up")},
+        {mark("Right stick down"), mark("Left stick down")},
+        {mark("Right stick left"), mark("Left stick left")},
+        {mark("Right stick right"), mark("Left stick right")}};
     static_assert(std::size(kExtraRows) == kQuestCount - int(Quest::stick_touch));
     if (controls::is_extra(Quest(q))) return std::string_view{translate(kExtraRows[q - int(Quest::stick_touch)][size_t(hand)])};
     return hand ? controls::kQuestInputs[q].right : controls::kQuestInputs[q].left;
@@ -7794,6 +7799,8 @@ void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float 
       const Group groups[]{
           // i18n: Controls page, a section of the Add input menu: rows for the thumbstick. Shown in capitals.
           {tr("STICK"), Quest::stick_touch, Quest::stick_right},
+          // i18n: Buttons on this controller that move the opposite stick.
+          {tr("OTHER STICK"), Quest::other_stick_up, Quest::other_stick_right},
           // i18n: Controls page, a section of the Add input menu: rows that touch a button or the trigger. Shown in capitals.
           {tr("BUTTON TOUCHES"), Quest::primary_touch, Quest::trigger_touch},
           // i18n: Controls page, a section of the Add input menu: sensors only Touch Pro and Touch Plus controllers have, which only OpenXR games read. Shown in capitals.
