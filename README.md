@@ -38,7 +38,7 @@ No virtual machine. Free and open source.
   <img src="docs/media/lows-light.png" width="100%" alt="1% low fps in seven games: Venture is faster in every one">
 </picture>
 
-### Install and play (Windows)
+### Install and play
 
 1. Download `Venture-windows64-setup.exe` from [Releases](https://github.com/Villagers654/Venture/releases/latest) and run it.
    On Linux, install the package for your distribution (`.deb`, `.rpm`, AUR `venture-bin`, AppImage or Flatpak), or extract the `.tar.gz` anywhere.
