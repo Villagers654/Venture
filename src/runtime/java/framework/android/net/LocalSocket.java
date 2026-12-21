@@ -6,11 +6,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
-// AOSP LocalSocket: an AF_UNIX socket. No local service of a Quest listens in
-// Venture's process (Vuplex WebView probes one from a background task, and On
-// Target VR Darts stopped on the missing class), so connect fails as it does on
-// Android when nothing is bound to the name: IOException, connection refused.
+// AOSP LocalSocket: an AF_UNIX socket. The one local service of a Quest that
+// lives in the app's own process is its WebViews' DevTools endpoint
+// ("webview_devtools_remote_<pid>"), which web view plugins (Vuplex) connect to;
+// it is served by the host browser behind android.webkit.WebView when there is
+// one. Any other name has no listener, so connect fails as it does on Android
+// when nothing is bound to it: IOException, connection refused.
 public class LocalSocket implements Closeable {
+  private static final String WEBVIEW_DEVTOOLS_PREFIX = "webview_devtools_remote_";
+  private static final int CONNECT_TIMEOUT_MS = 5000;
+  private java.net.Socket devtools;
   public static final int SOCKET_DGRAM = 1;
   public static final int SOCKET_STREAM = 2;
   public static final int SOCKET_SEQPACKET = 3;
@@ -27,7 +32,16 @@ public class LocalSocket implements Closeable {
   }
   public void connect(LocalSocketAddress endpoint) throws IOException {
     if (closed) throw new IOException("socket closed");
-    throw new IOException("Connection refused");
+    String name = endpoint == null ? null : endpoint.getName();
+    var browser = name != null && name.startsWith(WEBVIEW_DEVTOOLS_PREFIX)
+        ? com.venture.runtime.web.HostBrowser.running() : null;
+    if (browser == null) throw new IOException("Connection refused");
+    java.net.Socket socket = new java.net.Socket();
+    socket.connect(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), browser.relayPort()),
+        CONNECT_TIMEOUT_MS);
+    socket.setTcpNoDelay(true);
+    if (timeout > 0) socket.setSoTimeout(timeout);
+    devtools = socket;
   }
   public void connect(LocalSocketAddress endpoint, int timeout) throws IOException {
     connect(endpoint);
@@ -42,21 +56,26 @@ public class LocalSocket implements Closeable {
   public LocalSocketAddress getRemoteSocketAddress() {
     return null;
   }
+  private java.net.Socket connected() throws IOException {
+    if (devtools == null) throw new IOException("socket not connected");
+    return devtools;
+  }
   public InputStream getInputStream() throws IOException {
-    throw new IOException("socket not connected");
+    return connected().getInputStream();
   }
   public OutputStream getOutputStream() throws IOException {
-    throw new IOException("socket not connected");
+    return connected().getOutputStream();
   }
   @Override
   public void close() throws IOException {
     closed = true;
+    if (devtools != null) devtools.close();
   }
   public void shutdownInput() throws IOException {
-    throw new IOException("socket not connected");
+    connected().shutdownInput();
   }
   public void shutdownOutput() throws IOException {
-    throw new IOException("socket not connected");
+    connected().shutdownOutput();
   }
   public void setReceiveBufferSize(int size) throws IOException {
     receiveBufferSize = size;
@@ -66,6 +85,7 @@ public class LocalSocket implements Closeable {
   }
   public void setSoTimeout(int n) throws IOException {
     timeout = n;
+    if (devtools != null) devtools.setSoTimeout(n);
   }
   public int getSoTimeout() throws IOException {
     return timeout;
@@ -83,13 +103,13 @@ public class LocalSocket implements Closeable {
     return closed;
   }
   public boolean isConnected() {
-    return false;
+    return devtools != null && devtools.isConnected();
   }
   public boolean isInputShutdown() {
-    return false;
+    return devtools != null && devtools.isInputShutdown();
   }
   public boolean isOutputShutdown() {
-    return false;
+    return devtools != null && devtools.isOutputShutdown();
   }
   public FileDescriptor getFileDescriptor() {
     return null;

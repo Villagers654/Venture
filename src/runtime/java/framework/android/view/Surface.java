@@ -51,15 +51,29 @@ public class Surface implements AutoCloseable {
     release();
   }
   // Software canvases draw into nothing: there is no Android view compositor, as Canvas notes.
+  // The one thing drawn through is a WebView's page (com.venture.runtime.web.SurfaceFrames), which
+  // web view plugins draw into a Surface of theirs to get it as a texture.
   private android.graphics.Canvas locked;
+  private int lastPostError;
   public synchronized android.graphics.Canvas lockCanvas(android.graphics.Rect dirty) {
     if (nativeHandle == 0) throw new IllegalArgumentException("Surface has been released");
     if (locked != null) throw new IllegalArgumentException("Surface was already locked");
-    return locked = new android.graphics.Canvas();
+    locked = new android.graphics.Canvas();
+    com.venture.runtime.web.SurfaceFrames.lock(locked);
+    return locked;
   }
   public android.graphics.Canvas lockHardwareCanvas() { return lockCanvas(null); }
   public synchronized void unlockCanvasAndPost(android.graphics.Canvas canvas) {
     if (canvas != locked) throw new IllegalArgumentException("canvas object must be the same instance that was previously returned by lockCanvas");
     locked = null;
+    var frame = com.venture.runtime.web.SurfaceFrames.unlock(canvas);
+    if (frame == null || nativeHandle == 0) return;
+    int result = com.venture.runtime.NativeHost.publishSurfacePixels(nativeHandle, frame.width(), frame.height(),
+        frame.argb());
+    if (result != 0 && result != lastPostError) {
+      lastPostError = result;
+      android.util.Log.w("Surface", "A " + frame.width() + "x" + frame.height()
+          + " canvas frame was not posted: error " + result);
+    }
   }
 }

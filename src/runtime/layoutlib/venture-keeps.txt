@@ -13,9 +13,13 @@
 # Video and camera frames reach a GL texture through Venture's SurfaceTexture; a
 # Surface made from one carries its native window (layoutlib-rules.txt window-handle).
 ^android/graphics/SurfaceTexture$
-^android/(database|hardware|net|bluetooth|location|telephony|security|system|print|nfc|accounts|accessibilityservice)/
+^android/(database|hardware|net|bluetooth|location|telephony|security|system|nfc|accounts|accessibilityservice)/
+# Printing has no spooler behind it: Venture's adapter stays, AOSP's value classes (attributes, page ranges,
+# document info) are complete in layoutlib and other classes of its use their hidden members.
+^android/print/PrintDocumentAdapter(\$.*)?$
 # AOSP's DocumentsContract stays: it reaches HostDocuments through ContentResolver.call as Venture's does.
-^android/provider/(?!DocumentsContract(\$.*)?$)
+# So does its MediaStore, which Venture's (collection addresses only) would cut down.
+^android/provider/(?!(DocumentsContract|MediaStore)(\$.*)?$)
 # JSR-239 EGL runs on android.opengl.EGL14 and the host's EGL (java/natives/graphics_bridge.cpp),
 # where layoutlib's EGLImpl is a stub: GLSurfaceView and renderers built like it (YouTube VR)
 # create contexts and window surfaces on a SurfaceView's Surface. AOSP's GLSurfaceView stays.
