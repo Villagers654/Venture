@@ -10,6 +10,7 @@
 #include "xr/sphere_images.h"
 #include <utility>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <map>
@@ -183,6 +184,27 @@ bool sphere_layer_type(XrStructureType type) {
   return type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR || type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR ||
          type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR || type == XR_TYPE_COMPOSITION_LAYER_CUBE_KHR;
 }
+// Leave out a sphere with no area or non-finite geometry rather than fail the
+// frame: a Quest shows the other layers. Photon: Immersive Media submits NaN
+// angles and pose (0x0 rect) while its video size is still 0x0, and a failed
+// xrEndFrame for those frames kept its immersive view black.
+bool degenerate_equirect2(const XrCompositionLayerEquirect2KHR& e) {
+  const auto& o = e.pose.orientation;
+  const auto& p = e.pose.position;
+  const bool finite = std::isfinite(e.centralHorizontalAngle) && std::isfinite(e.upperVerticalAngle) &&
+      std::isfinite(e.lowerVerticalAngle) && !std::isnan(e.radius) && std::isfinite(o.x) && std::isfinite(o.y) &&
+      std::isfinite(o.z) && std::isfinite(o.w) && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+  if (finite && e.centralHorizontalAngle > 0 && e.upperVerticalAngle > e.lowerVerticalAngle &&
+      e.subImage.imageRect.extent.width > 0 && e.subImage.imageRect.extent.height > 0)
+    return false;
+  static std::atomic<std::uint32_t> skipped{0};
+  if (const auto n = ++skipped; n <= 3 || n % 1000 == 0)
+    log::warn("xr", "Leaving out an equirect2 layer with no area (#{}): central {} upper {} lower {} radius {} "
+              "rect {}x{} orientation ({},{},{},{})", n, e.centralHorizontalAngle, e.upperVerticalAngle,
+              e.lowerVerticalAngle, e.radius, e.subImage.imageRect.extent.width, e.subImage.imageRect.extent.height,
+              o.x, o.y, o.z, o.w);
+  return true;
+}
 XrResult SphereLayers::add(const XrCompositionLayerBaseHeader* layer,
                            std::vector<const XrCompositionLayerBaseHeader*>& layers) {
   Sphere s{};
@@ -196,8 +218,7 @@ XrResult SphereLayers::add(const XrCompositionLayerBaseHeader* layer,
     s.flags = e.layerFlags, s.space = e.space, s.eye = e.eyeVisibility, s.sub = e.subImage, s.pose = e.pose;
     s.radius = e.radius;
     s.central = e.centralHorizontalAngle, s.upper = e.upperVerticalAngle, s.lower = e.lowerVerticalAngle;
-    if (!(e.centralHorizontalAngle > 0) || !(e.upperVerticalAngle > e.lowerVerticalAngle))
-      return XR_ERROR_VALIDATION_FAILURE;
+    if (degenerate_equirect2(e)) return XR_SUCCESS;
   } else if (layer->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
     const auto& e = *reinterpret_cast<const XrCompositionLayerCylinderKHR*>(layer);
     s.flags = e.layerFlags, s.space = e.space, s.eye = e.eyeVisibility, s.sub = e.subImage, s.pose = e.pose;

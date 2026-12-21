@@ -61,6 +61,27 @@ public class SparseArray<E> implements Cloneable {
     return -1;
   }
   public void clear() { Arrays.fill(values, 0, size, null); size = 0; }
+  // API 30. AOSP: indexOfKey(key) >= 0.
+  public boolean contains(int key) { return indexOfKey(key) >= 0; }
+  // API 31. Media3 Util.contentEquals calls this from AudioCapabilities.equals
+  // (Photon: Immersive Media's ExoPlayer audio device callback). AOSP compares
+  // sizes, then keys and values pairwise with Objects.equals.
+  public boolean contentEquals(SparseArray<?> other) {
+    if (other == null) return false;
+    if (size != other.size) return false;
+    for (int i = 0; i < size; i++)
+      if (keys[i] != other.keys[i] || !java.util.Objects.equals(values[i], other.values[i])) return false;
+    return true;
+  }
+  // API 31. AOSP: hash = 31 * hash + key, then 31 * hash + value hash.
+  public int contentHashCode() {
+    int hash = 0;
+    for (int i = 0; i < size; i++) {
+      hash = 31 * hash + keys[i];
+      hash = 31 * hash + java.util.Objects.hashCode(values[i]);
+    }
+    return hash;
+  }
   private void checkIndex(int index) { if (index < 0 || index >= size) throw new ArrayIndexOutOfBoundsException(index); }
   @Override public String toString() {
     StringBuilder result = new StringBuilder("{");

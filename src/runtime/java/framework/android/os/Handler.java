@@ -113,6 +113,9 @@ public class Handler {
   public void removeMessages(int w, Object o) {
     looper.queue.remove(this, null, o, w);
   }
+  public final boolean hasCallbacks(Runnable r) {
+    return looper.queue.hasCallbacks(this, r);
+  }
   public boolean hasMessages(int w) {
     return looper.queue.has(this, w, null);
   }

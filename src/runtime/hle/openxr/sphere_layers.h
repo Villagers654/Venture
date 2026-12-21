@@ -20,6 +20,8 @@ namespace venture::hle::openxr {
 // Such layers and the projection over them are drawn as one run, the
 // projection last with its blending, so every host gets the composed image.
 bool sphere_layer_type(XrStructureType);
+// An equirect2 layer that shows nothing (NaN geometry, no angle or no rect); logged.
+bool degenerate_equirect2(const XrCompositionLayerEquirect2KHR&);
 class SphereLayers {
  public:
   // Takes one layer of a sphere type or a quad. A run's
