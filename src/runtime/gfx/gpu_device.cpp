@@ -642,6 +642,47 @@ VkResult create_device(VkPhysicalDevice physical,
   for (auto* next = static_cast<const VkBaseInStructure*>(ci.pNext); next; next = next->pNext)
     if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
       anisotropy |= reinterpret_cast<const VkPhysicalDeviceFeatures2*>(next)->features.samplerAnisotropy == VK_TRUE;
+  // Bounds-checked buffer access (robustBufferAccess). Games built for Quest read and write
+  // past the end of a buffer; Adreno lets them, a desktop GPU takes a page fault and the
+  // device is lost (FitXR on NVIDIA: the avatars' skinning compute shader, on its first
+  // dispatch when a workout starts). ANGLE leaves the feature off unless a context asks for
+  // robust access, so it is turned on here where the GPU has it, as hle/vulkan does for a
+  // game's own Vulkan device. VENTURE_ANGLE_ROBUST_ACCESS=0 leaves ANGLE's choice.
+  {
+    VkPhysicalDeviceFeatures* enabled = const_cast<VkPhysicalDeviceFeatures*>(ci.pEnabledFeatures);
+    bool buffer_update_after_bind = false;
+    for (auto* next = static_cast<const VkBaseInStructure*>(ci.pNext); next; next = next->pNext) {
+      if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 && !enabled)
+        enabled = &const_cast<VkPhysicalDeviceFeatures2*>(reinterpret_cast<const VkPhysicalDeviceFeatures2*>(next))->features;
+      else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES) {
+        const auto& f = *reinterpret_cast<const VkPhysicalDeviceDescriptorIndexingFeatures*>(next);
+        buffer_update_after_bind |= f.descriptorBindingUniformBufferUpdateAfterBind || f.descriptorBindingStorageBufferUpdateAfterBind ||
+            f.descriptorBindingUniformTexelBufferUpdateAfterBind || f.descriptorBindingStorageTexelBufferUpdateAfterBind;
+      } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+        const auto& f = *reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(next);
+        buffer_update_after_bind |= f.descriptorBindingUniformBufferUpdateAfterBind || f.descriptorBindingStorageBufferUpdateAfterBind ||
+            f.descriptorBindingUniformTexelBufferUpdateAfterBind || f.descriptorBindingStorageTexelBufferUpdateAfterBind;
+      }
+    }
+    VkPhysicalDeviceFeatures supported{};
+    vk<PFN_vkGetPhysicalDeviceFeatures>(gpu.instance, "vkGetPhysicalDeviceFeatures")(physical, &supported);
+    // VUID-VkDeviceCreateInfo-robustBufferAccess-10247: with buffers updated after bind, only
+    // where the GPU bounds-checks those too.
+    if (buffer_update_after_bind && supported.robustBufferAccess) {
+      VkPhysicalDeviceDescriptorIndexingProperties indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+      VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &indexing};
+      const auto query = vk<PFN_vkGetPhysicalDeviceProperties2>(gpu.instance, "vkGetPhysicalDeviceProperties2");
+      if (query) query(physical, &properties);
+      if (!indexing.robustBufferAccessUpdateAfterBind) supported.robustBufferAccess = VK_FALSE;
+    }
+    const auto* setting = venture::environment::getenv("VENTURE_ANGLE_ROBUST_ACCESS");
+    const bool wanted = !setting || std::string_view(setting) != "0";
+    const bool asked = enabled && enabled->robustBufferAccess;
+    if (enabled && wanted && supported.robustBufferAccess) enabled->robustBufferAccess = VK_TRUE;
+    log::info("gfx", "Bounds-checked buffer access: {} (ANGLE asked for it: {}; the GPU has it: {})",
+              enabled && enabled->robustBufferAccess ? "on" : "off", asked ? "yes" : "no",
+              supported.robustBufferAccess ? "yes" : "no");
+  }
   VkResult result = VK_ERROR_INITIALIZATION_FAILED;
   auto attempt = [&]() -> bool {
     try {
