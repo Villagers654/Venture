@@ -76,6 +76,19 @@ fs::path which(std::string_view name) {
   }
   return {};
 }
+// OpenURI consults GIO's recommended applications for custom schemes.
+// xdg-mime sets the default but leaves mimeinfo.cache unchanged, so the
+// portal can ask gamescope to show a chooser with no candidates.
+void refresh_handlers() {
+  const auto tool = which("update-desktop-database");
+  if (!tool.empty()) {
+    try {
+      if (run_tool(tool, {paths::utf8(user_data() / "applications")}, [](std::string_view) {}) == 0) return;
+    } catch (...) {
+    }
+  }
+  log::warn("auth", "Could not refresh the user desktop database. The portal may miss the sign-in handler.");
+}
 bool xdg_mime(const std::vector<std::string> &args) {
   auto tool = which("xdg-mime");
   if (tool.empty()) return false;
@@ -183,6 +196,8 @@ bool take_over(const fs::path &data) {
                           exec_arg(paths::utf8(data)) + " %u\n"
                       "MimeType=" + kScheme + ";\n");
   const bool done = xdg_mime({"default", kEntry, kScheme});
+  if (done) refresh_handlers();
+  else restore(data);
   std::string now;
   try {
     if (auto tool = which("xdg-mime"); !tool.empty())
@@ -205,7 +220,7 @@ void restore(const fs::path &data) {
 #ifndef _WIN32
   if (environment::getenv("FLATPAK_ID")) return;  // the package's handler stays
 
-  fs::remove(user_data() / "applications" / kEntry, ec);
+  if (!user_data().empty() && fs::remove(user_data() / "applications" / kEntry, ec)) refresh_handlers();
 #endif
   if (!fs::exists(previous_file(data), ec)) return;
   const auto before = paths::read(previous_file(data));

@@ -136,6 +136,8 @@ TEST_CASE("sign-in link: the oculus:// handler before it comes back") {
   environment::refresh();
   const auto list = home.path / "config/mimeapps.list";
   const auto entry = home.path / "share/applications/org.venture_emu.Venture.SignIn.desktop";
+  const auto cache = entry.parent_path() / "mimeinfo.cache";
+  const auto association = entry.filename().string() + ";";
   paths::atomic_write(list, "[Default Applications]\nx-scheme-handler/oculus=other.desktop\n");
   paths::atomic_write(home.path / "share/applications/other.desktop",
                       "[Desktop Entry]\nType=Application\nName=Other\nExec=other %u\nMimeType=x-scheme-handler/oculus;\n");
@@ -144,10 +146,17 @@ TEST_CASE("sign-in link: the oculus:// handler before it comes back") {
   if (sign_in_link::take_over(data.path)) {
     CHECK(read(entry).find("--sign-in-callback \"" + data.path.string() + "\" %u") != std::string::npos);
     CHECK(read(list).find("x-scheme-handler/oculus=org.venture_emu.Venture.SignIn.desktop") != std::string::npos);
+    // The desktop portal needs a recommended handler as well as the default.
+    const bool has_database_tool = fs::exists("/usr/bin/update-desktop-database");
+    if (has_database_tool) CHECK(read(cache).find(association) != std::string::npos);
     // A second sign-in after one that never ended still knows the one before.
     CHECK(sign_in_link::take_over(data.path));
     sign_in_link::restore(data.path);
     CHECK_FALSE(fs::exists(entry));
+    if (has_database_tool) {
+      CHECK(read(cache).find(association) == std::string::npos);
+      CHECK(read(cache).find("other.desktop;") != std::string::npos);
+    }
     CHECK(read(list).find("x-scheme-handler/oculus=other.desktop") != std::string::npos);
 
     // With none before, none after (a program that only lists the scheme does
