@@ -218,6 +218,7 @@ public final class AppMain {
   }
   public static void run() throws Exception {
     installFailureHandler();
+    HlsTopBitrate.install();
     try {
       launch();
       if (shutdownRequested && !taskRemoval) shutdown();
