@@ -1785,10 +1785,12 @@ void Core::import_saves_later(std::string_view app_id, const fs::path &folder) {
   });
 }
 void Core::install_all_owned_addons(std::string_view app) {
-  if (!addons_.contains(std::string(app)))
+  auto list = addons(app);
+  if (!addons_.contains(std::string(app)) ||
+      std::ranges::any_of(list, [](auto &a) { return !a.ownership_known; }))
     throw std::runtime_error(
         i18n::tr("Refresh add-ons to confirm ownership before installing."));
-  for (auto &addon : addons(app))
+  for (auto &addon : list)
     if (addon.owned && !addon.installed && !addon.downloading)
       install_addon(app, addon.sku);
 }

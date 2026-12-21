@@ -1478,6 +1478,10 @@ msgstr "Passer à {0}"
 msgid "Downloading  ·  {0} of {1}"
 msgstr "Téléchargement  ·  {0} sur {1}"
 
+#: src/launcher/ui/views.cpp:3049
+msgid "Ownership unknown"
+msgstr "Achat non vérifié"
+
 #. An add-on the account owns but has not installed.
 #: src/launcher/ui/views.cpp:2000
 #: src/launcher/ui/views.cpp:2000

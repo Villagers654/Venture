@@ -4,6 +4,7 @@
 #include "common/log.h"
 #include "xr/eye_gaze.h"
 
+#include <utility>
 #include <algorithm>
 #include <array>
 #include <bit>

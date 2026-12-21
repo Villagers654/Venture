@@ -105,6 +105,7 @@ bool expansion_name(std::string_view name, std::string_view package);
 struct Addon {
   std::string sku, name, description, price_text, image_url;
   uint64_t size = 0;
+  bool ownership_known = false;
   bool owned = false, installed = false, downloading = false;
   uint64_t done = 0, total = 0;
   std::string error;

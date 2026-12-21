@@ -1,6 +1,7 @@
 #include "core/wait.h"
 #include "core/session_timeline.h"
 #include "core/xr_call_trace.h"
+#include <utility>
 #include <atomic>
 #include "xr/haptic_sequence.h"
 #include "xr/haptic_output.h"

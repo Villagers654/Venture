@@ -2956,6 +2956,7 @@ void App::draw_addons(const meta::Game& g, float width) {
     if (a.owned != b.owned) return a.owned;
     return lowercase(a.name) < lowercase(b.name);
   });
+  bool known = std::ranges::all_of(list, &meta::Addon::ownership_known);
   size_t owned = std::ranges::count(list, true, &meta::Addon::owned);
   size_t to_install = std::ranges::count_if(list, [](auto& a) { return a.owned && !a.installed && !a.downloading; });
   ImFont* rf = fonts().regular;
@@ -2966,6 +2967,7 @@ void App::draw_addons(const meta::Game& g, float width) {
   float top = ImGui::GetCursorPosY();
   float left_x = ImGui::GetCursorPosX();
   std::string summary = list.empty() ? std::string(tr("Checking what's available\xE2\x80\xA6"))
+                        : !known ? trf("Add-ons  {0}", list.size())
                         // i18n: Add-ons summary: {0} add-ons the account owns, {1} add-ons the game has.
                         : owned      ? trf("{0} owned  \xC2\xB7  {1} available", owned, list.size())
                                      // i18n: Add-ons summary; {0} is how many add-ons the game has.
@@ -3043,6 +3045,8 @@ void App::draw_addons(const meta::Game& g, float width) {
       sub = a.total ? trf("Downloading  \xC2\xB7  {0} of {1}", bytes(a.done), bytes(a.total)) : std::string(tr("Queued"));
     else if (a.installed)
       sub = a.size ? tr("Installed") + std::string("  \xC2\xB7  ") + bytes(a.size) : std::string(tr("Installed"));
+    else if (!a.ownership_known)
+      sub = tr("Ownership unknown");
     else if (a.owned)
       // i18n: An add-on the account owns but has not installed.
       sub = a.size ? tr("Owned") + std::string("  \xC2\xB7  ") + bytes(a.size) : std::string(tr("Owned"));
@@ -3074,7 +3078,7 @@ void App::draw_addons(const meta::Game& g, float width) {
       if (button((std::string(tr("Install")) + "##addon").c_str(), icons::download, Tone::secondary, {bw, s(36)}, can))
         action([&] { install_addon(g.id, a.sku); });
       if (!local && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) tooltip(tr("Install the game first"));
-    } else {
+    } else if (a.ownership_known) {
       float bw = badge_width(tr("Not owned"));
       ImGui::SetCursorScreenPos({cx - bw, cy - s(11)});
       badge(tr("Not owned"), color::text3, color::surface_hi);
@@ -3086,7 +3090,7 @@ void App::draw_addons(const meta::Game& g, float width) {
   };
 
   size_t unowned = list.size() - owned;
-  size_t preview = owned ? 0 : 3;
+  size_t preview = !known ? list.size() : owned ? 0 : 3;
   bool expanded = addons_expanded_.contains(g.id);
   size_t shown = owned + (expanded ? unowned : std::min(unowned, preview));
   bool toggle_row = unowned > preview;

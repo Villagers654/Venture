@@ -680,7 +680,8 @@ int Cli::info(const Args &args) {
   j["description"] = g.description;
   Json list = Json::array();
   for (auto &a : addons(g.id))
-    list.push_back({{"sku", a.sku}, {"name", a.name}, {"owned", a.owned}, {"installed", a.installed}});
+    list.push_back({{"sku", a.sku}, {"name", a.name}, {"owned", a.owned},
+                    {"ownershipKnown", a.ownership_known}, {"installed", a.installed}});
   j["addons"] = list;
   if (json_)
     return print(j), 0;
@@ -1075,7 +1076,7 @@ int Cli::addons_owned(const Args &args, const meta::Game &g, const std::string &
     Json out = Json::array();
     for (auto &a : list)
       out.push_back({{"sku", a.sku}, {"name", a.name}, {"owned", a.owned}, {"installed", a.installed},
-                     {"bytes", a.size}, {"price", a.price_text}, {"error", a.error}});
+                     {"ownershipKnown", a.ownership_known}, {"bytes", a.size}, {"price", a.price_text}, {"error", a.error}});
     return print(out), 0;
   }
   if (list.empty()) {
@@ -1085,7 +1086,8 @@ int Cli::addons_owned(const Args &args, const meta::Game &g, const std::string &
   }
   std::vector<std::vector<std::string>> rows;
   for (auto &a : list)
-    rows.push_back({a.name, a.installed ? "installed" : a.downloading ? "downloading" : a.owned ? "owned" : a.price_text,
+    rows.push_back({a.name, a.installed ? "installed" : a.downloading ? "downloading" : a.owned ? "owned" :
+                            !a.ownership_known ? "ownership unknown" : a.price_text,
                     a.size ? bytes(a.size) : "", a.sku});
   table({"Add-on", "Status", "Size", "SKU"}, rows);
   return 0;

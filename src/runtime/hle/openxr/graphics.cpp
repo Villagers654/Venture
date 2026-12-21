@@ -19,6 +19,7 @@
 #include "hle/vulkan/timing.h"
 #include "core/wait.h"
 #include "platform/profile.h"
+#include <utility>
 #include <algorithm>
 #include <atomic>
 #include <bit>

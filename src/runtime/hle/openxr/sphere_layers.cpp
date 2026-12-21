@@ -8,6 +8,7 @@
 #include "xr/queue.h"
 #include "xr/session.h"
 #include "xr/sphere_images.h"
+#include <utility>
 #include <algorithm>
 #include <bit>
 #include <cmath>

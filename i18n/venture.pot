@@ -1448,6 +1448,7 @@ msgstr ""
 
 #. Game page tab; {0} is how many add-ons the game has.
 #: src/launcher/ui/views.cpp:2217
+#: src/launcher/ui/views.cpp:2970
 #, python-brace-format
 msgid "Add-ons  {0}"
 msgstr ""
@@ -1765,6 +1766,10 @@ msgstr ""
 #: src/launcher/ui/views.cpp:3043
 #, python-brace-format
 msgid "Downloading  ·  {0} of {1}"
+msgstr ""
+
+#: src/launcher/ui/views.cpp:3049
+msgid "Ownership unknown"
 msgstr ""
 
 #. An add-on the account owns but has not installed.

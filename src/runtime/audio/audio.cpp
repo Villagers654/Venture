@@ -1,8 +1,8 @@
-#include "common/environment.h"
 #include "core/linux_errno.h"
 namespace {
 constexpr int interrupted_wait = -venture::linux_errno::EINTR;
 }
+#include "common/environment.h"
 #include "common/paths.h"
 #include <algorithm>
 #include <bit>

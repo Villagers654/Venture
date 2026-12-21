@@ -1,9 +1,18 @@
 #include "common/meta/store.h"
 #include <algorithm>
 #include <chrono>
+#include <optional>
 
 namespace venture::meta {
 namespace {
+// Meta can disable commerce reads for an application independently of
+// account authentication. Only catalog display can tolerate this error.
+struct CommerceUnavailable : RequestError {
+  CommerceUnavailable()
+      : RequestError(403, "Meta disabled purchase lookups for this game "
+                          "(HTTP 403, code 10, subcode 1891537).") {}
+};
+
 // Meta's signed Platform DLL 1.205: GetProductsBySKU builder 0x154FE0,
 // fields at RVA 0x8997F0; GetViewerPurchases builder 0x155380. Source and
 // request shape: dev-cache/design/online/plan.md sections 2.0 and 2.4.
@@ -93,7 +102,11 @@ Json Store::commerce(std::string_view edge, const http::Fields &fields,
     if (response.status != 200 || j.is_discarded() ||
         !field(j, "error").is_null() || !field(j, "errors").is_null()) {
       // Server text and response bodies may contain account data or tokens.
-      auto code = number(field(j, "error"), "code");
+      const auto &error = field(j, "error");
+      auto code = number(error, "code");
+      if (response.status == 403 && code == 10 &&
+          number(error, "error_subcode") == 1891537)
+        throw CommerceUnavailable();
       throw std::runtime_error(
           "Meta add-on read failed (HTTP " + std::to_string(response.status) +
           ", code " + std::to_string(code) + "). Refresh or sign in again.");
@@ -130,10 +143,20 @@ std::vector<Addon> Store::addons(const Plan &plan) const {
     skus += addon.sku;
   }
   auto token = app_token(plan.app_id);
-  auto products = commerce("available_purchases",
-                           {{"fields", product_fields}, {"skus", skus}}, token);
-  auto owned = parse_owned_skus(
-      commerce("viewer_purchases", {{"fields", purchase_fields}}, token));
+  Json products = Json::array();
+  try {
+    products = commerce("available_purchases",
+                        {{"fields", product_fields}, {"skus", skus}}, token);
+  } catch (const CommerceUnavailable &) {
+    // Use the public listing below, as for products without a current offer.
+  }
+  std::optional<std::set<std::string>> owned;
+  try {
+    owned = parse_owned_skus(
+        commerce("viewer_purchases", {{"fields", purchase_fields}}, token));
+  } catch (const CommerceUnavailable &) {
+    // Unknown ownership must never enable installation.
+  }
   std::set<std::string> seen;
   for (const auto &product : products) {
     auto sku = str(product, "sku");
@@ -151,7 +174,8 @@ std::vector<Addon> Store::addons(const Plan &plan) const {
       found->image_url = str(product, "icon_url");
   }
   for (auto &addon : result) {
-    addon.owned = owned.contains(addon.sku);
+    addon.ownership_known = owned.has_value();
+    addon.owned = owned && owned->contains(addon.sku);
     if (addon.name.empty()) {
       // Fallback source: public Quest storefront doc 6549406941839522, already
       // used by Store::artwork. The binary's iap_item.id is a storefront item;

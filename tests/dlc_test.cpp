@@ -266,6 +266,55 @@ TEST_CASE("an uninstall that cannot remove a file keeps the manifest, so the gam
 }
 #endif
 
+TEST_CASE("DLC catalog tolerates disabled app commerce without granting ownership") {
+  test::Server server;
+  meta::Store store("fixture", {}, queries(), loopback(server),
+                    [](std::string_view id) {
+                      return Json{{"id", std::string(id)}, {"display_name", "Public title"}};
+                    });
+  auto plan = meta::build_plan("123456", binary());
+  const std::string disabled = R"({"error":{"code":10,"error_subcode":1891537}})";
+  SUBCASE("both reads disabled") {
+    server.push(disabled, 403);
+    server.push(disabled, 403);
+    auto list = store.addons(plan);
+    REQUIRE(list.size() == 2);
+    for (auto &addon : list) {
+      CHECK(addon.name == "Public title");
+      CHECK_FALSE(addon.ownership_known);
+      CHECK_FALSE(addon.owned);
+    }
+    server.push(disabled, 403);
+    CHECK_THROWS_AS(store.owned_skus(plan.app_id), meta::RequestError);
+  }
+  SUBCASE("product lookup disabled but purchases verified") {
+    server.push(disabled, 403);
+    server.push(purchases().dump());
+    auto list = store.addons(plan);
+    REQUIRE(list.size() == 2);
+    for (auto &addon : list) {
+      CHECK(addon.ownership_known);
+      CHECK(addon.owned == (addon.sku == "ride"));
+    }
+  }
+  SUBCASE("purchase lookup disabled but product names available") {
+    server.push(R"({"data":[{"sku":"ride","current_offer":{"name":"Ride"}}]})");
+    server.push(disabled, 403);
+    auto list = store.addons(plan);
+    REQUIRE(list.size() == 2);
+    for (auto &addon : list) {
+      if (addon.sku == "ride")
+        CHECK(addon.name == "Ride");
+      CHECK_FALSE(addon.ownership_known);
+      CHECK_FALSE(addon.owned);
+    }
+  }
+  SUBCASE("unrelated forbidden response") {
+    server.push(R"({"data":[]})");
+    server.push(R"({"error":{"code":10,"error_subcode":42}})", 403);
+    CHECK_THROWS(store.addons(plan));
+  }
+}
 TEST_CASE("DLC ownership is durable, unexpired, complete and fail closed") {
   test::Server server;
   meta::Store store("fixture-profile-token", {}, queries(), loopback(server));
@@ -349,7 +398,12 @@ TEST_CASE("DLC worker installs only owned SKU files and uninstall preserves "
   CHECK_FALSE(fs::exists(installs[0].directory / "optional.dat"));
   auto published = paths::read(installs[0].directory / "plan.json");
   CHECK_FALSE(published.contains("fixture"));
-  server.push(Json{{"data", Json::array()}}.dump());
+  SUBCASE("no purchase for the collection") {
+    server.push(Json{{"data", Json::array()}}.dump());
+  }
+  SUBCASE("Meta disabled purchase lookups") {
+    server.push(R"({"error":{"code":10,"error_subcode":1891537}})", 403);
+  }
   manager.set_account("0123456789ab"); // downloads belong to an account
   manager.enqueue_addon("123456", "Test collection", directory.root, "456789",
                         "collection", "fixture");

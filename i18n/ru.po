@@ -1796,6 +1796,10 @@ msgstr "Переключиться на {0}"
 msgid "Downloading  ·  {0} of {1}"
 msgstr "Загрузка  -  {0} из {1}"
 
+#: src/launcher/ui/views.cpp:3049
+msgid "Ownership unknown"
+msgstr "Покупка не подтверждена"
+
 #. An add-on the account owns but has not installed.
 #: src/launcher/ui/views.cpp:2904
 #: src/launcher/ui/views.cpp:2904

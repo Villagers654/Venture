@@ -3,6 +3,7 @@
 // SCM_RIGHTS. The window process gets its end as descriptor 3.
 #include "xr/mirror_process.h"
 
+#include <utility>
 #include <cerrno>
 #include <charconv>
 #include <climits>
