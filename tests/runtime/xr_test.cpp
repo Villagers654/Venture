@@ -3004,24 +3004,25 @@ TEST_CASE("XR gives games upright LOCAL and LOCAL_FLOOR spaces when the host's a
   venture::xr::install_xr_images(nullptr);
 }
 
+// A mock runtime setting (VENTURE_MOCK_*) that is on for a scope.
+struct MockSetting {
+  explicit MockSetting(const char* name) : name(name) { set("1"); }
+  ~MockSetting() { set(""); }
+  void set(const char* value) const {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    if (*value) setenv(name, value, 1); else unsetenv(name);
+#endif
+    venture::environment::refresh();
+    ventureMockXrRefreshEnvironment();
+  }
+  const char* name;
+};
 TEST_CASE("XR keeps LOCAL and LOCAL_FLOOR upright when a host with LOCAL on the floor turns them over later") {
   // SteamVR started by the game itself: LOCAL and LOCAL_FLOOR were upright at the
   // STAGE origin when the game made its spaces, and upside down seconds later.
   // BodyCombat's floor-level head then read 1.5 m below the floor, the view turned over.
-  struct MockSetting {
-    explicit MockSetting(const char* name) : name(name) { set("1"); }
-    ~MockSetting() { set(""); }
-    void set(const char* value) const {
-#ifdef _WIN32
-      _putenv_s(name, value);
-#else
-      if (*value) setenv(name, value, 1); else unsetenv(name);
-#endif
-      venture::environment::refresh();
-      ventureMockXrRefreshEnvironment();
-    }
-    const char* name;
-  };
   MockSetting on_floor("VENTURE_MOCK_LOCAL_ON_FLOOR");
   venture::test::XrImageFixture interop;
   venture::xr::install_xr_images(&interop);
@@ -3069,6 +3070,67 @@ TEST_CASE("XR keeps LOCAL and LOCAL_FLOOR upright when a host with LOCAL on the 
     const auto later = space(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
     CHECK(venture::xr::rotate(head_in(later).orientation, {0, 1, 0}).y > 0.99f);
     CHECK(std::abs(head_in(later).position.y - 1.6f) < 1e-3f);
+  }
+  CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
+  CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
+  venture::xr::install_xr_images(nullptr);
+}
+
+TEST_CASE("XR corrects LOCAL on a host with LOCAL on the floor when LOCAL_FLOOR was asked for before the head was tracked") {
+  // A sample taken while the head is not tracked cannot tell how far LOCAL is below
+  // it. It must not settle the session: the LOCAL made once tracking is back still
+  // starts at the head.
+  MockSetting on_floor("VENTURE_MOCK_LOCAL_ON_FLOOR");
+  venture::test::XrImageFixture interop;
+  venture::xr::install_xr_images(&interop);
+  const char* extensions[]{"XR_KHR_opengl_es_enable"};
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+  create.enabledExtensionNames = extensions;
+  create.enabledExtensionCount = 1;
+  XrInstance instance{};
+  REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, 1};
+  XrSession session{};
+  REQUIRE(xg::xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  auto space = [&](XrReferenceSpaceType type) {
+    XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, type, {{0, 0, 0, 1}, {0, 0, 0}}};
+    XrSpace out{};
+    REQUIRE(xg::xrCreateReferenceSpace(session, &info, &out) == XR_SUCCESS);
+    return out;
+  };
+  const auto view = space(XR_REFERENCE_SPACE_TYPE_VIEW);
+  XrTime now{};
+  std::int64_t monotonic{};
+  REQUIRE(venture::xr::clock_sample(&now, &monotonic) == XR_SUCCESS);
+  auto head_in = [&](XrSpace base) {
+    XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+    REQUIRE(xg::xrLocateSpace(view, base, now, &location) == XR_SUCCESS);
+    return location;
+  };
+  XrSpace early_floor{};
+  {
+    MockSetting untracked("VENTURE_MOCK_HEAD_UNTRACKED");
+    early_floor = space(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
+    CHECK(head_in(early_floor).locationFlags == 0);
+  }
+  // Tracking is back. The early space is the host's, upright on the floor.
+  CHECK(std::abs(head_in(early_floor).pose.position.y - 1.6f) < 1e-3f);
+  const auto local = space(XR_REFERENCE_SPACE_TYPE_LOCAL), floor = space(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
+  // LOCAL starts at the head, not 1.6 m below it on the host's floor-level origin.
+  CHECK(std::abs(head_in(local).pose.position.y) < 1e-3f);
+  CHECK(std::abs(head_in(floor).pose.position.y - 1.6f) < 1e-3f);
+  for (const auto base : {local, floor}) CHECK(venture::xr::rotate(head_in(base).pose.orientation, {0, 1, 0}).y > 0.99f);
+  {
+    // That measurement settled the session: the host turning its spaces over
+    // afterwards moves neither space, nor one made from then on.
+    MockSetting turned_over("VENTURE_MOCK_UPSIDE_DOWN_LOCAL");
+    CHECK(std::abs(head_in(local).pose.position.y) < 1e-3f);
+    CHECK(std::abs(head_in(floor).pose.position.y - 1.6f) < 1e-3f);
+    const auto later = space(XR_REFERENCE_SPACE_TYPE_LOCAL);
+    CHECK(venture::xr::rotate(head_in(later).pose.orientation, {0, 1, 0}).y > 0.99f);
+    CHECK(std::abs(head_in(later).pose.position.y) < 1e-3f);
   }
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);

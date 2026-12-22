@@ -8,7 +8,10 @@ namespace venture::xr {
 // at the head (yaw only) as measured on first use, LOCAL_FLOOR the floor below
 // it. A host LOCAL on the floor (SteamVR on WMR, or with Virtual Desktop's
 // driver) also becomes STAGE at the head, and its LOCAL_FLOOR the floor below:
-// SteamVR turned both over after they had measured upright.
+// SteamVR turned both over after they had measured upright. One measurement
+// decides for both types and the rest of the session; a request made while
+// the host's spaces are upright but the head is not tracked yet gets the
+// host's space, and the next request measures again.
 // Other types and hosts are returned unchanged.
 XrReferenceSpaceCreateInfo upright_reference_space(XrSession, XrReferenceSpaceCreateInfo);
 void forget_reference_spaces(XrSession);

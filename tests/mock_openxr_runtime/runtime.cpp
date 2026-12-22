@@ -2852,6 +2852,10 @@ XrPosef world_pose(XrSpace space) {
 bool space_active(XrSpace space) {
   const auto& s = spaces.at(space);
   if (!script.active) return false;
+  // VENTURE_MOCK_HEAD_UNTRACKED: the reference spaces are placed but the head is not
+  // tracked yet, as when a game makes its spaces before the headset is on.
+  if (!s.action && s.type == XR_REFERENCE_SPACE_TYPE_VIEW && venture::environment::getenv("VENTURE_MOCK_HEAD_UNTRACKED"))
+    return false;
   if (!s.action || gaze_action(s.action)) return true;
   auto it = action_states.find({s.action, s.hand});
   return it != action_states.end() && it->second.active;
