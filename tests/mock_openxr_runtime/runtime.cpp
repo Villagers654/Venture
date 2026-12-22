@@ -2833,8 +2833,17 @@ XrPosef world_pose(XrSpace space) {
   } else if (s.type == XR_REFERENCE_SPACE_TYPE_VIEW) pose = script.head;
   else if (s.type == XR_REFERENCE_SPACE_TYPE_LOCAL || s.type == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR) {
     // VENTURE_MOCK_UPSIDE_DOWN_LOCAL: SteamVR without a room setup puts both
-    // at the STAGE origin turned upside down (half a turn about Z).
-    if (venture::environment::getenv("VENTURE_MOCK_UPSIDE_DOWN_LOCAL")) return venture::xr::compose({{0, 0, 1, 0}, {0, 0, 0}}, s.offset);
+    // at the STAGE origin turned upside down (half a turn about Z). A value
+    // above 1 turns them over only once that many frames were waited for, as
+    // SteamVR did seconds after a game had started it.
+    if (const char* text = venture::environment::getenv("VENTURE_MOCK_UPSIDE_DOWN_LOCAL")) {
+      const auto after_frames = std::strtoul(text, nullptr, 10);
+      if (after_frames <= 1 || stats.waits >= after_frames)
+        return venture::xr::compose({{0, 0, 1, 0}, {0, 0, 0}}, s.offset);
+    }
+    // VENTURE_MOCK_LOCAL_ON_FLOOR: SteamVR with its seated origin left at the
+    // standing one puts both, upright, at the STAGE origin.
+    if (venture::environment::getenv("VENTURE_MOCK_LOCAL_ON_FLOOR")) return s.offset;
     pose = local_origin;
     if (s.type == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR) pose.position.y = 0;
   }
@@ -2843,6 +2852,10 @@ XrPosef world_pose(XrSpace space) {
 bool space_active(XrSpace space) {
   const auto& s = spaces.at(space);
   if (!script.active) return false;
+  // VENTURE_MOCK_HEAD_UNTRACKED: the reference spaces are placed but the head is not
+  // tracked yet, as when a game makes its spaces before the headset is on.
+  if (!s.action && s.type == XR_REFERENCE_SPACE_TYPE_VIEW && venture::environment::getenv("VENTURE_MOCK_HEAD_UNTRACKED"))
+    return false;
   if (!s.action || gaze_action(s.action)) return true;
   auto it = action_states.find({s.action, s.hand});
   return it != action_states.end() && it->second.active;
