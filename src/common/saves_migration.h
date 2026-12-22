@@ -20,11 +20,13 @@ fs::path account_data_dir(const fs::path &data, std::string_view key,
 // updates and their size checks never see or overwrite them. Players manage
 // mods in the launcher, not in this folder.
 fs::path mods_dir(const fs::path &data, std::string_view package, std::string_view pin = {});
+// The installed OBB or its same-named replacement in the selected folder.
+fs::path obb_source(const fs::path& installed, const fs::path& overrides);
 // Reconcile a dedicated Java/native OBB directory with the installed plan.
 // Hard links are an optimization; other filesystems use atomically published copies.
 // Files the game created there stay; expansion/asset files no longer installed go.
 void sync_obb_view(const fs::path& install, const fs::path& view,
-                   std::span<const std::string> names);
+                   std::span<const std::string> names, const fs::path& overrides = {});
 void publish_obb_file(const fs::path& source, const fs::path& view);
 // Where an installation's view goes: `view` when its folder can hard-link the
 // installed files, else beside the installation under .obb/<account>, so a games

@@ -1754,6 +1754,21 @@ TEST_CASE(
   CHECK(vg::vrapi_SetHapticVibrationBuffer(mobile, 1, &buffer) == 0);
   REQUIRE(ventureMockXrAwaitHaptics(pulses + 1, 200));
   vr::cancel_haptics();
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
+  ventureMockXrClearHapticLog();
+  // A decaying hit followed by silence plays as one finite pulse.
+  samples.fill(0);
+  samples[0] = 255;
+  samples[1] = 128;
+  buffer.time = double(venture::monotonic_ns()) * 1e-9 + 0.02;
+  pulses = ventureMockXrStats().haptic_pulses;
+  REQUIRE(vg::vrapi_SetHapticVibrationBuffer(mobile, 1, &buffer) == 0);
+  REQUIRE(ventureMockXrAwaitHaptics(pulses + 1, 200));
+  MockXrHapticRecord hit{};
+  REQUIRE(ventureMockXrHapticLog(&hit, 1) == 1);
+  CHECK(hit.duration_ns == 8'000'000);
+  CHECK(hit.amplitude == doctest::Approx(std::sqrt((1.f + std::pow(128.f / 255, 2)) / 2)));
+  vr::cancel_haptics();
   const auto expired_before = vr::expired_haptic_buffers();
   pulses = ventureMockXrStats().haptic_pulses;
   buffer.time = double(venture::monotonic_ns()) * 1e-9 - 1;
@@ -1768,10 +1783,13 @@ TEST_CASE(
   CHECK(vg::vrapi_SetHapticVibrationBuffer(mobile, 1, &buffer) == vr::abi::invalid);
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, 0) == 0);
   pulses = ventureMockXrStats().haptic_pulses;
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
+  const auto stops = ventureMockXrStats().haptic_stops;
   const float overdrive = 96.3344497680664f;
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, overdrive) == 0);
   REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   CHECK(ventureMockXrStats().haptic_pulses == pulses + 1);
+  CHECK(ventureMockXrStats().haptic_stops == stops);
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, -0.00035392120480537415f) == 0);
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, -0.5f) == 0);
   CHECK(vg::vrapi_SetHapticVibrationSimple(mobile, 1, std::nanf("")) == vr::abi::invalid);

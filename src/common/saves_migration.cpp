@@ -6,6 +6,7 @@
 #include "common/platform/win32/native_path.h"
 #endif
 #include <algorithm>
+#include <cctype>
 
 namespace venture {
 fs::path account_data_dir(const fs::path &data, std::string_view key,
@@ -157,8 +158,18 @@ fs::path mods_dir(const fs::path& data, std::string_view package, std::string_vi
     throw std::runtime_error("Invalid game package.");
   return data / "mods" / paths::from_utf8(pin.empty() ? std::string(package) : std::string(package) + "@" + std::string(pin));
 }
+fs::path obb_source(const fs::path& installed, const fs::path& overrides) {
+  if (overrides.empty()) return installed;
+  auto extension = paths::utf8(installed.extension());
+  std::ranges::transform(extension, extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  std::error_code ec;
+  if (extension != ".obb" || !fs::is_regular_file(installed, ec)) return installed;
+  const auto file = overrides / installed.filename();
+  if (fs::is_regular_file(file, ec) && !is_link(file) && fs::file_size(file, ec) > 0 && !ec) return file;
+  return installed;
+}
 void sync_obb_view(const fs::path& install, const fs::path& raw_view,
-                   std::span<const std::string> names) {
+                   std::span<const std::string> names, const fs::path& overrides) {
   if (fs::weakly_canonical(install) == fs::weakly_canonical(raw_view))
     throw std::runtime_error("OBB view must be separate from installation");
 #ifdef _WIN32
@@ -191,7 +202,8 @@ void sync_obb_view(const fs::path& install, const fs::path& raw_view,
     if (entry.path().extension() == ".obb" || std::ranges::find(published, Json(name)) != published.end())
       remove_tree(view, entry.path());
   }
-  for (const auto& name : names) publish_obb_file_locked(install / paths::from_utf8(name), view);
+  for (const auto& name : names)
+    publish_obb_file_locked(obb_source(install / paths::from_utf8(name), overrides), view);
   const Json current(std::vector<std::string>(names.begin(), names.end()));
   if (current != published) paths::atomic_write(record, current.dump());
 }

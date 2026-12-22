@@ -680,7 +680,7 @@ std::int32_t vrapi_SetHapticVibrationSimple(Mobile *mobile, std::uint32_t id, fl
          {"hand", id == 1 ? "/user/hand/left" : id == 2 ? "/user/hand/right" : "invalid"}});
     return invalid;
   }
-  cancel_haptics(controller_hand(id));
+  clear_haptic_buffer(controller_hand(id));
   XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
                         state().input.hands[controller_hand(id)]};
   // Host haptic calls run on the haptics worker, never under this lock (xr/haptic_sequence.h).

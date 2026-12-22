@@ -784,13 +784,32 @@ InstalledApk installed_apk(const fs::path &directory) {
     throw std::runtime_error("Invalid APK name in the installation.");
   return out;
 }
+// Publish a complete file under its installed name. Never touch the install
+// or an unrelated temporary file in a user-selected directory.
+bool copy_override(const fs::path &directory, const fs::path &folder, const fs::path &name, const fs::path &file) {
+  if (!folder.is_absolute() || !fs::is_directory(folder) || fs::equivalent(folder, directory))
+    throw std::runtime_error("Choose a mod folder separate from the game installation.");
+  const auto target = folder / name;
+  if (is_link(target)) throw std::runtime_error("The mod file is a link.");
+  if (fs::exists(target) && fs::equivalent(file, target)) return false;
+  const auto part = folder / (".venture-" + random_account_key() + ".part");
+  try {
+    fs::copy_file(file, part);
+    paths::replace_file(part, target);
+  } catch (...) {
+    std::error_code ignored;
+    fs::remove(part, ignored);
+    throw;
+  }
+  return true;
+}
 std::string file_sha256(const fs::path &file) {
   std::ifstream in(file, std::ios::binary);
   if (!in) throw std::runtime_error("Could not read " + paths::utf8(file.filename()) + ".");
   return digest::sha256(in);
 }
 }  // namespace
-bool replace_apk(const fs::path &directory, const fs::path &apk) {
+bool replace_apk(const fs::path &directory, const fs::path &apk, const fs::path &overrides) {
   auto current = installed_apk(directory);
   const auto manifest = android::read_apk(apk);
   const auto code = std::int64_t(number(Json(current.plan.version_code)));
@@ -800,6 +819,7 @@ bool replace_apk(const fs::path &directory, const fs::path &apk) {
     throw std::runtime_error("This APK is version " + manifest.version_name + " (" + std::to_string(manifest.version_code) +
                              "); the installed game is version " + current.plan.version + " (" +
                              current.plan.version_code + "). Install or import that version first.");
+  if (!overrides.empty()) return copy_override(directory, overrides, current.path.filename(), apk);
   const auto size = fs::file_size(apk);
   const auto hash = file_sha256(apk);
   std::error_code ec;
@@ -820,19 +840,51 @@ bool replace_apk(const fs::path &directory, const fs::path &apk) {
             paths::utf8(apk.filename()), size);
   return true;
 }
+fs::path override_folder(const fs::path &mods) {
+  const auto file = mods / "override-folder.txt";
+  std::error_code ec;
+  if (!fs::is_regular_file(file, ec) || is_link(file)) return {};
+  const auto folder = paths::from_utf8(paths::read(file));
+  return folder.is_absolute() ? folder : fs::path{};
+}
+void set_override_folder(const fs::path &mods, const fs::path &folder) {
+  if (!folder.empty() && (!folder.is_absolute() || !fs::is_directory(folder)))
+    throw std::runtime_error("Enter the full path to an existing mod folder.");
+  if (!folder.empty() && fs::is_directory(mods) && fs::equivalent(mods, folder))
+    throw std::runtime_error("Choose a separate folder outside Venture's managed mods directory.");
+  if (is_link(mods) || is_link(mods / "override-folder.txt.tmp"))
+    throw std::runtime_error("The mods folder or its settings file is a link.");
+  paths::atomic_write(mods / "override-folder.txt", paths::utf8(folder));
+}
+fs::path override_apk(const fs::path &folder, const fs::path &installed, std::string_view package, std::int64_t version) {
+  if (folder.empty()) return installed;
+  const auto file = folder / installed.filename();
+  std::error_code ec;
+  if (!fs::is_regular_file(file, ec) || is_link(file)) return installed;
+  const auto manifest = android::read_apk(file);
+  if (manifest.package != package || manifest.version_code != version)
+    throw std::runtime_error("The APK in the mod folder must match the installed game and version.");
+  return file;
+}
 std::vector<std::string> obb_names(const fs::path &directory) {
   std::vector<std::string> names;
   for (const auto &f : meta::parse_plan(paths::read_json(directory / "plan.json")).files)
-    if (f.kind == "obb" && paths::safe_name(f.name)) names.push_back(f.name);
+    if ((f.kind == "obb" || (f.kind == "asset" && lower(f.name).ends_with(".obb") &&
+                             fs::is_regular_file(directory / paths::from_utf8(f.name)))) && paths::safe_name(f.name))
+      names.push_back(f.name);
   return names;
 }
-void replace_obb(const fs::path &directory, std::string_view name, const fs::path &file) {
+void replace_obb(const fs::path &directory, std::string_view name, const fs::path &file, const fs::path &overrides) {
   const auto names = obb_names(directory);
   if (std::ranges::find(names, name) == names.end())
     throw std::runtime_error("This game has no expansion file " + std::string(name) + ".");
   std::error_code ec;
   if (!fs::is_regular_file(file, ec) || fs::file_size(file, ec) == 0)
     throw std::runtime_error(paths::utf8(file.filename()) + " is not an expansion file.");
+  if (!overrides.empty()) {
+    copy_override(directory, overrides, paths::from_utf8(name), file);
+    return;
+  }
   const auto target = directory / paths::from_utf8(name);
   if (fs::exists(target, ec) && fs::equivalent(file, target, ec)) return;
   const auto size = fs::file_size(file);

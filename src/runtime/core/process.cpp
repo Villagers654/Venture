@@ -101,6 +101,21 @@ void configure_game(const std::filesystem::path& install,
     config.apk = std::filesystem::absolute(install / filename); break;
   }
   if (config.apk.empty() || !std::filesystem::is_regular_file(config.apk)) throw std::runtime_error("APK from plan is absent");
+  // A version pinned beside the game's own install (meta::Plan::pinned) keeps
+  // its own app data, saves and caches, named by its folder
+  // ("<version code>-<binary id>"), so it never reads or downgrades the
+  // current save and the two never evict each other's translated code.
+  std::string pin;
+  if (plan.contains("pinned") && plan["pinned"] == true) {
+    pin = paths::utf8((std::filesystem::absolute(install) / "plan.json").lexically_normal().parent_path().filename());
+    const auto& binary = plan.contains("binaryId") ? plan["binaryId"] : nlohmann::json();
+    if (!binary.is_string() || pin != std::to_string(config.version_code) + "-" + binary.get<std::string>())
+      throw std::runtime_error("pinned version's folder does not match its plan");
+  }
+  const auto base = paths::data_dir();
+  const auto mod_root = mods_dir(base, config.package, pin);
+  const auto overrides = mods::override_folder(mod_root);
+  config.apk = mods::override_apk(overrides, config.apk, config.package, config.version_code);
   mz_zip_archive zip{};
   if (!mz_zip_reader_init_file(&zip, paths::utf8(paths::io_path(config.apk)).c_str(), 0)) throw std::runtime_error("cannot open APK ZIP");
   struct End { mz_zip_archive* zip; ~End() { mz_zip_reader_end(zip); } } end{&zip};
@@ -162,20 +177,8 @@ void configure_game(const std::filesystem::path& install,
             config.device_identity->device,
             chosen ? " (player's choice)"
             : config.device_identity == &native_device_identity() ? "" : " via Horizon compatibility mode");
-  auto base = paths::data_dir();
   config.passthrough = environment::passthrough_enabled();
   config.passthrough_key = environment::passthrough_color_key();
-  // A version pinned beside the game's own install (meta::Plan::pinned) keeps
-  // its own app data, saves and caches, named by its folder
-  // ("<version code>-<binary id>"), so it never reads or downgrades the
-  // current save and the two never evict each other's translated code.
-  std::string pin;
-  if (plan.contains("pinned") && plan["pinned"] == true) {
-    pin = paths::utf8((std::filesystem::absolute(install) / "plan.json").lexically_normal().parent_path().filename());
-    const auto& binary = plan.contains("binaryId") ? plan["binaryId"] : nlohmann::json();
-    if (!binary.is_string() || pin != std::to_string(config.version_code) + "-" + binary.get<std::string>())
-      throw std::runtime_error("pinned version's folder does not match its plan");
-  }
   config.data_dir = account_data_dir(base, config.account_key, config.package, pin);
   config.guest_cache_dir = config.data_dir / "cache";
   config.cache_dir = base / "cache" / config.package / (pin.empty() ? std::to_string(config.version_code) : pin);
@@ -227,14 +230,14 @@ void configure_game(const std::filesystem::path& install,
   // Expansion files an earlier Venture used from the mods folder replace the
   // installed ones once; that folder is not read for them any more.
   try {
-    mods::adopt_legacy_obbs(std::filesystem::absolute(install), obb_names, mods_dir(base, config.package));
+    if (overrides.empty()) mods::adopt_legacy_obbs(std::filesystem::absolute(install), obb_names, mod_root);
   } catch (const std::exception& e) {
     log::warn("mods", "Could not move the expansion files from the mods folder: {}", e.what());
   }
-  sync_obb_view(std::filesystem::absolute(install), config.obb_dir, obb_names);
+  sync_obb_view(std::filesystem::absolute(install), config.obb_dir, obb_names, overrides);
   // Installed mods (.qmod) and their loader at the /sdcard paths the loader reads.
   try {
-    mods::sync(mods_dir(base, config.package, pin), config.package, config.data_dir);
+    mods::sync(mod_root, config.package, config.data_dir);
   } catch (const std::exception& e) {
     log::warn("mods", "Could not put the mods in place: {}", e.what());
   }

@@ -1087,7 +1087,8 @@ bool search_field(const char* id, const char* hint, std::string* value, float wi
   return changed;
 }
 
-FieldResult text_field(const char* id, const char* hint, std::string* value, float width, int flags) {
+static FieldResult draw_field(const char* id, const char* hint, std::string* value, float width, int flags,
+                              bool* browse) {
   const float height = s(38), pad = s(14), r = s(10);
   const ImVec2 p = ImGui::GetCursorScreenPos();
   ImGui::PushID(id);
@@ -1106,16 +1107,38 @@ FieldResult text_field(const char* id, const char* hint, std::string* value, flo
   ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
   ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, text_y(ImGui::GetFont(), kBody, 0, height)});
-  ImGui::SetNextItemWidth(width - 2 * pad);
+  const float browse_w = browse ? s(44) : 0;
+  ImGui::SetNextItemWidth(width - 2 * pad - browse_w);
   FieldResult r_out;
   r_out.entered = ImGui::InputTextWithHint(id, hint, value, flags) && (flags & ImGuiInputTextFlags_EnterReturnsTrue);
   r_out.committed = ImGui::IsItemDeactivatedAfterEdit();
   ImGui::PopStyleVar();
   ImGui::PopStyleColor(3);
+  if (browse) {
+    const ImVec2 at{p.x + width - browse_w, p.y};
+    ImGui::SetCursorScreenPos(at);
+    const auto button = interact("##browse", {browse_w, height});
+    *browse = button.clicked;
+    dl->AddRectFilled(at, {p.x + width, p.y + height},
+                      color::alpha(color::stroke_hi, button.hover * 0.6f), r, ImDrawFlags_RoundCornersRight);
+    dl->AddLine({at.x, at.y + s(9)}, {at.x, at.y + height - s(9)}, color::stroke_hi);
+    draw_glyph(dl, icons::folder, kBody, {at.x + browse_w * 0.5f, at.y + height * 0.5f},
+               color::mix(color::text, color::accent_text, button.hover));
+  }
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy({width, height});
   ImGui::PopID();
   return r_out;
+}
+
+FieldResult text_field(const char* id, const char* hint, std::string* value, float width, int flags) {
+  return draw_field(id, hint, value, width, flags, nullptr);
+}
+
+LocationResult location_field(const char* id, const char* hint, std::string* value, float width) {
+  bool browse = false;
+  const auto field = draw_field(id, hint, value, width, 0, &browse);
+  return {field.committed, browse};
 }
 
 bool submit_field(const char* id, const char* hint, std::string* value, float width, char32_t glyph,

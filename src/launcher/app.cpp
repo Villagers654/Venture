@@ -625,26 +625,45 @@ void App::choose_import(bool folder) {
   }
 }
 
-void App::choose_game_folder(const std::string &app_id, FolderUse use) {
+void App::set_mod_location(const std::string &app_id, const fs::path &path) {
+  const auto *install = installed(app_id);
+  if (!install) throw std::runtime_error(i18n::tr("Install this game first."));
+  if (mods_busy_.contains(install->plan.package) || (running_.contains(app_id) && running_.at(app_id).process.active()))
+    throw std::runtime_error(i18n::tr("Close the game and finish installing mods before changing the mod folder."));
+  std::error_code ec;
+  if (!path.empty() && fs::equivalent(path, install->directory, ec))
+    throw std::runtime_error(i18n::tr("Choose a folder separate from the game installation."));
+  mods::set_override_folder(mods_folder(*install), path);
+  if (override_game_ == app_id) override_path_ = paths::utf8(path);
+  ++mods_generation_;
+}
+
+void App::choose_location(const std::string &app_id, LocationUse use, const std::string &initial) {
   struct Pick {
     App *app;
     std::string id;
-    FolderUse use;
+    LocationUse use;
+    std::string initial;
   };
   auto picked = [](void *data, const char *const *files, int) {
     std::unique_ptr<Pick> pick(static_cast<Pick *>(data));
     if (!files) {
-      log::warn("import", "The folder dialog failed: {}", SDL_GetError());
+      log::warn("launcher", "The location dialog failed: {}", SDL_GetError());
       return;
     }
     if (!*files) return;  // cancelled
     {
       std::lock_guard lock(pick->app->import_mutex_);
-      pick->app->folder_picks_.push_back({pick->id, paths::from_utf8(*files), pick->use});
+      pick->app->location_picks_.push_back({pick->id, paths::from_utf8(*files), pick->use});
     }
     pick->app->wake();
   };
-  SDL_ShowOpenFolderDialog(picked, new Pick{this, app_id, use}, window_, nullptr, false);
+  auto *pick = new Pick{this, app_id, use, initial};
+  const auto *start = pick->initial.empty() ? nullptr : pick->initial.c_str();
+  if (use == LocationUse::adb)
+    SDL_ShowOpenFileDialog(picked, pick, window_, nullptr, 0, start, false);
+  else
+    SDL_ShowOpenFolderDialog(picked, pick, window_, start, false);
 }
 
 void App::choose_controls_file(bool save, const std::string &game) {
@@ -695,20 +714,29 @@ void App::take_controls_files() {
 
 void App::take_import_picks() {
   std::vector<fs::path> picks;
-  std::vector<FolderPick> folder_picks;
+  std::vector<LocationPick> location_picks;
   {
     std::lock_guard lock(import_mutex_);
     picks.swap(import_picks_);
-    folder_picks.swap(folder_picks_);
+    location_picks.swap(location_picks_);
   }
   for (auto &p : picks) scan_local(p);
-  for (auto &[id, folder, use] : folder_picks)
+  for (auto &[id, selected, use] : location_picks)
     action([&] {
-      if (use == FolderUse::saves) {
-        import_saves_later(id, folder);
+      if (use == LocationUse::games || use == LocationUse::adb) {
+        auto next = settings_;
+        (use == LocationUse::games ? next.games : next.adb) = selected.lexically_normal();
+        apply_settings(std::move(next), true);
+        if (use == LocationUse::games) settings_games_ = paths::utf8(settings_.games);
+        else settings_adb_ = paths::utf8(settings_.adb);
         return;
       }
-      const auto path = fs::canonical(folder);
+      if (use == LocationUse::mods) return set_mod_location(id, selected);
+      if (use == LocationUse::saves) {
+        import_saves_later(id, selected);
+        return;
+      }
+      const auto path = fs::canonical(selected);
       if (!fs::is_directory(path) || path == path.root_path())
         throw std::runtime_error(i18n::tr("Choose a folder inside the drive."));
       auto next = settings_;
@@ -768,7 +796,7 @@ void App::choose_mod_file(const std::string &app_id, const std::string &obb) {
     }
     pick->app->wake();
   };
-  static SDL_DialogFileFilter filters[] = {{nullptr, "qmod;apk;zip;dll;so"}, {nullptr, "*"}};
+  static SDL_DialogFileFilter filters[] = {{nullptr, "qmod;apk;obb;zip;dll;so"}, {nullptr, "*"}};
   static SDL_DialogFileFilter obb_filters[] = {{nullptr, "obb"}, {nullptr, "*"}};
   // i18n: File type filters in the system's file picker for a game's mods (.qmod, .apk, .zip, .dll, .so) and expansion files (.obb).
   filters[0].name = i18n::tr("Mods");

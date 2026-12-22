@@ -196,6 +196,11 @@ struct FieldResult {
   bool committed = false;  // editing ended after a change
 };
 FieldResult text_field(const char* id, const char* hint, std::string* value, float width, int flags = 0);
+struct LocationResult {
+  bool committed;
+  bool browse;
+};
+LocationResult location_field(const char* id, const char* hint, std::string* value, float width);
 // A chip-high pill field that submits: true on Enter or its check button.
 bool submit_field(const char* id, const char* hint, std::string* value, float width, char32_t glyph,
                   bool enabled = true);

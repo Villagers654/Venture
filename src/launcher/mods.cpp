@@ -104,8 +104,9 @@ bool Core::add_mod_file(const fs::path &file, std::string_view shown_id) {
       throw std::runtime_error(trf("{0} is a mod for {1}, which is not installed.", manifest.name, manifest.package));
     }
     const auto package = target->plan.package;
-    const auto apk = apk_path(*target);
     const auto folder = mods_folder(*target);
+    const auto apk = mods::override_apk(mods::override_folder(folder), apk_path(*target), package,
+                                        number(Json(target->plan.version_code)));
     mods_busy_.insert(package);
     notice_ = trf("Installing {0}\xE2\x80\xA6", manifest.name);
     import_worker_->submit([this, file, package, apk, folder,
@@ -153,25 +154,28 @@ bool Core::add_mod_file(const fs::path &file, std::string_view shown_id) {
     const auto package = target->plan.package;
     const auto apk = apk_path(*target);
     const auto folder = mods_folder(*target);
+    const auto overrides = shows(Feature::runtime_mod_loader) ? mods::override_folder(folder) : fs::path{};
     // Also keeps the game from starting until the APK is in place.
     auto lock = save_lock(data_, package);
     mods_busy_.insert(package);
     notice_ = tr("Replacing the game's APK\xE2\x80\xA6");
-    import_worker_->submit([this, file, directory, package, apk, folder, lock,
+    import_worker_->submit([this, file, directory, package, apk, folder, overrides, lock,
                             offline = options_.offline](std::stop_token stop) -> Worker::Completion {
       std::string message, problem;
       try {
-        if (!mods::replace_apk(directory, file)) {
+        if (!mods::replace_apk(directory, file, overrides)) {
           message = tr("This APK is already installed.");
         } else {
+          const auto active = overrides.empty() ? apk : overrides / apk.filename();
           std::optional<mods::Loader> loader;
           try {
-            loader = mods::apk_loader(apk);
+            loader = mods::apk_loader(active);
           } catch (const std::exception &) {
           }
           message = loader ? trf("Installed the patched APK ({0} mod loader). Saves and settings stay.", mods::loader_name(*loader))
                            : tr("Installed the APK. Saves and settings stay.");
-          problem = ensure_loader(folder, apk, offline, stop);
+          if (!overrides.empty()) message = tr("Saved the APK in the mod folder.");
+          problem = ensure_loader(folder, active, offline, stop);
         }
       } catch (...) {
         problem = exception_text();
@@ -280,27 +284,29 @@ void Core::replace_game_file(std::string_view app_id, const std::string &name, c
                                           : tr("Close the game before replacing its expansion file."));
   const auto directory = install->directory;
   const auto package = install->plan.package;
+  const auto overrides = shows(Feature::runtime_mod_loader) ? mods::override_folder(mods_folder(*install)) : fs::path{};
   auto lock = save_lock(data_, package);
   mods_busy_.insert(package);
   notice_ = name.empty() ? tr("Replacing the game's APK…") : trf("Replacing {0}\xE2\x80\xA6", name);
-  import_worker_->submit([this, directory, package, name, file, lock](std::stop_token) -> Worker::Completion {
+  import_worker_->submit([this, directory, package, name, file, overrides, lock](std::stop_token) -> Worker::Completion {
     std::string problem;
     bool changed = true;
     try {
       const auto source = import::open_document(file);
       if (!source) throw std::runtime_error(tr("Could not open the selected file."));
       if (name.empty()) changed = mods::replace_apk(directory, *source);
-      else mods::replace_obb(directory, name, *source);
+      else mods::replace_obb(directory, name, *source, overrides);
     } catch (...) {
       problem = exception_text();
     }
-    return [this, package, name, problem, changed] {
+    return [this, package, name, problem, changed, overrides] {
       mods_busy_.erase(package);
       ++mods_generation_;
       rescan();
       if (!problem.empty()) error(problem);
       else if (!changed) notice_ = tr("This APK is already installed.");
       else if (name.empty()) notice_ = tr("APK replaced. Press Play to install the updated game.");
+      else if (!overrides.empty()) notice_ = trf("Saved {0} in the mod folder.", name);
       else notice_ = trf("Replaced {0}. Restore downloads the store's file again.", name);
     };
   });

@@ -130,7 +130,8 @@ void complete_frame(); // Both API/session locks held; successful end or empty d
 void wake_frame_waiters();
 XrResult initialize_input();
 void destroy_input();
-void cancel_haptics(int hand = -1);
+void cancel_haptics();
+void clear_haptic_buffer(int hand);
 std::uint64_t expired_haptic_buffers();
 XrResult sync_input();
 XrTime time_from_seconds(double);

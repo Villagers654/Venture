@@ -127,11 +127,17 @@ void set_loader_file(const fs::path &mods, const fs::path &file);
 // Where Scotland2's patchers get it: its latest release.
 inline constexpr const char *scotland2_url = "https://github.com/sc2ad/scotland2/releases/latest/download/libsl2.so";
 
-// Expansion files (OBB) the player replaces: `file` is written over the
-// installed `name` (an "obb" file of the install's plan) in the game's folder.
+// With a custom override folder both replacement functions publish there
+// under the installed filename, leaving the installation and plan unchanged.
+// Without an override folder, `file` is written over the
+// installed `name` (including .obb assets in the plan) in the game's folder.
 // The store's file is not kept: library::replaced_file keeps such an install
 // complete, and downloading the game again brings the store's file back.
-void replace_obb(const fs::path &directory, std::string_view name, const fs::path &file);
+void replace_obb(const fs::path &directory, std::string_view name, const fs::path &file, const fs::path &overrides = {});
+// Optional per-game source of same-name APK and OBB files at launch.
+fs::path override_folder(const fs::path &mods);
+void set_override_folder(const fs::path &mods, const fs::path &folder);
+fs::path override_apk(const fs::path &folder, const fs::path &installed, std::string_view package, std::int64_t version);
 // The OBB files an install's plan names, in its order.
 std::vector<std::string> obb_names(const fs::path &directory);
 // Earlier Venture versions used a same-named file in the mods folder in place
@@ -140,12 +146,12 @@ std::vector<std::string> obb_names(const fs::path &directory);
 std::vector<std::string> adopt_legacy_obbs(const fs::path &install, const std::vector<std::string> &names,
                                            const fs::path &mods);
 
-// A patched APK replaces an installed game's APK in place (`directory`, its
+// Without an override folder a patched APK replaces an installed game's APK in place (`directory`, its
 // version folder): same package, same version code, so its expansion files,
 // add-ons, saves and settings all stay. The APK it replaces first is kept as
 // <apk>.original for restore_apk. False when the install already has this APK.
 // Throws for another package or version.
-bool replace_apk(const fs::path &directory, const fs::path &apk);
+bool replace_apk(const fs::path &directory, const fs::path &apk, const fs::path &overrides = {});
 // The kept original APK of an install; empty when there is none.
 fs::path original_apk(const fs::path &directory);
 // Puts the original APK back.

@@ -749,6 +749,57 @@ TEST_CASE("a partly downloaded install names the files that make it so") {
   write("gone.bin", 6);
   CHECK(library::install_problems(d.root, plan).empty());
 }
+TEST_CASE("the mod folder overrides matching APK and OBB files without replacing the installation") {
+  Directory d;
+  const auto install = d.root / "install", folder = d.root / "custom", mods_root = d.root / "mods";
+  const auto view = d.root / "view";
+  apk(install / "game.apk", "com.example.game", 7);
+  write(install / "data.obb", "store");
+  meta::Plan plan{"1234567", "99", "com.example.game", "1.0", "7", {}};
+  plan.files = {{{}, "game.apk", {}, "apk", fs::file_size(install / "game.apk")},
+                {{}, "data.obb", {}, "asset", 5}, {{}, "extra.bin", {}, "asset", 4}};
+  paths::atomic_write(install / "plan.json", plan.json().dump(2));
+  const auto names = mods::obb_names(install);
+  REQUIRE(names == std::vector<std::string>{"data.obb"});
+  CHECK_THROWS(mods::set_override_folder(mods_root, "relative"));
+  fs::create_directories(folder);
+  write(d.root / "modded.obb", "custom");
+  CHECK_THROWS(mods::replace_obb(install, "data.obb", d.root / "modded.obb", install));
+  CHECK_THROWS(mods::replace_obb(install, "../other.obb", d.root / "modded.obb", folder));
+  mods::replace_obb(install, "data.obb", d.root / "modded.obb", folder);
+  mods::set_override_folder(mods_root, folder);
+  REQUIRE(mods::override_folder(mods_root) == folder);
+  const auto select = [&] { return mods::override_apk(folder, install / "game.apk", plan.package, 7); };
+  CHECK(select() == install / "game.apk");
+  apk(folder / "game.apk", "com.example.other", 7);
+  CHECK_THROWS(select());
+  apk(folder / "game.apk", plan.package, 8);
+  CHECK_THROWS(select());
+  CHECK_THROWS(mods::replace_apk(install, folder / "game.apk", folder));
+  apk(d.root / "patched.apk", plan.package, 7, 100);
+  const auto original = paths::read(install / "game.apk");
+  CHECK(mods::replace_apk(install, d.root / "patched.apk", folder));
+  CHECK_FALSE(mods::replace_apk(install, folder / "game.apk", folder));
+  CHECK(paths::read(install / "game.apk") == original);
+  CHECK(paths::read(folder / "game.apk") == paths::read(d.root / "patched.apk"));
+  CHECK(select() == folder / "game.apk");
+  sync_obb_view(install, view, names, mods::override_folder(mods_root));
+  CHECK(paths::read(view / "data.obb") == "custom");
+  write(install / "other.OBB", "original");
+  write(folder / "other.OBB", "");
+  CHECK(obb_source(install / "other.OBB", folder) == install / "other.OBB");
+  write(folder / "other.OBB", "replacement");
+  CHECK(obb_source(install / "other.OBB", folder) == folder / "other.OBB");
+  write(folder / "missing.obb", "replacement");
+  CHECK(obb_source(install / "missing.obb", folder) == install / "missing.obb");
+  CHECK(paths::read(install / "data.obb") == "store");
+  mods::set_override_folder(mods_root, {});
+  sync_obb_view(install, view, names, mods::override_folder(mods_root));
+  CHECK(paths::read(view / "data.obb") == "store");
+  CHECK(paths::read(folder / "data.obb") == "custom");
+  mods::replace_obb(install, "data.obb", folder / "data.obb");
+  CHECK(paths::read(install / "data.obb") == "custom");
+}
 TEST_CASE("a patched APK replaces an installed game's APK in place, and the original comes back") {
   Directory d;
   const auto dir = d.root / "com.example.game" / "7";

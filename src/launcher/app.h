@@ -305,14 +305,15 @@ private:
   std::string save_import_target_;
   std::string share_target_;
   void draw_share_folder();
-  enum class FolderUse { saves, share };
-  struct FolderPick {
+  enum class LocationUse { saves, share, games, adb, mods };
+  struct LocationPick {
     std::string id;
-    fs::path folder;
-    FolderUse use;
+    fs::path path;
+    LocationUse use;
   };
-  std::vector<FolderPick> folder_picks_;
-  void choose_game_folder(const std::string &app_id, FolderUse use);
+  std::vector<LocationPick> location_picks_;
+  void choose_location(const std::string &app_id, LocationUse use, const std::string &initial = {});
+  void set_mod_location(const std::string &app_id, const fs::path &path);
   // Mods: a dropped file goes to its game's mods (add_mod_file), else to the
   // import page; "Add mods" on a game's Mods tab picks files for that game.
   void take_dropped(const fs::path &file);
@@ -333,12 +334,15 @@ private:
     std::vector<mods::Installed> mods;
     std::vector<mods::Item> items;
     std::optional<mods::Loader> apk_loader;
+    fs::path overrides;
+    std::vector<std::string> overridden_obbs;
     std::vector<std::string> obbs;  // the install's expansion files
-    bool loader_present = false, original_apk = false;
+    bool original_apk = false;
     fs::path folder;                         // the Mods folder the game made, if any
     std::vector<mods::FolderMod> folder_mods;  // its contents
   };
   ModsView mods_view_;
+  std::string override_game_, override_path_;
   // Controls files: a dialog to read one into, or save the shown controller's
   // controls from, the Controls page or a game's Controls tab (`game`: "" for the page).
   void choose_controls_file(bool save, const std::string &game);

@@ -20,7 +20,7 @@ struct Buffer {
   XrSession session;
   XrHapticActionInfo action;
   std::int64_t start;
-  std::vector<std::uint8_t> samples;
+  std::deque<venture::xr::HapticSample> samples;
   std::size_t played = 0;
   std::int64_t submitted = 0;
 };
@@ -53,32 +53,39 @@ struct Haptics {
           delay = std::min(delay, due - now);
           continue;
         }
-        auto index = std::size_t(std::max(std::int64_t(b.played), (now - b.start) / sample_ns));
-        if (index >= b.samples.size()) {
-          if (b.played < b.samples.size()) {
+        // A short scheduling delay should not erase the attack. A genuinely
+        // expired buffer is still dropped and subsequent windows stay on time.
+        auto late = std::size_t((now - due) / sample_ns);
+        if (late >= b.samples.size()) {
+          if (!b.samples.empty()) {
             expired_buffers.fetch_add(1, std::memory_order_relaxed);
-            const auto peak = *std::max_element(b.samples.begin() + b.played, b.samples.end());
+            const auto peak = std::ranges::max_element(b.samples, {}, &venture::xr::HapticSample::amplitude);
             av::emit({{"kind", "haptic_buffer_drop"}, {"api", "vrapi_buffer"}, {"reason", "expired"},
                 {"hand", hand == 0 ? "/user/hand/left" : "/user/hand/right"},
                 {"submit_ns", b.submitted}, {"scheduled_start_ns", b.start}, {"worker_ns", now},
-                {"buffer_samples", b.samples.size()}, {"played_samples", b.played},
-                {"expired_samples", b.samples.size() - b.played}, {"amplitude", float(peak) / 255}});
+                {"buffer_samples", b.played + b.samples.size()}, {"played_samples", b.played},
+                {"expired_samples", b.samples.size()}, {"amplitude", peak->amplitude}});
           }
           queue.pop_front();
           delay = 0;
           continue;
         }
-        auto end = index + 1;
-        while (end < b.samples.size() && b.samples[end] == b.samples[index])
-          ++end;
-        XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr,
-                                std::int64_t(end - index) * sample_ns, XR_FREQUENCY_UNSPECIFIED,
-                                float(b.samples[index]) / 255};
-        // The host call runs on the haptics worker, in order with stops (xr/haptic_sequence.h).
-        venture::xr::queue_vibration("vrapi_buffer", b.session, b.action, pulse, "host_pulse");
-        b.played = end;
+        if (!b.played && now - due < venture::xr::host_pulse_spacing) late = 0;
+        // Use the same envelope as emulated OpenXR PCM. Sending each 4 ms
+        // sample separately can overwrite a short hit before the host plays it.
+        for (std::size_t i = 0; i < late; ++i) b.samples.pop_front();
+        const auto output = venture::xr::next_host_pulse(b.samples);
+        if (output.duration) {
+          XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr, output.duration,
+                                  XR_FREQUENCY_UNSPECIFIED, output.amplitude};
+          venture::xr::queue_vibration("vrapi_buffer", b.session, b.action, pulse, "host_pulse");
+        } else if (!b.played) {
+          // Leading silence replaces any still-playing pulse from the previous stream.
+          venture::xr::queue_stop("vrapi_buffer", b.session, b.action, "host_stop");
+        }
+        b.played += late + std::size_t(output.span / sample_ns);
         delay = std::min(delay,
-                         std::max<std::int64_t>(0, b.start + std::int64_t(end) * sample_ns - now));
+                         std::max<std::int64_t>(0, b.start + std::int64_t(b.played) * sample_ns - now));
       }
       // Woken by new buffers, cancellation or shutdown; only haptics run on
       // this worker. Frame pacing remains on the application's render thread.
@@ -92,18 +99,25 @@ Haptics &haptics() {
 }
 } // namespace
 std::uint64_t expired_haptic_buffers() { return expired_buffers.load(std::memory_order_relaxed); }
-void cancel_haptics(int hand) {
+// A simple vibration supersedes the buffered stream on this hand. OpenXR
+// replaces its output directly, so a separate host stop would interrupt it.
+void clear_haptic_buffer(int hand) {
   auto &h = haptics();
   std::lock_guard lock(h.mutex);
-  for (int i = 0; i < 2; ++i)
-    if (hand < 0 || hand == i) {
-      h.buffers[i].clear();
-      if (session().handle && state().input.haptic) {
-        XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
-                              state().input.hands[i]};
-        venture::xr::queue_stop("vrapi_buffer", session().handle, ai, "host_stop");
-      }
+  h.buffers[hand].clear();
+  h.changed.notify_all();
+}
+void cancel_haptics() {
+  auto &h = haptics();
+  std::lock_guard lock(h.mutex);
+  for (int i = 0; i < 2; ++i) {
+    h.buffers[i].clear();
+    if (session().handle && state().input.haptic) {
+      XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
+                            state().input.hands[i]};
+      venture::xr::queue_stop("vrapi_buffer", session().handle, ai, "host_stop");
     }
+  }
   h.changed.notify_all();
 }
 namespace guest {
@@ -130,25 +144,24 @@ std::int32_t vrapi_SetHapticVibrationBuffer(Mobile *mobile, std::uint32_t id,
   auto &h = haptics();
   std::lock_guard queue_lock(h.mutex);
   auto &queue = h.buffers[controller_hand(id)];
-  if (queue.size() >= 8)
-    return rejected(invalid_operation);
   // A new stream at or before the old tail replaces that tail. Explicit end
   // markers cancel any later work; already submitted finite pulses expire.
   while (!queue.empty() && queue.back().start >= start)
     queue.pop_back();
+  if (buffer->count && queue.size() >= 8) return rejected(invalid_operation);
   if (!queue.empty()) {
     auto &tail = queue.back();
-    if (tail.start + std::int64_t(tail.samples.size()) * sample_ns > start) {
-      tail.samples.resize(std::size_t((start - tail.start) / sample_ns));
-      tail.played = std::min(tail.played, tail.samples.size());
-    }
+    const auto keep = std::size_t((start - tail.start) / sample_ns);
+    if (keep < tail.played + tail.samples.size())
+      tail.samples.resize(keep > tail.played ? keep - tail.played : 0);
   }
   if (buffer->count) {
     Buffer b{
         session().handle,
         {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic, state().input.hands[controller_hand(id)]},
-        start,
-        std::vector<std::uint8_t>(buffer->samples, buffer->samples + buffer->count)};
+        start, {}};
+    for (std::uint32_t i = 0; i < buffer->count; ++i)
+      b.samples.push_back({float(buffer->samples[i]) / 255, sample_ns});
     b.submitted = now;
     queue.push_back(std::move(b));
   } else if (buffer->terminated) {

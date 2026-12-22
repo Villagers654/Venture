@@ -176,6 +176,9 @@ XrResult ensure_host_chain(Ring &ring, std::size_t chain) {
     return apply_host_sampler(h, ring.sampler);
   XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
   ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+  // The desktop blit reads the resolved host image, including for MSAA guest rings.
+  if (!(chain & 2) && venture::xr::mirror_mode() != venture::xr::MirrorMode::off)
+    ci.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
   if (chain & 2) ci.usageFlags |= XR_SWAPCHAIN_USAGE_SAMPLED_BIT;  // drawn layers sample it
   // Drawn layers sample the whole ring; displayed chains take its presentation size.
   const bool sized = !(chain & 2) && ring.present.width && ring.present.height;
@@ -213,6 +216,7 @@ XrResult ensure_host_chain(Ring &ring, std::size_t chain) {
   return r;
 }
 struct Submission {
+  venture::xr::MirrorSource pending_mirror{};
   bool batched = xr_images()->begin_handoff_batch();
   struct Release { XrSwapchain chain; VkImage image; };
   std::vector<Release> releases;
@@ -223,6 +227,9 @@ struct Submission {
     if (batched) {
       batched = false;
       result = xr_images()->end_handoff_batch();
+      // The eye is ready now and still acquired until the release loop below.
+      if (XR_SUCCEEDED(result) && pending_mirror.image)
+        venture::xr::mirror_capture(session().binding, session().uses_shared_gpu, pending_mirror);
     }
     if (before_release) {
       const auto drawn = before_release();
@@ -390,12 +397,13 @@ struct Submission {
       if (XR_FAILED(r)) return r;
       r = copied_result;
       // Before the image goes back to the runtime; a batched copy is not submitted yet.
-      if (XR_SUCCEEDED(r) && mirror_layer && eye == mirror_eye && !mirrored && !batched && ring.desc.samples == 1 &&
+      if (XR_SUCCEEDED(r) && mirror_layer && eye == mirror_eye && !mirrored &&
           venture::xr::mirror_ready()) {
         mirrored = true;
         venture::xr::MirrorSource source{h.images[acquired].image, h.format, out.imageArrayIndex, out.imageRect};
         venture::xr::mirror_axis(mirror_fov, source.axis_x, source.axis_y);
-        venture::xr::mirror_capture(session().binding, session().uses_shared_gpu, source);
+        if (batched) pending_mirror = source;
+        else venture::xr::mirror_capture(session().binding, session().uses_shared_gpu, source);
       }
       XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
       XrResult released;

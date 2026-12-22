@@ -257,6 +257,7 @@ void empty_state(char32_t glyph, std::string_view headline, std::string_view sub
 }
 
 float g_row_end = -1;  // window y just below the last setting_row()
+constexpr float kSettingPad = 12;
 constexpr float kHelpIcon = 24;  // a setting's help icon button
 
 // Settings-style row inside a card: a one-line title left, centred on the
@@ -268,7 +269,7 @@ void setting_row(std::string_view title_text, std::string_view /*description*/, 
                  Control control, AfterTitle after_title = nullptr) {
   float avail = ImGui::GetContentRegionAvail().x;
   float left = std::max(s(120), avail - control_w - s(24));
-  float pad = s(12), spacing = ImGui::GetStyle().ItemSpacing.y;
+  float pad = s(kSettingPad), spacing = ImGui::GetStyle().ItemSpacing.y;
   ImVec2 start = ImGui::GetCursorPos(), screen = ImGui::GetCursorScreenPos();
   const auto title = ellipsize(fonts().regular, kBody, title_text, left);
   ImVec2 ts = measure(fonts().regular, kBody, title);
@@ -307,6 +308,7 @@ constexpr ImU32 kDonateHeart = IM_COL32(255, 94, 91, 255);
 // an optional icon, a title, a short message, optional rows or a progress bar
 // (dialog_progress), and dialog_footer(). The card floats on the dimmed page
 // with a hairline edge; nothing inside it is boxed or ruled off.
+constexpr float kDialogPadding = 28;
 float g_dialog_w = 0;  // content width of the open dialog
 // Exactly `px` (unscaled) between the last item and the next, item spacing included.
 void dialog_space(float px) {
@@ -314,7 +316,7 @@ void dialog_space(float px) {
 }
 bool begin_dialog(const char* id, float width) {
   ImGui::SetNextWindowSize({s(width), 0}, ImGuiCond_Appearing);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(28), s(28)});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(kDialogPadding), s(kDialogPadding)});
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, s(20));
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, std::max(1.f, std::round(s(1))));
   ImGui::PushStyleColor(ImGuiCol_PopupBg, color::surface);
@@ -324,7 +326,7 @@ bool begin_dialog(const char* id, float width) {
     ImGui::PopStyleColor(2);
     ImGui::PopStyleVar(3);
   }
-  g_dialog_w = s(width) - s(56);
+  g_dialog_w = s(width) - 2 * s(kDialogPadding);
   return open;
 }
 // The glyph before a dialog's title, in its tint: what kind of question this
@@ -340,7 +342,7 @@ inline DialogIcon danger(char32_t glyph) { return {glyph, color::danger}; }
 inline DialogIcon success() { return {icons::check, color::positive}; }
 inline DialogIcon failure() { return {icons::error, color::danger}; }
 }  // namespace dialog_icon
-void dialog_text(std::string_view title, std::string_view message, DialogIcon icon = {}) {
+void dialog_text(std::string_view title, std::string_view message, DialogIcon icon = {}, float content_pad = 0) {
   // The glyph sits in front of the title's first line, centered on its capitals.
   const float indent = icon.glyph ? s(32) : 0;
   if (icon.glyph) {
@@ -352,8 +354,9 @@ void dialog_text(std::string_view title, std::string_view message, DialogIcon ic
   ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + g_dialog_w - indent);
   text(fonts().semibold, kTitle, color::text, title);
   ImGui::PopTextWrapPos();
+  // Match the top inset even when the first control has its own padding.
+  dialog_space(kDialogPadding - content_pad);
   if (!message.empty()) {
-    dialog_space(8);
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + g_dialog_w);
     text(fonts().regular, kBody, color::text2, message);
     ImGui::PopTextWrapPos();
@@ -386,7 +389,7 @@ struct DialogButton {
 // main one last, under the content. Returns the button clicked, or -1.
 int dialog_footer(std::initializer_list<DialogButton> buttons, const std::function<void(float)>& extra = {}) {
   const float h = s(40);
-  dialog_space(ImGui::GetCursorPosY() == g_row_end ? 12 : 28);  // a setting row brings its own padding
+  dialog_space(kDialogPadding - (ImGui::GetCursorPosY() == g_row_end ? kSettingPad : 0));  // a setting row brings its own padding
   const ImVec2 row = ImGui::GetCursorPos();
   if (extra) extra(h);
   float total = -s(10);
@@ -1915,8 +1918,7 @@ void App::draw_game_page(const std::vector<download::Job>& jobs) {
     auto draw_folder = [&] {
       if (!tools) return;
       ImGui::SameLine(0, s(6));
-      // i18n: Tooltip on the folder button beside Play on a game's page.
-      if (icon_button("folder", icons::folder, tr("Open game folder"), 46, true, true))
+      if (icon_button("folder", icons::folder, nullptr, 46, true, true))
         action([&] { open_folder(partial->directory); });
     };
     auto draw_more = [&] {
@@ -2517,11 +2519,22 @@ void App::draw_game_mods(const meta::Game& g, float width) {
     try {
       v.mods = mods::list(folder);
       v.items = mods::items(folder);
-      v.loader_present = !mods::loader_file(folder).empty();
       v.original_apk = !mods::original_apk(install->directory).empty();
       v.obbs = mods::obb_names(install->directory);
       const auto apk = std::ranges::find(install->plan.files, std::string("apk"), &meta::File::kind);
-      if (apk != install->plan.files.end()) v.apk_loader = mods::apk_loader(install->directory / paths::from_utf8(apk->name));
+      if (shows(Feature::runtime_mod_loader)) v.overrides = mods::override_folder(folder);
+      if (!v.overrides.empty()) {
+        for (const auto& name : v.obbs) {
+          const auto path = install->directory / paths::from_utf8(name);
+          if (obb_source(path, v.overrides) != path) v.overridden_obbs.push_back(name);
+        }
+      }
+      if (apk != install->plan.files.end()) {
+        const auto installed = install->directory / paths::from_utf8(apk->name);
+        const auto active = mods::override_apk(v.overrides, installed, package, number(Json(install->plan.version_code)));
+        if (active != installed) v.original_apk = false;
+        v.apk_loader = mods::apk_loader(active);
+      }
       v.folder = mods::folder_mods_dir(game_storage(*install));
       if (!v.folder.empty()) v.folder_mods = mods::folder_mods(v.folder);
     } catch (const std::exception& e) {
@@ -2550,7 +2563,6 @@ void App::draw_game_mods(const meta::Game& g, float width) {
     v.mods = {hook, sabers, songs};
     v.items = {{"qsaber", "Laser.qsaber", {}}};
     v.apk_loader = mods::Loader::scotland2;
-    v.loader_present = true;
     v.original_apk = true;
     v.obbs = {"main.7.com.example.moddable.obb", "patch.7.com.example.moddable.obb"};
     v.folder = "Mods";
@@ -2578,25 +2590,26 @@ void App::draw_game_mods(const meta::Game& g, float width) {
     }
   };
   auto row = [&](const char* id, std::string_view title, std::string_view sub, ImU32 sub_color, float controls_w,
-                 auto&& controls, bool last, std::string_view tip = {}) {
+                 auto&& controls, bool last, std::string_view tag = {}) {
     ImGui::PushID(id);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = ImGui::GetContentRegionAvail().x, h = s(kRowH), text_w = w - controls_w - s(24);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float cy = std::round(p.y + h * 0.5f);
-    const auto shown_title = ellipsize(rf, kBody, title, text_w);
+    const float tag_space = tag.empty() ? 0 : s(10) + badge_width(tag);
+    const auto shown_title = ellipsize(rf, kBody, title, text_w - tag_space);
     const auto shown_sub = ellipsize(rf, kSmall, sub, text_w);
     if (sub.empty()) {
       draw_text(dl, rf, kBody, {std::round(p.x), text_y(rf, kBody, p.y, h)}, color::text, shown_title);
+      if (!tag.empty()) {
+        const float end_x = p.x + measure(rf, kBody, shown_title).x;
+        ImGui::SetCursorScreenPos({std::round(end_x + s(10)), cy - s(11)});
+        badge(tag, color::accent_text, color::accent_wash);
+      }
     } else {
       draw_text(dl, rf, kBody, {std::round(p.x), text_y(rf, kBody, cy - s(21), s(21))}, color::text, shown_title);
       draw_text(dl, rf, kSmall, {std::round(p.x), text_y(rf, kSmall, cy + s(1), s(19))}, sub_color, shown_sub);
     }
-    // The whole text in a tooltip when it does not fit, and what more it has to say.
-    if ((!tip.empty() || shown_title != title || shown_sub != sub) &&
-        ImGui::IsMouseHoveringRect(p, {p.x + text_w, p.y + h}))
-      tooltip((sub.empty() ? std::string(title) : std::string(title) + "\n" + std::string(sub)) +
-              (tip.empty() ? std::string() : "\n\n" + std::string(tip)));
     Right right{p.x + w, cy, s(kControlGap)};
     controls(right);
     if (!last) hline(dl, p.x, p.x + w, p.y + h);
@@ -2620,7 +2633,7 @@ void App::draw_game_mods(const meta::Game& g, float width) {
     card("mods-apk", {}, [&] {
       const std::string replace = tr("Replace APK");
       const std::string restore = tr("Restore original APK");
-      row("apk", tr("Game APK"), tr("Choose a patched APK for this game and version."), color::text3,
+      row("apk", tr("Game APK"), {}, color::text3,
           button_width(replace, icons::folder), [&](Right& r) {
         const float w = button_width(replace, icons::folder);
         ImGui::SetCursorScreenPos(r.next(w, s(kControlH)));
@@ -2629,7 +2642,7 @@ void App::draw_game_mods(const meta::Game& g, float width) {
       }, !v.original_apk);
       if (v.original_apk) {
         const float w = button_width(restore);
-        row("original", tr("Original APK"), tr("Saves and settings stay."), color::text3, w, [&](Right& r) {
+        row("original", tr("Original APK"), {}, color::text3, w, [&](Right& r) {
           ImGui::SetCursorScreenPos(r.next(w, s(kControlH)));
           if (button(restore.c_str(), 0, Tone::secondary, {w, s(kControlH)}, !running && !busy))
             action([&] { restore_original_apk(g.id); });
@@ -2646,31 +2659,36 @@ void App::draw_game_mods(const meta::Game& g, float width) {
       ImGui::SetCursorScreenPos(r.next(add_w, s(kControlH)));
       if (button((add_label + "##mods-add").c_str(), icons::add, Tone::secondary, {add_w, s(kControlH)}, !busy))
         choose_mod_file(g.id);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        // i18n: Tooltip of a game's "Add mods" button.
-        tooltip(tr("Mod packages, patched APKs and mod files. You can also drop them here."));
     }, false);
-    std::string status;
-    ImU32 tone = color::text3;
-    if (!v.apk_loader) {
-      status = tr("None: the APK is not patched");
-      if (!v.mods.empty()) tone = color::warning;
-    } else if (*v.apk_loader == mods::Loader::scotland2 && !v.loader_present) {
-      status = tr("Scotland2: libsl2.so is missing");
-      tone = color::warning;
-    } else {
-      status = mods::loader_name(*v.apk_loader);
+    if (override_game_ != g.id) {
+      override_game_ = g.id;
+      override_path_ = paths::utf8(v.overrides);
     }
     const bool folders = shows(Feature::game_data_folders);
-    row("loader", tr("Mod loader"), status, tone, restore_w, [&](Right& r) {
-      if (!v.original_apk) return;
-      ImGui::SetCursorScreenPos(r.next(restore_w, s(kControlH)));
-      if (button((restore + "##mods-restore").c_str(), 0, Tone::secondary, {restore_w, s(kControlH)}, !running && !busy))
-        action([&] { restore_original_apk(g.id); });
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        tooltip(tr("Puts back the unpatched APK. Saves stay."));
-    }, !folders, v.apk_loader ? std::string_view() : std::string_view(tr("Patch it with QuestPatcher or ModsBeforeFriday, "
-                                                                     "then drop the APK here.")));
+    const float path_w = std::min(s(380), width * 0.48f);
+    row("overrides", tr("Mod folder"), {}, color::text3,
+        path_w, [&](Right& r) {
+          ImGui::SetCursorScreenPos(r.next(path_w, s(kControlH)));
+          ImGui::BeginDisabled(busy || running);
+          const auto field = location_field("##path", tr("Full folder path"), &override_path_, path_w);
+          if (field.committed) {
+            const auto requested = override_path_;
+            override_path_ = paths::utf8(v.overrides);
+            action([&] { set_mod_location(g.id, paths::from_utf8(requested)); });
+          }
+          if (field.browse) choose_location(g.id, LocationUse::mods, override_path_);
+          ImGui::EndDisabled();
+        }, !folders && !v.apk_loader && !v.original_apk);
+    // A replacement APK can have a backup even without a loader tag.
+    if (v.apk_loader || v.original_apk) {
+      const std::string_view loader = v.apk_loader ? mods::loader_name(*v.apk_loader) : "";
+      row("loader", v.apk_loader ? tr("Mod loader") : tr("Original APK"), {}, color::text3, restore_w, [&](Right& r) {
+        if (!v.original_apk) return;
+        ImGui::SetCursorScreenPos(r.next(restore_w, s(kControlH)));
+        if (button((restore + "##mods-restore").c_str(), 0, Tone::secondary, {restore_w, s(kControlH)}, !running && !busy))
+          action([&] { restore_original_apk(g.id); });
+      }, !folders, loader);
+    }
     if (folders) {
       // Where guides say to put files: Android/data/<package>, and the shared storage (/sdcard).
       // i18n: Buttons on a game's Mods tab opening its Android/data folder and its shared storage (/sdcard).
@@ -2713,7 +2731,7 @@ void App::draw_game_mods(const meta::Game& g, float width) {
         row(m.manifest.id.c_str(), m.manifest.name + "  " + m.manifest.version, sub, tone,
             trash_w + s(kControlGap) + toggle_w, [&](Right& r) {
               ImGui::SetCursorScreenPos(r.next(trash_w, trash_w));
-              if (icon_button("remove", icons::trash, tr("Remove"), kControlH, !busy, true))
+              if (icon_button("remove", icons::trash, nullptr, kControlH, !busy, true))
                 action([&, id = m.manifest.id] { remove_mod(g.id, id); });
               ImGui::SetCursorScreenPos(r.next(toggle_w, toggle_h));
               bool enabled = m.enabled;
@@ -2728,7 +2746,7 @@ void App::draw_game_mods(const meta::Game& g, float width) {
         const auto& item = v.items[i];
         row(item.name.c_str(), item.name, {}, color::text3, trash_w, [&](Right& r) {
           ImGui::SetCursorScreenPos(r.next(trash_w, trash_w));
-          if (icon_button("remove-item", icons::trash, tr("Remove"), kControlH, !busy, true))
+          if (icon_button("remove-item", icons::trash, nullptr, kControlH, !busy, true))
             action([&, ext = item.extension, name = item.name] { remove_mod_item(g.id, ext, name); });
         }, i + 1 == v.items.size());
       }
@@ -2742,7 +2760,7 @@ void App::draw_game_mods(const meta::Game& g, float width) {
         const auto& m = v.folder_mods[i];
         row(m.name.c_str(), m.name, {}, color::text3, trash_w, [&](Right& r) {
           ImGui::SetCursorScreenPos(r.next(trash_w, trash_w));
-          if (icon_button("remove-folder-mod", icons::trash, tr("Remove"), kControlH, !busy && !running, true))
+          if (icon_button("remove-folder-mod", icons::trash, nullptr, kControlH, !busy && !running, true))
             action([&, name = m.name] { remove_folder_mod(g.id, name); });
         }, i + 1 == v.folder_mods.size());
       }
@@ -2759,24 +2777,21 @@ void App::draw_game_mods(const meta::Game& g, float width) {
       for (std::size_t i = 0; i < v.obbs.size(); ++i) {
         const auto& name = v.obbs[i];
         const bool is_replaced = std::ranges::contains(replaced, name);
-        const bool can_restore = is_replaced && restorable;
-        row(name.c_str(), name, is_replaced ? std::string_view(tr("Replaced with your file")) : std::string_view(),
-            is_replaced ? color::warning : color::text3,
+        const bool overridden = std::ranges::contains(v.overridden_obbs, name);
+        const bool can_restore = is_replaced && restorable && !overridden;
+        row(name.c_str(), name, is_replaced && !overridden ? std::string_view(tr("Replaced with your file"))
+                                                            : std::string_view{},
+            color::warning,
             replace_w + (can_restore ? s(kControlGap) + restore_w : 0), [&](Right& r) {
               ImGui::SetCursorScreenPos(r.next(replace_w, s(kControlH)));
               if (button((replace_label + "##obb-replace").c_str(), 0, Tone::secondary, {replace_w, s(kControlH)},
                          !running && !busy))
                 choose_mod_file(g.id, name);
-              if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                tooltip(restorable ? tr("The original isn't kept: Restore downloads it again.")
-                                   : tr("The original isn't kept: reinstall the game to get it back."));
               if (!can_restore) return;
               ImGui::SetCursorScreenPos(r.next(restore_w, s(kControlH)));
               if (button((restore_label + "##obb-restore").c_str(), 0, Tone::secondary, {restore_w, s(kControlH)},
                          !running && !busy && session_ && !options_.offline))
                 action([&, name] { restore_obb(g.id, name); });
-              if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                tooltip(tr("Downloads the store's file again."));
             }, i + 1 == v.obbs.size());
       }
     });
@@ -3225,12 +3240,14 @@ void App::draw_settings() {
   title_gap();
   // Settings use the page's full width.
   float w = ImGui::GetContentRegionAvail().x;
-  auto input = [&](const char* id, std::string* value, const char* hint) {
+  const float field_w = std::min(s(380), w * 0.48f);
+  auto input = [&](const char* id, std::string* value, const char* hint, LocationUse use) {
     return [=, this] {
-      if (text_field(id, hint, value, std::min(s(380), w * 0.48f)).committed) action([&] { save_settings(); });
+      const auto field = location_field(id, hint, value, field_w);
+      if (field.committed) action([&] { save_settings(); });
+      if (field.browse) choose_location({}, use, *value);
     };
   };
-  float field_w = std::min(s(380), w * 0.48f);
 
   heading(tr("Appearance"));
   begin_card("appearance", w, {22, 2});
@@ -3261,13 +3278,13 @@ void App::draw_settings() {
   // Each row the host supports (host_features.h), with a divider after it.
   if (shows(Feature::games_folder)) {
     setting_row(tr("Games folder"), "New downloads go here. Games already installed stay where they are.", field_w,
-                s(38), input("##games", &settings_games_, ""));
+                s(38), input("##games", &settings_games_, "", LocationUse::games));
     divider();
   }
   if (shows(Feature::adb_location)) {
     setting_row(tr("Android platform-tools (adb)"),
                 "Used to import games from a headset. Leave empty to find adb automatically.", field_w, s(38),
-                input("##adb", &settings_adb_, tr("Found automatically")));
+                input("##adb", &settings_adb_, tr("Found automatically"), LocationUse::adb));
     divider();
   }
   if (shows(Feature::steam)) {
@@ -4333,7 +4350,7 @@ void App::draw_game_advanced(const std::string& id, float width) {
       else if (clicked == 0) ImGui::CloseCurrentPopup();
     } else {
       // i18n: Title of a game's troubleshooting switches.
-      dialog_text(tr("Troubleshooting settings"), "", dialog_icon::info(icons::settings));
+      dialog_text(tr("Troubleshooting settings"), "", dialog_icon::info(icons::settings), kSettingPad);
     struct Labels {
         const char *title, *help, *default_choice;
       };
@@ -4983,16 +5000,11 @@ void App::draw_import() {
         save_game_ = grid.tiles[picker.order[picker.selected]].game.id;
         const bool running = running_.contains(save_game_) && running_[save_game_].process.active();
         ImGui::SetCursorPos({row.x + inner - fw - hw - tw - s(20), row.y});
-        const char* replaces = tr("Replaces the game's saves in Venture; the current ones are kept in a backup.");
         if (button((std::string(tr("From a folder")) + "##saves-page").c_str(), icons::folder, Tone::secondary, {fw, s(kControlH)}, !running))
-          choose_game_folder(save_game_, FolderUse::saves);
-        if (ImGui::IsItemHovered())
-          tooltip(replaces);
+          choose_location(save_game_, LocationUse::saves);
         ImGui::SameLine(0, s(10));
         if (button((std::string(tr("From headset")) + "##saves-page").c_str(), icons::download, Tone::primary, {hw, s(kControlH)}, !running))
           action([id = save_game_, this] { import_saves_later(id, {}); });
-        if (ImGui::IsItemHovered())
-          tooltip(replaces);
         ImGui::SameLine(0, s(10));
         if (button((std::string(tr("To headset")) + "##saves-page").c_str(), icons::save, Tone::secondary, {tw, s(kControlH)}, !running))
           save_export_target_ = save_game_;
@@ -5046,7 +5058,6 @@ void App::draw_import_ask() {
     }
 
     dialog_text(tr("Import games"), "", dialog_icon::info(icons::package));
-    dialog_space(16);
     // One game: its cover and name, as when installing. Several: how many.
     {
       const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -5198,7 +5209,6 @@ void App::draw_install_ask() {
     const uint64_t size = detail != details_.end() && !install_versions_ ? detail->second.size : 0;
 
     dialog_text(tr("Install game"), "", dialog_icon::info(icons::download));
-    dialog_space(16);
     // The game: a small cover beside its name and download size.
     {
       const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -5575,8 +5585,7 @@ void App::draw_save_backups() {
     return;
   }
   // i18n: {0} is the game's name.
-  dialog_text(trf("Save backups for {0}", g ? g->name : package), "", dialog_icon::info(icons::save));
-  dialog_space(10);
+  dialog_text(trf("Save backups for {0}", g ? g->name : package), "", dialog_icon::info(icons::save), kSettingPad);
   const char* choices[] = {tr("Off"), tr("After every session"), tr("Daily"), tr("Weekly")};
   const int days[] = {-1, 0, 1, 7};
   auto schedule = settings_.save_backup_days.find(name);
@@ -5641,7 +5650,7 @@ void App::draw_save_backups() {
   }
   if (running) text(fonts().regular, kSmall, color::text2, tr("Close the game to back up or restore saves."));
   const int clicked = dialog_footer({{tr("Done")}, {tr("Back up now"), Tone::primary, !running, icons::save}}, [&](float) {
-    if (icon_button("backup-folder", icons::folder, tr("Open backups folder"), 40, true, true))
+    if (icon_button("backup-folder", icons::folder, nullptr, 40, true, true))
       action([&] {
         const auto folder = saves::backups_dir(data_, key, package);
         fs::create_directories(folder);
@@ -5673,7 +5682,7 @@ void App::draw_share_folder() {
                                                      Tone::primary, true, icons::folder}}, [&](float h) {
     if (shared) stop = button(tr("Stop sharing"), 0, Tone::danger, {button_width(tr("Stop sharing")), h});
   });
-  if (clicked == 1) choose_game_folder(share_target_, FolderUse::share);
+  if (clicked == 1) choose_location(share_target_, LocationUse::share);
   if (stop) action([&] {
     auto next = settings_;
     next.shared_folders.erase(share_target_);
@@ -5699,7 +5708,7 @@ void App::draw_save_import() {
                                        {tr("From headset"), Tone::primary, true, icons::download}}, [&](float h) {
       cancel = button(tr("Cancel"), 0, Tone::secondary, {std::max(s(96), button_width(tr("Cancel"))), h});
     });
-    if (clicked == 0) choose_game_folder(save_import_target_, FolderUse::saves);
+    if (clicked == 0) choose_location(save_import_target_, LocationUse::saves);
     if (clicked == 1) action([id = save_import_target_, this] { import_saves_later(id, {}); });
     if (cancel || clicked >= 0 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       save_import_target_.clear();
@@ -6095,7 +6104,6 @@ void App::draw_headset_check() {
   if (headset_check_ && !ImGui::IsPopupOpen("Headset check")) ImGui::OpenPopup("Headset check");
   if (begin_dialog("Headset check", 640)) {
     dialog_text(tr("Headset check"), "", dialog_icon::info(icons::game));
-    gap(16);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, color::surface_hi);
     ImGui::PushStyleColor(ImGuiCol_Border, color::stroke);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, s(10));

@@ -2,6 +2,8 @@
 #include "common/log.h"
 #include "gfx/gpu_device.h"
 #include "xr/dev_dump.h"
+#include "xr/desktop_mirror.h"
+#include "xr/display_override.h"
 #include "xr/queue.h"
 #include "xr/session.h"
 #include <algorithm>
@@ -145,6 +147,8 @@ XrResult DrawnLayers::present(std::vector<const XrCompositionLayerBaseHeader *> 
     if (!chain.handle) {
       chain.info = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
       chain.info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+      if (venture::xr::mirror_mode() != venture::xr::MirrorMode::off)
+        chain.info.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
       chain.info.format = format;
       chain.info.sampleCount = 1;
       chain.info.width = std::uint32_t(p.size.width);
@@ -265,6 +269,17 @@ XrResult DrawnLayers::present(std::vector<const XrCompositionLayerBaseHeader *> 
     }
     if (XR_SUCCEEDED(result)) result = p.frame->submit();
     else p.frame->abandon();
+    // With no guest projection the first drawn run supplies the eye images.
+    const auto &first = p.acquired.front();
+    if (XR_SUCCEEDED(result) && runs_[first.chain].as_projection && venture::xr::mirror_ready()) {
+      const auto &chain = p.chains[first.chain];
+      const auto eye = venture::xr::mirror_eye();
+      const auto &view = runs_[first.chain].views[eye];
+      venture::xr::MirrorSource source{chain.host_images.at(first.target).image, VkFormat(chain.info.format),
+                                       eye, view.subImage.imageRect};
+      venture::xr::mirror_axis(view.fov, source.axis_x, source.axis_y);
+      venture::xr::mirror_capture(session().binding, session().uses_shared_gpu, source);
+    }
     result = release(result);
     if (XR_FAILED(result)) return result;
     if (result == XR_SESSION_LOSS_PENDING) qualified = result;
