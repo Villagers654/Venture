@@ -46,12 +46,6 @@ No virtual machine. Free and open source.
 3. Pick a game in your library and choose **Install**.
 4. Start your headset's runtime, then choose **Play**.
 
-### APK and OBB mods on PC
-
-Open the game's **Mods** tab and use the folder button beside **Mod folder** to choose an existing folder, or enter its full path. Use **Add mods** or drop a patched APK or OBB on the game's page. Venture saves it in that folder under the installed filename. The APK must match the game's package and version. If the game has multiple OBBs, use **Replace** beside the one you want to change.
-
-You can also put files with matching names directly in the folder. Clear the path to play with the installed files again. With the path empty, **Add mods** and **Replace** change the installation directly.
-
 ### Mixed reality (passthrough)
 
 Supported games show your surroundings by default. To stay in VR, turn off **Settings → Runtime → Passthrough (mixed reality)**. See [Mixed Reality](https://github.com/Villagers654/Venture/wiki/Mixed-Reality) for supported setups and streaming options.
