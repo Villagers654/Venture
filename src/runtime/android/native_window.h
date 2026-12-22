@@ -23,6 +23,8 @@
 namespace venture::gfx { struct SharedImage; struct SharedTextureStorage; }
 namespace venture::android {
 
+enum class SurfaceProducer { graphics, video };
+
 struct SurfaceFrame {
   std::int32_t width, height;
   std::uint64_t serial;
@@ -30,6 +32,7 @@ struct SurfaceFrame {
   std::vector<std::uint8_t> rgba;  // top-left origin, Android's default sRGB dataspace
   // Instead of rgba, for a shared-image consumer: the same pixels in GPU memory.
   std::shared_ptr<const gfx::SharedImage> image;
+  SurfaceProducer producer = SurfaceProducer::graphics;
 };
 
 struct FrameCache;
@@ -105,7 +108,8 @@ int publish_window_rgba(NativeWindow*, std::span<const std::uint8_t> rgba,
 // Publishes a top-down frame by taking its pixels. The moved-from vector
 // may receive a retired frame's storage for reuse by the same producer.
 int publish_window_rgba(NativeWindow*, std::vector<std::uint8_t>&& rgba,
-                        std::int32_t width, std::int32_t height, std::int64_t timestamp_ns);
+                        std::int32_t width, std::int32_t height, std::int64_t timestamp_ns,
+                        SurfaceProducer producer = SurfaceProducer::graphics);
 // A decoder's output size for this window: {0,0} (the producer's own size)
 // for a SurfaceTexture or ImageReader consumer, else the window's extent,
 // such as an XR Surface swapchain's fixed size.
@@ -113,7 +117,8 @@ std::pair<std::int32_t, std::int32_t> window_consumer_extent(NativeWindow*);
 // Whether the window's consumer imports GPU frames, and publishing one.
 bool window_shared_image_consumer(NativeWindow*);
 int publish_window_image(NativeWindow*, std::shared_ptr<const gfx::SharedImage> image,
-                         std::int32_t width, std::int32_t height, std::int64_t timestamp_ns);
+                         std::int32_t width, std::int32_t height, std::int64_t timestamp_ns,
+                         SurfaceProducer producer = SurfaceProducer::graphics);
 // Mirror renderer may install this hook before guest startup. Without it CPU
 // frames are discarded (offscreen VR target). Callback runs with window locked.
 using CpuPresenter = void (*)(NativeWindow&, const WindowBuffer&);

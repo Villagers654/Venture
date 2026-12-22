@@ -14,6 +14,14 @@ public class ViewGroup extends View implements ViewManager {
     v.setLayoutParams(p);
     v.requestLayout();
   }
+  public interface OnHierarchyChangeListener {
+    void onChildViewAdded(View parent, View child);
+    void onChildViewRemoved(View parent, View child);
+  }
+  private OnHierarchyChangeListener hierarchyChangeListener;
+  public void setOnHierarchyChangeListener(OnHierarchyChangeListener listener) {
+    hierarchyChangeListener = listener;
+  }
   protected final List<View> children = new ArrayList<>();
   public ViewGroup(Context c) {
     super(c);
@@ -67,11 +75,15 @@ public class ViewGroup extends View implements ViewManager {
     children.add(index < 0 ? children.size() : index, v);
     if (isAttachedToWindow())
       v.attach();
+    if (hierarchyChangeListener != null)
+      hierarchyChangeListener.onChildViewAdded(this, v);
   }
   public void removeView(View v) {
     if (children.remove(v)) {
       v.detach();
       v.parent = null;
+      if (hierarchyChangeListener != null)
+        hierarchyChangeListener.onChildViewRemoved(this, v);
     }
   }
   public void removeAllViews() {

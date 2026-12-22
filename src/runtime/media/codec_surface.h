@@ -5,6 +5,13 @@
 #include <chrono>
 
 namespace venture::media {
+inline int publish_video_frame(android::NativeWindow* window, VideoFrame& frame, std::int64_t timestamp_ns) {
+  constexpr auto video = android::SurfaceProducer::video;
+  if (frame.image)
+    return android::publish_window_image(window, std::move(frame.image), frame.width, frame.height, timestamp_ns, video);
+  return android::publish_window_rgba(window, std::move(frame.rgba), frame.width, frame.height, timestamp_ns, video);
+}
+
 // MediaCodec's Java and NDK entry points share one producer. For an
 // intermediate SurfaceTexture each notification represents an input to the
 // next processing stage. Overwriting an unacquired input can leave that
@@ -34,8 +41,7 @@ inline std::pair<Codec::Sink,Codec::Extent> codec_surface(std::shared_ptr<androi
         }
       }
     }
-    int result=f.image?android::publish_window_image(window.get(),std::move(f.image),f.width,f.height,time)
-                      :android::publish_window_rgba(window.get(),std::move(f.rgba),f.width,f.height,time);
+    int result = publish_video_frame(window.get(), f, time);
     if(!result && f.ordered) {
       std::unique_lock lock(window->lock);
       // Only the presenter waits. Bound the wait in case an application

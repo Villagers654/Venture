@@ -81,6 +81,8 @@ struct AndroidSurface {
         shared_image_rejected = true;
         { std::lock_guard lock(window->lock); window->shared_image_consumer = false; }
         result = initialized ? XR_SUCCESS : upload.publish(chain);
+      } else if (XR_SUCCEEDED(result)) {
+        chain.surface_bottom_up = frame->producer == android::SurfaceProducer::graphics;
       }
       if (XR_FAILED(result)) return result;
       initialized = true;
@@ -119,6 +121,7 @@ struct AndroidSurface {
     }
     auto result = upload.publish(chain);
     if (XR_FAILED(result)) return result;
+    chain.surface_bottom_up = !frame || frame->producer == android::SurfaceProducer::graphics;
     initialized = true;
     published = serial;
     published_color = state().color_space;

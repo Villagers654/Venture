@@ -669,9 +669,11 @@ void report_fault_markers(VkDevice d) {
   std::lock_guard lock(mutex);
   auto it = devices.find(d);
   if (it == devices.end()) {
-    log::warn("vulkan-fault", "GPU breadcrumbs: none on this device (the driver offers neither {} nor {}, or "
-              "VENTURE_VULKAN_BREADCRUMBS=0)", VK_AMD_BUFFER_MARKER_EXTENSION_NAME,
-              VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    if (const auto* setting = environment::getenv("VENTURE_VULKAN_BREADCRUMBS"))
+      log::warn("vulkan-fault", "GPU breadcrumbs: {}",
+                std::string_view(setting) == "0" ? "disabled" : "no markers active with the requested setting");
+    else
+      log::warn("vulkan-fault", "GPU breadcrumbs: none on this device (set VENTURE_VULKAN_BREADCRUMBS=1 to request buffer markers)");
     return;
   }
   const auto queues = verdicts(d, it->second);

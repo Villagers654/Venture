@@ -227,8 +227,9 @@ void release(NativeWindow* window) {
 }
 // The window's last software frame, as the XR consumer would receive it.
 int publish_window_rgba(NativeWindow* window, std::vector<std::uint8_t>&& rgba, std::int32_t width,
-                        std::int32_t height, std::int64_t) {
+                        std::int32_t height, std::int64_t, SurfaceProducer producer) {
   auto frame = std::make_shared<SurfaceFrame>();
+  frame->producer = producer;
   frame->width = width;
   frame->height = height;
   frame->serial = 1;

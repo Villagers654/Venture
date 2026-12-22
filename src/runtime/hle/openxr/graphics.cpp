@@ -287,6 +287,11 @@ const char* zero_copy_refusal(const XrSwapchainCreateInfo& info, bool guest_only
   if (info.createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) return "a static image";
   if (info.mipCount != 1) return "mipmapped";
   if (info.faceCount != 1) return "a cube";
+  // Direct images pin a host chain until the game destroys it. SteamVR can
+  // run out just holding idle panels (Nexus), leaving no room for the next
+  // frame. Allocate single-slice chains on submission so they can be recycled.
+  if (info.arraySize == 1 && host_xr().runtime_name.starts_with("SteamVR"))
+    return "keeping single-slice chains recyclable on SteamVR";
   if (guest_only) return "depth the host does not take";
   if (!offered) return "its format is converted for the host";
   if ((info.usageFlags & XR_SWAPCHAIN_USAGE_INPUT_ATTACHMENT_BIT_KHR) &&

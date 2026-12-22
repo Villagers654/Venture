@@ -101,6 +101,11 @@ struct Swapchain {
   XrSwapchainStateFoveationFlagsFB foveation_flags = 0;
   Foveation foveation_requested{XR_FOVEATION_LEVEL_NONE_FB, 0, XR_FOVEATION_DYNAMIC_DISABLED_FB};
   std::shared_ptr<AndroidSurface> android_surface;
+  // Graphics surfaces use GL row order for composition (CitraVR). Decoded
+  // video starts at the top (Arkham Shadow). Track the published image so
+  // a new producer cannot change orientation before its frame is displayed.
+  bool surface_bottom_up = false;
+  bool flip_for_layer(bool vertical_flip) const { return vertical_flip != surface_bottom_up; }
   // Zero-copy (docs/design/zero-copy-eyes.md): the host chain whose images are
   // `images`, which the game renders into directly. Its acquire, wait and
   // release map onto the host's; host_handle above is then only a presentation

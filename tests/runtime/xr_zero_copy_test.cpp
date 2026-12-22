@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <span>
 #include <thread>
 #include <doctest/doctest.h>
 #include "xr_zero_copy_setting.h"
@@ -23,6 +24,13 @@
 
 namespace {
 using venture::test::ZeroCopySetting;
+
+struct SteamVrRuntime {
+  std::string& name = venture::xr::host_xr().runtime_name;
+  std::string previous = name;
+  SteamVrRuntime() { name = "SteamVR/OpenXR"; }
+  ~SteamVrRuntime() { name = previous; }
+};
 
 // One guest session on the mock runtime, presenting a two-slice chain as a
 // projection or quad layer, each slice cleared to its own color.
@@ -135,8 +143,9 @@ struct ZeroCopyScene {
     return index;
   }
   // One frame presenting `chain`: both slices as a projection, or slice 1 as
-  // a quad (flipped if asked).
-  XrResult present(XrSwapchain chain, bool quad = false, bool flip = false) {
+  // a quad (flipped if asked), followed by any overlay quads.
+  XrResult present(XrSwapchain chain, bool quad = false, bool flip = false,
+                   std::span<const XrCompositionLayerQuad> overlays = {}) {
     namespace g = venture::hle::openxr::guest;
     XrFrameState frame{XR_TYPE_FRAME_STATE};
     REQUIRE(g::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
@@ -156,8 +165,11 @@ struct ZeroCopyScene {
                                  {{0, 0, 0, 1}, {0, 0, -1}}, {1, 1}};
     const auto* header = quad ? reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer)
                               : reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+    std::vector<const XrCompositionLayerBaseHeader*> layers{header};
+    for (const auto& overlay : overlays)
+      layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&overlay));
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, frame.predictedDisplayTime,
-                       XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 1, &header};
+                       XR_ENVIRONMENT_BLEND_MODE_OPAQUE, std::uint32_t(layers.size()), layers.data()};
     return g::xrEndFrame(session, &end);
   }
   std::vector<unsigned char> read(VkImage image, XrSwapchain chain, std::uint32_t slice) {
@@ -235,13 +247,7 @@ TEST_CASE("XR draws fades and loading cubes without host layer extensions") {
     CHECK(eyes[0].swapchain == ox::state().swapchains.at(chain).host_handle);
   }
   SUBCASE("a loading panel with no projection on an overlay compositor") {
-    auto& runtime = venture::xr::host_xr().runtime_name;
-    struct RestoreName {
-      std::string& name;
-      std::string previous;
-      ~RestoreName() { name = previous; }
-    } restore{runtime, runtime};
-    runtime = "SteamVR/OpenXR";
+    SteamVrRuntime steamvr;
     REQUIRE(g::xrCreateSwapchain(scene.session, &info, &chain) == XR_SUCCESS);
     scene.draw(chain, .5f);
     REQUIRE(scene.present(chain, true) == XR_SUCCESS);
@@ -603,6 +609,47 @@ TEST_CASE("XR zero-copy chains copy for a frame that needs it, and for good afte
     CHECK(std::unique(held.begin(), held.end()) == held.end());
   }
   REQUIRE(g::xrDestroySwapchain(chain) == XR_SUCCESS);
+}
+
+TEST_CASE("XR SteamVR idle panels leave room for a stereo projection and fourteen quads") {
+  namespace g = venture::hle::openxr::guest;
+  ZeroCopySetting setting("1");
+  MockXrScript script{};
+  script.swapchain_limit = 16;
+  ventureMockXrSetScript(&script);
+  struct ResetScript {
+    ~ResetScript() {
+      MockXrScript defaults{};
+      ventureMockXrSetScript(&defaults);
+    }
+  } reset;
+  ZeroCopyScene scene;
+  SteamVrRuntime steamvr;
+
+  // Keep enough unused panels alive to exhaust the host if allocated eagerly.
+  auto panel = ZeroCopyScene::info();
+  panel.arraySize = 1;
+  XrSwapchain panels[30]{};
+  for (auto& chain : panels)
+    REQUIRE(g::xrCreateSwapchain(scene.session, &panel, &chain) == XR_SUCCESS);
+  auto stereo = ZeroCopyScene::info();
+  XrSwapchain eyes{};
+  REQUIRE(g::xrCreateSwapchain(scene.session, &stereo, &eyes) == XR_SUCCESS);
+  scene.draw(eyes, .5f);
+  std::array<XrCompositionLayerQuad, 14> overlays{};
+  for (std::size_t i = 0; i < overlays.size(); ++i) {
+    const auto chain = panels[16 + i];
+    scene.draw(chain, .3f);
+    overlays[i] = {XR_TYPE_COMPOSITION_LAYER_QUAD, nullptr, 0, scene.space,
+                   XR_EYE_VISIBILITY_BOTH, {chain, {{0, 0}, {8, 8}}, 0},
+                   {{0, 0, 0, 1}, {0, 0, -1}}, {1, 1}};
+  }
+  REQUIRE(scene.present(eyes, false, false, overlays) == XR_SUCCESS);
+  CHECK(ventureMockXrLastSubImages(nullptr, 0) == 16);
+  CHECK(ventureMockXrLastQuads(nullptr, 0) == overlays.size());
+  CHECK(venture::hle::openxr::state().swapchains.at(eyes).present_direct);
+  REQUIRE(g::xrDestroySwapchain(eyes) == XR_SUCCESS);
+  for (auto chain : panels) REQUIRE(g::xrDestroySwapchain(chain) == XR_SUCCESS);
 }
 
 TEST_CASE("XR chains that cannot be the host's keep private images") {

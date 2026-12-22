@@ -41,7 +41,8 @@ int pixel_size(int format) { return format == 1 || format == 2 ? 4 : format == 4
 // Either copies `rgba` or, with `owned`, takes those pixels.
 int publish_locked(NativeWindow& window, std::span<const std::uint8_t> rgba,
                    std::int32_t width, std::int32_t height, bool bottom_up, std::int64_t timestamp_ns = std::numeric_limits<std::int64_t>::min(),
-                   std::vector<std::uint8_t>* owned = nullptr, std::uint32_t stride_bytes = 0) {
+                   std::vector<std::uint8_t>* owned = nullptr, std::uint32_t stride_bytes = 0,
+                   SurfaceProducer producer = SurfaceProducer::graphics) {
   if (!window.image_consumer) return 0;
   if (width <= 0 || height <= 0) return -err::invalid;
   const auto row = std::uint64_t(width) * 4, size = row * height;
@@ -49,6 +50,7 @@ int publish_locked(NativeWindow& window, std::span<const std::uint8_t> rgba,
   if (size > INT32_MAX || stride < row || rgba.size() != stride * (height - 1) + row) return -err::invalid;
   try {
     auto frame = cpu_frame(window);
+    frame->producer = producer;
     frame->width = width; frame->height = height;frame->timestamp_ns=timestamp_ns==std::numeric_limits<std::int64_t>::min()?
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count():timestamp_ns;
     frame->serial = window.frame ? window.frame->serial + 1 : 1;
@@ -228,13 +230,14 @@ int publish_window_rgba(NativeWindow* window, std::span<const std::uint8_t> rgba
   return result;
 }
 int publish_window_rgba(NativeWindow* window, std::vector<std::uint8_t>&& rgba,
-                        std::int32_t width, std::int32_t height, std::int64_t timestamp_ns) {
+                        std::int32_t width, std::int32_t height, std::int64_t timestamp_ns,
+                        SurfaceProducer producer) {
   std::function<void()> notify;
   std::shared_ptr<gfx::SharedTextureStorage> retired;
   int result;
   {
     std::lock_guard lock(window->lock);
-    result = publish_locked(*window, rgba, width, height, false, timestamp_ns, &rgba);
+    result = publish_locked(*window, rgba, width, height, false, timestamp_ns, &rgba, 0, producer);
     if (!result && window->frame) {
       notify = window->frame_available;
       retired = std::move(window->texture_storage);
@@ -248,7 +251,8 @@ bool window_shared_image_consumer(NativeWindow* window) {
   return window->image_consumer && window->shared_image_consumer;
 }
 int publish_window_image(NativeWindow* window, std::shared_ptr<const gfx::SharedImage> image,
-                         std::int32_t width, std::int32_t height, std::int64_t timestamp_ns) {
+                         std::int32_t width, std::int32_t height, std::int64_t timestamp_ns,
+                         SurfaceProducer producer) {
   std::function<void()> notify;
   {
     std::lock_guard lock(window->lock);
@@ -260,6 +264,7 @@ int publish_window_image(NativeWindow* window, std::shared_ptr<const gfx::Shared
       frame->height = height;
       frame->timestamp_ns = timestamp_ns;
       frame->serial = window->frame ? window->frame->serial + 1 : 1;
+      frame->producer = producer;
       frame->image = std::move(image);
       window->cpu_frames.reset();
       window->frame = std::move(frame);

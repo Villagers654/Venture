@@ -9,7 +9,10 @@
 #include "java/natives/framework_natives.h"
 #include "java/natives/runtime_bridge.h"
 #include "xr_images_fixture.h"
+#include "media/codec_surface.h"
 #include <jni.h>
+#include <numbers>
+#include <set>
 #include <atomic>
 #include <future>
 #include <doctest/doctest.h>
@@ -24,7 +27,8 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
   REQUIRE(java::start_jvm({VENTURE_TEST_JAVA_HOME, {VENTURE_TEST_FRAMEWORK_JAR},
       {"-Xcheck:jni", "-Xverify:all"}}, &error));
   auto* env = java::host_env();
-  const char* extensions[]{"XR_KHR_vulkan_enable2", "XR_KHR_android_surface_swapchain", "XR_FB_composition_layer_image_layout"};
+  const char* extensions[]{"XR_KHR_vulkan_enable2", "XR_KHR_android_surface_swapchain", "XR_FB_composition_layer_image_layout",
+                           "XR_KHR_composition_layer_equirect2"};
   XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
   ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
   ci.enabledExtensionCount = std::size(extensions);
@@ -230,13 +234,62 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
     CHECK(reader.read_pixel(3,1)==expected);
     quad.next = &flip;
   }
+  // Arkham Shadow on SteamVR: a decoder posts a top-down 180-degree
+  // panorama. Read the projected image above and below the horizon.
+  {
+    auto& extensions = xr::host_xr().enabled_extensions;
+    struct Restore {
+      std::set<std::string>& extensions;
+      std::set<std::string>::node_type node;
+      ~Restore() { extensions.insert(std::move(node)); }
+    } restore{extensions, extensions.extract("XR_KHR_composition_layer_equirect2")};
+    media::VideoFrame movie;
+    movie.width = 4;
+    movie.height = 2;
+    movie.rgba.resize(32, 255);
+    for (int x = 0; x < 4; ++x) movie.rgba[16 + 4 * x + 1] = 0;
+    REQUIRE(media::codec_surface(window).first(movie) == 0);
+    XrCompositionLayerEquirect2KHR sphere{XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR, &flip};
+    sphere.space = space;
+    sphere.subImage = {chain, {{0, 0}, {4, 2}}, 0};
+    sphere.pose.orientation.w = 1;
+    sphere.centralHorizontalAngle = std::numbers::pi_v<float>;
+    sphere.upperVerticalAngle = sphere.centralHorizontalAngle / 2;
+    sphere.lowerVerticalAngle = -sphere.upperVerticalAngle;
+    layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sphere);
+    test::XrImageFixture reader(producer_gpu);
+    for (bool inverted : {false, true}) {
+      flip.flags = inverted ? XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB : 0;
+      REQUIRE(xg::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
+      REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
+      end.displayTime = frame.predictedDisplayTime;
+      REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
+      std::array<XrSwapchainSubImage, 2> eyes{};
+      REQUIRE(ventureMockXrLastSubImages(eyes.data(), 2) == 2);
+      for (auto& eye : eyes) {
+        auto image = reinterpret_cast<VkImage>(ventureMockXrReleasedImage(eye.swapchain));
+        REQUIRE(image);
+        const auto size = eye.imageRect.extent;
+        auto top = reader.read_pixel(size.width / 2, size.height / 4, eye.imageArrayIndex, image);
+        auto bottom = reader.read_pixel(size.width / 2, 3 * size.height / 4, eye.imageArrayIndex, image);
+        if (inverted) CHECK(top[1] < bottom[1]);
+        else CHECK(top[1] > bottom[1]);
+      }
+    }
+    layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+  }
   // A decoder's GPU picture: imported from another device on this GPU and
   // copied into the swapchain image, with no pixels through system memory.
   CHECK(android::window_shared_image_consumer(window.get()) == shared_images);
   if (shared_images) {
     test::ExportedImage exported(gpu, 4, 2, {{0.2f, 0.4f, 0.6f, 1.0f}});
     auto picture = std::make_shared<gfx::SharedImage>(exported.shared);
-    REQUIRE(android::publish_window_image(window.get(), picture, 4, 2, 1000) == 0);
+    media::VideoFrame movie;
+    movie.image = picture;
+    movie.width = 4;
+    movie.height = 2;
+    movie.time_us = 1;
+    REQUIRE(media::codec_surface(window).first(movie) == 0);
     REQUIRE(xg::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
     REQUIRE(xg::xrBeginFrame(session, nullptr) == XR_SUCCESS);
     end.displayTime = frame.predictedDisplayTime;
@@ -244,6 +297,7 @@ TEST_CASE("XR Android Surface consumes real producer pixels and owns JNI lifetim
     test::XrImageFixture reader(producer_gpu);
     auto& published = hle::openxr::state().swapchains.at(chain);
     reader.last_destination = published.host_images.at(published.host_index).image;
+    CHECK(published.flip_rows);  // Explicit VERTICAL_FLIP on a decoded image.
     const std::array<std::uint8_t, 4> expected{51, 102, 153, 255};
     CHECK(reader.read_pixel(3, 1) == expected);
     CHECK(android::window_shared_image_consumer(window.get()));

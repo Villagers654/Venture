@@ -346,6 +346,25 @@ TEST_CASE("Vulkan GPU ASTC HDR decode is bit-exact to astcenc for all footprints
     }
 }
 
+TEST_CASE("ASTC 6x6 HDR decodes the partial blocks at the edges of a 128x128 face") {
+  // Batman: Arkham Shadow, first mip. The last block in each direction
+  // contains only two visible texels. Mix valid HDR colors and encoded data.
+  test::VulkanDevice gpu;
+  constexpr std::uint32_t width = 128, height = 128;
+  const auto format = vulkan::texture_format(VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK);
+  std::vector<std::uint8_t> blocks(22 * 22 * 16);
+  std::mt19937 random(350961);
+  for (auto& byte : blocks) byte = static_cast<std::uint8_t>(random());
+  for (unsigned i = 0; i < 22 * 22; ++i) {
+    if (i % 22 != 21 && i / 22 != 21 && i % 3 != 0) continue;
+    // FP16 void extent, with a distinct red channel for each block.
+    const std::uint8_t constant[16] = {0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                       std::uint8_t(i), std::uint8_t(0x40 + (i >> 8)), 0, 0x38, 0, 0x48, 0, 0x3c};
+    std::memcpy(blocks.data() + i * 16, constant, sizeof(constant));
+  }
+  astc_mismatches(gpu, format, ASTCENC_PRF_HDR, blocks, width, height);
+}
+
 TEST_CASE("Vulkan GPU ASTC decode matches astcenc on random blocks in every profile") {
   // Random bits reach every block mode, endpoint mode, and illegal encoding.
   test::VulkanDevice gpu;

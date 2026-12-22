@@ -42,6 +42,9 @@
 namespace venture::vulkan {
 namespace {
 #include "texture_decode.inc"
+namespace astc_hdr_6x6 {
+#include "astc_hdr_6x6.inc"
+}
 namespace float_array {
 #include "texture_decode_float_array.inc"
 }
@@ -808,15 +811,17 @@ void retire_sources(VkDevice device, bool force_idle) {
 constexpr unsigned depth_mode = 7;
 // image_pipeline mode of the BC7 encoder (shaders/bc7_encode.comp): RGBA8 words in, blocks out.
 constexpr unsigned bc7_mode = 8;
+constexpr unsigned astc_hdr_6x6_mode = 9;
 std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) {
   auto created = std::make_shared<Pipeline>();
   created->device = device;
   created->destroy_pipeline = vk<PFN_vkDestroyPipeline>(device, "vkDestroyPipeline");
   created->destroy_layout = vk<PFN_vkDestroyPipelineLayout>(device, "vkDestroyPipelineLayout");
   created->destroy_descriptors = vk<PFN_vkDestroyDescriptorSetLayout>(device, "vkDestroyDescriptorSetLayout");
+  const bool image_output = image_mode >= 1 && image_mode <= 6;
   VkDescriptorSetLayoutBinding bindings[3] = {
       {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-      {1, image_mode && image_mode != bc7_mode ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      {1, image_output ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
           1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
   VkDescriptorSetLayoutCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -825,7 +830,7 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) 
   if (image_mode != depth_mode)
     created->push = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(raw_device_proc(device, "vkCmdPushDescriptorSetKHR"));
   if (created->push) di.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-  di.bindingCount = image_mode == depth_mode ? 1 : image_mode && image_mode != bc7_mode ? 3 : 2;
+  di.bindingCount = image_mode == depth_mode ? 1 : image_output ? 3 : 2;
   di.pBindings = bindings;
   checked(vk<PFN_vkCreateDescriptorSetLayout>(device, "vkCreateDescriptorSetLayout")(device, &di, nullptr,
                                                                                      &created->descriptors));
@@ -847,6 +852,10 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) 
     case 4: si.pCode = srgb_volume::decode_shader; si.codeSize = sizeof(srgb_volume::decode_shader); break;
     case 5: si.pCode = unorm_array::decode_shader; si.codeSize = sizeof(unorm_array::decode_shader); break;
     case 6: si.pCode = unorm_volume::decode_shader; si.codeSize = sizeof(unorm_volume::decode_shader); break;
+    case astc_hdr_6x6_mode:
+      si.pCode = astc_hdr_6x6::decode_shader;
+      si.codeSize = sizeof(astc_hdr_6x6::decode_shader);
+      break;
     case depth_mode: si.pCode = depth::decode_shader; si.codeSize = sizeof(depth::decode_shader); break;
     case bc7_mode: si.pCode = bc7::decode_shader; si.codeSize = sizeof(bc7::decode_shader); break;
     default: break;
@@ -3610,9 +3619,13 @@ std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, 
                                                VkDeviceSize dest_size, const DecodeRegion& region,
                                                const fault_markers::Site& site) {
   auto resources = std::make_shared<DecodeResources>();
-  resources->pipeline = pipeline(d);
+  // Batman: Arkham Shadow lost the device on the RX 9070 XT during this
+  // format's first decode. Keep each workgroup within one compressed block.
+  const bool block_decode = region.format.compressed == VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK;
+  resources->pipeline = block_decode ? image_pipeline(d, astc_hdr_6x6_mode) : pipeline(d);
   count_pass(decode_passes, cmd);
-  const std::uint32_t groups[] = {ceil_div(region.width, 8), ceil_div(region.height, 8), 1};
+  const auto tile = block_decode ? 6u : 8u;
+  const std::uint32_t groups[] = {ceil_div(region.width, tile), ceil_div(region.height, tile), 1};
   FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode, region, region.format.decoded, source_size,
                                   groups, site));
   bind_texture(*resources, cmd, source, source_size, dest, dest_size);
@@ -4088,6 +4101,9 @@ void release_texture_device(VkDevice device) {
   release_texture_allocator(device);
 }
 void prepare_texture_device(VkDevice device) {
+  // The debug report may be generated after the launcher settings changed.
+  const int mode = compression_mode();
+  log::info("facts", "Texture compression at launch: {}", mode == 0 ? "Off" : mode == 2 ? "Automatic" : "Always");
   register_pipeline_exit();
   alloc_failure::add_relief(release_idle_scratch);
   std::lock_guard lock(texture_lock);

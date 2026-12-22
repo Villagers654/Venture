@@ -3755,6 +3755,26 @@ public final class FrameworkTest {
     dialog.getButton(-1).performClick();
     check(clicks.equals(List.of(-1)), "dialog button delivers selected identifier");
     var root = new android.widget.FrameLayout(context);
+    var childView = new android.view.View(context);
+    var hierarchyEvents = new ArrayList<String>();
+    root.setOnHierarchyChangeListener(new android.view.ViewGroup.OnHierarchyChangeListener() {
+      public void onChildViewAdded(android.view.View parent, android.view.View child) {
+        check(parent == root && child == childView && child.getParent() == root, "child added after parenting");
+        hierarchyEvents.add("added");
+      }
+      public void onChildViewRemoved(android.view.View parent, android.view.View child) {
+        check(parent == root && child == childView && child.getParent() == null, "child removed after unparenting");
+        hierarchyEvents.add("removed");
+      }
+    });
+    root.addView(childView);
+    root.bringChildToFront(childView);
+    root.removeAllViews();
+    root.removeView(childView);
+    root.setOnHierarchyChangeListener(null);
+    root.addView(childView);
+    root.removeView(childView);
+    check(hierarchyEvents.equals(List.of("added", "removed")), "one callback per hierarchy change while registered");
     var frameDisplay = new android.view.Display() {
       public int getWidth() { return 1280; }
       public int getHeight() { return 720; }
