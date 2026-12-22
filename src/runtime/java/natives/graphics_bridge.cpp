@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include "common/log.h"
@@ -415,11 +416,19 @@ jobject JNICALL gl_map_buffer_range(JNIEnv* env, jclass, jint target, jint offse
   void* mapped = GL(PFNGLMAPBUFFERRANGEPROC, glMapBufferRange)(target, offset, length, access);
   return mapped ? env->NewDirectByteBuffer(mapped, length) : nullptr;
 }
-// GLES30.glReadPixels(..., int offset) reads into the bound GL_PIXEL_PACK_BUFFER.
-void JNICALL gl_read_pixels_offset(JNIEnv*, jclass, jint x, jint y, jint width, jint height, jint format, jint type,
-                                   jint offset) {
-  GL(PFNGLREADPIXELSPROC, glReadPixels)(x, y, width, height, format, type,
-                                       reinterpret_cast<void*>(static_cast<std::intptr_t>(offset)));
+// GLES30.glReadPixels(..., int offset) reads into the bound GL_PIXEL_PACK_BUFFER. With no
+// buffer bound GL takes the last argument for an address in client memory and would write
+// the pixels through the offset as a pointer, so the call is refused (IllegalStateException).
+void JNICALL gl_read_pixels_offset(JNIEnv* env, jclass, jint x, jint y, jint width, jint height, jint format,
+                                   jint type, jint offset) {
+  guarded(env, [&]() -> int {
+    GLint bound = 0;
+    GL(PFNGLGETINTEGERVPROC, glGetIntegerv)(GL_PIXEL_PACK_BUFFER_BINDING, &bound);
+    if (!bound) throw std::runtime_error("glReadPixels with a buffer offset: no buffer is bound to GL_PIXEL_PACK_BUFFER");
+    GL(PFNGLREADPIXELSPROC, glReadPixels)(x, y, width, height, format, type,
+                                         reinterpret_cast<void*>(static_cast<std::intptr_t>(offset)));
+    return 0;
+  });
 }
 jint JNICALL get_gl_error(JNIEnv* env, jclass) {
   return guarded(env, []() -> jint { return gfx::gles_host_error(); });
