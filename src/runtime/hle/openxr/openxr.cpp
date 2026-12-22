@@ -1903,6 +1903,9 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
         if (auto result = append(plane, false); XR_FAILED(result)) return result;
       continue;
     }
+    if (layer && layer->type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR &&
+        degenerate_equirect2(*reinterpret_cast<const XrCompositionLayerEquirect2KHR*>(layer)))
+      continue;
     bool converted = false;
     if (layer && valid_handle(layer->space, "XrSpace")) {
       const StructureInfo* metadata = nullptr;

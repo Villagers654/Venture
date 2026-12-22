@@ -97,6 +97,10 @@ public final class MessageQueue {
     return messages.stream().anyMatch(
         m -> m.target == h && m.what == what && (object == null || m.obj == object));
   }
+  // AOSP MessageQueue.hasMessages(Handler, Runnable, Object): Handler.hasCallbacks (API 29).
+  synchronized boolean hasCallbacks(Handler h, Runnable r) {
+    return messages.stream().anyMatch(m -> m.target == h && m.callback == r);
+  }
   public synchronized void addIdleHandler(IdleHandler h) {
     idleHandlers.add(Objects.requireNonNull(h));
     wake();

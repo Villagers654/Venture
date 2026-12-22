@@ -201,8 +201,11 @@ XrResult xrRequestDisplayRefreshRateFB(XrSession handle, float rate) {
   auto result = refresh_rate(handle, &current);
   if (XR_FAILED(result))
     return result;
-  return std::abs(current - rate) < 0.01f ? XR_SUCCESS
-                                          : XR_ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB;
+  if (std::abs(current - rate) < 0.01f)
+    return XR_SUCCESS;
+  log::info("xr", "Guest asked for a {:g} Hz display; the headset runs at {:g} Hz, the only rate listed to it",
+            rate, current);
+  return XR_ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB;
 }
 XrResult xrEnumerateColorSpacesFB(XrSession handle, std::uint32_t capacity, std::uint32_t *count,
                                   XrColorSpaceFB *out) {

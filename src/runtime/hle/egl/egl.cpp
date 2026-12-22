@@ -31,6 +31,12 @@ namespace {
 thread_local EGLint last_error = EGL_SUCCESS;
 std::recursive_mutex state_lock;
 bool initialized = false;
+// AOSP egl_display_t counts eglInitialize calls; eglTerminate only tears the
+// display down when the last one is balanced. Several Java renderers share the
+// one display (Photon: Immersive Media's FlatFeatherRenderer terminates its old
+// instance while the next one draws), so an early terminate must not destroy
+// every context and surface in the process.
+std::uint32_t initialize_refs = 0;
 struct Surface {
   android::NativeWindow* window = nullptr;
   EGLint render_buffer = EGL_BACK_BUFFER;
@@ -243,6 +249,7 @@ EGLBoolean guest_eglInitialize(EGLDisplay d, EGLint* major, EGLint* minor) {
     build_extensions(d);
     initialized = true;
   }
+  ++initialize_refs;
   if (major) *major = 1;
   if (minor) *minor = 5;
   return EGL_TRUE;
@@ -255,6 +262,12 @@ EGLint guest_eglGetError() {
 EGLBoolean guest_eglTerminate(EGLDisplay d) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d, false)) return EGL_FALSE;
+  if (!initialized) return EGL_TRUE;  // AOSP: terminating an uninitialized display is not an error
+  if (initialize_refs > 1) {
+    --initialize_refs;
+    return EGL_TRUE;
+  }
+  initialize_refs = 0;
   // The backing display/device is process-owned and shared with XR. Destroy
   // guest resources individually; ANGLE supplies deferred current destruction.
   for (auto c : contexts) {

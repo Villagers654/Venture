@@ -128,6 +128,28 @@ public final class GraphicsTest {
     android.opengl.GLES30.glBindVertexArray(0);
     android.opengl.GLES30.glDeleteVertexArrays(1, new int[]{arrays.get(0)}, 0);
     check(android.opengl.GLES30.glGetError() == 0, "GLES30 calls raise no GL error");
+    // GLES30.glReadPixels(..., int offset) reads into the bound pixel-pack buffer. With none
+    // bound the offset would be taken for an address in client memory: refused, nothing written.
+    rejected = false;
+    try { GLES30.glReadPixels(0, 0, 1, 1, 0x1908, 0x1401, 4); }
+    catch (IllegalStateException expected) { rejected = true; }
+    check(rejected && GLES30.glGetError() == 0, "glReadPixels(offset) without a pixel-pack buffer is refused");
+    int[] pack = new int[1];
+    GLES20.glGenBuffers(1, pack, 0);
+    GLES20.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pack[0]);
+    GLES20.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, 8, java.nio.ByteBuffer.allocateDirect(8), 0x88e1);
+    GLES20.glClearColor(1, 0, 1, 1);
+    GLES20.glClear(0x4000);
+    GLES30.glReadPixels(0, 0, 1, 1, 0x1908, 0x1401, 4);
+    check(GLES30.glGetError() == 0, "glReadPixels(offset) into a pixel-pack buffer");
+    java.nio.ByteBuffer packed = (java.nio.ByteBuffer) GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, 8,
+        GLES30.GL_MAP_READ_BIT);
+    check(packed != null && packed.getInt(0) == 0 && (packed.get(4) & 0xff) == 255 && packed.get(5) == 0
+        && (packed.get(6) & 0xff) == 255 && (packed.get(7) & 0xff) == 255, "the pixel lands at the buffer offset");
+    check(GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER), "unmap the pixel-pack buffer");
+    GLES20.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+    GLES20.glDeleteBuffers(1, pack, 0);
+    check(GLES30.glGetError() == 0, "pixel-pack buffer cleanup");
     javax.microedition.khronos.egl.EGL10 egl10 =
         (javax.microedition.khronos.egl.EGL10) javax.microedition.khronos.egl.EGLContext.getEGL();
     check(!egl10.eglGetCurrentContext().equals(javax.microedition.khronos.egl.EGL10.EGL_NO_CONTEXT)
@@ -137,5 +159,31 @@ public final class GraphicsTest {
     check(EGL14.eglDestroySurface(display, surface), "destroy surface");
     check(EGL14.eglTerminate(display), "terminate guest display resources");
     check(EGL14.eglInitialize(display, null, 0, null, 0) && EGL14.eglTerminate(display), "reinitialize after probe cleanup");
+    // Two renderers share the process's one display, each with its own eglInitialize and
+    // eglTerminate (Photon: Immersive Media ends its old renderer while the next one draws).
+    // The first terminate leaves the other renderer's context and surface alive.
+    check(EGL14.eglInitialize(display, null, 0, null, 0), "first renderer initializes");
+    check(EGL14.eglInitialize(display, null, 0, null, 0), "second renderer initializes");
+    EGLConfig[] shared = new EGLConfig[1];
+    check(EGL14.eglChooseConfig(display, new int[]{EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT, EGL14.EGL_NONE}, 0, shared, 0, 1, count, 1)
+        && count[1] == 1, "second renderer's config");
+    EGLSurface drawn = EGL14.eglCreatePbufferSurface(display, shared[0],
+        new int[]{EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE}, 0);
+    EGLContext second = EGL14.eglCreateContext(display, shared[0], EGL14.EGL_NO_CONTEXT,
+        new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+    check(drawn != EGL14.EGL_NO_SURFACE && second != EGL14.EGL_NO_CONTEXT
+        && EGL14.eglMakeCurrent(display, drawn, drawn, second), "second renderer draws");
+    check(EGL14.eglTerminate(display), "first renderer terminates");
+    GLES20.glClear(0x4000);
+    check(GLES20.glGetError() == 0 && EGL14.eglSwapBuffers(display, drawn),
+        "the second renderer still draws after the first one's terminate");
+    check(EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+        && EGL14.eglMakeCurrent(display, drawn, drawn, second), "its context and surface can be bound again");
+    check(EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT), "unbind second renderer");
+    check(EGL14.eglTerminate(display), "last renderer terminates");
+    check(!EGL14.eglMakeCurrent(display, drawn, drawn, second) && EGL14.eglGetError() != EGL14.EGL_SUCCESS,
+        "the last terminate ends the display's contexts and surfaces");
+    check(EGL14.eglInitialize(display, null, 0, null, 0) && EGL14.eglTerminate(display), "reinitialize after both renderers");
   }
 }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include "common/log.h"
@@ -397,6 +398,38 @@ template <class T, gfx::detail::AngleName Name, class R, class... A> R JNICALL f
   if constexpr (std::is_void_v<R>) gl<T, Name>()(args...);
   else return static_cast<R>(gl<T, Name>()(args...));
 }
+// GLES 3.0 sync objects: android.opengl.GLES30 carries GLsync as a Java long.
+jlong JNICALL gl_fence_sync(JNIEnv*, jclass, jint condition, jint flags) {
+  return static_cast<jlong>(reinterpret_cast<std::intptr_t>(GL(PFNGLFENCESYNCPROC, glFenceSync)(condition, flags)));
+}
+GLsync sync_handle(jlong sync) { return reinterpret_cast<GLsync>(static_cast<std::intptr_t>(sync)); }
+jint JNICALL gl_client_wait_sync(JNIEnv*, jclass, jlong sync, jint flags, jlong timeout) {
+  return static_cast<jint>(GL(PFNGLCLIENTWAITSYNCPROC, glClientWaitSync)(sync_handle(sync), flags,
+                                                                          static_cast<GLuint64>(timeout)));
+}
+void JNICALL gl_wait_sync(JNIEnv*, jclass, jlong sync, jint flags, jlong timeout) {
+  GL(PFNGLWAITSYNCPROC, glWaitSync)(sync_handle(sync), flags, static_cast<GLuint64>(timeout));
+}
+void JNICALL gl_delete_sync(JNIEnv*, jclass, jlong sync) { GL(PFNGLDELETESYNCPROC, glDeleteSync)(sync_handle(sync)); }
+// AOSP GLES30.glMapBufferRange wraps the mapping in a direct ByteBuffer of `length` bytes.
+jobject JNICALL gl_map_buffer_range(JNIEnv* env, jclass, jint target, jint offset, jint length, jint access) {
+  void* mapped = GL(PFNGLMAPBUFFERRANGEPROC, glMapBufferRange)(target, offset, length, access);
+  return mapped ? env->NewDirectByteBuffer(mapped, length) : nullptr;
+}
+// GLES30.glReadPixels(..., int offset) reads into the bound GL_PIXEL_PACK_BUFFER. With no
+// buffer bound GL takes the last argument for an address in client memory and would write
+// the pixels through the offset as a pointer, so the call is refused (IllegalStateException).
+void JNICALL gl_read_pixels_offset(JNIEnv* env, jclass, jint x, jint y, jint width, jint height, jint format,
+                                   jint type, jint offset) {
+  guarded(env, [&]() -> int {
+    GLint bound = 0;
+    GL(PFNGLGETINTEGERVPROC, glGetIntegerv)(GL_PIXEL_PACK_BUFFER_BINDING, &bound);
+    if (!bound) throw std::runtime_error("glReadPixels with a buffer offset: no buffer is bound to GL_PIXEL_PACK_BUFFER");
+    GL(PFNGLREADPIXELSPROC, glReadPixels)(x, y, width, height, format, type,
+                                         reinterpret_cast<void*>(static_cast<std::intptr_t>(offset)));
+    return 0;
+  });
+}
 jint JNICALL get_gl_error(JNIEnv* env, jclass) {
   return guarded(env, []() -> jint { return gfx::gles_host_error(); });
 }
@@ -505,8 +538,15 @@ void register_natives(JNIEnv* env) {
   cls = env->FindClass("android/opengl/GLES30");
   if (!cls) return;
   const JNINativeMethod gl30[]{METHOD("glGetStringi", "(II)Ljava/lang/String;", get_string_i),
-                              FORWARD(glBindVertexArray, "(I)V", PFNGLBINDVERTEXARRAYPROC, void, jint),
-                              FORWARD(glReadBuffer, "(I)V", PFNGLREADBUFFERPROC, void, jint)};
+    FORWARD(glBindVertexArray, "(I)V", PFNGLBINDVERTEXARRAYPROC, void, jint),
+    METHOD("glFenceSync", "(II)J", gl_fence_sync), METHOD("glClientWaitSync", "(JIJ)I", gl_client_wait_sync),
+    METHOD("glWaitSync", "(JIJ)V", gl_wait_sync), METHOD("glDeleteSync", "(J)V", gl_delete_sync),
+    METHOD("glMapBufferRange", "(IIII)Ljava/nio/Buffer;", gl_map_buffer_range),
+    METHOD("glReadPixels", "(IIIIIII)V", gl_read_pixels_offset),
+    FORWARD(glUnmapBuffer, "(I)Z", PFNGLUNMAPBUFFERPROC, jboolean, jint),
+    FORWARD(glReadBuffer, "(I)V", PFNGLREADBUFFERPROC, void, jint),
+    FORWARD(glBlitFramebuffer, "(IIIIIIIIII)V", PFNGLBLITFRAMEBUFFERPROC, void, jint, jint, jint, jint, jint, jint,
+            jint, jint, jint, jint)};
   env->RegisterNatives(cls, gl30, std::size(gl30));
   env->DeleteLocalRef(cls);
 #undef FORWARD

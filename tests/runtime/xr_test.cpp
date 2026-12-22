@@ -4834,6 +4834,40 @@ TEST_CASE("XR guest lifecycle and real Vulkan swapchain through mock loader") {
   // Native errors retire the frame. Do not retry EndFrame with edited layers:
   // begin a fresh frame, allowing runtimes that discard the rejected one here.
   CHECK(xg::xrEndFrame(session, &end) == XR_ERROR_CALL_ORDER_INVALID);
+  {
+    // Photon: Immersive Media submits its video sphere with NaN angles and pose and a 0x0
+    // rect while the video's size is not known yet, beside its other layers. Only that
+    // layer is left out: the frame is accepted and the valid layer reaches the host.
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    auto empty = sphere;
+    empty.centralHorizontalAngle = empty.upperVerticalAngle = empty.lowerVerticalAngle = nan;
+    empty.pose = {{nan, nan, nan, nan}, {nan, nan, nan}};
+    empty.subImage.imageRect.extent = {0, 0};
+    const auto* empty_layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&empty);
+    for (const bool empty_first : {true, false}) {
+      const XrCompositionLayerBaseHeader* both[]{empty_first ? empty_layer : layer, empty_first ? layer : empty_layer};
+      REQUIRE(xg::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
+      REQUIRE(XR_SUCCEEDED(xg::xrBeginFrame(session, nullptr)));
+      auto mixed = end;
+      mixed.displayTime = frame.predictedDisplayTime;
+      mixed.layerCount = 2;
+      mixed.layers = both;
+      const auto before = ventureMockXrStats();
+      CHECK(xg::xrEndFrame(session, &mixed) == XR_SUCCESS);
+      CHECK(ventureMockXrStats().ends == before.ends + 1);
+      CHECK(ventureMockXrStats().equirect == before.equirect + 1);
+    }
+    // Alone, it leaves a frame without layers rather than a refused one.
+    REQUIRE(xg::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
+    REQUIRE(XR_SUCCEEDED(xg::xrBeginFrame(session, nullptr)));
+    auto alone = end;
+    alone.displayTime = frame.predictedDisplayTime;
+    alone.layers = &empty_layer;
+    const auto before = ventureMockXrStats();
+    CHECK(xg::xrEndFrame(session, &alone) == XR_SUCCESS);
+    CHECK(ventureMockXrStats().ends == before.ends + 1);
+    CHECK(ventureMockXrStats().equirect == before.equirect);
+  }
   REQUIRE(xg::xrWaitFrame(session, nullptr, &frame) == XR_SUCCESS);
   REQUIRE(XR_SUCCEEDED(xg::xrBeginFrame(session, nullptr)));
   end.displayTime = frame.predictedDisplayTime;
