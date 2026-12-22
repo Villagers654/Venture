@@ -9,6 +9,7 @@
 #include "gfx/pipeline_trace.h"
 #include "gfx/gpu_device_internal.h"
 #include "gfx/queue_probe.h"
+#include "gfx/robust_access.h"
 #include "gfx/shared_image.h"
 #ifdef _WIN32
 #include "gfx/d3d11_images.h"
@@ -629,6 +630,32 @@ VkResult create_device(VkPhysicalDevice physical,
     names.push_back(priority.extension);
   ci.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   ci.ppEnabledExtensionNames = names.data();
+  // Bounds-checked buffer access (gfx/robust_access.h), on unless VENTURE_ANGLE_ROBUST_ACCESS=0
+  // leaves ANGLE's choice. Set in copies that `robust` owns: ANGLE's own feature
+  // structures are only read. Applied before the snapshot below, so the retry
+  // without a queue priority creates the device with it too.
+  RobustAccess robust;
+  {
+    VkPhysicalDeviceFeatures supported{};
+    vk<PFN_vkGetPhysicalDeviceFeatures>(gpu.instance, "vkGetPhysicalDeviceFeatures")(physical, &supported);
+    // VUID-VkDeviceCreateInfo-robustBufferAccess-10247: with buffers updated after bind, only
+    // where the GPU bounds-checks those too.
+    if (supported.robustBufferAccess && buffer_update_after_bind(ci)) {
+      VkPhysicalDeviceDescriptorIndexingProperties indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+      VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &indexing};
+      const auto query = vk<PFN_vkGetPhysicalDeviceProperties2>(gpu.instance, "vkGetPhysicalDeviceProperties2");
+      if (query) query(physical, &properties);
+      if (!indexing.robustBufferAccessUpdateAfterBind) supported.robustBufferAccess = VK_FALSE;
+    }
+    const auto* setting = venture::environment::getenv("VENTURE_ANGLE_ROBUST_ACCESS");
+    const bool wanted = !setting || std::string_view(setting) != "0";
+    apply_robust_access(ci, wanted && supported.robustBufferAccess, robust);
+    log::info("gfx", "Bounds-checked buffer access: {} (ANGLE asked for it: {}; the GPU has it: {})",
+              robust.on ? "on" : "off", robust.asked ? "yes" : "no", supported.robustBufferAccess ? "yes" : "no");
+    if (!robust.replaceable)
+      log::warn("gfx", "Bounds-checked buffer access is left as ANGLE set it: its core features are behind "
+                "other structures in the device's chain");
+  }
   const VkDeviceCreateInfo before_foveation = ci;
   // Foveated rendering's shading-rate attachments (gfx/foveation_vulkan.h).
   foveation::DeviceAdditions foveated;

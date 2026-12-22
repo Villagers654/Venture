@@ -16,6 +16,7 @@ using EGLenum = unsigned int;
 #include "core/process.h"
 #include "gfx/gpu_device.h"
 #include "gfx/queue_priority.h"
+#include "gfx/robust_access.h"
 #include "gfx/gpu_device_internal.h"
 #include "hle/libc/vfs.h"
 #include "hle/openxr/openxr.h"
@@ -167,6 +168,101 @@ TEST_CASE("XR queue priority is high only on a local Steam Frame") {
   REQUIRE(apply_queue_priority(info, {&ext, 1}, priority, true));
   CHECK(priority.priorities.front().globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR);
   CHECK(info.pQueueCreateInfos->pNext == priority.priorities.data());
+}
+
+TEST_CASE("Bounds-checked buffer access is set in copies, never in the caller's device features") {
+  using namespace venture::gfx;
+  // What ANGLE hands over is const: every write here would be a write to its storage.
+  const auto core = [] {
+    VkPhysicalDeviceFeatures f{};
+    f.samplerAnisotropy = VK_TRUE;
+    return f;
+  }();
+  const VkPhysicalDeviceVulkan12Features behind{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  const auto untouched = [&] { return !core.robustBufferAccess && core.samplerAnisotropy && !behind.pNext; };
+  SUBCASE("pEnabledFeatures, as ANGLE lists them") {
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &behind};
+    info.pEnabledFeatures = &core;
+    RobustAccess robust;
+    apply_robust_access(info, true, robust);
+    CHECK(robust.on);
+    CHECK_FALSE(robust.asked);
+    CHECK(info.pEnabledFeatures == &robust.features);
+    CHECK(robust.features.robustBufferAccess == VK_TRUE);
+    CHECK(robust.features.samplerAnisotropy == VK_TRUE);
+    CHECK(info.pNext == &behind);
+    CHECK(untouched());
+    // A retry starts from a copy of the create info and creates the same device.
+    const VkDeviceCreateInfo retry = info;
+    CHECK(retry.pEnabledFeatures->robustBufferAccess == VK_TRUE);
+  }
+  SUBCASE("VkPhysicalDeviceFeatures2 at the head of the chain") {
+    const VkPhysicalDeviceFeatures2 head{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                         const_cast<VkPhysicalDeviceVulkan12Features*>(&behind), core};
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &head};
+    RobustAccess robust;
+    apply_robust_access(info, true, robust);
+    CHECK(robust.on);
+    CHECK(info.pEnabledFeatures == nullptr);
+    CHECK(info.pNext == &robust.features2);
+    CHECK(robust.features2.features.robustBufferAccess == VK_TRUE);
+    CHECK(robust.features2.features.samplerAnisotropy == VK_TRUE);
+    // The rest of the chain follows the copy.
+    CHECK(robust.features2.pNext == &behind);
+    CHECK_FALSE(head.features.robustBufferAccess);
+    CHECK(head.pNext == &behind);
+    CHECK(untouched());
+  }
+  SUBCASE("VkPhysicalDeviceFeatures2 behind another structure is left alone") {
+    const VkPhysicalDeviceFeatures2 deep{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, nullptr, core};
+    const VkPhysicalDeviceVulkan12Features first{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                                                 const_cast<VkPhysicalDeviceFeatures2*>(&deep)};
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &first};
+    RobustAccess robust;
+    apply_robust_access(info, true, robust);
+    CHECK_FALSE(robust.on);
+    CHECK_FALSE(robust.replaceable);
+    CHECK(info.pNext == &first);
+    CHECK(first.pNext == &deep);
+    CHECK_FALSE(deep.features.robustBufferAccess);
+  }
+  SUBCASE("No core features listed") {
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &behind};
+    RobustAccess robust;
+    apply_robust_access(info, true, robust);
+    CHECK(robust.on);
+    CHECK(info.pEnabledFeatures == &robust.features);
+    CHECK(robust.features.robustBufferAccess == VK_TRUE);
+    CHECK_FALSE(robust.features.samplerAnisotropy);
+    CHECK(info.pNext == &behind);
+  }
+  SUBCASE("Off (VENTURE_ANGLE_ROBUST_ACCESS=0, or a GPU without it) changes nothing") {
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &behind};
+    info.pEnabledFeatures = &core;
+    RobustAccess robust;
+    apply_robust_access(info, false, robust);
+    CHECK_FALSE(robust.on);
+    CHECK(info.pEnabledFeatures == &core);
+    CHECK(info.pNext == &behind);
+    CHECK(untouched());
+  }
+  SUBCASE("A caller that asked for it itself") {
+    auto with = core;
+    with.robustBufferAccess = VK_TRUE;
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    info.pEnabledFeatures = &with;
+    RobustAccess robust;
+    apply_robust_access(info, false, robust);
+    CHECK(robust.asked);
+    CHECK(robust.on);
+    CHECK(info.pEnabledFeatures == &with);
+  }
+  // Buffers updated after bind need the GPU's robustBufferAccessUpdateAfterBind as well.
+  VkPhysicalDeviceVulkan12Features indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &indexing};
+  CHECK_FALSE(buffer_update_after_bind(info));
+  indexing.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+  CHECK(buffer_update_after_bind(info));
 }
 
 TEST_CASE("GLES sessions list Quest's 8-bit GL color formats for any host RGBA8 order") {
