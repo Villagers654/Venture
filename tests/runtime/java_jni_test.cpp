@@ -655,11 +655,13 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
     // They must terminate the Java invocation, preserving real faults as errors.
     for (bool fault : {false, true}) {
       test::java_guest_call = [=](GuestAddr, const GuestCallArgs&) -> GuestCallResult {
+        CHECK(NativeJniScope::current() == &thread_state());
         if (fault) throw std::runtime_error("native regression fault");
         throw ThreadExit(0);
       };
       env->CallStaticByteMethod(cls, exercise);
       REQUIRE(env->ExceptionCheck());
+      CHECK(NativeJniScope::current() == nullptr);
       auto exception = env->ExceptionOccurred();
       env->ExceptionClear();
       auto expected = env->FindClass(fault ? "java/lang/InternalError" : "java/lang/ThreadDeath");
@@ -702,7 +704,9 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
       cpu.xs[1] = args.integers[1];
       cpu.xs[2] = h2g(recursive);
       cpu.xs[3] = args.integers[2];
+      CHECK(NativeJniScope::current() == &thread_state());
       invoke("CallStaticIntMethod", cpu);
+      CHECK(NativeJniScope::current() == &thread_state());
       return GuestCallResult{cpu.xs[0]};
     };
     auto id = env->GetStaticMethodID(cls, "unicode", "()C");
@@ -732,11 +736,16 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
     REQUIRE(id);
     CHECK(env->CallStaticIntMethod(cls, id, 12) == 19);
     REQUIRE_FALSE(env->ExceptionCheck());
+    CHECK(NativeJniScope::current() == nullptr);
     id = env->GetStaticMethodID(cls, "throwsGuest", "()V");
     REQUIRE(id);
     env->CallStaticVoidMethod(cls, id);
     REQUIRE(env->ExceptionCheck());
+    auto original = env->ExceptionOccurred();
     test::FakeCpu cpu;
+    cpu.xs[1] = cpu.xs[2] = h2g(object);
+    invoke("IsSameObject", cpu);
+    CHECK(cpu.xs[0] == JNI_TRUE);
     invoke("ExceptionCheck", cpu);
     CHECK(cpu.xs[0] == JNI_TRUE);
     invoke("ExceptionOccurred", cpu);
@@ -746,6 +755,8 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
     invoke("ExceptionCheck", cpu);
     CHECK(cpu.xs[0] == JNI_FALSE);
     CHECK_FALSE(env->ExceptionCheck());
+    CHECK(env->IsSameObject(original, exception));
+    env->DeleteLocalRef(original);
     env->DeleteLocalRef(exception);
   }
   {
@@ -858,6 +869,17 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
       CHECK(status.xs[0] == JNI_FALSE);
       detached = detach_host() == JNI_OK && env_no_attach() == nullptr;
       CHECK(attached_thread_state() == nullptr);
+      CHECK(probe(worker_guest) == 0);
+      CHECK(env_no_attach() == nullptr);
+      // A detach outside Venture leaves the wrapper and cached env intact.
+      // Without a Java frame, a guest call must still consult the VM.
+      void* raw = nullptr;
+      const auto result = host_vm()->AttachCurrentThread(&raw, nullptr);
+      CHECK(result == JNI_OK);
+      if (result != JNI_OK) return;
+      CHECK(guest_env(worker_thread) == worker_guest);
+      CHECK(probe(worker_guest) != 0);
+      CHECK(host_vm()->DetachCurrentThread() == JNI_OK);
       CHECK(probe(worker_guest) == 0);
       CHECK(env_no_attach() == nullptr);
     });

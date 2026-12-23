@@ -228,7 +228,7 @@ extern "C" std::uint64_t venture_java_native_dispatch(NativeRecord* record, cons
     ~Depth() { --value; }
   } depth{tls.native_depth};
   try {
-    if (env_no_attach() != env) throw std::runtime_error("host JNIEnv mismatch at native transition");
+    NativeJniScope native(env);
     LocalFrame frame(env, 64);
     if (!frame.valid()) return 0;
     LoaderScope scope(record->loader);

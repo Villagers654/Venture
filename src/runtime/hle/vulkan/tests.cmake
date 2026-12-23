@@ -4,6 +4,7 @@ if(NOT TARGET Python3::Interpreter)
 endif()
 target_sources(venture_tests PRIVATE runtime/vulkan_test.cpp runtime/vulkan_shader_test.cpp runtime/vulkan_subpass_sync_test.cpp runtime/vulkan_breadcrumb_test.cpp runtime/vulkan_fault_markers_test.cpp runtime/vulkan_callbacks_test_support.cpp)
 target_sources(venture_tests PRIVATE runtime/deferred_queues_test.cpp runtime/vulkan_fastpath_test.cpp)
+target_sources(venture_tests PRIVATE runtime/vulkan_tracked_layouts_test.cpp)
 
 target_link_libraries(venture_tests PRIVATE venture_vulkan)
 

@@ -245,9 +245,12 @@ void trace_slow_call(JNIEnv* env, hle::CallContext& ctx, std::string_view name, 
 }
 // Both guest tables supply the slot name as a literal. Decide once at
 // compile time which calls may inspect the pending exception directly.
-enum class PendingPolicy { Preserve, Allow, Check };
+enum class PendingPolicy { Preserve, Allow, Check, Query };
 consteval PendingPolicy pending_policy(std::string_view name) {
   if (name == "ExceptionCheck") return PendingPolicy::Check;
+  if (name == "IsSameObject" || name == "GetStringLength" || name == "GetStringUTFLength" ||
+      name == "GetArrayLength")
+    return PendingPolicy::Query;
   if (name.starts_with("Exception") || name.starts_with("Release") ||
       name == "DeleteLocalRef" || name == "DeleteGlobalRef" || name == "DeleteWeakGlobalRef" ||
       name == "MonitorExit" || name == "PushLocalFrame" || name == "PopLocalFrame")
@@ -259,7 +262,8 @@ void guard(hle::CallContext& ctx, F&& fn) {
   JNIEnv* env = nullptr;
   jthrowable pending = nullptr;
   try {
-    auto* thread = attached_thread_state();
+    auto* thread = NativeJniScope::current();
+    if (!thread) thread = attached_thread_state();
     env = thread ? thread->env : nullptr;
     const auto wrapper = env ? thread->wrapper : 0;
     if (!wrapper || ctx.x(0) != wrapper)
@@ -273,7 +277,7 @@ void guard(hle::CallContext& ctx, F&& fn) {
     // call, and keep it pending afterwards unless the call threw its own (ART
     // replaces a pending exception when it throws).
     const std::string_view name = ctx.info().name;
-    if (Policy == PendingPolicy::Preserve && env->ExceptionCheck()) {
+    if ((Policy == PendingPolicy::Preserve || Policy == PendingPolicy::Query) && env->ExceptionCheck()) {
       static std::atomic<int> reported{0};
       if (reported.fetch_add(1, std::memory_order_relaxed) < 64) {
         log::warn("jni", "guest called {} with a pending Java exception (kept pending, as release ART does): {}",
@@ -306,9 +310,11 @@ void guard(hle::CallContext& ctx, F&& fn) {
     // JNI Call*Method requires an exception check before subsequent host JNI
     // calls, including reference cleanup. Inspect without clearing: the guest
     // still owns handling any pending exception (JNI Functions, Exceptions).
-    // Slot 228 has just performed that check. Keep the extra check when
-    // tracing, since instrumentation can make additional JNI calls.
-    if (Policy != PendingPolicy::Check || trace || slow_call_us > 0) env->ExceptionCheck();
+    // Slot 228 just checked. The four scalar queries above have no specified
+    // exceptions and already checked on entry. Leave any exception pending
+    // for the guest. Keep the extra check around diagnostics and restoration.
+    if ((Policy != PendingPolicy::Check && Policy != PendingPolicy::Query) || trace || slow_call_us > 0 || pending)
+      env->ExceptionCheck();
   } catch (const ProcessExit&) { throw;
   } catch (const ThreadExit&) { throw;
   } catch (const std::exception& e) {
@@ -955,7 +961,8 @@ std::shared_ptr<const MethodInfo> method_info(jmethodID id) {
 GuestAddr guest_env(GuestThread& thread) {
   if (&thread != GuestThread::current())
     throw std::invalid_argument("guest_env must run on the owning thread");
-  host_env();
+  // Native entry already verified the calling thread's environment.
+  if (!NativeJniScope::current()) host_env();
   std::call_once(env_once, [] {
     const auto width = process_config().isa() == GuestIsa::a32 ? 4u : 8u;
     env_table = AddressSpace::get().allocate(233 * width, kProtRead | kProtWrite, "[jni:env-table]");

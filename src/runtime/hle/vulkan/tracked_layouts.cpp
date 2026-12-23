@@ -6,8 +6,8 @@
 // SHADER_READ_ONLY_OPTIMAL. Venture's copy must name the layout the image is
 // actually in. The guest's layout changes (barriers and render pass final
 // layouts) are noted per command buffer as recorded and applied, in order,
-// when a submission is accepted. Untracked images cost one atomic load, and
-// a barrier batch naming none of the (few) tracked images takes no lock.
+// when a submission is accepted. A filter lets most barriers on unrelated
+// images skip the tracking mutex.
 //
 // OpenXR zero-copy eye images (hle/openxr/graphics.cpp) are tracked too: they
 // alternate between the game and the host runtime, and a submission that
@@ -43,48 +43,20 @@ std::atomic<std::size_t> tracked_count{0};
 std::unordered_map<VkImage, Tracked> tracked;
 std::unordered_map<VkCommandBuffer, std::vector<Note>> notes;
 std::unordered_map<VkImage, std::shared_ptr<ImageOwnership>> owners;
-// Lock-free filter in front of `tracked`: every tracked image is in `hot`
-// unless `hot_overflow` is set. Written under mutex; a slot is filled before
-// the image enters `tracked`, so a reader never misses a tracked image.
-constexpr std::size_t kHot = 32;
-std::array<std::atomic<std::uint64_t>, kHot> hot{};
-std::atomic<bool> hot_overflow{false};
-std::uint64_t key(VkImage image) {
-  std::uint64_t k = 0;
-  std::memcpy(&k, &image, sizeof(image));
-  return k;
+// Most layout transitions in a frame are unrelated to the eye images. A
+// nonzero bucket only means "check the map". Count distinct registrations
+// under mutex so removing a colliding handle never hides a tracked image.
+constexpr unsigned bucket_bits = 10;
+std::array<std::atomic<std::size_t>, 1u << bucket_bits> buckets{};
+auto& bucket(VkImage image) {
+  std::uint64_t key = 0;
+  std::memcpy(&key, &image, sizeof(image));
+  // Multiplicative hashing uses the high bits of the product even for
+  // sequential or strongly aligned handles.
+  return buckets[(key * 0x9e3779b97f4a7c15ULL) >> (64 - bucket_bits)];
 }
 bool maybe_tracked(VkImage image) {
-  if (hot_overflow.load(std::memory_order_acquire)) return true;
-  const auto k = key(image);
-  if (!k) return false;
-  for (const auto& h : hot)
-    if (h.load(std::memory_order_acquire) == k) return true;
-  return false;
-}
-// Caller holds mutex.
-void add_hot(VkImage image) {
-  const auto k = key(image);
-  for (auto& h : hot)
-    if (h.load(std::memory_order_relaxed) == k) return;
-  for (auto& h : hot)
-    if (!h.load(std::memory_order_relaxed)) {
-      h.store(k, std::memory_order_release);
-      return;
-    }
-  hot_overflow.store(true, std::memory_order_release);
-}
-// Caller holds mutex; `image` has left `tracked`.
-void remove_hot(VkImage image) {
-  const auto k = key(image);
-  for (auto& h : hot)
-    if (h.load(std::memory_order_relaxed) == k) h.store(0, std::memory_order_release);
-  if (hot_overflow.load(std::memory_order_relaxed) && tracked.size() <= kHot) {
-    for (auto& h : hot) h.store(0, std::memory_order_relaxed);
-    std::size_t i = 0;
-    for (const auto& [image, t] : tracked) hot[i++].store(key(image), std::memory_order_release);
-    hot_overflow.store(false, std::memory_order_release);
-  }
+  return bucket(image).load(std::memory_order_acquire) != 0;
 }
 
 void apply(Tracked& t, const VkImageSubresourceRange& r, VkImageLayout layout) {
@@ -98,15 +70,19 @@ void apply(Tracked& t, const VkImageSubresourceRange& r, VkImageLayout layout) {
 template <class Barrier>
 void note_barriers(VkCommandBuffer command, std::uint32_t count, const Barrier* barriers) {
   if (!tracked_count.load(std::memory_order_acquire) || !barriers) return;
-  if (std::none_of(barriers, barriers + count,
-                   [](const Barrier& b) { return b.oldLayout != b.newLayout && maybe_tracked(b.image); }))
-    return;
+  const auto* end = barriers + count;
+  auto* first = std::find_if(barriers, end, [](const Barrier& b) {
+    return b.oldLayout != b.newLayout && maybe_tracked(b.image);
+  });
+  if (first == end) return;
   std::lock_guard lock(mutex);
-  for (std::uint32_t i = 0; i < count; ++i) {
-    const auto& b = barriers[i];
+  std::vector<Note>* pending = nullptr;
+  for (; first != end; ++first) {
+    const auto& b = *first;
     // A barrier without a layout transition leaves the layout.
     if (b.oldLayout == b.newLayout || !tracked.contains(b.image)) continue;
-    notes[command].push_back({b.image, b.subresourceRange, b.newLayout});
+    if (!pending) pending = &notes[command];
+    pending->push_back({b.image, b.subresourceRange, b.newLayout});
   }
 }
 void submit(VkCommandBuffer command) {
@@ -129,8 +105,9 @@ void check_owners(VkCommandBuffer command) {
 
 void track_layouts(VkImage image, std::uint32_t mips, std::uint32_t layers, VkImageLayout layout) {
   std::lock_guard lock(mutex);
-  add_hot(image);
-  auto& t = tracked[image];
+  auto [it, inserted] = tracked.try_emplace(image);
+  if (inserted) bucket(image).fetch_add(1, std::memory_order_release);
+  auto& t = it->second;
   t.mips = std::max(1u, mips);
   t.layers = std::max(1u, layers);
   t.layouts.assign(std::size_t(t.mips) * t.layers, layout);
@@ -138,9 +115,8 @@ void track_layouts(VkImage image, std::uint32_t mips, std::uint32_t layers, VkIm
 }
 void untrack_layouts(VkImage image) {
   std::lock_guard lock(mutex);
-  tracked.erase(image);
+  if (tracked.erase(image)) bucket(image).fetch_sub(1, std::memory_order_release);
   owners.erase(image);
-  remove_hot(image);
   tracked_count.store(tracked.size(), std::memory_order_release);
   for (auto it = notes.begin(); it != notes.end();) {
     std::erase_if(it->second, [&](const Note& n) { return n.image == image; });
@@ -148,12 +124,12 @@ void untrack_layouts(VkImage image) {
   }
 }
 bool layouts_tracked(VkImage image) {
-  if (!tracked_count.load(std::memory_order_acquire)) return false;
+  if (!tracked_count.load(std::memory_order_acquire) || !maybe_tracked(image)) return false;
   std::lock_guard lock(mutex);
   return tracked.contains(image);
 }
 void note_layout(VkCommandBuffer command, VkImage image, const VkImageSubresourceRange& range, VkImageLayout layout) {
-  if (!tracked_count.load(std::memory_order_acquire)) return;
+  if (!tracked_count.load(std::memory_order_acquire) || !maybe_tracked(image)) return;
   std::lock_guard lock(mutex);
   if (tracked.contains(image)) notes[command].push_back({image, range, layout});
 }

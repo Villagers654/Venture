@@ -277,12 +277,13 @@ private:
   std::optional<std::string> headset_check_;
   bool headset_check_copied_ = false;
   void draw_headset_check();
-  // A newer published release than this build, offered once per version.
+  // Keep the available release after dismissal so the sidebar can reopen it.
   struct Update {
     std::string version, url;
     // "Update now" downloads `file` (checked against `sums`) where the method allows it.
     update::Method method = update::Method::page;
     std::optional<update::Asset> file, sums;
+    bool show_dialog = true;
     bool downloading = false;
     // An older release Android would refuse over this APK: offered by its page.
     bool android_downgrade = false;

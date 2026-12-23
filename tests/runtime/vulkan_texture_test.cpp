@@ -18,6 +18,7 @@
 #include "gfx/texture_decode.h"
 #include "core/alloc_failure.h"
 #include "hle/vulkan/texture.h"
+#include "hle/vulkan/texture_companions.h"
 #include "hle/vulkan/texture_memory.h"
 #include "hle/vulkan/full_rate_image.h"
 #include "hle/vulkan/internal.h"
@@ -1961,6 +1962,21 @@ TEST_CASE("VENTURE_NATIVE_ASTC: off values force decoding, anything else keeps t
   for (const char* off : {"0", "off", "false", "never"}) CHECK_FALSE(gfx::native_astc_setting(off));
 }
 
+
+TEST_CASE("Vulkan companion filter keeps every aligned image until the registry empties") {
+  vulkan::CompanionFilter filter;
+  const auto image = [](std::uintptr_t i) { return reinterpret_cast<VkImage>(i << 12); };
+  CHECK(filter.empty());
+  for (unsigned i = 1; i <= 1024; ++i) filter.add(image(i));
+  CHECK_FALSE(filter.empty());
+  for (unsigned i = 1; i <= 1024; ++i) CHECK(filter.may_contain(image(i)));
+  filter.clear();
+  CHECK(filter.empty());
+  for (unsigned i = 1; i <= 1024; ++i) CHECK_FALSE(filter.may_contain(image(i)));
+  filter.add(image(1));
+  CHECK(filter.may_contain(image(1)));
+  CHECK_FALSE(filter.may_contain(image(2)));
+}
 
 TEST_CASE("Vulkan barriers on a null image are dropped; the rest of the barrier still records") {
   // The Climb transitions the foveation image VrApi answered with no image, in

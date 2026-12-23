@@ -1053,47 +1053,59 @@ void App::draw_sidebar(const std::vector<download::Job>& jobs) {
     ImGui::PopID();
   }
 
-  // Account pinned to the bottom; above it, past a hairline rule, Donate.
+  // Keep Donate and the account pinned when an update appears.
   const float block_h = s(56), row_h = s(40);
-  // The account row ends at the window's bottom edge: nothing below it.
-  const float block_bottom = win_h;
+  const float rows_h = update_ ? 2 * row_h : row_h;
   const float bottom_y =
-      std::max(ImGui::GetCursorPosY() + s(16), std::round(block_bottom - block_h - s(4) - row_h - s(10)));
-  {
-    ImGui::SetCursorPosY(bottom_y);
-    ImVec2 r = ImGui::GetCursorScreenPos();
-    hline(dl, std::round(r.x + s(6)), std::round(r.x + ImGui::GetContentRegionAvail().x - s(6)), std::round(r.y));
-    ImGui::SetCursorPosY(bottom_y + s(10));
+      std::max(ImGui::GetCursorPosY() + s(16), std::round(win_h - block_h - s(4) - rows_h - s(10)));
+  ImGui::SetCursorPosY(bottom_y);
+  const ImVec2 rule = ImGui::GetCursorScreenPos();
+  hline(dl, std::round(rule.x + s(6)), std::round(rule.x + ImGui::GetContentRegionAvail().x - s(6)),
+        std::round(rule.y));
+  auto footer_row = [&](float y, bool is_update) {
+    ImGui::SetCursorPosY(y);
     ImVec2 p = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x, h = row_h;
-    if (ImGui::InvisibleButton("##donate", {w, h})) action([] { open_url(kDonate); });
+    // i18n: Actions at the bottom of the sidebar.
+    const char* label = is_update ? tr("Update available") : tr("Donate");
+    if (ImGui::InvisibleButton(is_update ? "##update-available" : "##donate", {w, h})) {
+      if (is_update)
+        update_->show_dialog = true;
+      else
+        action([] { open_url(kDonate); });
+    }
+    const ImGuiID row_id = ImGui::GetItemID();
     bool hovered = ImGui::IsItemHovered();
     if (hovered) {
       ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
       // i18n: Tooltip of the Donate row at the bottom of the sidebar.
-      tooltip(tr("Donate on Ko-fi"), TooltipSide::right);
+      tooltip(is_update ? label : tr("Donate on Ko-fi"), TooltipSide::right);
     }
-    float t = anim(ImGui::GetID("donate-hover"), hovered ? 1.f : 0.f, 22);
+    float t = anim(row_id, hovered ? 1.f : 0.f, 22);
     if (t > 0.01f) dl->AddRectFilled(p, {p.x + w, p.y + h}, color::alpha(color::surface, t), h * 0.5f);
-    ImU32 fg = color::mix(color::text2, color::text, t);
-    float m = std::round(s(17));
-    // On the avatar's centre below, a pixel left of it at 100%: the outlined
-    // heart reads right of centre beside the filled avatar at its true centre.
-    ImVec2 c{p.x + icon_offset - s(1), std::round(p.y + h * 0.5f)};
-    if (SDL_Texture* mark = heart(int(m), true))
-      draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(mark)), {c.x - m * 0.5f, c.y - m * 0.5f},
-                 {c.x + m * 0.5f, c.y + m * 0.5f}, {0, 0}, {1, 1}, color::mix(fg, kDonateHeart, t));
+    ImU32 fg = color::mix(is_update ? color::accent_text : color::text2, color::text, t);
+    ImVec2 c{p.x + icon_offset, std::round(p.y + h * 0.5f)};
+    if (is_update) {
+      draw_glyph(dl, icons::update, kBody + 1, c, fg);
+    } else {
+      float m = std::round(s(17));
+      // The outlined heart reads right of centre beside the filled avatar.
+      c.x -= s(1);
+      if (SDL_Texture* mark = heart(int(m), true))
+        draw_image(dl, ImTextureID(reinterpret_cast<uintptr_t>(mark)), {c.x - m * 0.5f, c.y - m * 0.5f},
+                   {c.x + m * 0.5f, c.y + m * 0.5f}, {0, 0}, {1, 1}, color::mix(fg, kDonateHeart, t));
+    }
     if (text_alpha > 0.02f) {
-      // i18n: Row at the bottom of the sidebar that opens the Ko-fi donation page.
-      const char* label = tr("Donate");
       const float tx = std::round(p.x + s(46));
       const float avail_text = std::max(0.f, p.x + w - tx - s(10));
       if (avail_text > s(8))
         draw_text(dl, fonts().semibold, kBody, {tx, text_y(fonts().semibold, kBody, p.y, h)},
                   color::alpha(fg, text_alpha), ellipsize(fonts().semibold, kBody, label, avail_text));
     }
-  }
-  ImGui::SetCursorPosY(bottom_y + s(10) + row_h + s(4));
+  };
+  if (update_) footer_row(bottom_y + s(10), true);
+  footer_row(bottom_y + s(10) + rows_h - row_h, false);
+  ImGui::SetCursorPosY(bottom_y + s(10) + rows_h + s(4));
   {
     ImVec2 p = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x, h = block_h;
@@ -5915,12 +5927,13 @@ void App::check_update() {
       // or on a pre-release build the latest stable one even when older.
       // A check started before the channel changed is dropped.
       if (channel != (settings_.experimental_updates ? update::Channel::experimental : update::Channel::stable) ||
-          !update::offered(tag, version_, channel) || version == settings_.dismissed_update ||
+          !update::offered(tag, version_, channel) ||
           !url.starts_with("https://github.com/Villagers654/Venture/releases/"))
         return;
       log::info("launcher", "Venture {} is available on the {} channel", version,
                 channel == update::Channel::experimental ? "experimental" : "stable");
       update_ = Update{version, url};
+      update_->show_dialog = version != settings_.dismissed_update;
       update_->method = update::method();
       update_->file = update::pick(release, update_->method);
       update_->sums = update::sums(release);
@@ -6027,7 +6040,7 @@ void App::draw_update() {
   check_os_sdk();
   if (update_worker_) update_worker_->drain();
   // Waits for any other dialog, so it never stacks on one.
-  if (update_ && !ImGui::IsPopupOpen("Update available") &&
+  if (update_ && update_->show_dialog && !ImGui::IsPopupOpen("Update available") &&
       !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
     ImGui::OpenPopup("Update available");
   if (begin_dialog("Update available", 460)) {
@@ -6095,13 +6108,13 @@ void App::draw_update() {
     if (clicked == 0) {
       settings_.dismissed_update = version;
       action([&] { save_settings(); });
-      update_.reset();
-      ImGui::CloseCurrentPopup();
     } else if (clicked == 1 && in_place) {
       start_update();
-    } else if (clicked == 1) {
-      if (update_) action([url = update_->url] { open_url(url); });
-      update_.reset();
+    } else if (clicked == 1 && update_) {
+      action([url = update_->url] { open_url(url); });
+    }
+    if (clicked == 0 || (clicked == 1 && !in_place)) {
+      if (update_) update_->show_dialog = false;
       ImGui::CloseCurrentPopup();
     }
     end_dialog();

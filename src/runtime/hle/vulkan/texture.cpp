@@ -1,4 +1,5 @@
 #include "texture.h"
+#include "texture_companions.h"
 #include "texture_memory.h"
 #include "core/stall_watch.h"
 #include "core/thread_lifetime.h"
@@ -663,9 +664,8 @@ void register_pipeline_exit() {
   if (!registered) throw std::runtime_error("Cannot register decoder worker shutdown");
 }
 std::map<VkImage, std::shared_ptr<Image>> images;
-// Companions are fixed before an image is published. Once one exists, keep
-// checking barriers until the registry empties, even if that image is gone.
-std::atomic<bool> may_have_companions{false};
+// Companions are fixed before an image is published.
+CompanionFilter companion_images;
 std::map<VkCommandBuffer, Commands> command_state;
 // Guest D24 images the Chain created with 32-bit float depth (host_depth_format).
 std::map<VkImage, VkDevice> depth_aliases;
@@ -1870,7 +1870,7 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
     img->image = *out;
     if (census::enabled()) census::created(*out, census::decoded);
     std::lock_guard lock(texture_lock);
-    if (!img->companions.empty()) may_have_companions.store(true, std::memory_order_release);
+    if (!img->companions.empty()) companion_images.add(*out);
     images[*out] = std::move(img);
   }
   return result;
@@ -1902,7 +1902,7 @@ void VKAPI_CALL destroy_image(VkDevice d, VkImage handle, const VkAllocationCall
       removed = std::move(it->second);
       if (removed->retained) removed->retained->cancelled.store(true, std::memory_order_release);
       images.erase(it);
-      if (images.empty()) may_have_companions.store(false, std::memory_order_release);
+      if (images.empty()) companion_images.clear();
     }
     depth_aliases.erase(handle);
     native_blocks.erase(handle);
@@ -2629,7 +2629,7 @@ std::vector<VkBufferMemoryBarrier> shadow_ownership(VkCommandBuffer cmd, std::ui
 template <class Barrier>
 std::optional<std::vector<Barrier>> with_companions(std::uint32_t count, const Barrier* barriers) {
   if (!count) return std::nullopt;
-  const bool check_companions = may_have_companions.load(std::memory_order_acquire);
+  const bool check_companions = !companion_images.empty();
   std::optional<std::vector<Barrier>> out;
   auto start = [&](std::uint32_t upto) {
     if (!out) out.emplace(barriers, barriers + upto);
@@ -2637,7 +2637,7 @@ std::optional<std::vector<Barrier>> with_companions(std::uint32_t count, const B
   for (std::uint32_t i = 0; i < count; ++i) {
     if (!barriers[i].image) { start(i); continue; }
     if (out) out->push_back(barriers[i]);
-    if (!check_companions) continue;
+    if (!check_companions || !companion_images.may_contain(barriers[i].image)) continue;
     auto img = image(barriers[i].image);
     if (!img || img->companions.empty()) continue;
     start(i + 1);
@@ -2663,14 +2663,16 @@ VkDependencyInfo with_companions(const VkDependencyInfo& info, std::vector<VkIma
   }
   return copy;
 }
-// With no companions, the only image barriers needing translation are null
-// images and queue-family transfers that may also move a shadow buffer.
+// Null images, queue-family transfers and possible companion images
+// require the full translation path.
 template <class Barrier>
 bool forward_image_barriers(std::uint32_t count, const Barrier* barriers) {
   if (!count) return true;
-  if (may_have_companions.load(std::memory_order_acquire)) return false;
-  return std::all_of(barriers, barriers + count,
-                     [](const auto& b) { return b.image && b.srcQueueFamilyIndex == b.dstQueueFamilyIndex; });
+  const bool check_companions = !companion_images.empty();
+  return std::all_of(barriers, barriers + count, [check_companions](const auto& b) {
+    return b.image && b.srcQueueFamilyIndex == b.dstQueueFamilyIndex &&
+           (!check_companions || !companion_images.may_contain(b.image));
+  });
 }
 void VKAPI_CALL barrier(VkCommandBuffer cmd, VkPipelineStageFlags source, VkPipelineStageFlags dest,
                         VkDependencyFlags flags, std::uint32_t memory_count, const VkMemoryBarrier* memory,
@@ -4365,7 +4367,7 @@ void release_texture_device(VkDevice device) {
       removed_images.push_back(std::move(p.second));
       return true;
     });
-    if (images.empty()) may_have_companions.store(false, std::memory_order_release);
+    if (images.empty()) companion_images.clear();
     std::erase_if(depth_aliases, [&](const auto& p) { return p.second == device; });
     std::erase_if(scratch_trims, [&](const auto& p) { return p.first.first == device; });
     std::erase_if(scratch_pools, [&](auto& p) {
