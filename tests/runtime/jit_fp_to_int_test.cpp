@@ -5,10 +5,9 @@
 // Out of range or NaN raises IOC only; an in-range result that differs from the
 // input raises IXC; with FPCR.FZ a single/double denormal input is zero and
 // raises IDC (FZ16, not FZ, governs half precision).
-// Values are checked on every path. FPSR is checked for half-precision sources,
-// which use the architectural FPToFixed; the single/double paths compute the
-// value inline and do not raise IOC/IDC (a deliberate performance trade-off
-// inherited from Dynarmic: it would cost a range check per conversion).
+// Check values everywhere. Check FPSR for half sources and for FCVTZS
+// to X from S/D, except for IDC on a flushed S/D input. Other inline
+// paths still lack some exception flags.
 // Every configuration: register cache, AVX, optimizations, junk upper lanes.
 #include <dynarmic/interface/A64/a64.h>
 #include <cmath>
@@ -183,7 +182,9 @@ unsigned run(Cpu& cpu) {
         jit.Run();
         const u64 got = jit.GetRegister(0);
         const u32 fpsr = jit.GetFpsr() & 0x9f;
-        if (got != e.value || (half && fpsr != e.fpsr)) {
+        const bool direct = op.mode == Mode::Z && !unsigned_ && ibits == 64;
+        const u32 check_flags = !half && fz && denormal ? 0x1f : 0x9f;
+        if (got != e.value || ((half || direct) && ((fpsr ^ e.fpsr) & check_flags))) {
           char msg[256];
           std::snprintf(msg, sizeof msg, "%s%c %c<-%c input=%#llx fz=%d: got %#llx fpsr %#x, expected %#llx fpsr %#x",
                         op.name, unsigned_ ? 'u' : 's', ibits == 64 ? 'x' : 'w', dbl ? 'd' : half ? 'h' : 's',

@@ -1053,10 +1053,10 @@ TEST_CASE("A64 FRSQRTE preserves the Arm result and cumulative exceptions") {
       inputs.push_back(value);
       inputs.push_back(value | low);
     }
-    // Exercise native dispatch, the AVX table, and the reference fallback
+    // Exercise native dispatch, the table with and without SSE4.1, and the fallback
     // without ever enabling an instruction unsupported by this machine.
     using Feature = Dynarmic::Backend::X64::HostFeature;
-    for (const auto disabled : {0u, unsigned(Feature::AVX512F), unsigned(Feature::AVX)}) {
+    for (const auto disabled : {0u, unsigned(Feature::AVX512F), 0xffffffffu, unsigned(Feature::AVX)}) {
       CAPTURE(instruction);
       CAPTURE(disabled);
       Callbacks cb; cb.instruction = instruction;

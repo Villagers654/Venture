@@ -9,6 +9,7 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <optional>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -2019,7 +2020,7 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
             return;
         }
 
-        if (ctx.HasOptimization(OptimizationFlag::InlineRecipEstimate) && code.HasHostFeature(HostFeature::AVX | HostFeature::SSE41 | HostFeature::SSE42)) {
+        if (ctx.HasOptimization(OptimizationFlag::InlineRecipEstimate)) {
             auto args = ctx.reg_alloc.GetArgumentInfo(inst);
             const bool fpcr_controlled = args[1].GetImmediateU1();
 
@@ -2029,48 +2030,76 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
 
             SharedLabel bad_values = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
+            const bool can_vptest = code.HasHostFeature(HostFeature::AVX | HostFeature::SSE41);
+            std::optional<Xbyak::Reg32> zero_test;
             // Classify without touching MXCSR. Only positive normals
             // may enter the arithmetic or table path.
-            if (code.HasHostFeature(HostFeature::AVX512_OrthoFloat | HostFeature::SSSE3)) {
+            if (can_vptest && code.HasHostFeature(HostFeature::AVX512_OrthoFloat | HostFeature::SSSE3)) {
                 FCODE(vfpclassp)(k1, operand, 0xff);
                 code.kortestw(k1, k1);
                 code.jnz(*bad_values, code.T_NEAR);
                 EmitNormalRSqrtEstimate<fsize>(code, result, operand, value);
             } else {
-                // Allocate both temporaries before branching so that the
-                // fallback path also executes any required register spills.
+                // Allocate before branching so the fallback also executes
+                // any spills. PINSRD is optional, baseline x64 has SSE2.
                 const auto table = ctx.reg_alloc.ScratchGpr(code);
-                const auto lane = ctx.reg_alloc.ScratchGpr(code);
+                const auto lane = ctx.reg_alloc.ScratchGpr(code).cvt32();
+                const bool insert = code.HasHostFeature(HostFeature::SSE41);
+                const auto extra = fsize == 32 && !insert ? ctx.reg_alloc.ScratchXmm(code) : xmm0;
+                if (!can_vptest)
+                    zero_test = lane;  // Also available to the deferred all-zero test.
                 constexpr int width = FP::FPInfo<FPT>::explicit_mantissa_width;
                 constexpr int bias = FP::FPInfo<FPT>::exponent_bias;
                 // Translate [smallest normal, infinity) to start at
                 // INT_MIN, so one signed comparison excludes both ends.
                 constexpr FPT offset = (FPT(1) << (fsize - 1)) - (FPT(1) << width);
                 constexpr FPT last = FP::FPInfo<FPT>::Infinity(false) - 1 + offset;
-                ICODE(vpadd)(value, operand, GetVectorOf<fsize, offset>(code));
-                ICODE(vpcmpgt)(result, value, GetVectorOf<fsize, last>(code));
-                code.vptest(result, result);
+                // Both bounds fall on whole exponents. For doubles
+                // classify only the high dword of each lane.
+                code.movaps(value, operand);
+                ICODE(padd)(value, GetVectorOf<fsize, offset>(code));
+                code.movaps(result, value);
+                code.pcmpgtd(result, GetVectorOf<fsize, last>(code));
+                code.movmskps(lane, result);
+                code.test(lane, fsize == 32 ? 0b1111 : 0b1010);
                 code.jnz(*bad_values, code.T_NEAR);
 
-                // Use the same table and exponent identity as scalar FRSQRTE.
+                // The same table and exponent identity as scalar FRSQRTE.
                 code.mov(table, reinterpret_cast<u64>(FP::FPRSqrtEstimateTable<FPT>()));
-                ICODE(vpsrl)(xmm0, operand, width - 7);
-                code.vpand(xmm0, xmm0, GetVectorOf<fsize, 255>(code));
-                code.vpxor(result, result, result);
-                for (unsigned i = 0; i < 128 / fsize; ++i) {
-                    if constexpr (fsize == 32) {
-                        code.vpextrd(lane.cvt32(), xmm0, i);
-                        code.vpinsrd(result, result, dword[table + lane * 4], i);
+                code.movaps(xmm0, operand);
+                ICODE(psrl)(xmm0, width - 7);
+                code.pand(xmm0, GetVectorOf<fsize, 255>(code));
+                code.pextrw(lane, xmm0, 0);
+                if constexpr (fsize == 32) {
+                    const auto entry = dword[table + lane.cvt64() * 4];
+                    code.movd(result, entry);
+                    if (insert) {
+                        for (unsigned i = 1; i < 4; ++i) {
+                            code.pextrw(lane, xmm0, 2 * i);
+                            code.pinsrd(result, entry, i);
+                        }
                     } else {
-                        code.vpextrq(lane, xmm0, i);
-                        code.vpinsrq(result, result, qword[table + lane * 8], i);
+                        code.pextrw(lane, xmm0, 2);
+                        code.movd(extra, entry);
+                        code.punpckldq(result, extra);
+                        code.pextrw(lane, xmm0, 4);
+                        code.movd(extra, entry);
+                        code.pextrw(lane, xmm0, 6);
+                        code.movd(xmm0, entry);
+                        code.punpckldq(extra, xmm0);
+                        code.punpcklqdq(result, extra);
                     }
+                } else {
+                    const auto entry = qword[table + lane.cvt64() * 8];
+                    code.movq(result, entry);
+                    code.pextrw(lane, xmm0, 4);
+                    code.movhps(result, entry);
                 }
-                // The classification already subtracted one unit of exponent.
+                // Classification already subtracted one unit of exponent.
                 // Keep only the exponent above its low bit, then halve it.
-                code.vpand(value, value, GetVectorOf<fsize, FPT(2 * bias) << width>(code));
-                ICODE(vpsrl)(value, value, 1);
-                ICODE(vpsub)(result, result, value);
+                code.pand(value, GetVectorOf<fsize, FPT(2 * bias) << width>(code));
+                ICODE(psrl)(value, 1);
+                ICODE(psub)(result, value);
             }
             code.L(*end);
 
@@ -2079,10 +2108,22 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
                 code.L(*bad_values);
                 if (zero_inline) {
                     Xbyak::Label slow;
-                    ICODE(vpsll)(value, operand, 1);
-                    code.vptest(value, value);
-                    code.jnz(slow);
-                    code.vpor(result, operand, GetVectorOf<fsize, FP::FPInfo<FPT>::Infinity(false)>(code));
+                    if (!zero_test) {
+                        ICODE(vpsll)(value, operand, 1);
+                        code.vptest(value, value);
+                        code.jnz(slow);
+                        code.vpor(result, operand, GetVectorOf<fsize, FP::FPInfo<FPT>::Infinity(false)>(code));
+                    } else {
+                        code.movaps(value, operand);
+                        ICODE(psll)(value, 1);
+                        code.pxor(result, result);
+                        code.pcmpeqd(result, value);
+                        code.movmskps(*zero_test, result);
+                        code.cmp(*zero_test, 15);
+                        code.jne(slow);
+                        code.movaps(result, operand);
+                        code.por(result, GetVectorOf<fsize, FP::FPInfo<FPT>::Infinity(false)>(code));
+                    }
                     code.or_(dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc], 1u << 1);
                     code.jmp(*end, code.T_NEAR);
                     code.L(slow);

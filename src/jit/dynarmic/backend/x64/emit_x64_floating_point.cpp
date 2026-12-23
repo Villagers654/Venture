@@ -1797,6 +1797,29 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
         // cvttsd2si truncates during operation so rounding (and thus SSE4.1) not required
         const bool truncating = rounding_mode == FP::RoundingMode::TowardsZero;
 
+        if constexpr (isize == 64 && !unsigned_) {
+            if (truncating && fbits == 0) {
+                const auto src = ctx.reg_alloc.UseXmm(code, args[0]);
+                const auto result = ctx.reg_alloc.ScratchGpr(code).cvt64();
+                const auto zero = ctx.reg_alloc.ScratchGpr(code).cvt64();
+                // CVTT sets IE/PE (guest IOC/IXC) at the original precision.
+                // Only positive overflow clears CF. Turn its indefinite INT_MIN
+                // into INT_MAX by subtracting one. NaNs set both PF and CF,
+                // so the conditional zero survives the ADC.
+                constexpr u64 two63 = fsize == 32 ? u64(127 + 63) << 23 : u64(1023 + 63) << 52;
+                code.xor_(zero.cvt32(), zero.cvt32());
+                FCODE(ucomis)(src, code.Const(xword, two63));
+                if constexpr (fsize == 32)
+                    code.cvttss2si(result, src);
+                else
+                    code.cvttsd2si(result, src);
+                code.cmovp(result, zero);
+                code.adc(result, -1);
+                ctx.reg_alloc.DefineValue(code, inst, result);
+                return;
+            }
+        }
+
         if (round_imm && (truncating || code.HasHostFeature(HostFeature::SSE41))) {
             const Xbyak::Xmm src = ctx.reg_alloc.UseScratchXmm(code, args[0]);
             const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr(code).cvt64();
