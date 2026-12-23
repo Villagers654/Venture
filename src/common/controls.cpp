@@ -109,10 +109,13 @@ const Profile* find_profile(std::string_view path) {
 std::string_view evident_profile(std::string_view host_profile, std::string_view render_model) {
   const auto* host = find_profile(host_profile);
   if (!host || render_model.empty()) return host_profile;
+  // OpenVR may qualify the model name with the driver's resource directory.
+  constexpr std::string_view driver = "{playstation_vr2}";
+  if (render_model.starts_with(driver)) render_model.remove_prefix(driver.size());
   for (const auto& p : kProfiles) {
-    if (p.render_model.empty() || p.inputs.data() != host->inputs.data() ||
-        p.inputs.size() != host->inputs.size())
-      continue;
+    const bool same = p.inputs.data() == host->inputs.data() && p.inputs.size() == host->inputs.size();
+    const bool translated = host_profile == kTouchProfilePath && p.path == kSenseProfilePath;
+    if (p.render_model.empty() || !(same || translated)) continue;
     std::string_view model = render_model;
     if (model.ends_with("_left")) model.remove_suffix(5);
     else if (model.ends_with("_right")) model.remove_suffix(6);
@@ -220,6 +223,32 @@ Resolved resolve(const Profile& p, const Choice* choice) {
       r.toggles[size_t(q)] = choice->toggles[size_t(q)] && can_toggle(Quest(q)) && Quest(q) != Quest::grip;
   }
   return r;
+}
+
+Resolved sense_as_touch(const Choice* choice) {
+  const auto& touch = *find_profile(kTouchProfilePath);
+  if (!choice) return resolve(touch, nullptr);
+  Choice translated = *choice;
+  // Translate before validation so unsupported inputs (Options, grip touch)
+  // fall back like any other unavailable binding. Menu paths include the hand.
+  auto translate = [](std::string& path) {
+    static constexpr std::pair<std::string_view, std::string_view> buttons[]{
+        {"/input/square_mndx/", "/input/x/"}, {"/input/triangle_mndx/", "/input/y/"},
+        {"/input/cross_mndx/", "/input/a/"}, {"/input/circle_mndx/", "/input/b/"},
+        {"/input/share_mndx/click", "/input/menu/click"}, {"/input/squeeze/click", "/input/squeeze/value"}};
+    for (const auto& [sense, mapped] : buttons)
+      if (const auto pos = path.find(sense); pos != std::string::npos) {
+        path.replace(pos, sense.size(), mapped);
+        break;
+      }
+  };
+  for (auto& hand : translated.rows)
+    for (auto& row : hand)
+      if (row)
+        for (auto& path : *row) translate(path);
+  translate(translated.menu.first);
+  translate(translated.menu.second);
+  return resolve(touch, &translated);
 }
 
 Resolved gear_vr(Resolved r) {

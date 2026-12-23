@@ -21,8 +21,8 @@ bool is_touch_profile(std::string_view profile);
 std::vector<std::string> touch_targets();
 // The player's controls in effect on a host profile, or none for one Venture
 // does not remap (khr/simple_controller, profiles a game binds itself). Where
-// the host runtime's render model names another controller with the same
-// inputs (controls::evident_profile), that controller's controls.
+// the host runtime's render model names another compatible controller
+// (controls::evident_profile), that controller's controls.
 std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view profile);
 // A Gear VR era VrApi app (VrApi before 1.16): its controls are the Gear VR
 // controller's (controls::gear_vr). Set before its bindings are suggested.
@@ -48,7 +48,7 @@ XrPosef offset_pose(std::string_view profile, int hand, const XrPosef& pose, boo
 XrResult suggest_translated(XrInstance instance, XrPath profile, std::vector<XrActionSuggestedBinding> bindings);
 // The controller in each hand, for the launcher's Controls page
 // (VENTURE_CONTROLLER_REPORT names the file), written when it changes: the
-// host's current profile, or the listed controller with the same inputs that
+// host's current profile, or the compatible controller that
 // the host runtime's render model for the device names (controls::evident_profile;
 // SteamVR reports Touch for Touch Plus and names the model). The game is told
 // its own Quest 3 profile either way, and the player controls of the evident

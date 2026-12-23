@@ -58,6 +58,7 @@ inline constexpr std::array<Emulated, 4> kHeadsets{{
 inline constexpr std::array<Emulated, 3> kControllers{{{"touch", "Meta Quest Touch"},
                                                        {"touch_pro", "Meta Quest Touch Pro"},
                                                        {"touch_plus", "Meta Quest Touch Plus"}}};
+inline constexpr std::string_view kSenseProfilePath = "/interaction_profiles/mndx/pssense_controller_mndx";
 inline constexpr std::string_view kTouchProfilePath = "/interaction_profiles/oculus/touch_controller";
 inline constexpr std::string_view kTouchPlusProfilePath = "/interaction_profiles/meta/touch_controller_plus";
 inline constexpr std::string_view kTouchProProfilePath = "/interaction_profiles/facebook/touch_controller_pro";
@@ -440,7 +441,7 @@ inline constexpr Profile kProfiles[]{
     {"/interaction_profiles/bytedance/pico_neo3_controller", "Pico Neo 3", "pico neo 3 link pro eye", "neo3", "", kPicoNeo3Inputs,
      {{detail::face_left, detail::face_right}}, "/input/menu/click", "Left menu button",
      "x y a b trigger thumbstick", "XR_BD_controller_interaction"},
-    {"/interaction_profiles/mndx/pssense_controller_mndx", "PlayStation VR2 Sense", "psvr2 ps5 sony", "",
+    {kSenseProfilePath, "PlayStation VR2 Sense", "psvr2 ps5 sony", "",
      "playstation_vr2_sense", kSenseInputs,
      {{{"/input/square_mndx/click", "/input/triangle_mndx/click", "/input/share_mndx/click", "/input/thumbstick",
         "/input/thumbstick/click", "/input/trigger/value", "/input/squeeze/click", ""},
@@ -544,9 +545,8 @@ const Profile* find_profile(std::string_view path);
 // The controller in one hand, from the host's evidence: `host_profile`, the
 // host's current interaction profile, unless the host runtime names the device's
 // installed render model (`render_model`, "oculus_quest_plus_controller_left")
-// and that model is another listed controller with the same physical inputs.
-// A runtime without a controller's own profile reports a more general one with
-// the same inputs (SteamVR reports Touch for a Quest 3's Touch Plus).
+// and that model has matching inputs or an explicit translation to the host.
+// SteamVR reports Touch for both Touch Plus and PS VR2 Sense.
 std::string_view evident_profile(std::string_view host_profile, std::string_view render_model);
 // The controller's grip is a side button on a wand (Vive wands, Windows Mixed Reality),
 // tiring to hold the whole time a Quest game expects a grab held. The grip toggle
@@ -591,6 +591,8 @@ struct Resolved {
 // a stick on a button) and repeats are dropped from a row; a row left with none
 // of the player's inputs falls back to the default.
 Resolved resolve(const Profile& profile, const Choice* choice);
+// SteamVR exposes Sense buttons through the Oculus Touch interaction profile.
+Resolved sense_as_touch(const Choice* choice);
 // Gear VR and Go apps of VrApi before 1.16 know one controller, the Gear VR
 // controller: a trigger, a touchpad whose click is their Select, and Back. Their
 // controls come from the player's Quest ones: the trigger stays, the stick is the

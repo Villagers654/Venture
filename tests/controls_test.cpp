@@ -1159,3 +1159,22 @@ TEST_CASE("Controls for a Gear VR era app are the Gear VR controller's, from the
   const Config saved{{std::string(touch.path), own}};
   CHECK(decode(encode(saved)) == saved);
 }
+
+TEST_CASE("SteamVR identifies PS VR2 Sense through Touch and accepts its saved controls on Touch paths") {
+  CHECK(evident_profile(kTouch, "{playstation_vr2}playstation_vr2_sense_left") == kSenseProfilePath);
+  CHECK(evident_profile(kTouch, "{playstation_vr2}playstation_vr2_sense_right") == kSenseProfilePath);
+  CHECK(evident_profile(kTouch, "playstation_vr2_sense_left") == kSenseProfilePath);
+  CHECK(evident_profile(kIndex, "playstation_vr2_sense_left") == kIndex);
+  Choice c;
+  c.rows[0][int(Quest::primary)] = Inputs{"/input/triangle_mndx/click", "/input/squeeze/click"};
+  c.rows[1][int(Quest::secondary)] = Inputs{"/input/cross_mndx/click"};
+  c.rows[1][int(Quest::primary)] = Inputs{"/input/options_mndx/click"};
+  c.menu = {MenuMode::chord, "/user/hand/left/input/share_mndx/click", "/user/hand/right/input/circle_mndx/click"};
+  const auto r = sense_as_touch(&c);
+  CHECK(r.rows[0][int(Quest::primary)] == Inputs{"/input/y/click", "/input/squeeze/value"});
+  CHECK(r.rows[1][int(Quest::secondary)] == Inputs{"/input/a/click"});
+  CHECK(r.rows[1][int(Quest::primary)] == Inputs{"/input/a/click"});
+  REQUIRE(r.menu.sources.size() == 2);
+  CHECK(r.menu.sources[0] == Inputs{"/user/hand/left/input/menu/click"});
+  CHECK(r.menu.sources[1] == Inputs{"/user/hand/right/input/b/click"});
+}

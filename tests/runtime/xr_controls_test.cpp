@@ -1864,6 +1864,26 @@ TEST_CASE("A runtime that reports Touch for Touch Plus controllers: the report a
   CHECK(json.find("\"right\":\"/interaction_profiles/meta/touch_controller_plus\"") != std::string::npos);
 }
 
+TEST_CASE("SteamVR Sense controllers use Sense remaps on Touch and report Sense to the launcher") {
+  venture::test::ScopedMenuMode automatic("");
+  ScopedModels models({"{playstation_vr2}playstation_vr2_sense_left", "{playstation_vr2}playstation_vr2_sense_right"});
+  ScopedReport report;
+  Config config;
+  auto& sense = config[std::string(kSenseProfilePath)];
+  sense.rows[0][int(Quest::primary)] = Inputs{"/input/triangle_mndx/click"};
+  sense.rows[0][int(Quest::secondary)] = Inputs{"/input/square_mndx/click"};
+  ScopedControls controls(encode(config));
+  VrApiGame game("/interaction_profiles/oculus/touch_controller");
+  MockXrScript script{};
+  press(script.left, "/input/x/click");
+  const auto left = game.read(script, 0);
+  CHECK(sees(left, Quest::secondary, 0));
+  CHECK_FALSE(sees(left, Quest::primary, 0));
+  const auto json = report.text();
+  CHECK(json.find(R"("left":"/interaction_profiles/mndx/pssense_controller_mndx")") != std::string::npos);
+  CHECK(json.find(R"("right":"/interaction_profiles/mndx/pssense_controller_mndx")") != std::string::npos);
+}
+
 TEST_CASE("Without a render model naming another controller, the host's profile is the controller") {
   venture::test::ScopedMenuMode automatic("");
   // A Quest 2's Touch: the runtime's own profile is the controller.
