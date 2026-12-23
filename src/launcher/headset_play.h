@@ -21,6 +21,7 @@ namespace venture::launcher::headset {
 // implementation loads, and the OpenXR runtime's version and extensions
 // through the Khronos loader. Probed once per process.
 const android::native_host::HostProfile& host();
+std::vector<android::native_host::LayerProvider> available_layers();
 
 // Development (--smoke-headset): the OpenXR runtime the probe reports, from a
 // JSON file, for an emulator that has none: {"runtime": name, "api_minor": N,
@@ -34,7 +35,8 @@ void use_runtime(const std::filesystem::path& file);
 // Throws with a sentence for the user when the game cannot run or the install
 // fails.
 void play(const library::Install& install, const std::string& account, const std::filesystem::path& data,
-          const Json& settings, std::function<Json(const Json&)> assets, std::stop_token stop,
+          const Json& settings, const android::native_host::LayerApprovals& approvals,
+          std::function<Json(const Json&)> assets, std::stop_token stop,
           const std::function<void(std::string)>& status);
 
 // The asset file requests (asset.*) of a game Venture installed, which its
@@ -57,7 +59,7 @@ struct Check {
 };
 Check check(const std::vector<library::Install>& installs,
             const std::function<std::string(const library::Install&)>& name, std::string_view package,
-            const std::filesystem::path& data);
+            const std::filesystem::path& data, const android::native_host::LayerApprovals& approvals);
 // The Linux arm64 build's check (headset_check.h, LinuxFacts): `runtime`
 // --host-check runs with Play's `environment` (library::launch_environment),
 // its output kept in `data`/logs/host-check.log. Never throws. Without

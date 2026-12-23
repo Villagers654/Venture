@@ -3384,6 +3384,37 @@ void App::draw_settings() {
   end_card();
   gap(20);
 
+#ifdef __ANDROID__
+  if (const double now = wall_time(); now - layers_checked_ >= 5) {
+    layers_checked_ = now;
+    action([&] { layer_providers_ = headset::available_layers(); });
+  }
+  if (!layer_providers_.empty()) {
+    heading(tr("OpenXR layers from installed apps"));
+    begin_card("openxr-providers", w, {22, 14});
+    text(fonts().regular, kBody, color::text2,
+         tr("Only enable apps you trust. Their code runs inside compatible games. Changes apply the next time you play "
+            "through Venture. Enable an app again after it updates."));
+    for (const auto& provider : layer_providers_) {
+      divider();
+      ImGui::PushID(provider.package.c_str());
+      const auto key = provider.key();
+      bool enabled = settings_.approved_openxr_layers.contains(key);
+      setting_row(provider.package + " " + provider.version, "", s(44), s(24), [&] {
+        if (toggle("enabled", &enabled)) action([&] {
+          if (enabled) settings_.approved_openxr_layers.insert(key);
+          else settings_.approved_openxr_layers.erase(key);
+          save_settings();
+        });
+      });
+      ImGui::PopID();
+    }
+    ImGui::Dummy({0, 0});
+    end_card();
+    gap(20);
+  }
+#endif
+
   // Game language is available even when the OS chooses the XR runtime.
   {
     heading(tr("Runtime"));

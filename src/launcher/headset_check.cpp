@@ -47,6 +47,9 @@ std::string describe_host(const nh::HostProfile& host, const HostFacts& facts) {
   std::vector<std::string> providers;
   for (const auto& p : host.layer_providers) providers.push_back(std::format("{} {}", p.package, p.version));
   out += std::format("OpenXR layers offered by installed apps: {}\n", join(providers));
+  providers.clear();
+  for (const auto& p : host.enabled_layers()) providers.push_back(p.package);
+  out += std::format("OpenXR layer providers enabled: {}\n", join(providers));
   std::vector<std::string> extensions;
   for (const auto& [name, version] : host.xr_extensions) extensions.push_back(std::format("{} v{}", name, version));
   out += std::format("OpenXR extensions ({}): {}\n", extensions.size(), join(extensions));

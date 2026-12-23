@@ -171,9 +171,7 @@ void replace_runtime(nh::HostProfile& host, std::string& runtime) {
   log::warn("headset", "the OpenXR runtime is {}, not the device's", runtime);
 }
 
-// The installed apps offering OpenXR API layers, as they are now: one installed
-// or updated while Venture runs has moved to another APK, and the probe's copy
-// would point at the old one.
+// Query on demand. Installing or updating a provider changes its APK path.
 std::vector<nh::LayerProvider> layer_providers() {
   std::vector<nh::LayerProvider> out;
   const auto rows = parse_json(call("layerProviders", "()Ljava/lang/String;"));
@@ -226,7 +224,6 @@ Probe probe() {
         jni::classes().installer, method(env, "permissionDefined", "(Ljava/lang/String;)Z"), text(env, name));
     if (jni::take_exception(env).empty() && defined) host.xr_permissions.emplace_back(name);
   }
-  host.layer_providers = layer_providers();
   // A VrApi implementation is a system library any app may load.
   if (void* vrapi = dlopen("libvrapi.so", RTLD_NOW | RTLD_LOCAL)) {
     host.vrapi = true;
@@ -291,8 +288,8 @@ Json read_permissions(const fs::path& file) {
   }
   return Json::object();
 }
-// `layers`: the apps whose OpenXR layers the game takes (native_host::Plan::takes_layers), none for one that takes
-// none: a new build of one, or another app offering them, adapts those games again, and only those.
+// Keep a layer stamp even for an empty selection so opting in or out invalidates
+// the previous installation. Ineligible games have no layer stamp.
 std::string stamp(const meta::Plan& plan, const std::vector<nh::LayerProvider>* layers) {
   // A patched APK and its restored original share the same store build.
   const auto* apk = first(plan, "apk");
@@ -300,7 +297,7 @@ std::string stamp(const meta::Plan& plan, const std::vector<nh::LayerProvider>* 
              (g_runtime_file.empty() ? "" : " smoke");
   if (layers) {
     out += " layers";
-    for (const auto& provider : *layers) out += " " + provider.package + ":" + std::to_string(provider.updated);
+    for (const auto& provider : *layers) out += " " + provider.key();
   }
   return out;
 }
@@ -348,7 +345,7 @@ Json permissions_to_ask(const std::string& package) {
   return out;
 }
 
-Installed installed(const meta::Plan& plan, const fs::path& data) {
+Installed installed(const meta::Plan& plan, const fs::path& data, const std::vector<nh::LayerProvider>& enabled) {
   JNIEnv* env = jni::env();
   jni::LocalFrame frame(env);
   auto package = text(env, plan.package);
@@ -360,9 +357,9 @@ Installed installed(const meta::Plan& plan, const fs::path& data) {
   check(jni::take_exception(env));
   const auto written = read_text(stamp_file(data, plan.package));
   const auto bare = stamp(plan, nullptr);
-  // A game that takes layers is current with the apps offering them now.
-  const auto now = written.starts_with(bare + " layers") ? std::optional(layer_providers()) : std::nullopt;
-  out.current = out.version == version_code(plan) && out.ours && written == (now ? stamp(plan, &*now) : bare);
+  // Use the same snapshot for comparison and adaptation, including after consent is revoked.
+  const auto expected = written.starts_with(bare + " layers") ? stamp(plan, &enabled) : bare;
+  out.current = out.version == version_code(plan) && out.ours && written == expected;
   return out;
 }
 
@@ -425,6 +422,10 @@ std::optional<Json> asset_request(std::string_view package, const Json& request)
 }
 
 const nh::HostProfile& host() { return probed().host; }
+std::vector<nh::LayerProvider> available_layers() {
+  if (host().vrapi) return {};
+  return layer_providers();
+}
 }  // namespace venture::launcher::headset
 
 namespace venture::launcher {
@@ -436,7 +437,8 @@ namespace venture::launcher::headset {
 void use_runtime(const fs::path& file) { g_runtime_file = file; }
 
 void play(const library::Install& install, const std::string& account, const fs::path& data,
-          const Json& settings, std::function<Json(const Json&)> assets, std::stop_token stop,
+          const Json& settings, const nh::LayerApprovals& approvals,
+          std::function<Json(const Json&)> assets, std::stop_token stop,
           const std::function<void(std::string)>& status) {
   const auto& plan = install.plan;
   const auto* apk_file = first(plan, "apk");
@@ -505,7 +507,10 @@ void play(const library::Install& install, const std::string& account, const fs:
   };
 
   JNIEnv* env = jni::env();
-  const auto previous = installed(plan, data);
+  auto now = host();
+  now.approved_layers = approvals;
+  if (!approvals.empty()) now.layer_providers = available_layers();
+  const auto previous = installed(plan, data, now.enabled_layers());
 #ifdef VENTURE_TEST_FIXED_POSE
   fs::path installer_test;
   Json test_profile;
@@ -516,8 +521,6 @@ void play(const library::Install& install, const std::string& account, const fs:
   if (!previous.current) {
     status("Preparing the game for this headset\xE2\x80\xA6");
     const auto profile = nh::profile(apk);
-    auto now = host();
-    now.layer_providers = layer_providers();
     const auto adapted = nh::plan(profile, now);
     if (!adapted.blockers.empty()) throw std::runtime_error(adapted.blockers.front());
     // An ARM32 game runs natively where the CPU has a 32-bit mode (the plan
@@ -577,7 +580,7 @@ void play(const library::Install& install, const std::string& account, const fs:
       headset_test::wait_for_screen(staged, signed_apk, stop);
       auto target = plan;
       target.package = package;
-      if (installed(target, data).version >= 0) throw std::runtime_error("Game already installed");
+      if (installed(target, data, {}).version >= 0) throw std::runtime_error("Game already installed");
     }
 #endif
     status("Installing the game\xE2\x80\xA6 Confirm the install when Android asks.");
@@ -645,11 +648,15 @@ void play(const library::Install& install, const std::string& account, const fs:
 
 Check check(const std::vector<library::Install>& installs,
             const std::function<std::string(const library::Install&)>& name, std::string_view package,
-            const fs::path& data) {
+            const fs::path& data, const nh::LayerApprovals& approvals) {
   Check out;
   try {
     const auto& p = probed();
-    out.text = describe_host(p.host, p.facts);
+    auto current = p.host;
+    current.layer_providers = available_layers();
+    current.approved_layers = approvals;
+    const auto enabled = current.enabled_layers();
+    out.text = describe_host(current, p.facts);
     for (const auto& install : installs) {
       GameFacts game{.name = name(install), .package = install.plan.package, .version = install.plan.version};
       try {
@@ -661,14 +668,14 @@ Check check(const std::vector<library::Install>& installs,
         game.apk_error = e.what();
       }
       try {
-        const auto state = installed(install.plan, data);
+        const auto state = installed(install.plan, data, enabled);
         game.installed_version = state.version;
         game.signed_by_venture = state.ours;
         game.adapted_current = state.current;
       } catch (const std::exception& e) {
         game.apk_error += (game.apk_error.empty() ? "" : "; ") + std::string(e.what());
       }
-      out.text += describe_game(game, p.host);
+      out.text += describe_game(game, current);
     }
     if (installs.empty()) out.text += "\nNo games installed in Venture.\n";
     // The logs the Venture libraries in the game wrote (android_game/game_log.h,

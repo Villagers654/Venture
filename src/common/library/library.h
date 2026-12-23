@@ -170,6 +170,8 @@ struct Settings {
   // by package name; this also asks OculusDB (Settings > Library, on by
   // default; only the package name is sent).
   bool lookup_imports_online = true;
+  // Android headset providers approved in Settings, keyed by package and install time.
+  std::set<std::string> approved_openxr_layers;
   // Other folders that hold games: earlier games folders and ones picked when
   // installing. All are scanned; new downloads go to `games` unless one is picked.
   std::vector<fs::path> libraries;

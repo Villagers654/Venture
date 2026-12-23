@@ -223,6 +223,10 @@ private:
   // Settings > VR runtime: the installed OpenXR runtimes, re-read every few seconds.
   std::vector<openxr_layers::Runtime> xr_runtimes_;
   double xr_runtimes_checked_ = -10;
+#ifdef __ANDROID__
+  std::vector<android::native_host::LayerProvider> layer_providers_;
+  double layers_checked_ = -10;
+#endif
   void draw_device_rows(const meta::Game* game, bool gear);
   void draw_game_settings(const meta::Game& g, float width);
   void draw_game_changelog(const meta::Game& g, float width);
