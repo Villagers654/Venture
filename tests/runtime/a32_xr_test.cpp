@@ -154,9 +154,14 @@ TEST_CASE("A32 VrApi 1.21 wire layouts, sret, Token32 and frame submission") {
   CHECK(std::int32_t(c.v("vrapi_SetHapticVibrationBuffer", {mobile, 1, c.put(1536, h)})) == vr::abi::invalid);
   CHECK(std::int32_t(c.call("libvrapi.so", "vrapi_SetHapticVibrationSimple",
       CallBuilder32{}.value(0xdeadbeefu).value(1u).value(0.5f))) == vr::abi::invalid);
+  // Terminate immediately and drain the left-hand stops before testing
+  // the right-hand amplitude. A slow first host call can otherwise age
+  // the short pulse past the worker's legitimate late-drop deadline.
+  h.time = 0;
   h.count = 0;
   CHECK(c.v("vrapi_SetHapticVibrationBuffer", {mobile, 1, c.put(1536, h)}) ==
         0);
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
   auto pulses = ventureMockXrStats().haptic_pulses;
   CHECK(std::int32_t(c.call("libvrapi.so", "vrapi_SetHapticVibrationSimple",
       CallBuilder32{}.value(mobile).value(2u).value(96.3344497680664f))) == 0);
