@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -49,7 +50,10 @@ struct LayerProvider {
   std::string package, version;  // its versionName
   std::int64_t updated = 0;      // when Android last installed or updated it (ms): then the games are adapted again
   fs::path apk;
+  // Approval is for this installation only. An updated app can supply different native code.
+  std::string key() const { return package + ":" + std::to_string(updated); }
 };
+using LayerApprovals = std::set<std::string>;
 
 // What the headset reports about itself, probed on the device by Venture's
 // companion (Build.SUPPORTED_ABIS, SDK_INT, the runtime's negotiated version
@@ -76,6 +80,8 @@ struct HostProfile {
   // Of xr_permission_names(), the ones the device defines (Android XR's).
   std::vector<std::string> xr_permissions;
   std::vector<LayerProvider> layer_providers;
+  LayerApprovals approved_layers;
+  std::vector<LayerProvider> enabled_layers() const;
 };
 
 // The XR permissions a Quest game's Meta permissions stand for on another
@@ -164,8 +170,8 @@ struct Plan {
   // them, and asks them once when the game starts (xr_permissions_to_ask).
   // One the game declares itself is the game's to ask.
   std::vector<std::string> xr_permissions;
-  // The game takes the OpenXR API layers installed apps offer (a device that is
-  // not Meta's, an OpenXR game), and the apps whose layers it gets beside Venture's.
+  // Eligible games track the approved providers even when the selection is empty.
+  // Venture's own layer is independent of these approvals.
   bool takes_layers = false;
   std::vector<LayerProvider> layer_providers;
   bool supplies_vrapi() const;

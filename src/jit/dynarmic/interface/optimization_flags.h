@@ -43,7 +43,8 @@ enum class OptimizationFlag : std::uint32_t {
     LowLaneAliasing = 0x00000100,
     /// Fold Add64(base, imm32) addresses into identity-fastmem memory operands.
     AddressFolding = 0x00000200,
-    /// Exact single-precision FRECPE in emitted code: a 256-entry table and the
+    /// Exact single-precision FRECPE and single/double FRSQRTE in emitted code.
+    /// Use a 256-entry table and the
     /// result exponent for inputs with a normal, exception-free estimate; other
     /// inputs call the reference implementation.
     InlineRecipEstimate = 0x00000400,

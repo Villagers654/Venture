@@ -21,6 +21,7 @@
 #include <miniz.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -114,7 +115,8 @@ void configure_game(const std::filesystem::path& install,
   }
   const auto base = paths::data_dir();
   const auto mod_root = mods_dir(base, config.package, pin);
-  const auto overrides = mods::override_folder(mod_root);
+  config.mod_folder = mods::override_folder(mod_root);
+  const auto& overrides = config.mod_folder;
   config.apk = mods::override_apk(overrides, config.apk, config.package, config.version_code);
   mz_zip_archive zip{};
   if (!mz_zip_reader_init_file(&zip, paths::utf8(paths::io_path(config.apk)).c_str(), 0)) throw std::runtime_error("cannot open APK ZIP");
@@ -234,7 +236,11 @@ void configure_game(const std::filesystem::path& install,
   } catch (const std::exception& e) {
     log::warn("mods", "Could not move the expansion files from the mods folder: {}", e.what());
   }
+  const auto expansion_start = std::chrono::steady_clock::now();
+  log::info("launch", "Preparing {} expansion and asset files", obb_names.size());
   sync_obb_view(std::filesystem::absolute(install), config.obb_dir, obb_names, overrides);
+  log::info("launch", "Expansion view ready in {:.3f} s",
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - expansion_start).count());
   // Installed mods (.qmod) and their loader at the /sdcard paths the loader reads.
   try {
     mods::sync(mod_root, config.package, config.data_dir);
@@ -248,6 +254,7 @@ void configure_game(const std::filesystem::path& install,
 std::vector<std::filesystem::path> extract_native_libraries() {
   auto& config = process_config();
   if (config.no_native_code) return {};
+  const auto started = std::chrono::steady_clock::now();
   mz_zip_archive zip{};
   if (!mz_zip_reader_init_file(&zip, paths::utf8(paths::io_path(config.apk)).c_str(), 0)) throw std::runtime_error("cannot open APK ZIP");
   struct End { mz_zip_archive* zip; ~End() { mz_zip_reader_end(zip); } } end{&zip};
@@ -286,6 +293,25 @@ std::vector<std::filesystem::path> extract_native_libraries() {
       } catch (const std::exception&) {}
       log::warn("apk", "{} is not a library for this slice; kept as on Android, where loading it fails", member);
     };
+    // Replace only an existing Android library. Copy to the guest cache so
+    // writes cannot reach the mod source. With the override removed the normal
+    // APK size/CRC check below restores the original on the next launch.
+    if (const auto mod = mods::override_library(config.mod_folder, config.abi, basename); !mod.empty()) {
+      auto temporary = path;
+      temporary += ".mod-" + random_account_key();
+      try {
+        std::filesystem::copy_file(mod, temporary);
+        if (elf::detect_isa(temporary) != config.isa())
+          throw std::runtime_error("Wrong Android ABI for mod library " + std::string(basename));
+        paths::replace_file(temporary, path);
+      } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw;
+      }
+      log::info("mods", "Using replacement library {}", basename);
+      continue;
+    }
     if (std::filesystem::is_regular_file(path) && std::filesystem::file_size(path) == stat.m_uncomp_size && file_crc(path) == stat.m_crc32) {
       note_wrong_slice(path);
       continue;
@@ -301,6 +327,8 @@ std::vector<std::filesystem::path> extract_native_libraries() {
   }
   if (files.empty()) throw std::runtime_error("APK has no lib/" + config.abi + " shared objects");
   std::sort(files.begin(), files.end());
+  log::info("launch", "{} native libraries ready in {:.3f} s", files.size(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
   config.embedded_java_scripts = prepare_java_script_loaders(files, resolve_guest_path) > 0;
   return files;
 }

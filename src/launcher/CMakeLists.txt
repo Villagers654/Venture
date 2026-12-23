@@ -77,10 +77,10 @@ target_include_directories(venture SYSTEM PRIVATE ${stb_SOURCE_DIR} ${webp_SOURC
 if(WIN32)
   target_include_directories(venture_launcher_core PRIVATE platform/win32)
   target_link_libraries(venture_launcher_core PUBLIC ole32 user32 advapi32)
-  target_sources(venture PRIVATE platform/win32/window_style.cpp)
+  target_sources(venture PRIVATE platform/win32/window_style.cpp platform/win32/folder_dialog.cpp)
   target_include_directories(venture PRIVATE platform/win32)
   target_compile_options(venture PRIVATE -fms-extensions)
-  target_link_libraries(venture PRIVATE dwmapi)
+  target_link_libraries(venture PRIVATE dwmapi shell32 uuid)
   # The executable's icon (taskbar, Start menu, shortcuts) is rasterized from assets/venture.svg at build time.
   add_executable(venture-make-icon platform/win32/make_icon.cpp)
   set_target_properties(venture-make-icon PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})

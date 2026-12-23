@@ -26,6 +26,48 @@
 using namespace Dynarmic;
 using namespace oaknut::util;
 
+TEST_CASE("A64: BSL, BIT and BIF select individual bits with overlapping registers", "[a64][simd]") {
+    // Mask AVX-512 and then all optional x64 features. A narrow write must
+    // also clear the high half, even if the old destination was the mask.
+    for (u32 disabled : {0u, 0x0fe0u, ~0u}) {
+        A64TestEnv env;
+        A64::UserConfig config{};
+        config.callbacks = &env;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.disabled_host_features = disabled;
+        A64::Jit jit{config};
+        const std::array<Vector, 3> input{{
+            {0x513e6c97f008aa55, 0xf30c39b6ff0055aa},
+            {0xf53719ee4010bed0, 0x686cac217701fabe},
+            {0x033cc0f7bf800001, 0x1928395aabcd3210},
+        }};
+        for (u32 op : {0u, 1u, 2u}) {
+            for (u32 q : {0u, 1u}) {
+                for (u32 n : {0u, 1u}) {
+                    for (u32 m : {0u, 1u, 2u}) {
+                        jit.SetPC(env.code_mem.size() * 4);
+                        env.code_mem.push_back((0x2e601c00u + (op << 22)) | (q << 30) | (m << 16) | (n << 5));
+                        env.code_mem.push_back(0x14000000);  // b .
+                        for (size_t i = 0; i < input.size(); ++i)
+                            jit.SetVector(i, input[i]);
+                        env.ticks_left = 2;
+                        CheckedRun([&] { jit.Run(); });
+                        Vector expected{};
+                        for (u32 i = 0; i <= q; ++i) {
+                            const auto d = input[0][i], a = input[n][i], b = input[m][i];
+                            expected[i] = op == 0 ? (d & a) | (~d & b) :
+                                          op == 1 ? (b & a) | (~b & d) : (b & d) | (~b & a);
+                        }
+                        CHECK(jit.GetVector(0) == expected);
+                        CHECK(jit.GetVector(1) == input[1]);
+                        CHECK(jit.GetVector(2) == input[2]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("A64: SIMD forwarding agrees with architectural register reloads", "[a64][register-allocation]") {
     // Mix scalar writes, vector aliases and dependent operations with enough
     // live values to exercise allocator relocation. Both executions use the

@@ -1,0 +1,54 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "etc2.glsl"
+
+// Each invocation decodes one 4x4 block. The UNORM and sRGB variants
+// share stored bytes. Sampling the host image handles the color space.
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0, std430) readonly buffer Source { uint words[]; } src;
+layout(set=0, binding=1, std430) writeonly buffer Destination { uint words[]; } dst;
+layout(push_constant) uniform Params {
+    uint format, blockWidth, blockHeight, width, height, rowBlocks, sourceWord, outputMode;
+} p;
+
+void main() {
+    uvec2 block = gl_GlobalInvocationID.xy;
+    uvec2 origin = block * 4u;
+    if (origin.x >= p.width || origin.y >= p.height) return;
+    bool eac = p.format >= VK_FORMAT_EAC_R11_UNORM_BLOCK;
+    bool rg = p.format >= VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
+    bool rgba = !eac && p.format >= VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+    uint words = rgba || rg ? 4u : 2u;
+    uint base = p.sourceWord + words * (block.y * p.rowBlocks + block.x);
+    uvec2 first = uvec2(flip32(src.words[base]), flip32(src.words[base+1u]));
+    uvec2 second = uvec2(0);
+    if (words == 4u) second = uvec2(flip32(src.words[base+2u]), flip32(src.words[base+3u]));
+
+    if (eac) {
+        bool signedFormat = (p.format & 1u) == 0u;
+        float red[16] = eac_decode_single_channel_block_float(first.x, first.y, signedFormat);
+        float green[16];
+        if (rg) green = eac_decode_single_channel_block_float(second.x, second.y, signedFormat);
+        for (uint i = 0u; i < 16u; ++i) {
+            uvec2 xy = origin + uvec2(i & 3u, i >> 2u);
+            if (xy.x >= p.width || xy.y >= p.height) continue;
+            uint pixel = (xy.y * p.width + xy.x) * (rg ? 2u : 1u);
+            dst.words[pixel] = floatBitsToUint(red[i]);
+            if (rg) dst.words[pixel+1u] = floatBitsToUint(green[i]);
+        }
+        return;
+    }
+
+    bool punch = p.format == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK || p.format == VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK;
+    uvec2 rgb = rgba ? second : first;
+    ivec4 colors[16] = etc2_decode_rgb_block(rgb.x, rgb.y, punch);
+    uint alpha[16];
+    if (rgba) alpha = eac_decode_single_channel_block(first.x, first.y, false);
+    for (uint i = 0u; i < 16u; ++i) {
+        uvec2 xy = origin + uvec2(i & 3u, i >> 2u);
+        if (xy.x >= p.width || xy.y >= p.height) continue;
+        uvec4 color = uvec4(colors[i]);
+        if (rgba) color.a = alpha[i];
+        dst.words[xy.y * p.width + xy.x] = color.r | (color.g << 8u) | (color.b << 16u) | (color.a << 24u);
+    }
+}

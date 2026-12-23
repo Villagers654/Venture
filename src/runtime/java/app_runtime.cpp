@@ -4,6 +4,9 @@
 #include "core/startup_stack.h"
 #include "java/app_runtime.h"
 #include <jni.h>
+#if defined(__GLIBC__) && defined(__aarch64__)
+#include <gnu/libc-version.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <format>
@@ -398,6 +401,11 @@ void launch_android_app(const AppLaunchOptions& options) {
   JvmOptions jvm{paths::utf8(options.java_home), framework_jars,
                  {"-Dventure.displayPeriodNs=" +
                      std::to_string(xr::display_timing_state().period.load())}};
+  jvm.extra_options.push_back("-Dventure.components=" + paths::utf8(paths::data_dir() / "components"));
+#if defined(__GLIBC__) && defined(__aarch64__)
+  // Select WebKit against the running host, not the build sysroot.
+  jvm.extra_options.push_back(std::string("-Dventure.glibc=") + gnu_get_libc_version());
+#endif
   if (layoutlib) jvm.extra_options.push_back("-Dventure.layoutlib=" + paths::utf8(support.layoutlib.parent_path()));
   if (process_config().embedded_java_scripts)
     jvm.agent_path = paths::utf8(support.agent);

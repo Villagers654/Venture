@@ -1,9 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "astc_decompressor.glsl"
-#include "etc2.glsl"
 
-layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
+layout(local_size_x=64) in;
 layout(set=0, binding=0, std430) readonly buffer Source { uint words[]; } src;
 #ifdef IMAGE_OUTPUT
 #ifdef IMAGE_VOLUME
@@ -33,25 +32,31 @@ layout(push_constant) uniform Params {
 } p;
 
 void main() {
+    uvec2 size = uvec2(p.blockWidth, p.blockHeight);
+    uvec2 block = gl_WorkGroupID.xy;
+    bool hdr = p.format >= 1000066000u;
+    bool srgb = !hdr && (p.format & 1u) == 0u;
 #ifdef IMAGE_OUTPUT
-    if (activation.enabled == 0u) return;
+    bool enabled = activation.enabled != 0u;
+    if (enabled)
 #endif
-    uvec2 xy = gl_GlobalInvocationID.xy;
-    if (xy.x >= p.width || xy.y >= p.height) return;
-    uvec2 block = xy / uvec2(p.blockWidth, p.blockHeight);
-    uvec2 local = xy % uvec2(p.blockWidth, p.blockHeight);
-    uint pixel = xy.y * p.width + xy.x;
-    bool astc = p.format >= 157u;
-    uint blockWords = astc || p.format == 151u || p.format == 152u || p.format >= 155u ? 4u : 2u;
-    uint address = p.sourceWord + (block.y * p.rowBlocks + block.x) * blockWords;
-    uvec4 bits = uvec4(src.words[address], src.words[address+1u], 0, 0);
-    if (blockWords == 4u) bits.zw = uvec2(src.words[address+2u], src.words[address+3u]);
-    if (astc) {
-        // VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK and the other HDR formats start at 1000066000.
-        bool hdr = p.format >= 1000066000u;
-        bool srgb = !hdr && (p.format & 1u) == 0u;
-        astcDecoderInitialize(bits.wzyx, uvec2(p.blockWidth, p.blockHeight), hdr);
-        uvec4 color = astcDecodeTexel(local, srgb);
+    {
+        uint base = p.sourceWord + 4u * (block.y * p.rowBlocks + block.x);
+        uvec4 bits = uvec4(src.words[base+3u], src.words[base+2u], src.words[base+1u], src.words[base]);
+        astcDecoderInitialize(bits, size, hdr);
+        prepareAstcBlock(srgb);
+    }
+    // Every lane participates, including those beyond a clipped edge block.
+    barrier();
+#ifdef IMAGE_OUTPUT
+    if (!enabled) return;
+#endif
+    for (uint i = gl_LocalInvocationIndex; i < size.x * size.y; i += gl_WorkGroupSize.x) {
+        uvec2 local = uvec2(i % size.x, i / size.x);
+        uvec2 xy = block * size + local;
+        if (xy.x >= p.width || xy.y >= p.height) continue;
+        uint pixel = xy.y * p.width + xy.x;
+        uvec4 color = astcDecodeTexel(local);
         bool floatOutput = hdr || (p.outputModeOrLayer & 0x80000000u) != 0u;
 #ifdef IMAGE_FLOAT
         floatOutput = true;
@@ -74,29 +79,5 @@ void main() {
             dst.words[pixel*2u+1u] = halfColor.z | (halfColor.w << 16u);
 #endif
         }
-        return;
     }
-#ifndef IMAGE_OUTPUT
-    bits = uvec4(flip32(bits.x), flip32(bits.y), flip32(bits.z), flip32(bits.w));
-    uint index = local.y * 4u + local.x;
-    if (p.format >= 153u) {
-        bool signedFormat = (p.format & 1u) == 0u;
-        float channel[16] = eac_decode_single_channel_block_float(bits.x, bits.y, signedFormat);
-        if (p.format >= 155u) {
-            float green[16] = eac_decode_single_channel_block_float(bits.z, bits.w, signedFormat);
-            dst.words[pixel*2u] = floatBitsToUint(channel[index]);
-            dst.words[pixel*2u+1u] = floatBitsToUint(green[index]);
-        } else dst.words[pixel] = floatBitsToUint(channel[index]);
-        return;
-    }
-    bool rgba = p.format == 151u || p.format == 152u;
-    bool punch = p.format == 149u || p.format == 150u;
-    ivec4 colors[16] = etc2_decode_rgb_block(rgba ? bits.z : bits.x, rgba ? bits.w : bits.y, punch);
-    uvec4 color = uvec4(colors[index]);
-    if (rgba) {
-        uint alpha[16] = eac_decode_single_channel_block(bits.x, bits.y, false);
-        color.a = alpha[index];
-    }
-    dst.words[pixel] = color.x | (color.y << 8u) | (color.z << 16u) | (color.w << 24u);
-#endif
 }

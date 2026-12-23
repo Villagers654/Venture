@@ -1,3 +1,4 @@
+#include <set>
 #include "common/environment.h"
 #include "xr/dev_dump.h"
 #include "common/log.h"
@@ -198,6 +199,15 @@ XrResult ensure_host_chain(Ring &ring, std::size_t chain) {
     return r;
   h.sampler_current = false;
   h.format = static_cast<VkFormat>(ci.format);
+  if (!(chain & 2)) {
+    // Keep the application's and the compositor's transfer functions visible
+    // in reports without logging once per frame or per swapchain slot.
+    static std::set<std::pair<VkFormat, VkFormat>> reported;
+    if (reported.emplace(ring.desc.vk_format, h.format).second)
+      log::info("vrapi", "Presentation formats: guest VkFormat={} host VkFormat={} samples={} mirror={}",
+                int(ring.desc.vk_format), int(h.format), ring.desc.samples,
+                venture::xr::mirror_mode() != venture::xr::MirrorMode::off);
+  }
   h.width = ci.width;
   h.height = ci.height;
   std::uint32_t count = 0;

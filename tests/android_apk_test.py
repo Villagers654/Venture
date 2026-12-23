@@ -4,6 +4,8 @@ synthetic APKs (missing entries, compressed or misaligned native libraries, no
 signature block). The real APK is built by the android-arm64 preset and checked
 by the same script in CI."""
 from pathlib import Path
+import hashlib
+import ssl
 import struct
 import sys
 import tempfile
@@ -581,6 +583,8 @@ def complete_entries():
     return {
         'AndroidManifest.xml': (b'manifest', deflated),
         'resources.arsc': (b'table', stored),
+        'res/xml/network_security_config.xml': (b'config', deflated),
+        'res/raw/isrg_root_yr.pem': (b'cert', deflated),
         'classes.dex': (b'dex\n035', deflated),
         'lib/arm64-v8a/libventure.so': (b'\x7fELF' + b'\0' * 100, stored),
         'assets/game/lib/arm64-v8a/libopenxr_loader.so': (a64, stored),
@@ -810,6 +814,22 @@ class ManifestPermissions(unittest.TestCase):
 
     def permissions(self):
         return {e.get(ANDROID + 'name'): e for e in self.root.findall('uses-permission')}
+
+    def test_report_service_trust_is_scoped_to_dpaste(self):
+        app = self.root.find('application')
+        self.assertEqual(app.get(ANDROID + 'networkSecurityConfig'), '@xml/network_security_config')
+        res = ROOT / 'src/android_app/res'
+        config = ET.parse(res / 'xml/network_security_config.xml').getroot()
+        self.assertEqual([node.tag for node in config], ['domain-config'])
+        rule = config.find('domain-config')
+        self.assertEqual(rule.get('cleartextTrafficPermitted'), 'false')
+        self.assertEqual([(d.text, d.get('includeSubdomains')) for d in rule.iter('domain')],
+                         [('dpaste.com', 'false')])
+        self.assertCountEqual([c.get('src') for c in rule.findall('trust-anchors/certificates')],
+                              ['system', '@raw/isrg_root_yr'])
+        cert = ssl.PEM_cert_to_DER_cert((res / 'raw/isrg_root_yr.pem').read_text(encoding='ascii'))
+        self.assertEqual(hashlib.sha256(cert).hexdigest(),
+                         'e57b7e6f150c419102e8d5c055729ff967b9d1a829bf00cec89ca604ebf4a86f')
 
     def test_launcher_default_panel(self):
         app = self.root.find('application')

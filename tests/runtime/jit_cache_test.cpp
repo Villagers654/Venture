@@ -7,12 +7,15 @@
 #include <dynarmic/common/fp/op/FPRecipStepFused.h>
 #include <dynarmic/common/fp/op/FPRSqrtStepFused.h>
 #include <dynarmic/common/fp/op/FPRecipEstimate.h>
+#include <dynarmic/common/fp/op/FPRSqrtEstimate.h>
 #include <dynarmic/common/fp/fpsr.h>
 #include <dynarmic/common/fp/fpcr.h>
 #include "platform/memory.h"
+#include "cpu/jit_backend.h"
 #include <dynarmic/backend/x64/a64_jitstate.h>
 #include <dynarmic/backend/x64/a32_jitstate.h>
 #include <dynarmic/backend/x64/block_of_code.h>
+#include <dynarmic/backend/x64/host_feature.h>
 #include <algorithm>
 #include <map>
 #include <utility>
@@ -30,7 +33,9 @@ constexpr unsigned MiB = 1024 * 1024;
 struct JitCacheTrace {
   inline static JitCacheTrace* current = nullptr;
   unsigned clears = 0;
-  static void emitted(const void*, const void*, std::string_view name) {
+  const std::uint8_t* last_end = nullptr;
+  static void emitted(const void*, const void* end, std::string_view name) {
+    if (current && name.starts_with("a64_")) current->last_end = static_cast<const std::uint8_t*>(end);
     if (current && name == "cache_clear") ++current->clears;
   }
   JitCacheTrace() { current = this; Dynarmic::SetCodeRegistrationCallback(emitted); }
@@ -117,6 +122,25 @@ struct A32CacheCallbacks : Dynarmic::A32::UserCallbacks {
   void AddTicks(std::uint64_t) override {}
   std::uint64_t GetTicksRemaining() override { return 1000000; }
 };
+}
+
+TEST_CASE("The x64 emitter masks dependent host features together") {
+  using namespace Dynarmic::Backend::X64;
+  using F = HostFeature;
+  const auto masked = [](F disabled) { return GetHostFeatures(static_cast<std::uint32_t>(disabled)); };
+  const auto avx512 = F::AVX512F | F::AVX512CD | F::AVX512VL | F::AVX512BW | F::AVX512DQ | F::AVX512BITALG | F::AVX512VBMI;
+  const auto avx = F::AVX | F::AVX2 | F::FMA | F::F16C | avx512;
+  const auto host = GetHostFeatures();
+  CHECK(masked(F::AVX) == (host & ~avx));
+  CHECK(masked(F::AVX512F) == (host & ~avx512));
+  CHECK(masked(F::BMI2) == (host & ~(F::BMI2 | F::FastBMI2)));
+  CHECK(masked(F::FastBMI2) == (host & ~F::FastBMI2));
+  CHECK(GetHostFeatures(~0u) == F{});
+  for (unsigned bit = 0; bit < 32; ++bit) {
+    const auto removed = static_cast<F>(1u << bit);
+    CHECK((masked(removed) & removed) == F{});
+    CHECK((masked(removed) & ~host) == F{});
+  }
 }
 
 TEST_CASE("A64 pretranslation preserves state and executes fresh code after invalidation") {
@@ -452,6 +476,26 @@ TEST_CASE("A64 fast dispatch keeps location zero empty across table sizes, clear
   }
 }
 
+TEST_CASE("A64 automatic inline returns require a recognized Linux x64 Zen 4 model") {
+#if defined(__linux__) && defined(__x86_64__)
+  using venture::jit_backend::inline_rsb_model;
+  const auto amd = [](unsigned signature) {
+    return inline_rsb_model(0x68747541, 0x69746e65, 0x444d4163, signature); // AuthenticAMD
+  };
+  CHECK(amd(0x00a10f11)); // Genoa
+  CHECK(amd(0x00a60f12)); // Raphael
+  CHECK_FALSE(amd(0x00a20f12)); // Zen 3
+  CHECK_FALSE(amd(0x00aa0f02)); // Zen 4c
+  CHECK_FALSE(amd(0x00b40f40)); // Zen 5
+  CHECK_FALSE(amd(0));
+  CHECK_FALSE(amd(0x00a10f20)); // Adjacent unknown model
+  CHECK_FALSE(inline_rsb_model(0x756e6547, 0x49656e69, 0x6c65746e, 0x00a10f11)); // GenuineIntel
+  CHECK_FALSE(inline_rsb_model(0, 0, 0, 0x00a60f12));
+#else
+  CHECK_FALSE(venture::jit_backend::prefer_inline_rsb_pop());
+#endif
+}
+
 TEST_CASE("A64 inline fast dispatch and RSB pops look up targets with the FPCR they run under") {
   struct Callbacks final : A64CacheCallbacks {
     std::optional<std::uint32_t> MemoryReadCode(Addr p) override {
@@ -473,12 +517,18 @@ TEST_CASE("A64 inline fast dispatch and RSB pops look up targets with the FPCR t
     void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
   };
   constexpr std::uint32_t fz = 1u << 24;
-  for (const int sites : {0, 1, 2, 3}) {
+  for (const int sites : {0, 1, 2, 3, 4}) {
     CAPTURE(sites);
     Callbacks cb;
     Dynarmic::A64::UserConfig config{}; config.callbacks = &cb;
     config.enable_cycle_counting = false; config.inline_fast_dispatch = sites == 1;
-    config.inline_rsb_pop = sites == 1; config.dispatch_site_cache = sites == 2;
+    // Site mode 4 combines the inline return with the runtime's branch site cache.
+    config.inline_rsb_pop = sites == 1 || sites == 4;
+    config.dispatch_site_cache = sites == 2 || sites == 4;
+    if (sites == 4) {
+      config.fastmem_pointer = 0; config.fastmem_address_space_bits = 64; config.silently_mirror_fastmem = false;
+      config.enable_register_cache = true;
+    }
     config.compact_rsb_pop = sites == 3;
     Dynarmic::A64::Jit jit(config); cb.jit = &jit;
     // Smallest normal * 0.5 is denormal: kept with FZ clear, flushed to +0 with FZ set.
@@ -509,6 +559,63 @@ TEST_CASE("A64 inline fast dispatch and RSB pops look up targets with the FPCR t
       CHECK(call(fz, fz) == 0);
       CHECK(call(fz, 0) == 0x00400000);
     }
+  }
+}
+
+TEST_CASE("A64 adjacent compact link falls through and unlinks on target invalidation") {
+  struct Callbacks final : A64CacheCallbacks {
+    std::optional<std::uint32_t> MemoryReadCode(Addr p) override {
+      switch (p) {
+      case 0x7ffc: return 0xf9400023; // ldr x3,[x1] puts a fallback in the cold region
+      case 0x8000: return 0x14000040; // b 0x8100
+      case 0x8100: return changed ? 0x91000800 : 0x91000400; // add x0,x0,#2 or #1
+      case 0x8104: return 0xd4000021; // svc #1
+      }
+      return std::nullopt;
+    }
+  };
+  for (bool adjacent : {false, true}) for (bool load : {false, true}) {
+    CAPTURE(adjacent);
+    CAPTURE(load);
+    const auto pc = load ? 0x7ffcu : 0x8000u;
+    std::uint64_t value = 42;
+    Callbacks cb;
+    Dynarmic::A64::UserConfig config{};
+    config.callbacks = &cb;
+    config.enable_cycle_counting = false;
+    config.fastmem_pointer = 0;
+    config.fastmem_address_space_bits = 64;
+    config.silently_mirror_fastmem = false;
+    config.cold_code_region = config.compact_block_links = true;
+    config.block_alignment = 1;
+    config.adjacent_block_links = adjacent;
+    Dynarmic::A64::Jit jit(config);
+    cb.jit = &jit;
+    JitCacheTrace trace;
+    REQUIRE(jit.Precompile(pc));
+    const auto* end = trace.last_end;
+    REQUIRE(end != nullptr);
+    REQUIRE(jit.Precompile(0x8100));
+    const auto* slot = end - (load ? 6 : 7);
+    const std::array<std::uint8_t, 5> nop = load ? std::array<std::uint8_t, 5>{0x66, 0x0f, 0x1f, 0x44, 0}
+                                                : std::array<std::uint8_t, 5>{0x0f, 0x1f, 0x80, 0, 0};
+    CHECK(std::equal(nop.begin(), nop.end(), slot) == adjacent);
+    const auto run = [&] {
+      jit.SetPC(pc);
+      jit.SetRegister(1, reinterpret_cast<std::uintptr_t>(&value));
+      jit.SetRegister(0, 0);
+      jit.Run();
+      if (load) CHECK(jit.GetRegister(3) == value);
+      return jit.GetRegister(0);
+    };
+    CHECK(run() == 1);
+    cb.changed = true;
+    jit.InvalidateCacheRange(0x8100, 4);
+    CHECK(run() == 2);
+    CHECK(run() == 2);
+    CHECK(slot[0] == 0xe9); // recompiled target is no longer adjacent
+    if (!load) CHECK(end[-2] == 0xcc);
+    CHECK(end[-1] == 0xcc);
   }
 }
 
@@ -877,6 +984,119 @@ TEST_CASE("A64 FRECPS and FRSQRTS infinity-times-zero lanes match the Arm refere
   }
 }
 
+TEST_CASE("A32 VRECPE and VRSQRTE ignore inactive D-register lanes") {
+  struct Callbacks final : A32CacheCallbacks {
+    std::uint32_t instruction = 0;
+    std::optional<std::uint32_t> MemoryReadCode(Addr p) override {
+      if (p == 0x5000) return instruction;
+      if (p == 0x5004) return 0xef000001; // svc #1
+      return std::nullopt;
+    }
+    void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
+  };
+  for (const auto instruction : {0xf3bb0502u, 0xf3bb0582u}) { // vrecpe.f32 / vrsqrte.f32 d0, d2
+    for (bool enabled : {true, false}) {
+      CAPTURE(instruction);
+      CAPTURE(enabled);
+      Callbacks cb; cb.instruction = instruction;
+      Dynarmic::A32::UserConfig config{}; config.callbacks = &cb;
+      config.enable_cycle_counting = false;
+      if (!enabled) config.optimizations &= ~Dynarmic::OptimizationFlag::InlineRecipEstimate;
+      Dynarmic::A32::Jit jit(config); cb.jit = &jit;
+      jit.SetCpsr(0x10); jit.SetFpscr(0x10);
+      jit.Regs()[15] = 0x5000;
+      jit.ExtRegs().fill(0x7f800001); // signalling NaNs in every other lane
+      jit.ExtRegs()[4] = jit.ExtRegs()[5] = 0x3f800000; // 1.0f
+      jit.Run();
+      CHECK(jit.Regs()[15] == 0x5008);
+      CHECK(jit.ExtRegs()[0] == 0x3f7f8000);
+      CHECK(jit.ExtRegs()[1] == 0x3f7f8000);
+      CHECK(jit.ExtRegs()[2] == 0x7f800001);
+      CHECK(jit.Fpscr() == 0x10);
+    }
+  }
+}
+
+TEST_CASE("A64 FRSQRTE preserves the Arm result and cumulative exceptions") {
+  struct Callbacks final : A64CacheCallbacks {
+    std::uint32_t instruction = 0;
+    std::optional<std::uint32_t> MemoryReadCode(Addr p) override {
+      if (p == 0x5000) return instruction;
+      if (p == 0x5004) return 0xd4000021; // svc #1
+      return std::nullopt;
+    }
+    void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
+  };
+  using U64 = std::uint64_t;
+  using U32 = std::uint32_t;
+  // S, D, V.2S, V.4S and V.2D. Inactive input lanes contain signalling
+  // NaNs. Only active lanes contribute flags and the destination is cleared.
+  for (const U32 instruction : {0x7ea1d820u, 0x7ee1d820u, 0x2ea1d820u, 0x6ea1d820u, 0x6ee1d820u}) {
+    const bool wide = instruction & (1u << 22);
+    const unsigned width = wide ? 52 : 23;
+    const unsigned lanes = (instruction & (1u << 28)) ? 1 : (wide || instruction == 0x2ea1d820u) ? 2 : 4;
+    const U64 sign = U64(1) << (wide ? 63 : 31);
+    const U64 inf = sign - (U64(1) << width);
+    const U64 snan = inf | 7;
+    const U64 qnan = snan | (U64(1) << (width - 1));
+    std::vector<U64> inputs;
+    for (const U64 value : {U64(0), U64(1), (U64(1) << width) - 1, U64(1) << width, inf - 1, inf, snan, qnan}) {
+      inputs.push_back(value);
+      inputs.push_back(value | sign);
+    }
+    // Every exponent and lookup index, with both ends of the ignored bits.
+    const U64 low = (U64(1) << (width - 7)) - 1;
+    for (unsigned exponent = 1; exponent < (inf >> width); ++exponent)
+      inputs.push_back((U64(exponent) << width) | ((exponent & 127ull) << (width - 7)));
+    for (unsigned i = 0; i < 256; ++i) {
+      const U64 value = (U64(256 + i) << (width - 7));
+      inputs.push_back(value);
+      inputs.push_back(value | low);
+    }
+    // Exercise native dispatch, the AVX table, and the reference fallback
+    // without ever enabling an instruction unsupported by this machine.
+    using Feature = Dynarmic::Backend::X64::HostFeature;
+    for (const auto disabled : {0u, unsigned(Feature::AVX512F), unsigned(Feature::AVX)}) {
+      CAPTURE(instruction);
+      CAPTURE(disabled);
+      Callbacks cb; cb.instruction = instruction;
+      Dynarmic::A64::UserConfig config{}; config.callbacks = &cb;
+      config.enable_cycle_counting = false;
+      config.disabled_host_features = disabled;
+      if (disabled == unsigned(Feature::AVX))
+        config.optimizations &= ~Dynarmic::OptimizationFlag::InlineRecipEstimate;
+      Dynarmic::A64::Jit jit(config); cb.jit = &jit;
+      for (U32 mode = 0; mode < 16; ++mode) {
+        const U32 fpcr = mode << 22;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+          Dynarmic::FP::FPSR flags;
+          Dynarmic::A64::Vector operand{}, expected{};
+          for (unsigned lane = 0; lane < (wide ? 2u : 4u); ++lane) {
+            const auto value = lane < lanes ? inputs[(i + 7 * lane) % inputs.size()] : snan;
+            const unsigned word = wide ? lane : lane / 2, shift = wide ? 0 : 32 * (lane % 2);
+            operand[word] |= value << shift;
+            if (lane < lanes) {
+              const U64 result = wide ? Dynarmic::FP::FPRSqrtEstimate<U64>(value, Dynarmic::FP::FPCR{fpcr}, flags)
+                                      : Dynarmic::FP::FPRSqrtEstimate<U32>(U32(value), Dynarmic::FP::FPCR{fpcr}, flags);
+              expected[word] |= result << shift;
+            }
+          }
+          jit.SetFpcr(fpcr); jit.SetFpsr(0x10); jit.SetPC(0x5000);
+          jit.SetVector(1, operand);
+          jit.Run();
+          if (jit.GetVector(0) != expected || jit.GetFpsr() != (flags.Value() | 0x10)) {
+            CAPTURE(i);
+            CAPTURE(fpcr);
+            REQUIRE(jit.GetVector(0) == expected);
+            REQUIRE(jit.GetFpsr() == (flags.Value() | 0x10));
+          }
+        }
+      }
+      CHECK(jit.GetPC() == 0x5008);
+    }
+  }
+}
+
 TEST_CASE("A64 FRECPE inline estimates match the Arm reference") {
   struct Callbacks final : A64CacheCallbacks {
     std::uint32_t instruction = 0;
@@ -912,14 +1132,12 @@ TEST_CASE("A64 FRECPE inline estimates match the Arm reference") {
         std::size_t mismatches = 0;
         for (std::size_t first = 0; first < inputs.size(); first += lanes) {
           std::array<std::uint32_t, 4> operand{}, expected{};
-          // The reference handles the four lanes the JIT reads; D-register forms read zero upper lanes.
+          // Only architectural lanes contribute to FPSR, including in V.2S.
           Dynarmic::FP::FPSR fpsr;
-          for (std::size_t lane = 0; lane < 4; ++lane) {
-            if (lane < lanes && first + lane < inputs.size()) operand[lane] = inputs[first + lane];
-            if (lanes != 1 || lane == 0)
-              expected[lane] = Dynarmic::FP::FPRecipEstimate<std::uint32_t>(operand[lane], Dynarmic::FP::FPCR{fpcr}, fpsr);
+          for (std::size_t lane = 0; lane < lanes; ++lane) {
+            if (first + lane < inputs.size()) operand[lane] = inputs[first + lane];
+            expected[lane] = Dynarmic::FP::FPRecipEstimate<std::uint32_t>(operand[lane], Dynarmic::FP::FPCR{fpcr}, fpsr);
           }
-          if (lanes == 2) expected[2] = expected[3] = 0;
           jit.SetFpcr(fpcr); jit.SetFpsr(0); jit.SetPC(0x5000);
           jit.SetVector(1, {operand[0] | std::uint64_t(operand[1]) << 32, operand[2] | std::uint64_t(operand[3]) << 32});
           jit.Run(); REQUIRE(jit.GetPC() == 0x5008);
@@ -1215,6 +1433,77 @@ TEST_CASE("Windows A64 exclusive vector callback exceptions unwind the 72-byte h
     CHECK(check_nonvolatile(&jit, catch_run<Dynarmic::A64::Jit>) == 1);
     CHECK(cb.calls == 1);
   }
+}
+
+TEST_CASE("Windows A64 retries a failed indirect lookup without a cache clear") {
+  struct Callbacks final : A64CacheCallbacks {
+    unsigned attempts = 0;
+    std::optional<std::uint32_t> MemoryReadCode(Addr p) override {
+      switch (p) {
+      case 0x3000: return 0xd61f00c0; // br x6
+      case 0x4000: return 0xd2800020; // mov x0,#1
+      case 0x8000:
+        if (!attempts++) throw std::bad_alloc{};
+        return 0xd2800040; // mov x0,#2
+      case 0x4004: case 0x8004: return 0xd4000021; // svc #1
+      }
+      return std::nullopt;
+    }
+    void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
+  };
+  for (const bool sites : {false, true}) {
+    CAPTURE(sites);
+    Callbacks cb;
+    Dynarmic::A64::UserConfig config{};
+    config.callbacks = &cb; config.enable_cycle_counting = false;
+    config.dispatch_site_cache = sites;
+    // Force the two targets to share an entry on hosts with CRC32 too.
+    config.disabled_host_features = static_cast<std::uint32_t>(Dynarmic::Backend::X64::HostFeature::SSE42);
+    config.fast_dispatch_table_bits = 10;
+    Dynarmic::A64::Jit jit(config); cb.jit = &jit;
+    const auto branch = [&](std::uint64_t target) {
+      jit.SetPC(0x3000); jit.SetRegister(6, target); jit.Run();
+    };
+    branch(0x4000);
+    REQUIRE(jit.GetRegister(0) == 1);
+    REQUIRE_THROWS_AS(branch(0x8000), std::bad_alloc);
+    branch(0x8000);
+    CHECK(cb.attempts == 2);
+    CHECK(jit.GetRegister(0) == 2);
+    CHECK(jit.GetPC() == 0x8008);
+  }
+}
+
+TEST_CASE("Windows A32 retries a failed indirect lookup without a cache clear") {
+  struct Callbacks final : A32CacheCallbacks {
+    unsigned attempts = 0;
+    std::optional<std::uint32_t> MemoryReadCode(Addr p) override {
+      switch (p) {
+      case 0x3000: return 0xe12fff16; // bx r6
+      case 0x4000: return 0xe3a00001; // mov r0,#1
+      case 0x104000:
+        if (!attempts++) throw std::bad_alloc{};
+        return 0xe3a00002; // mov r0,#2
+      case 0x4004: case 0x104004: return 0xef000001; // svc #1
+      }
+      return std::nullopt;
+    }
+    void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
+  } cb;
+  Dynarmic::A32::UserConfig config{};
+  config.callbacks = &cb; config.enable_cycle_counting = false;
+  config.disabled_host_features = static_cast<std::uint32_t>(Dynarmic::Backend::X64::HostFeature::SSE42);
+  Dynarmic::A32::Jit jit(config); cb.jit = &jit; jit.SetCpsr(0x10);
+  const auto branch = [&](std::uint32_t target) {
+    jit.Regs()[15] = 0x3000; jit.Regs()[6] = target; jit.Run();
+  };
+  branch(0x4000);
+  REQUIRE(jit.Regs()[0] == 1);
+  REQUIRE_THROWS_AS(branch(0x104000), std::bad_alloc);
+  branch(0x104000);
+  CHECK(cb.attempts == 2);
+  CHECK(jit.Regs()[0] == 2);
+  CHECK(jit.Regs()[15] == 0x104008);
 }
 
 TEST_CASE("Windows A64 cache-pressure lookup exceptions unwind the active dispatcher") {

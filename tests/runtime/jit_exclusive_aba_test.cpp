@@ -48,13 +48,14 @@ void require(bool ok, const char* what) { if (!ok) throw std::runtime_error(what
 
 class Cpu final : private A64::UserCallbacks {
  public:
-  Cpu(ExclusiveMonitor& monitor, std::size_t slot, bool fastmem, bool elide = false) {
+  Cpu(ExclusiveMonitor& monitor, std::size_t slot, bool fastmem, bool elide = false, bool cache = false) {
     A64::UserConfig c;
     c.callbacks = this; c.global_monitor = &monitor; c.processor_id = slot;
     if (fastmem) c.fastmem_pointer = 0;
     c.fastmem_address_space_bits = 64; c.silently_mirror_fastmem = false;
     c.fastmem_exclusive_access = fastmem; c.plain_exclusive_loads = true;
     c.elide_unchanged_exclusive_stores = elide;
+    c.enable_register_cache = cache;
     c.enable_cycle_counting = false; c.check_halt_on_memory_access = true;
     c.unsafe_optimizations = true;
     c.optimizations |= OptimizationFlag::Unsafe_IgnoreGlobalMonitor; // As the runtime.
@@ -66,16 +67,25 @@ class Cpu final : private A64::UserCallbacks {
   }
   std::unique_ptr<A64::Jit> jit;
   unsigned atomic_callbacks = 0;
+  bool readable = false;
 
  private:
   std::optional<std::uint32_t> MemoryReadCode(std::uint64_t p) override {
     std::uint32_t word; std::memcpy(&word, reinterpret_cast<void*>(p), sizeof(word)); return word;
   }
   std::uint64_t MemoryRead(std::uint64_t p, std::size_t size) override {
+    if (!p) {
+      if (!readable) jit->HaltExecution(HaltReason::MemoryAbort);
+      return 42;
+    }
     std::uint64_t v = 0; std::memcpy(&v, reinterpret_cast<void*>(p), size); return v;
   }
   void MemoryWrite(std::uint64_t p, std::uint64_t v, std::size_t size) override { std::memcpy(reinterpret_cast<void*>(p), &v, size); }
   bool MemoryWriteExclusive64(std::uint64_t p, std::uint64_t v, std::uint64_t expected) override {
+    if (!p) {
+      jit->HaltExecution(HaltReason::MemoryAbort);
+      return false;
+    }
     return std::atomic_ref(*reinterpret_cast<std::uint64_t*>(p)).compare_exchange_strong(expected, v);
   }
   A64::Vector MemoryRead128(std::uint64_t) override { throw std::runtime_error("unexpected read128"); }
@@ -132,6 +142,84 @@ void inline_swap(bool fastmem) {
   require(cpu.jit->GetRegister(2) == 7 && word.value == 9, "swap result");
   require(fastmem ? cpu.atomic_callbacks == 0 : cpu.atomic_callbacks == 1, "swap path");
 }
+
+// LDAXR X9,[X0]; ADD X10,X9,#1; STLXR W8,X10,[X0]; CBNZ W8,-3; SVC.
+// X0, X8, X9 and X10 all have cached x64 hosts.
+constexpr std::array<std::uint32_t, 5> fetch_add{0xc85ffc09, 0x9100052a, 0xc808fc0a, 0x35ffffa8, 0xd4000001};
+// LDXR W9,[X0]; SUB W10,W9,#1; STXR W8,W10,[X0]; CBNZ W8,-3; SVC.
+constexpr std::array<std::uint32_t, 5> fetch_sub{0x885f7c09, 0x5100052a, 0x88087c0a, 0x35ffffa8, 0xd4000001};
+
+void fetch_loop(bool cache) {
+  ExclusiveMonitor monitor(1);
+  monitor.EnableGenerations();
+  Cpu cpu(monitor, 0, true, true, cache);
+  Word word;
+  word.value = ~std::uint64_t(0);
+  cpu.start(fetch_add, word);
+  cpu.jit->Run();
+  require(word.value == 0 && cpu.jit->GetRegister(9) == ~std::uint64_t(0) &&
+          cpu.jit->GetRegister(10) == 0 && cpu.jit->GetRegister(8) == 0, "fetch-add register state");
+  word.value = 0xabcdef0100000000;
+  cpu.start(fetch_sub, word);
+  cpu.jit->SetRegister(10, ~std::uint64_t(0));
+  cpu.jit->Run();
+  require(word.value == 0xabcdef01ffffffff && cpu.jit->GetRegister(9) == 0 &&
+          cpu.jit->GetRegister(10) == 0xffffffff && cpu.jit->GetRegister(8) == 0, "fetch-sub width");
+}
+
+// LDAXR X9,[X0]; ORR X10,X9,X1; STLXR W8,X10,[X0]; CBNZ W8,-3; SVC.
+constexpr std::array<std::uint32_t, 5> fetch_or{0xc85ffc09, 0xaa01012a, 0xc808fc0a, 0x35ffffa8, 0xd4000001};
+
+void fetch_operands(bool cache) {
+  ExclusiveMonitor monitor(1);
+  monitor.EnableGenerations();
+  Cpu cpu(monitor, 0, true, true, cache);
+  Word word;
+  constexpr std::uint64_t input = 0xf123432156789abc, source = 0x8700000104410101;
+  const auto run = [&](const auto& program, std::uint64_t value, bool in_place = false) {
+    word.value = input;
+    cpu.start(program, word);
+    cpu.jit->SetPstate(0xb0000000);
+    cpu.jit->SetRegister(1, source);
+    cpu.jit->SetRegister(8, 123);
+    cpu.jit->SetRegister(10, 456);
+    require(Has(cpu.jit->Run(), HaltReason::UserDefined1), "fetch completion");
+    require(cpu.jit->GetRegister(0) == address(&word) && cpu.jit->GetRegister(1) == source &&
+            cpu.jit->GetPstate() == 0xb0000000, "fetch clobbered inputs or flags");
+    require(word.value == value && cpu.jit->GetRegister(8) == 0 &&
+            cpu.jit->GetRegister(9) == (in_place ? value : input) &&
+            cpu.jit->GetRegister(10) == (in_place ? 456 : value), "register fetch result");
+  };
+  // The last case aliases the input and output, so a failed store would
+  // change the operand on retry. It must stay on the ordinary path.
+  static constexpr std::array<std::uint32_t, 5> sub{0xc85ffc09, 0xcb010129, 0xc808fc09, 0x35ffffa8, 0xd4000001};
+  static constexpr std::array<std::uint32_t, 5> bic{0xc85ffc09, 0x8a21012a, 0xc808fc0a, 0x35ffffa8, 0xd4000001};
+  static constexpr std::array<std::uint32_t, 5> eon{0xc85ffc09, 0xca21012a, 0xc808fc0a, 0x35ffffa8, 0xd4000001};
+  static constexpr std::array<std::uint32_t, 5> alias{0xc85ffc09, 0x8b0a012a, 0xc808fc0a, 0x35ffffa8, 0xd4000001};
+  run(fetch_or, input | source);
+  run(sub, input - source, true);
+  run(bic, input & ~source);
+  run(eon, input ^ ~source);
+  run(alias, input + 456);
+}
+
+void fetch_fault(bool cache, bool readable, bool logical) {
+  ExclusiveMonitor monitor(1);
+  monitor.EnableGenerations();
+  Cpu cpu(monitor, 0, true, true, cache);
+  Word word;
+  const auto& program = logical ? fetch_or : fetch_add;
+  cpu.start(program, word);
+  cpu.jit->SetRegister(1, 64);
+  cpu.jit->SetRegister(0, 0); // Fault to the callbacks for a missing or read-only mapping.
+  for (int i = 8; i <= 10; ++i) cpu.jit->SetRegister(i, 100 + i);
+  cpu.readable = readable;
+  require(Has(cpu.jit->Run(), HaltReason::MemoryAbort), "fetch missing abort");
+  require(cpu.jit->GetPC() == address(program.data() + (readable ? 2 : 0)), "fetch wrong fault PC");
+  require(cpu.jit->GetRegister(8) == 108 && cpu.jit->GetRegister(9) == (readable ? 42 : 109) &&
+          cpu.jit->GetRegister(10) == (readable ? (logical ? 106 : 43) : 110), "fetch fault state");
+}
+
 // Contended LL/SC increments stay exact and keep making progress.
 void contended() {
   constexpr unsigned cpus = 4, per_cpu = 100000;
@@ -220,6 +308,12 @@ int main() {
     require(aba(true, true) == 1, "reservation generations accepted the ABA store");
     require(aba(true, false) == 1, "callback exclusives accepted the ABA store");
     for (bool fastmem : {true, false}) inline_swap(fastmem);
+    for (bool cache : {false, true}) {
+      fetch_loop(cache);
+      fetch_operands(cache);
+      for (bool readable : {false, true})
+        for (bool logical : {false, true}) fetch_fault(cache, readable, logical);
+    }
     contended();
     require(unchanged_store(true, false) == 1, "a separate-block plain STXR was elided");
     require(unchanged_store(true, true) == 1, "release STLXR was elided");

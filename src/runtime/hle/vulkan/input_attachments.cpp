@@ -25,10 +25,9 @@
 //   fragment shader reads (render_area.cpp).
 //
 // The input attachment references stay in the subpasses for their layouts.
-// When the probe cannot run, AMD's Windows driver (where the bug was found)
-// reads sampled inputs and other drivers do not.
-// VENTURE_VULKAN_SAMPLED_INPUTS=1 turns this on for any driver, =0 off; either
-// skips the probe.
+// If the multiview probe cannot run, every driver falls back to sampled inputs.
+// VENTURE_VULKAN_SAMPLED_INPUTS=1 forces that path when multiview is enabled,
+// =0 turns it off. Either skips the probe.
 #include <algorithm>
 #include <cstring>
 #include <format>
@@ -130,6 +129,27 @@ VkDescriptorType sampled_input_type(VkDescriptorType type) {
   return type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && sampled_input_reads() ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
                                                                                  : type;
 }
+namespace {
+// Most shaders have no subpass image type. Check before building the type,
+// pointer and variable maps used by either rewrite.
+bool may_use_subpass_inputs(std::span<const std::uint32_t> code) {
+  constexpr std::uint32_t OpCapability = 17, OpTypeImage = 25, OpFunction = 54;
+  constexpr std::uint32_t InputAttachment = 40, SubpassData = 6;
+  if (code.size() < 5 || code[0] != 0x07230203) return false;
+  for (std::size_t i = 5; i < code.size();) {
+    const auto n = code[i] >> 16, op = code[i] & 0xffff;
+    if (!n || n > code.size() - i) return false;
+    // Recognize the capability up front on the normal rewrite path, but
+    // still handle a type even when the guest omitted its capability.
+    if (op == OpCapability && n == 2 && code[i + 1] == InputAttachment) return true;
+    if (op == OpTypeImage && n >= 9 && code[i + 3] == SubpassData) return true;
+    // Type declarations precede all functions in the SPIR-V logical layout.
+    if (op == OpFunction) return false;
+    i += n;
+  }
+  return false;
+}
+}  // namespace
 std::vector<std::uint32_t> sample_subpass_inputs(std::span<const std::uint32_t> code) {
   enum : std::uint32_t {
     OpExtension = 10, OpEntryPoint = 15, OpCapability = 17, OpTypeVoid = 19, OpTypeInt = 21, OpTypeFloat = 22,
@@ -139,7 +159,7 @@ std::vector<std::uint32_t> sample_subpass_inputs(std::span<const std::uint32_t> 
   };
   constexpr std::uint32_t Input = 1, BuiltIn = 11, Flat = 14, InputAttachmentIndex = 43, FragCoord = 15,
                           ViewIndex = 4440, MultiView = 4439, Fragment = 4, LodOperand = 0x2;
-  if (code.size() < 5 || code[0] != 0x07230203) return {};
+  if (!may_use_subpass_inputs(code)) return {};
   std::unordered_map<std::uint32_t, std::size_t> subpass_types;  // image type -> its word offset
   std::unordered_map<std::uint32_t, std::uint32_t> subpass_values;  // loaded image -> its type
   std::unordered_map<std::uint32_t, std::uint32_t> var_type;  // variable -> pointer type
@@ -313,7 +333,7 @@ std::vector<std::uint32_t> single_sample_subpass_inputs(std::span<const std::uin
     OpFunctionParameter = 55, OpVariable = 59, OpLoad = 61, OpDecorate = 71, OpImageRead = 98
   };
   constexpr std::uint32_t InputAttachmentIndex = 43, SubpassData = 6, SampleOperand = 0x40;
-  if (!single_sampled || code.size() < 5 || code[0] != 0x07230203) return {};
+  if (!single_sampled || !may_use_subpass_inputs(code)) return {};
   std::unordered_map<std::uint32_t, std::size_t> ms_types;  // multisampled subpass image type -> word offset
   std::vector<std::size_t> images;                          // every OpTypeImage
   std::unordered_map<std::uint32_t, std::uint32_t> pointee, element, variable_pointer, index_of, loads;

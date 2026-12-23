@@ -2,6 +2,8 @@
 #include "xr/bindings.h"
 #include "xr/host_xr.h"
 #include "core/av_telemetry.h"
+#include "common/log.h"
+#include <atomic>
 #include <cmath>
 #include <algorithm>
 #include <bit>
@@ -216,6 +218,14 @@ XrResult apply_haptic(std::string_view api, XrSession session, const XrHapticAct
   if (scale <= 0 && std::isfinite(translated.amplitude) && translated.amplitude >= 0) return XR_SUCCESS;
   if (std::isfinite(translated.amplitude) && translated.amplitude > 0) translated.amplitude *= scale;
   auto result = ::xrApplyHapticFeedback(session, &info, reinterpret_cast<const XrHapticBaseHeader *>(&translated));
+  if ((api == "vrapi_simple" || api == "vrapi_buffer") && translated.amplitude > 0) {
+    // Identify the game's vibration API in ordinary reports without a per-pulse trace.
+    static std::atomic_flag simple{}, buffered{};
+    auto& reported = api == "vrapi_simple" ? simple : buffered;
+    if (!reported.test_and_set(std::memory_order_relaxed))
+      log::info("haptics", "First {} pulse: input={} output={} duration={} ns OpenXR result={}",
+                api, pulse.amplitude, translated.amplitude, translated.duration, int(result));
+  }
   if (av::enabled()) {
     nlohmann::json fields{{"payload_type", int(pulse.type)}, {"has_next", pulse.next != nullptr}, {"stage", stage}};
     fields.update({{"input_amplitude", pulse.amplitude}, {"input_duration_ns", pulse.duration},

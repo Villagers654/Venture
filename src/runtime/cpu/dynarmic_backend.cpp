@@ -11,6 +11,7 @@
 #include "common/environment.h"
 #include "common/log.h"
 #include "core/process.h"
+#include "core/memory_pressure.h"
 #include "core/alloc_failure.h"
 #include "core/address_space.h"
 #include "core/hle_runtime.h"
@@ -165,13 +166,16 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     config.compact_block_links = true;
     if (const auto* links = environment::getenv("VENTURE_JIT_COMPACT_LINKS"); links && std::string_view(links) == "0")
       config.compact_block_links = false;
+    config.adjacent_block_links = true;
+    if (const auto* adjacent = environment::getenv("VENTURE_JIT_ADJACENT_LINKS"); adjacent && std::string_view(adjacent) == "0")
+      config.adjacent_block_links = false;
     config.block_alignment = 1;
     if (const auto* align = environment::getenv("VENTURE_JIT_BLOCK_ALIGN")) {
       const std::string_view value{align};
       if (value == "1" || value == "2" || value == "4" || value == "8" || value == "16" || value == "32" || value == "64")
         config.block_alignment = static_cast<std::uint32_t>(std::stoul(std::string(value)));
     }
-    // Exact inline FRECPE (default); 1 restores the per-element reference call for comparisons.
+    // Exact inline FRECPE and FRSQRTE (default); 1 restores the per-element reference call for comparisons.
     if (const auto* recip = environment::getenv("VENTURE_JIT_RECIP_ESTIMATE_CALL"); recip && std::string_view(recip) == "1")
       config.optimizations &= ~Dynarmic::OptimizationFlag::InlineRecipEstimate;
     // Value-compared exclusive stores without the global lock; the backend's
@@ -216,14 +220,10 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     // Candidate: per-site dispatch lookups for indirect branches (default off).
     if (const auto* inline_dispatch = environment::getenv("VENTURE_JIT_INLINE_DISPATCH"))
       config.inline_fast_dispatch = std::string_view(inline_dispatch) == "1";
-    // Candidate: returns pop the RSB at their own site, each with its own host
-    // indirect jump (default off). Zen 4 Linux gains (2000x2040: North Star
-    // 6.53 -> 6.29 ms, Batman 5.19 -> 5.04 ms); Lion Cove Windows h2h scenes
-    // lose (North Star 286.9 -> 281 fps, Batman 342.6 -> 325.8, Cooking
-    // 555.6 -> 544.4), and so does a compact per-site form. "1" pops inline;
-    // "compact" (candidate) has each return call one shared lookup and jump on
-    // its result.
-    config.inline_rsb_pop = false;
+    // Per-site return prediction helped Zen 4 Linux (North Star 6.53 -> 6.29 ms,
+    // Batman 5.19 -> 5.04 ms) but hurt Lion Cove Windows. Keep the shared
+    // handler elsewhere. Explicit "0", "1" and "compact" still override it.
+    config.inline_rsb_pop = jit_backend::prefer_inline_rsb_pop();
     if (const auto* inline_pop = environment::getenv("VENTURE_JIT_INLINE_RSB_POP")) {
       config.inline_rsb_pop = std::string_view(inline_pop) == "1";
       config.compact_rsb_pop = std::string_view(inline_pop) == "compact";
@@ -256,7 +256,7 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
       config.inline_outlined_atomics = std::string_view(inline_atomics) == "1";
     if (const auto* census = environment::getenv("VENTURE_JIT_DISPATCH_CENSUS");
         census && std::string_view(census) == "1") {
-      census_.emplace();
+      census_.emplace(Census{});
       config.fast_dispatch_census = census_->counts.data();
     }
     config.svc_fp_transfer = kSvcHleCallFastFp;
@@ -384,7 +384,7 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   bool has_idle_work() const noexcept override {
     if (pretranslate::has_pending_reached()) return true;
     if (!hints_ || external_halt_.load(std::memory_order_relaxed)) return false;
-    if (block_list_.hints_pending()) return true;
+    if (block_list_.hints_ready(memory_pressure::level())) return true;
     return block_list_.has_unsaved() && block_list_.snapshot_due(monotonic_ns());
   }
   void idle(const std::function<bool()>& stop) noexcept override {
@@ -395,7 +395,7 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     if (block_list_.snapshot_due(begin)) {
       try { JitBlockList::retire(block_list_.snapshot(begin)); } catch (...) {}
     }
-    if (!block_list_.hints_pending()) return;
+    if (!block_list_.hints_ready(memory_pressure::level())) return;
     // Outside Run the gate must be held, as for any compile; inside, the run already holds it.
     const bool outside = !jit_->IsExecuting();
     if (outside) invalidations_->enter([&](GuestAddr p, std::uint64_t n) { jit_->InvalidateCacheRange(p, n); });
@@ -409,7 +409,8 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
         hints_reserved_ = true;
         jit_->ReserveBlocks(block_list_.pending_hint_count());
       }
-      while (!stop() && (more = block_list_.next_hint(descriptor))) {
+      // A long idle batch can span a pressure change. Stop before consuming the next hint.
+      while (!stop() && memory_pressure::level() == memory_pressure::Level::normal && (more = block_list_.next_hint(descriptor))) {
         ++idle_hints_;
         if (AddressSpace::get().is_guest_executable(descriptor & 0x00ffffffffffffffull) && !jit_->PrecompileIdle(descriptor)) break;
       }

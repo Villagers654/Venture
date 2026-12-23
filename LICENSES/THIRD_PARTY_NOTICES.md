@@ -9,6 +9,17 @@ robin-map and, for tests, Catch2 and oaknut) are unmodified and pinned by commit
 and archive SHA256 in `cmake/Dependencies.cmake` like every other fetched
 dependency; release packages ship their license files under `licenses/<name>`.
 
+Desktop WebView downloads [OpenJFX](https://openjfx.io/) 21.0.13.1
+(base, graphics, controls, media and web, including WebKit) and
+[TestFX Monocle](https://github.com/TestFX/Monocle) 21.0.2 directly from Maven
+Central on first use. The OpenJFX and Monocle Java code is licensed under
+GPLv2 with the Classpath Exception. WebKit and other native components have
+their own notices in the [OpenJFX source tree](https://github.com/openjdk/jfx21u/tree/master/modules).
+On Linux ARM64 with glibc below 2.38, Venture also downloads
+[Azul ZuluFX](https://www.azul.com/downloads/) 21.0.13.1 and extracts only
+the matching WebKit and media native libraries. These downloads are separate
+from the Venture distribution.
+
 The launcher's Controls page draws the glTF models of the WebXR Input
 Profiles project (`@webxr-input-profiles/assets` 1.0.20,
 https://github.com/immersive-web/webxr-input-profiles): valve-index,

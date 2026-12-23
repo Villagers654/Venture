@@ -38,6 +38,7 @@
 #include <deque>
 #include <format>
 #include <map>
+#include <memory_resource>
 #include <mutex>
 #include <numbers>
 #include <optional>
@@ -45,6 +46,21 @@
 
 namespace venture::hle::openxr {
 namespace {
+// The two translation passes and field-of-view crops need stable addresses
+// until xrEndFrame returns. Large frames spill to the upstream resource.
+// Asynchronous submission still takes its own deep copy via OwnedFrameEnd.
+class LayerStorage {
+ public:
+  std::pmr::memory_resource* resource() { return &arena_; }
+  std::byte* copy(const void* source, std::size_t size) {
+    return static_cast<std::byte*>(std::memcpy(arena_.allocate(size), source, size));
+  }
+
+ private:
+  alignas(std::max_align_t) std::byte local_[1024];
+  std::pmr::monotonic_buffer_resource arena_{local_, sizeof(local_)};
+};
+
 // XR_KHR_opengl_es_enable: a GLES subimage rect has its origin at the image's
 // bottom-left corner. The GLES image bridge flips every image vertically
 // (gfx/xr_images.cpp), so the host must sample the mirrored rows. Host copies
@@ -58,8 +74,9 @@ namespace {
 // copies; application structures and private image handles stay unchanged.
 class PresentationLayers {
  public:
-  explicit PresentationLayers(bool host = false) : host_(host) {}
-  std::set<XrSwapchain> submitted, flipped;
+  explicit PresentationLayers(LayerStorage& storage, bool host = false)
+      : submitted(storage.resource()), flipped(storage.resource()), storage_(storage), host_(host) {}
+  FrameSwapchains submitted, flipped;
   // One application layer; collects its swapchains into `flipped` on request.
   const void* layer(const void* node) {
     flip_ = false;
@@ -68,17 +85,20 @@ class PresentationLayers {
   const void* chain(const void* node, bool explicit_depth = false) {
     if (!node) return nullptr;
     auto base = static_cast<const XrBaseInStructure*>(node);
-    if (base->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW && full_rate_composition()) {
-      explicit_depth = false;
-      if (enabled("XR_KHR_composition_layer_depth"))
-        for (auto* p = base->next; p; p = p->next)
-          if (p->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) explicit_depth = true;
-    }
+    if (base->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW && full_rate_composition())
+      explicit_depth = has_explicit_depth(base->next);
     return structure(base, next(base->next, explicit_depth), explicit_depth);
   }
 
  private:
+  LayerStorage& storage_;
   bool host_, flip_ = false;
+  static bool has_explicit_depth(const void* node) {
+    if (!node || !full_rate_composition() || !enabled("XR_KHR_composition_layer_depth")) return false;
+    for (auto* p = static_cast<const XrBaseInStructure*>(node); p; p = p->next)
+      if (p->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) return true;
+    return false;
+  }
   static bool guest_only_depth(const XrBaseInStructure* p) {
     XrSwapchain chain{};
     if (p->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR)
@@ -112,18 +132,19 @@ class PresentationLayers {
           !host_xr().enabled_extensions.contains("XR_KHR_composition_layer_color_scale_bias")) continue;
       // Depth in a chain the host has no format for stays the guest's.
       if (guest_only_depth(p)) continue;
-      const StructureInfo* metadata = nullptr;
-      for (const auto& m : structure_metadata())
-        if (m.type == p->type) { metadata = &m; break; }
+      const auto* metadata = fields(p->type);
       if (!metadata && full_rate_composition()) continue;
       if (!metadata || !*metadata->extension || enabled(metadata->extension)) return chain(p, explicit_depth);
     }
     return nullptr;
   }
+
+ public:
   // Per structure type: its size and the offsets of XrSwapchainSubImage members
   // and of projection-view arrays with their uint32 count, from registry metadata.
   struct Fields {
     std::size_t size = 0;
+    const char* extension = "";
     std::vector<std::size_t> subimages;
     std::vector<std::size_t> swapchains;
     std::vector<std::pair<std::size_t, std::size_t>> views;  // pointer, count
@@ -132,7 +153,7 @@ class PresentationLayers {
     static const auto table = [] {
       std::map<XrStructureType, Fields> out;
       for (const auto& s : structure_metadata()) {
-        Fields f{s.size};
+        Fields f{s.size, s.extension};
         for (const auto& m : member_metadata()) {
           if (std::string_view(m.structure) != s.name) continue;
           if (!m.pointer && std::string_view(m.type) == "XrSwapchainSubImage")
@@ -152,6 +173,8 @@ class PresentationLayers {
     auto it = table.find(type);
     return it == table.end() ? nullptr : &it->second;
   }
+
+ private:
   const void* structure(const XrBaseInStructure* source, const void* next, bool explicit_depth = false) {
     if (source->type == XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB &&
         full_rate_composition() && !host_xr().enabled_extensions.contains("XR_FB_space_warp")) {
@@ -182,20 +205,16 @@ class PresentationLayers {
       }
       XrCompositionLayerDepthInfoKHR depth{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR, next,
           warp.depthSubImage, warp.minDepth, warp.maxDepth, warp.nearZ, warp.farZ};
-      auto& node = storage_.emplace_back(sizeof(depth));
-      std::memcpy(node.data(), &depth, sizeof(depth));
-      return structure(reinterpret_cast<const XrBaseInStructure*>(node.data()), next);
+      auto* node = storage_.copy(&depth, sizeof(depth));
+      return structure(reinterpret_cast<const XrBaseInStructure*>(node), next);
     }
     const auto* f = fields(source->type);
     if (!f) return source;
     const auto* bytes = reinterpret_cast<const std::byte*>(source);
-    std::vector<std::byte>* copy = nullptr;
+    std::byte* copy = nullptr;
     auto writable = [&] {
-      if (!copy) {
-        copy = &storage_.emplace_back(f->size);
-        std::memcpy(copy->data(), source, f->size);
-      }
-      return copy->data();
+      if (!copy) copy = storage_.copy(source, f->size);
+      return copy;
     };
     if (next != source->next)
       reinterpret_cast<XrBaseInStructure*>(writable())->next = static_cast<const XrBaseInStructure*>(next);
@@ -207,12 +226,13 @@ class PresentationLayers {
     for (auto offset : f->swapchains) {
       XrSwapchain handle;
       std::memcpy(&handle, bytes + offset, sizeof(handle));
-      if (state().swapchains.contains(handle)) {
-        submitted.insert(handle);
-        if (flip_) flipped.insert(handle);
+      if (auto it = state().swapchains.find(handle); it != state().swapchains.end()) {
         if (host_) {
-          handle = presented_handle(state().swapchains.at(handle));
+          handle = presented_handle(it->second);
           std::memcpy(writable() + offset, &handle, sizeof(handle));
+        } else {
+          submitted.insert(handle);
+          if (flip_) flipped.insert(handle);
         }
       }
     }
@@ -222,25 +242,42 @@ class PresentationLayers {
       std::memcpy(&views, bytes + pointer, sizeof(views));
       std::memcpy(&count, bytes + length, sizeof(count));
       if (!views || !count) continue;
-      std::vector<const void*> mapped(count);
-      bool changed = false;
-      for (std::uint32_t i = 0; i < count; ++i)
-        changed |= (mapped[i] = chain(&views[i])) != &views[i];
-      if (!changed) continue;
-      auto& array = storage_.emplace_back(count * sizeof(*views));
-      for (std::uint32_t i = 0; i < count; ++i)
-        std::memcpy(array.data() + i * sizeof(*views), mapped[i], sizeof(*views));
-      const void* copied = array.data();
-      std::memcpy(writable() + pointer, &copied, sizeof(copied));
+      // A projection view contains one subimage and a next chain. Translate
+      // both into a single array copy, created only on the first edit.
+      XrCompositionLayerProjectionView* copies = nullptr;
+      const auto writable_views = [&] {
+        if (!copies)
+          copies = reinterpret_cast<XrCompositionLayerProjectionView*>(storage_.copy(views, count * sizeof(*views)));
+        return copies;
+      };
+      for (std::uint32_t i = 0; i < count; ++i) {
+        const auto& view = views[i];
+        if (view.type != XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW) {
+          if (const auto* mapped = chain(&view); mapped != &view)
+            std::memcpy(writable_views() + i, mapped, sizeof(view));
+          continue;
+        }
+        const void* tail = view.next ? this->next(view.next, has_explicit_depth(view.next)) : nullptr;
+        auto sub = view.subImage;
+        const bool remapped = map_subimage(sub);
+        if (!remapped && tail == view.next) continue;
+        auto& changed = writable_views()[i];
+        changed.next = tail;
+        if (remapped) changed.subImage = sub;
+      }
+      if (copies) std::memcpy(writable() + pointer, &copies, sizeof(copies));
     }
-    return copy ? static_cast<const void*>(copy->data()) : source;
+    return copy ? static_cast<const void*>(copy) : source;
   }
   bool map_subimage(XrSwapchainSubImage& sub) {
     auto it = state().swapchains.find(sub.swapchain);
     if (it == state().swapchains.end()) return false;
-    submitted.insert(sub.swapchain);
-    if (flip_) flipped.insert(sub.swapchain);
-    if (!host_) return false;
+    // Only the collection pass supplies swapchain sets to the presenter.
+    if (!host_) {
+      submitted.insert(sub.swapchain);
+      if (flip_) flipped.insert(sub.swapchain);
+      return false;
+    }
     sub.swapchain = presented_handle(it->second);
     // Unreal's Meta OpenXR plugin can round a view's crop a pixel or two past
     // the swapchain's right or bottom edge. Quest's compositor accepts that;
@@ -282,7 +319,6 @@ class PresentationLayers {
     }
     return true;
   }
-  std::deque<std::vector<std::byte>> storage_;
 };
 
 // An owned deep copy of a host frame submission, for a host xrEndFrame made
@@ -497,7 +533,7 @@ XrResult xrCreateInstance(const XrInstanceCreateInfo *info, XrInstance *out) {
   if (info->enabledExtensionCount && !info->enabledExtensionNames)
     return XR_ERROR_VALIDATION_FAILURE;
   const auto caps = capabilities();
-  std::set<std::string> requested;
+  std::set<std::string, std::less<>> requested;
   std::string missing;
   for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
     const char *name = info->enabledExtensionNames[i];
@@ -848,6 +884,7 @@ XrResult xrDestroySession(XrSession handle) {
   }
   auto result = session().handle ? session().destroy(SessionOwner::openxr) : XR_SUCCESS;
   if (XR_SUCCEEDED(result)) {
+    forget_pcm_device_rates();
     forget_handle(handle);
     state().attached_sets.erase(handle);
     state().performance_metrics.erase(handle);
@@ -891,7 +928,7 @@ XrReferenceSpaceCreateInfo emulated_local_floor(XrSession handle, XrReferenceSpa
   if (stage) ::xrDestroySpace(stage);
   static std::atomic_flag reported = ATOMIC_FLAG_INIT;
   if (!reported.test_and_set(std::memory_order_relaxed))
-    log::info("xr", "Host has no XR_EXT_local_floor; floor space is {}", ok
+    log::info("xr", "Host cannot provide LOCAL_FLOOR; floor space is {}", ok
         ? std::format("LOCAL lowered {:.3f} m to the STAGE floor", where.pose.position.y) : std::string("STAGE"));
   return native;
 }
@@ -941,6 +978,15 @@ XrResult xrCreateReferenceSpace(XrSession handle, const XrReferenceSpaceCreateIn
   }
   native = venture::xr::upright_reference_space(handle, native);
   auto result = ::xrCreateReferenceSpace(handle, &native, out);
+  // A host can negotiate local-floor yet refuse it for this session. Only
+  // retry that specific refusal, with the same calibrated floor as a host
+  // lacking the extension. Never reinterpret a different space or chain.
+  if (result == XR_ERROR_REFERENCE_SPACE_UNSUPPORTED &&
+      native.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR && !native.next) {
+    native = emulated_local_floor(handle, native);
+    native = venture::xr::upright_reference_space(handle, native);
+    result = ::xrCreateReferenceSpace(handle, &native, out);
+  }
   if (XR_SUCCEEDED(result)) {
     *out = guest_space(*out);
     track_handle(*out, "XrSpace", guest);
@@ -1064,6 +1110,7 @@ XrResult rebuild_session() {
   }
   destroy_retired_spaces(nullptr);
   if (auto rc = xr.destroy(SessionOwner::openxr); XR_FAILED(rc)) return rc;
+  forget_pcm_device_rates();
   controls::invalidate_session_spaces();
   r.spaces.clear();
   result = xr.create(SessionOwner::openxr, s.gles ? nullptr : &s.graphics);
@@ -1172,6 +1219,7 @@ XrResult xrPollEvent(XrInstance instance, XrEventDataBuffer *out) {
     schedule_space_probe();  // locate the head in each host space over the next ~5 s
   }
   if (result == XR_SUCCESS && out->type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+    forget_pcm_device_rates();
     venture::xr::clear_haptic_bindings(session().handle);
     venture::xr::note_menu_profiles_changed(session().handle);
     controls::profiles_changed();
@@ -1265,9 +1313,8 @@ XrResult xrWaitFrame(XrSession handle, const XrFrameWaitInfo *info, XrFrameState
     std::lock_guard lock(state().mutex);
     std::lock_guard sl(session().mutex);
     float rate = session().display_timing.rate();
-    if (enabled("XR_FB_display_refresh_rate") &&
-        !host_xr().enabled_extensions.contains("XR_FB_display_refresh_rate") &&
-        std::abs(rate - previous_rate) > .01f) {
+    if (std::abs(rate - previous_rate) > .01f && enabled("XR_FB_display_refresh_rate") &&
+        !host_xr().enabled_extensions.contains("XR_FB_display_refresh_rate")) {
       XrEventDataDisplayRefreshRateChangedFB changed{
           XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB, nullptr, previous_rate, rate};
       XrEventDataBuffer buffer{};
@@ -1398,7 +1445,7 @@ void fit_layer_limit(XrSession session, std::vector<const XrCompositionLayerBase
 // bottom screen on its panel. A later quad on an earlier quad's plane in the same space moves 1 mm
 // toward its front face, past every quad it lies on, so depth agrees with the order.
 void separate_coplanar_quads(std::vector<const XrCompositionLayerBaseHeader*>& layers,
-                             std::deque<std::vector<std::byte>>& storage) {
+                             LayerStorage& storage) {
   struct Placed { const XrCompositionLayerQuad* quad; float lift; };
   std::vector<Placed> placed;
   for (auto& layer : layers) {
@@ -1427,9 +1474,7 @@ void separate_coplanar_quads(std::vector<const XrCompositionLayerBaseHeader*>& l
       placed.push_back({quad, 0});
       continue;
     }
-    auto& bytes = storage.emplace_back(sizeof(XrCompositionLayerQuad));
-    auto* moved = reinterpret_cast<XrCompositionLayerQuad*>(bytes.data());
-    *moved = *quad;
+    auto* moved = reinterpret_cast<XrCompositionLayerQuad*>(storage.copy(quad, sizeof(*quad)));
     moved->pose.position.x += nx * lift;
     moved->pose.position.y += ny * lift;
     moved->pose.position.z += nz * lift;
@@ -1452,11 +1497,45 @@ void log_eye_routing(std::span<const XrCompositionLayerBaseHeader* const> host_l
   for (auto* layer : host_layers) {
     if (!layer || layer->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
     const auto& projection = *reinterpret_cast<const XrCompositionLayerProjection*>(layer);
+    const auto guest_for = [](XrSwapchain host) -> const Swapchain* {
+      for (const auto& [handle, chain] : state().swapchains)
+        if (host && presented_handle(chain) == host) return &chain;
+      return nullptr;
+    };
+    // The guest API mutex protects this history just like the report limit.
+    // Compare the fields printed below before formatting either eye.
+    struct Route {
+      std::uintptr_t host;
+      std::uint32_t slice;
+      std::int32_t x, y, width, height;
+      bool guest, direct;
+      std::uint32_t guest_width, guest_height, guest_arrays;
+      std::int64_t guest_format;
+      std::uint32_t host_width, host_height, host_arrays;
+      bool operator==(const Route&) const = default;
+    };
+    static std::optional<std::array<Route, 2>> last;
+    if (projection.views && projection.viewCount == 2) {
+      std::array<Route, 2> routes;
+      for (std::size_t i = 0; i < routes.size(); ++i) {
+        const auto& sub = projection.views[i].subImage;
+        const auto& rect = sub.imageRect;
+        const auto* guest = guest_for(sub.swapchain);
+        const XrSwapchainCreateInfo none{};
+        const auto& from = guest ? guest->info : none;
+        const auto& to = guest && !guest->present_direct ? guest->host_info : none;
+        routes[i] = {reinterpret_cast<std::uintptr_t>(sub.swapchain), sub.imageArrayIndex, rect.offset.x, rect.offset.y,
+                     rect.extent.width, rect.extent.height, guest != nullptr, guest && guest->present_direct,
+                     from.width, from.height, from.arraySize, from.format, to.width, to.height, to.arraySize};
+      }
+      if (last && *last == routes) return;
+      last = routes;
+    } else {
+      last.reset();
+    }
     for (std::uint32_t i = 0; i < projection.viewCount && projection.views; ++i) {
       const auto& sub = projection.views[i].subImage;
-      const Swapchain* guest = nullptr;
-      for (const auto& [handle, chain] : state().swapchains)
-        if (presented_handle(chain) && presented_handle(chain) == sub.swapchain) { guest = &chain; break; }
+      const auto* guest = guest_for(sub.swapchain);
       line += std::format("{}view {}: ", line.empty() ? "" : "; ", i);
       if (guest && guest->present_direct)
         line += std::format("guest {}x{} arrays={} format={} zero-copy -> host {:#x} slice {} rect {}x{}+{}+{}",
@@ -1515,18 +1594,24 @@ std::string fov_text(const XrFovf& f) {
 // field does not contain the host's, or that already match it, are unchanged.
 // `vflip`: the layer asks XR_FB_composition_layer_image_layout's vertical flip.
 const XrCompositionLayerProjection* fit_projection_fov(const XrCompositionLayerProjection& projection, bool vflip,
-                                                       std::deque<std::vector<std::byte>>& storage) {
+                                                       LayerStorage& storage) {
   const auto host = venture::xr::located_stereo_fov();
   if (!host || projection.viewCount != 2 || !projection.views) return &projection;
   const bool fov_mutable = host_fov_mutable();
   std::array<std::optional<FovCrop>, 2> crops;
-  for (std::uint32_t v = 0; v < 2; ++v) crops[v] = venture::xr::fov_crop(projection.views[v].fov, (*host)[v]);
-  {
-    // Logged when the fields change, at most 8 times: what the game submits
-    // against the host's views, and where its view 1 is from its view 0 (along
-    // view 0's right axis: positive when the eyes are in order).
+  if (!fov_mutable) {
+    for (std::uint32_t v = 0; v < 2; ++v)
+      if (std::memcmp(&projection.views[v].fov, &(*host)[v], sizeof(XrFovf)) != 0)
+        crops[v] = venture::xr::fov_crop(projection.views[v].fov, (*host)[v]);
+  }
+  // Only the fields of view form the diagnostic key. A moving head does
+  // not change it. Retain the formatted comparison for sub-degree jitter.
+  static unsigned reports = 0;
+  static std::array<XrFovf, 4> last{};
+  const std::array fovs{projection.views[0].fov, projection.views[1].fov, (*host)[0], (*host)[1]};
+  if (reports < 8 && (!reports || std::memcmp(fovs.data(), last.data(), fovs.size() * sizeof(XrFovf)) != 0)) {
+    last = fovs;
     static std::string previous;
-    static unsigned reports = 0;
     std::string key;
     for (std::uint32_t v = 0; v < 2; ++v)
       key += std::format("{}view {} fov {}, host fov {}", v ? "; " : "", v, fov_text(projection.views[v].fov),
@@ -1546,7 +1631,7 @@ const XrCompositionLayerProjection* fit_projection_fov(const XrCompositionLayerP
       differs |= std::abs(a.angleLeft - b.angleLeft) > 1e-4f || std::abs(a.angleRight - b.angleRight) > 1e-4f ||
                  std::abs(a.angleUp - b.angleUp) > 1e-4f || std::abs(a.angleDown - b.angleDown) > 1e-4f;
     }
-    if (key != previous && reports < 8) {
+    if (key != previous) {
       previous = key;
       ++reports;
       log::info("xr", "Projection views: {}; host fovMutable={}{}", line, fov_mutable,
@@ -1558,18 +1643,6 @@ const XrCompositionLayerProjection* fit_projection_fov(const XrCompositionLayerP
   }
   if (fov_mutable || (!crops[0] && !crops[1])) return &projection;
   // Copies of the projection, its views and their chains, with the crops applied.
-  const auto subimage_offsets = [](XrStructureType type, std::size_t& size) -> std::optional<std::vector<std::size_t>> {
-    for (const auto& s : structure_metadata()) {
-      if (s.type != type) continue;
-      size = s.size;
-      std::vector<std::size_t> offsets;
-      for (const auto& m : member_metadata())
-        if (!m.pointer && std::string_view(m.structure) == s.name && std::string_view(m.type) == "XrSwapchainSubImage")
-          offsets.push_back(m.offset);
-      return offsets;
-    }
-    return std::nullopt;
-  };
   const auto up_low = [&](XrSwapchain chain) {
     const auto found = state().swapchains.find(chain);
     const bool gles = found != state().swapchains.end() && !found->second.textures.empty();
@@ -1587,18 +1660,16 @@ const XrCompositionLayerProjection* fit_projection_fov(const XrCompositionLayerP
     XrBaseInStructure* tail = nullptr;
     bool known = true;
     for (auto* node = static_cast<const XrBaseInStructure*>(views[v].next); node; node = node->next) {
-      std::size_t size = 0;
-      const auto offsets = subimage_offsets(node->type, size);
-      if (!offsets || size < sizeof(XrBaseInStructure)) { known = false; break; }
-      auto& copy = storage.emplace_back(size);
-      std::memcpy(copy.data(), node, size);
-      for (const auto offset : *offsets) {
+      const auto* fields = PresentationLayers::fields(node->type);
+      if (!fields || fields->size < sizeof(XrBaseInStructure)) { known = false; break; }
+      auto* copy = storage.copy(node, fields->size);
+      for (const auto offset : fields->subimages) {
         XrSwapchainSubImage sub;
-        std::memcpy(&sub, copy.data() + offset, sizeof(sub));
+        std::memcpy(&sub, copy + offset, sizeof(sub));
         crop_subimage(sub, *crops[v]);
-        std::memcpy(copy.data() + offset, &sub, sizeof(sub));
+        std::memcpy(copy + offset, &sub, sizeof(sub));
       }
-      auto* base = reinterpret_cast<XrBaseInStructure*>(copy.data());
+      auto* base = reinterpret_cast<XrBaseInStructure*>(copy);
       base->next = nullptr;
       (tail ? tail->next : head) = base;
       tail = base;
@@ -1608,12 +1679,8 @@ const XrCompositionLayerProjection* fit_projection_fov(const XrCompositionLayerP
     crop_subimage(views[v].subImage, *crops[v]);
     views[v].fov = (*host)[v];
   }
-  auto& view_copy = storage.emplace_back(sizeof(views));
-  std::memcpy(view_copy.data(), views.data(), sizeof(views));
-  auto& layer_copy = storage.emplace_back(sizeof(projection));
-  auto* fitted = reinterpret_cast<XrCompositionLayerProjection*>(layer_copy.data());
-  *fitted = projection;
-  fitted->views = reinterpret_cast<const XrCompositionLayerProjectionView*>(view_copy.data());
+  auto* fitted = reinterpret_cast<XrCompositionLayerProjection*>(storage.copy(&projection, sizeof(projection)));
+  fitted->views = reinterpret_cast<const XrCompositionLayerProjectionView*>(storage.copy(views.data(), sizeof(views)));
   return fitted;
 }
 }  // namespace
@@ -1709,7 +1776,8 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   std::vector<XrCompositionLayerEquirectKHR> spheres;
   SphereLayers drawn_spheres;
   std::vector<InputChain> chains;
-  PresentationLayers rects;
+  LayerStorage storage;
+  PresentationLayers rects(storage);
   // The largest view rect of each projection color chain (prepare_swapchains).
   std::map<XrSwapchain, VkExtent2D> eye_rects;
   layers.reserve(info->layerCount);
@@ -1719,11 +1787,6 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   // Guest passthrough layers in their backend's form, and the lowest
   // remaining layer's swapchains when it carries a reconstruction opacity.
   PassthroughLayerStorage passthrough_storage;
-  std::deque<std::vector<std::byte>> premultiplied;
-  // Projection layers presented through the crop that covers the host's field of view.
-  std::deque<std::vector<std::byte>> fitted_views;
-  // Quads moved off a plane an earlier quad lies on (separate_coplanar_quads).
-  std::deque<std::vector<std::byte>> separated_quads;
   UnderlayAlpha underlay{.opacity = passthrough.underlay_opacity, .key = passthrough.key};
   bool underlay_pending = passthrough.underlay_opacity < 1 || passthrough.key;
   // SteamVR's OpenVR compositor treats quads as overlays on a scene and
@@ -1783,7 +1846,7 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
               (reinterpret_cast<const XrCompositionLayerImageLayoutFB*>(node)->flags &
                XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB))
             vflip = true;
-      p = fit_projection_fov(*p, vflip, fitted_views);
+      p = fit_projection_fov(*p, vflip, storage);
       layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(p);
       for (std::uint32_t j = 0; j < p->viewCount; ++j) {
         const auto& rect = p->views[j].subImage.imageRect;
@@ -1810,46 +1873,34 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
       }
     }
     const auto* mapped = static_cast<const XrCompositionLayerBaseHeader*>(rects.layer(layer));
+    // A layer may need both a flag change and a host-space substitution.
+    XrCompositionLayerBaseHeader* edited = nullptr;
+    const auto writable = [&] {
+      if (!edited) {
+        if (const auto* fields = PresentationLayers::fields(mapped->type)) {
+          edited = reinterpret_cast<XrCompositionLayerBaseHeader*>(storage.copy(mapped, fields->size));
+          mapped = edited;
+        }
+      }
+      return edited;
+    };
     if (std::exchange(underlay_pending, false) && (mapped->layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT)) {
       // The first layer over the world: its host copy carries the opacity in its
       // alpha (A' = 1 - P(1 - A)). Straight colour is premultiplied by A there,
       // so the host must not multiply it again.
-      underlay.swapchains = rects.submitted;
+      underlay.swapchains.insert(rects.submitted.begin(), rects.submitted.end());
       // A color key copy is opaque: the host must not blend it with anything.
-      if (underlay.key) {
-        for (const auto& info : structure_metadata())
-          if (info.type == mapped->type) {
-            auto& copy = premultiplied.emplace_back(info.size);
-            std::memcpy(copy.data(), mapped, info.size);
-            reinterpret_cast<XrCompositionLayerBaseHeader*>(copy.data())->layerFlags &=
-                ~XrCompositionLayerFlags(XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
-                                         XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
-            underlay.premultiply = mapped->layerFlags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
-            mapped = reinterpret_cast<const XrCompositionLayerBaseHeader*>(copy.data());
-            break;
-          }
-      } else if (mapped->layerFlags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT) {
-        for (const auto& info : structure_metadata())
-          if (info.type == mapped->type) {
-            auto& copy = premultiplied.emplace_back(info.size);
-            std::memcpy(copy.data(), mapped, info.size);
-            reinterpret_cast<XrCompositionLayerBaseHeader*>(copy.data())->layerFlags &= ~XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
-            mapped = reinterpret_cast<const XrCompositionLayerBaseHeader*>(copy.data());
-            underlay.premultiply = true;
-            break;
-          }
+      if (underlay.key || (mapped->layerFlags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT)) {
+        if (auto* copy = writable()) {
+          underlay.premultiply = copy->layerFlags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+          copy->layerFlags &= ~XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+          if (underlay.key) copy->layerFlags &= ~XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        }
       }
     }
     // A layer in a hand's action space goes to the host space that hand's pose is at now.
     if (const auto host_space = controls::located_space(mapped->space); host_space != mapped->space)
-      for (const auto& info : structure_metadata())
-        if (info.type == mapped->type) {
-          auto& copy = premultiplied.emplace_back(info.size);
-          std::memcpy(copy.data(), mapped, info.size);
-          reinterpret_cast<XrCompositionLayerBaseHeader*>(copy.data())->space = host_space;
-          mapped = reinterpret_cast<const XrCompositionLayerBaseHeader*>(copy.data());
-          break;
-        }
+      if (auto* copy = writable()) copy->space = host_space;
     layers.push_back(mapped);
     return XR_SUCCESS;
   };
@@ -1948,7 +1999,7 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
     if (auto result = append(layer, converted); XR_FAILED(result)) return result;
   }
   fit_layer_limit(host_session(handle), layers);
-  separate_coplanar_quads(layers, separated_quads);
+  separate_coplanar_quads(layers, storage);
   for (auto chain : rects.submitted) {
     auto& r = state().swapchains.at(chain);
     r.ever_submitted = true;
@@ -1984,7 +2035,7 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   const auto drawn = drawn_spheres.present(host_session(handle), info->displayTime, layers,
       mirroring && !mirror ? std::optional<std::uint32_t>(venture::xr::mirror_eye()) : std::nullopt);
   if (XR_FAILED(drawn)) return drawn;
-  PresentationLayers mapped(true);
+  PresentationLayers mapped(storage, true);
   for (auto& layer : layers)
     layer = static_cast<const XrCompositionLayerBaseHeader*>(mapped.chain(layer));
   log_eye_routing(layers);

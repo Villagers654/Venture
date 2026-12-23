@@ -103,7 +103,17 @@ void main() {
     for (int i = 0; i < 6; ++i) {
         vec4 next = covariance * axis;
         float scale = max(max(abs(next.x), abs(next.y)), max(abs(next.z), abs(next.w)));
-        if (scale == 0.0) break;
+        if (scale == 0.0) {
+            // Opposing channel changes can be perpendicular to the bounding-box
+            // diagonal. Restart from the channel with the greatest variance
+            // so a two-color edge does not collapse to its mean.
+            if (i != 0 || all(equal(hi, lo))) break;
+            int channel = 0;
+            for (int c = 1; c < 4; ++c)
+                if (covariance[c][c] > covariance[channel][channel]) channel = c;
+            axis = covariance[channel];
+            continue;
+        }
         axis = next / scale;
     }
     float tmin = 0.0, tmax = 0.0;

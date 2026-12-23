@@ -36,6 +36,7 @@ struct MirrorSource {
   // The eye's optical axis within `rect`, 0..1 from its left and top edges;
   // a cropped mirror centres on it.
   float axis_x = 0.5f, axis_y = 0.5f;
+  std::uint32_t samples = 1;
 };
 // The optical axis of a view with this field of view.
 void mirror_axis(const XrFovf& fov, float& x, float& y);
@@ -44,7 +45,7 @@ void mirror_axis(const XrFovf& fov, float& x, float& y);
 // off, closed, minimized or waiting for the window process.
 bool mirror_ready();
 // Render thread, with `source.image` in COLOR_ATTACHMENT_OPTIMAL (an acquired
-// and filled color swapchain image, single sample) and no Vulkan work of its
+// and filled color swapchain image) and no Vulkan work of its
 // own pending. Never blocks on the window. The first call starts the window.
 void mirror_capture(const XrGraphicsBindingVulkanKHR& binding, bool shared_queue, const MirrorSource& source);
 } // namespace venture::xr

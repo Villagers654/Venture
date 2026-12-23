@@ -41,7 +41,8 @@ public final class AppMain {
   public static boolean takePendingRelaunch() {
     var intent = takeRelaunchIntent();
     if (intent == null) return false;
-    if (!intent.getExtras().isEmpty() || !isLauncher(intent))
+    var extras = intent.getExtras();
+    if ((extras != null && !extras.isEmpty()) || !isLauncher(intent))
       throw new UnsupportedOperationException("Cold intent extras or activity require the payload transport");
     return true;
   }
@@ -88,6 +89,7 @@ public final class AppMain {
       output.writeUTF(launcher ? "" : intent.getComponent().getClassName());
       output.writeUTF(launcher || intent.getAction() == null ? "" : intent.getAction());
       var extras = intent.getExtras();
+      if (extras == null) extras = android.os.Bundle.EMPTY;
       output.writeInt(extras.size());
       for (var key : extras.keySet()) {
         var value = extras.get(key);
@@ -289,6 +291,7 @@ public final class AppMain {
       // finish() schedules destruction. Keep the Looper accepting the game's
       // teardown jobs until activityFinished reports the final callback return.
       if (!MENU_QUIT || activities.isEmpty()) {
+        android.webkit.WebView.ventureShutdown();
         try { LocalServices.shutdown(); }
         finally {
           try { drainQueuedWork(); }

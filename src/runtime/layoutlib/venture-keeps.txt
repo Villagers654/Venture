@@ -20,7 +20,7 @@
 # where layoutlib's EGLImpl is a stub: GLSurfaceView and renderers built like it (YouTube VR)
 # create contexts and window surfaces on a SurfaceView's Surface. AOSP's GLSurfaceView stays.
 ^javax/microedition/khronos/egl/
-# Web views are out of scope: Venture's stand-ins fail quietly.
+# Both class paths use Venture's on-demand WebKit adapter.
 ^android/webkit/
 ^android/app/(job|usage|admin)/
 ^dalvik/system/

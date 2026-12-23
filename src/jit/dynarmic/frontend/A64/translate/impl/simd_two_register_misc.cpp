@@ -530,7 +530,8 @@ bool TranslatorVisitor::FRECPE_3(bool Q, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
     const size_t esize = 16;
 
-    const IR::U128 operand = V(datasize, Vn);
+    // Inactive lanes must not raise divide-by-zero. Repeat the active half.
+    const IR::U128 operand = Q ? V(128, Vn) : ir.VectorBroadcastElement(64, V(128, Vn), 0);
     const IR::U128 result = ir.FPVectorRecipEstimate(esize, operand);
 
     V(datasize, Vd, result);
@@ -545,7 +546,8 @@ bool TranslatorVisitor::FRECPE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
     const size_t esize = sz ? 64 : 32;
 
-    const IR::U128 operand = V(datasize, Vn);
+    // Inactive lanes must not raise divide-by-zero. Repeat the active half.
+    const IR::U128 operand = Q ? V(128, Vn) : ir.VectorBroadcastElement(64, V(128, Vn), 0);
     const IR::U128 result = ir.FPVectorRecipEstimate(esize, operand);
 
     V(datasize, Vd, result);
@@ -571,7 +573,8 @@ bool TranslatorVisitor::FRSQRTE_3(bool Q, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
     const size_t esize = 16;
 
-    const IR::U128 operand = V(datasize, Vn);
+    // Inactive lanes must not raise divide-by-zero. Repeat the active half.
+    const IR::U128 operand = Q ? V(128, Vn) : ir.VectorBroadcastElement(64, V(128, Vn), 0);
     const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
 
     V(datasize, Vd, result);
@@ -586,7 +589,8 @@ bool TranslatorVisitor::FRSQRTE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
     const size_t esize = sz ? 64 : 32;
 
-    const IR::U128 operand = V(datasize, Vn);
+    // Inactive lanes must not raise divide-by-zero. Repeat the active half.
+    const IR::U128 operand = Q ? V(128, Vn) : ir.VectorBroadcastElement(64, V(128, Vn), 0);
     const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
 
     V(datasize, Vd, result);

@@ -74,6 +74,43 @@ TEST_CASE("guarded stores preserve protections and contain destination faults") 
   space.free(p);
   CHECK_FALSE(platform::guarded_store(p, value.data(), sizeof(value)));
 }
+TEST_CASE("guarded copies stop at both ends of unaligned guest ranges") {
+  auto& space = AddressSpace::get();
+  const auto p = space.allocate(3 * kGuestPageSize, kProtRead | kProtWrite, "[guarded read test]");
+  REQUIRE(p != 0);
+  const auto start = p + kGuestPageSize, end = start + kGuestPageSize;
+  for (unsigned i = 0; i < kGuestPageSize; ++i)
+    *g2h<unsigned char>(start + i) = static_cast<unsigned char>(i * 17);
+  REQUIRE(space.protect(p, kGuestPageSize, kProtNone) == 0);
+  REQUIRE(space.protect(end, kGuestPageSize, kProtNone) == 0);
+  std::array<unsigned char, 2064> output{};
+  for (unsigned n : {1u, 2u, 3u, 4u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u,
+                     79u, 80u, 127u, 128u, 129u, 255u, 511u, 512u, 513u, 1023u, 1024u, 1025u,
+                     2047u, 2048u, 2049u}) {
+    CAPTURE(n);
+    for (auto from : {start, start + 1, end - n}) {
+      output.fill(0x5a);
+      REQUIRE(platform::read_memory(from, output.data() + 1, n));
+      CHECK(std::memcmp(output.data() + 1, g2h(from), n) == 0);
+      CHECK(output.front() == 0x5a);
+      CHECK(output[n + 1] == 0x5a);
+      for (unsigned i = 1; i <= n; ++i) output[i] ^= 0xff;
+      const unsigned char before = from == start ? 0 : *g2h<unsigned char>(from - 1);
+      const unsigned char after = from + n == end ? 0 : *g2h<unsigned char>(from + n);
+      REQUIRE(platform::guarded_store(from, output.data() + 1, n));
+      CHECK(std::memcmp(output.data() + 1, g2h(from), n) == 0);
+      if (from != start) CHECK(*g2h<unsigned char>(from - 1) == before);
+      if (from + n != end) CHECK(*g2h<unsigned char>(from + n) == after);
+    }
+    CHECK_FALSE(platform::guarded_store(start - 1, output.data(), n));
+    CHECK_FALSE(platform::guarded_store(end - n + 1, output.data(), n));
+    CHECK_FALSE(platform::read_memory(start - 1, output.data(), n));
+    CHECK_FALSE(platform::read_memory(end - n + 1, output.data(), n));
+    CHECK_FALSE(platform::read_memory(UINT64_MAX - n + 1, output.data(), n));
+  }
+  CHECK(platform::read_memory(end, output.data(), 0));
+  space.free(p);
+}
 TEST_CASE("guarded copies to and from host buffers need no address-space query") {
   // Guest string and memory calls copy into host stack buffers, and guest
   // memcpy writes into driver mappings (vkMapMemory). Those addresses must
@@ -103,6 +140,32 @@ TEST_CASE("guarded copies to and from host buffers need no address-space query")
   if (counted && platform::process_activity(after)) CHECK(after.read_bytes - before.read_bytes < 64 * 1024);
   space.free(p);
 }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+TEST_CASE("native memory restores the per-thread fault handler after each CRT call") {
+  auto& space = AddressSpace::get();
+  const auto p = space.allocate(2 * kGuestPageSize, kProtRead | kProtWrite, "[native memory scopes]");
+  REQUIRE(p != 0);
+  const auto blocked = p + kGuestPageSize;
+  REQUIRE(space.protect(blocked, kGuestPageSize, kProtNone) == 0);
+  using Op = platform::NativeMemoryOp;
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    for (auto op : {Op::copy, Op::move, Op::fill, Op::compare, Op::find}) {
+      const auto write = op == Op::fill;
+      platform::NativeMemoryFault fault{};
+      std::uint64_t result{};
+      REQUIRE_FALSE(platform::native_memory(op, write ? blocked : p, write ? 0 : blocked, 64, 42, result, fault));
+      CHECK(fault.address >= blocked);
+      CHECK(fault.address < blocked + 64);
+      CHECK(fault.write == write);
+      CHECK_FALSE(fault.bus);
+      REQUIRE(platform::native_fill(p, 42, 64, fault));
+      REQUIRE(platform::native_memory(Op::find, 0, p, 64, 42, result, fault));
+      CHECK(result == p);
+    }
+  }
+  space.free(p);
+}
+#endif
 TEST_CASE("core memory 4 KiB splits, protections and fixed replacement") {
   auto& space = AddressSpace::get();
   auto p = space.allocate(4 * 4096, kProtRead | kProtWrite, "[map test]");
@@ -125,6 +188,32 @@ TEST_CASE("core memory 4 KiB splits, protections and fixed replacement") {
   space.free(p);
   CHECK_FALSE(space.find(p, &region));
 }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+TEST_CASE("Linux guest writes respect the exact range and recover from protected pages") {
+  auto& space = AddressSpace::get();
+  const auto p = space.allocate(2 * kGuestPageSize, kProtRead | kProtWrite, "[write test]");
+  REQUIRE(p != 0);
+  const auto end = p + kGuestPageSize;
+  std::array<unsigned char, 257> data{};
+  for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<unsigned char>(i + 7);
+  REQUIRE(space.protect(end, kGuestPageSize, kProtRead) == 0);
+  CHECK(platform::write_memory(end, nullptr, 0));
+  CHECK_FALSE(platform::write_memory(end, data.data(), 1));
+  CHECK_FALSE(platform::write_memory(end - 8, data.data(), 9));
+  CHECK(*g2h<unsigned char>(end) == 0);
+  CHECK_FALSE(platform::write_memory(~GuestAddr{0} - 1, data.data(), 3));
+  REQUIRE(space.protect(end, kGuestPageSize, 0) == 0);
+  CHECK_FALSE(platform::write_memory(p, g2h(end), 1));
+  CHECK_FALSE(platform::write_memory(end - 3, data.data(), 4));
+  for (std::size_t n = 1; n <= data.size(); ++n) {
+    *g2h<unsigned char>(end - n - 1) = 0xcd;
+    REQUIRE(platform::write_memory(end - n, data.data(), n));
+    CHECK(std::memcmp(g2h(end - n), data.data(), n) == 0);
+    CHECK(*g2h<unsigned char>(end - n - 1) == 0xcd);
+  }
+  space.free(p);
+}
+#endif
 TEST_CASE("core memory republishes executable and access state for the changed span only") {
   auto& space = AddressSpace::get();
   auto p = space.allocate(4 * 4096, kProtRead | kProtWrite, "[exec test]");

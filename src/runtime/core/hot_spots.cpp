@@ -94,10 +94,6 @@ const std::vector<std::uint8_t> core_kinds = [] {
 std::mutex registry;
 std::vector<std::shared_ptr<Thread>> threads;
 thread_local Thread* mine = nullptr;
-// Held by the sampler while it looks at threads. At exit it is taken for good,
-// so the sampler is still before static objects (the JIT's among them) go.
-std::mutex sampling;
-std::atomic<bool> stopping{false};
 
 std::string hex(std::uint64_t v) { return std::format("{:x}", v); }
 
@@ -209,14 +205,15 @@ void summarize(std::uint64_t ticks_per_thread) {
   }
 }
 
-void run() {
+void run(std::stop_token stop) {
   using clock = std::chrono::steady_clock;
   const auto period = std::chrono::nanoseconds(1'000'000'000 / kHz);
   auto next = clock::now(), choose = next, minute = next + std::chrono::seconds(60);
   std::vector<std::shared_ptr<Thread>> targets;
-  for (;;) {
+  while (!stop.stop_requested()) {
     next += period;
     std::this_thread::sleep_until(next);
+    if (stop.stop_requested()) return;
     const auto now = clock::now();
     if (now - next > std::chrono::milliseconds(100)) next = now;  // fell behind: no burst
     if (now >= choose) {
@@ -238,11 +235,6 @@ void run() {
       std::ranges::sort(busy, std::greater{}, &decltype(busy)::value_type::first);
       targets.clear();
       for (std::size_t i = 0; i < busy.size() && i < kTargets; ++i) targets.push_back(busy[i].second);
-    }
-    std::unique_lock quiet(sampling);
-    if (stopping.load(relaxed)) {
-      quiet.release();  // left locked: the process is ending
-      return;
     }
     for (const auto& t : targets) {
       std::lock_guard pin(t->lifetime);
@@ -299,20 +291,10 @@ void run() {
   }
 }
 
-void stop_at_exit() {
-  stopping.store(true, relaxed);
-  sampling.lock();  // never unlocked
-}
-
 void start() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    if (!platform::profile_supported()) return;
-    // Registered now, after the objects the sampler reads were made, so it
-    // runs before their destructors.
-    std::atexit(stop_at_exit);
-    std::thread(run).detach();
-  });
+  // Start once, after the JIT and the registry. Join the sampler at exit
+  // before either can be destroyed, including when it is choosing targets.
+  static std::jthread sampler = platform::profile_supported() ? std::jthread(run) : std::jthread{};
 }
 }  // namespace
 

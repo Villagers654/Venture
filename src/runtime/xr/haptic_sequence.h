@@ -31,7 +31,12 @@ constexpr XrDuration host_pulse_spacing = 20'000'000;
 constexpr float host_pulse_peak_kept = 0.7f, host_pulse_step = 0.05f, host_pulse_step_fraction = 0.12f,
                 host_pulse_silent = 0.02f;
 struct HostPulse { float amplitude; XrDuration duration; XrDuration span; };
-HostPulse next_host_pulse(std::deque<HapticSample> &samples);
+// VrApi supplies explicit actuator levels. Keep quiet taps and avoid
+// stretching a sharp peak across the whole window at the peak floor.
+enum class PulseSource { pcm, vrapi };
+HostPulse next_host_pulse(std::deque<HapticSample> &samples, PulseSource source = PulseSource::pcm);
+// Advance the view over a contiguous VrApi buffer without moving its samples.
+HostPulse next_host_pulse(std::span<const HapticSample> &samples, PulseSource source = PulseSource::pcm);
 
 // Haptic output. Every host haptic call (xrApplyHapticFeedback, xrStopHapticFeedback) runs on
 // one worker thread, never on the caller's: these functions only queue work and return, so a
@@ -40,6 +45,8 @@ HostPulse next_host_pulse(std::deque<HapticSample> &samples);
 // for an action and hand replaces one of the same kind still waiting there, and a stop
 // withdraws everything still waiting for what it stops.
 
+// A background producer calls this before starting so it is joined first at exit.
+void start_haptic_worker();
 // PCM played as core pulses at haptic_emulation_rate (hosts without XR_FB_haptic_pcm, or whose
 // device answers a PCM rate of 0); `consumed` is how much of `input` was accepted: all of a
 // buffer when nothing waits, and otherwise up to native_pcm_backlog waiting, as for native PCM.
@@ -80,13 +87,18 @@ void queue_vibration(std::string_view api, XrSession, const XrHapticActionInfo &
                      std::string_view stage = "guest_request");
 // Stops output on the target (stop_haptic on the worker) and withdraws work waiting for it.
 void queue_stop(std::string_view api, XrSession, const XrHapticActionInfo &, std::string_view stage = "guest_request");
+// A level can be released while its initial attack is still waiting behind
+// another host call. Preserve a fresh tap with its measured length. Always
+// use queue_stop instead for cancellation, focus loss and teardown.
+void release_level(std::string_view api, XrSession, const XrHapticActionInfo &, std::int64_t onset_ns);
 // PCM for a host with XR_FB_haptic_pcm, scaled by the player's vibration strength on the
 // worker. Returns the samples accepted: all of a buffer when nothing waits for the host, and
 // otherwise up to native_pcm_backlog of samples waiting there (the host paces the game).
 std::uint32_t queue_native_pcm(XrSession, const XrHapticActionInfo &, std::span<const float>, float rate,
                                bool append);
 // An envelope for a host with XR_FB_haptic_amplitude_envelope, scaled on the worker.
-void queue_native_envelope(XrSession, const XrHapticActionInfo &, std::span<const float>, XrDuration);
+void queue_native_envelope(XrSession, const XrHapticActionInfo &, std::span<const float>, XrDuration,
+                           std::string_view api = "xr_envelope");
 constexpr XrDuration native_pcm_backlog = 100'000'000;
 // Withdraws the session's (or one action's) waiting work and stops its sequences. With wait,
 // returns once no host call for it is waiting or running: before its action or session goes.

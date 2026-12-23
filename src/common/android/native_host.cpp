@@ -206,6 +206,14 @@ std::vector<std::string> xr_permissions_to_ask(std::span<const std::string> adde
   return out;
 }
 
+std::vector<LayerProvider> HostProfile::enabled_layers() const {
+  std::vector<LayerProvider> out;
+  if (!vrapi)
+    for (const auto& p : layer_providers)
+      if (!p.package.empty() && p.updated > 0 && approved_layers.contains(p.key())) out.push_back(p);
+  return out;
+}
+
 Plan plan(const ApkProfile& apk, const HostProfile& host) {
   Plan out;
   out.xr_permissions = xr_permissions(apk.permissions, host.xr_permissions);
@@ -293,7 +301,7 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
     // A device that is not Meta's may lack what the game expects of a Quest,
     // such as its controllers; the layers installed apps offer for that join.
     out.takes_layers = !host.vrapi;
-    if (out.takes_layers) out.layer_providers = host.layer_providers;
+    if (out.takes_layers) out.layer_providers = host.enabled_layers();
   }
 
   // The device's shell starts what its own VR apps declare. Aliases do not

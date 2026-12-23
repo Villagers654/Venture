@@ -610,11 +610,25 @@ void Session::drain_host_wait() {
   host_waiter->changed.wait(lock, [&] { return host_waiter->state != HostWaiter::State::requested; });
   host_waiter->state = HostWaiter::State::idle;
 }
+namespace {
+// Keep malformed host predictions out of pacing state. The next led Wait
+// extrapolates one period beyond this timestamp.
+bool usable_prediction(const XrFrameState& frame) {
+  return DisplayTiming::valid_period(frame.predictedDisplayPeriod) &&
+         frame.predictedDisplayTime > 0 &&
+         frame.predictedDisplayTime <= std::numeric_limits<XrTime>::max() - frame.predictedDisplayPeriod;
+}
+}  // namespace
 void Session::observe_host_frame(const XrFrameState& host, std::int64_t returned_ns,
                                  std::int64_t frame_chain_ns, bool led) {
   constexpr std::int64_t step = 1'000'000, decay = 250'000;
-  if (host.predictedDisplayPeriod > 0 &&
-      (!lead.base_period_ns || host.predictedDisplayPeriod < lead.base_period_ns))
+  if (!usable_prediction(host)) {
+    // A tiny period would otherwise lower the measured minimum for the
+    // entire session. Take the next real host wait to establish a new pair.
+    lead.host_valid = false;
+    return;
+  }
+  if (!lead.base_period_ns || host.predictedDisplayPeriod < lead.base_period_ns)
     lead.base_period_ns = host.predictedDisplayPeriod;
   const auto period = lead.base_period_ns;
   // Adapt in gameplay only; loading and menus skip displays for other reasons.
@@ -660,9 +674,10 @@ void Session::observe_host_frame(const XrFrameState& host, std::int64_t returned
     }
   }
   std::int64_t display;
-  if (!led && XR_SUCCEEDED(time_to_monotonic(host.predictedDisplayTime, &display))) {
+  if (!led && XR_SUCCEEDED(time_to_monotonic(host.predictedDisplayTime, &display)) && display > returned_ns) {
     const auto window = display - returned_ns;
-    if (window > 0) lead.window_ns = lead.window_ns ? (lead.window_ns * 7 + window) / 8 : window;
+    if (window <= std::numeric_limits<std::int64_t>::max() / 8)
+      lead.window_ns = lead.window_ns ? (lead.window_ns * 7 + window) / 8 : window;
   }
   lead.host = host;
   lead.host.next = nullptr;
@@ -736,18 +751,22 @@ void Session::apply_frame_rate_setting() {
 }
 void Session::observe_capped_frame(XrFrameState& out) {
   const auto period = out.predictedDisplayPeriod;
-  if (!host_rate_recorded && period > 0) {
+  if (!DisplayTiming::valid_period(period)) return;
+  if (!host_rate_recorded) {
     host_rate_recorded = true;
     remember_host_rates(float(1e9 / double(period)), {});
   }
-  if (!cap.period_ns || period <= 0) return;
+  if (!cap.period_ns || !usable_prediction(out)) return;
   std::int64_t display;
-  if (XR_FAILED(time_to_monotonic(out.predictedDisplayTime, &display))) return;
+  if (XR_FAILED(time_to_monotonic(out.predictedDisplayTime, &display)) || display <= 0) return;
+  // Frames keep the target timeline; a late or stale frame restarts it.
+  const auto delta = display - cap.target_ns;
+  const bool on_time = cap.target_ns && delta <= period / 2 && delta >= -cap.period_ns;
+  const auto base = on_time ? cap.target_ns : display;
+  if (base > std::numeric_limits<std::int64_t>::max() - cap.period_ns) return;
   cap.host_period_ns = period;
   cap.latency_ns = std::max<std::int64_t>(0, display - monotonic_ns());
-  // Frames keep the target timeline; a late or stale frame restarts it.
-  const bool on_time = cap.target_ns && display <= cap.target_ns + period / 2 && display >= cap.target_ns - cap.period_ns;
-  cap.target_ns = (on_time ? cap.target_ns : display) + cap.period_ns;
+  cap.target_ns = base + cap.period_ns;
   out.predictedDisplayPeriod = std::max(period, cap.period_ns);
 }
 XrResult Session::end_session() {
@@ -819,7 +838,8 @@ XrResult Session::wait(const XrFrameWaitInfo *info, XrFrameState *out, WaitPhase
     std::int64_t display;
     const auto period = led_frame.predictedDisplayPeriod;
     // A failed host wait is returned now rather than after another guest frame.
-    if (!host_failed && XR_SUCCEEDED(time_to_monotonic(led_frame.predictedDisplayTime, &display))) {
+    if (!host_failed && usable_prediction(led_frame) &&
+        XR_SUCCEEDED(time_to_monotonic(led_frame.predictedDisplayTime, &display)) && display > 0) {
       const auto start = display - lead.window_ns - lead.lead_ns;
       // A stale prediction (the guest paused) takes the host's result instead.
       if (start > monotonic_ns() - period / 2) lead_start = start;
@@ -908,7 +928,8 @@ XrResult Session::wait(const XrFrameWaitInfo *info, XrFrameState *out, WaitPhase
       XR_SUCCEEDED(result) && out->shouldRender && waited > SubmitPacing::blocking_ns &&
       generation == run_generation && running && handle && XR_SUCCEEDED(lost)) {
     std::int64_t display = 0;
-    if (XR_SUCCEEDED(time_to_monotonic(out->predictedDisplayTime, &display))) {
+    if (usable_prediction(*out) && XR_SUCCEEDED(time_to_monotonic(out->predictedDisplayTime, &display)) &&
+        display > returned) {
       const auto hold = SubmitPacing::hold_ns(waited, out->predictedDisplayPeriod, display - returned);
       if (hold && returned + hold > monotonic_ns()) {
         ++submit_pacing.holds;
@@ -1158,10 +1179,12 @@ XrResult Session::end(const XrFrameEndInfo *info, std::shared_ptr<const void> ow
     notify_frame_waiters();
     // The runtime reprojects each layer from the pose it was rendered with;
     // xrEndFrame takes the host's display time for this host frame.
-    if (const auto delta = std::abs(host_frame.predictedDisplayTime - frame.predictedDisplayTime);
-        delta > host_frame.predictedDisplayPeriod / 4) {
-      ++lead.mispredicted;
-      lead.max_misprediction_ns = std::max<std::int64_t>(lead.max_misprediction_ns, delta);
+    if (usable_prediction(host_frame) && frame.predictedDisplayTime > 0) {
+      const auto delta = std::abs(host_frame.predictedDisplayTime - frame.predictedDisplayTime);
+      if (delta > host_frame.predictedDisplayPeriod / 4) {
+        ++lead.mispredicted;
+        lead.max_misprediction_ns = std::max<std::int64_t>(lead.max_misprediction_ns, delta);
+      }
     }
     led_info = *info;
     led_info.displayTime = host_frame.predictedDisplayTime;

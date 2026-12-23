@@ -182,8 +182,14 @@ class CallContext {
 
 class ArgCursor {
  public:
-  explicit ArgCursor(CallContext& ctx) : ctx_(ctx), stack_(ctx.sp()) {}
+  explicit ArgCursor(CallContext& ctx) : ctx_(ctx) {}
 
+  // Start at x1 when the caller has already consumed x0.
+  static ArgCursor after_first_gpr(CallContext& ctx) {
+    ArgCursor cursor(ctx);
+    cursor.ngrn_ = 1;
+    return cursor;
+  }
   std::uint64_t next_gpr() {
     if (ngrn_ < 8) return ctx_.x(ngrn_++);
     return next_stack_word();
@@ -200,6 +206,7 @@ class ArgCursor {
   // aligned stack slot. It does not consume an integer-register pair.
   Vec128 next_quad() {
     if (nsrn_ < 8) return ctx_.cpu().v(nsrn_++);
+    capture_stack();
     stack_ = align_up(stack_, 16);
     Vec128 value;
     std::memcpy(&value, g2h(stack_), 16);
@@ -213,7 +220,18 @@ class ArgCursor {
   int gprs_used() const { return ngrn_; }
 
  private:
+  friend class VarArgs;
+
+  // SP requires a backend call even when the integer registers are borrowed.
+  // Fixed arguments are decoded before entering the handler.
+  void capture_stack() {
+    if (!have_stack_) {
+      stack_ = ctx_.sp();
+      have_stack_ = true;
+    }
+  }
   std::uint64_t next_stack_word() {
+    capture_stack();
     std::uint64_t value;
     std::memcpy(&value, g2h(stack_), 8);
     stack_ += 8;
@@ -221,15 +239,19 @@ class ArgCursor {
   }
 
   CallContext& ctx_;
-  int ngrn_ = 0;
-  int nsrn_ = 0;
-  GuestAddr stack_;
+  std::uint8_t ngrn_ = 0;
+  std::uint8_t nsrn_ = 0;
+  bool have_stack_ = false;
+  GuestAddr stack_ = 0;
 };
 
 // Trailing parameter for C variadic functions.
 class VarArgs {
  public:
-  explicit VarArgs(ArgCursor cursor) : cursor_(cursor) {}
+  explicit VarArgs(ArgCursor cursor) : cursor_(cursor) {
+    // A variadic handler may enter the guest before reading the first spill.
+    cursor_.capture_stack();
+  }
   Vec128 next_quad() { return cursor_.next_quad(); }
   template <class T>
   T next() {

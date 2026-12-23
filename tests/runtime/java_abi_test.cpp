@@ -2,8 +2,10 @@
 
 #include <bit>
 
+#include "core/a32_types.h"
 #include "fake_cpu.h"
 #include "java/abi.h"
+#include "java/internal.h"
 
 using namespace venture;
 using namespace venture::java;
@@ -78,6 +80,50 @@ TEST_CASE("JNI mangling round-trips escaped underscores, arrays, Unicode and emp
   CHECK_THROWS(demangle("Java_bad"));
   CHECK_THROWS(unescape("_0ab"));
 }
+TEST_CASE("JNI method metadata remains valid through repeated registration") {
+  static int token;
+  auto id = reinterpret_cast<jmethodID>(&token);
+  CHECK_THROWS_AS(method_info(nullptr), std::invalid_argument);
+  remember_method(id, "(IJ)V", false);
+  auto original = method_info(id);
+  remember_method(id, "()I", true);
+  auto updated = method_info(id);
+  CHECK(original->descriptor.parameters.size() == 2);
+  CHECK(original->descriptor.result == Type::Void);
+  CHECK_FALSE(original->is_static);
+  CHECK(updated->descriptor.parameters.empty());
+  CHECK(updated->descriptor.result == Type::Int);
+  CHECK(updated->is_static);
+}
+TEST_CASE("JNI argument arrays are copied into caller-owned storage of the exact parameter count") {
+  test::FakeCpu cpu;
+  hle::FunctionInfo info;
+  hle::CallContext ctx(cpu, info, {});
+  hle::ArgCursor cursor(ctx);
+  std::array<jvalue, 2> source{}, out{};
+  source[0].j = 123;
+  source[1].d = 4.5;
+  cpu.xs[0] = h2g(source.data());
+  const auto d = Descriptor::parse("(JD)V");
+  CHECK_THROWS_AS(read_arguments(d, cursor, ArgumentForm::Array, {}), std::invalid_argument);
+  read_arguments(d, cursor, ArgumentForm::Array, out);
+  out[0].j = 999;
+  CHECK(source[0].j == 123);
+  CHECK(out[1].d == 4.5);
+  CHECK_THROWS_AS(read_arguments(d, cursor, ArgumentForm::Array, out), std::invalid_argument);
+  CHECK_NOTHROW(read_arguments(Descriptor::parse("()V"), cursor, ArgumentForm::Array, {}));
+}
+TEST_CASE("JNI AArch32 register arguments retain aligned pairs in caller-owned storage") {
+  test::FakeCpu cpu;
+  cpu.xs = {42, 999, 0x76543210, 0x12345678};
+  hle::a32::ArgCursor32 cursor(cpu);
+  const auto d = Descriptor::parse("(IJ)V");
+  std::array<jvalue, 2> out;
+  CHECK_THROWS_AS(read_arguments32(d, cursor, ArgumentForm::Ellipsis, {}), std::invalid_argument);
+  read_arguments32(d, cursor, ArgumentForm::Ellipsis, out);
+  CHECK(out[0].i == 42);
+  CHECK(out[1].j == 0x1234567876543210);
+}
 TEST_CASE("JNI variadic decoder handles independent register exhaustion and ordered mixed spills") {
   test::FakeCpu cpu;
   // 3 fixed GPR args, then 10 pairs of long/float. Float is promoted to double.
@@ -99,7 +145,8 @@ TEST_CASE("JNI variadic decoder handles independent register exhaustion and orde
   hle::CallContext ctx(*reinterpret_cast<GuestThread*>(&cpu), cpu, info);
   hle::ArgCursor cursor(ctx);
   for (int i = 0; i < 3; ++i) cursor.next_gpr();
-  auto values = read_arguments(Descriptor::parse("(JFJFJFJFJFJFJFJFJFJF)V"), cursor, ArgumentForm::Ellipsis);
+  std::array<jvalue, 20> values;
+  read_arguments(Descriptor::parse("(JFJFJFJFJFJFJFJFJFJF)V"), cursor, ArgumentForm::Ellipsis, values);
   for (unsigned i = 0; i < 10; ++i) {
     CHECK(values[2 * i].j == 100 + i);
     CHECK(values[2 * i + 1].f == doctest::Approx(i + 0.25));
@@ -115,11 +162,40 @@ TEST_CASE("JNI va_list uses signed offsets, 16-byte FP saves and shared spill cu
   hle::FunctionInfo info;
   hle::CallContext ctx(*reinterpret_cast<GuestThread*>(&cpu), cpu, info);
   hle::ArgCursor cursor(ctx);
-  auto values = read_arguments(Descriptor::parse("(JFJFJF)V"), cursor, ArgumentForm::VaList);
+  std::array<jvalue, 6> values;
+  read_arguments(Descriptor::parse("(JFJFJF)V"), cursor, ArgumentForm::VaList, values);
   for (int i = 0; i < 3; ++i) {
     CHECK(values[i * 2].j == 11 + i);
     CHECK(values[i * 2 + 1].f == doctest::Approx(i + 1.25));
   }
   CHECK(list.gr_offs == -16);
   CHECK(list.vr_offs == -32);
+}
+TEST_CASE("JNI argument cursors leave the already validated environment register alone") {
+  struct CountingCpu : test::FakeCpu {
+    mutable int env_reads = 0;
+    std::uint64_t x(int i) const override {
+      if (i == 0) ++env_reads;
+      return FakeCpu::x(i);
+    }
+  } cpu;
+  cpu.xs = {1, 2, 3, 4, 5, 6, 7, 8};
+  cpu.vs[0].lo = std::bit_cast<std::uint64_t>(1.25);
+  std::uint64_t stack[] = {9};
+  cpu.use_stack(stack);
+  hle::FunctionInfo info;
+  hle::CallContext ctx(cpu, info, {});
+  auto a64 = hle::ArgCursor::after_first_gpr(ctx);
+  CHECK(a64.gprs_used() == 1);
+  CHECK(a64.next_double() == 1.25);
+  for (unsigned i = 2; i <= 9; ++i) CHECK(a64.next_gpr() == i);
+  auto a32 = hle::a32::ArgCursor32::after_first_gpr(cpu);
+  CHECK(a32.registers_used() == 1);
+  CHECK(a32.word() == 2);
+  CHECK(a32.pair() == (4ull << 32 | 3ull));
+  CHECK(a32.stack_address() == cpu.sp());
+  auto aligned = hle::a32::ArgCursor32::after_first_gpr(cpu);
+  CHECK(aligned.pair() == (4ull << 32 | 3ull));
+  CHECK(aligned.registers_used() == 4);
+  CHECK(cpu.env_reads == 0);
 }

@@ -42,6 +42,25 @@ std::size_t count(const std::vector<Instruction>& code, std::uint32_t op) {
 }
 }  // namespace
 
+TEST_CASE("Subpass checks stop at empty and truncated SPIR-V instructions") {
+  for (auto word : {0u, (2u << 16) | 17u, (9u << 16) | 25u}) {
+    const std::uint32_t code[]{0x07230203, 0x00010000, 0, 1, 0, word};
+    CHECK(venture::vulkan::sample_subpass_inputs(code).empty());
+    CHECK(venture::vulkan::single_sample_subpass_inputs(code, 1).empty());
+  }
+}
+
+TEST_CASE("Subpass checks find image types even without the InputAttachment capability") {
+  const std::span<const std::uint32_t> original(spirv13::decode_shader);
+  std::vector<std::uint32_t> code(original.begin(), original.end());
+  constexpr std::uint32_t capability[]{(2u << 16) | 17, 40};
+  const auto found = std::ranges::search(code, capability);
+  REQUIRE_FALSE(found.empty());
+  code.erase(found.begin(), found.end());
+  CHECK_FALSE(venture::vulkan::sample_subpass_inputs(code).empty());
+  CHECK_FALSE(venture::vulkan::single_sample_subpass_inputs(code, 3).empty());
+}
+
 TEST_CASE("Subpass inputs become texel fetches from the fragment's view layer") {
   using venture::vulkan::sample_subpass_inputs;
   for (std::span<const std::uint32_t> original : {std::span<const std::uint32_t>(spirv10::decode_shader),
@@ -106,6 +125,7 @@ TEST_CASE("A multisampled subpass input of a one-sample attachment is read singl
     const auto single = single_sample_subpass_inputs(original, 1 | 2);
     REQUIRE_FALSE(single.empty());
     CHECK(single[3] == original[3]);
+    CHECK(single_sample_subpass_inputs(single, 1 | 2).empty());
     const auto after = instructions(single);
     // One subpass image type is left, single-sampled: the changed one would duplicate the declared one.
     std::size_t subpass_types = 0;
@@ -130,6 +150,7 @@ TEST_CASE("A multisampled subpass input of a one-sample attachment is read singl
     // Read as sampled images, both inputs are level-0 fetches, not multisampled ones.
     const auto sampled = sample_subpass_inputs(single);
     REQUIRE_FALSE(sampled.empty());
+    CHECK(single_sample_subpass_inputs(sampled, 1 | 2).empty());
     std::size_t fetches = 0;
     for (const auto& i : instructions(sampled)) {
       if (i.op == 25) CHECK(i.words[5] == 0);

@@ -3,8 +3,8 @@
 // argument registers of the host ABI, AT&T names, e.g. "%rcx") and AArch64
 // (AAPCS64, below).
 //
-// Every routine is a frameless leaf whose only access to the target object is
-// one instruction. x86 faults are precise, so a fault leaves memory and the
+// Every routine is a frameless leaf. Each x86 atomic accesses its target with
+// one instruction. x86 faults are precise, so a failed atomic leaves memory and the
 // caller's `old` untouched; the platform fault handler moves RIP from anywhere
 // in [venture_guarded_begin, venture_guarded_fault) to venture_guarded_fault, which returns
 // false through the return address still on top of the stack.
@@ -79,21 +79,35 @@ asm(".text\n.p2align 4\n.globl venture_guarded_begin\nventure_guarded_begin:\n"
     VENTURE_GUARDED_CAS("venture_guarded_cas8", "cmpxchgq", "%r11", "")
     ".globl venture_guarded_load32\nventure_guarded_load32:\n  movl (" VENTURE_A0 "), %eax\n  movl %eax, (" VENTURE_A1 ")\n"
     "  movl $1, %eax\n  ret\n"
-    // venture_guarded_read(dst, src, n): eight-byte words, then bytes; never reads
-    // outside [src, src + n). Uses only argument registers and rax. A 1, 2, 4
-    // or 8-byte read is one load of that width, so a naturally aligned guest
-    // access through a JIT callback stays single-copy atomic (ARMv8 B2.2.1).
-    ".globl venture_guarded_read\nventure_guarded_read:\n"
-    "  cmpq $4, " VENTURE_A2 "\n  je 5f\n  cmpq $2, " VENTURE_A2 "\n  je 6f\n"
-    "  cmpq $8, " VENTURE_A2 "\n  jb 2f\n"
-    "1:\n  movq (" VENTURE_A1 "), %rax\n  movq %rax, (" VENTURE_A0 ")\n  addq $8, " VENTURE_A1 "\n  addq $8, " VENTURE_A0 "\n"
-    "  subq $8, " VENTURE_A2 "\n  cmpq $8, " VENTURE_A2 "\n  jae 1b\n"
-    "2:\n  testq " VENTURE_A2 ", " VENTURE_A2 "\n  jz 4f\n"
-    "3:\n  movb (" VENTURE_A1 "), %al\n  movb %al, (" VENTURE_A0 ")\n  incq " VENTURE_A1 "\n  incq " VENTURE_A0 "\n"
-    "  decq " VENTURE_A2 "\n  jnz 3b\n"
-    "4:\n  movl $1, %eax\n  ret\n"
-    "5:\n  movl (" VENTURE_A1 "), %eax\n  movl %eax, (" VENTURE_A0 ")\n  jmp 4b\n"
-    "6:\n  movw (" VENTURE_A1 "), %ax\n  movw %ax, (" VENTURE_A0 ")\n  jmp 4b\n"
+    // Frameless in both ABIs: SSE2 and only volatile registers. Copy whole
+    // cache lines, then whole vectors, without touching a byte outside the
+    // requested range. A later fault can leave an already copied prefix.
+    ".p2align 4\n.globl venture_guarded_read\nventure_guarded_read:\n"
+    "  cmpq $16, " VENTURE_A2 "\n  jb 4f\n  cmpq $64, " VENTURE_A2 "\n  jb 2f\n"
+    "1:\n  movdqu (" VENTURE_A1 "), %xmm0\n  movdqu 16(" VENTURE_A1 "), %xmm1\n"
+    "  movdqu 32(" VENTURE_A1 "), %xmm2\n  movdqu 48(" VENTURE_A1 "), %xmm3\n"
+    "  movdqu %xmm0, (" VENTURE_A0 ")\n  movdqu %xmm1, 16(" VENTURE_A0 ")\n"
+    "  movdqu %xmm2, 32(" VENTURE_A0 ")\n  movdqu %xmm3, 48(" VENTURE_A0 ")\n"
+    "  addq $64, " VENTURE_A1 "\n  addq $64, " VENTURE_A0 "\n  subq $64, " VENTURE_A2 "\n  jz 8f\n"
+    "  cmpq $64, " VENTURE_A2 "\n  jae 1b\n"
+    "2:\n  cmpq $16, " VENTURE_A2 "\n  jb 4f\n"
+    "3:\n  movdqu (" VENTURE_A1 "), %xmm0\n  movdqu %xmm0, (" VENTURE_A0 ")\n"
+    "  addq $16, " VENTURE_A1 "\n  addq $16, " VENTURE_A0 "\n  subq $16, " VENTURE_A2 "\n  jz 8f\n"
+    "  cmpq $16, " VENTURE_A2 "\n  jae 3b\n"
+    // A 1, 2, 4 or 8-byte copy still uses one load and one store of that
+    // width for naturally aligned guest atomics (ARMv8 B2.2.1).
+    "4:\n  testq $8, " VENTURE_A2 "\n  jz 5f\n"
+    "  movq (" VENTURE_A1 "), %rax\n  movq %rax, (" VENTURE_A0 ")\n"
+    "  addq $8, " VENTURE_A1 "\n  addq $8, " VENTURE_A0 "\n"
+    "5:\n  testq $4, " VENTURE_A2 "\n  jz 6f\n"
+    "  movl (" VENTURE_A1 "), %eax\n  movl %eax, (" VENTURE_A0 ")\n"
+    "  addq $4, " VENTURE_A1 "\n  addq $4, " VENTURE_A0 "\n"
+    "6:\n  testq $2, " VENTURE_A2 "\n  jz 7f\n"
+    "  movw (" VENTURE_A1 "), %ax\n  movw %ax, (" VENTURE_A0 ")\n"
+    "  addq $2, " VENTURE_A1 "\n  addq $2, " VENTURE_A0 "\n"
+    "7:\n  testq $1, " VENTURE_A2 "\n  jz 8f\n"
+    "  movb (" VENTURE_A1 "), %al\n  movb %al, (" VENTURE_A0 ")\n"
+    "8:\n  movl $1, %eax\n  ret\n"
     ".globl venture_guarded_fault\nventure_guarded_fault:\n  xorl %eax, %eax\n  ret\n");
 #undef VENTURE_GUARDED_CAS
 #undef VENTURE_GUARDED_RMW

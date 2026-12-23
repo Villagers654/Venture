@@ -42,15 +42,27 @@ public class SparseArray<E> implements Cloneable {
     int index = indexOfKey(key);
     if (index >= 0) { values[index] = value; return; }
     index = ~index;
-    if (size == keys.length) {
-      int capacity = Math.max(4, size + (size >> 1) + 1);
-      keys = Arrays.copyOf(keys, capacity); values = Arrays.copyOf(values, capacity);
-    }
+    if (size == keys.length) grow();
     System.arraycopy(keys, index, keys, index + 1, size - index);
     System.arraycopy(values, index, values, index + 1, size - index);
     keys[index] = key; values[index] = value; size++;
   }
-  public void append(int key, E value) { put(key, value); }
+  public void set(int key, E value) { put(key, value); }
+  public void append(int key, E value) {
+    if (size != 0 && key <= keys[size - 1]) {
+      put(key, value);
+      return;
+    }
+    if (size == keys.length) grow();
+    keys[size] = key;
+    values[size] = value;
+    ++size;
+  }
+  private void grow() {
+    int capacity = Math.max(8, Math.addExact(size, size));
+    keys = Arrays.copyOf(keys, capacity);
+    values = Arrays.copyOf(values, capacity);
+  }
   public int size() { return size; }
   public int keyAt(int index) { checkIndex(index); return keys[index]; }
   @SuppressWarnings("unchecked") public E valueAt(int index) { checkIndex(index); return (E) values[index]; }

@@ -48,7 +48,7 @@ jint JNICALL invoke_load_alias(JNIEnv* env, jobject, const jvalue* args, jint co
                               {args + offset, 1}, result);
 }
 struct Context {
-  MethodInfo method;
+  std::shared_ptr<const MethodInfo> method;
   jmethodID id{};
   GuestAddr callback, user, release;
 };
@@ -76,7 +76,7 @@ jint JNICALL invoke(JNIEnv* env, jobject receiver, const jvalue* args, jint coun
       jni32::NativeScope tokens;
       auto* values = g2h<jvalue>(data);
       for (jint i = 0; i < count; ++i)
-        if (context.method.descriptor.parameters[i] == Type::Object) {
+        if (context.method->descriptor.parameters[i] == Type::Object) {
           values[i].j = 0;
           values[i].i = static_cast<jint>(jni32::reference(args[i].l));
         }
@@ -84,7 +84,7 @@ jint JNICALL invoke(JNIEnv* env, jobject receiver, const jvalue* args, jint coun
       call.pointer(guest_env(thread)).value(jni32::reference(receiver)).pointer(data).pointer(output).pointer(context.user);
       handled = static_cast<jint>(thread.call32(context.callback, call).x0);
       *result = *g2h<jvalue>(output);
-      if (handled == 1 && context.method.descriptor.result == Type::Object)
+      if (handled == 1 && context.method->descriptor.result == Type::Object)
         result->l = tokens.pop(env->ExceptionCheck() ? nullptr : jni32::object(static_cast<std::uint32_t>(result->i)));
     } else {
       handled = static_cast<jint>(thread.call(context.callback,
@@ -95,7 +95,7 @@ jint JNICALL invoke(JNIEnv* env, jobject receiver, const jvalue* args, jint coun
     if (handled != 0 && handled != 1 && handled != 2)
       throw std::runtime_error("Invalid hosted Java callback disposition");
     if (handled == 2) throw std::runtime_error("Java callback requested exception propagation without an exception");
-    if (handled == 1 && context.method.descriptor.result == Type::Object) result->l = frame.pop(result->l);
+    if (handled == 1 && context.method->descriptor.result == Type::Object) result->l = frame.pop(result->l);
     return handled;
   } catch (const ThreadExit&) { throw_thread_death(env); }
     catch (const ProcessExit&) { throw_thread_death(env); }

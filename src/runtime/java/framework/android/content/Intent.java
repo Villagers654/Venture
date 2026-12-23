@@ -17,15 +17,23 @@ public class Intent implements Parcelable {
   private ComponentName component;
   private Uri data;
   private int flags;
-  private final Bundle extras = new Bundle();
-  private final Set<String> categories = new HashSet<>();
+  // getExtras() distinguishes an absent bundle from an explicitly empty one.
+  private Bundle extras;
+  private Set<String> categories = Collections.emptySet();
+  private Bundle readableExtras() {
+    return extras == null ? Bundle.EMPTY : extras;
+  }
+  private Bundle writableExtras() {
+    if (extras == null) extras = new Bundle();
+    return extras;
+  }
   public static final String ACTION_CHOOSER = "android.intent.action.CHOOSER",
       EXTRA_INTENT = "android.intent.extra.INTENT", EXTRA_TITLE = "android.intent.extra.TITLE";
   public Intent() {}
   public static Intent createChooser(Intent target, CharSequence title) {
     var chooser = new Intent(ACTION_CHOOSER);
-    chooser.extras.putParcelable(EXTRA_INTENT, target);
-    if (title != null) chooser.extras.putCharSequence(EXTRA_TITLE, title);
+    chooser.writableExtras().putParcelable(EXTRA_INTENT, target);
+    if (title != null) chooser.writableExtras().putCharSequence(EXTRA_TITLE, title);
     return chooser;
   }
   public Intent(String a) {
@@ -50,8 +58,8 @@ public class Intent implements Parcelable {
     component = i.component;
     data = i.data;
     flags = i.flags;
-    extras.putAll(i.extras);
-    categories.addAll(i.categories);
+    if (i.extras != null) extras = new Bundle(i.extras);
+    if (!i.categories.isEmpty()) categories = new HashSet<>(i.categories);
   }
   public String getAction() {
     return action;
@@ -120,6 +128,7 @@ public class Intent implements Parcelable {
     return resolved == null ? null : new ComponentName(resolved.activityInfo.packageName, resolved.activityInfo.name);
   }
   public Intent addCategory(String c) {
+    if (categories.isEmpty()) categories = new HashSet<>();
     categories.add(c);
     return this;
   }
@@ -154,8 +163,7 @@ public class Intent implements Parcelable {
       changes |= FILL_IN_DATA;
     }
     if (!other.categories.isEmpty() && (categories.isEmpty() || (fillFlags & FILL_IN_CATEGORIES) != 0)) {
-      categories.clear();
-      categories.addAll(other.categories);
+      categories = new HashSet<>(other.categories);
       changes |= FILL_IN_CATEGORIES;
     }
     if (other.pkg != null && (pkg == null || (fillFlags & FILL_IN_PACKAGE) != 0)) {
@@ -167,91 +175,138 @@ public class Intent implements Parcelable {
       changes |= FILL_IN_COMPONENT;
     }
     flags |= other.flags;
-    var merged = new Bundle();
-    merged.putAll(other.extras);
-    merged.putAll(extras);
-    extras.clear();
-    extras.putAll(merged);
+    if (other.extras != null) {
+      var merged = new Bundle(other.extras);
+      if (extras != null) merged.putAll(extras);
+      extras = merged;
+    }
     return changes;
   }
   public Intent putExtra(String k, String v) {
-    extras.putString(k, v);
+    writableExtras().putString(k, v);
     return this;
   }
   public Intent putExtra(String k, int v) {
-    extras.putInt(k, v);
+    writableExtras().putInt(k, v);
     return this;
   }
   public Intent putExtra(String k, boolean v) {
-    extras.putBoolean(k, v);
+    writableExtras().putBoolean(k, v);
     return this;
   }
   public Intent putExtra(String k, long v) {
-    extras.putLong(k, v);
+    writableExtras().putLong(k, v);
     return this;
   }
   public Intent putExtra(String k, Parcelable v) {
-    extras.putParcelable(k, v);
+    writableExtras().putParcelable(k, v);
     return this;
   }
-  public Intent putExtra(String k, String[] v) { extras.putStringArray(k, v); return this; }
-  public Intent putExtra(String k, int[] v) { extras.putIntArray(k, v); return this; }
-  public Intent putExtra(String k, byte[] v) { extras.putByteArray(k, v); return this; }
-  public String[] getStringArrayExtra(String k) { return extras.getStringArray(k); }
-  public int[] getIntArrayExtra(String k) { return extras.getIntArray(k); }
-  public byte[] getByteArrayExtra(String k) { return extras.getByteArray(k); }
-  public Intent putExtra(String k, Bundle v) { extras.putBundle(k, v); return this; }
+  public Intent putExtra(String k, String[] v) { writableExtras().putStringArray(k, v); return this; }
+  public Intent putExtra(String k, int[] v) { writableExtras().putIntArray(k, v); return this; }
+  public Intent putExtra(String k, byte[] v) { writableExtras().putByteArray(k, v); return this; }
+  public Intent putExtra(String k, boolean[] v) { writableExtras().putBooleanArray(k, v); return this; }
+  public Intent putExtra(String k, short[] v) { writableExtras().putShortArray(k, v); return this; }
+  public Intent putExtra(String k, char[] v) { writableExtras().putCharArray(k, v); return this; }
+  public Intent putExtra(String k, long[] v) { writableExtras().putLongArray(k, v); return this; }
+  public Intent putExtra(String k, float[] v) { writableExtras().putFloatArray(k, v); return this; }
+  public Intent putExtra(String k, double[] v) { writableExtras().putDoubleArray(k, v); return this; }
+  public Intent putExtra(String k, CharSequence[] v) { writableExtras().putCharSequenceArray(k, v); return this; }
+  public Intent putExtra(String k, Parcelable[] v) { writableExtras().putParcelableArray(k, v); return this; }
+  public String[] getStringArrayExtra(String k) { return readableExtras().getStringArray(k); }
+  public int[] getIntArrayExtra(String k) { return readableExtras().getIntArray(k); }
+  public byte[] getByteArrayExtra(String k) { return readableExtras().getByteArray(k); }
+  public boolean[] getBooleanArrayExtra(String k) { return readableExtras().getBooleanArray(k); }
+  public short[] getShortArrayExtra(String k) { return readableExtras().getShortArray(k); }
+  public char[] getCharArrayExtra(String k) { return readableExtras().getCharArray(k); }
+  public long[] getLongArrayExtra(String k) { return readableExtras().getLongArray(k); }
+  public float[] getFloatArrayExtra(String k) { return readableExtras().getFloatArray(k); }
+  public double[] getDoubleArrayExtra(String k) { return readableExtras().getDoubleArray(k); }
+  public CharSequence[] getCharSequenceArrayExtra(String k) { return readableExtras().getCharSequenceArray(k); }
+  public Parcelable[] getParcelableArrayExtra(String k) { return readableExtras().getParcelableArray(k); }
+  public Intent putExtra(String k, Bundle v) { writableExtras().putBundle(k, v); return this; }
+  public Intent putIntegerArrayListExtra(String k, ArrayList<Integer> v) {
+    writableExtras().putIntegerArrayList(k, v);
+    return this;
+  }
+  public ArrayList<Integer> getIntegerArrayListExtra(String k) { return readableExtras().getIntegerArrayList(k); }
+  public Intent putStringArrayListExtra(String k, ArrayList<String> v) {
+    writableExtras().putStringArrayList(k, v);
+    return this;
+  }
+  public ArrayList<String> getStringArrayListExtra(String k) { return readableExtras().getStringArrayList(k); }
+  public Intent putCharSequenceArrayListExtra(String k, ArrayList<CharSequence> v) {
+    writableExtras().putCharSequenceArrayList(k, v);
+    return this;
+  }
+  public ArrayList<CharSequence> getCharSequenceArrayListExtra(String k) { return readableExtras().getCharSequenceArrayList(k); }
   public Intent putParcelableArrayListExtra(String k, java.util.ArrayList<? extends Parcelable> v) {
-    extras.putParcelableArrayList(k, v);
+    writableExtras().putParcelableArrayList(k, v);
     return this;
   }
   public <T extends Parcelable> java.util.ArrayList<T> getParcelableArrayListExtra(String k) {
-    return extras.getParcelableArrayList(k);
+    return readableExtras().getParcelableArrayList(k);
   }
-  public Intent putExtra(String k, java.io.Serializable v) { extras.putSerializable(k, v); return this; }
-  public Intent putExtra(String k, float v) { extras.putFloat(k, v); return this; }
-  public Intent putExtra(String k, double v) { extras.putDouble(k, v); return this; }
-  public Intent putExtra(String k, CharSequence v) { extras.putCharSequence(k, v); return this; }
-  public Bundle getBundleExtra(String k) { return extras.getBundle(k); }
-  public java.io.Serializable getSerializableExtra(String k) { return extras.getSerializable(k); }
-  public float getFloatExtra(String k, float d) { return extras.getFloat(k, d); }
-  public double getDoubleExtra(String k, double d) { return extras.getDouble(k, d); }
-  public CharSequence getCharSequenceExtra(String k) { return extras.getCharSequence(k); }
+  public Intent putExtra(String k, java.io.Serializable v) { writableExtras().putSerializable(k, v); return this; }
+  public Intent putExtra(String k, byte v) { writableExtras().putByte(k, v); return this; }
+  public Intent putExtra(String k, short v) { writableExtras().putShort(k, v); return this; }
+  public Intent putExtra(String k, char v) { writableExtras().putChar(k, v); return this; }
+  public Intent putExtra(String k, float v) { writableExtras().putFloat(k, v); return this; }
+  public Intent putExtra(String k, double v) { writableExtras().putDouble(k, v); return this; }
+  public Intent putExtra(String k, CharSequence v) { writableExtras().putCharSequence(k, v); return this; }
+  public Bundle getBundleExtra(String k) { return readableExtras().getBundle(k); }
+  public java.io.Serializable getSerializableExtra(String k) { return readableExtras().getSerializable(k); }
+  public byte getByteExtra(String k, byte d) { return readableExtras().getByte(k, d); }
+  public short getShortExtra(String k, short d) { return readableExtras().getShort(k, d); }
+  public char getCharExtra(String k, char d) { return readableExtras().getChar(k, d); }
+  public float getFloatExtra(String k, float d) { return readableExtras().getFloat(k, d); }
+  public double getDoubleExtra(String k, double d) { return readableExtras().getDouble(k, d); }
+  public CharSequence getCharSequenceExtra(String k) { return readableExtras().getCharSequence(k); }
   public void setExtrasClassLoader(ClassLoader loader) {}
   public static Intent makeMainActivity(ComponentName mainActivity) {
     return new Intent(ACTION_MAIN).setComponent(mainActivity).addCategory(CATEGORY_LAUNCHER);
   }
   public Intent putExtras(Bundle b) {
-    extras.putAll(b);
+    Objects.requireNonNull(b);
+    writableExtras().putAll(b);
     return this;
   }
   public Intent putExtras(Intent src) {
-    extras.putAll(src.extras);
+    if (src.extras != null) writableExtras().putAll(src.extras);
+    return this;
+  }
+  public Intent replaceExtras(Intent src) {
+    return replaceExtras(src.extras);
+  }
+  public Intent replaceExtras(Bundle replacement) {
+    extras = replacement == null ? null : new Bundle(replacement);
     return this;
   }
   public Bundle getExtras() {
-    return new Bundle(extras);
+    return extras == null ? null : new Bundle(extras);
   }
   public boolean hasExtra(String k) {
-    return extras.containsKey(k);
+    return extras != null && extras.containsKey(k);
   }
   public String getStringExtra(String k) {
-    return extras.getString(k);
+    return readableExtras().getString(k);
   }
   public int getIntExtra(String k, int d) {
-    return extras.getInt(k, d);
+    return readableExtras().getInt(k, d);
   }
   public long getLongExtra(String k, long d) {
-    return extras.getLong(k, d);
+    return readableExtras().getLong(k, d);
   }
   public boolean getBooleanExtra(String k, boolean d) {
-    return extras.getBoolean(k, d);
+    return readableExtras().getBoolean(k, d);
   }
   public <T extends Parcelable> T getParcelableExtra(String k) {
-    return extras.getParcelable(k);
+    return readableExtras().getParcelable(k);
   }
   public void removeExtra(String k) {
+    if (extras == null) return;
     extras.remove(k);
+    if (extras.isEmpty()) extras = null;
   }
   // Android 12L core/java/android/content/Intent.java, toUri/toUriInner.
   // Launch details use this serialization through Unity's AndroidJavaObject.
@@ -294,7 +349,7 @@ public class Intent implements Parcelable {
     if (flags != 0) fragment.append("launchFlags=0x").append(Integer.toHexString(flags)).append(';');
     if (pkg != null && !pkg.equals(defaultPackage)) uriField(fragment, "package", pkg, null);
     if (component != null) uriField(fragment, "component", component.flattenToShortString(), "/");
-    for (String key : extras.keySet()) {
+    if (extras != null) for (String key : extras.keySet()) {
       Object v = extras.get(key);
       char kind = v instanceof String ? 'S' : v instanceof Boolean ? 'B' :
           v instanceof Byte ? 'b' : v instanceof Character ? 'c' :

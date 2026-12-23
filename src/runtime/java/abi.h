@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,8 +31,8 @@ struct Descriptor {
   static Descriptor parse(std::string_view text);  // throws invalid_argument
 };
 enum class ArgumentForm { Ellipsis, VaList, Array };
-std::vector<jvalue> read_arguments(const Descriptor&, hle::ArgCursor&, ArgumentForm);
-std::vector<jvalue> read_arguments32(const Descriptor&, hle::a32::ArgCursor32&, ArgumentForm);
+void read_arguments(const Descriptor&, hle::ArgCursor&, ArgumentForm, std::span<jvalue>);
+void read_arguments32(const Descriptor&, hle::a32::ArgCursor32&, ArgumentForm, std::span<jvalue>);
 
 // JNI design.md: escaping is over UTF-16 code units, NOT UTF-8 bytes.
 std::string mangle(std::u16string_view text);

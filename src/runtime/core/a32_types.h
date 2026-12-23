@@ -49,6 +49,8 @@ class ArgCursor32 {
       : ArgCursor32(cpu, nullptr, sret) {}
   ArgCursor32(Cpu& cpu, const std::uint32_t* registers, bool sret = false)
       : cpu_(&cpu), registers_(registers), reg_(sret ? 1 : 0), stack_(registers ? registers[13] : cpu.sp()) {}
+  // A consumed r0 leaves the same register cursor as a hidden result pointer.
+  static ArgCursor32 after_first_gpr(Cpu& cpu) { return ArgCursor32(cpu, true); }
   std::uint32_t word();
   std::uint64_t pair();
   std::uint64_t next(Type);

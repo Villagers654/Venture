@@ -1,4 +1,6 @@
 #include "launcher/ui/style.h"
+#include "launcher/i18n/i18n.h"
+#include "launcher/ui/path_label.h"
 #include "launcher/ui/text_scripts.h"
 #include "launcher/icon_font.h"
 #include "common/file_ops.h"
@@ -8,6 +10,7 @@
 #include "common/platform/android/jni.h"
 #endif
 
+#include <SDL3/SDL_clipboard.h>
 #include <algorithm>
 #include <optional>
 #include <limits>
@@ -288,6 +291,10 @@ void load_fonts() {
   if (!g_fonts.bold) g_fonts.bold = g_fonts.semibold;
   if (!g_fonts.italic) g_fonts.italic = g_fonts.regular;
   g_fonts.icons = !icons.empty();
+  g_fonts.mono = g_fonts.regular;
+#if defined(__linux__) && !defined(__ANDROID__)
+  if (auto* mono = add_font(system_fonts::fontconfig_file("monospace"), {})) g_fonts.mono = mono;
+#endif
   io.FontDefault = g_fonts.regular;
 }
 
@@ -302,7 +309,7 @@ void load_script_fonts(std::string_view language) {
   if (loaded) return;
   loaded = true;
   std::vector<ImFont*> targets;
-  for (ImFont* font : {g_fonts.regular, g_fonts.semilight, g_fonts.semibold, g_fonts.bold, g_fonts.italic})
+  for (ImFont* font : {g_fonts.regular, g_fonts.semilight, g_fonts.semibold, g_fonts.bold, g_fonts.italic, g_fonts.mono})
     if (font && std::ranges::find(targets, font) == targets.end()) targets.push_back(font);
   std::vector<system_fonts::Face> merged;
   for (const auto* query : script_font_queries(language)) {
@@ -1087,6 +1094,55 @@ bool search_field(const char* id, const char* hint, std::string* value, float wi
   return changed;
 }
 
+// Keep the destination prominent. Only shorten the display, never the editable
+// string, folder picker argument or clipboard contents.
+static void path_label(const std::string& path, ImVec2 p, float width, float height) {
+  auto* dl = ImGui::GetWindowDrawList();
+  const auto parent_width = [](std::string_view v) { return measure(g_fonts.regular, kBody, v).x; };
+  const auto [parent, leaf] = path_parts(path, width, parent_width,
+                                         [](std::string_view v) { return measure(g_fonts.semibold, kBody, v).x; });
+  draw_text(dl, g_fonts.regular, kBody, {p.x, text_y(g_fonts.regular, kBody, p.y, height)}, color::text2, parent);
+  draw_text(dl, g_fonts.semibold, kBody, {p.x + parent_width(parent), text_y(g_fonts.semibold, kBody, p.y, height)},
+            color::text, leaf);
+}
+
+void copy_button(const char* id, const std::string& value, const char* hint, float size) {
+  auto* dl = ImGui::GetWindowDrawList();
+  const auto at = ImGui::GetCursorScreenPos();
+  const auto in = interact(id, {size, size});
+  auto* state = ImGui::GetStateStorage();
+  const auto key = ImGui::GetID(id);
+  if (in.clicked && SDL_SetClipboardText(value.c_str())) state->SetFloat(key, float(wall_time() + 1.6));
+  const bool copied = state->GetFloat(key) > wall_time();
+  const ImVec2 c{std::floor(at.x + size / 2), std::floor(at.y + size / 2)};
+  if (copied) {
+    draw_glyph(dl, icons::check, kBody, c, color::positive);
+    request_motion();
+  } else {
+    const auto tint = color::mix(color::text2, color::accent_text, in.hover);
+    dl->AddRect({c.x - s(3), c.y - s(3)}, {c.x + s(7), c.y + s(7)}, tint, s(2), s(1));
+    const ImVec2 back[] = {{c.x - s(5), c.y + s(3)}, {c.x - s(7), c.y + s(3)},
+                           {c.x - s(7), c.y - s(7)}, {c.x + s(3), c.y - s(7)}, {c.x + s(3), c.y - s(5)}};
+    dl->AddPolyline(back, 5, tint, s(1));
+  }
+  if (in.hovered) tooltip(copied ? i18n::tr("Copied") : hint);
+}
+
+void path_display(const char* id, const std::string& path, float width) {
+  ImGui::PushID(id);
+  const auto p = ImGui::GetCursorScreenPos();
+  const float h = s(44);
+  auto* dl = ImGui::GetWindowDrawList();
+  dl->AddRectFilled(p, {p.x + width, p.y + h}, color::bg, s(10));
+  draw_glyph(dl, icons::folder, kBody, {p.x + s(21), p.y + h / 2}, color::accent_text);
+  path_label(path, {p.x + s(40), p.y}, width - s(44) - h, h);
+  ImGui::Dummy({width - h, h});
+  if (ImGui::IsItemHovered()) tooltip(path);
+  ImGui::SetCursorScreenPos({p.x + width - h, p.y});
+  copy_button("##copy-path", path, i18n::tr("Copy path"), h);
+  ImGui::PopID();
+}
+
 static FieldResult draw_field(const char* id, const char* hint, std::string* value, float width, int flags,
                               bool* browse) {
   const float height = s(38), pad = s(14), r = s(10);
@@ -1108,12 +1164,24 @@ static FieldResult draw_field(const char* id, const char* hint, std::string* val
   ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, text_y(ImGui::GetFont(), kBody, 0, height)});
   const float browse_w = browse ? s(44) : 0;
-  ImGui::SetNextItemWidth(width - 2 * pad - browse_w);
+  const float copy_w = browse && !value->empty() ? height : 0;
+  const float input_w = width - 2 * pad - browse_w - copy_w;
+  const bool preview = copy_w && !focused;
+  if (preview) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(0, 0, 0, 0));
+  ImGui::SetNextItemWidth(input_w);
   FieldResult r_out;
   r_out.entered = ImGui::InputTextWithHint(id, hint, value, flags) && (flags & ImGuiInputTextFlags_EnterReturnsTrue);
   r_out.committed = ImGui::IsItemDeactivatedAfterEdit();
   ImGui::PopStyleVar();
-  ImGui::PopStyleColor(3);
+  ImGui::PopStyleColor(preview ? 4 : 3);
+  if (preview) {
+    path_label(*value, {p.x + pad, p.y}, input_w, height);
+    if (ImGui::IsItemHovered()) tooltip(*value);
+  }
+  if (copy_w) {
+    ImGui::SetCursorScreenPos({p.x + width - browse_w - copy_w, p.y});
+    copy_button("##copy-path", *value, i18n::tr("Copy path"), copy_w);
+  }
   if (browse) {
     const ImVec2 at{p.x + width - browse_w, p.y};
     ImGui::SetCursorScreenPos(at);
@@ -1184,16 +1252,16 @@ bool submit_field(const char* id, const char* hint, std::string* value, float wi
 
 float menu_height(int rows) { return rows * s(38) + std::max(0, rows - 1) * s(2) + s(12); }
 
-float place_menu(ImVec2 at, float control_h, float menu_h, float pivot_x) {
+float place_menu(ImVec2 at, float control_h, float menu_h) {
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const float gap = s(6), margin = s(12);
   const float below = vp->WorkPos.y + vp->WorkSize.y - margin - (at.y + control_h + gap);
   const float above = at.y - gap - (vp->WorkPos.y + margin);
   const bool up = menu_h > below && above > below;
   if (up)
-    ImGui::SetNextWindowPos({at.x, at.y - gap}, ImGuiCond_Always, {pivot_x, 1});
+    ImGui::SetNextWindowPos({at.x, at.y - gap}, ImGuiCond_Always, {1, 1});
   else
-    ImGui::SetNextWindowPos({at.x, at.y + control_h + gap}, ImGuiCond_Always, {pivot_x, 0});
+    ImGui::SetNextWindowPos({at.x, at.y + control_h + gap}, ImGuiCond_Always, {1, 0});
   const float room = std::max(s(80), up ? above : below);
   ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, room});
   return room;
@@ -1222,7 +1290,7 @@ void end_menu() {
   ImGui::PopStyleVar(4);
 }
 
-bool menu_item(const char* label, char32_t glyph, bool danger, bool enabled, ImTextureID image, bool dim) {
+bool menu_item(const char* label, char32_t glyph, bool danger, bool enabled, ImTextureID image, bool dim, bool centered) {
   std::string_view shown = visible_label(label);
   ImGui::PushID(label);
   float w = std::max(s(220), measure(g_fonts.regular, kBody, shown).x + s(64));
@@ -1234,7 +1302,7 @@ bool menu_item(const char* label, char32_t glyph, bool danger, bool enabled, ImT
     dl->AddRectFilled(p, {p.x + w, p.y + s(38)},
                       color::alpha(danger ? color::danger_wash : color::surface_top, in.hover), s(8));
   ImU32 fg = !enabled || dim ? color::text3 : danger ? color::danger : color::text;
-  float x = p.x + s(12);
+  float x = p.x + (centered ? (w - measure(g_fonts.regular, kBody, shown).x) / 2 : s(12));
   if (image) {
     float h = std::round(s(8));
     ImVec2 c{std::round(x + s(8)), std::round(p.y + s(19))};
@@ -1250,31 +1318,32 @@ bool menu_item(const char* label, char32_t glyph, bool danger, bool enabled, ImT
   return in.clicked;
 }
 
-float dropdown_chevron_width() {
-  const char* chev = icon(icons::chevron_down);
-  return *chev ? measure(g_fonts.regular, kLabel, chev).x + s(8) : 0;
+// Reserve the chevron's space on both sides so long labels stay centered too.
+static float dropdown_padding() {
+  return *icon(icons::chevron_down) ? s(68) : s(30);
+}
+
+void dropdown_label(ImVec2 p, ImVec2 size, std::string_view label, ImU32 tint) {
+  auto* font = g_fonts.semibold;
+  const auto shown = ellipsize(font, kSmall + 1, label, size.x - dropdown_padding());
+  const float x = p.x + (size.x - measure(font, kSmall + 1, shown).x) * 0.5f;
+  draw_text(ImGui::GetWindowDrawList(), font, kSmall + 1,
+            {std::round(x), text_y(font, kSmall + 1, p.y, size.y)}, tint, shown);
 }
 
 float dropdown_width(const char* prefix, const char* const* items, int count) {
   float widest = 0;
   for (int i = 0; i < count; ++i)
     widest = std::max(widest, measure(g_fonts.semibold, kSmall + 1, std::string(prefix) + items[i]).x);
-  return widest + dropdown_chevron_width() + s(30);
+  return widest + dropdown_padding();
 }
 
 bool dropdown(const char* id, const char* prefix, const char* const* items, int count, int* current, float width,
-              const bool* dim, bool right, const DropdownOption* option) {
+              const bool* dim, const DropdownOption* option, bool center_rows) {
   ImGui::PushID(id);
   std::string shown = std::string(prefix) + items[*current];
-  ImFont* font = g_fonts.semibold;
-  ImVec2 ts = measure(font, kSmall + 1, shown);
-  const float chev_w = dropdown_chevron_width();
-  ImVec2 size{width > 0 ? width : ts.x + chev_w + s(30), s(38)};
-  // A label wider than a fixed field keeps its side padding: ellipsized, never past the pill.
-  if (const float room = size.x - chev_w - s(30); ts.x > room) {
-    shown = ellipsize(font, kSmall + 1, shown, room);
-    ts = measure(font, kSmall + 1, shown);
-  }
+  if (width <= 0) width = measure(g_fonts.semibold, kSmall + 1, shown).x + dropdown_padding();
+  ImVec2 size{width, s(38)};
   ImVec2 p = ImGui::GetCursorScreenPos();
   auto in = interact("##dropdown", size);
   bool open = ImGui::IsPopupOpen("##menu");
@@ -1286,17 +1355,15 @@ bool dropdown(const char* id, const char* prefix, const char* const* items, int 
   dl->AddRectFilled(dp, dq, field_bg(std::max(in.hover, open_t)), r);
   if (open_t > 0.01f)
     dl->AddRect(dp, dq, color::alpha(color::selected, 0.55f * open_t), r, 0, s(1.5f));
-  // Centered in the field (or beside the chevron); a long label stops short of the chevron.
-  const float end_x = p.x + size.x - chev_w - s(15) - ts.x;
-  const float text_x = std::max(p.x + s(15), right ? end_x : std::min(p.x + (size.x - ts.x) * 0.5f, end_x));
-  draw_text(dl, font, kSmall + 1, {std::round(text_x), text_y(font, kSmall + 1, p.y, size.y)}, color::text, shown);
-  if (chev_w > 0)
+  dropdown_label(p, size, shown, color::text);
+  if (*icon(icons::chevron_down))
     draw_glyph(dl, open ? icons::chevron_up : icons::chevron_down, kLabel, {p.x + size.x - s(20), p.y + size.y * 0.5f},
                color::mix(color::text2, color::text, std::max(in.hover, open_t)));
   if (in.clicked) ImGui::OpenPopup("##menu");
   bool changed = false;
   const float option_h = s(56), divider_h = s(11);
-  const float room = place_menu(p, size.y, menu_height(count) + (option ? divider_h + option_h : 0));
+  const float room = place_menu({p.x + size.x, p.y}, size.y, menu_height(count) + (option ? divider_h + option_h : 0));
+  if (center_rows) ImGui::SetNextWindowSizeConstraints({size.x, 0}, {FLT_MAX, room});
   if (begin_menu("##menu")) {
     // With an option and too little room, the choices scroll and the option stays
     // in view under them.
@@ -1321,7 +1388,7 @@ bool dropdown(const char* id, const char* prefix, const char* const* items, int 
     for (int i = 0; i < count; ++i) {
       ImGui::PushID(i);
       ImVec2 row = ImGui::GetCursorScreenPos();
-      if (menu_item(items[i], 0, false, true, {}, dim && dim[i])) {
+      if (menu_item(items[i], 0, false, true, {}, dim && dim[i], center_rows)) {
         changed = *current != i;
         *current = i;
       }

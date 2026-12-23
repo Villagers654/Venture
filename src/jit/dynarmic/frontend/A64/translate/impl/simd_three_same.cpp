@@ -752,9 +752,7 @@ bool TranslatorVisitor::AND_asimd(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
 
     const auto operand1 = V(datasize, Vn);
-    const auto operand2 = V(datasize, Vm);
-    const auto result = ir.VectorAnd(operand1, operand2);
-
+    const auto result = Vm == Vn ? operand1 : ir.VectorAnd(operand1, V(datasize, Vm));
     V(datasize, Vd, result);
     return true;
 }
@@ -762,6 +760,10 @@ bool TranslatorVisitor::AND_asimd(bool Q, Vec Vm, Vec Vn, Vec Vd) {
 bool TranslatorVisitor::BIC_asimd_reg(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
 
+    if (Vm == Vn) {
+        ir.SetQ(Vd, ir.ZeroVector());
+        return true;
+    }
     const IR::U128 operand1 = V(datasize, Vn);
     const IR::U128 operand2 = V(datasize, Vm);
 
@@ -1000,10 +1002,9 @@ bool TranslatorVisitor::FRSQRTS_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
 bool TranslatorVisitor::ORR_asimd_reg(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
 
+    // MOV (vector) is ORR with the same source twice. V still clears the high half for .8B.
     const auto operand1 = V(datasize, Vn);
-    const auto operand2 = V(datasize, Vm);
-    const auto result = ir.VectorOr(operand1, operand2);
-
+    const auto result = Vm == Vn ? operand1 : ir.VectorOr(operand1, V(datasize, Vm));
     V(datasize, Vd, result);
     return true;
 }
@@ -1095,6 +1096,10 @@ bool TranslatorVisitor::MLS_vec(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
 bool TranslatorVisitor::EOR_asimd(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
 
+    if (Vm == Vn) {
+        ir.SetQ(Vd, ir.ZeroVector());
+        return true;
+    }
     const auto operand1 = V(datasize, Vn);
     const auto operand2 = V(datasize, Vm);
     const auto result = ir.VectorEor(operand1, operand2);
@@ -1204,10 +1209,10 @@ bool TranslatorVisitor::FDIV_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
 bool TranslatorVisitor::BIF(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
 
-    const auto operand1 = V(datasize, Vd);
-    const auto operand4 = V(datasize, Vn);
-    const auto operand3 = ir.VectorNot(V(datasize, Vm));
-    const auto result = ir.VectorEor(operand1, ir.VectorAnd(ir.VectorEor(operand1, operand4), operand3));
+    const auto mask = V(datasize, Vm);
+    const auto on_set = V(datasize, Vd);
+    const auto on_clear = V(datasize, Vn);
+    const auto result = ir.VectorBitwiseSelect(mask, on_set, on_clear);
 
     V(datasize, Vd, result);
     return true;
@@ -1216,10 +1221,10 @@ bool TranslatorVisitor::BIF(bool Q, Vec Vm, Vec Vn, Vec Vd) {
 bool TranslatorVisitor::BIT(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
 
-    const auto operand1 = V(datasize, Vd);
-    const auto operand4 = V(datasize, Vn);
-    const auto operand3 = V(datasize, Vm);
-    const auto result = ir.VectorEor(operand1, ir.VectorAnd(ir.VectorEor(operand1, operand4), operand3));
+    const auto mask = V(datasize, Vm);
+    const auto on_set = V(datasize, Vn);
+    const auto on_clear = V(datasize, Vd);
+    const auto result = ir.VectorBitwiseSelect(mask, on_set, on_clear);
 
     V(datasize, Vd, result);
     return true;
@@ -1228,10 +1233,10 @@ bool TranslatorVisitor::BIT(bool Q, Vec Vm, Vec Vn, Vec Vd) {
 bool TranslatorVisitor::BSL(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
 
-    const auto operand4 = V(datasize, Vn);
-    const auto operand1 = V(datasize, Vm);
-    const auto operand3 = V(datasize, Vd);
-    const auto result = ir.VectorEor(operand1, ir.VectorAnd(ir.VectorEor(operand1, operand4), operand3));
+    const auto mask = V(datasize, Vd);
+    const auto on_set = V(datasize, Vn);
+    const auto on_clear = V(datasize, Vm);
+    const auto result = ir.VectorBitwiseSelect(mask, on_set, on_clear);
 
     V(datasize, Vd, result);
     return true;

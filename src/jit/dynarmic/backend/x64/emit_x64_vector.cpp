@@ -1380,6 +1380,45 @@ void EmitX64::EmitVectorDeinterleaveOddLower32(EmitContext& ctx, IR::Inst* inst)
     }
 }
 
+void EmitX64::EmitVectorBitwiseSelect(EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX | HostFeature::AVX512F | HostFeature::AVX512VL)) {
+        // VPTERNLOGD overwrites its first input. Let a dying operand take
+        // that position so a still-live mask need not be copied first.
+        const auto select = [&](size_t dst, size_t b, size_t c, u8 table) {
+            const auto result = ctx.reg_alloc.UseScratchXmm(code, args[dst]);
+            const auto lhs = ctx.reg_alloc.UseXmm(code, args[b]);
+            const auto rhs = ctx.reg_alloc.UseXmm(code, args[c]);
+            code.vpternlogd(result, lhs, rhs, table);
+            ctx.reg_alloc.DefineValue(code, inst, result);
+        };
+        if (ctx.reg_alloc.IsLastUse(args[1]))
+            select(1, 0, 2, (Tern::b & Tern::a) | (~Tern::b & Tern::c));
+        else if (ctx.reg_alloc.IsLastUse(args[2]))
+            select(2, 0, 1, (Tern::b & Tern::c) | (~Tern::b & Tern::a));
+        else
+            select(0, 1, 2, (Tern::a & Tern::b) | (~Tern::a & Tern::c));
+        return;
+    }
+
+    const auto mask = ctx.reg_alloc.UseXmm(code, args[0]);
+    const auto on_clear = ctx.reg_alloc.UseXmm(code, args[2]);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const auto on_set = ctx.reg_alloc.UseXmm(code, args[1]);
+        const auto result = ctx.reg_alloc.ScratchXmm(code);
+        code.vandps(result, mask, on_set);
+        code.vandnps(xmm0, mask, on_clear);
+        code.vorps(result, result, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+    } else {
+        const auto result = ctx.reg_alloc.UseScratchXmm(code, args[1]);
+        code.pxor(result, on_clear);
+        code.pand(result, mask);
+        code.pxor(result, on_clear);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+    }
+}
+
 void EmitX64::EmitVectorEor(EmitContext& ctx, IR::Inst* inst) {
     EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pxor);
 }
@@ -6412,6 +6451,8 @@ bool IsUpperZeroVector(BlockOfCode& code, const EmitContext& ctx, const IR::Valu
     case IR::Opcode::VectorNarrow32:
     case IR::Opcode::VectorNarrow64:
         return true;
+    case IR::Opcode::VectorBitwiseSelect:
+        return operand(1) && operand(2);
     case IR::Opcode::VectorAnd:
     case IR::Opcode::VectorOr:
     case IR::Opcode::VectorEor:

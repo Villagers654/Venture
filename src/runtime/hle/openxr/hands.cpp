@@ -38,12 +38,16 @@ XrResult xrCreateHandTrackerEXT(XrSession handle, const XrHandTrackerCreateInfoE
         enabled(metadata->extension) && !host_xr().enabled_extensions.contains(metadata->extension);
     if (local_source) {
       const auto& request = *reinterpret_cast<const XrHandTrackingDataSourceInfoEXT*>(p);
-      if (!request.requestedDataSourceCount || !request.requestedDataSources)
+      // XR_EXT_hand_tracking_data_source requires a nonempty list without
+      // duplicates. This fallback accepts exactly two distinct source types.
+      if (!request.requestedDataSourceCount || request.requestedDataSourceCount > 2 ||
+          !request.requestedDataSources)
         return XR_ERROR_VALIDATION_FAILURE;
       for (std::uint32_t i = 0; i < request.requestedDataSourceCount; ++i) {
         const auto value = request.requestedDataSources[i];
         if (value != XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT && value != XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT)
           return XR_ERROR_VALIDATION_FAILURE;
+        if (i && value == requested_sources.front()) return XR_ERROR_VALIDATION_FAILURE;
         requested_sources.push_back(value);
       }
       continue;
@@ -101,28 +105,43 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
   std::unique_lock lock(state().mutex);
   if (!valid_handle(tracker, "XrHandTrackerEXT"))
     return XR_ERROR_HANDLE_INVALID;
-  // XR_EXT_hand_joints_motion_range on a host without it: the host's default
-  // range applies and the request stays out of the host call.
-  XrHandJointsLocateInfoEXT local_info{};
-  if (info && info->type == XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT && enabled("XR_EXT_hand_joints_motion_range") &&
-      !host_xr().enabled_extensions.contains("XR_EXT_hand_joints_motion_range")) {
-    local_info = *info;
-    auto* next = static_cast<const XrBaseInStructure*>(info->next);
-    for (unsigned i = 0; next && next->type == XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT && i < 64; ++i) {
-      const auto range = reinterpret_cast<const XrHandJointsMotionRangeInfoEXT*>(next)->handJointsMotionRange;
-      if (range != XR_HAND_JOINTS_MOTION_RANGE_UNOBSTRUCTED_EXT &&
-          range != XR_HAND_JOINTS_MOTION_RANGE_CONFORMING_TO_CONTROLLER_EXT)
-        return XR_ERROR_VALIDATION_FAILURE;
-      next = next->next;
-    }
-    local_info.next = next;
-    info = &local_info;
-  }
-  if (!out || out->type != XR_TYPE_HAND_JOINT_LOCATIONS_EXT || out->jointCount != 26 ||
-      !out->jointLocations ||
-      XR_FAILED(validate_struct(info, XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT)) ||
+  if (!out || out->type != XR_TYPE_HAND_JOINT_LOCATIONS_EXT || out->jointCount != XR_HAND_JOINT_COUNT_EXT ||
+      !out->jointLocations || !info || info->type != XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT ||
       !valid_handle(info->baseSpace, "XrSpace"))
     return XR_ERROR_VALIDATION_FAILURE;
+
+  // Known hand structures are dispatched directly below. Ignore unknown
+  // or disabled nodes and retain the registry checks for all other types.
+  const auto other_node = [](XrStructureType type, XrStructureType parent) {
+    for (const auto& m : structure_metadata()) {
+      if (m.type != type) continue;
+      if (*m.extension && !enabled(m.extension)) break;
+      return extends_structure(m, parent) ? XR_ERROR_FEATURE_UNSUPPORTED : XR_ERROR_VALIDATION_FAILURE;
+    }
+    return XR_SUCCESS;
+  };
+  // The motion range can follow another layer's node. As on the output
+  // chain, skip unknown and disabled structures and honor the first range.
+  // Only forward the range to a host that enabled it.
+  auto local_info = *info;
+  local_info.next = nullptr;
+  XrHandJointsMotionRangeInfoEXT range{};
+  unsigned input_depth = 0;
+  for (auto p = static_cast<const XrBaseInStructure*>(info->next); p; p = p->next) {
+    if (++input_depth > 64) return XR_ERROR_VALIDATION_FAILURE;  // Also bounds cycles.
+    if (p->type != XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT) {
+      const auto result = other_node(p->type, XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT);
+      if (XR_FAILED(result)) return result;
+      continue;
+    }
+    if (range.type == p->type || !enabled("XR_EXT_hand_joints_motion_range")) continue;
+    range = *reinterpret_cast<const XrHandJointsMotionRangeInfoEXT*>(p);
+    if (range.handJointsMotionRange != XR_HAND_JOINTS_MOTION_RANGE_UNOBSTRUCTED_EXT &&
+        range.handJointsMotionRange != XR_HAND_JOINTS_MOTION_RANGE_CONFORMING_TO_CONTROLLER_EXT)
+      return XR_ERROR_VALIDATION_FAILURE;
+    range.next = nullptr;
+    if (host_xr().enabled_extensions.contains("XR_EXT_hand_joints_motion_range")) local_info.next = &range;
+  }
   auto copy = *out;
   copy.next = nullptr;
   XrHandJointVelocitiesEXT *velocities = nullptr;
@@ -130,38 +149,38 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
   XrHandTrackingCapsulesStateFB *capsules = nullptr;
   XrHandTrackingScaleFB *scale = nullptr;
   XrHandTrackingDataSourceStateEXT *source = nullptr, *local_source = nullptr;
-  std::set<void *> seen;
-  std::set<XrStructureType> types;
-  for (auto p = static_cast<XrBaseOutStructure *>(out->next); p; p = p->next) {
-    if (!seen.insert(p).second || seen.size() > 64)
-      return XR_ERROR_VALIDATION_FAILURE;
-    const StructureInfo* metadata = nullptr;
-    for (const auto& m : structure_metadata()) if (m.type == p->type) { metadata = &m; break; }
-    // The same OpenXR next-chain rules apply to output structures. Skipped
-    // nodes, including their payloads and type/next fields, stay untouched.
-    if (!metadata || !types.insert(p->type).second) continue;
-    if (*metadata->extension && !enabled(metadata->extension)) continue;
-    if (!extends_structure(*metadata, XR_TYPE_HAND_JOINT_LOCATIONS_EXT))
-      return XR_ERROR_VALIDATION_FAILURE;
+  // The five recognized result structures have dedicated slots. A filled
+  // slot keeps the first occurrence, including when an API layer prepends it.
+  // Bound the walk, including cycles, without allocating sets every frame.
+  unsigned output_depth = 0;
+  for (auto p = static_cast<XrBaseOutStructure*>(out->next); p; p = p->next) {
+    if (++output_depth > 64) return XR_ERROR_VALIDATION_FAILURE;
     switch (p->type) {
     case XR_TYPE_HAND_JOINT_VELOCITIES_EXT:
-      velocities = reinterpret_cast<XrHandJointVelocitiesEXT *>(p);
+      if (!velocities && enabled("XR_EXT_hand_tracking"))
+        velocities = reinterpret_cast<XrHandJointVelocitiesEXT*>(p);
       break;
     case XR_TYPE_HAND_TRACKING_AIM_STATE_FB:
-      aim = reinterpret_cast<XrHandTrackingAimStateFB *>(p);
+      if (!aim && enabled("XR_FB_hand_tracking_aim"))
+        aim = reinterpret_cast<XrHandTrackingAimStateFB*>(p);
       break;
     case XR_TYPE_HAND_TRACKING_CAPSULES_STATE_FB:
-      capsules = reinterpret_cast<XrHandTrackingCapsulesStateFB *>(p);
+      if (!capsules && enabled("XR_FB_hand_tracking_capsules"))
+        capsules = reinterpret_cast<XrHandTrackingCapsulesStateFB*>(p);
       break;
     case XR_TYPE_HAND_TRACKING_SCALE_FB:
-      scale = reinterpret_cast<XrHandTrackingScaleFB *>(p);
+      if (!scale && enabled("XR_FB_hand_tracking_mesh"))
+        scale = reinterpret_cast<XrHandTrackingScaleFB*>(p);
       break;
     case XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT:
-      (host_xr().enabled_extensions.contains(metadata->extension) ? source : local_source) =
-          reinterpret_cast<XrHandTrackingDataSourceStateEXT *>(p);
+      if (!source && !local_source && enabled("XR_EXT_hand_tracking_data_source"))
+        (host_xr().enabled_extensions.contains("XR_EXT_hand_tracking_data_source") ? source : local_source) =
+            reinterpret_cast<XrHandTrackingDataSourceStateEXT*>(p);
       break;
     default:
-      return XR_ERROR_FEATURE_UNSUPPORTED;
+      const auto result = other_node(p->type, XR_TYPE_HAND_JOINT_LOCATIONS_EXT);
+      if (XR_FAILED(result)) return result;
+      break;
     }
   }
   XrHandJointVelocitiesEXT velocity_copy{XR_TYPE_HAND_JOINT_VELOCITIES_EXT};
@@ -189,31 +208,44 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
       copy.next = &scale_copy;
     }
   }
+  // A runtime can report tracking loss without overwriting the previous
+  // frame's arrays. Invalidate both joint streams and discard latched pinches.
+  const auto inactive = [&](State::Hand &hand) {
+    out->isActive = XR_FALSE;
+    for (std::uint32_t i = 0; i < out->jointCount; ++i)
+      out->jointLocations[i] = {0, {{0, 0, 0, 1}, {}}, 0};
+    if (velocities)
+      std::fill_n(velocities->jointVelocities, velocities->jointCount, XrHandJointVelocityEXT{});
+    if (aim) hand_aim(*out, hand.pinching, *aim);
+    else hand.pinching.fill(false);
+    if (capsules) hand_capsules(*out, *capsules);
+    if (scale && !native_scale) scale->sensorOutput = scale->currentOutput = 1;
+    if (auto* device = source ? source : local_source) {
+      // A native device may remain active while it loses sight of the hand.
+      // With no native answer the zero-initialized source stays inactive.
+      device->isActive = source_copy.isActive;
+      if (device->isActive)
+        device->dataSource = source_copy.dataSource;
+      else
+        device->dataSource = hand.requested_sources.empty() ? XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT
+                                                            : hand.requested_sources.front();
+    }
+  };
   // A Quest tracks no hands while they hold controllers (Venture offers no
   // simultaneous hands and controllers), unless the tracker asked for
   // controller-held hands. Hosts that make hands from controllers (SteamVR's
   // skeletons) are not asked then: the call cost a game's render thread a fifth
   // of its time and sometimes blocked for a second in the runtime (H3VR2, #154).
-  if (const auto& h = state().hands.at(tracker);
+  if (auto& h = state().hands.at(tracker);
       std::find(h.requested_sources.begin(), h.requested_sources.end(), XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT) ==
           h.requested_sources.end() &&
       controls::controller_held(h.left ? 0 : 1)) {
-    out->isActive = XR_FALSE;
-    for (std::uint32_t i = 0; i < out->jointCount; ++i) out->jointLocations[i].locationFlags = 0;
-    if (velocities)
-      for (std::uint32_t i = 0; i < velocities->jointCount; ++i) velocities->jointVelocities[i].velocityFlags = 0;
-    if (aim) aim->status = 0;
-    for (auto* s : {source, local_source})
-      if (s) {
-        s->isActive = XR_FALSE;
-        s->dataSource = XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;
-      }
+    inactive(h);
     return XR_SUCCESS;
   }
   // The host call runs unlocked, as xrWaitFrame's and xrEndFrame's do: runtimes
   // may take a while here (SteamVR's skeletons from controllers), and holding
   // the lock stalled the game's main thread in xrSyncActions meanwhile.
-  local_info = *info;
   local_info.baseSpace = host_space(local_info.baseSpace);
   lock.unlock();
   auto r = host_call<PFN_xrLocateHandJointsEXT, "xrLocateHandJointsEXT">(tracker, &local_info, &copy);
@@ -221,6 +253,14 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
   const auto hand = state().hands.find(tracker);
   if (XR_SUCCEEDED(r) && hand == state().hands.end()) return XR_ERROR_HANDLE_INVALID;
   if (XR_SUCCEEDED(r)) {
+    if (native_scale) {
+      scale->sensorOutput = scale_copy.sensorOutput;
+      scale->currentOutput = scale_copy.currentOutput;
+    }
+    if (!copy.isActive || (source && !source_copy.isActive)) {
+      inactive(hand->second);
+      return r;
+    }
     for (std::uint32_t i = 0; i < copy.jointCount; ++i) {
       auto& joint = copy.jointLocations[i];
       sanitize(joint.locationFlags, joint.pose);
@@ -231,12 +271,9 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
       }
     }
     out->isActive = copy.isActive;
-    if (scale) {
-      if (native_scale) {
-        scale->sensorOutput = scale_copy.sensorOutput;
-        scale->currentOutput = scale_copy.currentOutput;
-      } else if (auto scaled = hand_scale(hand->second.left, copy, velocities, *scale);
-                 XR_FAILED(scaled)) return scaled;
+    if (scale && !native_scale) {
+      const auto scaled = hand_scale(hand->second.left, copy, velocities, *scale);
+      if (XR_FAILED(scaled)) return scaled;
     }
     if (aim)
       hand_aim(copy, hand->second.pinching, *aim);

@@ -36,6 +36,53 @@ std::int64_t sum_varargs(std::int32_t count, hle::VarArgs args) {
 }
 }  // namespace
 
+TEST_CASE("AAPCS64 argument cursor reads SP only for spills or deferred variadic arguments") {
+  struct CountingCpu : test::FakeCpu {
+    mutable int reads = 0;
+    std::uint64_t sp() const override { ++reads; return FakeCpu::sp(); }
+  } cpu;
+  alignas(16) std::uint64_t stack[] = {11, 12, 13, 14, 15, 16};
+  alignas(16) std::uint64_t other[] = {91, 92, 93, 94, 95, 96};
+  cpu.use_stack(stack);
+  hle::FunctionInfo info;
+  hle::CallContext ctx(cpu, info, hle::Registers(cpu.xs.data()));
+  cpu.xs[0] = 41;
+  hle::detail::invoke(+[](std::uint32_t value) { return value + 1; }, ctx);
+  CHECK(cpu.xs[0] == 42);
+  hle::ArgCursor cursor(ctx);
+  for (int i = 0; i < 8; ++i) {
+    cpu.xs[i] = i + 1;
+    CHECK(cursor.next_gpr() == cpu.xs[i]);
+    CHECK(cursor.next_double() == 0.0);
+  }
+  CHECK(cpu.reads == 0);
+  SUBCASE("mixed spills and a copied cursor continue from the first spill") {
+    CHECK(cursor.next_gpr() == 11);
+    auto copy = cursor;
+    cpu.use_stack(other);
+    auto quad = cursor.next_quad();
+    CHECK(quad.lo == 13);
+    CHECK(quad.hi == 14);
+    CHECK(cursor.next_gpr() == 15);
+    hle::VarArgs args(copy);
+    CHECK(args.next<std::uint64_t>() == 12);
+    CHECK(copy.next_gpr() == 12);
+  }
+  SUBCASE("a quad can be the first spill") {
+    auto quad = cursor.next_quad();
+    CHECK(quad.lo == 11);
+    CHECK(quad.hi == 12);
+    CHECK(cursor.next_gpr() == 13);
+  }
+  SUBCASE("a nested call can change SP before variadic arguments are consumed") {
+    hle::VarArgs args(cursor);
+    cpu.use_stack(other);
+    CHECK(args.next<std::uint64_t>() == 11);
+    CHECK(args.next<std::uint64_t>() == 12);
+  }
+  CHECK(cpu.reads == 1);
+}
+
 TEST_CASE("AAPCS64 marshaling: integers, stack overflow, narrow truncation") {
   test::FakeCpu cpu;
   std::uint64_t stack[4] = {9, 0, 0, 0};

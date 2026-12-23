@@ -3543,3 +3543,9 @@ msgstr "L'original n'est pas conservé : réinstallez le jeu pour le récupérer
 
 msgid "Downloads the store's file again."
 msgstr "Télécharge à nouveau le fichier de la boutique."
+
+msgid "Copy path"
+msgstr "Copier le chemin"
+
+msgid "Run this command in a terminal to allow read-only access, then restart Venture."
+msgstr "Exécutez cette commande dans un terminal pour autoriser l’accès en lecture seule, puis redémarrez Venture."

@@ -5,7 +5,8 @@ Project, licensed under Apache-2.0; see LICENSE.gfxstream.
 
 QuestPort modifications: buffer input/output, bounds and illegal-block checks,
 16-bit endpoint interpolation, sRGB rounding, Vulkan FP16 output, and dispatch
-parameters for partial, strided, layered uploads. No BC recompression is used.
+parameters for partial, strided, layered uploads. Venture shares ASTC weights
+and endpoints within a workgroup and decodes ETC2/EAC one block per invocation.
 
 The UNORM16-to-FP16 conversion follows Arm astcenc's `unorm16_to_sf16`, from
 revision `18b20e6641503c41b2aac55664a2400534ba7212`, `Source/astcenc_vecmathlib.h`.

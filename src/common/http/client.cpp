@@ -304,7 +304,7 @@ size_t write_memory(char *b, size_t s, size_t c, void *p) {
   return n;
 }
 #ifdef __ANDROID__
-Response memory(std::string_view url, const Fields *fields, size_t limit,
+Response memory(std::string_view url, std::string *body, size_t limit,
                 std::stop_token stop, const Fields &extra_headers = {},
                 bool /*loopback: only http://127.0.0.1 is let through as plain HTTP*/ = false) {
   Fields sent;
@@ -315,14 +315,15 @@ Response memory(std::string_view url, const Fields *fields, size_t limit,
   sent.insert(sent.end(), extra_headers.begin(), extra_headers.end());
   auto request = android_request(url, sent);
   request.read_seconds = 40;
-  if (!extra_headers.empty() && !fields) {
+  if (!extra_headers.empty() && !body) {
     request.connect_seconds = 5;
     request.read_seconds = 15;
   }
-  if (fields) {
+  if (body) {
     request.method = "POST";
-    request.body = form(*fields);
-    request.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
+    request.body = std::move(*body);
+    if (!std::ranges::any_of(extra_headers, [](const auto &kv) { return lower(kv.first) == "content-type"; }))
+      request.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
   }
   Response r;
   MemorySink sink{&r.body, limit};
@@ -332,7 +333,7 @@ Response memory(std::string_view url, const Fields *fields, size_t limit,
   return r;
 }
 #else
-Response memory(std::string_view url, const Fields *fields, size_t limit,
+Response memory(std::string_view url, std::string *body, size_t limit,
                 std::stop_token stop, const Fields &extra_headers = {},
                 bool loopback = false) {
   auto h = handle(url, &stop);
@@ -343,7 +344,7 @@ Response memory(std::string_view url, const Fields *fields, size_t limit,
   Response r;
   MemorySink sink{&r.body, limit};
   curl_easy_setopt(h.get(), CURLOPT_TIMEOUT, 40L);
-  if (!extra_headers.empty() && !fields) {
+  if (!extra_headers.empty() && !body) {
     curl_easy_setopt(h.get(), CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(h.get(), CURLOPT_TIMEOUT, 15L);
   }
@@ -351,13 +352,11 @@ Response memory(std::string_view url, const Fields *fields, size_t limit,
   curl_easy_setopt(h.get(), CURLOPT_HEADERDATA, &r);
   curl_easy_setopt(h.get(), CURLOPT_WRITEFUNCTION, write_memory);
   curl_easy_setopt(h.get(), CURLOPT_WRITEDATA, &sink);
-  std::string body;
   curl_slist *raw_headers = nullptr;
-  if (fields) {
-    body = form(*fields);
-    curl_easy_setopt(h.get(), CURLOPT_POSTFIELDS, body.c_str());
+  if (body) {
+    curl_easy_setopt(h.get(), CURLOPT_POSTFIELDS, body->c_str());
     curl_easy_setopt(h.get(), CURLOPT_POSTFIELDSIZE_LARGE,
-                     curl_off_t(body.size()));
+                     curl_off_t(body->size()));
   }
   const bool has_accept = std::ranges::any_of(extra_headers, [](const auto &kv) {
     return lower(kv.first) == "accept";
@@ -522,7 +521,10 @@ std::string with_delivery_token(std::string_view url, std::string_view token) {
 }
 Response post(std::string_view url, const Fields &fields, std::stop_token stop,
               const Fields &headers) {
-  return memory(url, &fields, 16 * 1024 * 1024, stop, headers);
+  return post_body(url, form(fields), stop, headers);
+}
+Response post_body(std::string_view url, std::string body, std::stop_token stop, const Fields &headers) {
+  return memory(url, &body, 16 * 1024 * 1024, stop, headers);
 }
 Response get_meta(std::string_view url, const Fields &headers,
                   std::stop_token stop) {
@@ -591,7 +593,7 @@ Response get_guest(std::string url, std::stop_token stop) {
 }
 Response post_guest(std::string url, std::stop_token stop) {
   if (!allowed_guest(url)) throw std::runtime_error("Refused a game HTTP URL.");
-  const Fields none;
+  std::string none;
   return memory(url, &none, 16 * 1024 * 1024, stop);
 }
 std::string get_public(std::string url, std::stop_token stop) {
@@ -619,8 +621,9 @@ Response post_loopback(uint16_t port, std::string_view path, const Fields &field
   if (!port || !path.starts_with('/') || path.starts_with("//") ||
       path.find_first_of("\r\n#") != path.npos)
     throw std::runtime_error("Invalid loopback test URL.");
+  auto body = form(fields);
   return memory("http://127.0.0.1:" + std::to_string(port) + std::string(path),
-                &fields, 4 * 1024 * 1024, stop, {}, true);
+                &body, 4 * 1024 * 1024, stop, {}, true);
 }
 std::string get_image(std::string url, std::stop_token stop) {
   for (int i = 0; i < 8; ++i) {

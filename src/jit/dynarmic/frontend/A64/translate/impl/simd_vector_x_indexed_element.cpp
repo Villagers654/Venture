@@ -62,7 +62,9 @@ bool FPMultiplyByElement(TranslatorVisitor& v, bool Q, bool sz, Imm<1> L, Imm<1>
         return v.ReservedValue();
     }
 
-    const size_t idxdsize = H == 1 ? 128 : 64;
+    // A full-width broadcast reads only its selected element. Keep the source
+    // as Q so an earlier vector load can feed every lane without a D copy.
+    const size_t idxdsize = Q || H == 1 ? 128 : 64;
     const size_t index = sz ? H.ZeroExtend() : concatenate(H, L).ZeroExtend();
     const Vec Vm = concatenate(M, Vmlo).ZeroExtend<Vec>();
     const size_t esize = sz ? 64 : 32;

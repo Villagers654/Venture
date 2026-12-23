@@ -9,8 +9,15 @@ inline XrQuaternionf multiply(XrQuaternionf a, XrQuaternionf b) {
 }
 inline XrQuaternionf inverse(XrQuaternionf q) { return {-q.x, -q.y, -q.z, q.w}; }
 inline XrVector3f rotate(XrQuaternionf q, XrVector3f v) {
-  auto r = multiply(multiply(q, {v.x, v.y, v.z, 0}), inverse(q));
-  return {r.x, r.y, r.z};
+  // Expand q * (v, 0) * conjugate(q) without the zero products. Keep the
+  // order of the two multiplications and the scale of non-unit quaternions.
+  const float x = q.w * v.x + q.y * v.z - q.z * v.y;
+  const float y = q.w * v.y - q.x * v.z + q.z * v.x;
+  const float z = q.w * v.z + q.x * v.y - q.y * v.x;
+  const float dot = q.x * v.x + q.y * v.y + q.z * v.z;
+  return {dot * q.x + x * q.w - y * q.z + z * q.y,
+          dot * q.y + x * q.z + y * q.w - z * q.x,
+          dot * q.z - x * q.y + y * q.x + z * q.w};
 }
 inline XrPosef compose(XrPosef a, XrPosef b) {
   auto p = rotate(a.orientation, b.position);

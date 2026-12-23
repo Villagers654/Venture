@@ -32,6 +32,7 @@ struct ProcessConfig {
   std::vector<std::string> expansion_files;
   std::filesystem::path data_dir;      // per-game persistent storage root
   std::filesystem::path cache_dir;     // per-game cache root (extracted libs, translated code)
+  std::filesystem::path mod_folder;      // optional per-game PC overrides
   std::filesystem::path native_lib_dir;  // extracted lib/<abi>/ directory
 
   // Guest-visible paths (Android conventions).

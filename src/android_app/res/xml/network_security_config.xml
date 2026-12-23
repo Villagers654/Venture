@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Some headset system stores predate Let's Encrypt Root YR. Keep
+         Android's usual roots and add YR only for the debug report service.
+         Source: https://letsencrypt.org/certs/gen-y/root-yr.pem -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">dpaste.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/isrg_root_yr" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

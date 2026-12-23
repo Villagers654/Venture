@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <span>
 #include <vector>
 
@@ -24,14 +25,28 @@ struct TextureStorage {
   // the guest's VkImage; later planes are private companion images kept in the
   // guest image's layouts, or GENERAL for sparse companions.
   struct Plane {
-    VkFormat format{};                   // host image format
-    std::vector<VkFormat> view_formats;  // host view formats; non-empty = host image is mutable
-    std::vector<VkFormat> guest_views;   // compressed view formats this plane serves
-    VkFormat decode{};                   // compressed format whose decode rules fill it
+    VkFormat format{};    // host image and primary view
+    VkFormat guest{};     // compressed format served by that view
+    VkFormat decode{};    // compressed format whose decode rules fill the plane
     std::uint32_t texel_bytes{};
+    // ETC2 can share one mutable image between the two formats of its
+    // compatibility class. Other planes each serve just one format.
+    VkFormat alternate_guest{}, alternate_format{};
+    bool shared() const { return alternate_guest != VK_FORMAT_UNDEFINED; }
   };
-  std::vector<Plane> planes;
-  explicit operator bool() const { return !planes.empty(); }
+
+  // The supported compatibility classes contain at most two guest formats.
+  static constexpr std::size_t max_planes = 2;
+  TextureStorage() = default;
+  explicit TextureStorage(Plane first) : backing{first}, count(1) {}
+  TextureStorage(Plane first, Plane second) : backing{first, second}, count(2) {}
+  std::span<Plane> planes() { return std::span(backing).first(count); }
+  std::span<const Plane> planes() const { return std::span(backing).first(count); }
+  explicit operator bool() const { return count != 0; }
+
+ private:
+  std::array<Plane, max_planes> backing{};
+  std::size_t count{};
 };
 // Empty when the format is not decoded, or a view format is outside the class.
 // compressed: 8-bit planes (ASTC LDR, ETC2) are re-encoded as BC7, a quarter

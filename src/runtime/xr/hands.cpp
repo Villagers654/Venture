@@ -39,6 +39,20 @@ HandModel make_model(bool left) {
     m.joints[j].orientation = {0, std::sin(thumb / 2), 0, std::cos(thumb / 2)};
   // Six-sided bone segments with simple rigid skin weights. This intentionally
   // modest asset supplies consistent bind geometry for compatibility APIs.
+  constexpr int sides = 6;
+  std::array<XrVector3f, sides> normals{};
+  for (int k = 0; k < sides; ++k) {
+    const float angle = float(k) * std::numbers::pi_v<float> / 3;
+    normals[k] = {std::cos(angle), std::sin(angle), 0};
+  }
+  const auto bones = m.joints.size() - 1;  // Every joint except the wrist has a parent.
+  const auto vertices = bones * 2 * sides;
+  m.positions.reserve(vertices);
+  m.normals.reserve(vertices);
+  m.uv.reserve(vertices);
+  m.blends.reserve(vertices);
+  m.weights.reserve(vertices);
+  m.indices.reserve(bones * sides * 6);
   for (int joint = 0; joint < 26; ++joint) {
     auto parent = m.parents[joint];
     if (parent == XR_HAND_JOINT_MAX_ENUM_EXT)
@@ -46,25 +60,24 @@ HandModel make_model(bool left) {
     auto a = m.joints[parent].position, b = m.joints[joint].position;
     const auto base = static_cast<std::int16_t>(m.positions.size());
     for (int end = 0; end < 2; ++end)
-      for (int k = 0; k < 6; ++k) {
-        float angle = float(k) * std::numbers::pi_v<float> / 3;
+      for (int k = 0; k < sides; ++k) {
         auto p = end ? b : a;
         float radius = m.radii[joint];
-        XrVector3f normal{std::cos(angle), std::sin(angle), 0};
+        const auto normal = normals[k];
         p.x += normal.x * radius;
         p.y += normal.y * radius;
         m.positions.push_back(p);
         m.normals.push_back(normal);
-        m.uv.push_back({float(k) / 6, float(end)});
+        m.uv.push_back({float(k) / sides, float(end)});
         // Every slot names a real joint, as Quest's meshes do; the unused ones
         // weigh 0. Meta Spatial SDK looks all four up (a -1 read out of bounds).
         const auto bone = static_cast<std::int16_t>(parent);
         m.blends.push_back({bone, bone, bone, bone});
         m.weights.push_back({1, 0, 0, 0});
       }
-    for (int k = 0; k < 6; ++k) {
-      std::int16_t a0 = base + k, b0 = base + (k + 1) % 6, c0 = base + 6 + k,
-                   d0 = base + 6 + (k + 1) % 6;
+    for (int k = 0; k < sides; ++k) {
+      std::int16_t a0 = base + k, b0 = base + (k + 1) % sides, c0 = base + sides + k,
+                   d0 = base + sides + (k + 1) % sides;
       for (auto index : {a0, b0, c0, b0, d0, c0})
         m.indices.push_back(index);
     }
@@ -94,23 +107,32 @@ void controller_hand_joints(bool left, const XrSpaceLocation &grip, float trigge
   const auto pinch = pressure(trigger), curl = pressure(squeeze);
   // Joint orientations point down their bone along -Z. Keep the original
   // lengths while bending the three phalanges from the knuckle to the tip.
-  for (int finger = 0; finger < 5; ++finger) {
-    const int start = finger == 0 ? 2 : 7 + 5 * (finger - 1);
-    for (int k = 0; k < 3; ++k) {
-      constexpr float index[]{0.35f, 0.94f, 1.44f};
-      constexpr float grasp[]{0.85f, 1.78f, 2.55f};
-      constexpr float oppose[]{0.38f, 0.056f, -0.43f};
-      const int j = start + k;
-      const float bend = -(finger == 0 ? pinch * 0.66f : finger == 1 ? pinch * index[k] : curl * grasp[k]);
-      float spread = 0;
-      if (finger == 0)
-        spread = (left ? -1.f : 1.f) * std::lerp(std::atan2(0.012f, 0.025f), oppose[k], pinch);
-      const XrQuaternionf pitch{std::sin(bend / 2), 0, 0, std::cos(bend / 2)};
-      const XrQuaternionf yaw{0, std::sin(spread / 2), 0, std::cos(spread / 2)};
-      joints[j].orientation = multiply(yaw, pitch);
-      const float distance = finger == 0 ? std::hypot(0.012f, 0.025f) : 0.025f;
-      joints[j + 1] = compose(joints[j], {{0, 0, 0, 1}, {0, 0, -distance}});
-    }
+  const auto pitch = [](float bend) {
+    return XrQuaternionf{std::sin(bend / 2), 0, 0, std::cos(bend / 2)};
+  };
+  const auto segment = [&](int j, XrQuaternionf q, XrVector3f offset) {
+    joints[j].orientation = q;
+    const auto p = joints[j].position;
+    joints[j + 1] = {q, {p.x + offset.x, p.y + offset.y, p.z + offset.z}};
+  };
+  const auto thumb = pitch(-pinch * 0.66f);
+  for (int k = 0; k < 3; ++k) {
+    constexpr float index[]{0.35f, 0.94f, 1.44f};
+    constexpr float grasp[]{0.85f, 1.78f, 2.55f};
+    constexpr float oppose[]{0.38f, 0.056f, -0.43f};
+    const float spread = (left ? -1.f : 1.f) * std::lerp(std::atan2(0.012f, 0.025f), oppose[k], pinch);
+    const XrQuaternionf yaw{0, std::sin(spread / 2), 0, std::cos(spread / 2)};
+    const auto opposed = multiply(yaw, thumb);
+    segment(XR_HAND_JOINT_THUMB_METACARPAL_EXT + k, opposed,
+            rotate(opposed, {0, 0, -std::hypot(0.012f, 0.025f)}));
+    const auto pointing = pitch(-pinch * index[k]);
+    segment(XR_HAND_JOINT_INDEX_PROXIMAL_EXT + k, pointing, rotate(pointing, {0, 0, -0.025f}));
+    // The middle, ring and little fingers have the same bend and bone lengths.
+    const auto curled = pitch(-curl * grasp[k]);
+    const auto offset = rotate(curled, {0, 0, -0.025f});
+    for (int start : {XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT, XR_HAND_JOINT_RING_PROXIMAL_EXT,
+                      XR_HAND_JOINT_LITTLE_PROXIMAL_EXT})
+      segment(start + k, curled, offset);
   }
   const auto wrist = compose(grip.pose, {{0, 0, 0, 1}, {0, 0, 0.04f}});
   for (std::size_t j = 0; j < joints.size(); ++j)
@@ -122,14 +144,18 @@ void hand_aim(const XrHandJointLocationsEXT &joints, std::array<bool, 4> &pinchi
   auto next = aim.next;
   aim = {XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
   aim.next = next;
-  aim.status = XR_HAND_TRACKING_AIM_COMPUTED_BIT_FB;
-  if (!valid_joint(joints, 1) || !valid_joint(joints, 5) || !valid_joint(joints, 10)) {
+  aim.aimPose.orientation.w = 1;
+  if (joints.isActive) aim.status = XR_HAND_TRACKING_AIM_COMPUTED_BIT_FB;
+  // The index knuckle supplies the pointer origin even when its tip is valid.
+  if (!valid_joint(joints, XR_HAND_JOINT_WRIST_EXT) || !valid_joint(joints, XR_HAND_JOINT_THUMB_TIP_EXT) ||
+      !valid_joint(joints, XR_HAND_JOINT_INDEX_TIP_EXT) ||
+      !(joints.jointLocations[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
     pinching.fill(false);
     return;
   }
   aim.status |= XR_HAND_TRACKING_AIM_VALID_BIT_FB;
-  aim.aimPose = joints.jointLocations[1].pose;
-  aim.aimPose.position = joints.jointLocations[7].pose.position;
+  aim.aimPose = {joints.jointLocations[XR_HAND_JOINT_WRIST_EXT].pose.orientation,
+                 joints.jointLocations[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].pose.position};
   const int tips[]{10, 15, 20, 25};
   float strengths[4]{};
   for (int finger = 0; finger < 4; ++finger) {
@@ -152,17 +178,27 @@ void hand_aim(const XrHandJointLocationsEXT &joints, std::array<bool, 4> &pinchi
   aim.pinchStrengthLittle = strengths[3];
 }
 void hand_capsules(const XrHandJointLocationsEXT &joints, XrHandTrackingCapsulesStateFB &out) {
-  const int starts[19]{1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23};
-  for (int n = 0; n < 19; ++n) {
-    int a = starts[n], b = a == 1 ? 0 : a + 1;
+  constexpr int starts[]{1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23};
+  static_assert(std::size(starts) == XR_HAND_TRACKING_CAPSULE_COUNT_FB);
+  const auto *locations = joints.jointLocations;
+  if (!joints.isActive || !locations || joints.jointCount != XR_HAND_JOINT_COUNT_EXT) {
+    for (std::size_t n = 0; n < std::size(starts); ++n)
+      out.capsules[n] = {{}, 0, static_cast<XrHandJointEXT>(starts[n])};
+    return;
+  }
+  constexpr auto valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+  for (std::size_t n = 0; n < std::size(starts); ++n) {
+    const int a = starts[n], b = a == 1 ? 0 : a + 1;
     auto &c = out.capsules[n];
-    c = {};
     c.joint = static_cast<XrHandJointEXT>(a);
-    if (!valid_joint(joints, a) || !valid_joint(joints, b))
-      continue;
-    c.points[0] = joints.jointLocations[a].pose.position;
-    c.points[1] = joints.jointLocations[b].pose.position;
-    c.radius = joints.jointLocations[a].radius;
+    if ((locations[a].locationFlags & locations[b].locationFlags & valid) == valid) {
+      c.points[0] = locations[a].pose.position;
+      c.points[1] = locations[b].pose.position;
+      c.radius = locations[a].radius;
+    } else {
+      c.points[0] = c.points[1] = {};
+      c.radius = 0;
+    }
   }
 }
 XrResult hand_scale(bool left, XrHandJointLocationsEXT &joints, XrHandJointVelocitiesEXT *velocities,

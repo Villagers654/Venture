@@ -1,4 +1,5 @@
 #include "launcher/debug_report.h"
+#include "launcher/report_upload.h"
 #include "launcher/diagnosis.h"
 #include "launcher/updater.h"
 #include "common/environment.h"
@@ -50,7 +51,6 @@ namespace {
 constexpr size_t kRuntimeLog = 448 << 10, kSideLog = 128 << 10, kLauncherLog = 128 << 10;
 constexpr size_t kReportBudget = 900'000, kPasteLimit = 1'000'000;
 constexpr size_t kKeptReports = 10;
-constexpr const char *kPasteDays = "90";
 
 std::string read_file(const fs::path &file, size_t limit = 64 << 10) {
   std::ifstream in(file, std::ios::binary);
@@ -1267,8 +1267,8 @@ std::string evidence_section(std::string &out, const Window &window, [[maybe_unu
              return (n.ends_with(".txt") || n.ends_with(".log")) && std::regex_search(n, steam_log);
            }))
         add("SteamVR", file, log_errors(file, 5, false));
-    // Which app SteamVR took the game for, and its bindings: a game named like a Steam app
-    // can get that app's bindings (H3VR2's SteamVR bindings were the PC game's legacy ones).
+    // Compare SteamVR's generated app key and action manifest with the binding editor's
+    // requests. H3VR2 showed legacy bindings with an unescaped '&' in the requested key.
     static const std::regex app_line(R"((app.?key|SetApplicationPid|action manifest|bindings? (for|from|loaded))|interaction profile)",
                                      std::regex::icase);
     for (const auto &dir : dirs)
@@ -1851,12 +1851,9 @@ std::string upload_debug_report(const fs::path &file, std::stop_token stop) {
   std::string text = read_file(file, kPasteLimit + 1);
   if (text.empty()) throw std::runtime_error("The report is empty.");
   if (text.size() > kPasteLimit) throw std::runtime_error("The report is too large to upload.");
-  auto r = http::post("https://dpaste.com/api/v2/",
-                      {{"content", text}, {"title", paths::utf8(file.filename())}, {"expiry_days", kPasteDays}},
-                      stop);
-  std::string url = r.body.substr(0, r.body.find_first_of("\r\n"));
-  if (r.status != 201 || !url.starts_with("https://dpaste.com/"))
-    throw std::runtime_error(std::format("The upload service answered {}.", r.status));
-  return url;
+  auto form = report_upload::encode(std::move(text));
+  auto r = http::post_body("https://dpaste.com/api/v2/", std::move(form.body), stop,
+                           {{"Content-Type", form.content_type}, {"Accept", "text/plain"}});
+  return report_upload::result(r.status, r.body);
 }
 } // namespace venture::launcher

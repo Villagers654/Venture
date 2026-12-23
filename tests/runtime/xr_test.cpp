@@ -99,6 +99,16 @@ struct XrForwardingFixture {
     *out = {4321, 0}; return XR_SUCCESS;
   }
   static XrResult XRAPI_CALL sync(XrSession, const XrActionsSyncInfo*) { return XR_SUCCESS; }
+  static XrResult XRAPI_CALL lost_joints(XrHandTrackerEXT, const XrHandJointsLocateInfoEXT*,
+                                         XrHandJointLocationsEXT* out) {
+    auto* source = static_cast<XrHandTrackingDataSourceStateEXT*>(out->next);
+    if (!source || source->type != XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT)
+      return XR_ERROR_VALIDATION_FAILURE;
+    source->isActive = XR_TRUE;
+    source->dataSource = XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT;
+    out->isActive = XR_FALSE;
+    return XR_SUCCESS;
+  }
   static XrResult XRAPI_CALL resolve(XrInstance, const char* name, PFN_xrVoidFunction* out) {
     *out = nullptr;
     if (std::strcmp(name, "xrGetReferenceSpaceBoundsRect") == 0) {
@@ -109,6 +119,8 @@ struct XrForwardingFixture {
     } else if (std::strcmp(name, "xrSyncActions") == 0) {
       ++active->sync_resolves;
       *out = reinterpret_cast<PFN_xrVoidFunction>(sync);
+    } else if (std::strcmp(name, "xrLocateHandJointsEXT") == 0) {
+      *out = reinterpret_cast<PFN_xrVoidFunction>(lost_joints);
     } else { ++active->missing_resolves; return XR_ERROR_FUNCTION_UNSUPPORTED; }
     return XR_SUCCESS;
   }
@@ -481,6 +493,22 @@ TEST_CASE("A remembered host period stands in until the host reports one") {
   CHECK_FALSE(timing.remember(6'944'444));
 }
 
+TEST_CASE("XR invalid predicted periods leave the host rate and cap unchanged") {
+  venture::xr::Session session;
+  session.cap.period_ns = 22'222'222;
+  for (XrDuration period : {XrDuration(-1), XrDuration(0), XrDuration(1), XrDuration(999'999),
+                            XrDuration(1'000'000'001), std::numeric_limits<XrDuration>::max()}) {
+    XrFrameState frame{XR_TYPE_FRAME_STATE, nullptr, 1, period, XR_TRUE};
+    session.observe_capped_frame(frame);
+    CHECK_FALSE(session.host_rate_recorded);
+    CHECK(session.cap.host_period_ns == 0);
+    CHECK(session.cap.target_ns == 0);
+    CHECK(frame.predictedDisplayPeriod == period);
+  }
+  CHECK(venture::xr::DisplayTiming::valid_period(1'000'000));
+  CHECK(venture::xr::DisplayTiming::valid_period(1'000'000'000));
+}
+
 TEST_CASE("Host mode events update shared Android timing before guest filtering") {
   venture::xr::Session session;
   session.display_timing.reset();
@@ -539,6 +567,104 @@ TEST_CASE("PCM haptics retain signed carrier energy and report consumed input sa
   REQUIRE(pulses.size() == 1);
   CHECK(consumed == 4);
   CHECK(pulses[0].amplitude == 1);
+}
+
+TEST_CASE("PCM haptics preserve clipping, fractional boundaries and short final windows") {
+  std::array<float, 7> input{-1.5f, 0, -0.25f, 0.5f, -0.5f, 0, -1};
+  std::uint32_t consumed = 99;
+  // A rate at or below the envelope rate gives one pulse per accepted sample.
+  auto pulses = venture::xr::pcm_envelope(input, 125, 3, consumed);
+  REQUIRE(pulses.size() == 3);
+  CHECK(consumed == 3);
+  CHECK(pulses[0].amplitude == 1);
+  CHECK(pulses[1].amplitude == 0);
+  CHECK(pulses[2].amplitude == 0.25f);
+  for (const auto &pulse : pulses) CHECK(pulse.duration == 8'000'000);
+
+  // 1.5 samples per window: the ends round up to 2, 3, 5, 6 and finally 7.
+  pulses = venture::xr::pcm_envelope(input, 375, 5, consumed);
+  REQUIRE(pulses.size() == 5);
+  CHECK(consumed == input.size());
+  CHECK(pulses[0].amplitude == doctest::Approx(std::sqrt(0.5)));
+  CHECK(pulses[1].amplitude == 0.25f);
+  CHECK(pulses[2].amplitude == 0.5f);
+  CHECK(pulses[3].amplitude == 0);
+  CHECK(pulses[4].amplitude == 1);
+  CHECK(pulses[0].duration == 5'333'333);
+  CHECK(pulses[1].duration == 2'666'667);
+  CHECK(pulses[4].duration == 2'666'667);
+
+  // A pair, then two singles. Stop at the queue limit before the next pair.
+  pulses = venture::xr::pcm_envelope(input, 320, 3, consumed);
+  REQUIRE(pulses.size() == 3);
+  CHECK(consumed == 4);
+  CHECK(pulses[0].amplitude == doctest::Approx(std::sqrt(0.5)));
+  CHECK(pulses[0].duration == 6'250'000);
+  CHECK(pulses[1].amplitude == 0.25f);
+  CHECK(pulses[2].amplitude == 0.5f);
+  CHECK(pulses[2].duration == 3'125'000);
+
+  pulses = venture::xr::pcm_envelope(input, 500, 4, consumed);
+  REQUIRE(pulses.size() == 4);
+  CHECK(consumed == input.size());
+  CHECK(pulses[0].amplitude == doctest::Approx(std::sqrt(0.5)));
+  CHECK(pulses[0].duration == 4'000'000);
+  CHECK(pulses[3].amplitude == 1);
+  CHECK(pulses[3].duration == 2'000'000);
+
+  pulses = venture::xr::pcm_envelope(input, 750, 1, consumed);
+  REQUIRE(pulses.size() == 1);
+  CHECK(consumed == 3);
+  CHECK(pulses[0].amplitude == doctest::Approx(std::sqrt(1.0625 / 3)));
+  CHECK(pulses[0].duration == 4'000'000);
+
+  pulses = venture::xr::pcm_envelope(input, 1000, 2, consumed);
+  REQUIRE(pulses.size() == 2);
+  CHECK(consumed == input.size());
+  CHECK(pulses[0].duration == 4'000'000);
+  CHECK(pulses[1].duration == 3'000'000);
+  CHECK(pulses[1].amplitude == doctest::Approx(std::sqrt(1.25 / 3)));
+
+  pulses = venture::xr::pcm_envelope(input, 1500, 2, consumed);
+  REQUIRE(pulses.size() == 2);
+  CHECK(consumed == input.size());
+  CHECK(pulses[0].amplitude == doctest::Approx(std::sqrt(1.5625 / 6)));
+  CHECK(pulses[0].duration == 4'000'000);
+  CHECK(pulses[1].amplitude == 1);
+  CHECK(pulses[1].duration == 666'667);
+
+  std::array<float, 9> fast{-2, 1, 0, 0, 0, 0, 0, 0, -0.25f};
+  pulses = venture::xr::pcm_envelope(fast, 2000, 2, consumed);
+  REQUIRE(pulses.size() == 2);
+  CHECK(consumed == fast.size());
+  CHECK(pulses[0].amplitude == 0.5f);
+  CHECK(pulses[0].duration == 4'000'000);
+  CHECK(pulses[1].amplitude == 0.25f);
+  CHECK(pulses[1].duration == 500'000);
+}
+
+TEST_CASE("PCM haptics keep each four-millisecond window independent") {
+  // Start one float into the buffer and end with an incomplete window.
+  alignas(16) std::array<float, 74> samples{};
+  for (std::size_t i = 0; i < samples.size(); ++i)
+    samples[i] = float(int(i * 17 % 43) - 21) / 13;
+  const auto input = std::span(samples).subspan(1);
+  for (std::size_t width : {2u, 4u, 8u}) {
+    for (std::size_t limit : {3u, 4u, 5u, 40u}) {
+      std::uint32_t consumed = 0;
+      auto pulses = venture::xr::pcm_envelope(input, float(width) * 250, limit, consumed);
+      const auto accepted = std::min(input.size(), limit * width);
+      CHECK(consumed == accepted);
+      REQUIRE(pulses.size() == (accepted + width - 1) / width);
+      for (std::size_t i = 0; i < pulses.size(); ++i) {
+        auto window = input.subspan(i * width, std::min(width, accepted - i * width));
+        double energy = 0;
+        for (double sample : window) energy += std::min(1.0, sample * sample);
+        CHECK(pulses[i].amplitude == float(std::sqrt(energy / window.size())));
+        CHECK(pulses[i].duration == XrDuration(window.size()) * 4'000'000 / XrDuration(width));
+      }
+    }
+  }
 }
 
 TEST_CASE("Registry controller mappings preserve haptic outputs on either hand") {
@@ -757,6 +883,16 @@ TEST_CASE("XR PCM and envelope haptics bind both hands, append, replace and stop
   CHECK(consumed == 0);
   pcm.append = XR_FALSE;
   CHECK(xg::xrStopHapticFeedback(session, &request) == XR_SUCCESS);
+  // Nonfinite PCM must be rejected in complete batches and in the final partial batch.
+  for (auto i : {0, 31, 32, 1983, 1984, 1999}) {
+    CAPTURE(i);
+    long_clip[i] = i % 2 ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN();
+    consumed = 99;
+    CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&pcm)) ==
+          XR_ERROR_VALIDATION_FAILURE);
+    CHECK(consumed == 0);
+    long_clip[i] = 0.5f;
+  }
   pcm.sampleRate = 0;
   consumed = 99;
   CHECK(xg::xrApplyHapticFeedback(session, &request, reinterpret_cast<XrHapticBaseHeader *>(&pcm)) == XR_ERROR_VALIDATION_FAILURE);
@@ -1227,6 +1363,56 @@ TEST_CASE("XR emulated haptics follow the stream's shape at most 50 host pulses 
     }
     at += pulse.span;
   }
+}
+
+TEST_CASE("VrApi haptic buffers advance past every sample covered by a host pulse") {
+  using venture::xr::HapticSample;
+  using venture::xr::next_host_pulse;
+  // A hit, a rest and a changing tail. Time spent silent still advances the
+  // stream even when the motor stops before the end of the pulse window.
+  std::vector<HapticSample> clip;
+  for (float amplitude : {1.f, 0.f, 0.f, 0.f, 0.f, 0.f, .2f, .3f, .6f, .8f, 1.f, 0.f})
+    clip.push_back({amplitude, 4'000'000});
+  for (std::size_t skipped = 0; skipped <= clip.size(); ++skipped) {
+    auto remaining = std::span<const HapticSample>(clip).subspan(skipped);
+    std::deque<HapticSample> reference(remaining.begin(), remaining.end());
+    while (!reference.empty()) {
+      const auto expected = next_host_pulse(reference);
+      const auto actual = next_host_pulse(remaining);
+      CHECK(actual.amplitude == expected.amplitude);
+      CHECK(actual.duration == expected.duration);
+      CHECK(actual.span == expected.span);
+      REQUIRE(remaining.size() == reference.size());
+    }
+    CHECK(next_host_pulse(remaining).span == 0);
+  }
+}
+
+TEST_CASE("XR PCM follows controller changes without a new guest sample rate query") {
+  HapticSession s("0");
+  const std::array<float, 4> samples{0.5f, -0.5f, 0.5f, -0.5f};
+  const auto play = [&](bool native) {
+    ventureMockXrClearHapticLog();
+    const auto before = ventureMockXrStats().haptic_pulses;
+    std::uint32_t consumed = 0;
+    REQUIRE(s.pcm(0, samples, 2000, false, consumed) == XR_SUCCESS);
+    CHECK(consumed == samples.size());
+    REQUIRE(ventureMockXrAwaitHaptics(before + 1, 2000));
+    REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
+    const auto log = HapticSession::log();
+    REQUIRE(log.size() == 1);
+    CHECK(log.front().pcm_samples == (native ? samples.size() : 0));
+  };
+  play(false);
+  // A replacement controller can use the same binding and profile name.
+  HapticSession::Env::set("2000");
+  ventureMockXrSetProfile(nullptr);
+  s.poll();
+  play(true);
+  HapticSession::Env::set("0");
+  ventureMockXrSetProfile(nullptr);
+  s.poll();
+  play(false);
 }
 
 // On a host with XR_FB_haptic_pcm the samples go to the host as the game sent them, in order,
@@ -1834,6 +2020,8 @@ TEST_CASE("XR hand tracking data source is reported as a Quest reports it on a h
   CHECK(source_of({XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT}, XR_SUCCESS).dataSource ==
         XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT);
   source_of({}, XR_ERROR_VALIDATION_FAILURE);
+  source_of({XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT, XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT},
+            XR_ERROR_VALIDATION_FAILURE);
   source_of({XrHandTrackingDataSourceEXT(7)}, XR_ERROR_VALIDATION_FAILURE);
   CHECK(xg::xrDestroySession(session) == XR_SUCCESS);
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
@@ -1852,8 +2040,11 @@ TEST_CASE("XR hand trackers requesting controller data stay active while holding
   venture::xr::install_xr_images(&interop);
   XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
   create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-  create.enabledExtensionNames = kCivExtensions;
-  create.enabledExtensionCount = 9;
+  std::vector<const char*> extensions(kCivExtensions, kCivExtensions + 9);
+  extensions.push_back("XR_FB_hand_tracking_aim");
+  extensions.push_back("XR_FB_hand_tracking_capsules");
+  create.enabledExtensionNames = extensions.data();
+  create.enabledExtensionCount = std::uint32_t(extensions.size());
   XrInstance instance{};
   REQUIRE(xg::xrCreateInstance(&create, &instance) == XR_SUCCESS);
   xg::GlesBinding binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr, 1, 2, 3};
@@ -1909,11 +2100,40 @@ TEST_CASE("XR hand trackers requesting controller data stay active while holding
     XrHandTrackerEXT tracker{};
     REQUIRE(xg::xrCreateHandTrackerEXT(session, &hi, &tracker) == XR_SUCCESS);
     XrHandJointLocationEXT joints[26]{};
-    XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE, 26, joints};
+    XrHandTrackingCapsulesStateFB capsules{XR_TYPE_HAND_TRACKING_CAPSULES_STATE_FB};
+    XrHandTrackingAimStateFB aim{XR_TYPE_HAND_TRACKING_AIM_STATE_FB, &capsules};
+    // Reuse buffers with a pinch and collision geometry left over from a tracked frame.
+    joints[0] = {XR_SPACE_LOCATION_POSITION_VALID_BIT, {{0, 0, 0, 1}, {1, 2, 3}}, 0.01f};
+    capsules.capsules[0].radius = 0.1f;
+    aim.pinchStrengthIndex = 1;
+    aim.status = XR_HAND_TRACKING_AIM_VALID_BIT_FB | XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB;
+    XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, &aim, XR_FALSE, 26, joints};
     XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT, nullptr, local, 1'000'000};
     REQUIRE(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
+    if (!locations.isActive) {
+      CHECK(joints[0].locationFlags == 0);
+      CHECK(joints[0].pose.position.z == 0);
+      CHECK(joints[0].pose.orientation.w == 1);
+      CHECK(aim.status == 0);
+      CHECK(aim.pinchStrengthIndex == 0);
+      CHECK(aim.next == &capsules);
+      CHECK(capsules.capsules[0].radius == 0);
+    }
+    const bool tracked = locations.isActive == XR_TRUE;
+    if (sources.size() == 2) {
+      // The device can remain active while tracking temporarily loses the hand.
+      XrForwardingFixture forwarding;
+      XrHandTrackingDataSourceStateEXT device{XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT, &aim};
+      locations.next = &device;
+      REQUIRE(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
+      CHECK_FALSE(locations.isActive);
+      CHECK(joints[0].locationFlags == 0);
+      CHECK(device.isActive);
+      CHECK(device.dataSource == XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT);
+      CHECK(device.next == &aim);
+    }
     CHECK(xg::xrDestroyHandTrackerEXT(tracker) == XR_SUCCESS);
-    return locations.isActive == XR_TRUE;
+    return tracked;
   };
   // While a Touch controller is active, only trackers that opted into controller-held
   // hand data may query host joints; default/unobstructed trackers stay inactive.
@@ -2055,6 +2275,22 @@ TEST_CASE("XR layer sizing uses runtime pixels, honors allocation limits and rej
   venture::xr::install_xr_images(nullptr);
 }
 
+// A mock runtime setting (VENTURE_MOCK_*) that is on for a scope.
+struct MockSetting {
+  explicit MockSetting(const char* name) : name(name) { set("1"); }
+  ~MockSetting() { set(""); }
+  void set(const char* value) const {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    if (*value) setenv(name, value, 1); else unsetenv(name);
+#endif
+    venture::environment::refresh();
+    ventureMockXrRefreshEnvironment();
+  }
+  const char* name;
+};
+
 TEST_CASE("XR legacy OVRPlugin reference spaces preserve floor tracking") {
   venture::test::XrImageFixture interop;
   venture::xr::install_xr_images(&interop);
@@ -2139,6 +2375,26 @@ TEST_CASE("XR legacy OVRPlugin reference spaces preserve floor tracking") {
   CHECK(offset.pose.position.y == doctest::Approx(0).epsilon(.00001));
   CHECK(offset.pose.position.z == doctest::Approx(0).epsilon(.00001));
   CHECK(offset.pose.orientation.w == doctest::Approx(1));
+  {
+    // The extension was negotiated, but this session refuses the floor.
+    MockSetting refused("VENTURE_MOCK_REFUSE_LOCAL_FLOOR");
+    for (auto type : {XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR, static_cast<XrReferenceSpaceType>(1000043001)}) {
+      info.referenceSpaceType = type;
+      info.poseInReferenceSpace = {{0, .38268343f, 0, .92387953f}, {.3f, .4f, -.5f}};
+      XrSpace adjusted{};
+      REQUIRE(xg::xrCreateReferenceSpace(session, &info, &adjusted) == XR_SUCCESS);
+      CHECK(info.referenceSpaceType == type);
+      REQUIRE(::xrLocateSpace(adjusted, floor, time, &offset) == XR_SUCCESS);
+      CHECK(offset.pose.position.x == doctest::Approx(.3f));
+      CHECK(offset.pose.position.y == doctest::Approx(.4f));
+      CHECK(offset.pose.position.z == doctest::Approx(-.5f));
+      CHECK(offset.pose.orientation.y == doctest::Approx(.38268343f));
+      REQUIRE(xg::xrDestroySpace(adjusted) == XR_SUCCESS);
+    }
+    refused.set("runtime");
+    info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR;
+    CHECK(xg::xrCreateReferenceSpace(session, &info, &unsupported) == XR_ERROR_RUNTIME_FAILURE);
+  }
   REQUIRE(::xrDestroySpace(floor) == XR_SUCCESS);
   REQUIRE(xg::xrDestroySpace(emulated) == XR_SUCCESS);
   REQUIRE(xg::xrDestroySpace(view) == XR_SUCCESS);
@@ -3100,21 +3356,6 @@ TEST_CASE("XR gives games upright LOCAL and LOCAL_FLOOR spaces when the host's a
   venture::xr::install_xr_images(nullptr);
 }
 
-// A mock runtime setting (VENTURE_MOCK_*) that is on for a scope.
-struct MockSetting {
-  explicit MockSetting(const char* name) : name(name) { set("1"); }
-  ~MockSetting() { set(""); }
-  void set(const char* value) const {
-#ifdef _WIN32
-    _putenv_s(name, value);
-#else
-    if (*value) setenv(name, value, 1); else unsetenv(name);
-#endif
-    venture::environment::refresh();
-    ventureMockXrRefreshEnvironment();
-  }
-  const char* name;
-};
 TEST_CASE("XR keeps LOCAL and LOCAL_FLOOR upright when a host with LOCAL on the floor turns them over later") {
   // SteamVR started by the game itself: LOCAL and LOCAL_FLOOR were upright at the
   // STAGE origin when the game made its spaces, and upside down seconds later.
@@ -3213,6 +3454,13 @@ TEST_CASE("XR corrects LOCAL on a host with LOCAL on the floor when LOCAL_FLOOR 
   }
   // Tracking is back. The early space is the host's, upright on the floor.
   CHECK(std::abs(head_in(early_floor).pose.position.y - 1.6f) < 1e-3f);
+  {
+    // Exhausting the host's space limit once cannot permanently disable
+    // measurement for the whole session.
+    MockSetting busy("VENTURE_MOCK_STAGE_BUSY");
+    const auto provisional = space(XR_REFERENCE_SPACE_TYPE_LOCAL);
+    CHECK(std::abs(head_in(provisional).pose.position.y - 1.6f) < 1e-3f);
+  }
   const auto local = space(XR_REFERENCE_SPACE_TYPE_LOCAL), floor = space(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
   // LOCAL starts at the head, not 1.6 m below it on the host's floor-level origin.
   CHECK(std::abs(head_in(local).pose.position.y) < 1e-3f);
@@ -3848,6 +4096,32 @@ TEST_CASE("OpenXR reports the launch-selected Horizon compatibility identity") {
   CHECK(xg::xrDestroyInstance(instance) == XR_SUCCESS);
 }
 
+TEST_CASE("XR hand aim drops stale pinches when the pointer origin becomes invalid") {
+  XrHandJointLocationEXT data[XR_HAND_JOINT_COUNT_EXT]{};
+  for (auto &joint : data) {
+    joint.locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    joint.pose = {{0, 0, 0, 1}, {1, 2, 3}};
+    joint.radius = 0.01f;
+  }
+  XrHandJointLocationsEXT hand{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_TRUE, XR_HAND_JOINT_COUNT_EXT, data};
+  XrHandTrackingAimStateFB aim{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
+  std::array<bool, 4> pinching{};
+  venture::xr::hand_aim(hand, pinching, aim);
+  REQUIRE((aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) != 0);
+  REQUIRE(pinching[0]);
+  data[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].locationFlags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+  venture::xr::hand_aim(hand, pinching, aim);
+  CHECK((aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) == 0);
+  CHECK(aim.aimPose.position.x == 0);
+  CHECK(aim.aimPose.orientation.w == 1);
+  CHECK(aim.pinchStrengthIndex == 0);
+  CHECK_FALSE(pinching[0]);
+  data[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT;
+  venture::xr::hand_aim(hand, pinching, aim);
+  CHECK((aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) != 0);
+  CHECK(aim.aimPose.position.x == 1);
+}
+
 TEST_CASE("XR fallback hand model points every joint's -Z along its bone") {
   // XR_EXT_hand_tracking: a joint's -Z runs along its bone toward the tip. Runtimes follow it, so
   // a model joint off its bone turns that bone when their rotations drive the bind skeleton.
@@ -3925,6 +4199,46 @@ TEST_CASE("XR generated metadata retains A64 member layouts") {
   CHECK(venture::xr::touch_bindings("/user/hand/right/input/system/click",
                                     "/interaction_profiles/valve/index_controller").empty());
 }
+TEST_CASE("XR chain limits count ignored nodes and reject repeated addresses and types") {
+  std::array<XrBaseInStructure, 65> ignored{};
+  for (std::size_t i = 0; i < ignored.size(); ++i)
+    ignored[i] = {static_cast<XrStructureType>(0x7ffffff0),
+                  i + 1 < ignored.size() ? &ignored[i + 1] : nullptr};
+  XrFrameWaitInfo root{XR_TYPE_FRAME_WAIT_INFO, ignored.data()};
+  ox::InputChain copy;
+  // Validation starts at next, whereas copying includes the root.
+  ignored[62].next = nullptr;
+  REQUIRE(copy.copy(&root) == XR_SUCCESS);
+  REQUIRE(copy.head() != nullptr);
+  CHECK(static_cast<const XrFrameWaitInfo*>(copy.head())->next == nullptr);
+  ignored[62].next = &ignored[63];
+  ignored[63].next = nullptr;
+  CHECK(ox::validate_struct(&root, root.type) == XR_SUCCESS);
+  CHECK(copy.copy(&root) == XR_ERROR_VALIDATION_FAILURE);
+  ignored[63].next = &ignored[64];
+  CHECK(ox::validate_struct(&root, root.type) == XR_ERROR_VALIDATION_FAILURE);
+  ignored[4].next = &ignored[1];
+  CHECK(ox::validate_struct(&root, root.type) == XR_ERROR_VALIDATION_FAILURE);
+  CHECK(copy.copy(&root) == XR_ERROR_VALIDATION_FAILURE);
+
+  XrFrameWaitInfo duplicate{XR_TYPE_FRAME_WAIT_INFO};
+  root.next = &duplicate;
+  CHECK(ox::validate_chain(&root) == XR_ERROR_VALIDATION_FAILURE);
+  CHECK(copy.copy(&root, false) == XR_ERROR_VALIDATION_FAILURE);
+}
+
+TEST_CASE("XR composition headers recognize passthrough flags and exclude projection views") {
+  const auto registry = ox::structure_metadata();
+  const auto color = std::find_if(registry.begin(), registry.end(), [](const auto& item) {
+    return item.type == XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR;
+  });
+  REQUIRE(color != registry.end());
+  CHECK(ox::extends_structure(*color, XR_TYPE_COMPOSITION_LAYER_PROJECTION));
+  CHECK(ox::extends_structure(*color, XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB));
+  CHECK_FALSE(ox::extends_structure(*color, XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW));
+  CHECK_FALSE(ox::extends_structure(*color, XR_TYPE_FRAME_WAIT_INFO));
+}
+
 TEST_CASE("XR input-chain filtering preserves an enabled tail and guest memory") {
   const char* extension = "XR_KHR_composition_layer_color_scale_bias";
   XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
@@ -5442,12 +5756,42 @@ TEST_CASE("XR Android chains, GLES image copies, host-clock conversion and hands
   REQUIRE(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
   CHECK(locations.isActive);
   CHECK((aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) != 0);
+  // The first velocity buffer wins even if a later duplicate is invalid.
+  XrHandJointVelocityEXT handSpeeds[XR_HAND_JOINT_COUNT_EXT]{};
+  XrHandJointVelocitiesEXT ignoredSpeeds{XR_TYPE_HAND_JOINT_VELOCITIES_EXT};
+  XrHandJointVelocitiesEXT firstSpeeds{XR_TYPE_HAND_JOINT_VELOCITIES_EXT, &ignoredSpeeds,
+                                       XR_HAND_JOINT_COUNT_EXT, handSpeeds};
+  capsules.next = &firstSpeeds;
+  CHECK(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
+  CHECK(firstSpeeds.next == &ignoredSpeeds);
+  CHECK(ignoredSpeeds.jointCount == 0);
+  CHECK(ignoredSpeeds.jointVelocities == nullptr);
+  capsules.next = nullptr;
+  std::array<XrBaseOutStructure, 64> ignoredNodes{};
+  for (std::size_t i = 1; i < ignoredNodes.size(); ++i) ignoredNodes[i - 1].next = &ignoredNodes[i];
+  locations.next = ignoredNodes.data();
+  CHECK(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
+  ignoredNodes.back().next = reinterpret_cast<XrBaseOutStructure*>(&aim);
+  CHECK(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_ERROR_VALIDATION_FAILURE);
+  locations.next = &aim;
   // XR_EXT_hand_joints_motion_range is accepted on this host without it; an invalid range is refused.
   XrHandJointsMotionRangeInfoEXT range{XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT, nullptr,
                                        XR_HAND_JOINTS_MOTION_RANGE_CONFORMING_TO_CONTROLLER_EXT};
   li.next = &range;
   CHECK(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
   CHECK(locations.isActive);
+  XrHandJointsMotionRangeInfoEXT duplicateRange{XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT, nullptr,
+                                                XrHandJointsMotionRangeEXT(9)};
+  XrBaseInStructure futureRange{static_cast<XrStructureType>(0x7ffe1234),
+                                reinterpret_cast<const XrBaseInStructure*>(&range)};
+  li.next = &futureRange;
+  range.next = &duplicateRange;
+  CHECK(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_SUCCESS);
+  CHECK(li.next == &futureRange);
+  CHECK(range.next == &duplicateRange);
+  duplicateRange.next = &futureRange;
+  CHECK(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_ERROR_VALIDATION_FAILURE);
+  range.next = nullptr;
   range.handJointsMotionRange = XrHandJointsMotionRangeEXT(9);
   CHECK(xg::xrLocateHandJointsEXT(tracker, &li, &locations) == XR_ERROR_VALIDATION_FAILURE);
   li.next = nullptr;
@@ -5660,7 +6004,10 @@ TEST_CASE("XR sampler states match session bindings with base-only acceptance") 
     REQUIRE(xg::xrWaitSwapchainImage(value, &wait) == XR_SUCCESS);
     REQUIRE(xg::xrReleaseSwapchainImage(value, nullptr) == XR_SUCCESS);
   }
-  REQUIRE(venture::hle::openxr::prepare_swapchains({chain, second}) == XR_SUCCESS);
+  venture::hle::openxr::FrameSwapchains submitted;
+  submitted.insert(chain);
+  submitted.insert(second);
+  REQUIRE(venture::hle::openxr::prepare_swapchains(submitted) == XR_SUCCESS);
   auto header = [](auto& s) { return reinterpret_cast<XrSwapchainStateBaseHeaderFB*>(&s); };
   XrSwapchainStateSamplerVulkanFB vk = venture::xr::default_sampler();
   XrSwapchainStateSamplerOpenGLESFB gl{XR_TYPE_SWAPCHAIN_STATE_SAMPLER_OPENGL_ES_FB};
@@ -6267,6 +6614,23 @@ TEST_CASE("XR startup preserves host render requests and discarded-frame semanti
                       XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 0, nullptr};
     REQUIRE(xg::xrEndFrame(session, &end) == XR_SUCCESS);
   };
+  SUBCASE("one invalid host period cannot become the shortest period for this session") {
+    Timing::set("VENTURE_MOCK_INITIAL_RENDER_PULSE", "");
+    script.display_period = 1;
+    ventureMockXrSetScript(&script);
+    frame(true);
+    const auto& lead = venture::xr::session().lead;
+    CHECK_FALSE(lead.host_valid);
+    CHECK(lead.base_period_ns == 0);
+    script.display_period = 8'333'333;
+    ventureMockXrSetScript(&script);
+    REQUIRE(poll(XR_SESSION_STATE_SYNCHRONIZED));
+    REQUIRE(poll(XR_SESSION_STATE_VISIBLE));
+    REQUIRE(poll(XR_SESSION_STATE_FOCUSED));
+    frame(true);
+    CHECK(lead.host_valid);
+    CHECK(lead.base_period_ns == script.display_period);
+  }
   SUBCASE("delayed event delivery does not suppress the native render request") {
     Timing::set("VENTURE_MOCK_INITIAL_RENDER_PULSE", "");
     frame(true);

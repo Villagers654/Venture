@@ -782,6 +782,21 @@ TEST_CASE("library folders are saved, and the install dialog's ask setting "
   paths::atomic_write(d.root / "settings.json", json.dump());
   CHECK(library::Settings::load(d.root).install_ask);
 }
+TEST_CASE("OpenXR layers require explicit approval and can be disabled again") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  CHECK(settings.approved_openxr_layers.empty());
+  settings.approved_openxr_layers.insert("org.example.layers:7");
+  settings.save(d.root);
+  CHECK(library::Settings::load(d.root).approved_openxr_layers == settings.approved_openxr_layers);
+  settings.approved_openxr_layers.clear();
+  settings.save(d.root);
+  CHECK(library::Settings::load(d.root).approved_openxr_layers.empty());
+  auto json = paths::read_json(d.root / "settings.json");
+  json.erase("approvedOpenXrLayers");
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  CHECK(library::Settings::load(d.root).approved_openxr_layers.empty());
+}
 TEST_CASE("looking up imported games online is on by default, and turning it off is saved") {
   Directory d;
   auto settings = library::Settings::defaults(d.root);

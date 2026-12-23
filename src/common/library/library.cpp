@@ -1025,6 +1025,9 @@ Settings Settings::load(const fs::path &data) {
       if (layer.is_string() && !layer.get<std::string>().empty() &&
           layer.get<std::string>().find_first_of(",;") == std::string::npos)
         s.vulkan_layers.push_back(layer.get<std::string>());
+  if (const auto &layers = field(j, "approvedOpenXrLayers"); layers.is_array())
+    for (const auto &id : layers)
+      if (id.is_string() && !id.get<std::string>().empty()) s.approved_openxr_layers.insert(id.get<std::string>());
   if (const auto &skip = field(j, "steamSkip"); skip.is_array())
     for (const auto &id : skip)
       if (id.is_string())
@@ -1073,6 +1076,7 @@ void Settings::save(const fs::path &data) const {
          {"steamAddNew", steam_add_new},
          {"installAsk", install_ask},
          {"lookupImportsOnline", lookup_imports_online},
+         {"approvedOpenXrLayers", approved_openxr_layers},
          {"steamSkip", steam_skip},
          {"hiddenGames", hidden},
          {"pinnedUpdates", pinned_updates},

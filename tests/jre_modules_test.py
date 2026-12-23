@@ -48,6 +48,9 @@ class JreModulesTest(unittest.TestCase):
         self.assertIn("jdk.crypto.ec", modules())
 
 
+    def test_optional_webkit_modules(self):
+        self.assertFalse({"java.net.http", "jdk.jsobject", "jdk.xml.dom"} - modules())
+
     def test_android_charsets_are_in_the_jre(self):
         # Android encodes and decodes GB2312, GBK, Big5, Shift_JIS, EUC-KR and the other extended
         # charsets; java.base has only the standard ones and jdk.charsets the rest. Skybox VR's

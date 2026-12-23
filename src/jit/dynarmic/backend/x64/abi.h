@@ -176,6 +176,8 @@ struct ABIPrologue {
 #endif
     }
 };
+void ABI_PushRegistersAndAdjustStack(BlockOfCode& code, size_t frame_size, std::bitset<32> regs, ABIPrologue* prologue = nullptr);
+void ABI_PopRegistersAndAdjustStack(BlockOfCode& code, size_t frame_size, std::bitset<32> regs) noexcept;
 void ABI_PushCalleeSaveRegistersAndAdjustStack(BlockOfCode& code, size_t frame_size = 0, ABIPrologue* prologue = nullptr);
 void ABI_PopCalleeSaveRegistersAndAdjustStack(BlockOfCode& code, size_t frame_size = 0);
 void ABI_PushCallerSaveRegistersAndAdjustStack(BlockOfCode& code, size_t frame_size = 0, ABIPrologue* prologue = nullptr);

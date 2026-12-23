@@ -79,6 +79,12 @@ struct Target {
   // into it. submitted: the blit is on the GPU. shown: the window process has
   // it until it says it is done.
   enum class State { free, recording, submitted, shown };
+  // A target is reused only after its submission fence signals. Its local
+  // single-sample resolve image follows that same lifetime.
+  VkImage resolve{};
+  VkDeviceMemory resolve_memory{};
+  VkFormat resolve_format = VK_FORMAT_UNDEFINED;
+  VkExtent2D resolve_size{};
   VkImage image{};
   VkDeviceMemory memory{};
   std::intptr_t handle = -1;
@@ -107,6 +113,8 @@ class Mirror {
   bool blittable(VkFormat format, bool destination, bool& linear);
   bool record(Target& target, VkExtent2D extent, const MirrorSource& source);
   bool create_targets(VkExtent2D extent);
+  bool ensure_resolve(Target& target, const MirrorSource& source);
+  void free_resolve(Target& target);
   void destroy_targets();
   std::uint32_t memory_type(std::uint32_t bits) const;
   bool device_uuid(std::uint8_t* out) const;
@@ -178,6 +186,7 @@ void Mirror::capture(const XrGraphicsBindingVulkanKHR& binding, bool shared, con
     if (user_closed_ || failed_) return;
     if (!started_) {
       dormant_ = false;
+      binding_ = binding;
       if (!capable(binding)) {
         failed_ = true;
         log::warn("mirror", "Desktop mirror unavailable: the graphics device cannot share images");
@@ -186,7 +195,6 @@ void Mirror::capture(const XrGraphicsBindingVulkanKHR& binding, bool shared, con
       started_ = true;
       stop_ = false;
       finished_ = false;
-      binding_ = binding;
       shared_ = shared;
       mode_ = mirror_mode();
       get_ = gfx::gpu_device().get_instance_proc_addr;
@@ -274,11 +282,60 @@ void regions(MirrorMode mode, const MirrorSource& s, VkExtent2D window, Box& fro
   from.y1 = std::max(from.y1, from.y0 + 1);
 }
 
+void Mirror::free_resolve(Target& t) {
+  if (t.resolve) fn<PFN_vkDestroyImage>("vkDestroyImage")(binding_.device, t.resolve, nullptr);
+  if (t.resolve_memory) fn<PFN_vkFreeMemory>("vkFreeMemory")(binding_.device, t.resolve_memory, nullptr);
+  t.resolve = {};
+  t.resolve_memory = {};
+}
+
+bool Mirror::ensure_resolve(Target& t, const MirrorSource& source) {
+  const auto size = source.rect.extent;
+  if (size.width <= 0 || size.height <= 0) return false;
+  const VkExtent2D extent{std::uint32_t(size.width), std::uint32_t(size.height)};
+  if (t.resolve && t.resolve_format == source.format && t.resolve_size.width >= extent.width &&
+      t.resolve_size.height >= extent.height) return true;
+  free_resolve(t);
+  VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  info.imageType = VK_IMAGE_TYPE_2D;
+  info.format = source.format;
+  info.extent = {extent.width, extent.height, 1};
+  info.mipLevels = info.arrayLayers = 1;
+  info.samples = VK_SAMPLE_COUNT_1_BIT;
+  info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  VkImage image{};
+  if (fn<PFN_vkCreateImage>("vkCreateImage")(binding_.device, &info, nullptr, &image) != VK_SUCCESS) return false;
+  t.resolve = image;
+  VkMemoryRequirements requirements{};
+  fn<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(binding_.device, image, &requirements);
+  const auto type = memory_type(requirements.memoryTypeBits);
+  VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, type};
+  VkDeviceMemory memory{};
+  if (type == UINT32_MAX ||
+      fn<PFN_vkAllocateMemory>("vkAllocateMemory")(binding_.device, &allocate, nullptr, &memory) != VK_SUCCESS) {
+    free_resolve(t);
+    return false;
+  }
+  t.resolve_memory = memory;
+  if (fn<PFN_vkBindImageMemory>("vkBindImageMemory")(binding_.device, image, memory, 0) != VK_SUCCESS) {
+    free_resolve(t);
+    return false;
+  }
+  t.resolve_format = source.format;
+  t.resolve_size = extent;
+  return true;
+}
+
 bool Mirror::record(Target& target, VkExtent2D extent, const MirrorSource& source) {
   bool source_linear = false;
   if (!blittable(source.format, false, source_linear)) {
     static std::atomic_bool reported{false};
     if (!reported.exchange(true)) log::warn("mirror", "Desktop mirror cannot blit from format {}", int(source.format));
+    return false;
+  }
+  if (source.samples > 1 && !ensure_resolve(target, source)) {
+    static std::atomic_bool reported{false};
+    if (!reported.exchange(true)) log::warn("mirror", "Cannot allocate a desktop mirror resolve image");
     return false;
   }
   if (fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(target.command, 0) != VK_SUCCESS) return false;
@@ -309,7 +366,27 @@ bool Mirror::record(Target& target, VkExtent2D extent, const MirrorSource& sourc
   transition(target.image, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
   Box from{}, to{};
-  regions(mode_, source, extent, from, to);
+  auto eye = source;
+  if (source.samples > 1) {
+    // Blits require single-sample images. Resolve just this eye, including
+    // the selected array slice or offset within a side-by-side swapchain.
+    transition(target.resolve, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+               VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageResolve region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, source.layer, 1};
+    region.srcOffset = {source.rect.offset.x, source.rect.offset.y, 0};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {std::uint32_t(source.rect.extent.width), std::uint32_t(source.rect.extent.height), 1};
+    fn<PFN_vkCmdResolveImage>("vkCmdResolveImage")(target.command, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                  target.resolve, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    transition(target.resolve, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT);
+    eye.image = target.resolve;
+    eye.rect.offset = {};
+    eye.layer = 0;
+  }
+  regions(mode_, eye, extent, from, to);
   if (to.x0 > 0 || to.y0 > 0 || to.x1 < std::int32_t(extent.width) || to.y1 < std::int32_t(extent.height)) {
     const VkClearColorValue black{};
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -321,13 +398,13 @@ bool Mirror::record(Target& target, VkExtent2D extent, const MirrorSource& sourc
   }
   if (to.x1 > to.x0 && to.y1 > to.y0) {
     VkImageBlit blit{};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, source.layer, 1};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, eye.layer, 1};
     blit.srcOffsets[0] = {from.x0, from.y0, 0};
     blit.srcOffsets[1] = {from.x1, from.y1, 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {to.x0, to.y0, 0};
     blit.dstOffsets[1] = {to.x1, to.y1, 1};
-    fn<PFN_vkCmdBlitImage>("vkCmdBlitImage")(target.command, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    fn<PFN_vkCmdBlitImage>("vkCmdBlitImage")(target.command, eye.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                              target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                                              source_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
   }
@@ -366,7 +443,9 @@ std::uint32_t Mirror::memory_type(std::uint32_t bits) const {
 }
 
 bool Mirror::device_uuid(std::uint8_t* out) const {
-  if (auto properties2 = fn<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")) {
+  auto properties2 = fn<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2");
+  if (!properties2) properties2 = fn<PFN_vkGetPhysicalDeviceProperties2KHR>("vkGetPhysicalDeviceProperties2KHR");
+  if (properties2) {
     VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
     properties2(binding_.physicalDevice, &p);
@@ -466,6 +545,7 @@ void Mirror::destroy_targets() {
     if (t.command) fn<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(binding_.device, pool_, 1, &t.command);
     if (t.image) fn<PFN_vkDestroyImage>("vkDestroyImage")(binding_.device, t.image, nullptr);
     if (t.memory) fn<PFN_vkFreeMemory>("vkFreeMemory")(binding_.device, t.memory, nullptr);
+    free_resolve(t);
     close_mirror_handle(t.handle);
     t = {};
   }
@@ -703,7 +783,14 @@ void Mirror::run() {
 void Mirror::release_device(VkDevice device) {
   {
     std::lock_guard lock(mutex_);
-    if (!started_ || device != binding_.device) return;
+    if (device != binding_.device) return;
+    if (!started_) {
+      // A game can replace its initial device with a shareable one.
+      binding_ = {};
+      failed_ = false;
+      dormant_ = !user_closed_;
+      return;
+    }
     stop_ = true;
   }
   changed_.notify_all();
@@ -714,6 +801,7 @@ void Mirror::release_device(VkDevice device) {
     lock.unlock();
     if (thread_.joinable()) thread_.join();
     lock.lock();
+    failed_ = false;
   } else {
     log::warn("mirror", "Desktop mirror thread did not stop; leaving it");
     thread_.detach();

@@ -252,6 +252,9 @@ struct UserConfig {
     /// Venture (x64), requires cold_code_region: block links keep only the
     /// patchable rel32 jump in hot code; unlinked exits are cold-region stubs.
     bool compact_block_links = false;
+    /// Venture (x64): let a compact unconditional link fall through when its
+    /// target follows the patch slot and one or two INT3 separators.
+    bool adjacent_block_links = false;
     /// Venture (x64): alignment of block entry points in bytes (a power of two;
     /// 1 packs blocks without padding).
     std::uint32_t block_alignment = 16;

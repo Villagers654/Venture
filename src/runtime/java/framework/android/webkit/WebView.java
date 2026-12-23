@@ -10,19 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/**
- * AOSP android.webkit.WebView without a web engine. Venture has no Chromium
- * renderer, so pages draw nothing, but the view keeps WebView's contract for
- * the apps that embed one (in-game web panels, sign-in helpers): navigation
- * state and back/forward history, settings, the client callback sequence on the
- * UI thread, JavaScript bridges, find and download listeners, and destroy().
- *
- * Every load commits a history entry and reports onPageStarted, progress and
- * onPageFinished like Chromium. about:, data: and loadData documents load (they
- * are blank here anyway). Any other URL cannot be fetched and rendered, so it
- * also reports a main-frame onReceivedError, as a device whose WebView failed
- * the request would; apps then show their own fallback instead of waiting.
- */
+/** Android WebView backed by the optional desktop WebKit component. */
 public class WebView extends android.widget.AbsoluteLayout {
   public static final int RENDERER_PRIORITY_WAIVED = 0, RENDERER_PRIORITY_BOUND = 1,
       RENDERER_PRIORITY_IMPORTANT = 2;
@@ -76,9 +64,16 @@ public class WebView extends android.widget.AbsoluteLayout {
   @Deprecated public static String findAddress(String addr) { return null; }
   public static ClassLoader getWebViewClassLoader() { return WebView.class.getClassLoader(); }
 
-  private record Entry(String url, String originalUrl, String title) {}
+  private record Entry(String url, String originalUrl, String title, String html, String mime, boolean post) {}
+  private static boolean rendererRequested;
+  private WebRenderer renderer;
+  private boolean reloading;
+  public static void ventureShutdown() {
+    if (rendererRequested) WebRenderer.shutdown();
+  }
   private final List<Entry> history = new ArrayList<>();
-  private int index = -1, progress = 100, navigation;
+  private int index = -1, progress = 100;
+  private volatile int navigation;
   private final WebSettings settings = new WebSettings() {};
   private WebViewClient client = new WebViewClient();
   private WebChromeClient chromeClient;
@@ -98,6 +93,7 @@ public class WebView extends android.widget.AbsoluteLayout {
   public WebView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
     super(context, attrs, defStyleAttr, defStyleRes);
     if (context == null) throw new IllegalArgumentException("Invalid context argument");
+    setWillNotDraw(false);
     setFocusable(true);
     setFocusableInTouchMode(true);
   }
@@ -117,29 +113,42 @@ public class WebView extends android.widget.AbsoluteLayout {
   public void loadUrl(String url, Map<String, String> additionalHttpHeaders) { loadUrl(url); }
   public void loadUrl(String url) {
     if (destroyed || url == null) return;
-    if (URLUtil.isJavaScriptUrl(url)) return; // javascript: runs in the current page; there is no script engine
-    navigate(url, url, isLocalDocument(url));
+    if (URLUtil.isJavaScriptUrl(url)) {
+      evaluateJavascript(url.substring(11), null);
+      return;
+    }
+    navigate(url, url, null, null, false);
   }
   public void postUrl(String url, byte[] postData) {
     if (destroyed || url == null) return;
-    if (URLUtil.isNetworkUrl(url)) navigate(url, url, false); else loadUrl(url);
+    if (URLUtil.isNetworkUrl(url)) navigate(url, url, null, null, true); else loadUrl(url);
   }
   public void loadData(String data, String mimeType, String encoding) {
     if (destroyed) return;
-    navigate("data:" + (mimeType == null ? "text/html" : mimeType) + ("base64".equals(encoding) ? ";base64" : "")
-        + "," + (data == null ? "" : data), null, true);
+    String mime = mimeType == null ? "text/html" : mimeType;
+    String content = data == null ? "" : data;
+    boolean encoded = "base64".equals(encoding);
+    navigate("data:" + mime + (encoded ? ";base64" : "") + "," + content, null,
+        encoded ? null : content, mime, false);
   }
   public void loadDataWithBaseURL(String baseUrl, String data, String mimeType, String encoding, String historyUrl) {
     if (destroyed) return;
     String url = baseUrl == null || URLUtil.isDataUrl(baseUrl) ? "about:blank" : baseUrl;
-    navigate(url, historyUrl == null || historyUrl.isEmpty() ? "about:blank" : historyUrl, true);
+    String html = data == null ? "" : data;
+    String mime = mimeType == null ? "text/html" : mimeType;
+    if (URLUtil.isNetworkUrl(url) && mime.equalsIgnoreCase("text/html"))
+      html = "<base href=\"" + url.replace("&", "&amp;").replace("\"", "&quot;") + "\">" + html;
+    navigate(url, historyUrl == null || historyUrl.isEmpty() ? "about:blank" : historyUrl, html, mime, false);
   }
   public void reload() {
     if (destroyed || index < 0) return;
-    Entry e = history.get(index);
-    start(e.url, isLocalDocument(e.url) || URLUtil.isDataUrl(e.url), true);
+    start(true);
   }
-  public void stopLoading() { if (!destroyed) ++navigation; }
+  public void stopLoading() {
+    if (destroyed) return;
+    ++navigation;
+    if (renderer != null) renderer.stop();
+  }
   public boolean canGoBack() { return canGoBackOrForward(-1); }
   public void goBack() { goBackOrForward(-1); }
   public boolean canGoForward() { return canGoBackOrForward(1); }
@@ -151,8 +160,7 @@ public class WebView extends android.widget.AbsoluteLayout {
   public void goBackOrForward(int steps) {
     if (!canGoBackOrForward(steps)) return;
     index += steps;
-    Entry e = history.get(index);
-    start(e.url, isLocalDocument(e.url) || URLUtil.isDataUrl(e.url), false);
+    start(false);
   }
   public void clearHistory() {
     if (index < 0) return;
@@ -175,47 +183,83 @@ public class WebView extends android.widget.AbsoluteLayout {
 
   private static boolean isLocalDocument(String url) { return URLUtil.isAboutUrl(url) || URLUtil.isDataUrl(url); }
 
-  private void navigate(String url, String historyUrl, boolean loads) {
+  private void navigate(String url, String historyUrl, String html, String mime, boolean post) {
     while (history.size() > index + 1) history.remove(history.size() - 1);
     String shown = historyUrl != null ? historyUrl : url;
-    history.add(new Entry(shown, url, shown));
+    history.add(new Entry(shown, url, shown, html, mime, post));
     index = history.size() - 1;
-    start(url, loads, false);
+    start(false);
   }
-  private void start(String url, boolean loads, boolean reload) {
-    if (!loads && !rendererUnavailableReported) {
-      rendererUnavailableReported = true;
-      android.util.Log.w("WebView", "No web engine: network and file pages report a load error");
-    }
+
+  boolean current(int id) { return id == navigation && !destroyed; }
+
+  private void start(boolean reload) {
     int id = ++navigation;
+    reloading = reload;
     progress = 10;
-    String shown = getUrl();
-    post(() -> {
-      if (destroyed || id != navigation) return;
-      client.onPageStarted(this, shown, null);
+    Entry e = history.get(index);
+    String url = e.originalUrl;
+    boolean local = isLocalDocument(url) || e.html != null;
+    boolean supported = WebComponent.supported() && !e.post && (e.html != null || URLUtil.isDataUrl(url)
+        || "about:blank".equals(url) || (URLUtil.isNetworkUrl(url) && networkAvailable && !settings.getBlockNetworkLoads()));
+    if (!supported && !local && !rendererUnavailableReported) {
+      rendererUnavailableReported = true;
+      android.util.Log.w("WebView", "No web engine available for this request");
+    }
+    new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+      if (!current(id)) return;
+      client.onPageStarted(this, e.url, null);
       if (chromeClient != null) chromeClient.onProgressChanged(this, progress);
-      if (loads) {
-        client.onPageCommitVisible(this, shown);
-        client.doUpdateVisitedHistory(this, shown, reload);
+      if (!current(id)) return;
+      if (supported) {
+        rendererRequested = true;
+        if (renderer == null) renderer = new WebRenderer(this);
+        renderer.load(id, url, e.html, e.mime);
       } else {
-        client.onReceivedError(this, new Request(url, true), new LoadError(WebViewClient.ERROR_UNKNOWN,
-            "net::ERR_NOT_IMPLEMENTED"));
+        completed(id, local, null);
       }
-      if (destroyed || id != navigation) return;
-      progress = 100;
-      if (chromeClient != null) {
-        chromeClient.onReceivedTitle(this, getTitle());
-        chromeClient.onProgressChanged(this, progress);
-      }
-      client.onPageFinished(this, shown);
     });
   }
 
-  // Scripts and bridges.
+  void completed(int id, boolean success, String title) {
+    if (!current(id)) return;
+    Entry e = history.get(index);
+    if (success) {
+      if (title != null) history.set(index, new Entry(e.url, e.originalUrl, title, e.html, e.mime, e.post));
+      if (renderer != null) invalidate();
+      client.onPageCommitVisible(this, e.url);
+      client.doUpdateVisitedHistory(this, e.url, reloading);
+    } else {
+      client.onReceivedError(this, new Request(e.originalUrl, true), new LoadError(WebViewClient.ERROR_UNKNOWN,
+          renderer == null ? "net::ERR_NOT_IMPLEMENTED" : "net::ERR_FAILED"));
+    }
+    if (!current(id)) return;
+    progress = 100;
+    if (chromeClient != null) {
+      chromeClient.onReceivedTitle(this, getTitle());
+      chromeClient.onProgressChanged(this, progress);
+    }
+    client.onPageFinished(this, e.url);
+  }
+
+  @Override protected void onDraw(android.graphics.Canvas canvas) {
+    if (renderer != null && !paused && !destroyed) renderer.draw(canvas);
+  }
+
+  @Override public boolean onTouchEvent(android.view.MotionEvent event) {
+    if (renderer == null || destroyed) return super.onTouchEvent(event);
+    renderer.touch(event);
+    return true;
+  }
+
   public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
-    if (destroyed || resultCallback == null) return;
-    // Chromium reports an evaluation with no result as the JSON string "null".
-    post(() -> resultCallback.onReceiveValue("null"));
+    if (destroyed) return;
+    if (renderer != null && settings.getJavaScriptEnabled()) {
+      int id = navigation;
+      renderer.evaluate(script, result -> {
+        if (current(id) && resultCallback != null) resultCallback.onReceiveValue(result);
+      });
+    } else if (resultCallback != null) post(() -> resultCallback.onReceiveValue("null"));
   }
   public void addJavascriptInterface(Object object, String name) {
     if (destroyed || object == null || name == null) return;
@@ -247,12 +291,13 @@ public class WebView extends android.widget.AbsoluteLayout {
 
   // Lifecycle and state.
   public void onPause() { paused = true; }
-  public void onResume() { paused = false; }
+  public void onResume() { paused = false; if (renderer != null) invalidate(); }
   public void pauseTimers() {}
   public void resumeTimers() {}
   public void destroy() {
     if (destroyed) return;
     destroyed = true;
+    if (renderer != null) renderer.destroy();
     ++navigation;
     synchronized (javascriptInterfaces) { javascriptInterfaces.clear(); }
     findListener = null;

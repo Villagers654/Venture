@@ -139,6 +139,9 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
     REQUIRE(state);
     REQUIRE(missing);
     env->ThrowNew(state, "pending before lookup");
+    test::FakeCpu pending_cpu;
+    invoke("ExceptionCheck", pending_cpu);
+    CHECK(pending_cpu.xs[0] == JNI_TRUE);
     CHECK(method(object, "hashCode", "()I"));
     REQUIRE(env->ExceptionCheck());
     auto thrown = env->ExceptionOccurred();
@@ -149,7 +152,8 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
     thrown = env->ExceptionOccurred();
     CHECK(env->IsInstanceOf(thrown, missing));
     env->DeleteLocalRef(thrown);
-    env->ExceptionClear();
+    invoke("ExceptionClear", pending_cpu);
+    CHECK_FALSE(env->ExceptionCheck());
     env->DeleteLocalRef(object);
     env->DeleteLocalRef(state);
     env->DeleteLocalRef(missing);
@@ -739,6 +743,8 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
     REQUIRE(cpu.xs[0]);
     auto exception = g2h<_jthrowable>(cpu.xs[0]);
     invoke("ExceptionClear", cpu);
+    invoke("ExceptionCheck", cpu);
+    CHECK(cpu.xs[0] == JNI_FALSE);
     CHECK_FALSE(env->ExceptionCheck());
     env->DeleteLocalRef(exception);
   }
@@ -814,13 +820,46 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
   {
     std::atomic<bool> attached = false, detached = false, affine = false;
     std::thread worker([&] {
+      CHECK(attached_thread_state() == nullptr);
       CHECK(env_no_attach() == nullptr);
       auto* worker_env = host_env();
       attached = worker_env != nullptr && worker_env != env;
-      auto worker_guest = guest_env(GuestThread::adopt_current());
+      CHECK(attached_thread_state() == &thread_state());
+      auto& worker_thread = GuestThread::adopt_current();
+      auto worker_guest = guest_env(worker_thread);
       affine = worker_guest != guest;
       CHECK(guest_env(GuestThread::adopt_current()) == worker_guest);
+      // Enter the handler directly. invoke() supplies a fresh, valid wrapper.
+      const auto entry = jni_entries().front();
+      CHECK(std::string_view(entry.name) == "GetVersion");
+      auto probe = [&](GuestAddr wrapper) {
+        test::FakeCpu cpu;
+        cpu.xs[0] = wrapper;
+        hle::FunctionInfo info{entry.handler, nullptr, "JNIEnv", entry.name, 0};
+        hle::CallContext ctx(worker_thread, cpu, info);
+        entry.handler(ctx);
+        return cpu.xs[0];
+      };
+      test::FakeCpu status;
+      invoke("ExceptionCheck", status);
+      CHECK(status.xs[0] == JNI_FALSE);
+      CHECK(probe(guest) == 0);
+      invoke("ExceptionCheck", status);
+      CHECK(status.xs[0] == JNI_TRUE);
+      auto failure = worker_env->ExceptionOccurred();
+      CHECK(failure != nullptr);
+      CHECK(probe(worker_guest) != 0);
+      auto restored = worker_env->ExceptionOccurred();
+      invoke("ExceptionClear", status);
+      CHECK(worker_env->IsSameObject(failure, restored));
+      worker_env->DeleteLocalRef(failure);
+      worker_env->DeleteLocalRef(restored);
+      invoke("ExceptionCheck", status);
+      CHECK(status.xs[0] == JNI_FALSE);
       detached = detach_host() == JNI_OK && env_no_attach() == nullptr;
+      CHECK(attached_thread_state() == nullptr);
+      CHECK(probe(worker_guest) == 0);
+      CHECK(env_no_attach() == nullptr);
     });
     worker.join();
     CHECK(attached);

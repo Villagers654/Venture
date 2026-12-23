@@ -856,6 +856,16 @@ void set_override_folder(const fs::path &mods, const fs::path &folder) {
     throw std::runtime_error("The mods folder or its settings file is a link.");
   paths::atomic_write(mods / "override-folder.txt", paths::utf8(folder));
 }
+fs::path override_library(const fs::path &folder, std::string_view abi, std::string_view basename) {
+  if (folder.empty() || (abi != "arm64-v8a" && abi != "armeabi-v7a") ||
+      !paths::safe_name(basename) || !basename.ends_with(".so")) return {};
+  const auto lib = folder / "lib";
+  const auto slice = lib / paths::from_utf8(abi);
+  const auto file = slice / paths::from_utf8(basename);
+  std::error_code ec;
+  if (!fs::is_regular_file(file, ec) || is_link(lib) || is_link(slice) || is_link(file)) return {};
+  return file;
+}
 fs::path override_apk(const fs::path &folder, const fs::path &installed, std::string_view package, std::int64_t version) {
   if (folder.empty()) return installed;
   const auto file = folder / installed.filename();

@@ -44,12 +44,96 @@ public final class WebkitTest {
     looper.setDaemon(true);
     looper.start();
     ready.await();
+    if (args.length == 1) {
+      System.setProperty("venture.components", args[0]);
+      renderer();
+      System.out.println("WebKit integration passed");
+      return;
+    }
     webView();
+    WebComponentTest.run();
     cookies();
     mediaDrm();
     helpers();
     check(!new android.media.AudioManager().isVolumeFixed(), "Quest media volume is adjustable");
     System.out.println("WebkitTest: " + checks + " checks passed");
+  }
+
+  // Opt-in integration test. Run twice with the same directory to exercise offline reuse.
+  private static void renderer() throws Exception {
+    var result = new CompletableFuture<String>();
+    var view = onMain(() -> {
+      var v = new WebView(new android.content.Context());
+      v.layout(0, 0, 320, 240);
+      v.getSettings().setJavaScriptEnabled(true);
+      check(logs.stream().noneMatch(line -> line.contains("Downloading")), "construction stays offline");
+      v.setWebViewClient(new WebViewClient() {
+        @Override public void onReceivedError(WebView v, int code, String message, String url) {
+          result.completeExceptionally(new AssertionError(message + " " + logs));
+        }
+        @Override public void onPageFinished(WebView v, String url) {
+          v.evaluateJavascript("document.title + (6 * 7)", result::complete);
+        }
+      });
+      v.loadUrl("https://cancelled.invalid/");
+      v.stopLoading();
+      v.loadDataWithBaseURL("https://example.invalid/",
+          "<title>answer</title><body style='background:#123456' onclick='document.title=123'>",
+          "text/html", "UTF-8", null);
+      return v;
+    });
+    try {
+      check("\"answer42\"".equals(result.get(120, TimeUnit.SECONDS)), "JavaScript evaluated in loaded page");
+      check("answer".equals(onMain(view::getTitle)), "title from WebKit");
+      var bitmap = android.graphics.Bitmap.createBitmap(320, 240, android.graphics.Bitmap.Config.ARGB_8888);
+      var canvas = new android.graphics.Canvas(bitmap);
+      for (int i = 0; i < 100; i++) {
+        if (onMain(() -> { view.draw(canvas); return bitmap.getPixel(100, 100); }) == 0xff123456) {
+          var clicked = new CompletableFuture<String>();
+          onMain(() -> {
+            for (int action : new int[]{0, 1})
+              view.onTouchEvent(android.view.MotionEvent.obtain(0, 0, action, 100, 100, 0));
+            view.evaluateJavascript("document.title", clicked::complete);
+            return null;
+          });
+          check("\"123\"".equals(clicked.get(5, TimeUnit.SECONDS)), "touch reaches page " + logs);
+          networkPage(view);
+          return;
+        }
+        Thread.sleep(50);
+      }
+      throw new AssertionError("Missing WebKit frame " + Integer.toHexString(bitmap.getPixel(100, 100)) + logs);
+    } finally {
+      onMain(() -> { view.destroy(); return null; });
+      WebView.ventureShutdown();
+    }
+  }
+
+  private static void networkPage(WebView view) throws Exception {
+    var loaded = new CompletableFuture<String>();
+    try (var server = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+      server.setSoTimeout(5000);
+      onMain(() -> {
+        view.setWebViewClient(new WebViewClient() {
+          @Override public void onPageFinished(WebView v, String url) { loaded.complete(v.getTitle()); }
+        });
+        view.loadUrl("http://127.0.0.1:" + server.getLocalPort() + "/");
+        return null;
+      });
+      try (var socket = server.accept()) {
+        socket.setSoTimeout(5000);
+        var reader = new java.io.BufferedReader(new java.io.InputStreamReader(socket.getInputStream()));
+        String line;
+        do {
+          line = reader.readLine();
+          if (line == null) throw new AssertionError("Incomplete HTTP request");
+        } while (!line.isEmpty());
+        socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+            + "<title>network</title>").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+      }
+      String title = loaded.get(15, TimeUnit.SECONDS);
+      check("network".equals(title), "loaded HTTP title " + title + " " + logs);
+    }
   }
 
   private static void webView() throws Exception {

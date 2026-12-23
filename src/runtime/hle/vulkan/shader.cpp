@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cstdlib>
 #include <format>
-#include <limits>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -16,77 +15,109 @@
 #include "core/wait.h"
 
 namespace venture::vulkan {
-// SPIR-V OpVariable without an initializer has undefined contents. Select zero
-// for numeric Function locals so an uninitialized counter cannot turn a small
-// loop into billions of iterations on a different GPU. Defined shader behavior
-// is preserved: explicit initializers, other storage classes and opaque types
-// are untouched. OpConstantNull provides the correctly typed composite zeros.
+// Choose zero for undefined numeric reads. An uninitialized loop counter can
+// otherwise turn a small loop into billions of iterations on a different GPU.
+// Optimizers can replace the original load with OpUndef. Keep explicit
+// initializers, other storage classes and opaque types untouched.
 std::vector<std::uint32_t> initialize_shader_locals(
     std::span<const std::uint32_t> code) {
-  if (code.size() < 5 || code[0] != 0x07230203 || !code[3]) return {};
-  std::unordered_set<std::uint32_t> numeric;
-  std::unordered_map<std::uint32_t, std::uint32_t> pointers, nulls;
+  constexpr std::uint32_t max_bound = 0x3fffff;  // SPIR-V universal limits
+  if (code.size() < 5 || code[0] != 0x07230203 || !code[3] || code[3] > max_bound) return {};
+  struct Edit {
+    std::size_t at;
+    std::uint32_t initializer = 0;
+  };
+  std::vector<Edit> edits;
   std::size_t first_function = code.size();
-  for (std::size_t i = 5; i < code.size();) {
-    auto count = code[i] >> 16, op = code[i] & 0xffff;
-    if (!count || count > code.size() - i) return {};
-    auto w = code.subspan(i, count);
-    if ((op == 20 && count == 2) || (op == 21 && count == 4) ||
-        (op == 22 && count == 3))
-      numeric.insert(w[1]);  // Bool, Int, Float
-    else if ((op == 23 || op == 24 || op == 28) && count == 4 &&
-             numeric.contains(w[2]))
-      numeric.insert(w[1]);  // Vector, Matrix, fixed Array
-    else if (op == 30 && count >= 2 &&
-             std::all_of(w.begin() + 2, w.end(),
-                         [&](auto id) { return numeric.contains(id); }))
-      numeric.insert(w[1]);  // Struct containing only numeric members
-    else if (op == 32 && count == 4 && w[2] == 7)
-      pointers[w[1]] = w[3];  // Pointer in Function storage
-    else if (op == 46 && count == 3)
-      nulls[w[1]] = w[2];
-    if (op == 54) first_function = std::min(first_function, i);
-    i += count;
-  }
-  std::unordered_map<std::size_t, std::uint32_t> initializers;
-  std::vector<std::pair<std::uint32_t, std::uint32_t>> constants;
-  std::uint64_t bound = code[3];
   bool function = false;
   for (std::size_t i = 5; i < code.size();) {
     auto count = code[i] >> 16, op = code[i] & 0xffff;
-    if (op == 54) function = true;
+    if (!count || count > code.size() - i) return {};
+    if (op == 54) {
+      function = true;
+      first_function = std::min(first_function, i);
+    }
     if (op == 56) function = false;
-    if (function && op == 59 && count == 4 && code[i + 3] == 7) {
-      auto p = pointers.find(code[i + 1]);
-      if (p != pointers.end() && numeric.contains(p->second)) {
-        auto type = p->second;
-        if (!nulls.contains(type)) {
-          if (bound >= std::numeric_limits<std::uint32_t>::max()) return {};
-          auto id = static_cast<std::uint32_t>(bound++);
-          nulls[type] = id;
-          constants.emplace_back(type, id);
-        }
-        initializers[i] = nulls[type];
-      }
-    }
+    if ((op == 1 && count == 3) ||  // OpUndef
+        (op == 59 && count == 4 &&  // OpVariable without an initializer
+         ((i < first_function && code[i + 3] == 6) || (function && code[i + 3] == 7))))
+      edits.push_back({i});
     i += count;
   }
-  if (initializers.empty()) return {};
-  std::vector<std::uint32_t> out(code.begin(), code.begin() + 5);
-  out[3] = static_cast<std::uint32_t>(bound);
-  for (std::size_t i = 5; i < code.size();) {
-    if (i == first_function)
-      for (auto [type, id] : constants)
-        out.insert(out.end(), {0x0003002e, type, id});
-    auto count = code[i] >> 16;
-    auto start = out.size();
-    out.insert(out.end(), code.begin() + i, code.begin() + i + count);
-    if (auto init = initializers.find(i); init != initializers.end()) {
-      out[start] = 0x0005003b;
-      out.push_back(init->second);
+  if (edits.empty()) return {};
+
+  // Walk the declarations in order. A Private global can precede an existing
+  // OpConstantNull, in which case it must get a new constant before its use.
+  std::unordered_set<std::uint32_t> numeric;
+  std::unordered_map<std::uint32_t, std::uint32_t> pointers, nulls;
+  std::size_t declaration = 5;
+  auto read_types = [&](std::size_t end) {
+    while (declaration < end) {
+      auto count = code[declaration] >> 16, op = code[declaration] & 0xffff;
+      auto w = code.subspan(declaration, count);
+      if ((op == 20 && count == 2) || (op == 21 && count == 4) ||
+          (op == 22 && count == 3))
+        numeric.insert(w[1]);  // Bool, Int, Float
+      else if ((op == 23 || op == 24 || op == 28) && count == 4 &&
+               numeric.contains(w[2]))
+        numeric.insert(w[1]);  // Vector, Matrix, fixed Array
+      else if (op == 30 && count >= 2 &&
+               std::all_of(w.begin() + 2, w.end(),
+                           [&](auto id) { return numeric.contains(id); }))
+        numeric.insert(w[1]);  // Struct containing only numeric members
+      else if (op == 32 && count == 4 && (w[2] == 6 || w[2] == 7))
+        pointers[w[1]] = w[3];  // Pointer in Private or Function storage
+      else if (op == 46 && count == 3)
+        nulls[w[1]] = w[2];
+      declaration += count;
     }
-    i += count;
+  };
+
+  // Emit new constants at module scope, then splice in the function edits.
+  // Copy ranges between edits verbatim instead of decoding every instruction again.
+  auto bound = code[3];
+  std::vector<std::uint32_t> out;
+  out.reserve(code.size() + 4 * edits.size());
+  std::size_t cursor = 0;
+  auto copy_to = [&](std::size_t end) {
+    out.insert(out.end(), code.begin() + cursor, code.begin() + end);
+    cursor = end;
+  };
+  auto apply = [&](Edit edit) {
+    copy_to(edit.at);
+    auto count = code[edit.at] >> 16;
+    if (count == 4)  // Append an initializer to OpVariable. Omit relocated OpUndef.
+      out.insert(out.end(), {0x0005003b, code[edit.at + 1], code[edit.at + 2],
+                             code[edit.at + 3], edit.initializer});
+    cursor += count;
+  };
+  for (auto& edit : edits) {
+    auto insertion = std::min(edit.at, first_function);
+    read_types(insertion);
+    auto type = code[edit.at + 1];
+    bool undef = (code[edit.at] & 0xffff) == 1;
+    if (!undef) {
+      auto p = pointers.find(type);
+      if (p == pointers.end()) continue;
+      type = p->second;
+    }
+    if (!numeric.contains(type)) continue;
+    auto& zero = nulls[type];
+    if (undef || !zero) {
+      if (!undef && bound == max_bound) return {};
+      // Preserve every use of OpUndef by defining its original result id.
+      zero = undef ? code[edit.at + 2] : bound++;
+      copy_to(insertion);
+      out.insert(out.end(), {0x0003002e, type, zero});
+    }
+    edit.initializer = zero;
+    if (edit.at < first_function) apply(edit);
   }
+  for (auto edit : edits)
+    if (edit.at >= first_function && edit.initializer) apply(edit);
+  if (out.empty()) return {};
+  copy_to(code.size());
+  out[3] = bound;
   return out;
 }
 VkFormat storage_image_format(std::uint32_t spirv_format) {
@@ -120,25 +151,24 @@ VkFormat storage_image_format(std::uint32_t spirv_format) {
 // execute fp16 shader math at the fp32 rate, so little speed is given up.
 std::vector<std::uint32_t> full_precision_shaders(std::span<const std::uint32_t> code) {
   if (code.size() < 5 || code[0] != 0x07230203) return {};
-  auto relaxed = [&](std::size_t i, std::uint32_t op, std::uint32_t n) {
-    return (op == 71 && n == 3 && code[i + 2] == 0) ||  // OpDecorate %id RelaxedPrecision
-           (op == 72 && n == 4 && code[i + 3] == 0);    // OpMemberDecorate %type member RelaxedPrecision
-  };
-  bool decorated = false;
+  // Copy the ranges between decorations. A module without RelaxedPrecision
+  // needs no allocation, and a malformed tail still cancels the whole rewrite.
+  std::vector<std::uint32_t> out;
+  std::size_t start = 0;
   for (std::size_t i = 5; i < code.size();) {
-    const std::uint32_t op = code[i] & 0xffff, n = code[i] >> 16;
-    if (!n || i + n > code.size()) return {};
-    decorated = decorated || relaxed(i, op, n);
-    i += n;
+    const auto instruction = code[i], count = instruction >> 16;
+    if (!count || count > code.size() - i) return {};
+    // All annotations precede the first OpFunction in a SPIR-V module.
+    if (instruction == 0x00050036 && !start) return {};
+    if ((instruction == 0x00030047 && code[i + 2] == 0) ||  // OpDecorate %id RelaxedPrecision
+        (instruction == 0x00040048 && code[i + 3] == 0)) {  // OpMemberDecorate %type member RelaxedPrecision
+      if (!start) out.reserve(code.size());
+      if (start != i) out.insert(out.end(), code.begin() + start, code.begin() + i);
+      start = i + count;
+    }
+    i += count;
   }
-  if (!decorated) return {};
-  std::vector<std::uint32_t> out(code.begin(), code.begin() + 5);
-  out.reserve(code.size());
-  for (std::size_t i = 5; i < code.size();) {
-    const std::uint32_t op = code[i] & 0xffff, n = code[i] >> 16;
-    if (!relaxed(i, op, n)) out.insert(out.end(), code.begin() + i, code.begin() + i + n);
-    i += n;
-  }
+  if (start) out.insert(out.end(), code.begin() + start, code.end());
   return out;
 }
 std::vector<std::uint32_t> formatless_storage_images(std::span<const std::uint32_t> code,
@@ -153,6 +183,9 @@ std::vector<std::uint32_t> formatless_storage_images(std::span<const std::uint32
   for (std::size_t i = 5; i < code.size();) {
     auto count = code[i] >> 16, op = code[i] & 0xffff;
     if (!count || count > code.size() - i) return {};
+    // All image types precede the first OpFunction. If a rewrite is pending,
+    // still check the remaining instruction lengths before publishing it.
+    if (op == 54 && count == 5 && candidates.empty()) return {};
     if (op == 17 && count == 2) {  // OpCapability
       capabilities_end = i + count;
       read |= code[i + 1] == 55;   // StorageImageReadWithoutFormat
@@ -178,7 +211,9 @@ std::vector<std::uint32_t> formatless_storage_images(std::span<const std::uint32
     if (declarations[key] == 1) rewrite.push_back(i);  // a duplicate declaration would be invalid
   }
   if (rewrite.empty()) return {};
-  std::vector<std::uint32_t> out(code.begin(), code.begin() + capabilities_end);
+  std::vector<std::uint32_t> out;
+  out.reserve(code.size() + 4);
+  out.insert(out.end(), code.begin(), code.begin() + capabilities_end);
   if (!read) out.insert(out.end(), {0x00020011, 55});
   if (!write) out.insert(out.end(), {0x00020011, 56});
   const auto shift = out.size() - capabilities_end;

@@ -442,6 +442,74 @@ unsigned words(Cpu& cpu, const Config& config) {
   }
   return checks;
 }
+
+unsigned simd_lanes(Cpu& cpu, const Config& config) {
+  using V = A64::Vector;
+  const V a{0xfedcba9801234567, 0x0123456789abcdef};
+  const V b{0x0102030405060708, 0xf0f0f0f0f0f0f0f0};
+  unsigned checks = 0;
+  for (bool wide : {false, true}) {
+    const u32 q = wide ? 1u << 30 : 0;
+    for (u32 op : {0x0ea01c00u, 0x0e201c00u, 0x2e201c00u, 0x0e601c00u}) {  // ORR, AND, EOR, BIC
+      for (unsigned m : {1u, 2u}) {
+        for (unsigned d : {0u, 1u, 2u}) {
+          cpu.reset(config);
+          cpu.jit->SetVector(1, a);
+          cpu.jit->SetVector(2, b);
+          cpu.run(cpu.load({q | op | m << 16 | 1u << 5 | d}));
+          V expected{};
+          for (unsigned i = 0; i < (wide ? 2u : 1u); ++i) {
+            const u64 x = a[i], y = m == 1 ? x : b[i];
+            switch (op) {
+            case 0x0ea01c00: expected[i] = x | y; break;
+            case 0x0e201c00: expected[i] = x & y; break;
+            case 0x2e201c00: expected[i] = x ^ y; break;
+            case 0x0e601c00: expected[i] = x & ~y; break;
+            }
+          }
+          require(cpu.jit->GetVector(d) == expected, "vector logic " + describe(config) + " op " + hex(op));
+          ++checks;
+        }
+      }
+    }
+  }
+  // An indexed multiply after MOV from a Q register. Unselected NaN lanes
+  // must neither contribute to the result nor trigger invalid operation.
+  constexpr u32 snan = 0x7f800001;
+  for (unsigned index = 0; index < 4; ++index) {
+    V lanes{u64(snan) << 32 | snan, u64(snan) << 32 | snan};
+    const unsigned shift = 32 * (index & 1);
+    lanes[index / 2] ^= (f32(3.f) ^ snan) << shift;
+    for (bool wide : {false, true}) {
+      cpu.reset(config);
+      cpu.jit->SetVector(1, {f32(1.f) | f32(2.f) << 32, f32(3.f) | f32(4.f) << 32});
+      cpu.jit->SetVector(3, lanes);
+      const u32 q = wide ? 1u << 30 : 0;
+      cpu.run(cpu.load({mov16b(2, 3), q | 0x0f829020u | (index & 1) << 21 | (index >> 1) << 11}));
+      const V expected{f32(3.f) | f32(6.f) << 32, wide ? f32(9.f) | f32(12.f) << 32 : 0};
+      require(cpu.jit->GetVector(0) == expected && cpu.jit->GetVector(2) == lanes &&
+              !(cpu.jit->GetFpsr() & 1), "FMUL lane " + std::to_string(index) + " " + describe(config));
+      ++checks;
+    }
+  }
+  for (unsigned index = 0; index < 2; ++index) {
+    V lanes{0x7ff0000000000001, 0x7ff0000000000001};
+    lanes[index] = f64(3.);
+    for (bool subtract : {false, true}) {
+      cpu.reset(config);
+      cpu.jit->SetVector(0, {f64(5.), f64(11.)});
+      cpu.jit->SetVector(1, {f64(1.), f64(2.)});
+      cpu.jit->SetVector(3, lanes);
+      const u32 op = subtract ? 0x4fc25020u : 0x4fc21020u;  // FMLS, FMLA v0.2d, v1.2d, v2.d[index]
+      cpu.run(cpu.load({mov16b(2, 3), op | index << 11}));
+      const V expected = subtract ? V{f64(2.), f64(5.)} : V{f64(8.), f64(17.)};
+      require(cpu.jit->GetVector(0) == expected && !(cpu.jit->GetFpsr() & 1),
+              "FMLA/FMLS lane " + std::to_string(index) + " " + describe(config));
+      ++checks;
+    }
+  }
+  return checks;
+}
 }  // namespace
 
 int main() {
@@ -456,6 +524,7 @@ int main() {
             checks += compare_select(cpu, config);
             checks += arithmetic(cpu, config);
             checks += words(cpu, config);
+            checks += simd_lanes(cpu, config);
             checks += fused(cpu, config);
           }
     std::printf("jit_scalar_fp: %u cases passed\n", checks);

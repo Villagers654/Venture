@@ -994,7 +994,8 @@ void forget_action(XrAction handle) {
   auto& action = *it->second;
   if (action.type == kVibration) {
     XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, handle, XR_NULL_PATH};
-    for (const auto& target : haptic_targets(info)) venture::xr::cancel_sequence(session().handle, &target);
+    HapticTargets storage;
+    for (const auto& target : haptic_targets(info, storage)) venture::xr::cancel_sequence(session().handle, &target);
   }
   if (action.host) {
     venture::xr::forget_menu_action(action.host);
@@ -1010,11 +1011,20 @@ void forget_action(XrAction handle) {
 }  // namespace
 
 // ---- Helpers for haptics, spaces and events ---------------------------------------------
-std::vector<XrHapticActionInfo> haptic_targets(const XrHapticActionInfo& info) {
+std::span<const XrHapticActionInfo> haptic_targets(const XrHapticActionInfo& info, HapticTargets& storage) {
+  // Preserve input order and check the storage bound if a new actuator joins.
+  static constexpr auto inputs = [] {
+    std::array<Input, std::ranges::count(kInputs, kVibration, &Fixed::type)> result{};
+    std::size_t n = 0;
+    for (int i = 0; i < input_count; ++i)
+      if (kInputs[i].type == kVibration) result[n++] = Input(i);
+    return result;
+  }();
+  static_assert(inputs.size() + 1 == std::tuple_size_v<HapticTargets>);
   auto& L = layer();
-  std::vector<XrHapticActionInfo> targets;
+  std::size_t count = 0;
   const auto action = L.actions.find(info.action);
-  if (action == L.actions.end() || !L.set) return targets;
+  if (action == L.actions.end() || !L.set) return {};
   const int only = hand_of(info.subactionPath);
   std::array<unsigned, input_count> hands{};
   for (int hand = 0; hand < 2; ++hand) {
@@ -1025,21 +1035,17 @@ std::vector<XrHapticActionInfo> haptic_targets(const XrHapticActionInfo& info) {
       for (const auto& source : sources->second)
         if (source.hand == hand && kInputs[source.input].type == kVibration) hands[source.input] |= 1u << hand;
   }
-  for (int i = 0; i < input_count; ++i) {
-    if (!hands[std::size_t(i)]) continue;
-    XrHapticActionInfo target{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, L.host[std::size_t(i)], XR_NULL_PATH};
-    if (hands[std::size_t(i)] == 3 && only < 0) {
-      targets.push_back(target);
-      continue;
-    }
-    for (int hand = 0; hand < 2; ++hand)
-      if (hands[std::size_t(i)] & (1u << hand)) {
-        target.subactionPath = L.hands[std::size_t(hand)];
-        targets.push_back(target);
-      }
+  for (auto input : inputs) {
+    const auto mask = hands[input];
+    if (!mask) continue;
+    // Both hands share a single wildcard request. A one-hand query only
+    // visited that hand above, so its mask can never contain both bits.
+    const auto path = mask == 3 ? XR_NULL_PATH : L.hands[mask == 1 ? 0 : 1];
+    storage[count++] = {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, L.host[input], path};
   }
-  if (action->second->host) targets.push_back({XR_TYPE_HAPTIC_ACTION_INFO, nullptr, action->second->host, info.subactionPath});
-  return targets;
+  if (action->second->host)
+    storage[count++] = {XR_TYPE_HAPTIC_ACTION_INFO, nullptr, action->second->host, info.subactionPath};
+  return {storage.data(), count};
 }
 bool haptic_suggested(const XrHapticActionInfo& info) {
   build_plans();

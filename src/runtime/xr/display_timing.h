@@ -33,9 +33,12 @@ struct DisplayTiming {
     candidate = 0;
     stable_frames = 0;
   }
+  static constexpr bool valid_period(std::int64_t value) {
+    return value >= 1'000'000 && value <= 1'000'000'000;
+  }
   // The host's period from an earlier launch, before this host reports one.
   bool remember(std::int64_t value) {
-    if (source != Source::unknown || value < 1'000'000 || value > 1'000'000'000) return false;
+    if (source != Source::unknown || !valid_period(value)) return false;
     period = value;
     source = Source::remembered;
     return true;
@@ -43,7 +46,7 @@ struct DisplayTiming {
   // Initial knowledge is not a mode change. Predicted-period changes must
   // persist for 30 frames; sub-0.01 Hz jitter never changes the visible mode.
   bool observe(std::int64_t value, Source origin) {
-    if (value < 1'000'000 || value > 1'000'000'000) return false;
+    if (!valid_period(value)) return false;
     if (source == Source::host && origin != Source::host) return false;
     // A remembered period stands in for the host until it reports one.
     if (source == Source::unknown || source == Source::remembered) {

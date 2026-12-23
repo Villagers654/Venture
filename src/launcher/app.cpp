@@ -4,6 +4,7 @@
 #include "launcher/exit_report.h"
 #include "launcher/app.h"
 #include "launcher/document_picker.h"
+#include "launcher/folder_dialog.h"
 #include "launcher/i18n/i18n.h"
 #include "common/library/import.h"
 #include "common/download/asset_files.h"
@@ -615,7 +616,7 @@ void App::choose_import(bool folder) {
     app->wake();
   };
   if (folder) {
-    SDL_ShowOpenFolderDialog(picked, this, window_, nullptr, false);
+    show_folder_dialog(picked, this, window_, nullptr);
   } else {
     // The names stay valid until the dialog's callback: translations are static text.
     static SDL_DialogFileFilter filters[] = {{nullptr, "apk;zip"}};
@@ -663,7 +664,7 @@ void App::choose_location(const std::string &app_id, LocationUse use, const std:
   if (use == LocationUse::adb)
     SDL_ShowOpenFileDialog(picked, pick, window_, nullptr, 0, start, false);
   else
-    SDL_ShowOpenFolderDialog(picked, pick, window_, start, false);
+    show_folder_dialog(picked, pick, window_, start);
 }
 
 void App::choose_controls_file(bool save, const std::string &game) {

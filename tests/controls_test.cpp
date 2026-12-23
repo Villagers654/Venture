@@ -299,6 +299,19 @@ TEST_CASE("Controls offsets are saved, limited, mirrored and turned") {
   CHECK(orientation({}) == std::array<float, 4>{0, 0, 0, 1});
 }
 
+TEST_CASE("Sense grip touch and SteamVR Touch compatibility use their own grip inputs") {
+  constexpr std::string_view sense = "/interaction_profiles/mndx/pssense_controller_mndx";
+  Config config;
+  auto& choice = config[std::string(sense)];
+  for (auto& hand : choice.rows) hand[int(Quest::grip)] = Inputs{"/input/squeeze/touch"};
+  const auto saved = decode(encode(config));
+  for (const auto root : {"/user/hand/left", "/user/hand/right"}) {
+    const std::string squeeze = std::string(root) + "/input/squeeze";
+    CHECK(bind(squeeze + "/value", sense, &saved.at(std::string(sense))) == squeeze + "/touch");
+    CHECK(bind(squeeze + "/value", kTouch) == squeeze + "/value");
+  }
+}
+
 TEST_CASE("A Steam Frame's grip moves to where a Quest's grip sits in the hand") {
   // SteamVR's render models: Touch Plus openxr_grip at 20.6 degrees in the device
   // frame both controllers share, the Frame's at 2.8091; the shift is Touch Plus's
@@ -318,7 +331,15 @@ TEST_CASE("A Steam Frame's grip moves to where a Quest's grip sits in the hand")
   // A player's offset leaves it, and it is never what the player saves.
   Choice choice;
   choice.offsets[0].rotation = {-10, 0, 0};
-  const auto moved = resolve(frame, &choice);
+  choice.offsets[1] = mirrored(choice.offsets[0]);
+  const auto saved = decode(encode(Config{{std::string(frame.path), choice}}));
+  const auto moved = resolve(frame, &saved.at(std::string(frame.path)));
+  CHECK(moved.offsets == choice.offsets);
+  for (const auto root : {"/user/hand/left", "/user/hand/right"})
+    for (const auto pose : {"/input/grip/pose", "/input/aim/pose"}) {
+      const auto path = std::string(root) + pose;
+      CHECK(one_binding(path, frame, moved, true) == path);
+    }
   CHECK(moved.quest_grip == r.quest_grip);
   CHECK(moved.offsets[0].rotation[0] == -10);
   CHECK(r.offsets[0].zero());

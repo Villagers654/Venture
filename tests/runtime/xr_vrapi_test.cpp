@@ -1769,6 +1769,14 @@ TEST_CASE(
   CHECK(hit.duration_ns == 8'000'000);
   CHECK(hit.amplitude == doctest::Approx(std::sqrt((1.f + std::pow(128.f / 255, 2)) / 2)));
   vr::cancel_haptics();
+  // A one-sample tap submitted just after its 4 ms end must not vanish.
+  REQUIRE(venture::xr::haptics_settled(std::chrono::seconds(2)));
+  pulses = ventureMockXrStats().haptic_pulses;
+  buffer.count = 1;
+  buffer.time = double(venture::monotonic_ns()) * 1e-9 - 0.005;
+  REQUIRE(vg::vrapi_SetHapticVibrationBuffer(mobile, 1, &buffer) == 0);
+  REQUIRE(ventureMockXrAwaitHaptics(pulses + 1, 200));
+  vr::cancel_haptics();
   const auto expired_before = vr::expired_haptic_buffers();
   pulses = ventureMockXrStats().haptic_pulses;
   buffer.time = double(venture::monotonic_ns()) * 1e-9 - 1;
@@ -2112,6 +2120,191 @@ struct VrApiFrames {
   }
 };
 } // namespace
+
+TEST_CASE("VrApi core haptics keep the energy of a short attack without lengthening its tail") {
+  using namespace venture::xr;
+  constexpr XrDuration sample = 4'000'000;
+  std::vector<HapticSample> levels(10, HapticSample{.2f, sample});
+  levels.front().amplitude = 1;
+  std::span<const HapticSample> clip(levels);
+  const auto attack = next_host_pulse(clip, PulseSource::vrapi);
+  CHECK(attack.span == host_pulse_spacing);
+  CHECK(attack.amplitude == doctest::Approx(.7f));
+  CHECK(attack.amplitude * attack.amplitude * attack.duration == doctest::Approx((1 + 4 * .2 * .2) * sample));
+  const auto tail = next_host_pulse(clip, PulseSource::vrapi);
+  CHECK(tail.duration == 5 * sample);
+  CHECK(tail.amplitude == doctest::Approx(.2f));
+  CHECK(clip.empty());
+}
+
+TEST_CASE("VrApi haptics preserve levels, short hits and timed handoffs") {
+  using namespace std::chrono_literals;
+  VrApiFrames game;
+  REQUIRE(venture::xr::haptics_settled(2s));
+  ventureMockXrClearHapticLog();
+  const auto before = ventureMockXrStats();
+  const auto expired = vr::expired_haptic_buffers();
+  const auto simple = [&](unsigned id, float level) {
+    REQUIRE(vg::vrapi_SetHapticVibrationSimple(game.mobile, id, level) == 0);
+    REQUIRE(venture::xr::haptics_settled(2s));
+  };
+  const auto play = [&](unsigned id, std::span<const std::uint8_t> samples, double start = 0) {
+    vr::abi::HapticBuffer clip{start, std::uint32_t(samples.size()), true, samples.data()};
+    REQUIRE(vg::vrapi_SetHapticVibrationBuffer(game.mobile, id, &clip) == 0);
+  };
+  const auto output = [&](std::uint32_t count) {
+    REQUIRE(ventureMockXrAwaitHaptics(before.haptic_pulses + count, 500));
+    std::vector<MockXrHapticRecord> hits(count);
+    REQUIRE(ventureMockXrHapticLog(hits.data(), count) == count);
+    return hits.back();
+  };
+  SUBCASE("a held level does not retrigger, a changed level plays, and zero releases it") {
+    simple(1, .125f);
+    auto first = output(1);
+    CHECK(first.hand == 0);
+    CHECK(first.duration_ns == 2'000'000'000);
+    CHECK(first.amplitude == .125f);
+    for (int i = 0; i < 5; ++i) simple(1, .125f);
+    CHECK(ventureMockXrStats().haptic_pulses == before.haptic_pulses + 1);
+    simple(1, .875f);
+    CHECK(output(2).amplitude == .875f);
+    simple(2, .875f);
+    CHECK(output(3).hand == 1);
+    simple(1, 0);
+    simple(1, 0);
+    simple(1, -.5f);
+    CHECK(ventureMockXrStats().haptic_stops == before.haptic_stops + 1);
+    simple(1, .875f);
+    CHECK(output(4).hand == 0);
+    simple(2, .875f);
+    CHECK(ventureMockXrStats().haptic_pulses == before.haptic_pulses + 4);
+  }
+  SUBCASE("the new controller receives the same level after a profile change") {
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    simple(1, .375f);
+    CHECK(output(1).hand == 0);
+    ventureMockXrSetProfile("/interaction_profiles/valve/index_controller");
+    struct Restore { ~Restore() { ventureMockXrSetProfile(nullptr); } } restore;
+    game.drain();
+    REQUIRE(vr::sync_input() == XR_SUCCESS);
+    simple(1, .375f);
+    CHECK(output(2).amplitude == .375f);
+  }
+  SUBCASE("requests without focus cannot silence or start effects after focus returns") {
+    auto &session = venture::xr::session();
+    REQUIRE(session.state == XR_SESSION_STATE_FOCUSED);
+    // Leave the mock host focused so any accidental host call is observable.
+    session.state = XR_SESSION_STATE_VISIBLE;
+    simple(1, .5f);
+    const std::array<std::uint8_t, 1> tap{200};
+    play(2, tap, vg::vrapi_GetTimeInSeconds() + .06);
+    session.state = XR_SESSION_STATE_FOCUSED;
+    CHECK(ventureMockXrStats().haptic_pulses == before.haptic_pulses);
+    simple(1, .5f);
+    CHECK(output(1).amplitude == .5f);
+    CHECK_FALSE(ventureMockXrAwaitHaptics(before.haptic_pulses + 2, 120));
+  }
+  SUBCASE("a stronger hit interrupts an already submitted 512 ms rumble") {
+    std::array<std::uint8_t, 128> hum;
+    hum.fill(51);
+    play(1, hum);
+    CHECK(output(1).duration_ns == 512'000'000);
+    const std::array<std::uint8_t, 2> shot{230, 230};
+    play(1, shot, vg::vrapi_GetTimeInSeconds() + .04);
+    auto hit = output(2);
+    CHECK(hit.duration_ns == 8'000'000);
+    CHECK(hit.amplitude == doctest::Approx(230.f / 255));
+    CHECK(vr::expired_haptic_buffers() == expired);
+  }
+  SUBCASE("a replacement interrupts a long silent interval before a scheduled tail") {
+    std::array<std::uint8_t, 160> delayed{};
+    delayed.back() = 255;
+    play(1, delayed);
+    REQUIRE(ventureMockXrAwaitHapticStops(before.haptic_stops + 1, 500));
+    const std::array<std::uint8_t, 1> tap{4};
+    play(1, tap);
+    const auto hit = output(1);
+    CHECK(hit.amplitude == doctest::Approx(4.f / 255));
+    CHECK(hit.duration_ns == 4'000'000);
+    CHECK(vr::expired_haptic_buffers() == expired);
+  }
+  SUBCASE("a future end marker keeps the start of the preceding clip") {
+    std::array<std::uint8_t, 40> hum;
+    hum.fill(128);
+    const auto start = vg::vrapi_GetTimeInSeconds() + .06;
+    play(1, hum, start);
+    play(1, {}, start + .08);
+    CHECK(ventureMockXrStats().haptic_stops == before.haptic_stops);
+    auto hit = output(1);
+    CHECK(hit.duration_ns == 80'000'000);
+    REQUIRE(ventureMockXrAwaitHapticStops(before.haptic_stops + 1, 500));
+  }
+  SUBCASE("a new simple effect cancels a scheduled buffer only on its own hand") {
+    const std::array<std::uint8_t, 2> tap{240, 240};
+    auto start = vg::vrapi_GetTimeInSeconds() + .06;
+    play(1, tap, start);
+    play(2, tap, start + .04);
+    simple(1, .25f);
+    CHECK(output(1).amplitude == .25f);
+    CHECK(output(2).hand == 1);
+  }
+  SUBCASE("session restart forgets held levels and cancels future hits") {
+    simple(1, .5f);
+    CHECK(output(1).hand == 0);
+    const std::array<std::uint8_t, 1> tap{180};
+    play(2, tap, vg::vrapi_GetTimeInSeconds() + .08);
+    ventureMockXrRestartSession();
+    game.drain();
+    REQUIRE(venture::xr::haptics_settled(2s));
+    simple(1, .5f);
+    CHECK(output(2).hand == 0);
+    CHECK_FALSE(ventureMockXrAwaitHaptics(before.haptic_pulses + 3, 140));
+  }
+  SUBCASE("a pending tap keeps its elapsed length if the other hand briefly blocks the host") {
+    ventureMockXrGateHaptics(true);
+    struct Gate { ~Gate() { ventureMockXrGateHaptics(false); } } gate;
+    REQUIRE(vg::vrapi_SetHapticVibrationSimple(game.mobile, 1, .125f) == 0);
+    REQUIRE(ventureMockXrAwaitGatedHaptic(500));
+    // Queue both hands together. The second left-hand call will block
+    // just as the game releases the right-hand tap.
+    REQUIRE(vg::vrapi_SetHapticVibrationSimple(game.mobile, 1, .25f) == 0);
+    REQUIRE(vg::vrapi_SetHapticVibrationSimple(game.mobile, 2, .625f) == 0);
+    ventureMockXrStepHaptic();
+    REQUIRE(ventureMockXrAwaitGatedHaptic(500));
+    // Supply the onset directly so this test need not sleep for part of a frame.
+    const auto &input = vr::state().input;
+    XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, input.haptic, input.hands[1]};
+    venture::xr::release_level("vrapi_simple", venture::xr::session().handle, ai, venture::monotonic_ns() - 8'000'000);
+    ventureMockXrGateHaptics(false);
+    const auto hit = output(3);
+    CHECK(hit.hand == 1);
+    CHECK(hit.amplitude == .625f);
+    CHECK(hit.duration_ns >= 8'000'000);
+    CHECK(hit.duration_ns <= venture::xr::host_pulse_spacing);
+  }
+  SUBCASE("an envelope-capable host receives every original level and gap") {
+    auto &extensions = venture::xr::host_xr().enabled_extensions;
+    const auto name = XR_FB_HAPTIC_AMPLITUDE_ENVELOPE_EXTENSION_NAME;
+    const bool added = extensions.insert(name).second;
+    struct Restore {
+      std::set<std::string> &extensions;
+      const char *name;
+      ~Restore() { if (name) extensions.erase(name); }
+    } restore{extensions, added ? name : nullptr};
+    std::array<std::uint8_t, 6> clip{0, 255, 64, 0, 4, 173};
+    const auto original = clip;
+    play(2, clip, vg::vrapi_GetTimeInSeconds() + .04);
+    clip.fill(0);
+    auto hit = output(1);
+    CHECK(hit.hand == 1);
+    CHECK(hit.duration_ns == 24'000'000);
+    std::array<float, 6> levels{};
+    REQUIRE(ventureMockXrHapticEnvelope(levels.data(), levels.size()) == levels.size());
+    for (std::size_t i = 0; i < levels.size(); ++i)
+      CHECK(levels[i] == doctest::Approx(float(original[i]) / 255));
+  }
+}
+
 TEST_CASE("VrApi submission pacing follows the host period and preserves a short display budget") {
   using Pacing = venture::xr::Session::SubmitPacing;
   // Issue 223: an immediate wait in smooth play and a blocking wait during judder.
@@ -2814,6 +3007,23 @@ TEST_CASE("host XR identity uses game label and preserves UTF-8 boundaries") {
   CHECK(std::string(small) == "ab");
 }
 
+TEST_CASE("SteamVR binding keys survive query delimiters in OpenXR game titles") {
+  using venture::xr::application_identity;
+  using venture::xr::host_identity;
+  const auto game = application_identity("Hot Dogs, Horseshoes & Hand Grenades 2", "com.rustltd.h3vr2", 1);
+  const auto host = host_identity(game);
+  CHECK(std::string(host.applicationName) == "com.rustltd.h3vr2");
+  CHECK(std::string(game.applicationName) == "Hot Dogs, Horseshoes & Hand Grenades 2");
+  const auto update = host_identity(application_identity(game.applicationName, game.engineName, 2));
+  CHECK(std::string(update.applicationName) == host.applicationName);
+  CHECK(update.applicationVersion == 2);
+  const auto renamed = host_identity(application_identity("H3VR2", game.engineName, 3));
+  CHECK(std::string(renamed.applicationName) == host.applicationName);
+  CHECK(std::string(host_identity(application_identity("A&B", "test.other", 1)).applicationName) == "test.other");
+  CHECK(std::string(host_identity(application_identity("Manta", "test.batman", 1)).applicationName) == "Manta");
+  CHECK(std::string(host_identity(application_identity("A&B#C+D%20", {}, 1)).applicationName) == "A_B_C_D_20");
+}
+
 namespace {
 // A controller whose automatic menu is its own left menu button with both stick
 // clicks beside it.
@@ -3033,6 +3243,73 @@ TEST_CASE("Controller hands follow the grip pose and pinch the index without opt
     CHECK_FALSE(pinching[0]);
     CHECK(data[15].pose.position.z == doctest::Approx(resting_tip));
   }
+}
+
+TEST_CASE("Controller fingers keep their own knuckles and lengths through a partial grasp") {
+  XrHandJointLocationEXT data[XR_HAND_JOINT_COUNT_EXT]{};
+  XrHandJointLocationsEXT out{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE, XR_HAND_JOINT_COUNT_EXT, data};
+  XrSpaceLocation grip{XR_TYPE_SPACE_LOCATION};
+  grip.locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+  grip.pose = {{0, 0, 1, 0}, {0.2f, 1.3f, -0.4f}};
+  for (bool left : {true, false}) {
+    venture::xr::controller_hand_joints(left, grip, 0.25f, 0.75f, out);
+    REQUIRE(out.isActive);
+    const auto &model = venture::xr::hand_model(left);
+    for (int start : {2, 7, 12, 17, 22}) {
+      CAPTURE(start);
+      const auto p = model.joints[start].position;
+      CHECK(data[start].pose.position.x == doctest::Approx(0.2f - p.x));
+      CHECK(data[start].pose.position.z == doctest::Approx(-0.36f + p.z));
+      for (int j = start; j < start + 3; ++j) {
+        const float length = start == 2 ? std::hypot(0.012f, 0.025f) : 0.025f;
+        const auto next = venture::xr::compose(data[j].pose, {{0, 0, 0, 1}, {0, 0, -length}});
+        const auto tip = data[j + 1].pose.position;
+        CHECK(tip.x == doctest::Approx(next.position.x));
+        CHECK(tip.y == doctest::Approx(next.position.y));
+        CHECK(tip.z == doctest::Approx(next.position.z));
+      }
+    }
+  }
+}
+
+TEST_CASE("XR vector rotation preserves the quaternion product including non-unit scale") {
+  for (auto q : {XrQuaternionf{0, 0, 0, 1}, XrQuaternionf{0.25f, -0.5f, 0.75f, 1.f}}) {
+    const XrVector3f v{-3, 4, 2};
+    const auto qv = venture::xr::multiply(q, {v.x, v.y, v.z, 0});
+    const auto expected = venture::xr::multiply(qv, venture::xr::inverse(q));
+    const auto rotated = venture::xr::rotate(q, v);
+    CHECK(rotated.x == expected.x);
+    CHECK(rotated.y == expected.y);
+    CHECK(rotated.z == expected.z);
+  }
+}
+
+TEST_CASE("XR hand capsules clear stale geometry if either joint loses tracking") {
+  XrHandJointLocationEXT data[XR_HAND_JOINT_COUNT_EXT]{};
+  XrHandJointLocationsEXT hand{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE, XR_HAND_JOINT_COUNT_EXT, data};
+  XrSpaceLocation grip{XR_TYPE_SPACE_LOCATION};
+  grip.locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+  grip.pose = {{0, 0, 0, 1}, {1, 2, 3}};
+  venture::xr::controller_hand_joints(true, grip, 0, 0, hand);
+  XrHandTrackingCapsulesStateFB capsules{XR_TYPE_HAND_TRACKING_CAPSULES_STATE_FB};
+  const auto &wrist = capsules.capsules[0];
+  venture::xr::hand_capsules(hand, capsules);
+  REQUIRE(wrist.radius > 0);
+  for (auto joint : {XR_HAND_JOINT_WRIST_EXT, XR_HAND_JOINT_PALM_EXT}) {
+    data[joint].locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    venture::xr::hand_capsules(hand, capsules);
+    CHECK(wrist.joint == XR_HAND_JOINT_WRIST_EXT);
+    CHECK(wrist.radius == 0);
+    CHECK(wrist.points[0].x == 0);
+    CHECK(wrist.points[1].z == 0);
+    CHECK(capsules.capsules[1].radius > 0);
+    data[joint].locationFlags = grip.locationFlags;
+    venture::xr::hand_capsules(hand, capsules);
+    CHECK(wrist.radius > 0);
+  }
+  hand.isActive = XR_FALSE;
+  venture::xr::hand_capsules(hand, capsules);
+  for (const auto &capsule : capsules.capsules) CHECK(capsule.radius == 0);
 }
 
 TEST_CASE("A hands-only app sees the host's hands in place of its controllers") {

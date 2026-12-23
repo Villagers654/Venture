@@ -6,6 +6,11 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   // recovered by reparsing (e.g. a hierarchical "mailto:?subject=x").
   private record Parts(String scheme, String authority, String path, String query, String fragment, String opaque) {}
   private final Parts parts;
+  // Parsed URIs can reuse these immutable slices, just as built URIs reuse
+  // Parts. Concurrent readers can safely recompute the same String (JLS 17.5).
+  private String encodedPath, encodedQuery;
+  // Publish the fully populated, read-only list to concurrent readers.
+  private volatile java.util.List<String> pathSegments;
   private Uri(String s) {
     this(s, null);
   }
@@ -30,14 +35,21 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   // Encoded accessors preserve even spaces, malformed '%' escapes and braces.
   private int start() { return parts == null ? text.indexOf(':') + 1 : parts.scheme == null ? 0 : parts.scheme.length() + 1; }
   private int fragmentStart() { return text.indexOf('#', Math.max(0, start() - 1)); }
-  private int endAt(int from, String delimiters) {
-    int end = from;
-    while (end < text.length() && delimiters.indexOf(text.charAt(end)) < 0) end++;
-    return end;
+  private int authorityEnd(int from) {
+    for (int i = from; i < text.length(); i++) {
+      switch (text.charAt(i)) {
+        case '/', '\\', '?', '#': return i;
+      }
+    }
+    return text.length();
   }
   public boolean isRelative() { return start() == 0; }
   public boolean isAbsolute() { return !isRelative(); }
-  public boolean isHierarchical() { return parts != null ? parts.opaque == null : isRelative() || start() < text.length() && text.charAt(start()) == '/'; }
+  public boolean isHierarchical() {
+    if (parts != null) return parts.opaque == null;
+    int from = start();
+    return from == 0 || from < text.length() && text.charAt(from) == '/';
+  }
   public boolean isOpaque() { return !isHierarchical(); }
   public String getEncodedSchemeSpecificPart() {
     if (parts != null) return parts.opaque != null ? parts.opaque
@@ -49,7 +61,7 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   public String getEncodedAuthority() {
     if (parts != null) return isOpaque() ? null : parts.authority;
     int start = start();
-    return text.startsWith("//", start) ? text.substring(start + 2, endAt(start + 2, "/\\?#")) : null;
+    return text.startsWith("//", start) ? text.substring(start + 2, authorityEnd(start + 2)) : null;
   }
   public String getAuthority() { return decode(getEncodedAuthority()); }
   private static int portSeparator(String authority) {
@@ -80,18 +92,28 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   }
   public String getUserInfo() { return decode(getEncodedUserInfo()); }
   public String getEncodedPath() {
+    if (parts != null) return parts.opaque == null ? parts.path : null;
+    String cached = encodedPath;
+    if (cached != null) return cached;
     if (isOpaque()) return null;
-    if (parts != null) return parts.path;
     int from = start();
-    if (text.startsWith("//", from)) from = endAt(from + 2, "/\\?#");
-    return text.substring(from, endAt(from, "?#"));
+    if (text.startsWith("//", from)) from = authorityEnd(from + 2);
+    int end = text.indexOf('?', from);
+    if (end == -1) end = text.length();
+    int fragment = text.indexOf('#', from, end);
+    return encodedPath = text.substring(from, fragment == -1 ? end : fragment);
   }
   public String getPath() { return decode(getEncodedPath()); }
   public String getEncodedQuery() {
     if (parts != null) return isOpaque() ? null : parts.query;
-    int query = text.indexOf('?', Math.max(0, start() - 1)), fragment = fragmentStart();
-    return query < 0 || fragment >= 0 && fragment < query ? null
-        : text.substring(query + 1, fragment < 0 ? text.length() : fragment);
+    String cached = encodedQuery;
+    if (cached != null) return cached;
+    int from = Math.max(0, start() - 1);
+    int query = text.indexOf('?', from);
+    if (query < 0) return null;
+    int fragment = text.indexOf('#', from);
+    if (fragment >= 0 && fragment < query) return null;
+    return encodedQuery = text.substring(query + 1, fragment < 0 ? text.length() : fragment);
   }
   public String getQuery() { return decode(getEncodedQuery()); }
   public String getEncodedFragment() {
@@ -100,15 +122,29 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   }
   public String getFragment() { return decode(getEncodedFragment()); }
   public java.util.List<String> getPathSegments() {
+    var cached = pathSegments;
+    if (cached != null) return cached;
     String path = getEncodedPath();
     if (path == null || path.isEmpty()) return java.util.List.of();
     var segments = new java.util.ArrayList<String>();
-    for (String segment : path.split("/")) if (!segment.isEmpty()) segments.add(decode(segment));
-    return java.util.Collections.unmodifiableList(segments);
+    for (int start = 0; start < path.length();) {
+      int end = path.indexOf('/', start);
+      if (end == -1) end = path.length();
+      if (start < end) segments.add(decode(path.substring(start, end)));
+      start = end + 1;
+    }
+    return pathSegments = java.util.Collections.unmodifiableList(segments);
   }
   public String getLastPathSegment() {
-    var segments = getPathSegments();
-    return segments.isEmpty() ? null : segments.get(segments.size() - 1);
+    var cached = pathSegments;
+    if (cached != null) return cached.isEmpty() ? null : cached.getLast();
+    String path = getEncodedPath();
+    if (path == null) return null;
+    int end = path.length();
+    while (end > 0 && path.charAt(end - 1) == '/') --end;
+    if (end == 0) return null;
+    // Split before decoding so an escaped slash belongs to the segment.
+    return decode(path.substring(path.lastIndexOf('/', end - 1) + 1, end));
   }
   @Override public int compareTo(Uri other) { return text.compareTo(other.text); }
   public static Uri fromParts(String scheme, String ssp, String fragment) {
@@ -126,11 +162,15 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
     String query = getEncodedQuery();
     if (query == null) return java.util.Set.of();
     var names = new java.util.LinkedHashSet<String>();
-    for (String part : query.split("&")) {
-      if (part.isEmpty()) continue;
-      int equals = part.indexOf('=');
-      names.add(decode(equals < 0 ? part : part.substring(0, equals)));
-    }
+    // AOSP includes empty names but ignores a final '&' for this accessor.
+    int start = 0;
+    do {
+      int end = query.indexOf('&', start);
+      if (end == -1) end = query.length();
+      int equals = query.indexOf('=', start, end);
+      names.add(decode(query.substring(start, equals < 0 ? end : equals)));
+      start = end + 1;
+    } while (start < query.length());
     return java.util.Collections.unmodifiableSet(names);
   }
   public java.util.List<String> getQueryParameters(String key) {
@@ -138,13 +178,17 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
     java.util.Objects.requireNonNull(key);
     String query = getEncodedQuery();
     if (query == null) return java.util.List.of();
-    String encodedKey = encode(key);
-    var values = new java.util.ArrayList<String>();
-    for (String part : query.split("&", -1)) {
-      int equals = part.indexOf('=');
-      if ((equals < 0 ? part : part.substring(0, equals)).equals(encodedKey))
-        values.add(equals < 0 ? "" : decode(part.substring(equals + 1)));
+    // Android 12L uses form encoding for the plural accessor's key alone.
+    String encodedKey = key;
+    for (int i = 0; i < key.length(); i++) {
+      char c = key.charAt(i);
+      if (!alphanumeric(c) && "-_.*".indexOf(c) < 0) {
+        encodedKey = java.net.URLEncoder.encode(key, java.nio.charset.StandardCharsets.UTF_8);
+        break;
+      }
     }
+    var values = new java.util.ArrayList<String>();
+    findParameter(query, encodedKey, values);
     return java.util.Collections.unmodifiableList(values);
   }
   public String getQueryParameter(String name) {
@@ -152,11 +196,28 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
     java.util.Objects.requireNonNull(name);
     String query = getEncodedQuery();
     if (query == null) return null;
-    String encodedName = encode(name);
-    for (String part : query.split("&", -1)) {
-      int equals = part.indexOf('=');
-      if ((equals < 0 ? part : part.substring(0, equals)).equals(encodedName))
-        return equals < 0 ? "" : decode(part.substring(equals + 1).replace("+", " "));
+    return findParameter(query, encode(name), null);
+  }
+  // When no list is supplied, return the first match and treat '+' as space.
+  private static String findParameter(String query, String key, java.util.List<String> values) {
+    for (int start = 0; ; ) {
+      // Skip fields without the initial character. Check the full key only
+      // at field boundaries, even for long repeated substrings in values.
+      if (!key.isEmpty()) {
+        start = query.indexOf(key.charAt(0), start);
+        if (start < 0) break;
+      }
+      int end = query.indexOf('&', start);
+      if (end < 0) end = query.length();
+      int equals = start + key.length();
+      if ((start == 0 || query.charAt(start - 1) == '&') && query.startsWith(key, start)
+          && (equals == end || query.charAt(equals) == '=')) {
+        String value = equals == end ? "" : query.substring(equals + 1, end);
+        if (values == null) return decode(value.replace('+', ' '));
+        values.add(decode(value));
+      }
+      if (end == query.length()) break;
+      start = end + 1;
     }
     return null;
   }
@@ -222,51 +283,99 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   public static String encode(String s) {
     return encode(s, null);
   }
+  private static boolean alphanumeric(char c) {
+    return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9';
+  }
+  private static final boolean[] UNRESERVED = unreserved();
+  private static boolean[] unreserved() {
+    boolean[] table = new boolean[128];
+    for (char c = 0; c < table.length; c++) table[c] = alphanumeric(c) || "_-!.~'()*".indexOf(c) >= 0;
+    return table;
+  }
+  private static boolean allowed(char c, String allow) {
+    return c < 128 && UNRESERVED[c] || allow != null && allow.indexOf(c) >= 0;
+  }
+  private static boolean ascii(String s) {
+    for (int i = 0; i < s.length(); i++) if (s.charAt(i) > 127) return false;
+    return true;
+  }
   public static String encode(String s, String allow) {
     if (s == null) return null;
-    // AOSP android/net/Uri.java: URI escaping, not HTML form encoding.
-    StringBuilder out = new StringBuilder();
-    final String hex = "0123456789ABCDEF";
-    for (byte b : s.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
-      int c = b & 255;
-      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-          (c >= '0' && c <= '9') || "_-!.~'()*".indexOf(c) >= 0 ||
-          (c < 128 && allow != null && allow.indexOf(c) >= 0))
-        out.append((char)c);
-      else
-        out.append('%').append(hex.charAt(c >> 4)).append(hex.charAt(c & 15));
+    int first = 0;
+    while (first < s.length() && allowed(s.charAt(first), allow)) first++;
+    if (first == s.length()) return s;
+
+    // Normally a single UTF-8 conversion suffices. An explicit non-ASCII
+    // allowance must be applied to characters before converting to bytes.
+    StringBuilder out = new StringBuilder(s.length());
+    int start = 0;
+    if (allow != null && !ascii(allow)) {
+      for (int i = 0; i < s.length(); i++) {
+        char c = s.charAt(i);
+        if (c <= 127 || allow.indexOf(c) < 0) continue;
+        appendEncoded(out, s.substring(start, i), allow);
+        out.append(c);
+        start = i + 1;
+      }
     }
+    appendEncoded(out, s.substring(start), allow);
     return out.toString();
   }
+  private static void appendEncoded(StringBuilder out, String s, String allow) {
+    final String hex = "0123456789ABCDEF";
+    for (byte b : s.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+      if (b >= 0 && allowed((char) b, allow)) out.append((char) b);
+      else out.append('%').append(hex.charAt((b & 255) >> 4)).append(hex.charAt(b & 15));
+    }
+  }
   public static String decode(String s) {
-    if (s == null) return null;
+    if (s == null || s.indexOf('%') < 0) return s;
     // AOSP 12L UriCodec's non-throwing decoder consumes malformed escapes
     // one digit at a time, retaining the partial byte and replacing bad input.
-    StringBuilder result = new StringBuilder();
-    var bytes = new java.io.ByteArrayOutputStream();
+    StringBuilder result = new StringBuilder(s.length());
+    java.io.ByteArrayOutputStream bytes = null;
     for (int i = 0; i < s.length();) {
       char c = s.charAt(i++);
       if (c != '%') {
-        result.append(bytes.toString(java.nio.charset.StandardCharsets.UTF_8)); bytes.reset();
-        result.append(c); continue;
+        flushBytes(result, bytes);
+        int end = s.indexOf('%', i);
+        if (end < 0) return result.append(s, i - 1, s.length()).toString();
+        result.append(s, i - 1, end);
+        i = end;
+        continue;
       }
       int value = 0;
       for (int digit = 0; digit < 2; digit++) {
         if (i == s.length()) {
-          result.append(bytes.toString(java.nio.charset.StandardCharsets.UTF_8)).append('\ufffd');
-          return result.toString();
+          flushBytes(result, bytes);
+          return result.append('\ufffd').toString();
         }
         c = s.charAt(i++);
         int hex = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
             : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
         if (hex < 0) {
-          result.append(bytes.toString(java.nio.charset.StandardCharsets.UTF_8)).append('\ufffd'); bytes.reset();
+          flushBytes(result, bytes);
+          result.append('\ufffd');
           break;
         }
         value = value * 16 + hex;
       }
-      bytes.write(value);
+      // A standalone ASCII escape needs no UTF-8 buffer. Keep a pending
+      // multibyte sequence intact, including any malformed continuation.
+      if (value < 128 && (bytes == null || bytes.size() == 0)) {
+        result.append((char) value);
+      } else {
+        if (bytes == null) bytes = new java.io.ByteArrayOutputStream();
+        bytes.write(value);
+      }
     }
-    return result.append(bytes.toString(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    flushBytes(result, bytes);
+    return result.toString();
+  }
+  private static void flushBytes(StringBuilder result, java.io.ByteArrayOutputStream bytes) {
+    if (bytes != null && bytes.size() != 0) {
+      result.append(bytes.toString(java.nio.charset.StandardCharsets.UTF_8));
+      bytes.reset();
+    }
   }
 }

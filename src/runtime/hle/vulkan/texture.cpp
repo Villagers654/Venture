@@ -1,10 +1,12 @@
 #include "texture.h"
 #include "texture_memory.h"
 #include "core/stall_watch.h"
+#include "core/thread_lifetime.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -42,8 +44,8 @@
 namespace venture::vulkan {
 namespace {
 #include "texture_decode.inc"
-namespace astc_hdr_6x6 {
-#include "astc_hdr_6x6.inc"
+namespace etc2_decode {
+#include "etc2_decode.inc"
 }
 namespace float_array {
 #include "texture_decode_float_array.inc"
@@ -115,18 +117,144 @@ bool astc(VkFormat format) {
   return (format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) ||
          (format >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && format <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK);
 }
+// Vulkan "Lifetime of Retrieved Results" makes raw format features invariant
+// for the same physical device and parameters. Keep the three query shapes
+// separate. No pNext pointers, guest overrides or emulation settings survive.
+struct NativeFormats {
+  struct Key {
+    VkPhysicalDevice physical{};
+    PFN_vkGetInstanceProcAddr loader{};
+    std::uint64_t generation{};
+    bool operator==(const Key&) const = default;
+  } key;
+  static constexpr std::size_t core = VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1;
+  static constexpr std::size_t count =
+      core + (VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK - VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK + 1);
+  template <class T> struct Table {
+    std::array<T, count> values;
+    std::bitset<count> valid;
+  };
+  struct Wide {
+    VkFormatProperties base;
+    VkFormatFeatureFlags2 linear, optimal, buffer;
+  };
+  Table<VkFormatProperties> legacy, plain;
+  Table<Wide> wide;
+  std::uint32_t version = 0;
+  struct Limits {
+    std::uint32_t api_version;
+    std::uint32_t storage_range;
+  };
+  std::optional<Limits> limits;
+  std::optional<VkPhysicalDeviceFeatures> features;
+  bool all_sampled = false;
+
+  template <class T, class Query>
+  T read(Table<T>& table, VkFormat f, Query query) {
+    auto index = static_cast<std::size_t>(f);
+    if (f >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && f <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK)
+      index = core + (f - VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK);
+    else if (index >= core)
+      return query();
+    if (table.valid[index]) return table.values[index];
+    const auto before = key;
+    auto value = query();
+    // A driver callback can recursively query another device on this thread.
+    if (key == before) {
+      table.values[index] = value;
+      table.valid.set(index);
+    }
+    return value;
+  }
+
+  static std::optional<Limits> read_limits(VkPhysicalDevice p, NativeFormats* cache) {
+    if (cache && cache->limits) return cache->limits;
+    const auto before = cache ? cache->key : Key{};
+    auto query = phys<PFN_vkGetPhysicalDeviceProperties>(p, "vkGetPhysicalDeviceProperties");
+    if (!query) return {};
+    VkPhysicalDeviceProperties properties{};
+    query(p, &properties);
+    Limits result{properties.apiVersion, properties.limits.maxStorageBufferRange};
+    if (cache && cache->key == before) cache->limits = result;
+    return result;
+  }
+  bool supports_flags2() {
+    if (version < VK_API_VERSION_1_3) return false;
+    const auto before = key;
+    const auto result = read_limits(before.physical, this);
+    return key == before && result && result->api_version >= VK_API_VERSION_1_3;
+  }
+};
+
+NativeFormats* native_formats(VkPhysicalDevice physical) {
+  NativeFormats* formats;
+  try {
+    formats = &thread_lifetime::local<NativeFormats, struct ThreadNativeFormats>();
+  } catch (const std::bad_alloc&) {
+    return nullptr;  // Optional storage must not turn a query into an allocation failure.
+  }
+  const NativeFormats::Key key{physical, gfx::gpu_device().get_instance_proc_addr,
+                               layer_procedure_generation.load(std::memory_order_acquire)};
+  if (formats->key != key) {
+    formats->key = key;
+    formats->version = physical_query_version(physical);
+    formats->legacy.valid.reset();
+    formats->plain.valid.reset();
+    formats->wide.valid.reset();
+    formats->limits.reset();
+    formats->features.reset();
+    formats->all_sampled = false;
+  }
+  return formats->version ? formats : nullptr;
+}
+VkFormatProperties native_format_properties(VkPhysicalDevice p, VkFormat f) {
+  auto query = [&] {
+    VkFormatProperties properties{};
+    phys<PFN_vkGetPhysicalDeviceFormatProperties>(p, "vkGetPhysicalDeviceFormatProperties")(p, f, &properties);
+    return properties;
+  };
+  if (auto* formats = native_formats(p)) return formats->read(formats->legacy, f, query);
+  return query();
+}
+void native_format_properties2(VkPhysicalDevice p, VkFormat f, VkFormatProperties2* out) {
+  auto query = [&] {
+    phys<PFN_vkGetPhysicalDeviceFormatProperties2>(p, "vkGetPhysicalDeviceFormatProperties2")(p, f, out);
+  };
+  auto* formats = native_formats(p);
+  if (!formats) return query();
+  if (!out->pNext) {
+    out->formatProperties = formats->read(formats->plain, f, [&] {
+      query();
+      return out->formatProperties;
+    });
+    return;
+  }
+  auto* next = static_cast<VkBaseOutStructure*>(out->pNext);
+  // Extension arrays can be in/out. Only store an isolated core flags2 result
+  // when both the instance and physical device support that structure.
+  if (next->sType != VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 || next->pNext || !formats->supports_flags2())
+    return query();
+  auto& wide = *reinterpret_cast<VkFormatProperties3*>(next);
+  auto result = formats->read(formats->wide, f, [&] {
+    query();
+    return NativeFormats::Wide{out->formatProperties, wide.linearTilingFeatures, wide.optimalTilingFeatures,
+                               wide.bufferFeatures};
+  });
+  out->formatProperties = result.base;
+  wide.linearTilingFeatures = result.linear;
+  wide.optimalTilingFeatures = result.optimal;
+  wide.bufferFeatures = result.buffer;
+}
 // A compressed format the host samples with optimal tiling passes through: the
 // guest's images, views, copies and uploads reach the host unchanged, with no
 // decode or BC7 store (emulated_image covers the images the host refuses).
 // Other formats the decoder serves are decoded.
-bool emulated(VkPhysicalDevice physical, VkFormat format) {
+bool emulated(VkPhysicalDevice physical, VkFormat format, const VkFormatProperties* known = nullptr) {
   if (!texture_format(format)) return false;
   if (emulation_forced.load(std::memory_order_relaxed)) return true;
   if (astc(format) && !gfx::native_astc_allowed()) return true;
-  VkFormatProperties properties{};
-  phys<PFN_vkGetPhysicalDeviceFormatProperties>(physical, "vkGetPhysicalDeviceFormatProperties")(
-      physical, format, &properties);
-  return !(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+  if (known) return !(known->optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+  return !(native_format_properties(physical, format).optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
 }
 // VUID-VkImageCreateInfo-samples-02258: samples must be one of the counts that
 // vkGetPhysicalDeviceImageFormatProperties reports for the image's parameters.
@@ -535,6 +663,9 @@ void register_pipeline_exit() {
   if (!registered) throw std::runtime_error("Cannot register decoder worker shutdown");
 }
 std::map<VkImage, std::shared_ptr<Image>> images;
+// Companions are fixed before an image is published. Once one exists, keep
+// checking barriers until the registry empties, even if that image is gone.
+std::atomic<bool> may_have_companions{false};
 std::map<VkCommandBuffer, Commands> command_state;
 // Guest D24 images the Chain created with 32-bit float depth (host_depth_format).
 std::map<VkImage, VkDevice> depth_aliases;
@@ -589,7 +720,7 @@ struct DescriptorTemplate {
   std::vector<VkDescriptorUpdateTemplateEntry> entries;
   VkPipelineBindPoint point{};
 };
-std::map<VkDescriptorUpdateTemplate, DescriptorTemplate> descriptor_templates;
+std::map<std::pair<VkDevice, VkDescriptorUpdateTemplate>, DescriptorTemplate> descriptor_templates;
 
 std::shared_ptr<Image> image(VkImage handle) {
   std::lock_guard lock(texture_lock);
@@ -811,7 +942,7 @@ void retire_sources(VkDevice device, bool force_idle) {
 constexpr unsigned depth_mode = 7;
 // image_pipeline mode of the BC7 encoder (shaders/bc7_encode.comp): RGBA8 words in, blocks out.
 constexpr unsigned bc7_mode = 8;
-constexpr unsigned astc_hdr_6x6_mode = 9;
+constexpr unsigned etc2_decode_mode = 9;
 std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) {
   auto created = std::make_shared<Pipeline>();
   created->device = device;
@@ -852,9 +983,9 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) 
     case 4: si.pCode = srgb_volume::decode_shader; si.codeSize = sizeof(srgb_volume::decode_shader); break;
     case 5: si.pCode = unorm_array::decode_shader; si.codeSize = sizeof(unorm_array::decode_shader); break;
     case 6: si.pCode = unorm_volume::decode_shader; si.codeSize = sizeof(unorm_volume::decode_shader); break;
-    case astc_hdr_6x6_mode:
-      si.pCode = astc_hdr_6x6::decode_shader;
-      si.codeSize = sizeof(astc_hdr_6x6::decode_shader);
+    case etc2_decode_mode:
+      si.pCode = etc2_decode::decode_shader;
+      si.codeSize = sizeof(etc2_decode::decode_shader);
       break;
     case depth_mode: si.pCode = depth::decode_shader; si.codeSize = sizeof(depth::decode_shader); break;
     case bc7_mode: si.pCode = bc7::decode_shader; si.codeSize = sizeof(bc7::decode_shader); break;
@@ -957,13 +1088,13 @@ void decode_mip(VkCommandBuffer cmd, const std::shared_ptr<Image>& img, std::uin
   if (!command_supports_compute(cmd))
     throw std::runtime_error("compressed uploads require a compute-capable queue family");
   const auto extent = mip_extent(*img, mip);
-  const auto& planes = img->storage.planes;
+  const auto planes = img->storage.planes();
   // BC7 planes decode to RGBA8 scratch (texels), then encode into their own (blocks).
-  std::vector<std::shared_ptr<Buffer>> decoded, texels(planes.size());
+  std::array<std::shared_ptr<Buffer>, TextureStorage::max_planes> decoded, texels;
   try {
     for (std::size_t i = 0; i < planes.size(); ++i) {
-      decoded.push_back(i && img->companions[i - 1]->lazy ? nullptr :
-          decoded_buffer(d, cmd, i, plane_bytes(planes[i], extent.width, extent.height)));
+      if (!i || !img->companions[i - 1]->lazy)
+        decoded[i] = decoded_buffer(d, cmd, i, plane_bytes(planes[i], extent.width, extent.height));
       if (bc7_format(planes[i].format))
         texels[i] = decoded_buffer(d, cmd, planes.size() + i, VkDeviceSize(extent.width) * extent.height * 4);
     }
@@ -1066,11 +1197,63 @@ constexpr VkImageUsageFlags emulated_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMA
 constexpr VkImageCreateFlags emulated_flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
                                               VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                                               VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
-// Host image for a guest image of an emulated compressed format. Fails for
-// shapes the decoder cannot back, among them VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_
-// COMPATIBLE_BIT (views of the raw blocks) and chains other than a format list.
-bool host_image_info(const VkImageCreateInfo& guest, TextureStorage& storage, VkImageCreateInfo& host,
-                     bool compressed = false) {
+// Select the backing formats without allocating image or view lists.
+// Queries need the primary format and whether the host image is mutable.
+// Creation also needs the actual planes and the views served by each one.
+struct TextureViews {
+  VkFormat primary{};
+  VkFormat alternate{};
+  bool shared{};
+};
+TextureViews mutable_texture_views(VkFormat format, std::span<const VkFormat> views) {
+  if (!texture_format(format)) return {};
+  if (format >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK) {
+    // Views as the same-footprint UNORM or SRGB format would need an LDR plane too.
+    if (std::ranges::any_of(views, [&](VkFormat view) { return view != format; })) return {};
+    return {format};
+  }
+  // Each decoded compatibility class is a pair of adjacent enums from
+  // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK (147, odd) to VK_FORMAT_ASTC_12x12_SRGB_BLOCK
+  // (184): the odd UNORM member, then its SRGB (ETC2, ASTC) or SNORM (EAC) partner.
+  const auto first = static_cast<VkFormat>((format - 1) | 1);
+  const auto second = static_cast<VkFormat>(first + 1);
+  bool with_first = views.empty(), with_second = views.empty();
+  for (auto view : views) {
+    if (view == first) with_first = true;
+    else if (view == second) with_second = true;
+    else return {};
+  }
+  if (with_first != with_second) return {with_first ? first : second};
+  // ETC2 decodes identically for UNORM and SRGB. One mutable UNORM
+  // image serves both views, including when the guest requested SRGB.
+  if (first <= VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK) return {first, second, true};
+  // ASTC UNORM defaults to decode_unorm8 while SRGB uses the sRGB decode.
+  // EAC UNORM and SNORM read the same bits as different values. Each format
+  // gets its own plane, the image format's first.
+  return {format, format == first ? second : first};
+}
+VkFormat bc7_storage_format(VkFormat format) {
+  if (format == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_BC7_UNORM_BLOCK;
+  if (format == VK_FORMAT_R8G8B8A8_SRGB) return VK_FORMAT_BC7_SRGB_BLOCK;
+  return format;
+}
+void use_bc7_storage(TextureStorage& storage) {
+  for (auto& plane : storage.planes()) {
+    plane.format = bc7_storage_format(plane.format);
+    if (plane.shared()) plane.alternate_format = bc7_storage_format(plane.alternate_format);
+  }
+}
+VkDeviceSize decoded_size(const VkImageCreateInfo& info, const TextureStorage& storage) {
+  VkDeviceSize decoded = 0;
+  for (const auto& plane : storage.planes())
+    for (std::uint32_t mip = 0; mip < info.mipLevels; ++mip)
+      decoded += plane_bytes(plane, std::max(1u, info.extent.width >> mip),
+                             std::max(1u, info.extent.height >> mip)) * info.arrayLayers;
+  return decoded;
+}
+// Creation, maintenance4 and format queries must agree on the shapes the
+// decoder can back. Only creation needs to keep the decoded planes.
+bool image_storage(const VkImageCreateInfo& guest, VkImageCreateInfo* host = nullptr, TextureStorage* storage = nullptr) {
   std::span<const VkFormat> views;
   for (auto* next = static_cast<const VkBaseInStructure*>(guest.pNext); next; next = next->pNext) {
     if (next->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) return false;
@@ -1086,15 +1269,31 @@ bool host_image_info(const VkImageCreateInfo& guest, TextureStorage& storage, Vk
       guest.samples != VK_SAMPLE_COUNT_1_BIT || (guest.usage & ~emulated_usage) ||
       (guest.flags & ~emulated_flags))
     return false;
-  storage = texture_storage(guest.format, guest.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, views, compressed);
-  if (!storage) return false;
-  host = guest;
-  host.pNext = nullptr;  // A host format list is only a hint; MUTABLE alone permits the views.
-  host.format = storage.planes[0].format;
-  host.tiling = VK_IMAGE_TILING_OPTIMAL;
-  host.usage = (host.usage & ~unusable_usage) | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  host.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-  if (!storage.planes[0].view_formats.empty()) host.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+  const bool mutable_image = guest.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+  VkFormat format;
+  bool mutable_host = false;
+  if (!storage) {
+    const auto selected = mutable_image ? mutable_texture_views(guest.format, views) : TextureViews{guest.format};
+    const auto base = texture_format(selected.primary);
+    if (!base) return false;
+    format = base.decoded;
+    mutable_host = selected.shared;
+  } else {
+    auto layout = texture_storage(guest.format, mutable_image, views);
+    if (!layout) return false;
+    format = layout.planes()[0].format;
+    mutable_host = layout.planes()[0].shared();
+    *storage = layout;
+  }
+  if (host) {
+    *host = guest;
+    host->pNext = nullptr;  // A host format list is only a hint; MUTABLE alone permits the views.
+    host->format = format;
+    host->tiling = VK_IMAGE_TILING_OPTIMAL;
+    host->usage = (host->usage & ~unusable_usage) | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    host->flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (mutable_host) host->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+  }
   return true;
 }
 std::atomic<bool> linear_refusal_forced{false};
@@ -1119,9 +1318,7 @@ bool host_accepts_image(VkPhysicalDevice physical, const VkImageCreateInfo& info
 bool emulated_image(VkPhysicalDevice physical, const VkImageCreateInfo& info) {
   if (emulated(physical, info.format)) return true;
   if (!texture_format(info.format) || host_accepts_image(physical, info)) return false;
-  TextureStorage storage;
-  VkImageCreateInfo host{};
-  return host_image_info(info, storage, host);
+  return image_storage(info);
 }
 
 VkResult write_activation(const std::shared_ptr<Buffer>& buffer, std::uint32_t value) {
@@ -1503,6 +1700,14 @@ void destroyed(VkImage image) {
 }
 }  // namespace census
 
+// Both maintenance4 and live-image queries describe the guest reservation.
+// An optimal image keeps its blocks and decoded planes in private allocations,
+// so one alignment unit is enough. A mapped linear image needs its full size.
+void guest_image_requirements(VkImageTiling tiling, VkMemoryRequirements& requirements) {
+  if (tiling == VK_IMAGE_TILING_OPTIMAL)
+    requirements.size = std::max<VkDeviceSize>(requirements.alignment, 1);
+}
+
 VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
                                  const VkAllocationCallbacks* alloc, VkImage* out) {
   auto create = vk<PFN_vkCreateImage>(d, "vkCreateImage");
@@ -1533,7 +1738,7 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
   }
   auto img = std::make_shared<Image>();
   VkImageCreateInfo host{};
-  if (!host_image_info(*info, img->storage, host)) {
+  if (!image_storage(*info, &host, &img->storage)) {
     log::error("vulkan", "unsupported emulated compressed image: format={} type={} extent={}x{}x{} "
                         "mips={} layers={} samples={} tiling={} usage={:#x} flags={:#x} chain={}",
                int(info->format), int(info->imageType), info->extent.width, info->extent.height,
@@ -1555,14 +1760,11 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
                 info->extent.height, info->extent.depth, int(info->imageType), info->usage, info->flags);
   }
   if (const auto mode = compression_mode(); mode != 0) {
-    VkDeviceSize decoded = 0;
-    for (const auto& plane : img->storage.planes)
-      for (std::uint32_t mip = 0; mip < info->mipLevels; ++mip)
-        decoded += plane_bytes(plane, std::max(1u, info->extent.width >> mip),
-                               std::max(1u, info->extent.height >> mip)) * info->arrayLayers;
-    TextureStorage storage;
-    VkImageCreateInfo compressed{};
-    const bool shaped = host_image_info(*info, storage, compressed, true) && bc7_format(storage.planes[0].format);
+    // BC7 changes only the backing and view formats. Keep the selected
+    // planes and decoder inputs, including any restricted view list.
+    auto compressed = host;
+    compressed.format = bc7_storage_format(host.format);
+    const bool shaped = bc7_format(compressed.format);
     if (mode == 1 && !(shaped && compressible(physical, compressed))) {
       static std::atomic<int> reported{0};
       if (reported.fetch_add(1) < 4)
@@ -1571,12 +1773,12 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
                   shaped ? "host cannot store it as BC7" : "no BC7 plane for this format");
     }
     if (shaped && compressible(physical, compressed) &&
-        (mode == 1 || memory_pressure(physical, decoded))) {
+        (mode == 1 || memory_pressure(physical, decoded_size(*info, img->storage)))) {
       static std::atomic<bool> reported{false};
       if (!reported.exchange(true))
         log::info("vulkan", "Storing decoded textures as BC7 from a {}x{} texture on ({})",
                   info->extent.width, info->extent.height, mode == 1 ? "always" : "GPU memory threshold");
-      img->storage = std::move(storage);
+      use_bc7_storage(img->storage);
       host = compressed;
     }
   }
@@ -1591,7 +1793,7 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
   const auto size = img->layer_stride * info->arrayLayers;
   VkPhysicalDeviceProperties props{};
   phys<PFN_vkGetPhysicalDeviceProperties>(physical, "vkGetPhysicalDeviceProperties")(physical, &props);
-  for (const auto& plane : img->storage.planes)
+  for (const auto& plane : img->storage.planes())
     if (VkDeviceSize(info->extent.width) * info->extent.height * plane.texel_bytes >
         props.limits.maxStorageBufferRange)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1633,24 +1835,16 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
   }
   if (!img->pageable_source)
     if (auto r = make_buffer(d, size, &private_info, img->shadow); r != VK_SUCCESS) return r;
-  // Optimal compressed images have opaque layouts. Their guest allocation
-  // accounts for the compressed blocks; decoded planes are private resources,
-  // just like the additional mutable-format planes below. In particular, a
-  // mobile texture pool must not reserve RGBA storage for every ASTC image.
   vk<PFN_vkGetBufferMemoryRequirements>(d, "vkGetBufferMemoryRequirements")(
       d, img->shadow->buffer, &img->guest_requirements);
-  // Nothing reads or writes an optimal image's guest memory: its blocks live in
-  // the private source and the decoded image. The guest reserves one alignment
-  // unit instead of a second, unused copy of every compressed texture in VRAM.
-  // A LINEAR image's memory is mapped by the guest and keeps its full size.
-  if (info->tiling == VK_IMAGE_TILING_OPTIMAL)
-    img->guest_requirements.size = std::max<VkDeviceSize>(img->guest_requirements.alignment, 1);
+  guest_image_requirements(info->tiling, img->guest_requirements);
   if (img->pageable_source) {
     img->source_used = std::chrono::steady_clock::now();
     have_pageable_sources.store(true, std::memory_order_relaxed);
     register_pipeline_exit();
   }
-  for (std::size_t i = 1; i < img->storage.planes.size(); ++i) {
+  const auto planes = img->storage.planes();
+  for (std::size_t i = 1; i < planes.size(); ++i) {
     auto companion = std::make_unique<Companion>();
     companion->device = d;
     companion->destroy_image = vk<PFN_vkDestroyImage>(d, "vkDestroyImage");
@@ -1661,7 +1855,7 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
       ci.queueFamilyIndexCount = private_info.queueFamilyIndexCount;
       ci.pQueueFamilyIndices = private_info.pQueueFamilyIndices;
     }
-    ci.format = img->storage.planes[i].format;
+    ci.format = planes[i].format;
     ci.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     bool lazy = false;
     if (auto r = try_lazy_companion(d, ci, *companion, lazy); r != VK_SUCCESS) return r;
@@ -1676,6 +1870,7 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
     img->image = *out;
     if (census::enabled()) census::created(*out, census::decoded);
     std::lock_guard lock(texture_lock);
+    if (!img->companions.empty()) may_have_companions.store(true, std::memory_order_release);
     images[*out] = std::move(img);
   }
   return result;
@@ -1707,6 +1902,7 @@ void VKAPI_CALL destroy_image(VkDevice d, VkImage handle, const VkAllocationCall
       removed = std::move(it->second);
       if (removed->retained) removed->retained->cancelled.store(true, std::memory_order_release);
       images.erase(it);
+      if (images.empty()) may_have_companions.store(false, std::memory_order_release);
     }
     depth_aliases.erase(handle);
     native_blocks.erase(handle);
@@ -1958,9 +2154,7 @@ void VKAPI_CALL destroy_view(VkDevice d, VkImageView view, const VkAllocationCal
 void VKAPI_CALL device_image_requirements(VkDevice d, const VkDeviceImageMemoryRequirements* info,
                                          VkMemoryRequirements2* out) {
   if (emulated_image(device_physical(d), *info->pCreateInfo)) {
-    TextureStorage storage;
-    VkImageCreateInfo image_info{};
-    if (!host_image_info(*info->pCreateInfo, storage, image_info)) {
+    if (!image_storage(*info->pCreateInfo)) {
       // vkCreateImage refuses this descriptor too; report nothing to bind.
       log::error("vulkan", "memory requirements for unsupported emulated compressed image format={}",
                  int(info->pCreateInfo->format));
@@ -1981,16 +2175,14 @@ void VKAPI_CALL device_image_requirements(VkDevice d, const VkDeviceImageMemoryR
     ci.sharingMode = layout.info.sharingMode;
     ci.queueFamilyIndexCount = layout.info.queueFamilyIndexCount;
     ci.pQueueFamilyIndices = layout.info.pQueueFamilyIndices;
-    VkBuffer buffer{};
-    const auto result = vk<PFN_vkCreateBuffer>(d, "vkCreateBuffer")(d, &ci, nullptr, &buffer);
-    if (result != VK_SUCCESS) {
-      out->memoryRequirements = {};
-      log::error("vulkan", "compressed image memory requirements buffer failed: {}", int(result));
-      return;
-    }
-    vk<PFN_vkGetBufferMemoryRequirements>(d, "vkGetBufferMemoryRequirements")(
-        d, buffer, &out->memoryRequirements);
-    vk<PFN_vkDestroyBuffer>(d, "vkDestroyBuffer")(d, buffer, nullptr);
+    // Maintenance4 also provides the matching buffer query. Ask for the
+    // shadow's requirements without creating a temporary driver object.
+    VkDeviceBufferMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS};
+    query.pCreateInfo = &ci;
+    VkMemoryRequirements2 shadow{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    vk<PFN_vkGetDeviceBufferMemoryRequirements>(d, "vkGetDeviceBufferMemoryRequirements")(d, &query, &shadow);
+    out->memoryRequirements = shadow.memoryRequirements;
+    guest_image_requirements(layout.info.tiling, out->memoryRequirements);
     private_dedicated_requirements(out->pNext);
     return;
   }
@@ -2040,6 +2232,15 @@ DepthRegion depth_region(const VkBufferImageCopy& r) {
                              (VkDeviceSize(k) * height + y) * width * 4, VkDeviceSize(width) * 4});
   return region;
 }
+// Multiply in 64 bits before limiting to the copy size. A device limit
+// of 2^26 groups would otherwise wrap the step to zero and stall recording.
+constexpr std::uint32_t depth_batch_words(std::uint32_t max_groups, std::uint32_t count) {
+  return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::uint64_t(max_groups) * 64, count));
+}
+static_assert(depth_batch_words(65535, 65535 * 64 + 1) == 65535 * 64);
+static_assert(depth_batch_words(1u << 26, 65) == 65);
+static_assert(depth_batch_words(UINT32_MAX, 1) == 1);
+
 // Converts scratch words between the guest's D24 buffer layout and the host's
 // D32 float layout, ordered after the transfer that filled them and before the
 // transfer that consumes them.
@@ -2079,13 +2280,13 @@ void convert_depth(VkCommandBuffer cmd, const std::shared_ptr<Buffer>& words, st
   VkPhysicalDeviceProperties props{};
   const auto physical = device_physical(d);
   phys<PFN_vkGetPhysicalDeviceProperties>(physical, "vkGetPhysicalDeviceProperties")(physical, &props);
-  const std::uint32_t step = props.limits.maxComputeWorkGroupCount[0] * 64u;
+  const auto step = depth_batch_words(props.limits.maxComputeWorkGroupCount[0], count);
   memory_barrier(d, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
   FaultPass pass(cmd, {fault_markers::PassKind::depth_conversion,
                        to_unorm ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_X8_D24_UNORM_PACK32,
                        to_unorm ? VK_FORMAT_X8_D24_UNORM_PACK32 : VK_FORMAT_D32_SFLOAT, count, 1, 0,
-                       VkDeviceSize(count) * 4, {ceil_div(std::min(step, count), 64), 1, 1}});
+                       VkDeviceSize(count) * 4, {ceil_div(step, 64), 1, 1}});
   vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
   vk<PFN_vkCmdBindDescriptorSets>(d, "vkCmdBindDescriptorSets")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout,
                                                                 0, 1, &set, 0, nullptr);
@@ -2158,6 +2359,37 @@ std::vector<VkBufferImageCopy> plain_regions(const Info& info) {
   }
   return regions;
 }
+struct BlockRows {
+  VkDeviceSize offset, pitch;  // bytes
+};
+BlockRows buffer_rows(const TextureFormat& format, const VkBufferImageCopy& r, std::uint32_t slice) {
+  const auto width = r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width;
+  const auto height = r.bufferImageHeight ? r.bufferImageHeight : r.imageExtent.height;
+  const auto pitch = VkDeviceSize(ceil_div(width, format.width)) * format.block_bytes;
+  return {r.bufferOffset + slice * pitch * ceil_div(height, format.height), pitch};
+}
+BlockRows image_rows(const Image& img, std::uint32_t mip, std::uint32_t layer, std::uint32_t z,
+                     VkOffset3D offset) {
+  const auto& f = img.format;
+  const auto pitch = VkDeviceSize(ceil_div(mip_extent(img, mip).width, f.width)) * f.block_bytes;
+  return {raw_offset(img, mip, layer, z) + (offset.y / f.height) * pitch +
+              VkDeviceSize(offset.x / f.width) * f.block_bytes,
+          pitch};
+}
+// Full rows of compressed blocks form one contiguous copy per slice. Keep
+// distinct rows for partial-width regions or a padded pitch on either side.
+void append_block_rows(std::vector<VkBufferCopy>& copies, const TextureFormat& format, VkExtent3D extent,
+                       BlockRows src, BlockRows dst) {
+  const auto width = VkDeviceSize(ceil_div(extent.width, format.width)) * format.block_bytes;
+  const auto rows = ceil_div(extent.height, format.height);
+  if (rows && src.pitch == width && dst.pitch == width) {
+    copies.push_back({src.offset, dst.offset, width * rows});
+    return;
+  }
+  copies.reserve(rows);
+  for (std::uint32_t y = 0; y < rows; ++y)
+    copies.push_back({src.offset + y * src.pitch, dst.offset + y * dst.pitch, width});
+}
 void VKAPI_CALL copy_buffer_image(VkCommandBuffer cmd, VkBuffer source, VkImage dest, VkImageLayout layout,
                                   std::uint32_t count, const VkBufferImageCopy* regions) {
   stall_watch::texture_upload();
@@ -2171,22 +2403,13 @@ void VKAPI_CALL copy_buffer_image(VkCommandBuffer cmd, VkBuffer source, VkImage 
   if (!target) return;
   for (std::uint32_t i = 0; i < count; ++i) {
     const auto& r = regions[i];
-    auto e = mip_extent(*img, r.imageSubresource.mipLevel);
-    const auto bw = img->format.width, bh = img->format.height, bytes = img->format.block_bytes;
-    const auto row = ceil_div(r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width, bw);
-    const auto rows = ceil_div(r.bufferImageHeight ? r.bufferImageHeight : r.imageExtent.height, bh);
-    const auto target_row = ceil_div(e.width, bw);
+    std::vector<VkBufferCopy> copies;
     const auto slices = copy_slices(*img, r.imageSubresource.layerCount, r.imageExtent.depth);
     for (std::uint32_t k = 0; k < slices; ++k) {
       const auto [layer, z] = copy_slice(*img, r.imageSubresource.baseArrayLayer, r.imageOffset.z, k);
-      std::vector<VkBufferCopy> copies;
-      for (std::uint32_t y = 0; y < ceil_div(r.imageExtent.height, bh); ++y) {
-        copies.push_back(
-            {r.bufferOffset + VkDeviceSize(k * rows + y) * row * bytes,
-             raw_offset(*img, r.imageSubresource.mipLevel, layer, z) +
-                 (VkDeviceSize(r.imageOffset.y / bh + y) * target_row + r.imageOffset.x / bw) * bytes,
-             VkDeviceSize(ceil_div(r.imageExtent.width, bw)) * bytes});
-      }
+      copies.clear();
+      append_block_rows(copies, img->format, r.imageExtent, buffer_rows(img->format, r, k),
+                        image_rows(*img, r.imageSubresource.mipLevel, layer, z, r.imageOffset));
       vk<PFN_vkCmdCopyBuffer>(d, "vkCmdCopyBuffer")(cmd, source, target->buffer,
                                                     static_cast<std::uint32_t>(copies.size()), copies.data());
       decode_mip(cmd, img, r.imageSubresource.mipLevel, layer, z, layout);
@@ -2207,22 +2430,13 @@ void VKAPI_CALL copy_image_buffer(VkCommandBuffer cmd, VkImage source, VkImageLa
   if (!retained) return;
   for (std::uint32_t i = 0; i < count; ++i) {
     const auto& r = regions[i];
-    auto e = mip_extent(*img, r.imageSubresource.mipLevel);
-    auto bw = img->format.width, bh = img->format.height, bytes = img->format.block_bytes;
-    auto row = ceil_div(r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width, bw);
-    auto rows = ceil_div(r.bufferImageHeight ? r.bufferImageHeight : r.imageExtent.height, bh);
-    auto source_row = ceil_div(e.width, bw);
     std::vector<VkBufferCopy> copies;
     const auto slices = copy_slices(*img, r.imageSubresource.layerCount, r.imageExtent.depth);
     for (std::uint32_t k = 0; k < slices; ++k) {
       const auto [layer, z] = copy_slice(*img, r.imageSubresource.baseArrayLayer, r.imageOffset.z, k);
-      for (std::uint32_t y = 0; y < ceil_div(r.imageExtent.height, bh); ++y) {
-        copies.push_back(
-            {raw_offset(*img, r.imageSubresource.mipLevel, layer, z) +
-                 (VkDeviceSize(r.imageOffset.y / bh + y) * source_row + r.imageOffset.x / bw) * bytes,
-             r.bufferOffset + VkDeviceSize(k * rows + y) * row * bytes,
-             VkDeviceSize(ceil_div(r.imageExtent.width, bw)) * bytes});
-      }
+      append_block_rows(copies, img->format, r.imageExtent,
+                        image_rows(*img, r.imageSubresource.mipLevel, layer, z, r.imageOffset),
+                        buffer_rows(img->format, r, k));
     }
     vk<PFN_vkCmdCopyBuffer>(d, "vkCmdCopyBuffer")(cmd, retained->buffer, dest,
                                                   static_cast<std::uint32_t>(copies.size()), copies.data());
@@ -2302,22 +2516,16 @@ void VKAPI_CALL copy_image(VkCommandBuffer cmd, VkImage source, VkImageLayout so
   }
   for (std::uint32_t i = 0; i < count; ++i) {
     auto& r = regions[i];
-    auto se = mip_extent(*src, r.srcSubresource.mipLevel), de = mip_extent(*dst, r.dstSubresource.mipLevel);
-    auto bw = src->format.width, bh = src->format.height, bytes = src->format.block_bytes;
+    std::vector<VkBufferCopy> copies;
     // Depth slices of a 3D image correspond to array layers of a 2D one.
     const auto slices = copy_slices(*src, r.srcSubresource.layerCount, r.extent.depth);
     for (std::uint32_t k = 0; k < slices; ++k) {
       const auto [src_layer, src_z] = copy_slice(*src, r.srcSubresource.baseArrayLayer, r.srcOffset.z, k);
       const auto [dst_layer, dst_z] = copy_slice(*dst, r.dstSubresource.baseArrayLayer, r.dstOffset.z, k);
-      std::vector<VkBufferCopy> copies;
-      for (std::uint32_t y = 0; y < ceil_div(r.extent.height, bh); ++y) {
-        copies.push_back(
-            {raw_offset(*src, r.srcSubresource.mipLevel, src_layer, src_z) +
-                 (VkDeviceSize(r.srcOffset.y / bh + y) * ceil_div(se.width, bw) + r.srcOffset.x / bw) * bytes,
-             raw_offset(*dst, r.dstSubresource.mipLevel, dst_layer, dst_z) +
-                 (VkDeviceSize(r.dstOffset.y / bh + y) * ceil_div(de.width, bw) + r.dstOffset.x / bw) * bytes,
-             VkDeviceSize(ceil_div(r.extent.width, bw)) * bytes});
-      }
+      copies.clear();
+      append_block_rows(copies, src->format, r.extent,
+                        image_rows(*src, r.srcSubresource.mipLevel, src_layer, src_z, r.srcOffset),
+                        image_rows(*dst, r.dstSubresource.mipLevel, dst_layer, dst_z, r.dstOffset));
       vk<PFN_vkCmdCopyBuffer>(d, "vkCmdCopyBuffer")(cmd, src_buffer->buffer, dst_buffer->buffer,
                                                     static_cast<std::uint32_t>(copies.size()), copies.data());
       decode_mip(cmd, dst, r.dstSubresource.mipLevel, dst_layer, dst_z, dest_layout);
@@ -2379,15 +2587,15 @@ void VKAPI_CALL copy_image2(VkCommandBuffer cmd, const VkCopyImageInfo2* info) {
   copy_image(cmd, info->srcImage, info->srcImageLayout, info->dstImage, info->dstImageLayout,
              info->regionCount, regions.data());
 }
+template <class ImageBarrier>
 std::vector<VkBufferMemoryBarrier> shadow_ownership(VkCommandBuffer cmd, std::uint32_t count,
-                                                    const VkImageMemoryBarrier* barriers) {
+                                                    const ImageBarrier* barriers) {
   std::vector<VkBufferMemoryBarrier> out;
   for (std::uint32_t i = 0; i < count; ++i) {
     auto& barrier = barriers[i];
+    if (barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex) continue;
     auto img = image(barrier.image);
-    if (!img || barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex ||
-        img->shadow_concurrent || img->info.sharingMode == VK_SHARING_MODE_CONCURRENT)
-      continue;
+    if (!img || img->shadow_concurrent || img->info.sharingMode == VK_SHARING_MODE_CONCURRENT) continue;
     auto source = source_buffer(img, cmd);
     if (!source) continue;
     const auto& range = barrier.subresourceRange;
@@ -2420,6 +2628,8 @@ std::vector<VkBufferMemoryBarrier> shadow_ownership(VkCommandBuffer cmd, std::ui
 // Unset when the barriers pass through unchanged.
 template <class Barrier>
 std::optional<std::vector<Barrier>> with_companions(std::uint32_t count, const Barrier* barriers) {
+  if (!count) return std::nullopt;
+  const bool check_companions = may_have_companions.load(std::memory_order_acquire);
   std::optional<std::vector<Barrier>> out;
   auto start = [&](std::uint32_t upto) {
     if (!out) out.emplace(barriers, barriers + upto);
@@ -2427,6 +2637,7 @@ std::optional<std::vector<Barrier>> with_companions(std::uint32_t count, const B
   for (std::uint32_t i = 0; i < count; ++i) {
     if (!barriers[i].image) { start(i); continue; }
     if (out) out->push_back(barriers[i]);
+    if (!check_companions) continue;
     auto img = image(barriers[i].image);
     if (!img || img->companions.empty()) continue;
     start(i + 1);
@@ -2452,11 +2663,25 @@ VkDependencyInfo with_companions(const VkDependencyInfo& info, std::vector<VkIma
   }
   return copy;
 }
+// With no companions, the only image barriers needing translation are null
+// images and queue-family transfers that may also move a shadow buffer.
+template <class Barrier>
+bool forward_image_barriers(std::uint32_t count, const Barrier* barriers) {
+  if (!count) return true;
+  if (may_have_companions.load(std::memory_order_acquire)) return false;
+  return std::all_of(barriers, barriers + count,
+                     [](const auto& b) { return b.image && b.srcQueueFamilyIndex == b.dstQueueFamilyIndex; });
+}
 void VKAPI_CALL barrier(VkCommandBuffer cmd, VkPipelineStageFlags source, VkPipelineStageFlags dest,
                         VkDependencyFlags flags, std::uint32_t memory_count, const VkMemoryBarrier* memory,
                         std::uint32_t buffer_count, const VkBufferMemoryBarrier* buffers,
                         std::uint32_t image_count, const VkImageMemoryBarrier* image_barriers) {
   note_layouts(cmd, image_count, image_barriers);
+  auto submit = [&] {
+    vk<PFN_vkCmdPipelineBarrier>(command_device(cmd), "vkCmdPipelineBarrier")(
+        cmd, source, dest, flags, memory_count, memory, buffer_count, buffers, image_count, image_barriers);
+  };
+  if (forward_image_barriers(image_count, image_barriers)) return submit();
   auto additional = shadow_ownership(cmd, image_count, image_barriers);
   if (!additional.empty()) {
     if (buffer_count) additional.insert(additional.end(), buffers, buffers + buffer_count);
@@ -2470,8 +2695,7 @@ void VKAPI_CALL barrier(VkCommandBuffer cmd, VkPipelineStageFlags source, VkPipe
     image_barriers = images->data();
     image_count = static_cast<std::uint32_t>(images->size());
   }
-  vk<PFN_vkCmdPipelineBarrier>(command_device(cmd), "vkCmdPipelineBarrier")(
-      cmd, source, dest, flags, memory_count, memory, buffer_count, buffers, image_count, image_barriers);
+  submit();
 }
 void VKAPI_CALL wait_events(VkCommandBuffer cmd, std::uint32_t event_count, const VkEvent* events,
                             VkPipelineStageFlags source, VkPipelineStageFlags dest,
@@ -2496,17 +2720,22 @@ void VKAPI_CALL wait_events(VkCommandBuffer cmd, std::uint32_t event_count, cons
 }
 void VKAPI_CALL barrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
   note_layouts(cmd, info);
+  auto submit = [&](const VkDependencyInfo* dependency) {
+    vk<PFN_vkCmdPipelineBarrier2>(command_device(cmd), "vkCmdPipelineBarrier2")(cmd, dependency);
+  };
+  if (forward_image_barriers(info->imageMemoryBarrierCount, info->pImageMemoryBarriers)) return submit(info);
   std::vector<VkBufferMemoryBarrier2> buffers;
-  if (info->bufferMemoryBarrierCount)
-    buffers.assign(info->pBufferMemoryBarriers, info->pBufferMemoryBarriers + info->bufferMemoryBarrierCount);
   for (std::uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
-    auto& b = info->pImageMemoryBarriers[i];
-    VkImageMemoryBarrier legacy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    legacy.image = b.image;
-    legacy.subresourceRange = b.subresourceRange;
-    legacy.srcQueueFamilyIndex = b.srcQueueFamilyIndex;
-    legacy.dstQueueFamilyIndex = b.dstQueueFamilyIndex;
-    for (auto& raw : shadow_ownership(cmd, 1, &legacy)) {
+    auto extra = shadow_ownership(cmd, 1, &info->pImageMemoryBarriers[i]);
+    if (extra.empty()) continue;
+    if (buffers.empty()) {
+      // The guest array can go straight to the driver unless shadow buffers
+      // also need ownership transfers. Keep the original barriers first.
+      buffers.reserve(info->bufferMemoryBarrierCount + extra.size());
+      if (info->bufferMemoryBarrierCount)
+        buffers.assign(info->pBufferMemoryBarriers, info->pBufferMemoryBarriers + info->bufferMemoryBarrierCount);
+    }
+    for (auto& raw : extra) {
       VkBufferMemoryBarrier2 copy{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
       copy.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
       copy.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -2522,9 +2751,11 @@ void VKAPI_CALL barrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
   }
   std::vector<VkImageMemoryBarrier2> images;
   auto copy = with_companions(*info, images);
-  copy.bufferMemoryBarrierCount = static_cast<std::uint32_t>(buffers.size());
-  copy.pBufferMemoryBarriers = buffers.data();
-  vk<PFN_vkCmdPipelineBarrier2>(command_device(cmd), "vkCmdPipelineBarrier2")(cmd, &copy);
+  if (!buffers.empty()) {
+    copy.bufferMemoryBarrierCount = static_cast<std::uint32_t>(buffers.size());
+    copy.pBufferMemoryBarriers = buffers.data();
+  }
+  submit(&copy);
 }
 // vkCmdWaitEvents2 must name the dependencies its vkCmdSetEvent2 did; both
 // gain the same companion barriers.
@@ -2537,11 +2768,22 @@ void VKAPI_CALL wait_events2(VkCommandBuffer cmd, std::uint32_t count, const VkE
                              const VkDependencyInfo* infos) {
   { std::lock_guard lock(texture_lock);
     if (lazy_devices.contains(command_device(cmd))) command_state[cmd].may_wait = true; }
-  std::vector<std::vector<VkImageMemoryBarrier2>> images(count);
-  std::vector<VkDependencyInfo> copies;
   for (std::uint32_t i = 0; i < count; ++i) note_layouts(cmd, &infos[i]);
-  for (std::uint32_t i = 0; i < count; ++i) copies.push_back(with_companions(infos[i], images[i]));
-  vk<PFN_vkCmdWaitEvents2>(command_device(cmd), "vkCmdWaitEvents2")(cmd, count, events, copies.data());
+  std::vector<std::vector<VkImageMemoryBarrier2>> images;
+  std::vector<VkDependencyInfo> copies;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto changed = with_companions(infos[i].imageMemoryBarrierCount, infos[i].pImageMemoryBarriers);
+    if (!changed) continue;
+    if (copies.empty()) {
+      copies.assign(infos, infos + count);
+      images.reserve(count);
+    }
+    auto& storage = images.emplace_back(std::move(*changed));
+    copies[i].imageMemoryBarrierCount = static_cast<std::uint32_t>(storage.size());
+    copies[i].pImageMemoryBarriers = storage.data();
+  }
+  if (!copies.empty()) infos = copies.data();
+  vk<PFN_vkCmdWaitEvents2>(command_device(cmd), "vkCmdWaitEvents2")(cmd, count, events, infos);
 }
 void VKAPI_CALL execute_commands(VkCommandBuffer cmd, std::uint32_t count, const VkCommandBuffer* secondary) {
   vk<PFN_vkCmdExecuteCommands>(command_device(cmd), "vkCmdExecuteCommands")(cmd, count, secondary);
@@ -2685,10 +2927,11 @@ bool image_descriptor(VkDescriptorType type) {
          type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
          type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 }
-bool translate_descriptor(VkDevice d, VkDescriptorImageInfo& info) {
-  std::lock_guard lock(texture_lock);
+// Caller holds texture_lock.
+bool translate_descriptor_locked(VkDevice d, VkDescriptorImageInfo& info) {
+  if (info.imageLayout == VK_IMAGE_LAYOUT_GENERAL) return false;
   auto it = companion_views.find({d, info.imageView});
-  if (it == companion_views.end() || it->second.expired() || info.imageLayout == VK_IMAGE_LAYOUT_GENERAL)
+  if (it == companion_views.end() || it->second.expired())
     return false;
   info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
   return true;
@@ -2701,7 +2944,8 @@ void translate_write(VkDevice d, VkWriteDescriptorSet& write) {
     write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     for (std::uint32_t i = 0; i < write.descriptorCount; ++i) infos[i].imageView = sampled_input_view(infos[i].imageView);
   }
-  for (std::uint32_t i = 0; i < write.descriptorCount; ++i) translate_descriptor(d, infos[i]);
+  std::lock_guard lock(texture_lock);
+  for (std::uint32_t i = 0; i < write.descriptorCount; ++i) translate_descriptor_locked(d, infos[i]);
 }
 // Input attachment writes as sampled image writes (input_attachments.cpp): the
 // converted writes, or empty when there are none.
@@ -2880,21 +3124,30 @@ VkResult VKAPI_CALL create_template(VkDevice d, const VkDescriptorUpdateTemplate
   auto r =
       vk<PFN_vkCreateDescriptorUpdateTemplate>(d, "vkCreateDescriptorUpdateTemplate")(d, host, alloc, out);
   if (r == VK_SUCCESS) {
+    // Pushes need every entry for replay. Ordinary updates only consult the
+    // registry for image layouts or sampled input attachments.
+    if (info->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET &&
+        std::ranges::none_of(std::span(info->pDescriptorUpdateEntries, info->descriptorUpdateEntryCount),
+                             [](const auto& entry) { return image_descriptor(entry.descriptorType); }))
+      return r;
     DescriptorTemplate record;
     if (info->descriptorUpdateEntryCount)
       record.entries.assign(info->pDescriptorUpdateEntries,
                             info->pDescriptorUpdateEntries + info->descriptorUpdateEntryCount);
     record.point = info->pipelineBindPoint;
     std::lock_guard lock(texture_lock);
-    descriptor_templates[*out] = std::move(record);
+    descriptor_templates.insert_or_assign({d, *out}, std::move(record));
   }
   return r;
 }
 void VKAPI_CALL destroy_template(VkDevice d, VkDescriptorUpdateTemplate t,
                                  const VkAllocationCallbacks* alloc) {
+  // The driver can recycle the handle before its destroy call returns.
+  {
+    std::lock_guard lock(texture_lock);
+    if (auto it = descriptor_templates.find({d, t}); it != descriptor_templates.end()) descriptor_templates.erase(it);
+  }
   vk<PFN_vkDestroyDescriptorUpdateTemplate>(d, "vkDestroyDescriptorUpdateTemplate")(d, t, alloc);
-  std::lock_guard lock(texture_lock);
-  descriptor_templates.erase(t);
 }
 void VKAPI_CALL push_template(VkCommandBuffer cmd, VkDescriptorUpdateTemplate t, VkPipelineLayout layout,
                               std::uint32_t set, const void* data) {
@@ -2902,7 +3155,7 @@ void VKAPI_CALL push_template(VkCommandBuffer cmd, VkDescriptorUpdateTemplate t,
   DescriptorTemplate info;
   {
     std::lock_guard lock(texture_lock);
-    info = descriptor_templates.at(t);
+    info = descriptor_templates.at({d, t});
   }
   auto writes = std::make_shared<PushWrites>();
   writes->data.resize(info.entries.size());
@@ -2932,36 +3185,36 @@ void VKAPI_CALL push_template2(VkCommandBuffer cmd, const VkPushDescriptorSetWit
   if (info->pNext) throw std::runtime_error("push descriptor template chain unsupported");
   push_template(cmd, info->descriptorUpdateTemplate, info->layout, info->set, info->pData);
 }
-void VKAPI_CALL update_template(VkDevice d, VkDescriptorSet set, VkDescriptorUpdateTemplate t,
-                                const void* data) {
-  DescriptorTemplate info;
-  bool changed = false;
-  {
-    std::lock_guard lock(texture_lock);
-    if (companion_views.empty() && !sampled_input_reads()) {
-      vk<PFN_vkUpdateDescriptorSetWithTemplate>(d, "vkUpdateDescriptorSetWithTemplate")(d, set, t, data);
-      return;
-    }
-    info = descriptor_templates.at(t);
-  }
-  // Input attachment views may be replaced (sampled_input_view).
-  if (sampled_input_reads())
-    for (const auto& entry : info.entries)
-      changed |= entry.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && entry.descriptorCount;
+// Inspect all views under one lock. A read-only probe must not modify pData.
+bool template_companion_locked(VkDevice d, const DescriptorTemplate& info, const std::byte* data) {
   for (const auto& entry : info.entries) {
-    if (changed) break;
     if (!image_descriptor(entry.descriptorType)) continue;
     for (std::uint32_t i = 0; i < entry.descriptorCount; ++i) {
       VkDescriptorImageInfo image;
-      std::memcpy(&image, static_cast<const std::byte*>(data) + entry.offset + i * entry.stride, sizeof(image));
-      changed |= translate_descriptor(d, image);
+      std::memcpy(&image, data + entry.offset + i * entry.stride, sizeof(image));
+      if (translate_descriptor_locked(d, image)) return true;
     }
   }
-  if (!changed) {
-    vk<PFN_vkUpdateDescriptorSetWithTemplate>(d, "vkUpdateDescriptorSetWithTemplate")(d, set, t, data);
-    return;
+  return false;
+}
+std::vector<std::byte> template_payload(VkDevice d, VkDescriptorUpdateTemplate t, const void* data,
+                                        bool sampled, bool companions) {
+  DescriptorTemplate info;
+  {
+    std::lock_guard lock(texture_lock);
+    const auto it = descriptor_templates.find({d, t});
+    if (it == descriptor_templates.end()) return {};
+    const auto& record = it->second;
+    sampled = sampled && std::ranges::any_of(record.entries, [](const auto& entry) {
+      return entry.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && entry.descriptorCount;
+    });
+    if (!sampled && (!companions || !template_companion_locked(d, record, static_cast<const std::byte*>(data))))
+      return {};
+    // Copy metadata only if this update needs a translated payload.
+    info = record;
   }
   std::size_t bytes = 0;
+  bool disjoint = true;
   for (const auto& entry : info.entries) {
     if (!entry.descriptorCount) continue;
     auto size = entry.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ? std::size_t(1) :
@@ -2969,57 +3222,95 @@ void VKAPI_CALL update_template(VkDevice d, VkDescriptorSet set, VkDescriptorUpd
         entry.descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_NV ? sizeof(VkAccelerationStructureNV) :
         descriptor_size(entry.descriptorType);
     auto stride = entry.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ? std::size_t(1) : entry.stride;
+    if (entry.offset < bytes || (entry.descriptorCount > 1 && stride < size)) disjoint = false;
     bytes = std::max(bytes, entry.offset + (entry.descriptorCount - 1) * stride + size);
   }
-  std::vector<std::byte> payload(bytes);
-  if (bytes) std::memcpy(payload.data(), data, bytes);
-  for (const auto& entry : info.entries) {
-    if (!image_descriptor(entry.descriptorType)) continue;
-    for (std::uint32_t i = 0; i < entry.descriptorCount; ++i) {
-      auto* slot = payload.data() + entry.offset + i * entry.stride;
-      VkDescriptorImageInfo image;
-      std::memcpy(&image, slot, sizeof(image));
-      if (entry.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && sampled_input_reads())
-        image.imageView = sampled_input_view(image.imageView);
-      translate_descriptor(d, image);
-      std::memcpy(slot, &image, sizeof(image));
+  const auto* first = static_cast<const std::byte*>(data);
+  std::vector<std::byte> payload(first, first + bytes);
+  auto visit = [&](auto translate) {
+    for (const auto& entry : info.entries) {
+      if (!image_descriptor(entry.descriptorType)) continue;
+      for (std::uint32_t i = 0; i < entry.descriptorCount; ++i) {
+        auto* slot = payload.data() + entry.offset + i * entry.stride;
+        VkDescriptorImageInfo image;
+        std::memcpy(&image, slot, sizeof(image));
+        translate(entry.descriptorType, image);
+        std::memcpy(slot, &image, sizeof(image));
+      }
+    }
+  };
+  auto input = [](VkDescriptorType type, VkDescriptorImageInfo& image) {
+    if (type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) image.imageView = sampled_input_view(image.imageView);
+  };
+  // Batch companion lookups without nesting the sampled input registry lock.
+  // Aliased slots must still be processed in the guest's original order.
+  if (sampled && companions && !disjoint) {
+    visit([&](VkDescriptorType type, VkDescriptorImageInfo& image) {
+      input(type, image);
+      std::lock_guard lock(texture_lock);
+      translate_descriptor_locked(d, image);
+    });
+  } else {
+    if (sampled) visit(input);
+    if (companions) {
+      std::lock_guard lock(texture_lock);
+      visit([&](VkDescriptorType, VkDescriptorImageInfo& image) { translate_descriptor_locked(d, image); });
     }
   }
-  vk<PFN_vkUpdateDescriptorSetWithTemplate>(d, "vkUpdateDescriptorSetWithTemplate")(d, set, t, payload.data());
+  return payload;
 }
-void VKAPI_CALL format_properties(VkPhysicalDevice p, VkFormat f, VkFormatProperties* out) {
-  auto query = phys<PFN_vkGetPhysicalDeviceFormatProperties>(p, "vkGetPhysicalDeviceFormatProperties");
-  query(p, f, out);
-  if (emulated(p, f)) {
-    VkFormatProperties backing{};
-    query(p, texture_format(f).decoded, &backing);
-    out->linearTilingFeatures = 0;
-    out->bufferFeatures = 0;
-    out->optimalTilingFeatures =
+void VKAPI_CALL update_template(VkDevice d, VkDescriptorSet set, VkDescriptorUpdateTemplate t,
+                                const void* data) {
+  const bool companions = companion_view_count.load(std::memory_order_acquire) != 0;
+  const bool sampled = sampled_input_reads();
+  std::vector<std::byte> payload;
+  if (companions || sampled) payload = template_payload(d, t, data, sampled, companions);
+  // Host callbacks may create or destroy templates. Never call them under texture_lock.
+  vk<PFN_vkUpdateDescriptorSetWithTemplate>(d, "vkUpdateDescriptorSetWithTemplate")(
+      d, set, t, payload.empty() ? data : payload.data());
+}
+// Both query versions already have the native feature bits. Use that answer
+// to choose a backing once and keep the 32-bit and 64-bit results consistent.
+void guest_format_properties(VkPhysicalDevice p, VkFormat f, VkFormatProperties& out, void* chain) {
+  const bool decode = emulated(p, f, &out);
+  if (decode) {
+    const auto backing = native_format_properties(p, texture_format(f).decoded);
+    out.linearTilingFeatures = 0;
+    out.bufferFeatures = 0;
+    out.optimalTilingFeatures =
         backing.optimalTilingFeatures &
         (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+  } else if (f == VK_FORMAT_R8G8_UNORM && emulated_density_maps(p)) {
+    out.optimalTilingFeatures |= VK_FORMAT_FEATURE_FRAGMENT_DENSITY_MAP_BIT_EXT;
+  } else {
+    return;
   }
-  if (f == VK_FORMAT_R8G8_UNORM && emulated_density_maps(p))
-    out->optimalTilingFeatures |= VK_FORMAT_FEATURE_FRAGMENT_DENSITY_MAP_BIT_EXT;
+  for (auto* next = static_cast<VkBaseOutStructure*>(chain); next; next = next->pNext) {
+    if (next->sType != VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) continue;
+    auto& p3 = *reinterpret_cast<VkFormatProperties3*>(next);
+    if (decode) {
+      p3.linearTilingFeatures = 0;
+      p3.optimalTilingFeatures = out.optimalTilingFeatures;
+      p3.bufferFeatures = 0;
+    } else {
+      p3.optimalTilingFeatures |= VK_FORMAT_FEATURE_2_FRAGMENT_DENSITY_MAP_BIT_EXT;
+    }
+  }
+}
+void VKAPI_CALL format_properties(VkPhysicalDevice p, VkFormat f, VkFormatProperties* out) {
+  *out = native_format_properties(p, f);
+  guest_format_properties(p, f, *out, nullptr);
 }
 void VKAPI_CALL format_properties2(VkPhysicalDevice p, VkFormat f, VkFormatProperties2* out) {
-  phys<PFN_vkGetPhysicalDeviceFormatProperties2>(p, "vkGetPhysicalDeviceFormatProperties2")(p, f, out);
-  format_properties(p, f, &out->formatProperties);
-  if (f == VK_FORMAT_R8G8_UNORM && emulated_density_maps(p))
-    for (auto* next = static_cast<VkBaseOutStructure*>(out->pNext); next; next = next->pNext)
-      if (next->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3)
-        reinterpret_cast<VkFormatProperties3*>(next)->optimalTilingFeatures |=
-            VK_FORMAT_FEATURE_2_FRAGMENT_DENSITY_MAP_BIT_EXT;
-  if (emulated(p, f))
-    for (auto* next = static_cast<VkBaseOutStructure*>(out->pNext); next; next = next->pNext) {
-      if (next->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
-        auto& p3 = *reinterpret_cast<VkFormatProperties3*>(next);
-        p3.linearTilingFeatures = out->formatProperties.linearTilingFeatures;
-        p3.optimalTilingFeatures = out->formatProperties.optimalTilingFeatures;
-        p3.bufferFeatures = 0;
-      }
-    }
+  native_format_properties2(p, f, out);
+  guest_format_properties(p, f, out->formatProperties, out->pNext);
+}
+// Both Vulkan image format queries require zero capabilities for an
+// unsupported shape. This exception applies only to the base properties.
+VkResult unsupported_image_properties(VkImageFormatProperties* out) {
+  *out = {};
+  return VK_ERROR_FORMAT_NOT_SUPPORTED;
 }
 // What a decoded image of the guest's format can be: the host's answer for
 // its storage. LINEAR is reported unsupported, as on the hosts it serves.
@@ -3030,29 +3321,28 @@ VkResult decoded_image_properties(VkPhysicalDevice p, VkFormat f, VkImageType ty
   VkImageCreateInfo guest{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, chain, flags, type, f, {1, 1, 1}, 1, 1,
                           VK_SAMPLE_COUNT_1_BIT, tiling, usage};
   VkImageCreateInfo host{};
-  TextureStorage storage;
-  if (!host_image_info(guest, storage, host)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+  if (!image_storage(guest, &host)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
   auto r = phys<PFN_vkGetPhysicalDeviceImageFormatProperties>(p, "vkGetPhysicalDeviceImageFormatProperties")(
       p, host.format, type, tiling, host.usage, host.flags, out);
   if (r == VK_SUCCESS) {
-    VkPhysicalDeviceProperties props{};
-    phys<PFN_vkGetPhysicalDeviceProperties>(p, "vkGetPhysicalDeviceProperties")(p, &props);
+    const auto limits = NativeFormats::read_limits(p, native_formats(p));
+    if (!limits) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    out->maxResourceSize = std::min(out->maxResourceSize, VkDeviceSize(props.limits.maxStorageBufferRange));
+    out->maxResourceSize = std::min(out->maxResourceSize, VkDeviceSize(limits->storage_range));
   }
   return r;
 }
 // `chain` is the guest VkPhysicalDeviceImageFormatInfo2 chain, or nullptr.
 VkResult image_properties_chained(VkPhysicalDevice p, VkFormat f, VkImageType type, VkImageTiling tiling,
                                   VkImageUsageFlags usage, VkImageCreateFlags flags, const void* chain,
-                                  VkImageFormatProperties* out) {
+                                  bool emulate, VkImageFormatProperties* out) {
   if (emulated_density_maps(p)) {
     // A density-only image is created as a sampled image (chain.cpp).
     usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT);
     if (!usage) usage = VK_IMAGE_USAGE_SAMPLED_BIT;
     flags &= ~VkImageCreateFlags(VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT);
   }
-  if (!emulated(p, f)) {
+  if (!emulate) {
     auto r = phys<PFN_vkGetPhysicalDeviceImageFormatProperties>(p, "vkGetPhysicalDeviceImageFormatProperties")(
         p, f, type, tiling, usage, flags, out);
     if (r == VK_ERROR_FORMAT_NOT_SUPPORTED && texture_format(f)) {
@@ -3066,12 +3356,13 @@ VkResult image_properties_chained(VkPhysicalDevice p, VkFormat f, VkImageType ty
     }
     return r;
   }
-  return decoded_image_properties(p, f, type, tiling, usage, flags, chain, out);
+  const auto result = decoded_image_properties(p, f, type, tiling, usage, flags, chain, out);
+  return result == VK_ERROR_FORMAT_NOT_SUPPORTED ? unsupported_image_properties(out) : result;
 }
 VkResult VKAPI_CALL image_properties(VkPhysicalDevice p, VkFormat f, VkImageType type, VkImageTiling tiling,
                                      VkImageUsageFlags usage, VkImageCreateFlags flags,
                                      VkImageFormatProperties* out) {
-  return image_properties_chained(p, f, type, tiling, usage, flags, nullptr, out);
+  return image_properties_chained(p, f, type, tiling, usage, flags, nullptr, emulated(p, f), out);
 }
 VkResult VKAPI_CALL image_properties2(VkPhysicalDevice p, const VkPhysicalDeviceImageFormatInfo2* info,
                                       VkImageFormatProperties2* out) {
@@ -3098,12 +3389,19 @@ VkResult VKAPI_CALL image_properties2(VkPhysicalDevice p, const VkPhysicalDevice
     return result;
   }
   // Only a format list may extend the query; it narrows the views as at creation.
-  if (out->pNext) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+  if (out->pNext) return unsupported_image_properties(&out->imageFormatProperties);
   return image_properties_chained(p, info->format, info->type, info->tiling, info->usage, info->flags,
-                                  info->pNext, &out->imageFormatProperties);
+                                  info->pNext, true, &out->imageFormatProperties);
 }
 void VKAPI_CALL features(VkPhysicalDevice p, VkPhysicalDeviceFeatures* out) {
-  phys<PFN_vkGetPhysicalDeviceFeatures>(p, "vkGetPhysicalDeviceFeatures")(p, out);
+  auto* formats = native_formats(p);
+  if (formats && formats->features) {
+    *out = *formats->features;
+  } else {
+    const auto before = formats ? formats->key : NativeFormats::Key{};
+    phys<PFN_vkGetPhysicalDeviceFeatures>(p, "vkGetPhysicalDeviceFeatures")(p, out);
+    if (formats && formats->key == before) formats->features = *out;
+  }
   guest_texture_features(p, *out);
 }
 void VKAPI_CALL features2(VkPhysicalDevice p, VkPhysicalDeviceFeatures2* out) {
@@ -3271,11 +3569,12 @@ VkResult materialize_companion_impl(const std::shared_ptr<Image>& img, std::size
   if (auto r = write_activation(companion.activation, 1); r != VK_SUCCESS) return r;
   for (const auto& [mip, layer, z] : img->uploaded) {
     auto extent = mip_extent(*img, mip);
-    DecodeRegion region{texture_format(img->storage.planes[plane].decode), extent.width, extent.height,
+    const auto& target = img->storage.planes()[plane];
+    DecodeRegion region{texture_format(target.decode), extent.width, extent.height,
         ceil_div(extent.width, img->format.width),
         static_cast<std::uint32_t>(raw_offset(*img, mip, layer, z) / 4)};
-    region.format.decoded = img->storage.planes[plane].format;
-    region.format.texel_bytes = img->storage.planes[plane].texel_bytes;
+    region.format.decoded = target.format;
+    region.format.texel_bytes = target.texel_bytes;
     init.decodes.push_back(record_decode_image(d, cmd, source->buffer, source->size,
         companion.storage_views.at(mip), companion.activation->buffer, region,
         img->info.imageType == VK_IMAGE_TYPE_3D, img->info.imageType == VK_IMAGE_TYPE_3D ? z : layer));
@@ -3338,7 +3637,7 @@ VkResult submit_textures(VkQueue queue, std::uint32_t count, const Submit* submi
   // Before a potentially blocked producer enters a guest queue, back its
   // companions. Existing deferred producers have no unresolved guest waits.
   if (!finite) for (const auto& upload : uploads) {
-    for (std::size_t plane = 1; plane < upload.image->storage.planes.size(); ++plane)
+    for (std::size_t plane = 1; plane < upload.image->storage.planes().size(); ++plane)
       if (auto r = materialize_companion(upload.image, plane); r != VK_SUCCESS) return r;
   }
   std::shared_ptr<TextureProducer> producer;
@@ -3619,13 +3918,12 @@ std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, 
                                                VkDeviceSize dest_size, const DecodeRegion& region,
                                                const fault_markers::Site& site) {
   auto resources = std::make_shared<DecodeResources>();
-  // Batman: Arkham Shadow lost the device on the RX 9070 XT during this
-  // format's first decode. Keep each workgroup within one compressed block.
-  const bool block_decode = region.format.compressed == VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK;
-  resources->pipeline = block_decode ? image_pipeline(d, astc_hdr_6x6_mode) : pipeline(d);
+  // One workgroup per ASTC block, or 8x8 ETC2/EAC blocks per workgroup.
+  const bool is_astc = astc(region.format.compressed);
+  resources->pipeline = is_astc ? pipeline(d) : image_pipeline(d, etc2_decode_mode);
   count_pass(decode_passes, cmd);
-  const auto tile = block_decode ? 6u : 8u;
-  const std::uint32_t groups[] = {ceil_div(region.width, tile), ceil_div(region.height, tile), 1};
+  const std::uint32_t groups[] = {ceil_div(region.width, is_astc ? region.format.width : 32u),
+                                  ceil_div(region.height, is_astc ? region.format.height : 32u), 1};
   FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode, region, region.format.decoded, source_size,
                                   groups, site));
   bind_texture(*resources, cmd, source, source_size, dest, dest_size);
@@ -3672,7 +3970,8 @@ std::shared_ptr<DecodeResources> record_decode_image(VkDevice d, VkCommandBuffer
   resources->pipeline = image_pipeline(d, region.format.decoded == VK_FORMAT_R8G8B8A8_UNORM
       ? (volume ? 6u : 5u) : (volume ? 3u : 1u) + unsigned(srgb));
   count_pass(decode_passes, cmd);
-  const std::uint32_t groups[] = {ceil_div(region.width, 8), ceil_div(region.height, 8), 1};
+  const std::uint32_t groups[] = {ceil_div(region.width, region.format.width),
+                                  ceil_div(region.height, region.format.height), 1};
   FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode_image, region, region.format.decoded, source_size,
                                   groups, site));
   bind_texture(*resources, cmd, source, source_size, activation, sizeof(std::uint32_t), destination);
@@ -3758,77 +4057,37 @@ TextureFormat texture_format(VkFormat format) {
 }
 TextureStorage texture_storage(VkFormat format, bool mutable_format, std::span<const VkFormat> view_formats,
                                bool compressed) {
-  const auto base = texture_format(format);
+  const auto [primary, alternate, shared] =
+      mutable_format ? mutable_texture_views(format, view_formats) : TextureViews{format};
+  const auto base = texture_format(primary);
   if (!base) return {};
-  if (format >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK) {
-    // Views as the same-footprint UNORM or SRGB format would need an LDR plane too.
-    if (mutable_format && std::ranges::any_of(view_formats, [&](VkFormat view) { return view != format; }))
-      return {};
-    TextureStorage storage;
-    storage.planes = {{base.decoded, {}, {format}, format, base.texel_bytes}};
-    return storage;
-  }
-  // Each decoded compatibility class is a pair of adjacent enums from
-  // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK (147, odd) to VK_FORMAT_ASTC_12x12_SRGB_BLOCK
-  // (184): the odd UNORM member, then its SRGB (ETC2, ASTC) or SNORM (EAC) partner.
-  const auto first = static_cast<VkFormat>((format - 1) | 1);
-  const auto second = static_cast<VkFormat>(first + 1);
-  bool with_first = false, with_second = false;
-  if (!mutable_format) {
-    (format == first ? with_first : with_second) = true;
-  } else if (view_formats.empty()) {
-    with_first = with_second = true;
-  } else {
-    for (auto view : view_formats) {
-      if (view == first) with_first = true;
-      else if (view == second) with_second = true;
-      else return {};
-    }
-  }
-  auto plane = [](VkFormat f) {
-    auto t = texture_format(f);
-    return TextureStorage::Plane{t.decoded, {}, {f}, f, t.texel_bytes};
-  };
   TextureStorage storage;
-  if (with_first != with_second) {
-    storage.planes = {plane(with_first ? first : second)};
-  } else if (first <= VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK) {
-    // ETC2 decodes identically for UNORM and SRGB; only the view's transfer
-    // function differs, so one mutable RGBA8 image serves both views.
-    storage.planes = {{VK_FORMAT_R8G8B8A8_UNORM, {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB},
-                       {first, second}, second, 4}};
+  if (shared) {
+    storage = TextureStorage({base.decoded, base.compressed, alternate, base.texel_bytes,
+                              alternate, VK_FORMAT_R8G8B8A8_SRGB});
   } else {
-    // ASTC UNORM defaults to the owner-approved decode_unorm8 precision
-    // while SRGB views use the sRGB decode to 8 bits; EAC UNORM and SNORM read
-    // the same bits as different values. Each format gets its own plane, the
-    // image format's first.
-    storage.planes = {plane(format), plane(format == first ? second : first)};
-  }
-  if (compressed) {
-    auto bc7 = [](VkFormat& f) {
-      if (f == VK_FORMAT_R8G8B8A8_UNORM) f = VK_FORMAT_BC7_UNORM_BLOCK;
-      else if (f == VK_FORMAT_R8G8B8A8_SRGB) f = VK_FORMAT_BC7_SRGB_BLOCK;
+    auto plane = [](const TextureFormat& t) {
+      return TextureStorage::Plane{t.decoded, t.compressed, t.compressed, t.texel_bytes};
     };
-    for (auto& p : storage.planes) {
-      bc7(p.format);
-      for (auto& f : p.view_formats) bc7(f);
-    }
+    storage = alternate ? TextureStorage(plane(base), plane(texture_format(alternate)))
+                        : TextureStorage(plane(base));
   }
+  if (compressed) use_bc7_storage(storage);
   return storage;
 }
 std::optional<TextureView> texture_view(const TextureStorage& storage, VkFormat format, VkFormat decode_mode) {
   const bool linear_astc = (format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK &&
       format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && (format & 1)) ||
       (format >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && format <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK);
-  for (std::size_t i = 0; i < storage.planes.size(); ++i) {
-    const auto& p = storage.planes[i];
-    if (std::ranges::find(p.guest_views, format) == p.guest_views.end()) continue;
+  const auto planes = storage.planes();
+  for (std::size_t i = 0; i < planes.size(); ++i) {
+    const auto& p = planes[i];
+    const bool alternate = p.shared() && p.alternate_guest == format;
+    if (p.guest != format && !alternate) continue;
     // A BC7 plane holds the UNORM8 decode, re-encoded.
     const auto stored = p.format == VK_FORMAT_BC7_UNORM_BLOCK ? VK_FORMAT_R8G8B8A8_UNORM : p.format;
     if (linear_astc && decode_mode != VK_FORMAT_UNDEFINED && stored != decode_mode) continue;
-    if (p.view_formats.empty()) return TextureView{i, p.format};
-    const auto view = std::ranges::find(p.guest_views, format) - p.guest_views.begin();
-    return TextureView{i, p.view_formats.at(view)};
+    return TextureView{i, alternate ? p.alternate_format : p.format};
   }
   return std::nullopt;
 }
@@ -3838,7 +4097,7 @@ void force_texture_compression(int mode) { compression_forced.store(mode, std::m
 std::vector<VkImage> emulated_texture_planes(VkImage handle) {
   std::vector<VkImage> out;
   if (auto img = image(handle))
-    for (std::size_t i = 0; i < img->storage.planes.size(); ++i) out.push_back(img->plane(i));
+    for (std::size_t i = 0; i < img->storage.planes().size(); ++i) out.push_back(img->plane(i));
   return out;
 }
 void texture_extensions(VkPhysicalDevice physical, std::vector<VkExtensionProperties>& extensions) {
@@ -3857,13 +4116,36 @@ void texture_extensions(VkPhysicalDevice physical, std::vector<VkExtensionProper
     extensions.push_back(hdr);
   }
 }
-bool guest_astc_hdr(VkPhysicalDevice physical) {
-  for (int f = VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK; f <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK; ++f) {
-    VkFormatProperties props{};
-    format_properties(physical, static_cast<VkFormat>(f), &props);
-    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return false;
+namespace {
+// Many footprints decode to the same host format. When that format is
+// sampleable, both native and decoded images meet the feature requirement.
+// Otherwise every affected footprint must be supported natively.
+struct SampledFormats {
+  VkPhysicalDevice physical;
+  bool all_sampled = true;
+  std::array<VkFormat, 4> sampled{};  // LDR and ETC2/EAC share both RGBA8 formats.
+  std::size_t count = 0;
+
+  bool supports(int first, int last) {
+    for (int f = first; f <= last; ++f) {
+      auto format = static_cast<VkFormat>(f);
+      const auto backing = texture_format(format).decoded;
+      const auto end = sampled.begin() + count;
+      if (std::find(sampled.begin(), end, backing) != end) continue;
+      const auto properties = native_format_properties(physical, backing);
+      if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
+        if (count < sampled.size()) sampled[count++] = backing;
+      } else {
+        all_sampled = false;
+        if (emulated(physical, format)) return false;
+      }
+    }
+    return true;
   }
-  return true;
+};
+}  // namespace
+bool guest_astc_hdr(VkPhysicalDevice physical) {
+  return SampledFormats{physical}.supports(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK);
 }
 bool host_astc_hdr(VkPhysicalDevice physical) { return !emulated(physical, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK); }
 void host_astc_hdr_features(VkPhysicalDevice physical, const void* chain) {
@@ -3878,16 +4160,20 @@ void host_astc_hdr_features(VkPhysicalDevice physical, const void* chain) {
   }
 }
 void guest_texture_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures& out) {
-  auto supported = [&](int first, int last) {
-    for (int f = first; f <= last; ++f) {
-      VkFormatProperties props{};
-      format_properties(physical, static_cast<VkFormat>(f), &props);
-      if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return false;
-    }
-    return true;
-  };
-  out.textureCompressionASTC_LDR = supported(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
-  out.textureCompressionETC2 = supported(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_EAC_R11G11_SNORM_BLOCK);
+  auto* cache = native_formats(physical);
+  if (cache && cache->all_sampled) {
+    out.textureCompressionASTC_LDR = out.textureCompressionETC2 = VK_TRUE;
+    return;
+  }
+  const auto before = cache ? cache->key : NativeFormats::Key{};
+  SampledFormats formats{physical};
+  out.textureCompressionASTC_LDR =
+      formats.supports(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+  out.textureCompressionETC2 =
+      formats.supports(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_EAC_R11G11_SNORM_BLOCK);
+  // Native support can be overridden. Only a complete set of sampleable
+  // decode backings guarantees support independently of the current settings.
+  if (cache && cache->key == before) cache->all_sampled = formats.all_sampled;
 }
 VkResult host_texture_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures& requested) {
   VkPhysicalDeviceFeatures native{};
@@ -4079,6 +4365,7 @@ void release_texture_device(VkDevice device) {
       removed_images.push_back(std::move(p.second));
       return true;
     });
+    if (images.empty()) may_have_companions.store(false, std::memory_order_release);
     std::erase_if(depth_aliases, [&](const auto& p) { return p.second == device; });
     std::erase_if(scratch_trims, [&](const auto& p) { return p.first.first == device; });
     std::erase_if(scratch_pools, [&](auto& p) {
@@ -4092,6 +4379,7 @@ void release_texture_device(VkDevice device) {
       return !image || image->device == device;
     });
     companion_view_count.store(companion_views.size(), std::memory_order_release);
+    std::erase_if(descriptor_templates, [&](const auto& entry) { return entry.first.first == device; });
     lazy_devices.erase(device);
     source_workers.erase(device);
   }

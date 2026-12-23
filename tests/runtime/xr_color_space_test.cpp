@@ -730,6 +730,24 @@ TEST_CASE("XR guest first wait establishes attachment layouts and handoff copies
   }
 }
 
+TEST_CASE("XR submitted swapchains remain unique and ordered after spilling frame storage") {
+  std::array<std::byte, 32> local;
+  std::pmr::monotonic_buffer_resource storage(local.data(), local.size());
+  venture::hle::openxr::FrameSwapchains seen(&storage);
+  std::set<XrSwapchain> expected;
+  std::array<std::uintptr_t, 64> tokens{};
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    const auto handle = reinterpret_cast<XrSwapchain>(&tokens[(17 * i) % tokens.size()]);
+    CHECK_FALSE(seen.contains(handle));
+    seen.insert(handle);
+    seen.insert(handle);
+    CHECK(seen.contains(handle));
+    expected.insert(handle);
+  }
+  CHECK(seen.size() == expected.size());
+  CHECK(std::equal(seen.begin(), seen.end(), expected.begin(), expected.end()));
+}
+
 TEST_CASE("XR lazy swapchains retain guest color and recycle only inactive host chains") {
   venture::test::ZeroCopySetting copies("0");  // the copy path
   namespace g = venture::hle::openxr::guest;
@@ -909,7 +927,8 @@ TEST_CASE("XR lazy swapchains retain guest color and recycle only inactive host 
     CHECK(venture::hle::openxr::state().host_evictions > 0);
     // A frame that genuinely needs 17 distinct host chains cannot fit. Never
     // steal a pinned member merely to make the next allocation succeed.
-    std::set<XrSwapchain> oversized(chains.begin(), chains.begin() + 17);
+    venture::hle::openxr::FrameSwapchains oversized;
+    for (int i = 0; i < 17; ++i) oversized.insert(chains[i]);
     std::map<XrSwapchain, XrSwapchain> pinned;
     for (auto chain : oversized) {
       const auto& record = venture::hle::openxr::state().swapchains.at(chain);
@@ -925,7 +944,7 @@ TEST_CASE("XR lazy swapchains retain guest color and recycle only inactive host 
       // other resident is frame-pinned, so eviction must leave this one alone.
       auto& state = venture::hle::openxr::state();
       XrSwapchain victim{}, missing{};
-      std::set<XrSwapchain> frame_set;
+      venture::hle::openxr::FrameSwapchains frame_set;
       for (auto chain : chains) {
         if (state.swapchains.at(chain).host_handle) {
           if (!victim && chain != chains.back()) victim = chain;
@@ -1020,7 +1039,9 @@ TEST_CASE("XR lazy swapchains retain guest color and recycle only inactive host 
       REQUIRE(g::xrReleaseSwapchainImage(again, nullptr) == XR_SUCCESS);
       {
         std::lock_guard lock(venture::hle::openxr::state().mutex);
-        CHECK(venture::hle::openxr::prepare_swapchains({again}) == XR_SUCCESS);
+        venture::hle::openxr::FrameSwapchains frame;
+        frame.insert(again);
+        CHECK(venture::hle::openxr::prepare_swapchains(frame) == XR_SUCCESS);
         CHECK(venture::hle::openxr::state().swapchains.at(again).host_handle != XR_NULL_HANDLE);
       }
       CHECK(ventureMockXrStats().live_swapchains == live);
@@ -1425,6 +1446,16 @@ TEST_CASE("XR views wider than a fixed host field of view present through the cr
     CHECK(wide.subimages[i].imageRect.extent.width == 400 - right_pixels);
     CHECK(wide.subimages[i].imageRect.offset.y == up_pixels);
     CHECK(wide.subimages[i].imageRect.extent.height == 300 - up_pixels);
+  }
+  // Repeated fields suppress duplicate diagnostics. The wider eye still needs
+  // its own crop on every frame, while the matching eye stays untouched.
+  for (int frame = 0; frame < 2; ++frame) {
+    const auto mixed = submit(host_fov, symmetric);
+    CHECK(mixed.subimages[0].imageRect.extent.width == 400);
+    CHECK(mixed.subimages[0].imageRect.offset.y == 0);
+    CHECK(mixed.subimages[1].imageRect.extent.width == 400 - right_pixels);
+    CHECK(mixed.subimages[1].imageRect.offset.y == up_pixels);
+    CHECK(mixed.fov[1].angleRight == doctest::Approx(host_fov.angleRight));
   }
   // Views that match the host's, or are narrower, reach it as submitted.
   const auto matching = submit(host_fov, host_fov);

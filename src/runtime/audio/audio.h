@@ -222,7 +222,8 @@ class Stream : public std::enable_shared_from_this<Stream> {
   float before_zero_ = 0;
   bool sounded_ = false;
   void render(float* output, const float* input, std::uint32_t frames);
-  void track_gaps(const float* frames, std::uint32_t count);  // producer side, io_lock
+  // Producer side, io_lock held.
+  void track_gaps(const float* frames, std::uint32_t count, std::uint32_t non_silent);
 };
 
 class Backend {

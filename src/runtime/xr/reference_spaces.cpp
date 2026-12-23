@@ -29,10 +29,12 @@ struct Sample {
   std::optional<XrPosef> origin;
 };
 
-XrSpace create(XrSession session, XrReferenceSpaceType type) {
+XrSpace create(XrSession session, XrReferenceSpaceType type, XrResult* status = nullptr) {
   XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, type, {{0, 0, 0, 1}, {0, 0, 0}}};
   XrSpace space{};
-  return XR_SUCCEEDED(xrCreateReferenceSpace(session, &info, &space)) ? space : XR_NULL_HANDLE;
+  const auto result = xrCreateReferenceSpace(session, &info, &space);
+  if (status) *status = result;
+  return XR_SUCCEEDED(result) ? space : XR_NULL_HANDLE;
 }
 
 bool locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocationFlags needed, XrPosef& pose) {
@@ -51,12 +53,14 @@ Sample measure(XrSession session) {
   std::int64_t monotonic{};
   if (XR_FAILED(clock_sample(&now, &monotonic))) return {};
   // LOCAL_FLOOR is absent on a host without XR_EXT_local_floor.
+  XrResult stage_result{};
   const auto local = create(session, XR_REFERENCE_SPACE_TYPE_LOCAL),
              floor = create(session, XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR),
-             stage = create(session, XR_REFERENCE_SPACE_TYPE_STAGE),
+             stage = create(session, XR_REFERENCE_SPACE_TYPE_STAGE, &stage_result),
              view = create(session, XR_REFERENCE_SPACE_TYPE_VIEW);
-  // A host without STAGE has nothing to measure against or to replace with.
-  Sample sample{.settled = !stage};
+  // A host without STAGE has nothing to measure against. Other failures,
+  // such as a temporary space limit, leave the next request free to retry.
+  Sample sample{.settled = stage_result == XR_ERROR_REFERENCE_SPACE_UNSUPPORTED};
   auto& origin = sample.origin;
   XrPosef local_at{}, floor_at{}, head{};
   constexpr auto placed = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;

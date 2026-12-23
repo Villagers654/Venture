@@ -655,7 +655,7 @@ bool eye_slice_check_due(Swapchain& r) {
   return checks.fetch_add(1, std::memory_order_relaxed) < 4;
 }
 }  // namespace
-XrResult prepare_swapchains(const std::set<XrSwapchain>& submitted, bool force_opaque, const UnderlayAlpha* underlay,
+XrResult prepare_swapchains(const FrameSwapchains& submitted, bool force_opaque, const UnderlayAlpha* underlay,
                             const MirrorEye* mirror, const std::map<XrSwapchain, VkExtent2D>* eye_rects) {
   auto& s = state();
   XrResult qualified = XR_SUCCESS;
@@ -849,10 +849,11 @@ XrResult prepare_swapchains(const std::set<XrSwapchain>& submitted, bool force_o
                   r.info.width, r.info.height, r.info.arraySize,
                   r.backing->sample_layers(held, image, VkFormat(r.info.format), {r.info.width, r.info.height},
                                            layers));
-      if (mirror && handle == mirror->sub.swapchain && r.info.sampleCount == 1 && !depth_format(r.info.format) &&
+      if (mirror && handle == mirror->sub.swapchain && !depth_format(r.info.format) &&
           mirror->sub.imageArrayIndex < r.info.arraySize) {
         venture::xr::MirrorSource source{image, VkFormat(r.info.format), mirror->sub.imageArrayIndex,
                                          host_image_rect(r, mirror->sub.imageRect)};
+        source.samples = r.info.sampleCount;
         venture::xr::mirror_axis(mirror->fov, source.axis_x, source.axis_y);
         venture::xr::mirror_capture(session().binding, session().uses_shared_gpu, source);
       }
@@ -925,11 +926,12 @@ XrResult prepare_swapchains(const std::set<XrSwapchain>& submitted, bool force_o
                 sample());
     // The desktop mirror blits the eye exactly as the headset gets it, before
     // the image goes back to the runtime.
-    if (XR_SUCCEEDED(result) && mirror && handle == mirror->sub.swapchain && r.info.sampleCount == 1 &&
+    if (XR_SUCCEEDED(result) && mirror && handle == mirror->sub.swapchain &&
         (r.host_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
         mirror->sub.imageArrayIndex < r.host_info.arraySize) {
       venture::xr::MirrorSource source{r.host_images.at(target).image, VkFormat(r.host_info.format),
                                        mirror->sub.imageArrayIndex, host_image_rect(r, mirror->sub.imageRect)};
+      source.samples = r.host_info.sampleCount;
       venture::xr::mirror_axis(mirror->fov, source.axis_x, source.axis_y);
       venture::xr::mirror_capture(session().binding, session().uses_shared_gpu, source);
     }
@@ -954,7 +956,7 @@ XrResult prepare_swapchains(const std::set<XrSwapchain>& submitted, bool force_o
   }
   return qualified;
 }
-XrResult release_direct_images(const std::set<XrSwapchain>& submitted) {
+XrResult release_direct_images(const FrameSwapchains& submitted) {
   auto& s = state();
   XrResult result = XR_SUCCESS;
   for (auto handle : submitted) {

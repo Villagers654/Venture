@@ -1,4 +1,5 @@
 #include "xr/panel_window.h"
+#include "android/panel_pixels.h"
 #include "common/first_frame_progress.h"
 #include "common/log.h"
 #include "common/startup_progress.h"
@@ -347,7 +348,8 @@ void JNICALL java_present(JNIEnv* env, jclass, jint width, jint height, jobject 
   {
     std::lock_guard lock(s.mutex);
     if (s.closed) return;
-    s.pixels.assign(data, data + size);
+    s.pixels.resize(size);
+    android::copy_panel_rgba(s.pixels.data(), data, width, height, width * 4);
     s.width = width;
     s.height = height;
     ++s.generation;

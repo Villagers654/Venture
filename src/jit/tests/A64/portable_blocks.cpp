@@ -43,7 +43,12 @@ public:
     bool MemoryWriteExclusive32(std::uint64_t vaddr, std::uint32_t value, std::uint32_t) override { return MemoryWrite(vaddr, value, 4), true; }
     bool MemoryWriteExclusive64(std::uint64_t vaddr, std::uint64_t value, std::uint64_t) override { return MemoryWrite(vaddr, value, 8), true; }
     bool MemoryWriteExclusive128(std::uint64_t vaddr, Dynarmic::A64::Vector value, Dynarmic::A64::Vector) override { return MemoryWrite128(vaddr, value), true; }
-    std::uint64_t MemoryAtomic(std::uint64_t, std::size_t, Dynarmic::A64::AtomicOp, std::uint64_t, std::uint64_t) override { std::abort(); }
+    std::uint64_t MemoryAtomic(std::uint64_t addr, std::size_t size, Dynarmic::A64::AtomicOp op, std::uint64_t value, std::uint64_t) override {
+        if (op != Dynarmic::A64::AtomicOp::Add || size != 8 || addr != 0x1001) std::abort();
+        const auto old = MemoryRead(addr, size);
+        MemoryWrite(addr, old + value, size);
+        return old;
+    }
     Dynarmic::A64::Vector MemoryAtomicCompareAndSwap128(std::uint64_t, Dynarmic::A64::Vector, Dynarmic::A64::Vector) override { std::abort(); }
     void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
     void ExceptionRaised(std::uint64_t, Dynarmic::A64::Exception) override { std::abort(); }
@@ -69,12 +74,25 @@ constexpr std::uint32_t kCallee[] = {
     0xd65f03c0,  // 44: RET
 };
 
+constexpr std::uint32_t kAtomic[] = {
+    0x3dc00001,  // LDR Q1, [X0] (keep a vector live across the callback)
+    0x91000400,  // ADD X0, X0, #1 (unaligned, so LDADD enters the callback)
+    0xf8210002,  // LDADD X1, X2, [X0]
+    0x3d800021,  // STR Q1, [X1]
+    0xf9400025,  // LDR X5, [X1]
+    0xf9400003,  // LDR X3, [X0]
+    0xf9000023,  // STR X3, [X1]
+    0xd4000001,  // SVC #0
+    0x14000000,  // B .
+};
+
 struct Result {
     std::uint64_t sum, calls, stored;
 };
 
 Result RunProgram(std::map<std::uint64_t, std::vector<std::uint8_t>>& blocks, bool capture, bool install, std::size_t& stores,
-                  std::size_t& lookups, bool patched = false, std::span<const std::uint32_t> program = kProgram) {
+                  std::size_t& lookups, bool patched = false, std::span<const std::uint32_t> program = kProgram,
+                  bool adjacent = false) {
     constexpr std::size_t size = 1 << 20;
     auto backing = std::make_unique<std::uint8_t[]>(size + 4096);
     auto* memory = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(backing.get()) + 4095) & ~std::uintptr_t(4095));
@@ -99,8 +117,16 @@ Result RunProgram(std::map<std::uint64_t, std::vector<std::uint8_t>>& blocks, bo
     config.silently_mirror_fastmem = true;
     config.recompile_on_fastmem_failure = false;
     config.enable_cycle_counting = false;
+    if (program.data() == kAtomic) {
+        config.unsafe_optimizations = true;
+        config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+        config.check_halt_on_memory_access = true;
+    }
     config.cold_code_region = true;
     config.compact_block_links = true;
+    config.adjacent_block_links = adjacent;
+    if (adjacent)
+        config.block_alignment = 1;
     if (capture)
         config.portable_block_sink = [&](std::uint64_t descriptor, const std::uint8_t* data, std::size_t n) {
             ++stores;
@@ -148,6 +174,25 @@ TEST_CASE("A64: portable blocks captured by one JIT run in another", "[a64]") {
     REQUIRE(second_stores == 0);
 }
 
+TEST_CASE("A64: an installed LSE block retains its fallback and resume point", "[a64]") {
+    std::map<std::uint64_t, std::vector<std::uint8_t>> blocks;
+    std::size_t stores = 0, lookups = 0;
+    const auto first = RunProgram(blocks, true, false, stores, lookups, false, kAtomic);
+    // X5 holds the low half of Q1. X2 holds the unaligned read of the
+    // adjacent values 1 and 4. The callback adds X1 (0x2000).
+    REQUIRE(first.calls == 1);
+    REQUIRE(first.sum == 0x0400000000000000ULL);
+    REQUIRE(first.stored == first.sum + 0x2000);
+    REQUIRE(blocks.contains(0));
+    const auto count = stores;
+    const auto again = RunProgram(blocks, true, true, stores, lookups, false, kAtomic);
+    CHECK(again.calls == first.calls);
+    CHECK(again.sum == first.sum);
+    CHECK(again.stored == first.stored);
+    CHECK(lookups == 1);
+    CHECK(stores == count);
+}
+
 TEST_CASE("A64: a portable block does not install over changed guest code", "[a64]") {
     std::map<std::uint64_t, std::vector<std::uint8_t>> blocks;
     std::size_t stores = 0, lookups = 0;
@@ -185,4 +230,28 @@ TEST_CASE("A64: blocks that first need a fastmem fallback are captured", "[a64]"
     RunProgram(blocks, true, true, second_stores, second_lookups, false, program);
     CHECK(second_lookups == 4);
     CHECK(second_stores == 0);
+}
+
+TEST_CASE("A64: portable jump slots relink with either adjacent link setting", "[a64]") {
+    constexpr std::uint32_t program[] = {
+        0xd2800002,  // MOV X2, #0
+        0x14000001,  // B 0x08
+        0x91000442,  // ADD X2, X2, #1
+        0x14000001,  // B 0x10
+        0x91000842,  // ADD X2, X2, #2
+        0xd4000001,  // SVC #0
+        0x14000000,  // B .
+    };
+    for (bool capture_adjacent : {false, true}) {
+        std::map<std::uint64_t, std::vector<std::uint8_t>> blocks;
+        std::size_t stores = 0, lookups = 0;
+        REQUIRE(RunProgram(blocks, true, false, stores, lookups, false, program, capture_adjacent).sum == 3);
+        REQUIRE(stores == 3);
+        for (bool install_adjacent : {false, true}) {
+            std::size_t fresh = 0, hits = 0;
+            CHECK(RunProgram(blocks, true, true, fresh, hits, false, program, install_adjacent).sum == 3);
+            CHECK(hits == 3);
+            CHECK(fresh == 0);
+        }
+    }
 }

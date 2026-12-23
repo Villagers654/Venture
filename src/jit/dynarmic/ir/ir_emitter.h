@@ -1203,6 +1203,11 @@ public:
         UNREACHABLE();
     }
 
+    // Select each bit independently, including non-uniform masks within a lane.
+    U128 VectorBitwiseSelect(const U128& mask, const U128& on_set, const U128& on_clear) {
+        return Inst<U128>(Opcode::VectorBitwiseSelect, mask, on_set, on_clear);
+    }
+
     U128 VectorEor(const U128& a, const U128& b) {
         return Inst<U128>(Opcode::VectorEor, a, b);
     }

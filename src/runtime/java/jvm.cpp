@@ -39,13 +39,18 @@ ThreadState::~ThreadState() {
   if (wrapper) AddressSpace::get().free(wrapper);
 }
 JavaVM* host_vm() { return vm.load(); }
-JNIEnv* env_no_attach() {
+ThreadState* attached_thread_state() {
   auto* current = host_vm();
   if (!current) return nullptr;
   void* env = nullptr;
   if (current->GetEnv(&env, JNI_VERSION_1_6) != JNI_OK) return nullptr;
-  local().env = static_cast<JNIEnv*>(env);
-  return local().env;
+  auto& thread = local();
+  thread.env = static_cast<JNIEnv*>(env);
+  return &thread;
+}
+JNIEnv* env_no_attach() {
+  auto* thread = attached_thread_state();
+  return thread ? thread->env : nullptr;
 }
 jint attach_host(bool daemon, JavaVMAttachArgs* args, JNIEnv** out) {
   *out = nullptr;

@@ -135,6 +135,19 @@ TEST_CASE("JIT block list persists validated module-relative hints per thread na
     CHECK(saved[0].mode == 2ull << 56);
     CHECK(saved[1].mode == 1ull << 56);
     CHECK(saved[2].mode == 3ull << 56);
+
+    // Pressure can rise before installation starts or partway through the queue.
+    JitBlockList replay; replay.name("Order", false);
+    JitBlockList::flush();
+    for (const auto& row : saved) {
+      CHECK_FALSE(replay.hints_ready(memory_pressure::Level::tight));
+      CHECK_FALSE(replay.hints_ready(memory_pressure::Level::critical));
+      REQUIRE(replay.hints_ready(memory_pressure::Level::normal));
+      std::uint64_t descriptor;
+      REQUIRE(replay.next_hint(descriptor));
+      CHECK(descriptor == (entry | row.mode));
+    }
+    CHECK_FALSE(replay.hints_ready(memory_pressure::Level::normal));
   }
   CHECK(thread.call(entry, {}) == 42);
   {
@@ -146,7 +159,10 @@ TEST_CASE("JIT block list persists validated module-relative hints per thread na
     auto entered = gate.entered.get_future();
     JitBlockListTestAccess::observe(snapshot_observer);
     pause_next_snapshot = true;
-    auto naming = std::async(std::launch::async, [&] { JitBlockList list; list.name("Unit thread", false); return list.hints_pending(); });
+    auto naming = std::async(std::launch::async, [&] {
+      JitBlockList list; list.name("Unit thread", false);
+      return list.hints_ready(memory_pressure::Level::normal);
+    });
     CHECK(naming.wait_for(5s) == std::future_status::ready);
     const bool paused = entered.wait_for(5s) == std::future_status::ready;
     CHECK(paused);

@@ -137,6 +137,8 @@ void replace_obb(const fs::path &directory, std::string_view name, const fs::pat
 // Optional per-game source of same-name APK and OBB files at launch.
 fs::path override_folder(const fs::path &mods);
 void set_override_folder(const fs::path &mods, const fs::path &folder);
+// Called only for existing APK members in the selected Android ABI.
+fs::path override_library(const fs::path &folder, std::string_view abi, std::string_view basename);
 fs::path override_apk(const fs::path &folder, const fs::path &installed, std::string_view package, std::int64_t version);
 // The OBB files an install's plan names, in its order.
 std::vector<std::string> obb_names(const fs::path &directory);

@@ -23,6 +23,8 @@ XR_LOADER = "assets/game/lib/arm64-v8a/libopenxr_loader.so"
 REQUIRED = {
     "AndroidManifest.xml": None,
     "classes.dex": None,
+    "res/xml/network_security_config.xml": None,
+    "res/raw/isrg_root_yr.pem": None,
     "resources.arsc": zipfile.ZIP_STORED,  # Android 11+ refuses a compressed table (targetSdk 30+)
     "lib/arm64-v8a/libventure.so": zipfile.ZIP_STORED,
     # The Khronos loader: the headset check uses it, and games whose loader Venture supplies get it.

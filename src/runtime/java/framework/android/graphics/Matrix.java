@@ -97,6 +97,59 @@ public class Matrix {
   public void mapPoints(float[] points) {
     transform.transform(points, 0, points, 0, points.length / 2);
   }
+  private static void checkArrays(float[] dst, int dstIndex, float[] src, int srcIndex, int count) {
+    // Validate both ranges before writing. A pair count must fit in an int
+    // after doubling, even if adding an index would hide the overflow.
+    int srcEnd = srcIndex + count * 2, dstEnd = dstIndex + count * 2;
+    if ((srcIndex | dstIndex | count | srcEnd | dstEnd) < 0 || count > Integer.MAX_VALUE / 2
+        || srcEnd > src.length || dstEnd > dst.length) {
+      throw new ArrayIndexOutOfBoundsException();
+    }
+  }
+  public void mapPoints(float[] dst, float[] src) {
+    if (dst.length != src.length) throw new ArrayIndexOutOfBoundsException();
+    mapPoints(dst, 0, src, 0, dst.length / 2);
+  }
+  public void mapPoints(float[] dst, int dstIndex, float[] src, int srcIndex, int pointCount) {
+    checkArrays(dst, dstIndex, src, srcIndex, pointCount);
+    transform.transform(src, srcIndex, dst, dstIndex, pointCount);
+  }
+  public void mapVectors(float[] vectors) {
+    mapVectors(vectors, 0, vectors, 0, vectors.length / 2);
+  }
+  public void mapVectors(float[] dst, float[] src) {
+    if (dst.length != src.length) throw new ArrayIndexOutOfBoundsException();
+    mapVectors(dst, 0, src, 0, dst.length / 2);
+  }
+  public void mapVectors(float[] dst, int dstIndex, float[] src, int srcIndex, int vectorCount) {
+    checkArrays(dst, dstIndex, src, srcIndex, vectorCount);
+    if (vectorCount == 0) return;
+    // SkMatrix maps vectors with the translation cleared to positive zero.
+    float sx = (float) transform.getScaleX(), sy = (float) transform.getScaleY();
+    float kx = (float) transform.getShearX(), ky = (float) transform.getShearY();
+    int length = vectorCount * 2;
+    boolean diagonal = kx == 0 && ky == 0;
+    if (diagonal && sx == 1 && sy == 1) {
+      System.arraycopy(src, srcIndex, dst, dstIndex, length);
+      return;
+    }
+    // As with AffineTransform.transform, a forward overlap would overwrite
+    // unread source pairs. Move the input first, then work in place.
+    if (src == dst && srcIndex < dstIndex && dstIndex < srcIndex + length) {
+      System.arraycopy(src, srcIndex, dst, dstIndex, length);
+      srcIndex = dstIndex;
+    }
+    for (int i = 0; i < vectorCount; ++i) {
+      float x = src[srcIndex++], y = src[srcIndex++];
+      if (diagonal) {
+        dst[dstIndex++] = x * sx + 0f;
+        dst[dstIndex++] = y * sy + 0f;
+      } else {
+        dst[dstIndex++] = x * sx + y * kx + 0f;
+        dst[dstIndex++] = x * ky + y * sy + 0f;
+      }
+    }
+  }
   // How setRectToRect fits a source rectangle into a destination (Thumper
   // loads the enum with its views).
   public enum ScaleToFit { FILL, START, CENTER, END }
@@ -128,10 +181,74 @@ public class Matrix {
     transform.setTransform(sx, 0, 0, sy, tx, ty);
     return true;
   }
-  // The bounds of `src` mapped; true when the result is the mapped rectangle
-  // itself (no rotation or skew).
+  // Used only for a synchronous AffineTransform call on a plain Matrix.
+  private static final ThreadLocal<float[]> diagonal = ThreadLocal.withInitial(() -> new float[4]);
+  // An axis-aligned transformation only needs the two diagonal corners.
+  // Read both before updating dst, as it can be the source rectangle.
+  private boolean tryMapAxes(RectF dst, RectF src, boolean swap) {
+    double sx = swap ? transform.getShearX() : transform.getScaleX();
+    double sy = swap ? transform.getShearY() : transform.getScaleY();
+    if (sx == 0 || sy == 0) return false;
+    double x0 = sx * (swap ? src.top : src.left);
+    double x1 = sx * (swap ? src.bottom : src.right);
+    double y0 = sy * (swap ? src.left : src.top);
+    double y1 = sy * (swap ? src.right : src.bottom);
+    double tx = transform.getTranslateX(), ty = transform.getTranslateY();
+    if (canTranslate(x0, tx) && canTranslate(y0, ty) && canTranslate(x1, tx) && canTranslate(y1, ty)) {
+      dst.set((float) (Math.min(x0, x1) + tx), (float) (Math.min(y0, y1) + ty),
+          (float) (Math.max(x0, x1) + tx), (float) (Math.max(y0, y1) + ty));
+      return true;
+    }
+    // A hidden zero coefficient can contribute either sign of zero.
+    // On one side of each axis that contribution is constant.
+    if (!sameSide(src.left, src.right) || !sameSide(src.top, src.bottom)) return false;
+    float[] p = diagonal.get();
+    p[0] = src.left;
+    p[1] = src.top;
+    p[2] = src.right;
+    p[3] = src.bottom;
+    transform.transform(p, 0, p, 0, 2);
+    dst.set(Math.min(p[0], p[2]), Math.min(p[1], p[3]), Math.max(p[0], p[2]), Math.max(p[1], p[3]));
+    return true;
+  }
+  private static boolean sameSide(float a, float b) {
+    // Compare sign bits, including for positive and negative zero.
+    return (Float.floatToRawIntBits(a) ^ Float.floatToRawIntBits(b)) >= 0;
+  }
+  // After composition, AffineTransform's internal state can affect
+  // signed zeros and NaNs even if its visible coefficients agree. Use
+  // the original point mapper for those boundary values.
+  private static boolean canTranslate(double v, double shift) {
+    return Double.isFinite(v) && (shift != 0 || Double.doubleToRawLongBits(v) != Double.doubleToRawLongBits(-0.0));
+  }
+  // The extrema of a*x + b*y over a rectangle are the sums of the
+  // independent extrema of a*x and b*y. Keep the same operation order
+  // and double intermediates as AffineTransform.transform.
+  private boolean tryMapSkew(RectF dst, RectF src) {
+    double ax = transform.getScaleX() * src.left, bx = transform.getScaleX() * src.right;
+    double cx = transform.getShearX() * src.top, dx = transform.getShearX() * src.bottom;
+    double ay = transform.getShearY() * src.left, by = transform.getShearY() * src.right;
+    double cy = transform.getScaleY() * src.top, dy = transform.getScaleY() * src.bottom;
+    double l = Math.min(ax, bx) + Math.min(cx, dx), r = Math.max(ax, bx) + Math.max(cx, dx);
+    double t = Math.min(ay, by) + Math.min(cy, dy), b = Math.max(ay, by) + Math.max(cy, dy);
+    double tx = transform.getTranslateX(), ty = transform.getTranslateY();
+    if (!(canTranslate(l, tx) && canTranslate(t, ty) && canTranslate(r, tx) && canTranslate(b, ty))) return false;
+    dst.set((float) (l + tx), (float) (t + ty), (float) (r + tx), (float) (b + ty));
+    return true;
+  }
   public boolean mapRect(RectF dst, RectF src) {
     if (dst == null || src == null) throw new NullPointerException();
+    // Preserve mapPoints and rectStaysRect callbacks for subclasses.
+    boolean scale = getClass() == Matrix.class && transform.getShearX() == 0 && transform.getShearY() == 0;
+    if (scale) {
+      if (tryMapAxes(dst, src, false)) return true;
+    } else if (getClass() == Matrix.class) {
+      if (transform.getScaleX() == 0 && transform.getScaleY() == 0) {
+        if (tryMapAxes(dst, src, true)) return rectStaysRect();
+      } else if (tryMapSkew(dst, src)) {
+        return false;
+      }
+    }
     float[] corners = {src.left, src.top, src.right, src.top, src.right, src.bottom, src.left, src.bottom};
     mapPoints(corners);
     float l = corners[0], t = corners[1], r = corners[0], b = corners[1];
@@ -142,7 +259,8 @@ public class Matrix {
       b = Math.max(b, corners[i + 1]);
     }
     dst.set(l, t, r, b);
-    return rectStaysRect();
+    // SkMatrix::mapRect also accepts collapsed scale axes.
+    return scale || rectStaysRect();
   }
   public boolean mapRect(RectF rect) {
     return mapRect(rect, rect);

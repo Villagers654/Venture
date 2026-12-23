@@ -48,6 +48,7 @@ struct Fonts {
   ImFont* semibold = nullptr;
   ImFont* bold = nullptr;
   ImFont* italic = nullptr;
+  ImFont* mono = nullptr;
   bool icons = false;
 };
 Fonts& fonts();
@@ -200,13 +201,14 @@ struct LocationResult {
   bool committed;
   bool browse;
 };
+void copy_button(const char* id, const std::string& value, const char* hint, float size);
+void path_display(const char* id, const std::string& path, float width);
 LocationResult location_field(const char* id, const char* hint, std::string* value, float width);
 // A chip-high pill field that submits: true on Enter or its check button.
 bool submit_field(const char* id, const char* hint, std::string* value, float width, char32_t glyph,
                   bool enabled = true);
 // Pill showing "<prefix><current item>" that opens a menu of `items`; items
-// marked in `dim` are listed in gray (still selectable). The label is centered,
-// or beside the chevron when `right`.
+// marked in `dim` are listed in gray (still selectable). The label is centered.
 // A label wider than a fixed `width` is ellipsized inside the pill's padding.
 // `option`, when set, ends the list with a setting of its own under a divider:
 // its label and hint, checked while *value is true; choosing it flips *value
@@ -217,29 +219,29 @@ struct DropdownOption {
   bool* value;
 };
 bool dropdown(const char* id, const char* prefix, const char* const* items, int count, int* current,
-              float width = 0, const bool* dim = nullptr, bool right = false, const DropdownOption* option = nullptr);
+              float width = 0, const bool* dim = nullptr, const DropdownOption* option = nullptr,
+              bool center_rows = false);
 // The width that fits the widest of `items` (with `prefix`), its padding and chevron.
 float dropdown_width(const char* prefix, const char* const* items, int count);
-float dropdown_chevron_width();
-// A dialog row's wide dropdown: its label sits beside the chevron.
-inline bool dialog_dropdown(const char* id, const char* const* items, int count, int* current, float width) {
-  return dropdown(id, "", items, count, current, width, nullptr, true);
+void dropdown_label(ImVec2 p, ImVec2 size, std::string_view label, ImU32 tint);
+// Install and import share the same centered location picker.
+inline bool location_dropdown(const char* id, const char* const* items, int count, int* current, float width) {
+  return dropdown(id, "", items, count, current, width, nullptr, nullptr, true);
 }
 // Underlined tabs; returns true when the selection changed.
 bool tabs(const char* id, const char* const* items, int count, int* current, float width = 0);
 // Menu popups and their rows.
-// Places the next menu under a control at `at` (its top-left; x is the menu's
-// edge, pivot_x 0 left-aligns and 1 right-aligns), or above it when the window
+// Aligns the menu to the control’s top-right corner, below or above it when the window
 // has more room there; a menu taller than the room scrolls.
 // Returns the most height the menu gets there.
-float place_menu(ImVec2 at, float control_h, float menu_h, float pivot_x = 0);
+float place_menu(ImVec2 at, float control_h, float menu_h);
 // The height of a menu of `rows` standard menu_item() rows.
 float menu_height(int rows);
 bool begin_menu(const char* id);
 void end_menu();
 // `image` (a white logo, tinted like the glyphs) replaces the glyph when set.
 bool menu_item(const char* label, char32_t glyph = 0, bool danger = false, bool enabled = true,
-               ImTextureID image = {}, bool dim = false);
+               ImTextureID image = {}, bool dim = false, bool centered = false);
 void spinner(float radius, ImU32 col);
 bool toggle(const char* id, bool* value);
 // A checkbox with its label (and an optional line under it); the whole row clicks.

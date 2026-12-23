@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 #include "core/guest.h"
+#include "core/memory_pressure.h"
 namespace Dynarmic { struct CompileTiming; }
 
 namespace venture {
@@ -28,7 +29,11 @@ class JitBlockList {
   void record(std::uint64_t descriptor) noexcept;
   // The next loaded hint, oldest first; false until the load completes and once exhausted.
   bool next_hint(std::uint64_t& descriptor) noexcept;
-  bool hints_pending() const noexcept { return queued_next_ < queued_.size() || (loading_ && loading_->ready.load(std::memory_order_acquire)); }
+  // Leave both fresh and partially installed lists intact until memory recovers.
+  bool hints_ready(memory_pressure::Level pressure) const noexcept {
+    return pressure == memory_pressure::Level::normal &&
+           (queued_next_ < queued_.size() || (loading_ && loading_->ready.load(std::memory_order_acquire)));
+  }
   std::size_t pending_hint_count() const noexcept {
     return queued_.size() - queued_next_ + (loading_ && loading_->ready.load(std::memory_order_acquire) ? loading_->descriptors.size() : 0);
   }

@@ -277,7 +277,7 @@ const char* read_function_entries(GuestAddr hdr, std::uint64_t size, const Segme
 }
 
 // Worker: adds the function entries of images loaded since the last scan.
-void scan_images(State& s) {
+bool scan_images(State& s) {
   struct Found {
     std::uint64_t bias;
     std::vector<std::pair<GuestAddr, std::uint64_t>> headers;  // PT_GNU_EH_FRAME
@@ -286,9 +286,9 @@ void scan_images(State& s) {
   std::vector<Found> found;
   {
     std::lock_guard lock(s.mutex);
-    if (s.stopping) return;
+    if (s.stopping) return false;
   }
-  Linker::get().try_for_each_image([&](const Library& lib) {
+  if (!Linker::get().try_for_each_image([&](const Library& lib) {
     const auto* image = dynamic_cast<const elf::Image*>(&lib);
     if (!image || image->isa() != GuestIsa::a64 || image->source_file().empty() || !image->relocated) return;
     auto& f = found.emplace_back();
@@ -301,8 +301,9 @@ void scan_images(State& s) {
         if (ph.flags & 1) f.segments.code.emplace_back(address, address + ph.memsz);  // PF_X
       }
     }
-  });
+  })) return false;
   for (const auto& [bias, headers, segments] : found) {
+    if (memory_pressure::level() != memory_pressure::Level::normal) return false;
     {
       std::lock_guard lock(s.mutex);
       if (s.images.contains(bias)) continue;
@@ -332,6 +333,7 @@ void scan_images(State& s) {
       }
     }
   }
+  return true;
 }
 
 // Worker, mutex held: moves descriptors guest threads reached into level 0.
@@ -377,18 +379,8 @@ void work(unsigned index) {
       std::unique_lock lock(s.mutex);
       for (;;) {
         if (s.stopping) return;
-        if (s.reached_any.load(std::memory_order_relaxed)) take_reached(s);
-        const auto now = monotonic_ns();
-        if (index == 0 && now - s.scanned_ns > 2'000'000'000) {
-          s.scanned_ns = now;
-          lock.unlock();
-          scan_images(s);
-          lock.lock();
-          s.scans.fetch_add(1);
-          continue;
-        }
-        // Little memory left: translate nothing ahead (each translation adds cache records and
-        // exploration state); guest threads still translate what they reach.
+        // Leave reached blocks in their bounded shards. Expanding them into queues or
+        // scanning a large image can consume memory even before the first translation.
         if (memory_pressure::level() != memory_pressure::Level::normal) {
           if (index == 0 && !s.paused.exchange(true)) log::info("jit", "Background translation paused: memory pressure");
           s.waiting.fetch_add(1);
@@ -397,6 +389,16 @@ void work(unsigned index) {
           continue;
         }
         if (index == 0 && s.paused.exchange(false)) log::info("jit", "Background translation resumed");
+        if (s.reached_any.load(std::memory_order_relaxed)) take_reached(s);
+        const auto now = monotonic_ns();
+        if (index == 0 && now - s.scanned_ns > 2'000'000'000) {
+          s.scanned_ns = now;
+          lock.unlock();
+          const bool complete = scan_images(s);
+          lock.lock();
+          if (complete) s.scans.fetch_add(1);
+          continue;
+        }
         // The cache writer is behind (a first launch translates faster than it writes): wait
         // for it below half the unwritten limit rather than have records dropped or held.
         if (s.queued && s.cache->unwritten_bytes() > PortableBlockCache::kUnwrittenLimit / 2) {

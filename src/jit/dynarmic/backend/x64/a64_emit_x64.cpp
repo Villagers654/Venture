@@ -10,6 +10,7 @@
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <iterator>
 #include <fmt/format.h>
@@ -31,6 +32,7 @@
 #include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/a64_types.h"
+#include "dynarmic/ir/acc_type.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -466,6 +468,197 @@ static void NarrowQuadGets(IR::Block& block) {
     }
 }
 
+// Venture: LD[A]XR / update / ST[L]XR / CBNZ status, retry. Only match
+// a complete retry block without other memory, control or flag effects.
+// Like ExclusivePairIsLocal this needs no generation claim. A successful
+// locked operation linearizes the whole loop. The original instructions
+// remain available for faults, misalignment and failed compare-exchange.
+static void EmitExclusiveLoop(A64EmitX64& e, A64EmitContext& ctx) {
+    const auto& conf = e.conf;
+    auto& block = ctx.block;
+    if (block.CycleCount() != 4 || !conf.fastmem_exclusive_access || !conf.plain_exclusive_loads ||
+        conf.fastmem_pointer != 0 || conf.fastmem_address_space_bits != 64 || conf.page_table || !conf.global_monitor ||
+        !conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) ||
+        conf.enable_cycle_counting || ctx.IsSingleStep() || conf.very_verbose_debugging_output ||
+        conf.diagnostic_entry.record || conf.enable_block_frame_chain)
+        return;
+    const auto& terminal = block.GetTerminal();
+    const auto* check = std::get_if<IR::Term::CheckBit>(&terminal);
+    if (!check)
+        return;
+    const auto* retry = std::get_if<IR::Term::LinkBlock>(&check->else_);
+    const auto* success = std::get_if<IR::Term::LinkBlock>(&check->then_);
+    if (!retry || retry->next != block.Location() || !success || success->next != block.EndLocation())
+        return;
+
+    using Op = IR::Opcode;
+    auto it = block.instructions.begin();
+    const auto end = block.instructions.end();
+    const auto take = [&](Op op) -> IR::Inst* {
+        return it != end && it->GetOpcode() == op ? &*it++ : nullptr;
+    };
+    auto* addr = take(Op::A64GetX);
+    const bool wide = it != end && it->GetOpcode() == Op::A64ExclusiveReadMemory64;
+    auto* load = take(wide ? Op::A64ExclusiveReadMemory64 : Op::A64ExclusiveReadMemory32);
+    if (!addr || !load)
+        return;
+
+    // The optimizer can drop the old-value write when the arithmetic
+    // overwrites the load's register. The second input may be immediate.
+    const auto set = wide ? Op::A64SetX : Op::A64SetW;
+    auto* old_value = take(set);
+    auto* operand = take(wide ? Op::A64GetX : Op::A64GetW);
+    auto* inverted = take(wide ? Op::Not64 : Op::Not32);
+    if (it == end)
+        return;
+    auto* op = &*it++;
+    const auto kind = op->GetOpcode();
+    const bool add = kind == (wide ? Op::Add64 : Op::Add32);
+    const bool sub = kind == (wide ? Op::Sub64 : Op::Sub32);
+    const bool bic = kind == (wide ? Op::AndNot64 : Op::AndNot32);
+    const bool and_op = kind == (wide ? Op::And64 : Op::And32) || bic;
+    const bool or_op = kind == (wide ? Op::Or64 : Op::Or32);
+    const bool eor = kind == (wide ? Op::Eor64 : Op::Eor32);
+    if (!(add || sub || and_op || or_op || eor) || (inverted && !or_op && !eor))
+        return;
+    if ((add || sub) && (!op->GetArg(2).IsImmediate() || op->GetArg(2).GetU1() != sub))
+        return;
+    auto* new_value = take(set);
+    auto* store = take(wide ? Op::A64ExclusiveWriteMemory64 : Op::A64ExclusiveWriteMemory32);
+    auto* status = take(Op::A64SetW);
+    auto* zero = take(Op::IsZero32);
+    auto* cond = take(Op::A64SetCheckBit);
+    const auto uses = [](IR::Value arg, const IR::Inst* inst) {
+        return !arg.IsImmediate() && arg.GetInst() == inst;
+    };
+    if (!new_value || !store || !status || !zero || !cond || it != end ||
+        !uses(load->GetArg(1), addr) || (old_value && !uses(old_value->GetArg(1), load)) ||
+        !uses(op->GetArg(0), load) || !uses(new_value->GetArg(1), op) ||
+        !uses(store->GetArg(1), addr) || !uses(store->GetArg(2), op) ||
+        !uses(status->GetArg(1), store) || !uses(zero->GetArg(0), store) || !uses(cond->GetArg(0), zero))
+        return;
+    const auto rhs = op->GetArg(1);
+    if (inverted && (!operand || !uses(inverted->GetArg(0), operand)))
+        return;
+    if (operand ? !uses(rhs, inverted ? inverted : operand) : !rhs.IsImmediate())
+        return;
+
+    // LEA sign-extends its 32-bit displacement.
+    if ((add || sub) && !operand && rhs.GetImmediateAsU64() > 0x7fffffff)
+        return;
+
+    // Neither the address nor the input may change on a failed iteration.
+    const auto reg = [](IR::Inst* inst) { return static_cast<size_t>(inst->GetArg(0).GetA64RegRef()); };
+    const size_t base = reg(addr), after = reg(new_value), result = reg(status);
+    const auto overwritten = [&](size_t index) {
+        return index == after || index == result || (old_value && index == reg(old_value));
+    };
+    if (overwritten(base) || result == after || (operand && overwritten(reg(operand))))
+        return;
+    const auto load_marker = e.ShouldFastmem(ctx, load);
+    const auto store_marker = e.ShouldFastmem(ctx, store);
+    if (!load_marker || !store_marker)
+        return;
+
+    // RAX, RCX, RDX, R8 are scratch on block entry with or without the
+    // register cache on both ABIs. Do not change guest state until success.
+    auto& code = e.code;
+    const auto slot = [&](size_t i) { return qword[code.ABI_JIT_PTR + offsetof(A64JitState, reg) + i * sizeof(u64)]; };
+    const auto write = [&](size_t i, Xbyak::Reg64 src) {
+        if (const auto cached = code.A64CachedRegister(i))
+            code.mov(*cached, src);
+        else
+            code.mov(slot(i), src);
+    };
+    const auto sized = [wide](Xbyak::Reg64 r) -> Xbyak::Reg {
+        if (wide)
+            return r;
+        return r.cvt32();
+    };
+    const auto cached = code.A64CachedRegister(base);
+    if (!cached)
+        code.mov(r8, slot(base));
+    const auto address = cached.value_or(r8);
+    const auto memory = wide ? qword[address] : dword[address];
+    Xbyak::Label fallback;
+    code.test(address.cvt8(), wide ? 7 : 3);
+    code.jnz(fallback, code.T_NEAR);
+
+    if (operand) {
+        if (auto r = code.A64CachedRegister(reg(operand)))
+            code.mov(rdx, *r);
+        else
+            code.mov(rdx, slot(reg(operand)));
+        if (inverted || bic)
+            code.not_(rdx);
+    }
+    const auto pc = [&] { return std::bit_cast<u64>(code.getCurr()); };
+    u64 read_site = 0, write_site;
+    const auto output = code.A64CachedRegister(after);
+    if (add || sub) {
+        const u64 amount = operand ? 0 : rhs.GetImmediateAsU64();
+        if (operand) {
+            if (sub)
+                code.neg(rdx);
+            code.mov(rax, rdx);
+        } else {
+            code.mov(rax, sub ? u64(0) - amount : amount);
+        }
+        write_site = pc();
+        code.lock();
+        code.xadd(memory, sized(rax));
+        // RAX now holds the old value. Compute the stored value only
+        // after success, directly in its cached host register if possible.
+        const auto dst = sized(output.value_or(rcx));
+        if (operand)
+            code.lea(dst, ptr[rax + rdx]);
+        else
+            code.lea(dst, ptr[rax + (sub ? -s32(amount) : s32(amount))]);
+    } else {
+        if (!operand)
+            code.mov(rdx, bic ? ~rhs.GetImmediateAsU64() : rhs.GetImmediateAsU64());
+        read_site = pc();
+        code.mov(sized(rax), memory);
+        code.mov(rcx, rax);
+        if (and_op)
+            code.and_(sized(rcx), sized(rdx));
+        else if (or_op)
+            code.or_(sized(rcx), sized(rdx));
+        else
+            code.xor_(sized(rcx), sized(rdx));
+        Xbyak::Label done;
+        if (conf.elide_unchanged_exclusive_stores && store->GetArg(3).GetAccType() == IR::AccType::ATOMIC) {
+            code.cmp(rcx, rax);
+            code.je(done);
+        }
+        write_site = pc();
+        code.lock();
+        code.cmpxchg(memory, sized(rcx));
+        // On contention use the original retry path, including its halt poll.
+        code.jnz(fallback, code.T_NEAR);
+        code.L(done);
+    }
+    code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
+    if (old_value && reg(old_value) != result && reg(old_value) != after)
+        write(reg(old_value), rax);
+    if (!(add || sub) || !output)
+        write(after, rcx);
+    if (const auto r = code.A64CachedRegister(result))
+        code.xor_(r->cvt32(), r->cvt32());
+    else
+        code.mov(slot(result), 0);
+    e.EmitLeafTerminal(check->then_, block.Location(), false);
+
+    // The fault handler redirects through a synthetic call. Return immediately
+    // to the unfused block, preserving fault PC, register and abort semantics.
+    const u64 stub = pc();
+    code.ret();
+    code.L(fallback);
+    if (read_site)
+        e.EmplaceFastmemPatch(read_site, {pc(), stub, *load_marker, false});
+    e.EmplaceFastmemPatch(write_site, {pc(), stub, *store_marker, false});
+}
+
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     SetCompilePhase(CompilePhase::Emit);
     // Supervisor-call regions below may change FPCR; their terminals use the
@@ -610,6 +803,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
                 known_return.reset();
         }
     }
+    EmitExclusiveLoop(*this, ctx);
     bool flags_stored = false;
 
     // Venture: a value whose only user is the next A64SetX/SetSP of a cached
@@ -1139,6 +1333,20 @@ void A64EmitX64::GenTerminalHandlers() {
         code.or_(r9, rcx);
     };
 
+    // A cold lookup can throw or clear the cache. Keep the previous tag and
+    // pointer paired until lookup succeeds. No IR spills are live at a terminal.
+    const auto lookup_and_fill = [&] {
+        const auto tag = qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, spill)];
+        const auto entry = qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, dispatch_scratch)];
+        code.mov(tag, r9);
+        code.mov(entry, rdx);
+        code.LookupBlock();
+        code.mov(rdx, entry);
+        code.mov(r9, tag);
+        code.mov(ptr[rdx + offsetof(FastDispatchEntry, code_ptr)], rax);
+        code.mov(qword[rdx + offsetof(FastDispatchEntry, location_descriptor)], r9);
+    };
+
     Xbyak::Label fast_dispatch_cache_miss;
     Xbyak::Label rsb_cache_miss;
     Xbyak::Label census_rsb_miss;
@@ -1241,11 +1449,7 @@ void A64EmitX64::GenTerminalHandlers() {
         terminal_handler_fast_dispatch_miss = code.getCurr<const void*>();
         if (census)
             count(3);
-        code.mov(qword[rdx + offsetof(FastDispatchEntry, location_descriptor)], r9);
-        code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, dispatch_scratch)], rdx);
-        code.LookupBlock();
-        code.mov(rdx, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, dispatch_scratch)]);
-        code.mov(ptr[rdx + offsetof(FastDispatchEntry, code_ptr)], rax);
+        lookup_and_fill();
         code.jmp(rax);
         PerfMapRegister(terminal_handler_fast_dispatch_hint, code.getCurr(), "a64_terminal_handler_fast_dispatch_hint");
 
@@ -1282,11 +1486,7 @@ void A64EmitX64::GenTerminalHandlers() {
             code.mov(rax, qword[rdx + offsetof(FastDispatchEntry, code_ptr)]);
             code.jmp(fill, code.T_NEAR);
             code.L(table_miss);
-            code.mov(qword[rdx + offsetof(FastDispatchEntry, location_descriptor)], r9);
-            code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, dispatch_scratch)], rdx);
-            code.LookupBlock();
-            code.mov(rdx, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, dispatch_scratch)]);
-            code.mov(ptr[rdx + offsetof(FastDispatchEntry, code_ptr)], rax);
+            lookup_and_fill();
             code.L(fill);
             code.mov(rcx, qword[code.ABI_JIT_PTR + offsetof(A64JitState, pc)]);
             code.mov(r8, rcx);
@@ -2168,7 +2368,7 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::CheckHalt terminal, IR::LocationD
 
 }
 
-bool A64EmitX64::EmitLeafTerminal(IR::Term::LeafTerminal const& terminal, IR::LocationDescriptor initial_location, bool is_single_step) noexcept {
+bool A64EmitX64::EmitLeafTerminal(IR::Term::LeafTerminal const& terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
     if (auto const x = std::get_if<IR::Term::ReturnToDispatch>(&terminal))
         return EmitTerminalImpl(*this, *x, initial_location, is_single_step);
     if (auto const x = std::get_if<IR::Term::LinkBlock>(&terminal))
@@ -2182,7 +2382,7 @@ bool A64EmitX64::EmitLeafTerminal(IR::Term::LeafTerminal const& terminal, IR::Lo
     UNREACHABLE();
 }
 
-bool A64EmitX64::EmitTerminal(IR::Term::Terminal const& terminal, IR::LocationDescriptor initial_location, bool is_single_step) noexcept {
+bool A64EmitX64::EmitTerminal(IR::Term::Terminal const& terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
     if (auto const x = std::get_if<IR::Term::LeafTerminal>(&terminal))
         return EmitLeafTerminal(*x, initial_location, is_single_step);
     if (auto const x = std::get_if<IR::Term::If>(&terminal))
@@ -2265,7 +2465,23 @@ void A64EmitX64::EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr 
 void A64EmitX64::EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
     const CodePtr patch_location = code.getCurr();
     if (CompactBlockLinks()) {
-        code.jmp(CompactLinkTarget(target_desc, target_code_ptr, patch_location), Xbyak::CodeGenerator::T_NEAR);
+        const CodePtr target = CompactLinkTarget(target_desc, target_code_ptr, patch_location);
+        // A hot block can end in a five-byte jump followed by one or two
+        // INT3 separators. Use those unchanged bytes as the displacement of
+        // a single multi-byte NOP. Only the five-byte slot is ever written,
+        // so invalidation restores the original jump and both guards survive.
+        const auto* site = code.getCurr();
+        if (conf.adjacent_block_links && target_code_ptr && target == target_code_ptr &&
+            target == site + 7 && site[5] == 0xcc && site[6] == 0xcc) {
+            // 0f 1f 80 00 00 cc cc   nop dword ptr [rax + disp32]
+            code.db(0x0f); code.db(0x1f); code.db(0x80); code.dw(0);
+        } else if (conf.adjacent_block_links && target_code_ptr && target == target_code_ptr &&
+                   target == site + 6 && site[5] == 0xcc) {
+            // 66 0f 1f 44 00 cc      nop word ptr [rax + rax + disp8]
+            code.db(0x66); code.db(0x0f); code.db(0x1f); code.db(0x44); code.db(0);
+        } else {
+            code.jmp(target, Xbyak::CodeGenerator::T_NEAR);
+        }
         code.EnsurePatchLocationSize(patch_location, 5);
         return;
     }

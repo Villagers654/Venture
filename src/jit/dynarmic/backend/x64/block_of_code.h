@@ -275,7 +275,7 @@ private:
 
     JitStateInfo jsi;
     const size_t a64_register_cache_offset;
-    const u32 disabled_host_features;
+    const HostFeature host_features;
     std::array<const void*, 4> return_from_run_code;
     RunCodeFuncType run_code = nullptr;
     RunCodeFuncType step_code = nullptr;
@@ -291,6 +291,7 @@ private:
     // while cold code is, its commit watermark and its part written since EnableWriting.
     size_t cold_begin = 0, cold_size = 0, hot_size = 0, cold_committed = 0, cold_flush_begin = 0;
     bool in_cold = false;
+    void UpdateWriteLimit();
     size_t RegionEnd() const { return in_arena ? arena_committed : in_cold || !cold_begin ? maxSize_ : cold_begin; }
     // Thunk arena: [arena_begin, arena_end), insertion point, commit watermark,
     // the code pointer and cold state it interrupted, and its unflushed part.

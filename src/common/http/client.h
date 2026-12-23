@@ -30,6 +30,8 @@ bool secure_binary(std::string_view url);
 std::string with_delivery_token(std::string_view url, std::string_view token);
 Response post(std::string_view url, const Fields &fields,
               std::stop_token stop = {}, const Fields &headers = {});
+// Already encoded POST body, with its Content-Type in headers.
+Response post_body(std::string_view url, std::string body, std::stop_token stop, const Fields &headers);
 Response get_meta(std::string_view url, const Fields &headers,
                   std::stop_token stop = {});
 // Explicit test transport; only the numeric loopback address can receive

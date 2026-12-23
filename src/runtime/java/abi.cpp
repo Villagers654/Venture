@@ -105,8 +105,8 @@ Descriptor Descriptor::parse(std::string_view s) {
   if (i != s.size()) throw std::invalid_argument("trailing JNI descriptor bytes");
   return result;
 }
-std::vector<jvalue> read_arguments(const Descriptor& d, hle::ArgCursor& cursor, ArgumentForm form) {
-  std::vector<jvalue> result(d.parameters.size());
+void read_arguments(const Descriptor& d, hle::ArgCursor& cursor, ArgumentForm form, std::span<jvalue> result) {
+  if (result.size() != d.parameters.size()) throw std::invalid_argument("JNI argument count mismatch");
   if (form == ArgumentForm::Array) {
     auto address = cursor.next_gpr();
     if (!result.empty()) {
@@ -120,10 +120,9 @@ std::vector<jvalue> read_arguments(const Descriptor& d, hle::ArgCursor& cursor, 
     hle::VarArgs list(cursor);
     for (std::size_t i = 0; i < result.size(); ++i) result[i] = next_value(d.parameters[i], list);
   }
-  return result;
 }
-std::vector<jvalue> read_arguments32(const Descriptor& d, hle::a32::ArgCursor32& cursor, ArgumentForm form) {
-  std::vector<jvalue> result(d.parameters.size());
+void read_arguments32(const Descriptor& d, hle::a32::ArgCursor32& cursor, ArgumentForm form, std::span<jvalue> result) {
+  if (result.size() != d.parameters.size()) throw std::invalid_argument("JNI argument count mismatch");
   if (form == ArgumentForm::Array) {
     auto address = cursor.word();
     if (!result.empty()) hle::a32::read_bytes(address, result.data(), result.size() * sizeof(jvalue));
@@ -142,7 +141,6 @@ std::vector<jvalue> read_arguments32(const Descriptor& d, hle::a32::ArgCursor32&
       std::memcpy(&token, &result[i], 4);
       result[i].l = jni32::object(token);
     }
-  return result;
 }
 std::string mangle(std::u16string_view s) {
   constexpr char hex[] = "0123456789abcdef";

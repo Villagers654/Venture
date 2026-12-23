@@ -13,6 +13,9 @@ constexpr int interrupted_wait = -venture::linux_errno::EINTR;
 #include <cwchar>
 #include <cstdlib>
 #include <limits>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include <optional>
 #include <cstdlib>
 #include <filesystem>
@@ -240,14 +243,14 @@ float decode_sample(const void* data, Format format) {
     case Format::i32: {
       std::int32_t v;
       std::memcpy(&v, data, 4);
-      return float(double(v) / 2147483648.0);
+      return float(v) / 2147483648.0f;
     }
     case Format::i24: {
       auto p = static_cast<const std::uint8_t*>(data);
-      std::uint32_t v =
-          p[0] | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16);
-      if (v & 0x800000) v |= 0xff000000;
-      return float(std::bit_cast<std::int32_t>(v)) / 8388608;
+      // Left-align the packed sample so its sign is already in bit 31.
+      const auto v = (std::uint32_t(p[0]) << 8) | (std::uint32_t(p[1]) << 16) |
+                     (std::uint32_t(p[2]) << 24);
+      return float(std::bit_cast<std::int32_t>(v)) / 2147483648.0f;
     }
     case Format::f32: {
       float v;
@@ -257,16 +260,29 @@ float decode_sample(const void* data, Format format) {
   }
   return 0;
 }
+
+namespace {
+long round_pcm(double sample) {
+#if defined(__x86_64__) || defined(_M_X64)
+  // The clamped inputs fit in int32. CVTSD2SI respects the current rounding
+  // mode like lrint and avoids a libm call for each captured sample.
+  return _mm_cvtsd_si32(_mm_set_sd(sample));
+#else
+  return std::lrint(sample);
+#endif
+}
+}  // namespace
+
 void encode_sample(void* data, Format format, float sample) {
   double v = std::isfinite(sample) ? std::clamp(double(sample), -1.0, 1.0) : 0;
   switch (format) {
     case Format::u8: {
-      auto s = std::uint8_t(std::clamp(std::lrint(v * 128 + 128), 0l, 255l));
+      auto s = std::uint8_t(std::clamp(round_pcm(v * 128 + 128), 0l, 255l));
       std::memcpy(data, &s, 1);
       break;
     }
     case Format::i16: {
-      auto s = std::int16_t(std::clamp(std::lrint(v * 32768), -32768l, 32767l));
+      auto s = std::int16_t(std::clamp(round_pcm(v * 32768), -32768l, 32767l));
       std::memcpy(data, &s, 2);
       break;
     }
@@ -680,10 +696,24 @@ void Stream::refill_worker(const std::function<void(Stream&)>& work) {
   if (config.prefill_output && ring.readable() &&
       state.compare_exchange_strong(expected, State::started)) notify();
 }
+
+namespace {
+// Keep the sample format and byte stride constant in each conversion loop.
+template <class F>
+void visit_format(Format format, F convert) {
+  switch (format) {
+    case Format::i16: return convert.template operator()<Format::i16>();
+    case Format::i24: return convert.template operator()<Format::i24>();
+    case Format::i32: return convert.template operator()<Format::i32>();
+    case Format::f32: return convert.template operator()<Format::f32>();
+    case Format::u8: return convert.template operator()<Format::u8>();
+  }
+}
+}  // namespace
+
 std::uint32_t Stream::write(const void* data, std::uint32_t frames) {
   std::lock_guard lock(io_lock);
   if (state == State::stopping && !config.stop_at_written_position) return 0;
-  auto bytes = sample_bytes(config.format);
   auto src = static_cast<const std::uint8_t*>(data);
   auto limit = std::max(0, buffer_size.load() - std::int32_t(ring.readable()));
   frames = std::min(frames, std::uint32_t(limit));
@@ -694,13 +724,29 @@ std::uint32_t Stream::write(const void* data, std::uint32_t frames) {
     auto p = ring.write_pointer(&n);
     n = std::min(n, frames - total);
     if (!n) break;
-    for (std::uint32_t i = 0; i < n * config.channels; ++i) {
-      p[i] = decode_sample(
-          src + (std::size_t(total) * config.channels + i) * bytes,
-          config.format);
-      non_silent += p[i] != 0;
-    }
-    if (config.direction == Direction::output) track_gaps(p, n);
+    std::uint32_t audible = 0;
+    const auto count = n * config.channels;
+    visit_format(config.format, [&]<Format format>() {
+      const auto bytes = sample_bytes(format);
+      const auto block = src + std::size_t(total) * config.channels * bytes;
+      std::size_t i = 0;
+      if constexpr (format == Format::i24 && std::endian::native == std::endian::little) {
+        // One unaligned load per packed sample. Read exactly three bytes for the last one.
+        for (; i + 1 < count; ++i) {
+          std::uint32_t word;
+          std::memcpy(&word, block + i * bytes, 4);
+          const auto sample = std::bit_cast<std::int32_t>(word << 8);
+          p[i] = float(sample) / 2147483648.0f;
+          audible += sample != 0;
+        }
+      }
+      for (; i < count; ++i) {
+        p[i] = decode_sample(block + i * bytes, format);
+        audible += p[i] != 0;
+      }
+    });
+    non_silent += audible;
+    if (config.direction == Direction::output) track_gaps(p, n, audible);
     ring.produced(n);
     total += n;
   }
@@ -708,31 +754,106 @@ std::uint32_t Stream::write(const void* data, std::uint32_t frames) {
   non_silent_written.fetch_add(non_silent, std::memory_order_relaxed);
   return total;
 }
-void Stream::track_gaps(const float* p, std::uint32_t frames) {
+void Stream::track_gaps(const float* p, std::uint32_t frames, std::uint32_t non_silent) {
   // A natural fade reaches exact zero through tiny values; a producer that
   // missed its deadline cuts from sound straight to zeros and back.
   constexpr float abrupt = 1e-3f;
   constexpr std::uint32_t longest = 4800;  // 100 ms at 48 kHz; longer is a pause
+  if (!non_silent) {
+    if (sounded_) zero_run_ = std::min(longest + 1, zero_run_ + frames);
+    return;
+  }
   const auto channels = std::uint32_t(config.channels);
-  for (std::uint32_t f = 0; f < frames; ++f) {
-    float magnitude = 0;
-    for (std::uint32_t c = 0; c < channels; ++c) magnitude = std::max(magnitude, std::abs(p[f * channels + c]));
-    if (magnitude == 0) {
-      if (sounded_ && zero_run_ <= longest) ++zero_run_;
-      continue;
+  auto magnitude = [channels](const float* frame) {
+    return channels == 1 ? std::abs(frame[0]) : std::max(std::abs(frame[0]), std::abs(frame[1]));
+  };
+  std::uint32_t gaps = 0, missing = 0;
+  // Ignore leading silence as a pause. The ring holds at most 65536
+  // frames, so the run length only needs clamping at the block boundary.
+  auto zeros = sounded_ ? zero_run_ : longest + 1;
+  auto before = before_zero_;
+  auto sound = [&](float peak) {
+    if (zeros && zeros <= longest && std::max(before, peak) > abrupt) {
+      ++gaps;
+      missing += zeros;
     }
-    if (zero_run_ && zero_run_ <= longest && (before_zero_ > abrupt || magnitude > abrupt)) {
-      guest_gaps.fetch_add(1, std::memory_order_relaxed);
-      guest_gap_frames.fetch_add(zero_run_, std::memory_order_relaxed);
+    zeros = 0;
+    before = peak;
+  };
+  // With no zero samples, only the edges can border a silent run.
+  if (non_silent == frames * channels) {
+    if (zeros) sound(magnitude(p));
+    sound(magnitude(p + (frames - 1) * channels));
+  } else if (channels == 1) {
+    const auto end = p + frames;
+#if defined(__x86_64__) || defined(_M_X64)
+    // Reduce complete mono blocks to a bit per frame. Mixed loud and quiet
+    // runs need both edge levels, so leave them to the scalar loop below.
+    while (end - p >= 32) {
+      unsigned active = 0, loud = 0;
+      for (unsigned i = 0; i < 32; i += 4) {
+        const auto value = _mm_loadu_ps(p + i);
+        const auto level = _mm_andnot_ps(_mm_set1_ps(-0.f), value);
+        active |= unsigned(_mm_movemask_ps(_mm_cmpneq_ps(level, _mm_setzero_ps()))) << i;
+        loud |= unsigned(_mm_movemask_ps(_mm_cmpgt_ps(level, _mm_set1_ps(abrupt)))) << i;
+      }
+      if (!active) {
+        zeros += 32;
+      } else if (active == 0xffffffffu) {
+        if (zeros) sound(std::abs(p[0]));
+        before = std::abs(p[31]);
+      } else if (!loud || active == loud) {
+        const unsigned first = std::countr_zero(active);
+        const unsigned last = std::bit_width(active) - 1;
+        zeros += first;
+        if (zeros) sound(std::abs(p[first]));
+        // Every interior gap is short. Either all border a loud sample
+        // or all border only quiet samples. The leading gap used sound().
+        if (loud) {
+          gaps += std::popcount(active & ~(active << 1)) - 1;
+          missing += last - first + 1 - std::popcount(active);
+        }
+        before = std::abs(p[last]);
+        zeros = 31 - last;
+      } else {
+        break;
+      }
+      p += 32;
     }
-    zero_run_ = 0;
-    sounded_ = true;
-    before_zero_ = magnitude;
+#endif
+    while (p < end) {
+      if (*p == 0) {
+        ++zeros;
+        ++p;
+      } else if (zeros) {
+        sound(std::abs(*p));
+        ++p;
+      } else {
+        // A continuous mono run needs only its last level.
+        p = std::find(p + 1, end, 0.f);
+        before = std::abs(p[-1]);
+      }
+    }
+  } else {
+    for (std::uint32_t f = 0; f < frames; ++f, p += 2) {
+      const auto peak = std::max(std::abs(p[0]), std::abs(p[1]));
+      if (peak != 0)
+        sound(peak);
+      else
+        ++zeros;
+    }
+  }
+  zero_run_ = std::min(longest + 1, zeros);
+  before_zero_ = before;
+  sounded_ = true;
+  // Publish both diagnostic counters once per contiguous block.
+  if (gaps) {
+    guest_gaps.fetch_add(gaps, std::memory_order_relaxed);
+    guest_gap_frames.fetch_add(missing, std::memory_order_relaxed);
   }
 }
 std::uint32_t Stream::read(void* data, std::uint32_t frames) {
   std::lock_guard lock(io_lock);
-  auto bytes = sample_bytes(config.format);
   auto dest = static_cast<std::uint8_t*>(data);
   std::uint32_t total = 0;
   while (total < frames) {
@@ -740,9 +861,13 @@ std::uint32_t Stream::read(void* data, std::uint32_t frames) {
     auto p = ring.read_pointer(&n);
     n = std::min(n, frames - total);
     if (!n) break;
-    for (std::uint32_t i = 0; i < n * config.channels; ++i)
-      encode_sample(dest + (std::size_t(total) * config.channels + i) * bytes,
-                    config.format, p[i]);
+    const auto count = n * config.channels;
+    visit_format(config.format, [&]<Format format>() {
+      const auto bytes = sample_bytes(format);
+      const auto block = dest + std::size_t(total) * config.channels * bytes;
+      for (std::size_t i = 0; i < count; ++i)
+        encode_sample(block + i * bytes, format, p[i]);
+    });
     ring.consumed(n);
     total += n;
   }

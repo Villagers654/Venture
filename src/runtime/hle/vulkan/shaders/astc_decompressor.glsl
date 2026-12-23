@@ -1,14 +1,6 @@
-// Compute shader to perform ASTC decoding.
-//
-// Usage:
-// #include "AstcDecompressor.glsl"
-//
-// main() {
-//   uvec4 astcBlock = ... // read an ASTC block
-//   astcDecoderInitialize(astcBlock, blockSize);
-//   uvec2 posInBlock = uvec2(0, 0);  // which texel we want to decode in the block
-//   uvec4 texel = astcDecodeTexel(pos);
-// }
+// Each 64-lane workgroup handles one ASTC block. All lanes initialize
+// the same block and call prepareAstcBlock(srgb). Synchronize the group
+// with barrier() before calling astcDecodeTexel for each covered texel.
 //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //
@@ -37,8 +29,6 @@
 //   2. Investigate using SSBO or sampled image instead of storage image for the input.
 //   3. Make decodeTrit() / decodeQuint() return a pair of values, since we always need at least 2
 //   4. Look into which queue we use to run the shader, some GPUs may have a separate compute queue.
-//   5. Use a `shared` variable to share the block data and common block config, once we change the
-//      local group size to match the block size.
 //
 // Missing features
 // ----------------
@@ -162,9 +152,7 @@ void astcDecoderInitialize(uvec4 blockData, uvec2 blockSize_, bool hdr) {
     }
 
     numPartitions = bitfieldExtract(astcBlock[3], 11, 2) + 1;
-    if (numPartitions > 1) {
-        partitionSeed = bitfieldExtract(astcBlock[3], 13, 10);
-    }
+    partitionSeed = bitfieldExtract(astcBlock[3], 13, 10);
 
     if (dualPlane && numPartitions == 4) {
         decodeError = true;
@@ -334,16 +322,18 @@ uint decode1Weight(uvec4 weightData, uvec3 encoding, uint numWeights, uint index
     }
 }
 
-uint interpolateWeights(uvec4 weightData, uvec3 encoding, uint numWeights, uint index,
-                        uint gridWidth, uint stride, uint offset, uvec2 fractionalPart) {
-    uvec4 weightIndices = stride * (uvec4(index) + uvec4(0, 1, gridWidth, gridWidth + 1)) + offset;
+// One workgroup owns one ASTC block. The grid has at most 64 weights
+// including both planes. Boundary interpolation can refer to a neighbour
+// outside the grid with zero coefficient.
+shared uint grid[64];
+uint gridWeight(uint index) {
+    return index < numWeights ? grid[index] : 0u;
+}
 
-    // TODO(gregschlom): Optimization idea: instead of always decoding 4 weights, we could decode
-    // just what we need depending on whether fractionalPart.x and fractionalPart.y are 0
-    uvec4 weights = uvec4(decode1Weight(weightData, encoding, numWeights, weightIndices[0]),
-                          decode1Weight(weightData, encoding, numWeights, weightIndices[1]),
-                          decode1Weight(weightData, encoding, numWeights, weightIndices[2]),
-                          decode1Weight(weightData, encoding, numWeights, weightIndices[3]));
+uint interpolateWeights(uint index, uint gridWidth, uint stride, uint offset, uvec2 fractionalPart) {
+    uvec4 indices = stride * (uvec4(index) + uvec4(0, 1, gridWidth, gridWidth + 1)) + offset;
+    uvec4 weights = uvec4(gridWeight(indices.x), gridWeight(indices.y),
+                          gridWeight(indices.z), gridWeight(indices.w));
 
     uint w11 = (fractionalPart.x * fractionalPart.y + 8) >> 4;
     uvec4 factors = uvec4(16 - fractionalPart.x - fractionalPart.y + w11,  // w00
@@ -354,7 +344,7 @@ uint interpolateWeights(uvec4 weightData, uvec3 encoding, uint numWeights, uint 
     return uint(dot(weights, factors) + 8) >> 4;  // this is what the spec calls "effective weight"
 }
 
-uvec2 decodeWeights(uvec4 weightData, const uvec2 posInBlock) {
+uvec2 decodeWeights(const uvec2 posInBlock) {
     // Refer to "C.2.18  Weight Infill to interpolate between 4 grid points"
 
     // TODO(gregschlom): The spec says: "since the block dimensions are constrained, these are
@@ -370,10 +360,10 @@ uvec2 decodeWeights(uvec4 weightData, const uvec2 posInBlock) {
     uint v0 = integralPart.y * gridWidth + integralPart.x;
 
     uvec2 weights = uvec2(0);
-    weights.x = interpolateWeights(weightData, weightEncoding, numWeights, v0, gridWidth,
+    weights.x = interpolateWeights(v0, gridWidth,
                                    1 << int(dualPlane), 0, fractionalPart);
     if (dualPlane) {
-        weights.y = interpolateWeights(weightData, weightEncoding, numWeights, v0, gridWidth, 2, 1,
+        weights.y = interpolateWeights(v0, gridWidth, 2, 1,
                                        fractionalPart);
     }
     return weights;
@@ -791,31 +781,17 @@ uvec4 buildBitmask(uint bits) {
     return mix(mask, uvec4(0xffffffffu), greaterThanEqual(uvec4(bits), uvec4(128, 96, 64, 32)));
 }
 
-// Main function to decode the texel at a given position in the block. LDR
-// profile: 16-bit values. HDR profile: FP16 bits, all-ones NaN for errors.
-uvec4 astcDecodeTexel(const uvec2 posInBlock, bool srgb) {
-    const uvec4 errorColor = astcHdr ? uvec4(0xffffu) : kErrorColor;
-    if (decodeError) {
-        return errorColor;
-    }
+struct Endpoints {
+    uvec4 low;
+    uvec4 high;
+    bvec4 lns;
+    uint secondChannel;
+    bool valid;
+};
+shared Endpoints partitions[4];
 
-    if (voidExtent) {
-        // An extent must be all ones or have low < high on both axes.
-        const uint lowS = extractBits(astcBlock, 12, 13), highS = extractBits(astcBlock, 25, 13);
-        const uint lowT = extractBits(astcBlock, 38, 13), highT = extractBits(astcBlock, 51, 13);
-        if ((lowS >= highS || lowT >= highT) && (lowS & highS & lowT & highT) != 0x1FFFu) {
-            return errorColor;
-        }
-        uvec4 color = uvec4(bitfieldExtract(astcBlock[1], 0, 16), bitfieldExtract(astcBlock[1], 16, 16),
-                            bitfieldExtract(astcBlock[0], 0, 16), bitfieldExtract(astcBlock[0], 16, 16));
-        return !astcHdr || (astcBlock[3] & 0x200u) != 0u ? color : unorm16ToHalf4(color);
-    }
-
-    const uvec4 weightData = bitfieldReverse(astcBlock.wzyx) & buildBitmask(weightDataSize);
-    const uvec2 weights = decodeWeights(weightData, posInBlock);
-
-    const uint partitionIndex = selectPartition(partitionSeed, posInBlock, numPartitions);
-
+Endpoints decodePartition(uint partitionIndex, bool srgb) {
+    const Endpoints invalid = Endpoints(uvec4(0), uvec4(0), bvec4(false), 0u, false);
     uint startOfExtraCem = 0;
     uint totalEndpoints = 0;
     uint baseEndpointIndex = 0;
@@ -823,24 +799,22 @@ uvec4 astcDecodeTexel(const uvec2 posInBlock, bool srgb) {
 
     const bool hdrEndpoints = cem == 2u || cem == 3u || cem == 7u || cem == 11u || cem == 14u || cem == 15u;
     if (hdrEndpoints && !astcHdr) {
-        return kErrorColor; // HDR endpoints in an LDR image are the error color.
+        return invalid; // HDR endpoints in an LDR image are the error color.
     }
 
     // Per spec, we must return the error color if we require more than 18 color endpoints
     if (totalEndpoints > 18) {
-        return errorColor;
+        return invalid;
     }
 
     const uint endpointsStart = (numPartitions == 1) ? 17 : 29;
     const uint endpointsEnd = -2 * int(dualPlane) + startOfExtraCem;
     const uint availableEndpointBits = endpointsEnd - endpointsStart;
-    // TODO(gregschlom): Do we need this: if (availableEndpointBits >= 128) return kErrorColor;
 
     uint actualEndpointBits;
     const uvec3 endpointEncoding =
         getEndpointEncoding(availableEndpointBits, totalEndpoints, actualEndpointBits);
-    if (all(equal(endpointEncoding, uvec3(0))) || availableEndpointBits > 128u) return errorColor;
-    // TODO(gregschlom): Do we need this: if (endpointEncoding == uvec3(0)) return kErrorColor;
+    if (all(equal(endpointEncoding, uvec3(0))) || availableEndpointBits > 128u) return invalid;
 
     // Number of endpoints pairs in this partition. (Between 1 and 4)
     // This is the n field from "Table C.2.17 - Color Endpoint Modes" divided by two
@@ -862,12 +836,6 @@ uvec4 astcDecodeTexel(const uvec2 posInBlock, bool srgb) {
     if (hdrEndpoints) decodeHdrEndpoints(vA, vB, cem, ep0, ep1, lns);
     else decodeEndpoints(vA, vB, cem, ep0, ep1);
 
-    uvec4 weightsPerChannel = uvec4(weights[0]);
-    if (dualPlane) {
-        uint ccs = extractBits(astcBlock, endpointsEnd, 2);
-        weightsPerChannel[ccs] = weights[1];
-    }
-
     // Khronos Data Format ASTC Weight Application: interpolate expanded 16-bit
     // endpoints. sRGB uses (endpoint << 8) | 0x80, then takes the high byte.
     // Linear uses bit replication and decodes UNORM16 to FP16 (handled by caller).
@@ -875,6 +843,48 @@ uvec4 astcDecodeTexel(const uvec2 posInBlock, bool srgb) {
     const uvec4 scale = mix(uvec4(257u), uvec4(1u), lns);
     ep0 = srgb ? ((ep0 << 8) | 0x80u) : ep0 * scale;
     ep1 = srgb ? ((ep1 << 8) | 0x80u) : ep1 * scale;
+    uint channel = dualPlane ? extractBits(astcBlock, endpointsEnd, 2) : 0u;
+    return Endpoints(ep0, ep1, lns, channel, true);
+}
+
+void prepareAstcBlock(bool srgb) {
+    if (decodeError || voidExtent) return;
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < numWeights) {
+        uvec4 data = bitfieldReverse(astcBlock.wzyx) & buildBitmask(weightDataSize);
+        grid[lane] = decode1Weight(data, weightEncoding, numWeights, lane);
+    }
+    if (lane < numPartitions) partitions[lane] = decodePartition(lane, srgb);
+}
+
+// Main function to decode the texel at a given position in the block. LDR
+// profile: 16-bit values. HDR profile: FP16 bits, all-ones NaN for errors.
+uvec4 astcDecodeTexel(const uvec2 posInBlock) {
+    const uvec4 errorColor = astcHdr ? uvec4(0xffffu) : kErrorColor;
+    if (decodeError) {
+        return errorColor;
+    }
+
+    if (voidExtent) {
+        // An extent must be all ones or have low < high on both axes.
+        const uint lowS = extractBits(astcBlock, 12, 13), highS = extractBits(astcBlock, 25, 13);
+        const uint lowT = extractBits(astcBlock, 38, 13), highT = extractBits(astcBlock, 51, 13);
+        if ((lowS >= highS || lowT >= highT) && (lowS & highS & lowT & highT) != 0x1FFFu) {
+            return errorColor;
+        }
+        uvec4 color = uvec4(bitfieldExtract(astcBlock[1], 0, 16), bitfieldExtract(astcBlock[1], 16, 16),
+                            bitfieldExtract(astcBlock[0], 0, 16), bitfieldExtract(astcBlock[0], 16, 16));
+        return !astcHdr || (astcBlock[3] & 0x200u) != 0u ? color : unorm16ToHalf4(color);
+    }
+
+    uint index = selectPartition(partitionSeed, posInBlock, numPartitions);
+    Endpoints part = partitions[index];
+    if (!part.valid) return errorColor;
+    uvec2 weights = decodeWeights(posInBlock);
+    uvec4 weightsPerChannel = uvec4(weights.x);
+    if (dualPlane) weightsPerChannel[part.secondChannel] = weights.y;
+    uvec4 ep0 = part.low, ep1 = part.high;
+    bvec4 lns = part.lns;
     const uvec4 color = (ep0 * (64u - weightsPerChannel) + ep1 * weightsPerChannel + 32u) >> 6;
     if (!astcHdr) return color;
     return uvec4(lns.x ? lnsToHalf(color.x) : unorm16ToHalf(color.x),

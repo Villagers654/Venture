@@ -55,13 +55,13 @@ struct Shader {
     single.emplace(mask, changed);
     return changed;
   }
-  std::vector<VaryingSlot> slots(const char* entry, bool vertex) {
+  // The map only grows. Its entries stay fixed while the caller owns this Shader.
+  std::span<const VaryingSlot> slots(const char* entry, bool vertex) {
     std::lock_guard lock(mutex);
     auto key = std::pair{std::string(entry), vertex};
     if (auto it = interfaces.find(key); it != interfaces.end()) return it->second;
     auto slots = vertex ? view_index_outputs(words, entry) : scalar_varyings(words, entry, false);
-    interfaces.emplace(std::move(key), slots);
-    return slots;
+    return interfaces.emplace(std::move(key), std::move(slots)).first->second;
   }
   std::shared_ptr<const std::vector<std::uint32_t>> flat(const char* entry, bool vertex,
                                                          const std::vector<VaryingSlot>& slots) {
@@ -102,6 +102,11 @@ VkResult VKAPI_CALL create_shader(VkDevice device, const VkShaderModuleCreateInf
           log::info("vulkan", "Fragment shader reads its subpass inputs as sampled array layers");
       }
     }
+    // Preserve both versions after a sampled-input rewrite. Other modules
+    // only need a retained copy if a pipeline can use it.
+    if (guest == info && info->pCode && info->codeSize % sizeof(std::uint32_t) == 0 &&
+        !retain_pipeline_shader({info->pCode, info->codeSize / sizeof(std::uint32_t)}))
+      return next<PFN_vkCreateShaderModule, "vkCreateShaderModule">(device)(device, info, alloc, out);
     auto shader = std::make_shared<Shader>(*info);
     if (guest != info)
       shader->original.assign(guest->pCode, guest->pCode + guest->codeSize / sizeof(std::uint32_t));
@@ -145,10 +150,9 @@ VkResult VKAPI_CALL create_pipelines(VkDevice device, VkPipelineCache cache, std
     return next<PFN_vkCreateGraphicsPipelines, "vkCreateGraphicsPipelines">(device)(
         device, cache, count, infos, alloc, out);
   try {
-    std::vector<VkGraphicsPipelineCreateInfo> adjusted(infos, infos + count);
-    std::vector<std::vector<VkPipelineShaderStageCreateInfo>> stages(count);
+    std::vector<VkGraphicsPipelineCreateInfo> adjusted;
+    std::vector<std::vector<VkPipelineShaderStageCreateInfo>> stages;
     TemporaryModules owned{device, {}};
-    owned.modules.reserve(std::size_t(count) * 2);
     for (std::uint32_t i = 0; i < count; ++i) {
       // No separately linked interfaces.
       if (infos[i].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) continue;
@@ -182,10 +186,13 @@ VkResult VKAPI_CALL create_pipelines(VkDevice device, VkPipelineCache cache, std
       std::shared_ptr<const std::vector<std::uint32_t>> vc;
       if (infos[i].stageCount == 2 && v && infos[i].pStages[vertex].pName) {
         const auto& vs = infos[i].pStages[vertex];
-        const auto outputs = v->slots(vs.pName, true), inputs = f->slots(fs.pName, false);
+        const auto outputs = v->slots(vs.pName, true);
         std::vector<VaryingSlot> slots;
-        std::set_intersection(outputs.begin(), outputs.end(), inputs.begin(), inputs.end(),
-                              std::back_inserter(slots));
+        if (!outputs.empty()) {
+          const auto inputs = f->slots(fs.pName, false);
+          std::set_intersection(outputs.begin(), outputs.end(), inputs.begin(), inputs.end(),
+                                std::back_inserter(slots));
+        }
         if (!slots.empty()) {
           vc = v->flat(vs.pName, true, slots);
           if (!fc) {
@@ -196,6 +203,12 @@ VkResult VKAPI_CALL create_pipelines(VkDevice device, VkPipelineCache cache, std
         }
       }
       if (!vc && !fc) continue;
+      if (adjusted.empty()) {
+        adjusted.assign(infos, infos + count);
+        stages.resize(count);
+        // Never allocate after creating a temporary module and before recording it.
+        owned.modules.reserve(std::size_t(count) * 2);
+      }
       stages[i].assign(infos[i].pStages, infos[i].pStages + infos[i].stageCount);
       for (const auto& [index, code] : {std::pair{vertex, vc}, std::pair{fragment, fc}}) {
         if (!code) continue;
@@ -215,7 +228,7 @@ VkResult VKAPI_CALL create_pipelines(VkDevice device, VkPipelineCache cache, std
       adjusted[i].pStages = stages[i].data();
     }
     return next<PFN_vkCreateGraphicsPipelines, "vkCreateGraphicsPipelines">(device)(
-        device, cache, count, adjusted.data(), alloc, out);
+        device, cache, count, adjusted.empty() ? infos : adjusted.data(), alloc, out);
   } catch (const std::bad_alloc&) {
     std::fill_n(out, count, VK_NULL_HANDLE);
     return VK_ERROR_OUT_OF_HOST_MEMORY;

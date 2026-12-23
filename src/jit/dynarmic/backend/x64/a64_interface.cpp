@@ -381,7 +381,7 @@ private:
             invalidate_entire_cache = true;
             PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
         }
-        block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
+        block_of_code.EnsureMemoryCommitted();
 
         // Venture: a block captured earlier (portable_block.h) skips translation.
         const auto started = std::chrono::steady_clock::now();

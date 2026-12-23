@@ -109,8 +109,10 @@ XrResult pump_events() {
           // it again or changing an application's selected tracking transform.
           if (visible(e.state)) ++state().recenter_count;
         }
-        if ((s.state == XR_SESSION_STATE_FOCUSED) != (e.state == XR_SESSION_STATE_FOCUSED))
+        if ((s.state == XR_SESSION_STATE_FOCUSED) != (e.state == XR_SESSION_STATE_FOCUSED)) {
+          if (e.state != XR_SESSION_STATE_FOCUSED && state().input.haptic) cancel_haptics();
           state().events.push_back(e.state == XR_SESSION_STATE_FOCUSED ? 4 : 5);
+        }
         s.state = e.state;
       log::info("xr", "Host session state={}", int(e.state));
       startup_diagnostics::note_host_session_state(int(e.state));
@@ -509,6 +511,7 @@ void vrapi_LeaveVrMode(Mobile *mobile) {
   }
   auto &v = state();
   if (host::keeps_session()) {
+    cancel_haptics();
     // The session keeps its swapchains, spaces and input for the next
     // EnterVrMode; a frame the game left open is ended empty.
     auto &s = session();

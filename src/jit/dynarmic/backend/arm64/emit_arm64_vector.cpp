@@ -651,6 +651,16 @@ void EmitIR<IR::Opcode::VectorDeinterleaveOddLower32>(oaknut::CodeGenerator& cod
 }
 
 template<>
+void EmitIR<IR::Opcode::VectorBitwiseSelect>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    auto result = ctx.reg_alloc.ReadWriteQ(args[0], inst);
+    auto on_set = ctx.reg_alloc.ReadQ(args[1]);
+    auto on_clear = ctx.reg_alloc.ReadQ(args[2]);
+    RegAlloc::Realize(result, on_set, on_clear);
+    code.BSL(result->B16(), on_set->B16(), on_clear->B16());
+}
+
+template<>
 void EmitIR<IR::Opcode::VectorEor>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     EmitThreeOpArranged<8>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) { code.EOR(Vresult, Va, Vb); });
 }

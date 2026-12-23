@@ -708,7 +708,9 @@ bool TranslatorVisitor::asimd_VRECPE(bool D, size_t sz, size_t Vd, bool F, bool 
     const auto d = ToVector(Q, Vd, D);
     const auto m = ToVector(Q, Vm, M);
     const auto reg_m = ir.GetVector(m);
-    const auto result = F ? ir.FPVectorRecipEstimate(esize, reg_m, false)
+    // Inactive D-register lanes must not set cumulative exception flags.
+    const auto active = F && !Q ? ir.VectorBroadcastElement(64, reg_m, 0) : reg_m;
+    const auto result = F ? ir.FPVectorRecipEstimate(esize, active, false)
                           : ir.VectorUnsignedRecipEstimate(reg_m);
 
     ir.SetVector(d, result);
@@ -734,7 +736,9 @@ bool TranslatorVisitor::asimd_VRSQRTE(bool D, size_t sz, size_t Vd, bool F, bool
     const auto d = ToVector(Q, Vd, D);
     const auto m = ToVector(Q, Vm, M);
     const auto reg_m = ir.GetVector(m);
-    const auto result = F ? ir.FPVectorRSqrtEstimate(esize, reg_m, false)
+    // Inactive D-register lanes must not set cumulative exception flags.
+    const auto active = F && !Q ? ir.VectorBroadcastElement(64, reg_m, 0) : reg_m;
+    const auto result = F ? ir.FPVectorRSqrtEstimate(esize, active, false)
                           : ir.VectorUnsignedRecipSqrtEstimate(reg_m);
 
     ir.SetVector(d, result);

@@ -111,18 +111,18 @@ add_custom_command(OUTPUT ${vk_generated}/texture_decode.inc
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
     ${vk_generated}/texture_decode.spv ${vk_generated}/texture_decode.inc
   DEPENDS glslang-standalone shaders/decode.comp shaders/astc_decompressor.glsl
-    shaders/astc_lookup_tables.glsl shaders/etc2.glsl ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
-  VERBATIM)
-add_custom_command(OUTPUT ${vk_generated}/astc_hdr_6x6.inc
-  COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.0
-    -I${CMAKE_CURRENT_SOURCE_DIR}/shaders ${CMAKE_CURRENT_SOURCE_DIR}/shaders/astc_hdr_6x6.comp
-    -o ${vk_generated}/astc_hdr_6x6.spv
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
-    ${vk_generated}/astc_hdr_6x6.spv ${vk_generated}/astc_hdr_6x6.inc
-  DEPENDS glslang-standalone shaders/astc_hdr_6x6.comp shaders/astc_decompressor.glsl
     shaders/astc_lookup_tables.glsl ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
   VERBATIM)
-target_sources(venture_vulkan PRIVATE ${vk_generated}/astc_hdr_6x6.inc)
+add_custom_command(OUTPUT ${vk_generated}/etc2_decode.inc
+  COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.0
+    -I${CMAKE_CURRENT_SOURCE_DIR}/shaders ${CMAKE_CURRENT_SOURCE_DIR}/shaders/etc2_decode.comp
+    -o ${vk_generated}/etc2_decode.spv
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
+    ${vk_generated}/etc2_decode.spv ${vk_generated}/etc2_decode.inc
+  DEPENDS glslang-standalone shaders/etc2_decode.comp shaders/etc2.glsl
+    ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
+  VERBATIM)
+target_sources(venture_vulkan PRIVATE ${vk_generated}/etc2_decode.inc)
 add_custom_command(OUTPUT ${vk_generated}/texture_depth.inc
   COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.0
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/depth_convert.comp -o ${vk_generated}/texture_depth.spv
@@ -168,7 +168,7 @@ foreach(mode float_array srgb_array float_volume srgb_volume unorm_array unorm_v
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
       ${vk_generated}/texture_decode_${mode}.spv ${vk_generated}/texture_decode_${mode}.inc
     DEPENDS glslang-standalone shaders/decode.comp shaders/astc_decompressor.glsl
-      shaders/astc_lookup_tables.glsl shaders/etc2.glsl ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
+      shaders/astc_lookup_tables.glsl ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
     VERBATIM)
   target_sources(venture_vulkan PRIVATE ${vk_generated}/texture_decode_${mode}.inc)
 endforeach()

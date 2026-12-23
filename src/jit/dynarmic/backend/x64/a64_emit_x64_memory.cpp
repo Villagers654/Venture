@@ -773,12 +773,24 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
         }
         code.L(*end);
 
-        // Entered by the abort branch, or by the fault handler from a site above with
-        // the registers as they were before that instruction.
-        ctx.framed_deferred_emits.emplace_back([=, this, &ctx] {
+        // The alignment branch and fault handler enter with the registers
+        // from the access site. Snapshot XMM liveness before deferred emission.
+        // Save every volatile GPR except the result, including cached X9/X10.
+        auto saved = ABI_ALL_CALLER_SAVE & (ABI_ALL_GPRS | ctx.reg_alloc.ActiveXmms());
+        saved.reset(size_t(HostLocRegIdx(result.getIdx())));
+
+        // Only Windows registers an unwind frame for this stub. Its sorted
+        // unwind table needs the hot region. Elsewhere keep the register
+        // saves and callback off the common path, like a normal memory miss.
+#ifdef _WIN32
+        auto& fallbacks = ctx.framed_deferred_emits;
+#else
+        auto& fallbacks = ctx.deferred_emits;
+#endif
+        fallbacks.emplace_back([=, this, &ctx] {
             const void* stub = code.getCurr();
             ABIPrologue unwind_prologue;
-            ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()), unwind_prologue.WindowsOnly());
+            ABI_PushRegistersAndAdjustStack(code, 0, saved, unwind_prologue.WindowsOnly());
 #ifdef _WIN32
             code.mov(code.qword[rsp], vaddr);
             code.mov(code.qword[rsp + 8], value);
@@ -807,9 +819,11 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
                 code.mov(result, code.ABI_RETURN);
             }
             code.ZeroExtendFrom(bitsize, result);
-            ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
+            ABI_PopRegistersAndAdjustStack(code, 0, saved);
             code.ret();
+#ifdef _WIN32
             code.RegisterNativeUnwindFrame(stub, code.getCurr(), unwind_prologue);
+#endif
 
             code.L(*abort);
             code.call(stub);

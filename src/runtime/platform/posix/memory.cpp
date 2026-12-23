@@ -318,7 +318,10 @@ bool process_resident_memory(ProcessResidentMemory& out) {
   return true;
 }
 namespace {
-__attribute__((target("cx16"))) bool cas128(GuestAddr p, const void* value, const void* expected) {
+#if defined(__x86_64__)
+__attribute__((target("cx16")))
+#endif
+bool cas128(GuestAddr p, const void* value, const void* expected) {
   unsigned __int128 v, e;
   std::memcpy(&v, value, 16); std::memcpy(&e, expected, 16);
   return __sync_bool_compare_and_swap(g2h<unsigned __int128>(p), e, v);
@@ -373,29 +376,13 @@ int sync_shared_file(GuestAddr address, std::uint64_t size, bool synchronous) {
 #if VENTURE_POSIX_GUARDED
 namespace {
 bool guarded_access_ready();
-bool guarded_read(GuestAddr address, void* out, std::size_t size);
 }
 #endif
-bool read_memory(GuestAddr address, void* out, std::size_t size) {
-  if (address + size < address) return false;
-#if VENTURE_POSIX_GUARDED
-  // As on Windows, a naturally aligned 1, 2, 4 or 8-byte read is one load of
-  // that width (ARMv8 single-copy atomicity); process_vm_readv promises none.
-  if (size && size <= 8 && !(size & (size - 1)) && !(address & (size - 1)) && guarded_access_ready())
-    return guarded_read(address, out, size);
-  // Other sizes are a fault-contained memcpy, like the Windows SEH copy: HLE
-  // string functions read guest blocks on every call, and process_vm_readv
-  // (plus getpid) cost two syscalls each.
-  if (guarded_access_ready()) {
-    NativeMemoryFault fault;
-    return native_copy(h2g(out), address, size, fault);
-  }
-#endif
+[[gnu::cold]] static bool read_via_kernel(GuestAddr address, void* out, std::size_t size) {
   iovec local{out, size}, remote{g2h(address), size};
   return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
 }
-bool write_memory(GuestAddr address, const void* data, std::size_t size) {
-  if (address + size < address) return false;
+[[gnu::cold]] static bool write_via_kernel(GuestAddr address, const void* data, std::size_t size) {
   iovec local{const_cast<void*>(data), size}, remote{g2h(address), size};
   return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
 }
@@ -474,7 +461,10 @@ struct NativeMemoryScope {
   sigjmp_buf recovery; NativeMemoryCall call; NativeMemoryScope* previous;
   volatile GuestAddr fault_address{}; volatile bool fault_write{}, fault_bus{};
 };
-thread_local NativeMemoryScope* native_memory_scope = nullptr;
+// The fault handler is the only reader during a CRT call. A plain TLS
+// store can disappear under optimization even when that call may fault.
+static_assert(std::atomic<NativeMemoryScope*>::is_always_lock_free);
+thread_local std::atomic<NativeMemoryScope*> native_memory_scope{nullptr};
 struct sigaction previous_segv{}, previous_bus{};
 // Installed on first use, so it runs before (and chains to) handlers installed
 // earlier, such as Dynarmic's fastmem handler.
@@ -518,7 +508,7 @@ void guarded_fault(int signal, siginfo_t* info, void* raw_context) {
   const bool write = (machine.gregs[REG_ERR] & 2) != 0;
   const bool execute = (machine.gregs[REG_ERR] & 16) != 0;
 #endif
-  if (auto* scope = native_memory_scope; scope && info->si_code > 0) {
+  if (auto* scope = native_memory_scope.load(std::memory_order_acquire); scope && info->si_code > 0) {
     if (!execute && native_fault_matches(scope->call, h2g(info->si_addr), write)) {
       scope->fault_address = h2g(info->si_addr); scope->fault_write = write;
       scope->fault_bus = signal == SIGBUS;
@@ -538,7 +528,8 @@ void guarded_fault(int signal, siginfo_t* info, void* raw_context) {
   previous.sa_handler(signal);
 }
 bool guarded_access_ready() {
-  static const bool ready = [] {
+  // Keep the one-time sigaction setup out of the hot access paths.
+  static const bool ready = [] [[gnu::cold, gnu::noinline]] {
     struct sigaction action{};
     action.sa_sigaction = guarded_fault;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
@@ -554,16 +545,24 @@ bool guarded_access_ready() {
 bool native_memory(NativeMemoryOp op, GuestAddr destination, GuestAddr source, std::size_t size,
                    int value, std::uint64_t& result, NativeMemoryFault& fault, bool source_guest) {
   if (!guarded_access_ready()) { fault = {source, false}; return false; }
-  NativeMemoryScope scope{{}, {op, destination, source, size, value}, native_memory_scope};
+  // sigsetjmp initializes the opaque recovery buffer. Avoid clearing it
+  // on every guest memory call.
+  NativeMemoryScope scope;
+  scope.call = {op, destination, source, size, value};
+  scope.previous = native_memory_scope.load(std::memory_order_relaxed);
   scope.call.source_guest = source_guest;
   if (!native_ranges_valid(scope.call)) { fault = scope.call.fault; return false; }
   if (sigsetjmp(scope.recovery, 0)) {
-    native_memory_scope = scope.previous;
+    native_memory_scope.store(scope.previous, std::memory_order_release);
     fault = {scope.fault_address, scope.fault_write, scope.fault_bus}; return false;
   }
-  native_memory_scope = &scope;
+  // Publish the complete recovery state and keep even inlined memory
+  // accesses between publication and restoration on this thread.
+  native_memory_scope.store(&scope, std::memory_order_release);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
   invoke_native_memory(scope.call);
-  native_memory_scope = scope.previous;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  native_memory_scope.store(scope.previous, std::memory_order_release);
   result = scope.call.result; return true;
 }
 bool guarded_access_ip(std::uintptr_t ip) { return guarded_ip(ip); }
@@ -612,6 +611,17 @@ bool guarded_store(GuestAddr address, const void* data, std::size_t size) {
 #endif
 
 namespace venture::platform {
+bool write_memory(GuestAddr address, const void* data, std::size_t size) {
+  if (address + size < address || h2g(data) + size < h2g(data)) return false;
+#if VENTURE_POSIX_GUARDED
+  // Signal frames, syscall results and slow CPU stores all target this
+  // process. The guarded store used by A32 callbacks respects page
+  // protections and also works where process_vm_writev is unavailable.
+  if (guarded_access_ready()) return venture_guarded_read(g2h(address), data, size);
+#endif
+  return write_via_kernel(address, data, size);
+}
+
 bool native_copy(GuestAddr d, GuestAddr s, std::size_t n, NativeMemoryFault& f) {
   std::uint64_t result;
   return native_memory(NativeMemoryOp::copy, d, s, n, 0, result, f);
@@ -628,5 +638,31 @@ bool native_compare(GuestAddr a, GuestAddr b, std::size_t n, int& result, Native
   std::uint64_t value;
   if (!native_memory(NativeMemoryOp::compare, a, b, n, 0, value, f)) return false;
   result = static_cast<int>(value); return true;
+}
+
+#if VENTURE_POSIX_GUARDED
+// Keep the fault record and host memcpy off the small read path.
+[[gnu::noinline]] static bool read_via_memcpy(GuestAddr address, void* out, std::size_t size) {
+  NativeMemoryFault fault;
+  return native_copy(h2g(out), address, size, fault);
+}
+#endif
+bool read_memory(GuestAddr address, void* out, std::size_t size) {
+  if (address + size < address) return false;
+#if VENTURE_POSIX_GUARDED
+  if (guarded_access_ready()) {
+#if defined(__x86_64__)
+    // The SSE2 leaf handles unaligned blocks without setting up a sigsetjmp
+    // on each call. Use the tuned host memcpy for larger ranges.
+    if (size <= 2048) return venture_guarded_read(out, g2h(address), size);
+#else
+    // Naturally aligned guest scalars must stay a single load on Arm.
+    if (size && size <= 8 && !(size & (size - 1)) && !(address & (size - 1)))
+      return venture_guarded_read(out, g2h(address), size);
+#endif
+    return read_via_memcpy(address, out, size);
+  }
+#endif
+  return read_via_kernel(address, out, size);
 }
 }

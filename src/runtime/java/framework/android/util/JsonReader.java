@@ -26,6 +26,7 @@ public final class JsonReader implements Closeable {
   private final StringBuilder pushback = new StringBuilder();
   private int line = 1, column = 1;
   private boolean lenient;
+  private boolean skipping;
   private final List<Scope> stack = new ArrayList<>();
   private JsonToken token;
   private String name;
@@ -199,13 +200,19 @@ public final class JsonReader implements Closeable {
 
   /** Skips the next value, nested arrays and objects included; at a NAME, skips the name. */
   public void skipValue() throws IOException {
-    int count = 0;
-    do {
-      JsonToken skipped = advance();
-      if (skipped == JsonToken.BEGIN_ARRAY || skipped == JsonToken.BEGIN_OBJECT) count++;
-      else if (skipped == JsonToken.END_ARRAY || skipped == JsonToken.END_OBJECT) count--;
-      else if (skipped == JsonToken.END_DOCUMENT) throw new IllegalStateException("Expected a value but was END_DOCUMENT");
-    } while (count != 0);
+    skipping = true;
+    try {
+      if (!hasNext() || peek() == JsonToken.END_DOCUMENT)
+        throw new IllegalStateException("No element left to skip");
+      int count = 0;
+      do {
+        JsonToken skipped = advance();
+        if (skipped == JsonToken.BEGIN_ARRAY || skipped == JsonToken.BEGIN_OBJECT) count++;
+        else if (skipped == JsonToken.END_ARRAY || skipped == JsonToken.END_OBJECT) count--;
+      } while (count != 0);
+    } finally {
+      skipping = false;
+    }
   }
 
   private Scope top() {
@@ -289,8 +296,7 @@ public final class JsonReader implements Closeable {
         break;
       default:
         checkLenient();
-        unread(quote);
-        name = nextLiteral();
+        name = nextLiteral(quote);
         if (name.isEmpty()) throw syntaxError("Expected name");
     }
     replaceTop(Scope.DANGLING_NAME);
@@ -329,8 +335,7 @@ public final class JsonReader implements Closeable {
         value = nextQuoted((char) c);
         return token = JsonToken.STRING;
       default:
-        unread(c);
-        String literal = nextLiteral();
+        String literal = nextLiteral(c);
         if (literal.isEmpty()) throw syntaxError("Expected literal value");
         token = decodeLiteral(literal);
         if (token == JsonToken.STRING) checkLenient();
@@ -373,10 +378,12 @@ public final class JsonReader implements Closeable {
   }
 
   // An unquoted name or value, up to a structural character, whitespace or the end.
-  private String nextLiteral() throws IOException {
-    StringBuilder literal = new StringBuilder();
+  private String nextLiteral(int c) throws IOException {
+    int start = pos - 1, length = 0;
+    // The caller already consumed the first character. Keep a slice until
+    // the next read would refill the buffer, or use a builder for pushback.
+    StringBuilder literal = pushback.length() == 0 && start >= 0 && buffer[start] == c ? null : new StringBuilder();
     while (true) {
-      int c = read();
       switch (c) {
         case '/':
         case '\\':
@@ -396,25 +403,59 @@ public final class JsonReader implements Closeable {
         case '\f':
         case '\r':
         case '\n':
-          unread(c);
-          return literal.toString();
         case -1:
-          return literal.toString();
-        default:
-          literal.append((char) c);
+          unread(c);
+          return literal == null ? new String(buffer, start, length) : literal.toString();
       }
+      if (literal != null) {
+        literal.append((char) c);
+      } else if (++length == limit - start) {
+        literal = new StringBuilder().append(buffer, start, length);
+      }
+      c = read();
     }
   }
 
   private String nextQuoted(char quote) throws IOException {
-    StringBuilder result = new StringBuilder();
+    StringBuilder result = null;
     while (true) {
+      // Copy ordinary runs directly. read() still handles newlines,
+      // escapes, pushed-back characters and buffer refills.
+      if (pushback.length() == 0 && pos < limit) {
+        int start = pos;
+        while (pos < limit && buffer[pos] != quote && buffer[pos] != '\\' && buffer[pos] != '\n') pos++;
+        int length = pos - start;
+        column += length;
+        if (pos < limit && buffer[pos] == quote) {
+          pos++;
+          column++;
+          if (skipping) return "";
+          return result == null ? new String(buffer, start, length) : result.append(buffer, start, length).toString();
+        }
+        if (!skipping) {
+          if (result == null) result = new StringBuilder();
+          result.append(buffer, start, length);
+        }
+      }
       int c = read();
       if (c == -1) throw syntaxError("Unterminated string");
-      if (c == quote) return result.toString();
-      if (c == '\\') result.append(readEscape());
-      else result.append((char) c);
+      if (c == quote) return result == null ? "" : result.toString();
+      if (c == '\\') c = readEscape();
+      if (!skipping) {
+        if (result == null) result = new StringBuilder();
+        result.append((char) c);
+      }
     }
+  }
+
+  private static int hex4(char[] chars, int start) {
+    int decoded = 0;
+    for (int i = 0; i < 4; i++) {
+      int digit = Character.digit(chars[start + i], 16);
+      if (digit < 0) return -1;
+      decoded = (decoded << 4) | digit;
+    }
+    return decoded;
   }
 
   private char readEscape() throws IOException {
@@ -422,16 +463,25 @@ public final class JsonReader implements Closeable {
     if (c == -1) throw syntaxError("Unterminated escape sequence");
     switch (c) {
       case 'u':
+        if (pushback.length() == 0 && limit - pos >= 4) {
+          int value = hex4(buffer, pos);
+          if (value >= 0) {
+            pos += 4;
+            column += 4;
+            return (char) value;
+          }
+        }
+        // Preserve the original error and position for malformed or
+        // truncated escapes, including escapes that straddle a refill.
         char[] hex = new char[4];
         for (int i = 0; i < 4; i++) {
           int h = read();
           if (h == -1) throw syntaxError("Unterminated escape sequence");
           hex[i] = (char) h;
         }
-        String digits = new String(hex);
-        for (char h : hex)
-          if (Character.digit(h, 16) < 0) throw new NumberFormatException("\\u" + digits);
-        return (char) Integer.parseInt(digits, 16);
+        int decoded = hex4(hex, 0);
+        if (decoded < 0) throw new NumberFormatException("\\u" + new String(hex));
+        return (char) decoded;
       case 't': return '\t';
       case 'b': return '\b';
       case 'n': return '\n';

@@ -1955,10 +1955,11 @@ void Core::launch_game(std::string_view id, std::string_view requested,
                         {"scale", library::eye_scale_environment(display)},
                         {"overlay", library::overlay_environment(display)}};
   headset_worker_->submit([this, install = *i, account = choice.account_key, game_id, headset_settings,
+                           approvals = settings_.approved_openxr_layers,
                            assets = std::move(assets)](std::stop_token stop) mutable -> Worker::Completion {
     std::string failure;
     try {
-      headset::play(install, account, data_, headset_settings, std::move(assets), stop, [this](std::string step) {
+      headset::play(install, account, data_, headset_settings, approvals, std::move(assets), stop, [this](std::string step) {
         std::lock_guard lock(headset_status_mutex_);
         headset_status_ = std::move(step);
         wake();
@@ -2325,7 +2326,7 @@ headset::Check Core::headset_check(std::string_view package) const {
         auto g = std::ranges::find(games_, install.plan.app_id, &meta::Game::id);
         return g != games_.end() ? g->name : install.label;
       },
-      package, data_);
+      package, data_, settings_.approved_openxr_layers);
 }
 #elif VENTURE_HEADSET_CHECK
 headset::Check Core::headset_check(std::string_view) const {

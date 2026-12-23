@@ -47,6 +47,10 @@ enum class HostFeature : u32 {
     AVX512_OrthoFloat = AVX512_Ortho | AVX512DQ,
 };
 
+// Features usable by the x64 emitter after OS state and diagnostic masks.
+// Portable code depends on this set, which CPUID alone cannot describe.
+HostFeature GetHostFeatures(u32 disabled = 0) noexcept;
+
 constexpr HostFeature operator~(HostFeature f) {
     return static_cast<HostFeature>(~static_cast<u64>(f));
 }

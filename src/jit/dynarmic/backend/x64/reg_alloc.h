@@ -10,6 +10,7 @@
 
 #include <array>
 #include <bit>
+#include <bitset>
 #include <functional>
 #include <optional>
 #include <utility>
@@ -202,6 +203,14 @@ public:
     inline bool IsValueInXmm(const IR::Inst* inst) const noexcept {
         const auto location = ValueLocation(inst);
         return location && HostLocIsXMM(*location);
+    }
+    /// XMM registers with a live value or a current allocation lock. The
+    /// A64 register cache pins only GPRs, so unallocated XMMs are disposable.
+    inline std::bitset<32> ActiveXmms() const noexcept {
+        std::bitset<32> regs;
+        for (size_t i = size_t(HostLoc::XMM0); i <= size_t(HostLoc::XMM15); ++i)
+            regs.set(i, !hostloc_info[i].IsEmpty());
+        return regs;
     }
     /// Where a non-immediate argument currently is, without using or moving it.
     inline std::optional<HostLoc> ArgumentLocation(const Argument& arg) const noexcept {

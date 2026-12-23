@@ -8,6 +8,8 @@
 
 #include "dynarmic/common/fp/op/FPRSqrtEstimate.h"
 
+#include <array>
+
 #include "common/common_types.h"
 
 #include "dynarmic/common/fp/fpcr.h"
@@ -54,6 +56,26 @@ FPT FPRSqrtEstimate(FPT op, FPCR fpcr, FPSR& fpsr) {
     const FPT bits_mantissa = static_cast<FPT>(estimate << (FPInfo<FPT>::explicit_mantissa_width - 8));
     return (bits_exponent << FPInfo<FPT>::explicit_mantissa_width) | (bits_mantissa & FPInfo<FPT>::mantissa_mask);
 }
+
+template<typename FPT>
+const FPT* FPRSqrtEstimateTable() {
+    // A portable block can run in a new process without ever entering
+    // this emitter. Its table must be populated before the first lookup.
+    alignas(64) static constexpr auto fractions = [] {
+        constexpr int width = FPInfo<FPT>::explicit_mantissa_width;
+        constexpr FPT base = (3 * FPInfo<FPT>::exponent_bias - 3) / 2;
+        std::array<FPT, 256> entries{};
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto fraction = static_cast<u8>(RSqrtSignificand(static_cast<unsigned>(i)));
+            entries[i] = (base << width) | (FPT(fraction) << (width - 8));
+        }
+        return entries;
+    }();
+    return fractions.data();
+}
+
+template const u32* FPRSqrtEstimateTable<u32>();
+template const u64* FPRSqrtEstimateTable<u64>();
 
 template u16 FPRSqrtEstimate<u16>(u16 op, FPCR fpcr, FPSR& fpsr);
 template u32 FPRSqrtEstimate<u32>(u32 op, FPCR fpcr, FPSR& fpsr);

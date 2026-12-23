@@ -128,7 +128,7 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
       if (value == "1" || value == "2" || value == "4" || value == "8" || value == "16" || value == "32" || value == "64")
         config.block_alignment = static_cast<std::uint32_t>(std::stoul(std::string(value)));
     }
-    // Exact inline FRECPE (default); 1 restores the per-element reference call for comparisons.
+    // Exact inline FRECPE and FRSQRTE (default); 1 restores the per-element reference call for comparisons.
     if (const auto* recip = environment::getenv("VENTURE_JIT_RECIP_ESTIMATE_CALL"); recip && std::string_view(recip) == "1")
       config.optimizations &= ~Dynarmic::OptimizationFlag::InlineRecipEstimate;
     // Match main's value-based exclusive stores (no cross-CPU ABA tracking).

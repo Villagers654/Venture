@@ -5,6 +5,9 @@
 // backend, chosen by the host architecture (src/jit/CMakeLists.txt).
 #include <array>
 #include <cstdint>
+#if defined(__linux__) && defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <dynarmic/backend/x64/a32_jitstate.h>
@@ -37,3 +40,33 @@ inline std::uint32_t pstate(const A64State& state) { return state.cpsr_nzcv; }
 #else
 #error "Venture's JIT has no backend for this host architecture"
 #endif
+
+namespace venture::jit_backend {
+#if defined(__linux__) && defined(__x86_64__)
+// CPUID.0 vendor in EBX, EDX, ECX order and CPUID.1 EAX with only the
+// stepping masked out. Family 19h also includes Zen 3 and Zen 4c.
+constexpr bool inline_rsb_model(unsigned b, unsigned d, unsigned c, unsigned signature) {
+  if (b != signature_AMD_ebx || d != signature_AMD_edx || c != signature_AMD_ecx) return false;
+  switch (signature & ~0xfu) {
+  case 0x00a10f10u:  // Family 19h, model 11h (Genoa)
+  case 0x00a60f10u:  // Family 19h, model 61h (Raphael)
+    return true;
+  default:
+    return false;
+  }
+}
+#endif
+
+inline bool prefer_inline_rsb_pop() {
+#if defined(__linux__) && defined(__x86_64__)
+  static const bool use_inline = [] {
+    unsigned max_leaf, b, c, d, signature, ebx, ecx, edx;
+    return __get_cpuid(0, &max_leaf, &b, &c, &d) && max_leaf >= 1 &&
+           __get_cpuid(1, &signature, &ebx, &ecx, &edx) && inline_rsb_model(b, d, c, signature);
+  }();
+  return use_inline;
+#else
+  return false;
+#endif
+}
+}  // namespace venture::jit_backend

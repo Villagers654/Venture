@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -79,4 +80,37 @@ TEST_CASE("Vulkan ViewIndex transport accepts an unsigned ViewIndex as Unity dec
   CHECK(venture::vulkan::view_index_outputs(code, "main") == expected);
   CHECK(flat_locations(venture::vulkan::flat_varyings(code, "main", true, expected)) ==
         (std::set<std::uint32_t>{1}));
+}
+TEST_CASE("Vulkan ViewIndex transport ignores the vertex index and unrelated ViewIndex literals") {
+  std::vector<std::uint32_t> code(std::begin(vertex::decode_shader), std::end(vertex::decode_shader));
+  for (std::size_t i = 5; i < code.size(); i += code[i] >> 16)
+    if (code[i] == ((4u << 16) | 71) && code[i + 2] == 11 && code[i + 3] == 4440)
+      code[i + 3] = 42;  // OpDecorate BuiltIn VertexIndex
+  CHECK(venture::vulkan::view_index_outputs(code, "main").empty());
+  code[3] = 4440;  // The ID bound is unrelated to BuiltIn ViewIndex.
+  CHECK(venture::vulkan::view_index_outputs(code, "main").empty());
+}
+TEST_CASE("Vulkan pipeline rewrites retain fragment and multiview shader modules") {
+  using venture::vulkan::retain_pipeline_shader;
+  CHECK(retain_pipeline_shader(vertex::decode_shader));
+  CHECK(retain_pipeline_shader(fragment::decode_shader));
+  // Only declarations through the first type are relevant here.
+  std::vector<std::uint32_t> code{
+      0x07230203, 0x00010000, 0, 7, 0,
+      (2u << 16) | 17, 1,                        // OpCapability Shader
+      (3u << 16) | 14, 0, 1,                     // OpMemoryModel Logical GLSL450
+      (5u << 16) | 15, 5, 1, 0x6e69616d, 0,      // OpEntryPoint GLCompute "main"
+      (6u << 16) | 16, 1, 17, 1, 1, 1,          // OpExecutionMode LocalSize
+      (2u << 16) | 19, 2};                       // OpTypeVoid
+  CHECK_FALSE(retain_pipeline_shader(code));
+  code.insert(code.end() - 8, {(5u << 16) | 15, 4, 3, 0x6e69616d, 0});  // Also Fragment
+  CHECK(retain_pipeline_shader(code));
+  code.resize(15);
+  code[11] = 0;  // Vertex
+  code.insert(code.end(), {(2u << 16) | 19, 2});
+  CHECK_FALSE(retain_pipeline_shader(code));
+  code.insert(code.end() - 2, {(4u << 16) | 71, 3, 11, 4440});  // BuiltIn ViewIndex
+  CHECK(retain_pipeline_shader(code));
+  code.resize(16);  // Truncated decoration
+  CHECK(retain_pipeline_shader(code));
 }

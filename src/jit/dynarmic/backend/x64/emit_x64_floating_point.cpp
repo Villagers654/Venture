@@ -1333,165 +1333,99 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
             return;
         }
 
-        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        if (ctx.HasOptimization(OptimizationFlag::InlineRecipEstimate)) {
+            constexpr int width = FP::FPInfo<FPT>::explicit_mantissa_width;
+            constexpr int bias = FP::FPInfo<FPT>::exponent_bias;
+            auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+            const auto operand = ctx.reg_alloc.UseXmm(code, args[0]);
+            const auto result = ctx.reg_alloc.ScratchXmm(code);
+            const auto index = ctx.reg_alloc.ScratchGpr(code);
+            const auto exponent = ctx.reg_alloc.ScratchGpr(code);
+            const auto table = ctx.reg_alloc.ScratchGpr(code);
+            const auto fpcr = ctx.FPCR().Value();
+            SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
-        const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(code, args[0]);
-        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
-        const Xbyak::Xmm value = ctx.reg_alloc.ScratchXmm(code);
-        const Xbyak::Reg64 bits = ctx.reg_alloc.ScratchGpr(code);
-        [[maybe_unused]] const Xbyak::Reg32 tmp = bits.cvt32();
-
-        SharedLabel bad_values = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
-
-        // Detect NaNs, negatives, zeros, denormals and infinities by their bits:
-        // sign and biased exponent from 1 to the largest finite. A ucomis of the
-        // rounded value raised MXCSR.IE for an infinity (the rounding bit makes
-        // it a signalling NaN), and the guest saw IOC.
-        if constexpr (fsize == 32) {
-            code.movd(tmp, operand);
-            code.shr(tmp, 23);
-            code.dec(tmp);
-            code.cmp(tmp, 0xFD);
-        } else {
-            code.movq(bits, operand);
-            code.shr(bits, 52);
-            code.dec(bits);
-            code.cmp(bits, 0x7FD);
-        }
-        code.ja(*bad_values, code.T_NEAR);
-
-        code.movaps(value, operand);
-
-        code.movaps(xmm0, code.Const(xword, fsize == 32 ? 0xFFFF8000 : 0xFFFF'F000'0000'0000));
-        code.pand(value, xmm0);
-        code.por(value, code.Const(xword, fsize == 32 ? 0x00008000 : 0x0000'1000'0000'0000));
-
-        // Round-to-nearest, and no flags reach the guest (as in the vector form).
-        code.lea(rsp, ptr[rsp - 8]);
-        code.stmxcsr(dword[rsp]);
-        code.ldmxcsr(code.Const(xword, 0x1F80, 0));
-        FCODE(sqrts)(value, value);
-        ICODE(mov)(result, code.Const(xword, FP::FPValue<FPT, false, 0, 1>()));
-        FCODE(divs)(result, value);
-        code.ldmxcsr(dword[rsp]);
-        code.lea(rsp, ptr[rsp + 8]);
-
-        ICODE(padd)(result, code.Const(xword, fsize == 32 ? 0x00004000 : 0x0000'0800'0000'0000));
-        code.pand(result, xmm0);
-
-        code.L(*end);
-
-        ctx.deferred_emits.emplace_back([=, &code, &ctx] {
-            Xbyak::Label fallback, default_nan;
-            bool needs_fallback = false;
-
-            code.L(*bad_values);
+            // For a positive normal of biased exponent E, the output
+            // exponent is floor((3*bias - 1 - E) / 2). Since bias is odd
+            // this is (3*bias - 3)/2 - ((E-1) >> 1). The table stores
+            // the first term together with the fraction.
             if constexpr (fsize == 32) {
-                code.movd(tmp, operand);
-
-                if (!ctx.FPCR().FZ()) {
-                    if (ctx.FPCR().DN()) {
-                        // a > 0x80000000
-                        code.cmp(tmp, 0x80000000);
-                        code.ja(default_nan, code.T_NEAR);
-                    }
-
-                    // a > 0 && a < 0x00800000;
-                    code.sub(tmp, 1);
-                    code.cmp(tmp, 0x007FFFFF);
-                    code.jb(fallback, code.T_NEAR); //within -127,128
-                    needs_fallback = true;
-                }
-
-                code.rsqrtss(result, operand);
-
-                if (ctx.FPCR().DN()) {
-                    code.ucomiss(result, result);
-                    code.jnp(*end, code.T_NEAR);
-                } else {
-                    // FZ ? (a >= 0x80800000 && a <= 0xFF800000) : (a >= 0x80000001 && a <= 0xFF800000)
-                    // !FZ path takes into account the subtraction by one from the earlier block
-                    code.add(tmp, ctx.FPCR().FZ() ? 0x7F800000 : 0x80000000);
-                    code.cmp(tmp, ctx.FPCR().FZ() ? 0x7F000001 : 0x7F800000);
-                    code.jnb(*end, code.T_NEAR);
-                }
-
-                code.L(default_nan);
-                code.movd(result, code.Const(xword, 0x7FC00000));
-                code.jmp(*end, code.T_NEAR);
+                code.movd(index.cvt32(), operand);
+                code.shr(index.cvt32(), width - 7);
             } else {
-                Xbyak::Label nan, zero;
-
-                code.movaps(value, operand);
-                DenormalsAreZero<fsize>(code, ctx, {value});
-                code.pxor(result, result);
-
-                code.ucomisd(value, result);
-                if (ctx.FPCR().DN()) {
-                    code.jc(default_nan, code.T_NEAR);
-                    code.je(zero, code.T_NEAR);
-                } else {
-                    code.jp(nan, code.T_NEAR);
-                    code.je(zero, code.T_NEAR);
-                    code.jc(default_nan, code.T_NEAR);
-                }
-
-                if (!ctx.FPCR().FZ()) {
-                    needs_fallback = true;
-                    code.jmp(fallback, code.T_NEAR);
-                } else {
-                    // result = 0
-                    code.jmp(*end, code.T_NEAR);
-                }
-
-                code.L(zero);
-                if (code.HasHostFeature(HostFeature::AVX)) {
-                    code.vpor(result, value, code.Const(xword, 0x7FF0'0000'0000'0000));
-                } else {
-                    code.movaps(result, value);
-                    code.por(result, code.Const(xword, 0x7FF0'0000'0000'0000));
-                }
-                code.jmp(*end, code.T_NEAR);
-
-                code.L(nan);
-                if (!ctx.FPCR().DN()) {
-                    if (code.HasHostFeature(HostFeature::AVX)) {
-                        code.vpor(result, operand, code.Const(xword, 0x0008'0000'0000'0000));
-                    } else {
-                        code.movaps(result, operand);
-                        code.por(result, code.Const(xword, 0x0008'0000'0000'0000));
-                    }
-                    code.jmp(*end, code.T_NEAR);
-                }
-
-                code.L(default_nan);
-                code.movq(result, code.Const(xword, 0x7FF8'0000'0000'0000));
-                code.jmp(*end, code.T_NEAR);
+                code.movq(index, operand);
+                code.shr(index, width - 7);
             }
+            // Check sign and exponent in a single unsigned comparison.
+            code.lea(exponent.cvt32(), ptr[index - 128]);
+            code.cmp(exponent.cvt32(), 2 * bias * 128);
+            code.jae(*fallback, code.T_NEAR);
+            code.movzx(index.cvt32(), index.cvt8());
+            code.shr(exponent.cvt32(), 8);
+            code.mov(table, reinterpret_cast<u64>(FP::FPRSqrtEstimateTable<FPT>()));
+            if constexpr (fsize == 32) {
+                code.mov(index.cvt32(), dword[table + index * 4]);
+                code.shl(exponent.cvt32(), width);
+                code.sub(index.cvt32(), exponent.cvt32());
+                code.movd(result, index.cvt32());
+            } else {
+                code.mov(index, qword[table + index * 8]);
+                code.shl(exponent, width);
+                code.sub(index, exponent);
+                code.movq(result, index);
+            }
+            code.L(*end);
 
-            code.L(fallback);
-            if (needs_fallback) {
+            // Signed zero gives signed infinity and sets cumulative DZC.
+            // All other exceptional values still use the reference, with
+            // the original bits (including the NaN payload).
+            ctx.deferred_emits.emplace_back([=, &code] {
+                code.L(*fallback);
+                if (!FP::FPCR{fpcr}.DZE()) {
+                    Xbyak::Label slow;
+                    if constexpr (fsize == 32) {
+                        code.movd(index.cvt32(), operand);
+                        code.test(index.cvt32(), 0x7fffffff);
+                        code.jnz(slow);
+                        code.or_(index.cvt32(), 0x7f800000);
+                        code.movd(result, index.cvt32());
+                    } else {
+                        code.movq(index, operand);
+                        code.mov(exponent, index);
+                        code.shl(exponent, 1);
+                        code.jnz(slow);
+                        code.mov(table, 0x7ff0'0000'0000'0000ULL);
+                        code.or_(index, table);
+                        code.movq(result, index);
+                    }
+                    code.or_(dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc], 1u << 1);
+                    code.jmp(*end, code.T_NEAR);
+                    code.L(slow);
+                }
                 code.lea(rsp, ptr[rsp - 8]);
                 ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                 code.movq(code.ABI_PARAM1, operand);
-                code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-                code.lea(code.ABI_PARAM3, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                code.mov(code.ABI_PARAM2.cvt32(), fpcr);
+                code.lea(code.ABI_PARAM3, ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
                 code.CallFunction(&FP::FPRSqrtEstimate<FPT>);
-                code.movq(result, rax);
+                if constexpr (fsize == 32)
+                    code.movd(result, code.ABI_RETURN.cvt32());
+                else
+                    code.movq(result, code.ABI_RETURN);
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                 code.add(rsp, 8);
                 code.jmp(*end, code.T_NEAR);
-            }
-        });
-
-        ctx.reg_alloc.DefineValue(code, inst, result);
-    } else {
-        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-        ctx.reg_alloc.HostCall(code, inst, args[0]);
-        code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-        code.lea(code.ABI_PARAM3, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
-        code.CallFunction(&FP::FPRSqrtEstimate<FPT>);
+            });
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            return;
+        }
     }
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.HostCall(code, inst, args[0]);
+    code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
+    code.lea(code.ABI_PARAM3, ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.CallFunction(&FP::FPRSqrtEstimate<FPT>);
 }
 
 void EmitX64::EmitFPRSqrtEstimate16(EmitContext& ctx, IR::Inst* inst) {

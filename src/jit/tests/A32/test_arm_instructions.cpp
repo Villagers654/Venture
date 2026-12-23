@@ -597,6 +597,34 @@ TEST_CASE("arm: vclt.f32 with zero", "[arm][A32]") {
     REQUIRE(jit.ExtRegs()[7] == 0x00000000);
 }
 
+TEST_CASE("arm: VBSL, VBIT and VBIF preserve the other half of a D destination", "[arm][A32]") {
+    ArmTestEnv env;
+    A32::Jit jit{GetUserConfig(&env)};
+    const std::array<u32, 12> input{
+        0x573591bf, 0x0000ffff, 0x9ce0aa1d, 0x8000f001,
+        0x55555555, 0x00ff00ff, 0x5555ffff, 0xc78f3854,
+        0x33333333, 0xff00ff00, 0x000ff111, 0xee10f03c,
+    };
+    for (u32 op : {0u, 1u, 2u}) {
+        for (u32 q : {0u, 1u}) {
+            jit.Regs()[15] = u32(env.code_mem.size() * 4);
+            env.code_mem.push_back((0xf3120114u + (op << 20)) | (q << 6));  // D0,D2,D4 or Q0,Q1,Q2
+            env.code_mem.push_back(0xeafffffe);
+            std::copy(input.begin(), input.end(), jit.ExtRegs().begin());
+            jit.SetCpsr(0x000001d0);
+            env.ticks_left = 2;
+            CheckedRun([&] { jit.Run(); });
+            auto expected = input;
+            for (u32 i = 0; i < (q ? 4u : 2u); ++i) {
+                const u32 d = input[i], n = input[i + 4], m = input[i + 8];
+                expected[i] = op == 0 ? (d & n) | (~d & m) :
+                              op == 1 ? (m & n) | (~m & d) : (m & d) | (~m & n);
+            }
+            CHECK(std::equal(expected.begin(), expected.end(), jit.ExtRegs().begin()));
+        }
+    }
+}
+
 TEST_CASE("arm: vaddhn, vraddhn, vsubhn, vrsubhn", "[arm][A32]") {
     // Unity 2018's armeabi-v7a libunity (SUPERHOT VR) blends pixels with vaddhn.i16.
     ArmTestEnv test_env;

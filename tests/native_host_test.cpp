@@ -436,6 +436,9 @@ TEST_CASE("the headset check reports the host, its 32-bit support and each game'
   host.layer_providers = {{"org.example.layers", "1.2", 7, "/data/app/org.example.layers/base.apk"}};
   const auto more = check::describe_host(host, facts);
   CHECK(more.find("OpenXR layers offered by installed apps: org.example.layers 1.2\n") != std::string::npos);
+  CHECK(more.find("OpenXR layer providers enabled: none\n") != std::string::npos);
+  host.approved_layers.insert(host.layer_providers.front().key());
+  CHECK(check::describe_host(host, facts).find("OpenXR layer providers enabled: org.example.layers\n") != std::string::npos);
   CHECK(text.find("XR_FB_display_refresh_rate v1") != std::string::npos);
   const auto bare = check::describe_host(other_host(), {});
   CHECK(bare.find("ARM32 games: cannot run here") != std::string::npos);
@@ -1377,19 +1380,29 @@ TEST_CASE("an OpenXR game declares the device's system runtime library so its lo
   CHECK(nh::plan(apk, host).native_libraries.empty());
 }
 
-TEST_CASE("a game on another headset gets the OpenXR layers installed apps offer, beside Venture's") {
+TEST_CASE("a game on another headset gets only approved OpenXR layers beside Venture's") {
   auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
   auto host = other_host();
   host.layer_providers = {{"org.example.layers", "1.2", 7, "/data/app/org.example.layers/base.apk"}};
+  CHECK(nh::plan(apk, host).layer_providers.empty());
+  host.approved_layers.insert(host.layer_providers.front().key());
+  host.layer_providers.push_back({"org.example.other", "1", 5, "/data/app/other/base.apk"});
   const auto plan = nh::plan(apk, host);
   CHECK(plan.takes_layers);
   REQUIRE(plan.layer_providers.size() == 1);
   CHECK(plan.layer_providers[0].package == "org.example.layers");
-  // With no app offering any, it still takes them: one installed later adapts it again.
+  auto changed = host;
+  ++changed.layer_providers[0].updated;
+  CHECK(nh::plan(apk, changed).layer_providers.empty());
+  changed = host;
+  changed.approved_layers.clear();
+  CHECK(nh::plan(apk, changed).layer_providers.empty());
+  // Keep tracking the game's layer stamp even when no app is enabled.
   CHECK(nh::plan(apk, other_host()).takes_layers);
   // A Meta headset runs the game as it is, and a game without OpenXR or VrApi opens no layer.
   auto meta = meta_host();
   meta.layer_providers = host.layer_providers;
+  meta.approved_layers = host.approved_layers;
   CHECK_FALSE(nh::plan(apk, meta).takes_layers);
   CHECK(nh::plan(apk, meta).layer_providers.empty());
   apk.slices = {{"arm64-v8a", {"libmain.so"}}};

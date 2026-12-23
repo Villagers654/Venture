@@ -542,6 +542,11 @@ public class PackageManager {
           return feature;
         })
         .forEach(features::add);
+    if (android.webkit.WebComponent.supported()) {
+      FeatureInfo webView = new FeatureInfo();
+      webView.name = FEATURE_WEBVIEW;
+      features.add(webView);
+    }
     int version = RuntimeEnvironment.host().vulkanHardwareVersion();
     if (version != 0) {
       FeatureInfo level = new FeatureInfo();
@@ -556,6 +561,7 @@ public class PackageManager {
     return features.toArray(FeatureInfo[]::new);
   }
   public boolean hasSystemFeature(String name, int version) {
+    if (FEATURE_WEBVIEW.equals(name)) return version <= 0 && android.webkit.WebComponent.supported();
     if (FEATURES.contains(name)) return version <= 1;
     if (FEATURE_VULKAN_HARDWARE_LEVEL.equals(name))
       return version <= 0 && RuntimeEnvironment.host().vulkanHardwareVersion() != 0;

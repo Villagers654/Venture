@@ -132,6 +132,64 @@ TEST_CASE("Vulkan uninitialized loop counters execute a bounded compute loop") {
   test::vk_call("vkDestroyShaderModule", gpu.device, shader, nullptr);
 }
 
+TEST_CASE("Vulkan shaders initialize numeric private and local reads even after optimization") {
+  std::vector<std::uint32_t> code{
+      0x07230203, 0x00010300, 0, 18, 0,
+      0x00020011, 1, 0x0003000e, 0, 1,             // Shader, Logical GLSL450
+      0x0005000f, 5, 1, 0x6e69616d, 0,             // GLCompute %1 "main"
+      0x00060010, 1, 17, 1, 1, 1,                  // LocalSize 1 1 1
+      0x00020013, 2, 0x00030021, 3, 2,             // void, void()
+      0x00040015, 4, 32, 0,                        // %4 uint
+      0x00040020, 5, 6, 4};                        // %5 Private uint*
+  auto expected = code;
+  code.insert(code.end(), {
+      0x0004003b, 5, 6, 6,                          // %6 Private, no initializer
+      0x0004002b, 4, 7, 8, 0x0005003b, 5, 8, 6, 7, // %8 Private, initialized to 8
+      0x0003002e, 4, 9,                             // %9 zero, too late for %6
+      0x00040020, 10, 7, 4,                         // %10 Function uint*
+      0x00040017, 11, 4, 2, 0x0004001e, 12, 11, 4, // %11 uint2, %12 struct {uint2, uint}
+      0x00030001, 12, 13,                           // %13 undefined struct
+      0x00050036, 2, 1, 0, 3, 0x000200f8, 14,       // main, entry
+      0x0004003b, 10, 15, 7,                        // %15 Function, no initializer
+      0x00030001, 11, 16,                           // %16 undefined vector
+      0x00050080, 11, 17, 16, 16,                   // %17 = %16 + %16
+      0x000100fd, 0x00010038});
+  expected[3] = 19;
+  expected.insert(expected.end(), {
+      0x0003002e, 4, 18, 0x0005003b, 5, 6, 6, 18,  // new zero precedes its first use
+      0x0004002b, 4, 7, 8, 0x0005003b, 5, 8, 6, 7,
+      0x0003002e, 4, 9, 0x00040020, 10, 7, 4,
+      0x00040017, 11, 4, 2, 0x0004001e, 12, 11, 4,
+      0x0003002e, 12, 13, 0x0003002e, 11, 16,      // both constants at module scope
+      0x00050036, 2, 1, 0, 3, 0x000200f8, 14,
+      0x0005003b, 10, 15, 7, 9,                     // reuse %9
+      0x00050080, 11, 17, 16, 16,
+      0x000100fd, 0x00010038});
+  CHECK(vulkan::initialize_shader_locals(code) == expected);
+  CHECK(vulkan::initialize_shader_locals(expected).empty());
+  code[3] = 0x3fffff;  // allocating another result id would invalidate the module
+  CHECK(vulkan::initialize_shader_locals(code).empty());
+  code[3] = 18;
+  code.push_back(0x00030001);  // truncated instruction after proposed edits
+  CHECK(vulkan::initialize_shader_locals(code).empty());
+}
+
+TEST_CASE("Vulkan shader initialization skips opaque types and shared storage") {
+  const std::uint32_t code[]{
+      0x07230203, 0x00010000, 0, 11, 0,
+      0x00030016, 1, 32,           // %1 float
+      0x00040020, 2, 4, 1,         // %2 Workgroup float*
+      0x0004003b, 2, 3, 4,         // shared variable
+      0x0002001a, 4,               // %4 sampler
+      0x0004001e, 5, 1, 4,         // struct including sampler
+      0x00030001, 5, 6,            // undefined struct
+      0x0003001d, 7, 1,            // runtime array
+      0x00030001, 7, 8,            // undefined runtime array
+      0x00040020, 9, 6, 5,         // Private pointer to struct
+      0x0004003b, 9, 10, 6};       // Private variable
+  CHECK(vulkan::initialize_shader_locals(code).empty());
+}
+
 TEST_CASE("Vulkan shaders of every stage drop RelaxedPrecision") {
   auto module = [](std::uint32_t model) {
     return std::vector<std::uint32_t>{
@@ -163,6 +221,11 @@ TEST_CASE("Vulkan shaders of every stage drop RelaxedPrecision") {
   auto bad = vertex;
   bad[5] = 0;  // zero word count
   CHECK(vulkan::full_precision_shaders(bad).empty());
+  auto consecutive = vertex;
+  consecutive.insert(consecutive.end(), {0x00030047, 5, 0, 0x00040048, 6, 0, 0});
+  CHECK(vulkan::full_precision_shaders(consecutive) == expected);
+  consecutive.push_back(0x00030047);  // truncated OpDecorate after removable instructions
+  CHECK(vulkan::full_precision_shaders(consecutive).empty());
   CHECK(vulkan::full_precision_shaders({}).empty());
 }
 
@@ -191,6 +254,12 @@ TEST_CASE("Vulkan storage images follow the view format without invalid duplicat
   CHECK(format(5) == 3);  // atomic-capable format stays declared
   CHECK(format(6) == 0);
   CHECK(vulkan::formatless_storage_images(out).empty());
+  auto with_function = code;
+  with_function.insert(with_function.end(), {0x00050036, 1, 7, 0, 1, 0x00010038});
+  out.insert(out.end(), {0x00050036, 1, 7, 0, 1, 0x00010038});
+  CHECK(vulkan::formatless_storage_images(with_function) == out);
+  with_function.push_back(0);  // malformed function tail cancels a pending rewrite
+  CHECK(vulkan::formatless_storage_images(with_function).empty());
   CHECK(vulkan::formatless_storage_images({}).empty());
   // A declared format the host cannot access without a format stays declared.
   const std::uint32_t keep[] = {1};

@@ -26,8 +26,8 @@ from convert_apk import DEPS, java_tool
 # Debug.threadCpuTimeNanos read the thread's CPU time through ThreadMXBean. Without them
 # Vampire Survivors VR's ad SDK quit at start on NoClassDefFoundError ManagementFactory.
 # 4XVR's SMB transport needs java.rmi.UnmarshalException to connect to a NAS (issue 197).
-# No java.net.http (not in Android's API).
-MODULES = "java.base,java.logging,java.xml,java.desktop,java.sql,java.rmi,java.management,jdk.management,jdk.crypto.ec,jdk.charsets,jdk.unsupported"
+# The optional OpenJFX WebKit engine uses java.net.http, jdk.jsobject and jdk.xml.dom.
+MODULES = "java.base,java.logging,java.xml,java.desktop,java.sql,java.rmi,java.management,jdk.management,jdk.crypto.ec,jdk.charsets,jdk.unsupported,java.net.http,jdk.jsobject,jdk.xml.dom"
 # java.desktop is mostly Swing, printing, sound and applets, which nothing here
 # uses (Android has none of them). Their classes leave the image unless a kept
 # class names them, directly or as a class-name string, or the module provides

@@ -29,6 +29,8 @@
 #define LZ4_STATIC_LINKING_ONLY  // LZ4_attach_dictionary
 #include <lz4.h>
 #if defined(__x86_64__) || defined(_M_X64)
+#include "platform/process_info.h"
+#include <dynarmic/backend/x64/host_feature.h>
 #include <cpuid.h>
 #endif
 #ifdef _WIN32
@@ -114,7 +116,8 @@ std::uint64_t fingerprint() {
   h = fnv(h, &size, sizeof(size));
   h = fnv(h, &time, sizeof(time));
   // The options that change emitted code (cpu/dynarmic_backend.cpp).
-  for (const char* name : {"VENTURE_HLE_THUNK_METADATA", "VENTURE_JIT_ADDRESS_FOLD", "VENTURE_JIT_BLOCK_ALIGN", "VENTURE_JIT_BOUNDED_HALT",
+  for (const char* name : {"VENTURE_HLE_THUNK_METADATA", "VENTURE_JIT_ADDRESS_FOLD", "VENTURE_JIT_ADJACENT_LINKS",
+                           "VENTURE_JIT_BLOCK_ALIGN", "VENTURE_JIT_BOUNDED_HALT",
                            "VENTURE_JIT_COLD_ABORT_STATE", "VENTURE_JIT_COLD_REGION", "VENTURE_JIT_COMPACT_LINKS", "VENTURE_JIT_DEFER_IC", "VENTURE_JIT_DISABLED_HOST_FEATURES",
                            "VENTURE_JIT_DISPATCH_BITS", "VENTURE_JIT_EXCLUSIVE_ELISION", "VENTURE_JIT_EXCLUSIVE_GENERATIONS", "VENTURE_JIT_FRAME_CHAIN",
                            "VENTURE_JIT_HOST_RETURNS", "VENTURE_JIT_INLINE_ATOMICS", "VENTURE_JIT_INLINE_DISPATCH", "VENTURE_JIT_INLINE_RSB_POP",
@@ -126,11 +129,21 @@ std::uint64_t fingerprint() {
   }
 #if defined(__x86_64__) || defined(_M_X64)
   unsigned regs[4]{};
-  for (const unsigned leaf : {0x1u, 0x7u, 0x80000001u}) {
+  // The default return path also depends on the CPU vendor (leaf 0).
+  for (const unsigned leaf : {0x0u, 0x1u, 0x7u, 0x80000001u}) {
     if (__get_cpuid_count(leaf, 0, &regs[0], &regs[1], &regs[2], &regs[3])) {
       regs[1] &= leaf == 1 ? 0x00ffffffu : ~0u;  // leaf 1 EBX: APIC ID and CPU count vary
       h = fnv(h, regs, sizeof(regs));
     }
+  }
+  // Identical CPUID leaves can have different OS-enabled vector state.
+  // The diagnostic mask is already in the option list above.
+  const auto features = jit_backend::portable::GetHostFeatures();
+  h = fnv(h, &features, sizeof(features));
+  // Opt-in host returns also depend on the process shadow-stack policy.
+  if (const auto* returns = environment::getenv("VENTURE_JIT_HOST_RETURNS"); returns && std::string_view(returns) == "1") {
+    const bool shadow_stack = platform::user_shadow_stack_active();
+    h = fnv(h, &shadow_stack, sizeof(shadow_stack));
   }
 #endif
   return h;

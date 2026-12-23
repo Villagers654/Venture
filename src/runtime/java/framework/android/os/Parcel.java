@@ -43,6 +43,10 @@ public final class Parcel {
   public int readInt() {
     return (Integer) get();
   }
+  public void writeBoolean(boolean v) { writeInt(v ? 1 : 0); }
+  public boolean readBoolean() { return readInt() != 0; }
+  public void writeByte(byte v) { writeInt(v); }
+  public byte readByte() { return (byte) readInt(); }
   public void writeLong(long v) {
     put(v);
   }
@@ -74,16 +78,71 @@ public final class Parcel {
     if (!java.util.Objects.equals(descriptor, readString()))
       throw new SecurityException("Binder interface mismatch");
   }
+  // Each slot owns a snapshot. Read directly into a caller's buffer
+  // without exposing that snapshot or allocating an intermediate clone.
+  private void readArray(Object target) {
+    Object source = get();
+    int length = source == null ? -1 : java.lang.reflect.Array.getLength(source);
+    if (length != java.lang.reflect.Array.getLength(target))
+      throw new RuntimeException("bad array lengths");
+    System.arraycopy(source, 0, target, 0, length);
+  }
   public void writeByteArray(byte[] v) {
     put(v == null ? null : v.clone());
   }
+  public void writeByteArray(byte[] v, int offset, int length) {
+    if (v == null) {
+      put(null);
+      return;
+    }
+    if (offset < 0 || length < 0 || offset > v.length - length) throw new ArrayIndexOutOfBoundsException();
+    put(java.util.Arrays.copyOfRange(v, offset, offset + length));
+  }
+  public void readByteArray(byte[] v) { readArray(v); }
   public byte[] createByteArray() {
     byte[] v = (byte[]) get();
     return v == null ? null : v.clone();
   }
+  public void writeBooleanArray(boolean[] v) { put(v == null ? null : v.clone()); }
+  public boolean[] createBooleanArray() {
+    boolean[] v = (boolean[]) get();
+    return v == null ? null : v.clone();
+  }
+  public void readBooleanArray(boolean[] v) { readArray(v); }
+  public void writeCharArray(char[] v) { put(v == null ? null : v.clone()); }
+  public char[] createCharArray() {
+    char[] v = (char[]) get();
+    return v == null ? null : v.clone();
+  }
+  public void readCharArray(char[] v) { readArray(v); }
+  public void writeIntArray(int[] v) { put(v == null ? null : v.clone()); }
+  public int[] createIntArray() {
+    int[] v = (int[]) get();
+    return v == null ? null : v.clone();
+  }
+  public void readIntArray(int[] v) { readArray(v); }
+  public void writeLongArray(long[] v) { put(v == null ? null : v.clone()); }
+  public long[] createLongArray() {
+    long[] v = (long[]) get();
+    return v == null ? null : v.clone();
+  }
+  public void readLongArray(long[] v) { readArray(v); }
+  public void writeFloatArray(float[] v) { put(v == null ? null : v.clone()); }
+  public float[] createFloatArray() {
+    float[] v = (float[]) get();
+    return v == null ? null : v.clone();
+  }
+  public void readFloatArray(float[] v) { readArray(v); }
+  public void writeDoubleArray(double[] v) { put(v == null ? null : v.clone()); }
+  public double[] createDoubleArray() {
+    double[] v = (double[]) get();
+    return v == null ? null : v.clone();
+  }
+  public void readDoubleArray(double[] v) { readArray(v); }
   public void writeStringArray(String[] v) {
     put(v == null ? null : v.clone());
   }
+  public void readStringArray(String[] v) { readArray(v); }
   public String[] createStringArray() {
     String[] v = (String[]) get();
     return v == null ? null : v.clone();

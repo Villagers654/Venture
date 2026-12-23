@@ -276,6 +276,7 @@ OPCODE(VectorDeinterleaveOdd64,                             U128,           U128
 OPCODE(VectorDeinterleaveOddLower8,                         U128,           U128,           U128                                            )
 OPCODE(VectorDeinterleaveOddLower16,                        U128,           U128,           U128                                            )
 OPCODE(VectorDeinterleaveOddLower32,                        U128,           U128,           U128                                            )
+OPCODE(VectorBitwiseSelect,                                 U128,           U128,           U128,           U128                            )
 OPCODE(VectorEor,                                           U128,           U128,           U128                                            )
 OPCODE(VectorEqual8,                                        U128,           U128,           U128                                            )
 OPCODE(VectorEqual16,                                       U128,           U128,           U128                                            )

@@ -83,14 +83,14 @@ XrResult create_instance(HostXr &h, const char *&operation) {
     for (const auto &e : h.enabled_extensions)
       names.push_back(e.c_str());
     XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
-    info.applicationInfo = configured_identity;
+    info.applicationInfo = host_identity(configured_identity);
     // SteamVR's supported API is queried through success, not assumed to be 1.1.
     info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
     info.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
     info.enabledExtensionNames = names.data();
     operation = "create an instance";
     result = xrCreateInstance(&info, &h.instance);
-    log::info("xr", "Host xrCreateInstance result={}", int(result));
+    log::info("xr", "Host xrCreateInstance result={}, application={}", int(result), info.applicationInfo.applicationName);
     return result;
 }
 bool creating_instance(const char *operation) {

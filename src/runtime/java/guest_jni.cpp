@@ -25,7 +25,8 @@
 namespace venture::java {
 namespace {
 std::mutex method_mutex;
-std::unordered_map<jmethodID, MethodInfo> methods;
+// Keep in-flight calls and installed hooks valid if an ID is registered again.
+std::unordered_map<jmethodID, std::shared_ptr<const MethodInfo>> methods;
 std::unordered_set<jmethodID> path_methods;
 std::unordered_set<jfieldID> path_fields;
 std::unordered_set<jmethodID> path_constructors;
@@ -85,8 +86,8 @@ void result(hle::CallContext& ctx, T v) {
 }
 template <class R, class... A>
 void fixed(R(JNICALL* fn)(JNIEnv*, A...), JNIEnv* env, hle::CallContext& ctx) {
-  hle::ArgCursor cursor(ctx);
-  cursor.next_gpr();
+  // The guard has validated the owning thread's JNIEnv in x0 or r0.
+  auto cursor = hle::ArgCursor::after_first_gpr(ctx);
   std::tuple<A...> args{read<A>(cursor)...};
   if constexpr (std::is_void_v<R>)
     std::apply([&](A... a) { fn(env, a...); }, args);
@@ -97,8 +98,7 @@ template <class R, class... A>
 void fixed32(R(JNICALL* fn)(JNIEnv*, A...), JNIEnv* env, hle::CallContext& ctx) {
   if (jni32::special(env, ctx)) return;
   hle::a32::trace_enter(ctx);
-  hle::a32::ArgCursor32 cursor(ctx.cpu());
-  cursor.word();  // guard validates the owning thread's JNIEnv wrapper
+  auto cursor = hle::a32::ArgCursor32::after_first_gpr(ctx.cpu());
   std::size_t index = 1;
   std::tuple<A...> args{jni32::decode<A>(cursor.next(ctx.info().a32->arguments[index++]))...};
   if constexpr (std::is_void_v<R>)
@@ -243,13 +243,26 @@ void trace_slow_call(JNIEnv* env, hle::CallContext& ctx, std::string_view name, 
   } catch (...) {
   }
 }
-template <class F>
+// Both guest tables supply the slot name as a literal. Decide once at
+// compile time which calls may inspect the pending exception directly.
+enum class PendingPolicy { Preserve, Allow, Check };
+consteval PendingPolicy pending_policy(std::string_view name) {
+  if (name == "ExceptionCheck") return PendingPolicy::Check;
+  if (name.starts_with("Exception") || name.starts_with("Release") ||
+      name == "DeleteLocalRef" || name == "DeleteGlobalRef" || name == "DeleteWeakGlobalRef" ||
+      name == "MonitorExit" || name == "PushLocalFrame" || name == "PopLocalFrame")
+    return PendingPolicy::Allow;
+  return PendingPolicy::Preserve;
+}
+template <PendingPolicy Policy, class F>
 void guard(hle::CallContext& ctx, F&& fn) {
   JNIEnv* env = nullptr;
   jthrowable pending = nullptr;
   try {
-    env = env_no_attach();
-    if (!env || ctx.x(0) != thread_state().wrapper || !thread_state().wrapper)
+    auto* thread = attached_thread_state();
+    env = thread ? thread->env : nullptr;
+    const auto wrapper = env ? thread->wrapper : 0;
+    if (!wrapper || ctx.x(0) != wrapper)
       throw std::runtime_error("JNIEnv used on detached/wrong host thread");
     // JNI Design Overview, "Exception Handling": only exception inspection,
     // release/delete, monitor exit and local-frame operations may run while an
@@ -260,10 +273,7 @@ void guard(hle::CallContext& ctx, F&& fn) {
     // call, and keep it pending afterwards unless the call threw its own (ART
     // replaces a pending exception when it throws).
     const std::string_view name = ctx.info().name;
-    const bool pending_safe = name.starts_with("Exception") || name.starts_with("Release") ||
-        name == "DeleteLocalRef" || name == "DeleteGlobalRef" || name == "DeleteWeakGlobalRef" ||
-        name == "MonitorExit" || name == "PushLocalFrame" || name == "PopLocalFrame";
-    if (!pending_safe && env->ExceptionCheck()) {
+    if (Policy == PendingPolicy::Preserve && env->ExceptionCheck()) {
       static std::atomic<int> reported{0};
       if (reported.fetch_add(1, std::memory_order_relaxed) < 64) {
         log::warn("jni", "guest called {} with a pending Java exception (kept pending, as release ART does): {}",
@@ -296,7 +306,9 @@ void guard(hle::CallContext& ctx, F&& fn) {
     // JNI Call*Method requires an exception check before subsequent host JNI
     // calls, including reference cleanup. Inspect without clearing: the guest
     // still owns handling any pending exception (JNI Functions, Exceptions).
-    env->ExceptionCheck();
+    // Slot 228 has just performed that check. Keep the extra check when
+    // tracing, since instrumentation can make additional JNI calls.
+    if (Policy != PendingPolicy::Check || trace || slow_call_us > 0) env->ExceptionCheck();
   } catch (const ProcessExit&) { throw;
   } catch (const ThreadExit&) { throw;
   } catch (const std::exception& e) {
@@ -379,9 +391,9 @@ template <Kind K, Return R, bool A32 = false>
 void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
   auto cursor = [&] {
     if constexpr (A32)
-      return hle::a32::ArgCursor32(ctx.cpu());
+      return hle::a32::ArgCursor32::after_first_gpr(ctx.cpu());
     else
-      return hle::ArgCursor(ctx);
+      return hle::ArgCursor::after_first_gpr(ctx);
   }();
   auto word = [&] {
     if constexpr (A32)
@@ -389,19 +401,21 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
     else
       return cursor.next_gpr();
   };
-  word();
   jobject receiver = reference_arg<jobject>(ctx, word());
   jclass cls = nullptr;
   if constexpr (K == Kind::Nonvirtual) cls = reference_arg<jclass>(ctx, word());
   if constexpr (K == Kind::Static || K == Kind::Constructor) cls = static_cast<jclass>(receiver);
   auto mid = reference_arg<jmethodID>(ctx, word());
   auto info = method_info(mid);
-  auto args = [&] {
-    if constexpr (A32)
-      return read_arguments32(info.descriptor, cursor, form);
-    else
-      return read_arguments(info.descriptor, cursor, form);
-  }();
+  // Own the arguments through the JNI call, including redirects and re-entry.
+  std::array<jvalue, 8> local;
+  const auto count = info->descriptor.parameters.size();
+  std::vector<jvalue> overflow(count > local.size() ? count : 0);
+  auto args = overflow.empty() ? std::span(local).first(count) : std::span(overflow);
+  if constexpr (A32)
+    read_arguments32(info->descriptor, cursor, form, args);
+  else
+    read_arguments(info->descriptor, cursor, form, args);
   if constexpr (K == Kind::Virtual && R == Return::Object) {
     bool process_start;
     { std::lock_guard lock(method_mutex); process_start = process_starts.contains(mid); }
@@ -414,11 +428,12 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
       return;
     }
   }
-  if (info.redirect == LoadRedirect::Reflection) {
-    result(ctx, invoke_reflective(env, receiver, args.at(0).l, static_cast<jobjectArray>(args.at(1).l)));
+  if (info->redirect == LoadRedirect::Reflection) {
+    if (args.size() < 2) throw std::out_of_range("missing JNI reflection arguments");
+    result(ctx, invoke_reflective(env, receiver, args[0].l, static_cast<jobjectArray>(args[1].l)));
     return;
   }
-  if (info.redirect != LoadRedirect::None) {
+  if (info->redirect != LoadRedirect::None) {
     if constexpr (K != Kind::Static)
       if (!receiver) {
         throw_java(env, "java/lang/NullPointerException", "Runtime.load receiver");
@@ -426,7 +441,8 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
       }
     jvalue replacement{};
     if (dispatch_method_hook(env, mid, receiver, args, &replacement) != 0) return;
-    auto value = static_cast<jstring>(args.at(0).l);
+    if (args.empty()) throw std::out_of_range("missing JNI load argument");
+    auto value = static_cast<jstring>(args[0].l);
     if (!value) {
       throw_java(env, "java/lang/NullPointerException", "library name");
       return;
@@ -435,7 +451,7 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
     if (!chars) return;
     std::string name(chars);
     env->ReleaseStringUTFChars(value, chars);
-    if (info.redirect == LoadRedirect::Library) {
+    if (info->redirect == LoadRedirect::Library) {
       if (name.empty() || name.find_first_of("/\\") != name.npos) {
         throw_java(env, "java/lang/UnsatisfiedLinkError", "invalid guest library name");
         return;
@@ -823,14 +839,14 @@ void global_reference(JNIEnv* env, hle::CallContext& ctx) {
   {Slot, #Name, hle::a32::bind_dynamic<std::remove_pointer_t<decltype(JNINativeInterface_::Name)>>([](hle::CallContext& c) { \
     if constexpr (Slot == 18) guest_fatal(c); \
     else if constexpr (Slot == 21 || Slot == 22 || Slot == 226 || Slot == 227) \
-      guard(c, [&](JNIEnv* e) { global_reference<Slot>(e, c); }); \
-    else guard(c, [&](JNIEnv* e) { fixed(e->functions->Name, e, c); }); }, \
-    [](hle::CallContext& c) { guard(c, [&](JNIEnv* e) { fixed32(e->functions->Name, e, c); }); })},
+      guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { global_reference<Slot>(e, c); }); \
+    else guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { fixed(e->functions->Name, e, c); }); }, \
+    [](hle::CallContext& c) { guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { fixed32(e->functions->Name, e, c); }); })},
 #define JNI_SPECIAL(Slot, Name) \
-  {Slot, #Name, [](hle::CallContext& c) { guard(c, [&](JNIEnv* e) { special_##Name(e, c); }); }},
+  {Slot, #Name, [](hle::CallContext& c) { guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { special_##Name(e, c); }); }},
 #define JNI_CALL(Slot, Name, Mode, Result, Form)                                               \
   {Slot, #Name, [](hle::CallContext& c) {                                                      \
-     guard(c, [&](JNIEnv* e) { call<Kind::Mode, Return::Result>(e, c, ArgumentForm::Form); }); \
+     guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { call<Kind::Mode, Return::Result>(e, c, ArgumentForm::Form); }); \
    }},
 const JniEntry entries[] = {
 #include "java/jni_slots.inc"
@@ -844,13 +860,13 @@ static_assert(std::size(entries) == 229);
      if constexpr (Slot == 18)                                          \
        guest_fatal(c);                                                  \
      else                                                               \
-       guard(c, [&](JNIEnv* e) { fixed32(e->functions->Name, e, c); }); \
+       guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { fixed32(e->functions->Name, e, c); }); \
    }},
 #define JNI_SPECIAL(Slot, Name) \
-  {Slot, #Name, [](hle::CallContext& c) { guard(c, [&](JNIEnv* e) { special_##Name(e, c); }); }},
+  {Slot, #Name, [](hle::CallContext& c) { guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { special_##Name(e, c); }); }},
 #define JNI_CALL(Slot, Name, Mode, Result, Form)                                                     \
   {Slot, #Name, [](hle::CallContext& c) {                                                            \
-     guard(c, [&](JNIEnv* e) { call<Kind::Mode, Return::Result, true>(e, c, ArgumentForm::Form); }); \
+     guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { call<Kind::Mode, Return::Result, true>(e, c, ArgumentForm::Form); }); \
    }},
 const JniEntry entries32[] = {
 #include "java/jni_slots.inc"
@@ -925,11 +941,11 @@ std::span<const JniEntry> jni_entries() {
   return process_config().isa() == GuestIsa::a32 ? entries32 : entries;
 }
 void remember_method(jmethodID id, std::string_view signature, bool is_static, LoadRedirect redirect) {
-  MethodInfo info{std::string(signature), Descriptor::parse(signature), is_static, redirect};
+  auto info = std::make_shared<const MethodInfo>(std::string(signature), Descriptor::parse(signature), is_static, redirect);
   std::lock_guard lock(method_mutex);
   methods.insert_or_assign(id, std::move(info));
 }
-MethodInfo method_info(jmethodID id) {
+std::shared_ptr<const MethodInfo> method_info(jmethodID id) {
   std::lock_guard lock(method_mutex);
   auto found = methods.find(id);
   if (found == methods.end())

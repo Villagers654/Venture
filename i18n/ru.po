@@ -4043,3 +4043,9 @@ msgstr "Эта копия Venture обновляется со страницы �
 #: src/launcher/updater.cpp:425
 msgid "Could not find this AppImage."
 msgstr "Не удалось найти этот AppImage."
+
+msgid "Copy path"
+msgstr "Копировать путь"
+
+msgid "Run this command in a terminal to allow read-only access, then restart Venture."
+msgstr "Выполните эту команду в терминале, чтобы разрешить доступ только для чтения, затем перезапустите Venture."

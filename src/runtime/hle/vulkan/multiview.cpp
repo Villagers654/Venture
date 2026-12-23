@@ -11,6 +11,9 @@ namespace {
 // SPIR-V core opcodes and decorations (SPIRV-Headers).
 enum : std::uint32_t {
   EntryPoint = 15,
+  ExecutionMode = 16,
+  Capability = 17,
+  TypeVoid = 19,
   TypeInt = 21,
   TypeFloat = 22,
   TypePointer = 32,
@@ -27,6 +30,9 @@ enum : std::uint32_t {
   Select = 169,
   Phi = 245,
   FunctionCall = 57,
+  ExecutionModeId = 331,
+  VertexModel = 0,
+  FragmentModel = 4,
   BuiltIn = 11,
   Flat = 14,
   NoPerspective = 13,
@@ -34,6 +40,7 @@ enum : std::uint32_t {
   Sample = 17,
   Location = 30,
   Component = 31,
+  MultiView = 4439,
   ViewIndex = 4440,
   Input = 1,
   Output = 3,
@@ -85,7 +92,7 @@ std::optional<Module> parse(std::span<const std::uint32_t> code, std::string_vie
           }
           name += c;
         }
-      if (terminated && name == entry && w[1] == (output ? 0u : 4u))
+      if (terminated && name == entry && w[1] == (output ? VertexModel : FragmentModel))
         m.interface.insert(w.begin() + end, w.end());
     } else if (op == TypeInt && count == 4 && w[2] == 32)
       m.ints.insert(w[1]);
@@ -214,8 +221,37 @@ std::map<std::uint32_t, Origin> origins(const Module& m) {
   return known;
 }
 }  // namespace
+bool retain_pipeline_shader(std::span<const std::uint32_t> code) {
+  // Pipeline rewrites only consume fragment modules and vertex modules
+  // carrying ViewIndex. All entry points precede execution modes and all
+  // decorations precede types, even in modules with several entry points.
+  if (code.size() < 5 || code[0] != 0x07230203) return true;
+  bool vertex = false, entry = false;
+  for (std::size_t i = 5; i < code.size();) {
+    const auto count = code[i] >> 16, op = code[i] & 0xffff;
+    if (!count || count > code.size() - i) return true;
+    // A multiview module can bypass the annotation scan in the common case.
+    if (op == Capability && count == 2 && code[i + 1] == MultiView) return true;
+    if (op == EntryPoint) {
+      if (count < 4 || code[i + 1] == FragmentModel) return true;
+      entry = true;
+      vertex |= code[i + 1] == VertexModel;
+    } else if (entry && !vertex && (op == ExecutionMode || op == ExecutionModeId)) {
+      return false;
+    } else if (op == Decorate && count == 4 && code[i + 2] == BuiltIn && code[i + 3] == ViewIndex) {
+      return true;
+    } else if (entry && (op == TypeVoid || op == TypeInt || op == TypeFloat)) {
+      return false;
+    }
+    i += count;
+  }
+  return true;
+}
 std::vector<VaryingSlot> view_index_outputs(std::span<const std::uint32_t> code,
                                             std::string_view entry) {
+  // Only a BuiltIn ViewIndex decoration can seed origins(). A matching
+  // literal elsewhere just falls through to the full analysis.
+  if (std::ranges::find(code, ViewIndex) == code.end()) return {};
   auto m = parse(code, entry, true);
   if (!m) return {};
   const auto known = origins(*m);

@@ -11,7 +11,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <condition_variable>
 #include <cstring>
 #include <format>
@@ -81,12 +80,8 @@ struct Frame {
   std::int64_t begin, end, period;
 };
 std::mutex mutex;
-std::condition_variable wake;
+std::condition_variable_any wake;
 std::vector<Frame> pending;
-// Held by the analyser while it reads the stall watch and thread names. At
-// exit it is taken for good, so nothing is read during static destruction.
-std::mutex analysing;
-std::atomic<bool> stopping{false};
 
 const char* kind_text(Kind k) {
   switch (k) {
@@ -107,7 +102,7 @@ struct Tally {
   std::int64_t example_ns = 0;
 };
 
-void run() {
+void run(std::stop_token stop) {
   using clock = std::chrono::steady_clock;
   auto window = clock::now();
   std::unordered_map<std::string, Tally> tallies;
@@ -117,13 +112,9 @@ void run() {
     std::vector<Frame> frames;
     {
       std::unique_lock lock(mutex);
-      wake.wait_until(lock, window + std::chrono::seconds(60), [] { return !pending.empty(); });
+      wake.wait_until(lock, stop, window + std::chrono::seconds(60), [] { return !pending.empty(); });
+      if (stop.stop_requested()) return;
       frames.swap(pending);
-    }
-    std::unique_lock quiet(analysing);
-    if (stopping.load(relaxed)) {
-      quiet.release();  // left locked: the process is ending
-      return;
     }
     if (!frames.empty()) {
       // The waits ending a frame's last wait may be written a moment after it.
@@ -178,17 +169,10 @@ void run() {
   }
 }
 
-void stop_at_exit() {
-  stopping.store(true, relaxed);
-  analysing.lock();  // never unlocked
-}
-
 void start() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    std::atexit(stop_at_exit);  // after what the analyser reads was made
-    std::thread(run).detach();
-  });
+  // Start after the services the analyser reads. At exit, wake an idle
+  // analyser and join any analysis in progress before its inputs go away.
+  static std::jthread worker(run);
 }
 
 std::string thread_label(std::int32_t tid, std::uint32_t os_tid, const Names& names) {

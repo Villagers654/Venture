@@ -1691,6 +1691,11 @@ class CodeArray {
 	Allocator *alloc_;
 protected:
 	size_t maxSize_;
+	// Venture: dual-mapped JIT buffers can reserve more than they commit.
+	// Keep the normal byte append at one bounds check. A rare refill may
+	// throw before a store if the OS denies more backing pages.
+	size_t writeLimit_ = maxSize_;
+	void (*refill_)(CodeArray&) = nullptr;
 	uint8_t *top_; // addresses of emitted code (executable view)
 	uint8_t *writableTop_; // where bytes are stored; differs from top_ only for dual-mapped buffers
 	size_t size_;
@@ -1713,7 +1718,7 @@ protected:
 		alloc_->free(top_);
 		top_ = newTop;
 		writableTop_ = newWritableTop;
-		maxSize_ = newSize;
+		writeLimit_ = maxSize_ = newSize;
 	}
 	/*
 		calc jmp address for AutoGrow mode
@@ -1782,9 +1787,12 @@ public:
 #ifdef XBYAK_NO_EXCEPTION
 		if (local::GetErrorRef()) return;
 #endif
-		if (size_ >= maxSize_) {
+		if (size_ >= writeLimit_) {
 			if (type_ == AUTO_GROW) {
 				growMemory();
+			} else if (refill_ && size_ < maxSize_) {
+				refill_(*this);
+				if (size_ >= writeLimit_) XBYAK_THROW(ERR_CODE_IS_TOO_BIG)
 			} else {
 				XBYAK_THROW(ERR_CODE_IS_TOO_BIG)
 			}

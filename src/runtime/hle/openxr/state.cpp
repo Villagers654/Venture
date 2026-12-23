@@ -22,7 +22,7 @@ State &state() {
   return s;
 }
 bool enabled(std::string_view extension) {
-  return state().enabled.contains(std::string(extension));
+  return state().enabled.contains(extension);
 }
 bool full_rate_composition() {
   // A64 has the mobile composition structure adapters and real full-rate
@@ -94,15 +94,31 @@ std::span<const CommandInfo> command_metadata() {
   };
   return commands;
 }
-std::span<const StructureInfo> structure_metadata() {
-  static constexpr StructureInfo structures[]{
+namespace {
+constexpr StructureInfo structures[]{
 #define VENTURE_XR_STRUCT(name, tag, ext, parents)                                                      \
   {#name, tag, sizeof(name), alignof(name), ext, parents},
 #define VENTURE_XR_MEMBER(...)
 #include "hle/openxr/generated/structures.inc"
 #undef VENTURE_XR_MEMBER
 #undef VENTURE_XR_STRUCT
-  };
+};
+// Preserve the registry's declaration order for metadata users. Keep an
+// independent type index so chain walks need no allocations or lazy setup.
+constexpr auto by_type = [] {
+  std::array<std::pair<XrStructureType, std::size_t>, std::size(structures)> index{};
+  for (std::size_t i = 0; i < index.size(); ++i)
+    index[i] = {structures[i].type, i};
+  std::sort(index.begin(), index.end());
+  return index;
+}();
+const StructureInfo *find_structure(XrStructureType type) {
+  auto it = std::lower_bound(by_type.begin(), by_type.end(), type,
+                             [](const auto &entry, auto key) { return entry.first < key; });
+  return it != by_type.end() && it->first == type ? &structures[it->second] : nullptr;
+}
+}  // namespace
+std::span<const StructureInfo> structure_metadata() {
   return structures;
 }
 std::span<const MemberInfo> member_metadata() {
@@ -113,44 +129,66 @@ std::span<const MemberInfo> member_metadata() {
 #undef VENTURE_XR_MEMBER
 #undef VENTURE_XR_STRUCT
   };
+  // xr_generate.py emits structures by name and members in declaration order.
+  static_assert(std::is_sorted(std::begin(members), std::end(members),
+      [](const auto &a, const auto &b) { return std::string_view(a.structure) < b.structure; }));
   return members;
 }
 namespace {
+// Chains are usually one or two nodes long. Keep the existing 64-node
+// limit and track addresses separately from accepted types, since even
+// unknown or disabled nodes must count towards the limit and cycle check.
+template <typename T>
+class ChainSet {
+ public:
+  bool insert(T value) {
+    if (count_ == std::size(entries_)) return false;
+    auto end = entries_ + count_;
+    if (std::find(entries_, end, value) != end) return false;
+    entries_[count_++] = value;
+    return true;
+  }
+ private:
+  T entries_[64];
+  std::size_t count_ = 0;
+};
 // Structures whose registry parentstruct is XrCompositionLayerBaseHeader begin
 // with its members (type, next, layerFlags, space).
 bool composition_layer(std::string_view structure) {
   static constexpr std::string_view header[]{"type", "next", "layerFlags", "space"};
   std::size_t i = 0;
-  for (const auto &m : member_metadata())
-    if (m.structure == structure) {
-      // XR_FB_passthrough has a documented registry erratum: flags is the
-      // common header's layerFlags member, at the same offset.
-      const std::string_view member(m.name);
-      if (member != header[i] &&
-          !(i == 2 && structure == "XrCompositionLayerPassthroughFB" && member == "flags")) return false;
-      if (++i == std::size(header)) return true;
-    }
+  const auto members = member_metadata();
+  auto first = std::lower_bound(members.begin(), members.end(), structure,
+      [](const auto &m, auto key) { return std::string_view(m.structure) < key; });
+  for (; first != members.end() && first->structure == structure; ++first) {
+    const auto &m = *first;
+    // XR_FB_passthrough has a documented registry erratum: flags is the
+    // common header's layerFlags member, at the same offset.
+    const std::string_view member(m.name);
+    if (member != header[i] &&
+        !(i == 2 && structure == "XrCompositionLayerPassthroughFB" && member == "flags")) return false;
+    if (++i == std::size(header)) return true;
+  }
   return false;
 }
 }  // namespace
 bool extends_structure(const StructureInfo &child, XrStructureType parent) {
   if (parent == XR_STRUCTURE_TYPE_MAX_ENUM)
     return true;
-  for (const auto &m : structure_metadata())
-    if (m.type == parent) {
-      std::string_view list(child.extends), name(m.name);
-      while (!list.empty()) {
-        auto end = list.find(',');
-        // structextends="XrCompositionLayerBaseHeader" (color scale/bias, image
-        // layout, ...) extends every composition layer structure.
-        if (list.substr(0, end) == name ||
-            (list.substr(0, end) == "XrCompositionLayerBaseHeader" && composition_layer(name)))
-          return true;
-        if (end == list.npos)
-          break;
-        list.remove_prefix(end + 1);
-      }
+  if (const auto *m = find_structure(parent)) {
+    std::string_view list(child.extends), name(m->name);
+    while (!list.empty()) {
+      auto end = list.find(',');
+      // structextends="XrCompositionLayerBaseHeader" (color scale/bias, image
+      // layout, ...) extends every composition layer structure.
+      if (list.substr(0, end) == name ||
+          (list.substr(0, end) == "XrCompositionLayerBaseHeader" && composition_layer(name)))
+        return true;
+      if (end == list.npos)
+        break;
+      list.remove_prefix(end + 1);
     }
+  }
   return false;
 }
 // Extensions whose structures Venture can apply without host support.
@@ -161,17 +199,13 @@ static bool applied_locally(std::string_view extension) {
 }
 XrResult validate_chain(const void *next, bool host_only, XrStructureType parent,
                         bool ignore_unenabled) {
-  std::set<const void *> seen;
-  std::set<XrStructureType> types;
+  if (!next) return XR_SUCCESS;
+  ChainSet<const void *> seen;
+  ChainSet<XrStructureType> types;
   for (auto p = static_cast<const XrBaseInStructure *>(next); p; p = p->next) {
-    if (!seen.insert(p).second || seen.size() > 64)
+    if (!seen.insert(p))
       return XR_ERROR_VALIDATION_FAILURE;
-    const StructureInfo *metadata = nullptr;
-    for (const auto &m : structure_metadata())
-      if (m.type == p->type) {
-        metadata = &m;
-        break;
-      }
+    const auto *metadata = find_structure(p->type);
     if (!metadata) {
       // OpenXR "Valid Usage for Structure Pointer Chains": runtimes ignore
       // unrecognized next structures. Read only their common header and let
@@ -183,7 +217,7 @@ XrResult validate_chain(const void *next, bool host_only, XrStructureType parent
     }
     if (ignore_unenabled && *metadata->extension && !enabled(metadata->extension))
       continue;
-    if (!types.insert(p->type).second || !extends_structure(*metadata, parent)) {
+    if (!types.insert(p->type) || !extends_structure(*metadata, parent)) {
       static unsigned reports = 0;
       if (reports++ < 8) log::warn("xr", "Invalid structure chain: {} under {}", metadata->name, int(parent));
       return XR_ERROR_VALIDATION_FAILURE;
@@ -205,21 +239,19 @@ XrResult validate_struct(const void *pointer, XrStructureType type) {
   auto p = static_cast<const XrBaseInStructure *>(pointer);
   if (!p || p->type != type)
     return XR_ERROR_VALIDATION_FAILURE;
-  return validate_chain(p->next, true, type);
+  return p->next ? validate_chain(p->next, true, type) : XR_SUCCESS;
 }
 XrResult InputChain::copy(const void* root, bool validate_parent) {
   std::lock_guard lock(state().mutex);
   storage_.clear();
   if (!root) return XR_ERROR_VALIDATION_FAILURE;
   const auto parent = static_cast<const XrBaseInStructure*>(root)->type;
-  std::set<const void*> seen;
-  std::set<XrStructureType> types;
+  ChainSet<const void*> seen;
+  ChainSet<XrStructureType> types;
   XrBaseInStructure* previous = nullptr;
   for (auto p = static_cast<const XrBaseInStructure*>(root); p; p = p->next) {
-    if (!seen.insert(p).second || seen.size() > 64) return XR_ERROR_VALIDATION_FAILURE;
-    const StructureInfo* metadata = nullptr;
-    for (const auto& m : structure_metadata())
-      if (m.type == p->type) { metadata = &m; break; }
+    if (!seen.insert(p)) return XR_ERROR_VALIDATION_FAILURE;
+    const auto* metadata = find_structure(p->type);
     // OpenXR 1.0 §2.9.7, Valid Usage for Structure Pointer Chains:
     // runtimes must ignore unknown and unenabled extension nodes in next.
     // https://registry.khronos.org/OpenXR/specs/1.0-khr/html/xrspec.html#valid-usage-for-structure-pointer-chains
@@ -229,7 +261,7 @@ XrResult InputChain::copy(const void* root, bool validate_parent) {
         log::info("xr", "Ignoring unknown or unenabled next-chain type {}", int(p->type));
       continue;
     }
-    if (!metadata || !types.insert(p->type).second ||
+    if (!metadata || !types.insert(p->type) ||
         (p != root && validate_parent && !extends_structure(*metadata, parent)))
       return XR_ERROR_VALIDATION_FAILURE;
     if (p != root && *metadata->extension &&

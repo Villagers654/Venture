@@ -1,17 +1,59 @@
 #include "hle/openxr/state.h"
 #include "hle/openxr/controller_layer.h"
+#include "core/av_telemetry.h"
 #include "xr/haptic_output.h"
 #include "xr/haptic_sequence.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
+#include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
+#include <variant>
 namespace venture::hle::openxr::guest {
 namespace {
+// Reuse the lookup keys for the guest and host extension sets.
+const std::string pcm_extension = "XR_FB_haptic_pcm";
+const std::string envelope_extension = "XR_FB_haptic_amplitude_envelope";
+
+// The four supported roots have fixed layouts. Keep a snapshot on the stack
+// for plain requests. Every extension chain still goes through InputChain.
+class HapticInput {
+ public:
+  XrResult copy(const void *input) {
+    const auto *base = static_cast<const XrBaseInStructure *>(input);
+    if (base && !base->next) {
+      switch (base->type) {
+        case XR_TYPE_HAPTIC_ACTION_INFO: return snapshot<XrHapticActionInfo>(input);
+        case XR_TYPE_HAPTIC_VIBRATION: return snapshot<XrHapticVibration>(input);
+        case XR_TYPE_HAPTIC_PCM_VIBRATION_FB: return snapshot<XrHapticPcmVibrationFB>(input);
+        case XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB: return snapshot<XrHapticAmplitudeEnvelopeVibrationFB>(input);
+        default: break;
+      }
+    }
+    return storage_.emplace<InputChain>().copy(input);
+  }
+  const void *head() const {
+    return std::visit([](const auto &value) -> const void * {
+      if constexpr (std::is_same_v<std::decay_t<decltype(value)>, InputChain>) return value.head();
+      else return &value;
+    }, storage_);
+  }
+
+ private:
+  std::variant<InputChain, XrHapticActionInfo, XrHapticVibration,
+               XrHapticPcmVibrationFB, XrHapticAmplitudeEnvelopeVibrationFB> storage_;
+
+  template <class T> XrResult snapshot(const void *input) {
+    storage_.emplace<T>(*static_cast<const T *>(input));
+    return XR_SUCCESS;
+  }
+};
 XrResult reject(std::string_view api, XrSession handle, const XrHapticActionInfo *info,
                 XrResult result, std::string_view call, bool safe = true) {
+  if (!av::enabled()) return result;
   XrHapticActionInfo empty{XR_TYPE_HAPTIC_ACTION_INFO};
   venture::xr::haptic_event(api, handle, info ? *info : empty, 0, 0, 0, call, result,
       {{"stage", "guest_request"}, {"host_query_safe", safe}, {"action_info_present", info != nullptr}});
@@ -54,11 +96,25 @@ bool pcm_silent_on_host(XrSession handle, const XrHapticActionInfo &info) {
 }
 bool samples_valid(const float *data, uint32_t count, bool signed_pcm) {
   if (!data || !count || (!signed_pcm && count > 4000)) return false;
+  // PCM allows finite overdrive. Check bounded groups without a branch per
+  // sample so the compiler can vectorize long buffers, then handle the tail.
+  constexpr uint32_t batch = 32;
+  while (signed_pcm && count >= batch) {
+    unsigned invalid = 0;
+    for (uint32_t i = 0; i < batch; ++i) invalid |= unsigned(!std::isfinite(data[i]));
+    if (invalid) return false;
+    data += batch;
+    count -= batch;
+  }
   for (uint32_t i = 0; i < count; ++i)
     if (!std::isfinite(data[i]) || (!signed_pcm && (data[i] < 0 || data[i] > 1))) return false;
   return true;
 }
 }
+// The same host action and path can be rebound to a device with a
+// different PCM rate. A replacement session may also recycle its handles.
+void forget_pcm_device_rates() { host_pcm_silent.clear(); }
+
 XrResult xrApplyHapticFeedback(XrSession handle, const XrHapticActionInfo *info,
                                const XrHapticBaseHeader *header) {
   std::lock_guard lock(state().mutex);
@@ -67,9 +123,9 @@ XrResult xrApplyHapticFeedback(XrSession handle, const XrHapticActionInfo *info,
       header && header->type == XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB ? "xr_envelope" : "xr_core";
   if (XR_FAILED(valid)) return reject(api, handle, info, valid, "validate_guest_action", false);
   if (!header) return reject(api, handle, info, XR_ERROR_VALIDATION_FAILURE, "validate_guest_payload");
-  // Use the shared chain translator: unknown/unenabled extension nodes must
-  // be ignored, not forwarded to a stricter host or rejected by emulation.
-  InputChain action_chain, payload_chain;
+  // InputChain handles unknown and unenabled extension nodes before
+  // the host or emulation sees the request.
+  HapticInput action_chain, payload_chain;
   auto translated = action_chain.copy(info);
   if (XR_FAILED(translated)) return reject(api, handle, info, translated, "validate_guest_action_chain");
   translated = payload_chain.copy(header);
@@ -80,8 +136,8 @@ XrResult xrApplyHapticFeedback(XrSession handle, const XrHapticActionInfo *info,
   bool envelope = header->type == XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB;
   if (header->type != XR_TYPE_HAPTIC_VIBRATION && !pcm && !envelope)
     return reject(api, handle, info, XR_ERROR_VALIDATION_FAILURE, "validate_guest_payload");
-  auto extension = pcm ? "XR_FB_haptic_pcm" : "XR_FB_haptic_amplitude_envelope";
-  if ((pcm || envelope) && !enabled(extension))
+  const auto &extension = pcm ? pcm_extension : envelope_extension;
+  if ((pcm || envelope) && !state().enabled.contains(extension))
     return reject(api, handle, info, XR_ERROR_VALIDATION_FAILURE, "validate_guest_extension");
   // The game's action is Venture's own: its contract is checked here, and the
   // pulse goes to the host actions it is bound to (controller_layer.h).
@@ -90,12 +146,14 @@ XrResult xrApplyHapticFeedback(XrSession handle, const XrHapticActionInfo *info,
       auto &p = *reinterpret_cast<const XrHapticPcmVibrationFB *>(header);
       if (p.samplesConsumed) *p.samplesConsumed = 0;
     }
-    venture::xr::haptic_event(api, handle, *info, 0, 0, 0, "validate_guest_contract", contract, {{"stage", "guest_request"}});
+    if (av::enabled())
+      venture::xr::haptic_event(api, handle, *info, 0, 0, 0, "validate_guest_contract", contract, {{"stage", "guest_request"}});
     return contract;
   }
   // Host haptic calls run on the haptics worker (xr/haptic_sequence.h), never under this lock:
   // a runtime whose haptics are slow must not hold up the game's frame calls.
-  const auto targets = controls::haptic_targets(*info);
+  controls::HapticTargets storage;
+  const auto targets = controls::haptic_targets(*info, storage);
   if (header->type == XR_TYPE_HAPTIC_VIBRATION) {
     // The host's answer arrives too late to return: its validation is done here.
     // Finite overdrive above 1 stays valid (apply_haptic saturates it).
@@ -109,10 +167,16 @@ XrResult xrApplyHapticFeedback(XrSession handle, const XrHapticActionInfo *info,
   }
   float amplitude = 0;
   XrDuration duration = 0;
-  nlohmann::json fields{{"payload_type", int(header->type)}, {"stage", "guest_request"}};
+  const bool telemetry = av::enabled();
+  nlohmann::json fields;
+  if (telemetry) {
+    fields["payload_type"] = int(header->type);
+    fields["stage"] = "guest_request";
+  }
   if (pcm) {
     auto &p = *reinterpret_cast<const XrHapticPcmVibrationFB *>(header);
     auto rejected = [&] {
+      if (!telemetry) return XR_ERROR_VALIDATION_FAILURE;
       nlohmann::json details{{"stage", "guest_request"}, {"buffer_size", p.bufferSize},
         {"sample_rate", p.sampleRate}, {"append", p.append}, {"samples_consumed", 0},
         {"buffer_present", p.buffer != nullptr}, {"consumed_present", p.samplesConsumed != nullptr}};
@@ -137,19 +201,27 @@ XrResult xrApplyHapticFeedback(XrSession handle, const XrHapticActionInfo *info,
         p.sampleRate <= 0 || p.append > XR_TRUE ||
         double(p.bufferSize) * 1e9 / p.sampleRate > double(std::numeric_limits<XrDuration>::max()) / 2)
       return rejected();
-    duration = XrDuration(double(p.bufferSize) * 1e9 / p.sampleRate);
-    for (uint32_t i = 0; i < p.bufferSize; ++i) amplitude = std::max(amplitude, std::abs(p.buffer[i]));
-    fields.update({{"buffer_size", p.bufferSize}, {"sample_rate", p.sampleRate}, {"append", p.append != XR_FALSE}});
+    if (telemetry) {
+      duration = XrDuration(double(p.bufferSize) * 1e9 / p.sampleRate);
+      for (uint32_t i = 0; i < p.bufferSize; ++i) amplitude = std::max(amplitude, std::abs(p.buffer[i]));
+      fields["buffer_size"] = p.bufferSize;
+      fields["sample_rate"] = p.sampleRate;
+      fields["append"] = p.append != XR_FALSE;
+    }
   } else {
     auto &p = *reinterpret_cast<const XrHapticAmplitudeEnvelopeVibrationFB *>(header);
     if (!samples_valid(p.amplitudes, p.amplitudeCount, false) || p.duration <= 0) {
-      venture::xr::haptic_event("xr_envelope", handle, *info, 0, p.duration, 0,
-          "validate_guest_buffer", XR_ERROR_VALIDATION_FAILURE,
-          {{"stage", "guest_request"}, {"buffer_size", p.amplitudeCount}});
+      if (telemetry) {
+        venture::xr::haptic_event("xr_envelope", handle, *info, 0, p.duration, 0,
+            "validate_guest_buffer", XR_ERROR_VALIDATION_FAILURE,
+            {{"stage", "guest_request"}, {"buffer_size", p.amplitudeCount}});
+      }
       return XR_ERROR_VALIDATION_FAILURE;
     }
-    duration = p.duration;
-    for (uint32_t i = 0; i < p.amplitudeCount; ++i) amplitude = std::max(amplitude, p.amplitudes[i]);
+    if (telemetry) {
+      duration = p.duration;
+      for (uint32_t i = 0; i < p.amplitudeCount; ++i) amplitude = std::max(amplitude, p.amplitudes[i]);
+    }
   }
   if (targets.empty()) {
     // Bound to nothing: accepted and dropped, as a runtime does for an unbound output.
@@ -173,16 +245,16 @@ XrResult xrApplyHapticFeedback(XrSession handle, const XrHapticActionInfo *info,
                                                            p.append != XR_FALSE);
       else r = venture::xr::queue_haptic(host_session(handle), *target, {p.buffer, p.bufferSize}, p.sampleRate,
                                          p.append != XR_FALSE, *p.samplesConsumed);
-      fields["samples_consumed"] = *p.samplesConsumed;
+      if (telemetry) fields["samples_consumed"] = *p.samplesConsumed;
     } else {
       auto &p = *reinterpret_cast<const XrHapticAmplitudeEnvelopeVibrationFB *>(header);
       if (native) venture::xr::queue_native_envelope(host_session(handle), *target, {p.amplitudes, p.amplitudeCount}, p.duration);
       else r = venture::xr::queue_envelope(host_session(handle), *target, {p.amplitudes, p.amplitudeCount}, p.duration);
     }
     // The worker records what a native request does at the host.
-    if (!native)
+    if (telemetry && !native)
       venture::xr::haptic_event(pcm ? "xr_pcm" : "xr_envelope", handle, *target, amplitude, duration, 0,
-          "enqueue_core_sequence", r, fields);
+          "enqueue_core_sequence", r, targets.size() == 1 ? std::move(fields) : fields);
     if (result == XR_SUCCESS) result = r;
   }
   return result;
@@ -191,12 +263,14 @@ XrResult xrStopHapticFeedback(XrSession handle, const XrHapticActionInfo *info) 
   std::lock_guard lock(state().mutex);
   auto valid = check(handle, info);
   if (XR_FAILED(valid)) return reject("xr_core", handle, info, valid, "validate_guest_stop", false);
-  InputChain action_chain;
+  HapticInput action_chain;
   auto translated = action_chain.copy(info);
   if (XR_FAILED(translated)) return reject("xr_core", handle, info, translated, "validate_guest_action_chain");
   info = static_cast<const XrHapticActionInfo *>(action_chain.head());
   if (auto contract = check_emulated(handle, *info); contract != XR_SUCCESS) return contract;
-  for (const auto &target : controls::haptic_targets(*info)) venture::xr::queue_stop("xr_core", host_session(handle), target);
+  controls::HapticTargets storage;
+  for (const auto &target : controls::haptic_targets(*info, storage))
+    venture::xr::queue_stop("xr_core", host_session(handle), target);
   return XR_SUCCESS;
 }
 XrResult xrGetDeviceSampleRateFB(XrSession handle, const XrHapticActionInfo *info,
@@ -204,17 +278,18 @@ XrResult xrGetDeviceSampleRateFB(XrSession handle, const XrHapticActionInfo *inf
   std::lock_guard lock(state().mutex);
   auto valid = check(handle, info);
   if (XR_FAILED(valid)) return reject("xr_pcm", handle, info, valid, "validate_guest_query", false);
-  InputChain action_chain;
+  HapticInput action_chain;
   auto translated = action_chain.copy(info);
   if (XR_FAILED(translated)) return reject("xr_pcm", handle, info, translated, "validate_guest_action_chain");
   info = static_cast<const XrHapticActionInfo *>(action_chain.head());
-  if (!enabled("XR_FB_haptic_pcm")) return reject("xr_pcm", handle, info, XR_ERROR_FUNCTION_UNSUPPORTED, "validate_guest_extension");
+  if (!state().enabled.contains(pcm_extension)) return reject("xr_pcm", handle, info, XR_ERROR_FUNCTION_UNSUPPORTED, "validate_guest_extension");
   if (!out || out->type != XR_TYPE_DEVICE_PCM_SAMPLE_RATE_STATE_FB ||
       XR_FAILED(validate_chain(out->next, true, XR_TYPE_DEVICE_PCM_SAMPLE_RATE_STATE_FB, true)))
     return reject("xr_pcm", handle, info, XR_ERROR_VALIDATION_FAILURE, "validate_guest_query_output");
   XrResult result = XR_SUCCESS;
-  const auto targets = controls::haptic_targets(*info);
-  if (host_xr().enabled_extensions.contains("XR_FB_haptic_pcm") && !targets.empty()) {
+  controls::HapticTargets storage;
+  const auto targets = controls::haptic_targets(*info, storage);
+  if (host_xr().enabled_extensions.contains(pcm_extension) && !targets.empty()) {
     // The rate of the first host output the action reaches.
     const auto &target = targets.front();
     result = host_call<PFN_xrGetDeviceSampleRateFB, "xrGetDeviceSampleRateFB">(host_session(handle), &target, out);
@@ -237,6 +312,7 @@ XrResult xrGetDeviceSampleRateFB(XrSession handle, const XrHapticActionInfo *inf
   }
   // Titles poll this every frame. Record a query when its answer changes; the
   // guest API mutex protects the last answers.
+  if (!av::enabled()) return result;
   const auto rate = XR_SUCCEEDED(result) ? out->sampleRate : 0;
   static std::map<std::tuple<XrSession, XrAction, XrPath>, std::pair<XrResult, float>> reported;
   auto [last, added] = reported.try_emplace({handle, info->action, info->subactionPath}, result, rate);

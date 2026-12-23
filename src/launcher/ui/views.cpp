@@ -1225,13 +1225,12 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
   const float pad_x = ImGui::GetStyle().WindowPadding.x;
   const float stable_content_w = std::max(s(200), ImGui::GetWindowWidth() - pad_x * 2);
   const float stable_grid_w = std::max(s(200), stable_content_w - ImGui::GetStyle().ScrollbarSize);
-  const float sort_w =
-      measure(fonts().semibold, kSmall + 1, std::string(tr("Sort by: ")) + tr("Recently played")).x + s(52);
   if (!all.empty() || !search_.empty() || hidden_count) {
     // At the end of the filter chips' row, aligned dead-flush with the rightmost
     // card edge (using explicit current-frame width to prevent resize lag).
     // i18n: Library sort orders, after "Sort by: ".
     const char* sorts[] = {tr("Name"), tr("Recently played")};
+    const float sort_w = dropdown_width(tr("Sort by: "), sorts, 2);
     float content_w = stable_grid_w;
     float title_w = measure(fonts().semibold, kDisplay, tr("Library")).x + s(warning_.empty() ? 24 : 54);
     const bool can_refresh = refreshing_ || (session_ && !options_.offline);
@@ -2913,19 +2912,16 @@ void App::draw_owner(const meta::Game& g, bool installed, float w) {
     float t = anim(ImGui::GetID("hover"), hovered ? 1.f : 0.f, 18);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, {p.x + w, p.y + h}, color::mix(color::surface_hi, color::surface_top, t), h * 0.5f);
-    // Avatar at the left end, inset as far from the edge as from the top;
-    // the name follows it and the picker's chevron sits at the right end.
     const float inset = std::round(h * 0.5f - r);
-    const float chev_w = chev ? s(18) : 0;
-    float x = p.x + inset;
-    avatar(dl, {x + r, p.y + h * 0.5f}, r, a, false, kLabel);
-    x += r * 2 + s(8);
-    const auto shown = ellipsize(sf, kSmall, name, p.x + w - x - chev_w - s(14));
-    draw_text(dl, sf, kSmall, {x, text_y(sf, kSmall, p.y, h)}, color::text, shown);
+    avatar(dl, {p.x + inset + r, p.y + h * 0.5f}, r, a, false, kLabel);
+    const float left = inset + 2 * r + s(8);
+    const auto shown = ellipsize(sf, kSmall, name, w - left - (pick ? left : s(14)));
+    const float x = p.x + (pick ? (w - measure(sf, kSmall, shown).x) * 0.5f : left);
+    draw_text(dl, sf, kSmall, {std::round(x), text_y(sf, kSmall, p.y, h)}, color::text, shown);
     if (chev) draw_glyph(dl, icons::chevron_down, kLabel, {p.x + w - s(18), p.y + h * 0.5f}, color::text2);
   });
   if (clicked) ImGui::OpenPopup("owner-picker");
-  place_menu(p, h, int(owners.size()) * s(52) + s(12));
+  place_menu({p.x + w, p.y}, h, int(owners.size()) * s(52) + s(12));
   if (begin_menu("owner-picker")) {
     for (const auto& k : owners) {
       const AccountView* o = account(k);
@@ -3383,6 +3379,37 @@ void App::draw_settings() {
   ImGui::Dummy({0, 0});  // the last row keeps its bottom padding
   end_card();
   gap(20);
+
+#ifdef __ANDROID__
+  if (const double now = wall_time(); now - layers_checked_ >= 5) {
+    layers_checked_ = now;
+    action([&] { layer_providers_ = headset::available_layers(); });
+  }
+  if (!layer_providers_.empty()) {
+    heading(tr("OpenXR layers from installed apps"));
+    begin_card("openxr-providers", w, {22, 14});
+    text(fonts().regular, kBody, color::text2,
+         tr("Only enable apps you trust. Their code runs inside compatible games. Changes apply the next time you play "
+            "through Venture. Enable an app again after it updates."));
+    for (const auto& provider : layer_providers_) {
+      divider();
+      ImGui::PushID(provider.package.c_str());
+      const auto key = provider.key();
+      bool enabled = settings_.approved_openxr_layers.contains(key);
+      setting_row(provider.package + " " + provider.version, "", s(44), s(24), [&] {
+        if (toggle("enabled", &enabled)) action([&] {
+          if (enabled) settings_.approved_openxr_layers.insert(key);
+          else settings_.approved_openxr_layers.erase(key);
+          save_settings();
+        });
+      });
+      ImGui::PopID();
+    }
+    ImGui::Dummy({0, 0});
+    end_card();
+    gap(20);
+  }
+#endif
 
   // Game language is available even when the OS chooses the XR runtime.
   {
@@ -4580,6 +4607,7 @@ void App::draw_account() {
       x -= s(36);
       ImGui::SetCursorScreenPos({x, cy - s(18)});
       if (icon_button("more", icons::more, nullptr, 36)) ImGui::OpenPopup("account-menu");
+      place_menu({x + s(36), cy - s(18)}, s(36), menu_height(4));
       if (begin_menu("account-menu")) {
         if (active && menu_item(tr("Refresh library"), icons::refresh, false, !refreshing_ && !options_.offline)) refresh();
         if (usable && !a.primary && accounts_.size() > 1 && menu_item(tr("Open at startup"), icons::star))
@@ -5108,7 +5136,7 @@ void App::draw_import_ask() {
       const float dw = w - s(130);
       divider();
       setting_row(tr("Install to"), "", dw, s(38), [&] {
-        dialog_dropdown("import-to", items.data(), int(items.size()), &import_choice_, dw);
+        location_dropdown("import-to", items.data(), int(items.size()), &import_choice_, dw);
       });
       if (!fits)
         text(fonts().regular, kSmall, color::danger,
@@ -5255,7 +5283,7 @@ void App::draw_install_ask() {
             version_choice_ = live == list.end() ? 0 : int(live - list.begin());
           }
           version_choice_ = std::clamp(version_choice_, 0, int(items.size()) - 1);
-          dialog_dropdown("version", items.data(), int(items.size()), &version_choice_, dw);
+          dropdown("version", "", items.data(), int(items.size()), &version_choice_, dw);
         } else if (auto e = builds_error_.find(id); e != builds_error_.end()) {
           text(fonts().regular, kSmall, color::danger, e->second, false);
         } else {
@@ -5289,7 +5317,7 @@ void App::draw_install_ask() {
       divider();
       setting_row(tr("Install to"), "", dw,
                   s(38), [&] {
-                    dialog_dropdown("install-to", items.data(), int(items.size()), &install_choice_, dw);
+                    location_dropdown("install-to", items.data(), int(items.size()), &install_choice_, dw);
                   });
       if (!fits) text(fonts().regular, kSmall, color::danger, trf("Not enough space: the game needs {0}.", bytes(size)), false);
     }
@@ -5498,6 +5526,24 @@ void App::draw_texture_warning() {
   }
 }
 
+// The command wraps for display only. Copy the original shell quoting and spaces.
+static void flatpak_command_panel(const std::string& command) {
+  // Break at argument boundaries, outside the quoted folder (which can itself contain spaces).
+  std::string preview = command;
+  for (auto pos : {command.rfind(' '), command.find(" --filesystem=")})
+    if (pos != std::string::npos) preview.replace(pos, 1, " \\\n  ");
+  const auto p = ImGui::GetCursorScreenPos();
+  const float pad = s(16), copy_size = s(44), wrap = g_dialog_w - pad - copy_size;
+  const float height = 2 * pad + measure(fonts().mono, kSmall, preview, wrap).y;
+  auto* dl = ImGui::GetWindowDrawList();
+  dl->AddRectFilled(p, {p.x + g_dialog_w, p.y + height}, color::bg, s(10));
+  draw_text(dl, fonts().mono, kSmall, {p.x + pad, p.y + pad}, color::text, preview, wrap);
+  ImGui::SetCursorScreenPos({p.x + g_dialog_w - copy_size, p.y + (height - copy_size) * 0.5f});
+  copy_button("##copy-command", command, tr("Copy command"), copy_size);
+  ImGui::SetCursorScreenPos(p);
+  ImGui::Dummy({g_dialog_w, height});
+}
+
 void App::draw_flatpak_steamvr() {
   static bool checked = false;
   if (!checked) {
@@ -5507,28 +5553,24 @@ void App::draw_flatpak_steamvr() {
     flatpak_steamvr_folder_ = state.hidden_folder;
   }
   if (flatpak_steamvr_warning_ && !ImGui::IsPopupOpen("SteamVR and Flatpak")) ImGui::OpenPopup("SteamVR and Flatpak");
-  if (begin_dialog("SteamVR and Flatpak", 520)) {
+  if (begin_dialog("SteamVR and Flatpak", flatpak_steamvr_folder_.empty() ? 520 : 640)) {
     const bool named = !flatpak_steamvr_folder_.empty();
     const std::string command = named ? environment::flatpak_override_command(flatpak_steamvr_folder_) : "";
     // i18n: Shown at start in the Linux Flatpak when SteamVR is the active OpenXR runtime but its folder (for
     // example a Steam library on another drive) is outside the Flatpak's permissions.
     dialog_text(tr("Flatpak can’t access SteamVR"),
-                named ? trf("To access {0}, run this command and restart Venture.",
-                            flatpak_steamvr_folder_) +
-                            "\n\n" + command
+                named ? tr("Run this command in a terminal to allow read-only access, then restart Venture.")
                       : tr("Use the AppImage, tarball or your distribution's package to access SteamVR."),
                 dialog_icon::warning());
-    // i18n: Button in the SteamVR and Flatpak dialog: copies the flatpak override command.
-    int clicked = named ? dialog_footer({{tr("Copy command")}, {tr("OK"), Tone::primary}}) - 1
-                        : dialog_footer({{tr("OK"), Tone::primary}});
-    if (clicked == -1 && named) {  // Copy command: the dialog stays open
-      ImGui::SetClipboardText(command.c_str());
-      clicked = -2;
+    if (named) {
+      dialog_space(16);
+      path_display("steamvr-path", flatpak_steamvr_folder_, g_dialog_w);
+      dialog_space(12);
+      flatpak_command_panel(command);
     }
-    if (clicked < 0 && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter) ||
-                        ImGui::IsKeyPressed(ImGuiKey_Escape)))
-      clicked = 0;
-    if (clicked >= 0) {
+    const int clicked = dialog_footer({{tr("OK"), named ? Tone::secondary : Tone::primary}});
+    if (clicked >= 0 || ImGui::IsKeyPressed(ImGuiKey_Escape) ||
+        (!ImGui::IsAnyItemFocused() && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))) {
       flatpak_steamvr_warning_ = false;
       ImGui::CloseCurrentPopup();
     }
@@ -5598,7 +5640,7 @@ void App::draw_save_backups() {
       ImGui::OpenPopup("##menu");
       ImGui::PopID();
     }
-    if (!dropdown("backup-frequency", "", choices, 4, &index, width, nullptr, true)) return;
+    if (!dropdown("backup-frequency", "", choices, 4, &index, width)) return;
     action([&] {
       auto next = settings_;
       if (index) next.save_backup_days[name] = days[index];
@@ -5674,9 +5716,12 @@ void App::draw_share_folder() {
   const bool shared = current != settings_.shared_folders.end();
   std::string message = tr("The app can read, change and delete files in this folder and its subfolders. "
                            "Look for the folder under removable storage the next time you launch the app.");
-  if (shared) message += "\n\n" + current->second;
   dialog_text(g ? trf("Share a PC folder with {0}", g->name) : std::string(tr("Share PC folder")),
               message, dialog_icon::info(icons::folder));
+  if (shared) {
+    dialog_space(16);
+    path_display("shared-path", current->second, g_dialog_w);
+  }
   bool stop = false;
   const int clicked = dialog_footer({{tr("Cancel")}, {shared ? tr("Change folder") : tr("Choose folder"),
                                                      Tone::primary, true, icons::folder}}, [&](float h) {
@@ -6188,10 +6233,21 @@ void App::draw_report() {
       ImGui::SetCursorScreenPos({p.x, p.y + h});
       ImGui::Dummy({g_dialog_w, 0});
     }
+#ifdef __ANDROID__
+    if (report_ && !report_->export_message.empty()) {
+      dialog_space(12);
+      text(fonts().regular, kSmall, color::text, report_->export_message);
+    }
+    const char* label = tr("Save copy");
+    const auto icon = icons::save;
+#else
+    const char* label = tr("Show file");
+    const auto icon = icons::folder;
+#endif
     bool show = false;
     const auto extra = [&](float h) {
-      show = button((std::string(tr("Show file")) + "##report").c_str(), icons::folder, Tone::secondary,
-                    {button_width(tr("Show file"), icons::folder), h});
+      show = button((std::string(label) + "##report").c_str(), icon, Tone::secondary,
+                    {button_width(label, icon), h});
     };
     int clicked = -1;
     if (uploading)
@@ -6200,7 +6256,26 @@ void App::draw_report() {
       clicked = dialog_footer({{tr("Done")}, {tr("Try again"), Tone::primary, true, icons::refresh}}, extra);
     else
       clicked = dialog_footer({{tr("Done")}}, extra);
+#ifdef __ANDROID__
+    // The original is app-private. Export only the requested report to the
+    // app's USB-visible directory, without a file manager or storage permission.
+    if (show && report_) {
+      const char* root = SDL_GetAndroidExternalStoragePath();
+      std::error_code ec;
+      if (root && *root) {
+        const auto folder = paths::from_utf8(root) / "reports";
+        fs::create_directories(folder, ec);
+        if (!ec && fs::copy_file(report_->file, folder / report_->file.filename(), fs::copy_options::overwrite_existing, ec))
+          report_->export_message = trf("Saved a copy in {0}.", paths::utf8(folder));
+        else
+          report_->export_message = tr("Could not save a copy of the report.");
+      } else {
+        report_->export_message = tr("External storage is unavailable.");
+      }
+    }
+#else
     if (show && report_) action([file = report_->file] { reveal_file(file); });
+#endif
     if (clicked == 0) {
       report_.reset();
       ImGui::CloseCurrentPopup();
@@ -6609,9 +6684,7 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
     return {{}, 0};
   };
   // The pill names the controller only; Connected and Last used show in the list.
-  const auto name = ellipsize(fonts().semibold, kSmall + 1, kProfiles[e.profile].name, width - s(56));
-  draw_text(dl, fonts().semibold, kSmall + 1, {std::round(p.x + s(16)), text_y(fonts().semibold, kSmall + 1, p.y, size.y)},
-            color::text, name);
+  dropdown_label(p, size, kProfiles[e.profile].name, color::text);
   draw_glyph(dl, open ? icons::chevron_up : icons::chevron_down, kLabel, {p.x + size.x - s(20), p.y + size.y * 0.5f},
              color::mix(color::text2, color::text, std::max(ht, ot)));
 
@@ -7524,17 +7597,13 @@ void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float 
         const ImU32 bg = automatic ? color::alpha(color::positive, pill_hover || open ? 0.22f : 0.14f)
                                    : (pill_hover || open ? color::surface_top : color::surface_hi);
         dl->AddRectFilled(f, {f.x + dw_in, f.y + s(38)}, bg, s(19));
-        const auto shown = ellipsize(fonts().semibold, kSmall + 1, menu.label, dw_in - s(46));
-        const ImVec2 ls = measure(fonts().semibold, kSmall + 1, shown);
-        draw_text(dl, fonts().semibold, kSmall + 1,
-                  {std::round(f.x + std::max(s(15), (dw_in - ls.x) * 0.5f - s(6))),
-                   text_y(fonts().semibold, kSmall + 1, f.y, s(38))},
-                  automatic ? color::positive : mode == MenuMode::off ? color::text3 : color::text, shown);
+        dropdown_label(f, {dw_in, s(38)}, menu.label,
+                       automatic ? color::positive : mode == MenuMode::off ? color::text3 : color::text);
         draw_glyph(dl, icons::chevron_down, kLabel, {f.x + dw_in - s(20), f.y + s(19)},
                    automatic ? color::positive : color::text2);
         if (!locked) {
           // The list: Automatic, single buttons, hold, two buttons, off.
-          ImGui::SetNextWindowPos({f.x, f.y + s(44)});
+          ImGui::SetNextWindowPos({f.x + dw_in, f.y + s(44)}, ImGuiCond_Always, {1, 0});
           ImGui::SetNextWindowSize({std::max(dw_in, s(300)), 0});
           if (begin_menu("##menu-list")) {
             auto item = [&](const std::string& t, bool checked) {
@@ -7587,8 +7656,7 @@ void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float 
           }
           // A popover under the Menu pill: the button (or the pair) and the hold
           // time, applied as they change; a click outside closes it.
-          // Under the pill, from its left edge into the gutter: the row labels stay visible.
-          ImGui::SetNextWindowPos({f.x, f.y + s(44)});
+          ImGui::SetNextWindowPos({f.x + dw_in, f.y + s(44)}, ImGuiCond_Always, {1, 0});
           ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {s(14), s(12)});
           ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, s(12));
           ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, s(1));
@@ -7712,7 +7780,7 @@ void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float 
                                              &e.toggles[size_t(q)]};
           const DropdownOption* option = q == int(Quest::grip) ? &grip_option
                                          : controls::can_toggle(Quest(q)) ? &toggle_option : nullptr;
-          if (dropdown("host", "", items.data(), int(items.size()), &pick, dw_in, nullptr, false, option)) {
+          if (dropdown("host", "", items.data(), int(items.size()), &pick, dw_in, nullptr, option)) {
             const int id = ids[size_t(pick)];
             if (id == kAdd) {
               // The next free input, its list opened for the player's pick.
@@ -7820,8 +7888,7 @@ void App::draw_controls_editor(ControlsEdit& e, const ControlsEdit* base, float 
         hidden += left;
         sections += left > 0;
       }
-      place_menu({hand ? b.x + bw : b.x, b.y}, bh, menu_height(hidden) + float(sections) * (s(4) + s(18)),
-                 hand ? 1.f : 0.f);
+      place_menu({b.x + bw, b.y}, bh, menu_height(hidden) + float(sections) * (s(4) + s(18)));
       if (begin_menu("##add-extra-list")) {
         for (const auto& g : groups) {
           bool header = false;

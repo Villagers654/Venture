@@ -449,6 +449,20 @@ public class View implements ViewParent {
   public boolean onTouchEvent(MotionEvent e) {
     return false;
   }
+  public interface OnDragListener {
+    boolean onDrag(View v, DragEvent event);
+  }
+  private OnDragListener dragListener;
+  public void setOnDragListener(OnDragListener listener) {
+    dragListener = listener;
+  }
+  public boolean dispatchDragEvent(DragEvent event) {
+    return (enabled && dragListener != null && dragListener.onDrag(this, event))
+        || onDragEvent(event);
+  }
+  public boolean onDragEvent(DragEvent event) {
+    return false;
+  }
   private OnTouchListener touchListener;
   public void setOnTouchListener(OnTouchListener listener) {
     touchListener = listener;

@@ -464,12 +464,15 @@ void VKAPI_CALL update(VkDevice d, std::uint32_t n,
       descriptors[c[i].dstSet][{c[i].dstBinding, c[i].dstArrayElement + j}] =
           descriptors[c[i].srcSet][{c[i].srcBinding, c[i].srcArrayElement + j}];
 }
+// Retire metadata before a downstream destroy can recycle the same handle.
 #define DESTROY(n, t, m)                                        \
   void VKAPI_CALL destroy_##m(VkDevice d, t object,             \
                               const VkAllocationCallbacks* a) { \
+    {                                                           \
+      std::lock_guard lock(mutex);                              \
+      m.erase(object);                                          \
+    }                                                           \
     next<PFN_##n, #n>(d)(d, object, a);                         \
-    std::lock_guard lock(mutex);                                \
-    m.erase(object);                                            \
   }
 DESTROY(vkDestroyImage, VkImage, images)
 DESTROY(vkDestroyImageView, VkImageView, views)

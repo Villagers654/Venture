@@ -79,6 +79,7 @@ MockXrScript script;
 MockXrStats stats{};
 std::uint64_t haptic_per_hand[2]{};
 std::deque<MockXrHapticRecord> haptic_log;
+std::vector<float> haptic_envelope;
 std::atomic<std::int64_t> haptic_delay_override_us{-1};
 std::uintptr_t next_id = 0x10000;
 template <class H> std::uintptr_t handle_id(H value) {
@@ -1789,6 +1790,12 @@ XrResult m_xrEnumerateReferenceSpaces(XrSession, std::uint32_t cap, std::uint32_
 }
 XrResult m_xrCreateReferenceSpace(XrSession, const XrReferenceSpaceCreateInfo *info, XrSpace *out) {
   std::lock_guard space_lock(mutex);
+  if (info->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR) {
+    if (const char* reason = venture::environment::getenv("VENTURE_MOCK_REFUSE_LOCAL_FLOOR"))
+      return std::strcmp(reason, "runtime") == 0 ? XR_ERROR_RUNTIME_FAILURE : XR_ERROR_REFERENCE_SPACE_UNSUPPORTED;
+  }
+  if (info->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE &&
+      venture::environment::getenv("VENTURE_MOCK_STAGE_BUSY")) return XR_ERROR_LIMIT_REACHED;
   if (info->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_VIEW &&
       info->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_LOCAL &&
       info->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR &&
@@ -2966,7 +2973,7 @@ void haptic_host_delay() {
     std::unique_lock lock(mutex, std::adopt_lock);
     gated_haptics = true;
     haptic_changed.notify_all();
-    haptic_changed.wait(lock, [] { return !gate_haptics; });
+    haptic_changed.wait(lock, [] { return !gate_haptics || !gated_haptics; });
     gated_haptics = false;
     lock.release();
   }
@@ -3026,6 +3033,22 @@ XrResult m_xrApplyHapticFeedback(XrSession s, const XrHapticActionInfo *info,
     return XR_ERROR_ACTION_TYPE_MISMATCH;
   if (!attached_sets.contains(action_parents.at(info->action))) return XR_ERROR_ACTIONSET_NOT_ATTACHED;
   if (session_state != XR_SESSION_STATE_FOCUSED) return XR_SESSION_NOT_FOCUSED;
+  if (header && header->type == XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB) {
+    const auto &v = *reinterpret_cast<const XrHapticAmplitudeEnvelopeVibrationFB *>(header);
+    if (v.next || v.duration <= 0 || !v.amplitudes || !v.amplitudeCount ||
+        v.amplitudeCount > XR_MAX_HAPTIC_AMPLITUDE_ENVELOPE_SAMPLES_FB) return XR_ERROR_VALIDATION_FAILURE;
+    float peak = 0;
+    for (std::uint32_t i = 0; i < v.amplitudeCount; ++i) {
+      const auto a = v.amplitudes[i];
+      if (!std::isfinite(a) || a < 0 || a > 1) return XR_ERROR_VALIDATION_FAILURE;
+      peak = std::max(peak, a);
+    }
+    haptic_envelope.assign(v.amplitudes, v.amplitudes + v.amplitudeCount);
+    if (peak > 0)
+      for (auto hand : haptic_hands(info)) record_haptic(hand, peak, v.duration);
+    haptic_changed.notify_all();
+    return XR_SUCCESS;
+  }
   // With a positive VENTURE_MOCK_PCM_RATE the mock plays PCM buffers itself (XR_FB_haptic_pcm).
   if (header && header->type == XR_TYPE_HAPTIC_PCM_VIBRATION_FB && pcm_rate() && *pcm_rate() > 0) {
     auto &p = *reinterpret_cast<const XrHapticPcmVibrationFB *>(header);
@@ -3377,13 +3400,25 @@ extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrHapticLog(MockXrHaptic
   for (std::uint32_t i = 0; out && i < count && i < capacity; ++i) out[i] = mock::haptic_log[i];
   return count;
 }
+extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrHapticEnvelope(float *out, std::uint32_t capacity) {
+  std::lock_guard lock(mock::mutex);
+  const auto count = std::uint32_t(mock::haptic_envelope.size());
+  if (out) std::copy_n(mock::haptic_envelope.begin(), std::min(count, capacity), out);
+  return count;
+}
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrClearHapticLog() {
   std::lock_guard lock(mock::mutex);
   mock::haptic_log.clear();
+  mock::haptic_envelope.clear();
 }
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrGateHaptics(bool hold) {
   std::lock_guard lock(mock::mutex);
   mock::gate_haptics = hold;
+  mock::haptic_changed.notify_all();
+}
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrStepHaptic() {
+  std::lock_guard lock(mock::mutex);
+  mock::gated_haptics = false;
   mock::haptic_changed.notify_all();
 }
 extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitGatedHaptic(std::uint32_t milliseconds) {

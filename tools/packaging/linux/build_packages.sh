@@ -84,7 +84,7 @@ Architecture: $debarch
 Maintainer: Venture developers <https://github.com/Villagers654/Venture/issues>
 Installed-Size: $(du -sk "$stage" | cut -f1)
 Depends: libc6 (>= 2.35), libgcc-s1
-Recommends: libvulkan1, libwayland-client0, libwayland-egl1, libxkbcommon0, libpipewire-0.3-0 | libpulse0, libsecret-1-0, libfontconfig1
+Recommends: libvulkan1, libwayland-client0, libwayland-egl1, libxkbcommon0, libpipewire-0.3-0 | libpulse0, libsecret-1-0, libfontconfig1, libpangoft2-1.0-0
 Section: games
 Priority: optional
 Homepage: https://venture-emu.org/
@@ -129,6 +129,7 @@ pkgbase = venture-bin
 	optdepends = vulkan-icd-loader: Vulkan loader (required to run games)
 	optdepends = libsecret: keep sign-ins in the desktop keyring
 	optdepends = fontconfig: system fonts in the launcher
+	optdepends = pango: WebView text rendering
 	provides = venture
 	conflicts = venture
 	options = !strip

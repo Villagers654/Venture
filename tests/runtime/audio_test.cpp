@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -377,6 +378,132 @@ TEST_CASE("audio: OpenSL buffer queues keep calling back with odd device-period 
   CHECK(call(table<sl::PlayTable>(play).SetPlayState, {play, 2}) == 0);
   CHECK(call(table<sl::PlayTable>(play).SetPlayState, {play, 1}) == 0);
   CHECK(call(table<sl::PlayTable>(play).SetPlayState, {play, 2}) == 0);
+}
+TEST_CASE("audio: integer PCM ties use the active rounding mode") {
+  for (float value : {-1.5f, -0.5f, 0.5f, 1.5f}) {
+    std::uint8_t byte;
+    std::int16_t word;
+    audio::encode_sample(&byte, audio::Format::u8, value / 128);
+    audio::encode_sample(&word, audio::Format::i16, value / 32768);
+    CHECK(byte == std::lrint(value + 128));
+    CHECK(word == std::lrint(value));
+  }
+}
+TEST_CASE("audio: PCM blocks wrap at the ring boundary with unaligned guest buffers") {
+  setup();
+  for (auto format : {audio::Format::i16, audio::Format::f32, audio::Format::i24,
+                      audio::Format::i32, audio::Format::u8}) {
+    audio::Config config;
+    config.format = format;
+    config.capacity = 7;
+    config.callback_frames = 1;
+    config.burst_frames = 4;
+    std::int32_t result = 0;
+    auto stream = audio::Stream::create(config, &result);
+    REQUIRE(stream);
+    const float values[] = {-1, 0.5f, 0, 0, 1, -0.5f, 0, 0.25f, 0.125f, 0,
+                            1.5f, std::nanf(""), -0.25f, -1};
+    const auto bytes = audio::sample_bytes(format);
+    std::vector<std::uint8_t> input(1 + std::size(values) * bytes);
+    auto expected = input, output = input;
+    std::uint32_t non_silent = 0;
+    for (std::size_t i = 0; i < std::size(values); ++i) {
+      auto* p = input.data() + 1 + i * bytes;
+      if (format == audio::Format::f32)
+        std::memcpy(p, &values[i], sizeof(float));
+      else
+        audio::encode_sample(p, format, values[i]);
+      const auto value = audio::decode_sample(p, format);
+      non_silent += value != 0;
+      audio::encode_sample(expected.data() + 1 + i * bytes, format, value);
+    }
+    // Loop the stopped stream back to itself. A one-frame advance makes
+    // both conversions split the next block across the end of the ring.
+    REQUIRE(stream->write(input.data() + 1, 1) == 1);
+    REQUIRE(stream->read(output.data() + 1, 1) == 1);
+    REQUIRE(stream->write(input.data() + 1, 7) == 7);
+    REQUIRE(stream->read(output.data() + 1, 7) == 7);
+    CHECK(output == expected);
+    CHECK(stream->non_silent_written.load() == non_silent + 2);
+    stream->close();
+  }
+}
+TEST_CASE("audio: mono dropout edges cross 32-frame groups and a short tail") {
+  setup();
+  audio::Config config;
+  config.channels = 1;
+  config.format = audio::Format::f32;
+  config.capacity = 1024;
+  config.burst_frames = 256;
+  std::int32_t result = 0;
+  auto stream = audio::Stream::create(config, &result);
+  REQUIRE(stream);
+  constexpr float loud = -0.5f, quiet = 0.001f;
+  std::vector<float> pcm(99, -0.f);
+  for (int i = 0; i < 32; i += 2) {
+    pcm[i] = loud;
+    pcm[32 + i] = quiet;
+  }
+  pcm[96] = loud;
+  pcm[98] = quiet;
+  REQUIRE(stream->write(pcm.data(), 99) == 99);
+  // 16 single-frame dropouts, 33 silent frames before the tail, one inside it.
+  CHECK(stream->guest_gaps.load() == 18);
+  CHECK(stream->guest_gap_frames.load() == 50);
+  std::vector<float> mixed(32);
+  mixed[0] = mixed[7] = mixed[12] = quiet;
+  mixed[3] = loud;
+  REQUIRE(stream->write(mixed.data(), 32) == 32);
+  CHECK(stream->guest_gaps.load() == 20);
+  CHECK(stream->guest_gap_frames.load() == 55);
+  REQUIRE(stream->write(&loud, 1) == 1);
+  CHECK(stream->guest_gaps.load() == 21);
+  CHECK(stream->guest_gap_frames.load() == 74);
+  stream->close();
+}
+
+TEST_CASE("audio: dropout accounting follows both edges of solid and silent blocks") {
+  setup();
+  for (int channels : {1, 2}) {
+    audio::Config config;
+    config.channels = channels;
+    config.format = audio::Format::f32;
+    config.capacity = 16384;
+    config.burst_frames = 8192;
+    std::int32_t result = 0;
+    auto stream = audio::Stream::create(config, &result);
+    REQUIRE(stream);
+    const std::vector<float> zeros(4801 * channels);
+    auto silence = [&](std::uint32_t frames) { REQUIRE(stream->write(zeros.data(), frames) == frames); };
+    auto sound = [&](float first, float last) {
+      std::vector<float> block(2 * channels, last);
+      std::fill_n(block.begin(), channels, first);
+      REQUIRE(stream->write(block.data(), 2) == 2);
+    };
+    constexpr float quiet = 1e-5f, loud = 0.5f;
+    sound(loud, quiet);
+    silence(3);
+    sound(quiet, loud);
+    CHECK(stream->guest_gaps.load() == 0);  // a natural fade on both edges
+    silence(2000);
+    silence(2800);
+    sound(quiet, quiet);
+    CHECK(stream->guest_gap_frames.load() == 4800);  // abrupt before the gap
+    silence(4801);
+    sound(loud, quiet);
+    CHECK(stream->guest_gaps.load() == 1);  // a pause
+    silence(2);
+    sound(loud, quiet);
+    CHECK(stream->guest_gaps.load() == 2);  // abrupt after the gap
+    CHECK(stream->guest_gap_frames.load() == 4802);
+    std::vector<float> mixed;
+    for (float level : {0.f, loud, loud, 0.f, 0.f, quiet, quiet, 0.f, loud})
+      mixed.insert(mixed.end(), channels, level);
+    REQUIRE(stream->write(mixed.data(), 9) == 9);
+    CHECK(stream->guest_gaps.load() == 5);
+    CHECK(stream->guest_gap_frames.load() == 4806);
+    stream->close();
+  }
 }
 TEST_CASE("audio: silence a game writes between sounds counts as a dropout, a fade or a pause does not") {
   // A game mixer that misses its deadline (Batman's Meta XR Audio sink under

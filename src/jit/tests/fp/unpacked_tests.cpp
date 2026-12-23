@@ -46,7 +46,9 @@ TEST_CASE("FPUnpack Tests", "[fp]") {
         INFO("Expected Exponent: " << std::get<2>(expected_output).exponent);
         INFO("Expected Mantissa: " << std::hex << std::get<2>(expected_output).mantissa);
 
-        REQUIRE(output == expected_output);
+        // Compare the tuples before Catch2 inserts its decomposer. Clang
+        // with libstdc++ 14 otherwise instantiates tuple_size on that helper.
+        REQUIRE((output == expected_output));
         REQUIRE(fpsr.Value() == expected_fpsr);
     }
 }

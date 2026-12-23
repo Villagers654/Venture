@@ -163,7 +163,7 @@ fs::path obb_source(const fs::path& installed, const fs::path& overrides) {
   auto extension = paths::utf8(installed.extension());
   std::ranges::transform(extension, extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
   std::error_code ec;
-  if (extension != ".obb" || !fs::is_regular_file(installed, ec)) return installed;
+  if ((extension != ".obb" && extension != ".pak") || !fs::is_regular_file(installed, ec)) return installed;
   const auto file = overrides / installed.filename();
   if (fs::is_regular_file(file, ec) && !is_link(file) && fs::file_size(file, ec) > 0 && !ec) return file;
   return installed;

@@ -237,17 +237,6 @@ int publish_window_rgba(NativeWindow* window, std::vector<std::uint8_t>&& rgba, 
   window->frame = std::move(frame);
   return 0;
 }
-int publish_window_rgba(NativeWindow* window, std::span<const std::uint8_t> bytes,
-                        std::int32_t width, std::int32_t height, bool bottom_up,
-                        std::int64_t timestamp, std::uint32_t stride) {
-  CHECK_FALSE(bottom_up);
-  std::vector<std::uint8_t> compact;
-  for (int y = 0; y < height; ++y) {
-    auto row = bytes.subspan(std::size_t(y) * stride, std::size_t(width) * 4);
-    compact.insert(compact.end(), row.begin(), row.end());
-  }
-  return publish_window_rgba(window, std::move(compact), width, height, timestamp);
-}
 class TestStream final : public AssetStream {
   std::size_t offset_ = 0;
 
@@ -297,7 +286,7 @@ TEST_CASE(
   CHECK(monitors == 0);
 }
 
-TEST_CASE("panel buffer honors padding, keeps premultiplied alpha and owns its pixels") {
+TEST_CASE("Layoutlib BGRA panels publish owned premultiplied RGBA without row padding") {
   auto create = native<jlong(JNICALL*)(JNIEnv*, jobject, jint, jint, jint)>("createSurface(III)J");
   auto release = native<void(JNICALL*)(JNIEnv*, jobject, jlong)>("releaseSurface(J)V");
   auto publish = native<jint(JNICALL*)(JNIEnv*, jclass, jlong, jint, jint, jint, jobject)>(
@@ -309,11 +298,15 @@ TEST_CASE("panel buffer honors padding, keeps premultiplied alpha and owns its p
   auto* window = venture::android::native_window_from_guest(static_cast<venture::GuestAddr>(surface));
   REQUIRE(window);
   REQUIRE(window->frame);
+  CHECK(pixels[4] == 1);
   pixels[0] = 255;
-  CHECK(window->frame->rgba == std::vector<std::uint8_t>{0, 0, 0, 0, 1, 2, 3, 255, 128, 64, 0, 128, 1, 0, 1, 1});
+  CHECK(window->frame->rgba == std::vector<std::uint8_t>{0, 0, 0, 0, 3, 2, 1, 255, 0, 64, 128, 128, 1, 0, 1, 1});
   CHECK(publish(&env, nullptr, surface, 2, 2, 13, buffer) == -22);
   CHECK(publish(&env, nullptr, surface, 2, 2, 7, buffer) == -22);
   CHECK(publish(&env, nullptr, surface, 2, 2, 8, nullptr) == -22);
+  pixels = {0, 0, 255, 255, 255, 0, 0, 255};
+  REQUIRE(publish(&env, nullptr, surface, 2, 1, 8, buffer) == 0);
+  CHECK(window->frame->rgba == std::vector<std::uint8_t>{255, 0, 0, 255, 0, 0, 255, 255});
   release(&env, nullptr, surface);
   CHECK(publish(&env, nullptr, surface, 2, 2, 12, buffer) == -19);
 }

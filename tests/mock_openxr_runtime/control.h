@@ -125,6 +125,8 @@ extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetHapticDelay(std::int64_t mic
 // While held, every haptic output call blocks (before its delay, without the mock's lock)
 // until released; the await waits until one is blocked there.
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrGateHaptics(bool hold);
+// Release only the blocked call, keeping the gate closed for the next one.
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrStepHaptic();
 extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrAwaitGatedHaptic(std::uint32_t milliseconds);
 // One accepted output on a hand: a core pulse (amplitude, duration) or, with
 // VENTURE_MOCK_PCM_RATE above 0, a native PCM buffer (peak amplitude, samples, rate).
@@ -139,4 +141,6 @@ struct MockXrHapticRecord {
 };
 // Copies up to capacity records (oldest first) and returns how many there are; clear drops them.
 extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrHapticLog(MockXrHapticRecord *out, std::uint32_t capacity);
+// The most recent native amplitude envelope, in playback order.
+extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrHapticEnvelope(float *out, std::uint32_t capacity);
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrClearHapticLog();

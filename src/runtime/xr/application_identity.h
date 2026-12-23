@@ -26,4 +26,19 @@ inline XrApplicationInfo application_identity(std::string_view label, std::strin
   info.apiVersion = XR_MAKE_VERSION(1, 0, 0);
   return info;
 }
+// SteamVR derives its OpenXR app key from applicationName. The binding UI
+// passes it in a query string where a literal '&' splits the key. Keep H3VR2
+// on the package key even if an update or translation drops the ampersand.
+// Preserve existing keys for other games with query-safe names.
+inline XrApplicationInfo host_identity(XrApplicationInfo info) {
+  constexpr std::string_view unsafe = "&#%+";
+  const std::string_view package(info.engineName);
+  if (package != "com.rustltd.h3vr2" &&
+      std::string_view(info.applicationName).find_first_of(unsafe) == std::string_view::npos)
+    return info;
+  if (!package.empty() && package != "Venture") identity_name(info.applicationName, package);
+  for (char& c : info.applicationName)
+    if (unsafe.find(c) != std::string_view::npos) c = '_';
+  return info;
+}
 } // namespace venture::xr

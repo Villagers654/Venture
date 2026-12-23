@@ -20,6 +20,8 @@ struct ThreadState {
   ~ThreadState();
 };
 ThreadState& thread_state();
+// Query the VM on each call. An external detach can invalidate a cached env.
+ThreadState* attached_thread_state();
 JNIEnv* env_no_attach();
 jint attach_host(bool daemon, JavaVMAttachArgs* args, JNIEnv** out);
 jint detach_host();
@@ -78,7 +80,7 @@ struct MethodInfo {
 };
 void remember_method(jmethodID, std::string_view signature, bool is_static,
                      LoadRedirect redirect = LoadRedirect::None);
-MethodInfo method_info(jmethodID);
+std::shared_ptr<const MethodInfo> method_info(jmethodID);
 std::string reflected_descriptor(JNIEnv*, jobject executable);
 jclass find_class(JNIEnv*, const char* name, jobject loader);
 void bind_class(JNIEnv*, jclass cls);

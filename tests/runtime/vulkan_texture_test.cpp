@@ -398,6 +398,90 @@ TEST_CASE("Vulkan GPU ASTC decode matches astcenc on random blocks in every prof
     }
 }
 
+TEST_CASE("Direct ASTC image decode respects activation and partial blocks in arrays and volumes") {
+  test::VulkanDevice gpu;
+  constexpr unsigned width = 21, height = 9, bytes = width * height * 4;
+  const auto format = vulkan::texture_format(VK_FORMAT_ASTC_10x8_UNORM_BLOCK);
+  test::VulkanBuffer source(gpu, 6 * 16), off(gpu, 4), on(gpu, 4), output(gpu, bytes * 2);
+  *static_cast<std::uint32_t*>(off.mapped) = 0;
+  *static_cast<std::uint32_t*>(on.mapped) = 1;
+  // Distinct constant-color blocks. A full block needs more than 64 lanes' first iteration.
+  for (unsigned i = 0; i < 6; ++i) {
+    auto* block = static_cast<std::uint8_t*>(source.mapped) + i * 16;
+    std::memset(block, 0xff, 16);
+    block[0] = 0xfc;
+    block[1] = 0xfd;
+    block[8] = block[9] = std::uint8_t(10 + i);
+  }
+  std::vector<std::uint8_t> expected(bytes * 2, 0);
+  std::fill(expected.begin() + bytes, expected.end(), 255);
+  for (unsigned y = 0; y < height; ++y)
+    for (unsigned x = 0; x < width; ++x)
+      expected[bytes + 4 * (y * width + x)] = std::uint8_t(10 + y / 8 * 3 + x / 10);
+
+  for (bool volume : {false, true}) {
+    CAPTURE(volume);
+    test::VulkanImage image(gpu, format.decoded, width, height, 1, volume ? 1 : 2, 0, nullptr,
+                            volume ? 2 : 1, VK_IMAGE_USAGE_STORAGE_BIT);
+    VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    info.image = image.image;
+    info.viewType = volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    info.format = format.decoded;
+    info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, image.layers};
+    VkImageView view{};
+    REQUIRE(test::vk_call("vkCreateImageView", gpu.device, &info, nullptr, &view) == VK_SUCCESS);
+    gpu.begin();
+    image.transition();
+    VkClearColorValue zero{};
+    test::vk_call("vkCmdClearColorImage", gpu.command, image.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1u,
+                  &info.subresourceRange);
+    gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    auto decode = [&](VkBuffer activation, unsigned slice) {
+      return vulkan::record_decode_image(gpu.device, gpu.command, source.buffer, source.size, view,
+                                         activation, {format, width, height, 3, 0}, volume, slice);
+    };
+    auto disabled = decode(off.buffer, 0);
+    auto enabled = decode(on.buffer, 1);
+    gpu.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, image.layers};
+    copy.imageExtent = {width, height, volume ? 2u : 1u};
+    test::vk_call("vkCmdCopyImageToBuffer", gpu.command, image.image, VK_IMAGE_LAYOUT_GENERAL, output.buffer,
+                  1u, &copy);
+    gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                VK_ACCESS_HOST_READ_BIT);
+    gpu.submit();
+    test::vk_call("vkDestroyImageView", gpu.device, view, nullptr);
+    CHECK(std::memcmp(output.mapped, expected.data(), expected.size()) == 0);
+    REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+  }
+}
+
+TEST_CASE("ETC2 RGBA8 decodes partial edge blocks with a padded source and nonzero offset") {
+  test::VulkanDevice gpu;
+  constexpr unsigned width = 127, height = 129, pitch = 35, offset = 4;
+  const auto format = vulkan::texture_format(VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK);
+  test::VulkanBuffer source(gpu, offset * 4 + pitch * 33 * 16), output(gpu, width * height * 4);
+  std::memset(source.mapped, 0, source.size);
+  // EAC alpha multiplier zero gives the first byte of the block verbatim.
+  auto* bytes = static_cast<std::uint8_t*>(source.mapped) + offset * 4;
+  for (unsigned i = 0; i < pitch * 33; ++i) bytes[16 * i] = std::uint8_t(i);
+  gpu.begin();
+  auto resources = vulkan::record_decode(gpu.device, gpu.command, source.buffer, source.size, output.buffer,
+                                         output.size, {format, width, height, pitch, offset});
+  gpu.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+              VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  std::vector<std::uint8_t> expected(width * height * 4, 2);
+  for (unsigned y = 0; y < height; ++y)
+    for (unsigned x = 0; x < width; ++x)
+      expected[4 * (y * width + x) + 3] = std::uint8_t(y / 4 * pitch + x / 4);
+  REQUIRE(std::memcmp(output.mapped, expected.data(), expected.size()) == 0);
+}
+
 TEST_CASE("Vulkan ETC2 EAC GPU decoder covers alpha signed and sRGB formats") {
   test::VulkanDevice gpu;
   for (int value = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK; value <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK; ++value) {
@@ -461,20 +545,52 @@ std::array<std::uint8_t, 64> decode_bc7_mode6(const std::uint8_t* block) {
 }
 }  // namespace
 
+TEST_CASE("Vulkan mutable compressed storage uses the permitted views in the correct order") {
+  const VkFormat linear[]{VK_FORMAT_ASTC_6x6_UNORM_BLOCK};
+  for (bool compressed : {false, true}) {
+    CAPTURE(compressed);
+    const auto astc = vulkan::texture_storage(VK_FORMAT_ASTC_6x6_SRGB_BLOCK, true, linear, compressed);
+    REQUIRE(astc.planes().size() == 1);
+    CHECK(astc.planes()[0].decode == linear[0]);
+    CHECK(astc.planes()[0].format == (compressed ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM));
+    CHECK_FALSE(vulkan::texture_view(astc, VK_FORMAT_ASTC_6x6_SRGB_BLOCK).has_value());
+    const auto etc2 = vulkan::texture_storage(VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, true, {}, compressed);
+    REQUIRE(etc2.planes().size() == 1);
+    CHECK(etc2.planes()[0].format == (compressed ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM));
+    CHECK(etc2.planes()[0].decode == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK);
+    const auto primary = vulkan::texture_view(etc2, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK);
+    REQUIRE(primary.has_value());
+    CHECK(primary->plane == 0);
+    CHECK(primary->format == etc2.planes()[0].format);
+    CHECK_FALSE(vulkan::texture_view(etc2, VK_FORMAT_UNDEFINED).has_value());
+    const auto view = vulkan::texture_view(etc2, VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK);
+    REQUIRE(view.has_value());
+    CHECK(view->format == (compressed ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_R8G8B8A8_SRGB));
+    CHECK(view->plane == primary->plane);
+    const VkFormat srgb[]{VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK};
+    const auto restricted = vulkan::texture_storage(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, true, srgb, compressed);
+    REQUIRE(restricted.planes().size() == 1);
+    CHECK(restricted.planes()[0].format == view->format);
+    CHECK_FALSE(vulkan::texture_view(restricted, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK).has_value());
+    CHECK_FALSE(vulkan::texture_view(restricted, VK_FORMAT_UNDEFINED).has_value());
+    CHECK(vulkan::texture_storage(VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK, true, linear, compressed).planes().empty());
+  }
+}
+
 TEST_CASE("Vulkan texture storage for memory pressure maps 8-bit planes to BC7") {
   const auto astc = vulkan::texture_storage(VK_FORMAT_ASTC_6x6_SRGB_BLOCK, true, {}, true);
-  REQUIRE(astc.planes.size() == 2);
-  CHECK(astc.planes[0].format == VK_FORMAT_BC7_SRGB_BLOCK);
-  CHECK(astc.planes[1].format == VK_FORMAT_BC7_UNORM_BLOCK);
+  REQUIRE(astc.planes().size() == 2);
+  CHECK(astc.planes()[0].format == VK_FORMAT_BC7_SRGB_BLOCK);
+  CHECK(astc.planes()[1].format == VK_FORMAT_BC7_UNORM_BLOCK);
   CHECK(vulkan::texture_view(astc, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_UNORM)->plane == 1);
   const auto etc2 = vulkan::texture_storage(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, true, {}, true);
-  REQUIRE(etc2.planes.size() == 1);
-  CHECK(etc2.planes[0].format == VK_FORMAT_BC7_UNORM_BLOCK);
+  REQUIRE(etc2.planes().size() == 1);
+  CHECK(etc2.planes()[0].format == VK_FORMAT_BC7_UNORM_BLOCK);
   CHECK(vulkan::texture_view(etc2, VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK)->format == VK_FORMAT_BC7_SRGB_BLOCK);
   const auto eac = vulkan::texture_storage(VK_FORMAT_EAC_R11G11_UNORM_BLOCK, false, {}, true);
-  CHECK(eac.planes[0].format == VK_FORMAT_R32G32_SFLOAT);
-  CHECK(vulkan::plane_bytes(astc.planes[0], 61, 37) == 16 * 10 * 16);
-  CHECK(vulkan::plane_bytes(eac.planes[0], 61, 37) == 61 * 37 * 8);
+  CHECK(eac.planes()[0].format == VK_FORMAT_R32G32_SFLOAT);
+  CHECK(vulkan::plane_bytes(astc.planes()[0], 61, 37) == 16 * 10 * 16);
+  CHECK(vulkan::plane_bytes(eac.planes()[0], 61, 37) == 61 * 37 * 8);
 }
 
 TEST_CASE("Vulkan emulated textures under memory pressure are stored as BC7 close to the RGBA8 decode") {
@@ -587,6 +703,41 @@ TEST_CASE("Vulkan emulated textures under memory pressure are stored as BC7 clos
     CHECK(worst <= 32);
     CHECK(hardware_mismatches == 0);
     REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+  }
+}
+
+TEST_CASE("Vulkan BC7 encode preserves edges between opposing colors") {
+  test::VulkanDevice gpu;
+  // Equal and opposite changes in two channels give the bounding-box
+  // diagonal no variance. Cover all channel pairs and unbalanced splits.
+  constexpr unsigned blocks = 3 * 15, width = blocks * 4;
+  test::VulkanBuffer source(gpu, width * 4 * 4), encoded(gpu, blocks * 16);
+  auto* rgba = static_cast<std::uint8_t*>(source.mapped);
+  for (unsigned block = 0; block < blocks; ++block) {
+    const auto split = block % 15 + 1;
+    for (unsigned i = 0; i < 16; ++i) {
+      auto* pixel = rgba + ((i / 4) * width + block * 4 + i % 4) * 4;
+      const auto channel = (block / 15 + (i < split)) % 3;
+      for (unsigned c = 0; c < 4; ++c) pixel[c] = c == channel || c == 3 ? 255 : 0;
+    }
+  }
+  gpu.begin();
+  auto resources = vulkan::record_encode_bc7(gpu.device, gpu.command, source.buffer, source.size, encoded.buffer,
+                                             encoded.size, width, 4);
+  gpu.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+              VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  const auto* bytes = static_cast<const std::uint8_t*>(encoded.mapped);
+  for (unsigned block = 0; block < blocks; ++block) {
+    CAPTURE(block);
+    const auto texels = decode_bc7_mode6(bytes + block * 16);
+    int worst = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+      const auto* pixel = rgba + ((i / 4) * width + block * 4 + i % 4) * 4;
+      for (unsigned c = 0; c < 4; ++c)
+        worst = std::max(worst, std::abs(int(texels[i * 4 + c]) - int(pixel[c])));
+    }
+    CHECK(worst <= 1);
   }
 }
 
@@ -819,7 +970,7 @@ TEST_CASE("Vulkan pageable compressed sources retain replay and restore partial 
 
 TEST_CASE("Vulkan GPU-produced strided partial ASTC uploads copy mips layers and replay") {
   test::VulkanDevice gpu;
-  test::VulkanBuffer upload(gpu, 2048), produced(gpu, 2048), readback(gpu, 160), decoded(gpu, 16 * 8 * 8);
+  test::VulkanBuffer upload(gpu, 2048), produced(gpu, 2048), readback(gpu, 320), decoded(gpu, 16 * 8 * 8);
   test::VulkanImage a(gpu, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 16, 8, 2, 2),
       b(gpu, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 16, 8, 2, 1);
   const std::array<std::uint8_t, 16> red{0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -830,6 +981,7 @@ TEST_CASE("Vulkan GPU-produced strided partial ASTC uploads copy mips layers and
   auto blue = red;
   blue[8] = blue[9] = 0;
   blue[12] = blue[13] = 255;
+  std::memset(readback.mapped, 0x5a, readback.size);
   auto* bytes = static_cast<std::uint8_t*>(upload.mapped);
   std::memset(bytes, 0, upload.size);
   for (int i = 0; i < 16; ++i) std::memcpy(bytes + i * 16, blue.data(), 16);
@@ -869,13 +1021,16 @@ TEST_CASE("Vulkan GPU-produced strided partial ASTC uploads copy mips layers and
   image_copies[1].extent = {8, 4, 1};
   test::vk_call("vkCmdCopyImage", gpu.command, a.image, VK_IMAGE_LAYOUT_GENERAL, b.image,
                 VK_IMAGE_LAYOUT_GENERAL, 2u, image_copies);
-  VkBufferImageCopy reads[2]{};
+  VkBufferImageCopy reads[3]{};
   reads[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   reads[0].imageExtent = {16, 8, 1};
   reads[1].bufferOffset = 128;
   reads[1].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1};
   reads[1].imageExtent = {8, 4, 1};
-  test::vk_call("vkCmdCopyImageToBuffer", gpu.command, b.image, VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 2u,
+  reads[2] = reads[0];
+  reads[2].bufferOffset = 160;
+  reads[2].bufferRowLength = 20;  // Four blocks of data followed by one of padding.
+  test::vk_call("vkCmdCopyImageToBuffer", gpu.command, b.image, VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 3u,
                 reads);
   gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_ACCESS_TRANSFER_READ_BIT);
@@ -892,6 +1047,11 @@ TEST_CASE("Vulkan GPU-produced strided partial ASTC uploads copy mips layers and
                        : i >= 8           ? red
                                           : blue;
       CHECK(std::memcmp(raw + i * 16, expected.data(), 16) == 0);
+    }
+    for (int row = 0; row < 2; ++row) {
+      auto* padded = raw + 160 + row * 80;
+      CHECK(std::memcmp(padded, raw + row * 64, 64) == 0);
+      CHECK(std::all_of(padded + 64, padded + 80, [](auto b) { return b == 0x5a; }));
     }
     auto* pixels = static_cast<std::uint8_t*>(decoded.mapped);
     if (native_astc(gpu.physical)) {
@@ -999,7 +1159,7 @@ TEST_CASE("Vulkan emulated mutable compressed images back every view format of t
     std::vector<std::unique_ptr<test::VulkanBuffer>> singles, backing;
     gpu.begin();
     std::vector<std::shared_ptr<vulkan::DecodeResources>> resources;
-    for (const auto& plane : storage.planes) {
+    for (const auto& plane : storage.planes()) {
       const auto single = vulkan::texture_format(plane.decode);
       singles.push_back(std::make_unique<test::VulkanBuffer>(gpu, width * height * single.texel_bytes));
       backing.push_back(std::make_unique<test::VulkanBuffer>(gpu, width * height * plane.texel_bytes));
@@ -1034,13 +1194,13 @@ TEST_CASE("Vulkan emulated mutable compressed images back every view format of t
     VkImageViewCreateInfo activate{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     activate.image = image.image;
     activate.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    activate.format = storage.planes.back().guest_views.front();
+    activate.format = storage.planes().back().guest;
     activate.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     REQUIRE(test::vk_call("vkCreateImageView", gpu.device, &activate, nullptr, &activated_view) == VK_SUCCESS);
     gpu.begin();
     // The layer kept every plane in the guest image's layout (GENERAL).
     const auto planes = vulkan::emulated_texture_planes(image.image);
-    REQUIRE(planes.size() == storage.planes.size());
+    REQUIRE(planes.size() == storage.planes().size());
     for (std::size_t i = 0; i < planes.size(); ++i)
       read_image(gpu.command, planes[i], VK_IMAGE_LAYOUT_GENERAL, backing[i]->buffer, 1, &copy);
     gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1061,14 +1221,16 @@ TEST_CASE("Vulkan emulated mutable compressed images back every view format of t
       }
       CHECK(std::memcmp(singles[i]->mapped, backing[i]->mapped, backing[i]->size) == 0);
       if (reference.empty()) continue;
-      const auto& expected = storage.planes[i].decode == VK_FORMAT_ASTC_6x6_SRGB_BLOCK ? reference : reference_f16;
+      const auto& expected = storage.planes()[i].decode == VK_FORMAT_ASTC_6x6_SRGB_BLOCK ? reference : reference_f16;
       REQUIRE(expected.size() == backing[i]->size);
       CHECK(std::memcmp(expected.data(), backing[i]->mapped, expected.size()) == 0);
     }
     // Every format of the class is a valid view; other classes are not.
     std::vector<VkFormat> guest_views;
-    for (const auto& plane : storage.planes)
-      guest_views.insert(guest_views.end(), plane.guest_views.begin(), plane.guest_views.end());
+    for (const auto& plane : storage.planes()) {
+      guest_views.push_back(plane.guest);
+      if (plane.shared()) guest_views.push_back(plane.alternate_guest);
+    }
     for (auto view_format : guest_views) {
       CAPTURE(view_format);
       VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -1295,8 +1457,8 @@ TEST_CASE("Vulkan emulated compressed 3D images upload, copy and read back depth
   test::VulkanImage a(gpu, format, 8, 4, 2, 1, flags, nullptr, 3), b(gpu, format, 8, 4, 1, 1, flags, nullptr, 3);
   test::VulkanBuffer upload(gpu, 112), readback(gpu, 112);
   const auto storage = vulkan::texture_storage(format, false, {});
-  REQUIRE(storage.planes.size() == 1);
-  const auto texel_bytes = storage.planes[0].texel_bytes;
+  REQUIRE(storage.planes().size() == 1);
+  const auto texel_bytes = storage.planes()[0].texel_bytes;
   test::VulkanBuffer decoded(gpu, 8 * 4 * 3 * texel_bytes);
   auto* bytes = static_cast<std::uint8_t*>(upload.mapped);
   for (int z = 0; z < 3; ++z)
@@ -1425,6 +1587,53 @@ TEST_CASE("Vulkan emulated compressed LINEAR images are created and lay out thei
   CHECK(requirements.size <= std::max<VkDeviceSize>(requirements.alignment, 1));
   CHECK(requirements.size < 16 * 16 * 16);
   test::vk_call("vkDestroyImage", gpu.device, image, nullptr);
+}
+
+TEST_CASE("Vulkan maintenance4 and live compressed images report the same guest allocation") {
+  struct ForceEmulation {
+    ForceEmulation() { vulkan::force_texture_emulation(true); }
+    ~ForceEmulation() { vulkan::force_texture_emulation(false); }
+  } force;
+  test::VulkanDevice gpu(false, false, false, true);
+  for (auto tiling : {VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TILING_LINEAR}) {
+    CAPTURE(tiling);
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_ASTC_8x8_UNORM_BLOCK;
+    ci.extent = {128, 128, 1};
+    ci.mipLevels = 8;
+    ci.arrayLayers = 2;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = tiling;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (tiling == VK_IMAGE_TILING_OPTIMAL) {
+      VkImageFormatProperties limits{};
+      REQUIRE(test::vk_call("vkGetPhysicalDeviceImageFormatProperties", gpu.physical, ci.format, ci.imageType,
+                            ci.tiling, ci.usage, ci.flags, &limits) == VK_SUCCESS);
+      CHECK(limits.maxExtent.width >= ci.extent.width);
+      CHECK(limits.maxMipLevels >= ci.mipLevels);
+      CHECK(limits.maxArrayLayers >= ci.arrayLayers);
+      CHECK(limits.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    }
+    VkDeviceImageMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS};
+    query.pCreateInfo = &ci;
+    VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    dedicated.requiresDedicatedAllocation = dedicated.prefersDedicatedAllocation = VK_TRUE;
+    VkMemoryRequirements2 before{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    before.pNext = &dedicated;
+    test::vk_call("vkGetDeviceImageMemoryRequirements", gpu.device, &query, &before);
+    CHECK_FALSE(dedicated.requiresDedicatedAllocation);
+    CHECK_FALSE(dedicated.prefersDedicatedAllocation);
+
+    VkImage image{};
+    REQUIRE(test::vk_call("vkCreateImage", gpu.device, &ci, nullptr, &image) == VK_SUCCESS);
+    VkMemoryRequirements after{};
+    test::vk_call("vkGetImageMemoryRequirements", gpu.device, image, &after);
+    CHECK(before.memoryRequirements.size == after.size);
+    CHECK(before.memoryRequirements.alignment == after.alignment);
+    CHECK(before.memoryRequirements.memoryTypeBits == after.memoryTypeBits);
+    test::vk_call("vkDestroyImage", gpu.device, image, nullptr);
+  }
 }
 
 TEST_CASE("Vulkan emulated compressed images accept input-attachment usage") {
@@ -1579,8 +1788,8 @@ TEST_CASE("Vulkan texture decode refused memory skips that texture, logs the lim
   gpu.submit();
   CHECK(alloc_failure::counts().reports == 0);
   const auto storage = vulkan::texture_storage(format, false, {});
-  REQUIRE(storage.planes.size() == 1);
-  if (storage.planes[0].texel_bytes == 4) {
+  REQUIRE(storage.planes().size() == 1);
+  if (storage.planes()[0].texel_bytes == 4) {
     const auto* texels = static_cast<const std::uint8_t*>(decoded.mapped);
     for (int texel = 0; texel < 32; ++texel) {
       CAPTURE(texel);
@@ -1778,6 +1987,52 @@ TEST_CASE("Vulkan barriers on a null image are dropped; the rest of the barrier 
   dependency.pImageMemoryBarriers = &null_image2;
   test::vk_call("vkCmdPipelineBarrier2", gpu.command, &dependency);
   gpu.submit();
+}
+TEST_CASE("Vulkan synchronization2 retains buffer dependencies when filtering a later event's image") {
+  test::VulkanDevice gpu(true);
+  test::VulkanBuffer input(gpu, 16), middle(gpu, 16), output(gpu, 16);
+  VkEventCreateInfo create{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+  VkEvent events[2]{};
+  for (auto& event : events)
+    REQUIRE(test::vk_call("vkCreateEvent", gpu.device, &create, nullptr, &event) == VK_SUCCESS);
+  VkBufferMemoryBarrier2 buffer{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+  buffer.srcStageMask = buffer.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+  buffer.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  buffer.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+  buffer.srcQueueFamilyIndex = buffer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  buffer.buffer = input.buffer;
+  buffer.size = 16;
+  VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  info.bufferMemoryBarrierCount = 1;
+  info.pBufferMemoryBarriers = &buffer;
+  gpu.begin();
+  test::vk_call("vkCmdFillBuffer", gpu.command, input.buffer, 0ull, 16ull, 0x715ac37bu);
+  test::vk_call("vkCmdPipelineBarrier2", gpu.command, &info);
+  VkBufferCopy copy{0, 0, 16};
+  test::vk_call("vkCmdCopyBuffer", gpu.command, input.buffer, middle.buffer, 1u, &copy);
+
+  buffer.buffer = middle.buffer;
+  buffer.size = 8;
+  auto second = buffer;
+  second.offset = 8;
+  VkDependencyInfo waits[]{info, info};
+  waits[1].pBufferMemoryBarriers = &second;
+  VkImageMemoryBarrier2 absent{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+  absent.srcStageMask = absent.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+  absent.srcQueueFamilyIndex = absent.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  absent.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  absent.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  waits[1].imageMemoryBarrierCount = 1;
+  waits[1].pImageMemoryBarriers = &absent;
+  for (unsigned i = 0; i < 2; ++i)
+    test::vk_call("vkCmdSetEvent2", gpu.command, events[i], &waits[i]);
+  test::vk_call("vkCmdWaitEvents2", gpu.command, 2u, events, waits);
+  test::vk_call("vkCmdCopyBuffer", gpu.command, middle.buffer, output.buffer, 1u, &copy);
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  for (unsigned i = 0; i < 4; ++i) CHECK(static_cast<std::uint32_t*>(output.mapped)[i] == 0x715ac37bu);
+  for (auto event : events) test::vk_call("vkDestroyEvent", gpu.device, event, nullptr);
 }
 TEST_CASE("Vulkan density views of a null image get a full-density image; other null views are refused") {
   test::VulkanDevice gpu;

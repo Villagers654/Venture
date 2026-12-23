@@ -1,5 +1,8 @@
 #include "core/frame_path.h"
+#include "core/thread.h"
 #include <doctest/doctest.h>
+#include <chrono>
+#include <thread>
 
 namespace fp = venture::frame_path;
 
@@ -64,4 +67,14 @@ TEST_CASE("frame path: a slow frame is traced through the threads that woke each
   CHECK(steps[0].ns == 20 * ms);
   CHECK(steps[0].woken_by == "Job.Worker 1");
   CHECK(fp::describe(steps) == "UnityMain in futex 20.0 ms (10 waits) > Job.Worker 1 ran 29.0 ms");
+}
+
+// Its own process so the CTest timeout covers static destruction.
+TEST_CASE("frame path and sampling workers exit with the process" * doctest::skip()) {
+  REQUIRE(fp::enabled());
+  // Adopting a guest thread also starts the sampler on supported hosts.
+  const auto tid = venture::GuestThread::adopt_current().tid();
+  fp::frame_ended(tid, 1'000'000'000, 11'111'111);
+  // Let the analyser enter the idle wait without queuing a slow frame.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }

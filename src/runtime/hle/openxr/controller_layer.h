@@ -13,14 +13,17 @@
 // gaze) and a game's own bindings for the host's controller (an Index game
 // that binds Index itself), combined with the fixed inputs as the host would.
 #include "hle/openxr/state.h"
-#include <vector>
+#include <array>
+#include <span>
 
 namespace venture::hle::openxr::controls {
 // The host actions a guest vibration action reaches for `info.subactionPath`:
 // each fixed vibration input the game bound it to (per hand, or both hands at
 // once), and its own host action where a profile Venture does not translate
 // binds it. Empty: bound to nothing, a no-op.
-std::vector<XrHapticActionInfo> haptic_targets(const XrHapticActionInfo& info);
+// At most one target per fixed vibration input plus the guest's own action.
+using HapticTargets = std::array<XrHapticActionInfo, 4>;
+std::span<const XrHapticActionInfo> haptic_targets(const XrHapticActionInfo& info, HapticTargets& storage);
 // The game bound a vibration of this action on the hand (any hand for XR_NULL_PATH).
 bool haptic_suggested(const XrHapticActionInfo& info);
 // xrCreateActionSpace for a guest pose action.

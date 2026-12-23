@@ -75,9 +75,12 @@ public final class ColdRestartTest {
       AppMain.startActivity(new Intent(launcher).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
       check(!AppMain.takePendingRelaunch());
       AppMain.startActivity(new Intent(launcher).addFlags(cold));
+      check(AppMain.takePendingRelaunch());
+      AppMain.startActivity(new Intent(launcher).addFlags(cold));
       try { NativeLoader.exit(0); throw new AssertionError("restart returned"); }
       catch (ThreadDeath stopped) {}
       check(host.restarts == 1 && !AppMain.takePendingRelaunch());
+      check(AppMain.restoreRelaunchIntent(launcher, host.coldLaunchIntent()).getExtras() == null);
       String extra = "-opengl quoted \"value\"\n\u0000\uD83D\uDE80";
       AppMain.startActivity(new Intent(launcher).addFlags(cold)
           .putExtra("RestartExtra", extra).putExtra("nullable", (String) null));

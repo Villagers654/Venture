@@ -13,6 +13,7 @@
 
 #include "android/native_window.h"
 #include "android/package_assets.h"
+#include "android/panel_pixels.h"
 #include "common/log.h"
 #include "core/thread.h"
 #include "core/shutdown_trace.h"
@@ -502,9 +503,7 @@ jint JNICALL publish_surface(JNIEnv* env, jclass, jlong address, jint width, jin
   });
 }
 
-// A Surface buffer, unlike Bitmap.getPixels(), carries premultiplied RGBA.
-// Preserve it through ImageReader: straight white at low alpha becomes an
-// opaque white panel over a movie in a premultiplied XR composition layer.
+// Both direct ImageReader rows and composited bitmaps come from Layoutlib.
 jint JNICALL publish_surface_buffer(JNIEnv* env, jclass, jlong address, jint width, jint height, jint stride,
                                     jobject source) {
   return guarded(env, [&]() -> jint {
@@ -516,9 +515,12 @@ jint JNICALL publish_surface_buffer(JNIEnv* env, jclass, jlong address, jint wid
         row * height > INT32_MAX) return -22;
     auto* src = static_cast<const std::uint8_t*>(env->GetDirectBufferAddress(source));
     if (!src) return -22;
-    const auto size = std::size_t(height - 1) * stride + row;
-    return android::publish_window_rgba(window.get(), {src, size}, width, height, false,
-                                        std::numeric_limits<std::int64_t>::min(), stride);
+    // The owned publish path returns retired storage for the next frame.
+    thread_local std::vector<std::uint8_t> rgba;
+    rgba.resize(row * height);
+    android::copy_panel_rgba(rgba.data(), src, width, height, stride);
+    return android::publish_window_rgba(window.get(), std::move(rgba), width, height,
+                                        std::numeric_limits<std::int64_t>::min());
   });
 }
 

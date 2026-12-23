@@ -56,6 +56,8 @@ void refresh_profiles() {
     if (XR_FAILED(::xrGetCurrentInteractionProfile(session().handle, input.hands[hand], &profile)) ||
         profile.interactionProfile == input.profiles[hand])
       continue;
+    // The new controller has not received the old controller's held level.
+    if (input.profiles[hand]) forget_haptic_level(hand);
     input.profiles[hand] = profile.interactionProfile;
     char name[XR_MAX_PATH_LENGTH]{};
     std::uint32_t size = 0;
@@ -668,34 +670,6 @@ std::int32_t vrapi_GetInputTrackingState(Mobile *mobile, std::uint32_t id, doubl
     }
   }
   return success;
-}
-std::int32_t vrapi_SetHapticVibrationSimple(Mobile *mobile, std::uint32_t id, float amplitude) {
-  std::lock_guard lock(state().mutex);
-  if (!valid(mobile) || id < 1 || id > 2 || !std::isfinite(amplitude)) {
-    XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
-        id >= 1 && id <= 2 ? state().input.hands[controller_hand(id)] : XR_NULL_PATH};
-    venture::xr::haptic_event("vrapi_simple", session().handle, ai, amplitude, 0, 0,
-        "validate_guest_request", XR_ERROR_VALIDATION_FAILURE,
-        {{"stage", "guest_request"}, {"host_query_safe", false}, {"device_id", id}, {"guest_result", invalid},
-         {"hand", id == 1 ? "/user/hand/left" : id == 2 ? "/user/hand/right" : "invalid"}});
-    return invalid;
-  }
-  clear_haptic_buffer(controller_hand(id));
-  XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic,
-                        state().input.hands[controller_hand(id)]};
-  // Host haptic calls run on the haptics worker, never under this lock (xr/haptic_sequence.h).
-  if (amplitude <= 0) {
-    venture::xr::queue_stop("vrapi_simple", session().handle, ai);
-    return result(XR_SUCCESS, "StopHaptic");
-  }
-  XrHapticVibration vibration{
-      XR_TYPE_HAPTIC_VIBRATION, nullptr,
-      std::max<XrDuration>(session().frame.predictedDisplayPeriod, 20'000'000),
-      XR_FREQUENCY_UNSPECIFIED, amplitude};
-  // The shared output translator saturates finite positive overdrive and
-  // records the original strength, as it does for core OpenXR submissions.
-  venture::xr::queue_vibration("vrapi_simple", session().handle, ai, vibration);
-  return result(XR_SUCCESS, "Haptic");
 }
 std::int32_t vrapi_GetHandPose(Mobile *mobile, std::uint32_t id, double seconds,
                                HandPoseHeader *header) {
