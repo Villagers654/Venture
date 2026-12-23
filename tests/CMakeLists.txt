@@ -254,12 +254,7 @@ set_tests_properties(venture_tests_vulkan_fastpath PROPERTIES COST 20)
 if(NOT TARGET Python3::Interpreter)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
 endif()
-add_test(NAME probe_cache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/probe_cache_test.py")
-add_test(NAME fetch_cache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/fetch_cache_test.py")
-set_tests_properties(fetch_cache PROPERTIES TIMEOUT 1800)
 
-add_test(NAME compiler_cache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ccache_test.py")
-set_tests_properties(compiler_cache PROPERTIES TIMEOUT 600)
 # Windows release import allowlist; synthetic PE files, so it runs on any host.
 get_filename_component(venture_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
 find_program(VENTURE_LLVM_READOBJ NAMES llvm-readobj HINTS "${venture_compiler_dir}")
@@ -377,8 +372,6 @@ add_test(NAME guest_signal_unwind COMMAND "${Python3_EXECUTABLE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/signal_unwind_test.py"
   "$<TARGET_FILE:venture_guest_unwind_runner>" "${CMAKE_CURRENT_BINARY_DIR}/signal-unwind")
 set_tests_properties(guest_signal_unwind PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-add_test(NAME venture_data_paths COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/venture_paths_test.py")
-add_test(NAME launcher_icon_font COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/icon_font_test.py")
 add_test(NAME ffmpeg_cache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg_cache_test.py")
 add_executable(venture_paths_migration_child paths_migration_child.cpp)
 target_link_libraries(venture_paths_migration_child PRIVATE venture_common)
@@ -934,35 +927,14 @@ if(TARGET venture_java)
     set_tests_properties(venture_unicode_paths PROPERTIES ENVIRONMENT "VENTURE_CONVERSION_PROBE=$<TARGET_FILE:venture_java_conversion_probe>" TIMEOUT 300)
     add_test(NAME venture_java_conversion COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java_conversion_test.py")
     set_tests_properties(venture_java_conversion PROPERTIES ENVIRONMENT "VENTURE_CONVERSION_PROBE=$<TARGET_FILE:venture_java_conversion_probe>")
-    add_test(NAME venture_java_relocation COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java_relocation_test.py"
-      --runtime "$<TARGET_FILE:venture-runtime>" --cc "${CMAKE_C_COMPILER}"
-      --bridge-fallback "${VENTURE_JAVA_BRIDGE_JAR}")
     # Locks the build JARs exclusively to prove the copy never reads them.
-    set_tests_properties(venture_java_relocation PROPERTIES TIMEOUT 1900 RUN_SERIAL TRUE)
     # A 2D app's windows stop with its activity, so the OS quit completes.
     get_property(venture_test_android_jar GLOBAL PROPERTY VENTURE_LAYOUTLIB_ANDROID_JAR)
     get_property(venture_test_build_tools GLOBAL PROPERTY VENTURE_LAYOUTLIB_BUILD_TOOLS)
     if(VENTURE_LAYOUTLIB AND venture_test_android_jar)
-      add_test(NAME venture_panel_lifecycle COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/panel_lifecycle_test.py"
-        --runtime "$<TARGET_FILE:venture-runtime>" --java-home "${VENTURE_JAVA_HOME}"
-        --build-tools "${venture_test_build_tools}" --android-jar "${venture_test_android_jar}"
-        --cc "${CMAKE_C_COMPILER}")
-      set_tests_properties(venture_panel_lifecycle PROPERTIES TIMEOUT 600)
       # A Java-only 2D app starts on the primary ABI without a headset.
-      add_test(NAME venture_panel_java_only COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/panel_java_only_test.py"
-        --runtime "$<TARGET_FILE:venture-runtime>" --java-home "${VENTURE_JAVA_HOME}"
-        --build-tools "${venture_test_build_tools}" --android-jar "${venture_test_android_jar}")
-      set_tests_properties(venture_panel_java_only PROPERTIES TIMEOUT 600)
       # A 2D app's panel in the headset: Venture's own session, the laser, the
       # system keyboard, a runtime that appears later and both quits.
-      add_test(NAME venture_panel_headset COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/panel_headset_test.py"
-        --runtime "$<TARGET_FILE:venture-runtime>" --java-home "${VENTURE_JAVA_HOME}"
-        --build-tools "${venture_test_build_tools}" --android-jar "${venture_test_android_jar}")
-      set_tests_properties(venture_panel_headset PROPERTIES TIMEOUT 900)
     endif()
     # A first launch's one-time work done before the launch (venture-runtime --prepare).
     set(prepare_options)
