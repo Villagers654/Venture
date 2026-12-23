@@ -31,7 +31,7 @@ public class SparseIntArray implements Cloneable {
   private void checkIndex(int index) {
     if (index < 0 || index >= size) throw new ArrayIndexOutOfBoundsException(index);
   }
-  public int indexOfKey(int key) { return Arrays.binarySearch(keys, 0, size, key); }
+  public int indexOfKey(int key) { return SparseArray.findKey(keys, size, key); }
   public int indexOfValue(int value) {
     for (int i = 0; i < size; ++i) if (values[i] == value) return i;
     return -1;
@@ -41,8 +41,10 @@ public class SparseIntArray implements Cloneable {
     if (index >= 0) { values[index] = value; return; }
     index = ~index;
     if (size == keys.length) grow();
-    System.arraycopy(keys, index, keys, index + 1, size - index);
-    System.arraycopy(values, index, values, index + 1, size - index);
+    if (index < size) {
+      System.arraycopy(keys, index, keys, index + 1, size - index);
+      System.arraycopy(values, index, values, index + 1, size - index);
+    }
     keys[index] = key;
     values[index] = value;
     ++size;
@@ -68,8 +70,10 @@ public class SparseIntArray implements Cloneable {
   }
   public void removeAt(int index) {
     checkIndex(index);
-    System.arraycopy(keys, index + 1, keys, index, size - index - 1);
-    System.arraycopy(values, index + 1, values, index, size - index - 1);
+    if (index + 1 < size) {
+      System.arraycopy(keys, index + 1, keys, index, size - index - 1);
+      System.arraycopy(values, index + 1, values, index, size - index - 1);
+    }
     --size;
   }
   public void clear() { size = 0; }

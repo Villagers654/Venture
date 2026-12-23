@@ -2318,8 +2318,12 @@ TEST_CASE("VrApi submission pacing follows the host period and preserves a short
 TEST_CASE("VrApi only holds a blocking wait inside implicit submission") {
   using namespace std::chrono_literals;
   MockXrScript script{};
-  // Allow the software Vulkan driver to compile its first pipeline between waits.
-  script.display_period = 2'000'000'000;
+  // Leave room for software Vulkan pipeline compilation without triggering
+  // the runtime's rejection of implausibly long display periods.
+  constexpr auto period = 1s;
+  constexpr auto period_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(period).count();
+  static_assert(venture::xr::DisplayTiming::valid_period(period_ns));
+  script.display_period = period_ns;
   ventureMockXrSetScript(&script);
   struct RestoreScript { ~RestoreScript() { MockXrScript defaults{}; ventureMockXrSetScript(&defaults); } } restore;
   VrApiFrames frames;
@@ -2346,7 +2350,7 @@ TEST_CASE("VrApi only holds a blocking wait inside implicit submission") {
   REQUIRE(pending.get() == 0);
   const bool held = !explicit_wait && pacing.enabled;
   CHECK(pacing.holds == (held ? 1 : 0));
-  if (held) CHECK(std::chrono::steady_clock::now() - released >= 999ms);
+  if (held) CHECK(std::chrono::steady_clock::now() - released >= period / 2 - 1ms);
   if (explicit_wait) REQUIRE(frames.submit_frame(2) == 0);
   CHECK(ventureMockXrStats().waits == before.waits + 1);
   CHECK(ventureMockXrStats().begins == before.begins + 1);

@@ -293,6 +293,33 @@ public final class FrameworkTest {
         && timestamps.size() == 66 && timestamps.valueAt(64) == Long.MIN_VALUE + 63 && timestamps.get(64) == Long.MAX_VALUE
         && enabled.size() == 66 && enabled.keyAt(0) == -1 && enabled.get(63) && !enabled.get(64),
         "sparse primitives preserve sorted keys and values after growth, insertion and replacement");
+    copy.clear(); ids.clear(); timestamps.clear(); enabled.clear();
+    check(copy.indexOfKey(0) == -1 && ids.indexOfKey(0) == -1
+        && timestamps.indexOfKey(0) == -1 && enabled.indexOfKey(0) == -1, "sparse empty insertion points after clear");
+    for (int key : new int[] { -9, 0, 12 }) {
+      copy.put(key, equal); ids.put(key, key); timestamps.put(key, key); enabled.put(key, true);
+    }
+    for (int key : new int[] { Integer.MIN_VALUE, -4, 4, Integer.MAX_VALUE }) {
+      int insertion = key < -9 ? 0 : key < 0 ? 1 : key < 12 ? 2 : 3;
+      check(copy.indexOfKey(key) == ~insertion && ids.indexOfKey(key) == ~insertion
+          && timestamps.indexOfKey(key) == ~insertion && enabled.indexOfKey(key) == ~insertion,
+          "sparse signed insertion point for " + key);
+    }
+    copy.put(-9, first); ids.put(12, 99); timestamps.put(-9, Long.MIN_VALUE); enabled.put(12, false);
+    check(copy.size() == 3 && copy.valueAt(0) == first && ids.size() == 3 && ids.valueAt(2) == 99
+        && timestamps.size() == 3 && timestamps.valueAt(0) == Long.MIN_VALUE && enabled.size() == 3 && !enabled.valueAt(2),
+        "sparse endpoint replacements retain indices");
+    copy.removeAt(2); ids.removeAt(2); timestamps.removeAt(2); enabled.removeAt(2);
+    check(copy.indexOfKey(12) == ~2 && ids.indexOfKey(12) == ~2 && timestamps.indexOfKey(12) == ~2
+        && enabled.indexOfKey(12) == ~2, "sparse tail removal excludes old entries");
+    ids.clear();
+    for (int key = -10; key <= 10; ++key) ids.put(key, key);
+    check(ids.indexOfKey(0) == 10 && ids.get(7) == 7, "sparse dense keys span zero");
+    ids.removeAt(10);
+    check(ids.indexOfKey(0) == ~10 && ids.indexOfKey(1) == 10, "sparse gap changes a dense insertion point");
+    ids.put(Integer.MIN_VALUE, 1); ids.put(Integer.MAX_VALUE, 2);
+    check(ids.indexOfKey(0) == ~11 && ids.get(-8) == -8, "sparse key span can exceed a signed integer");
+    sparseRemovals();
     check(android.util.Size.parseSize("1920*1080").equals(new android.util.Size(1920, 1080)), "Size parses both separators");
     check(android.util.SizeF.parseSizeF("1.5x2.25").getHeight() == 2.25f, "SizeF fractional dimensions");
     var sizeParcel = Parcel.obtain();
@@ -320,6 +347,51 @@ public final class FrameworkTest {
     check(android.hardware.SensorManager.remapCoordinateSystem(rotation, 2, 0x81, rotation)
         && rotation[1] == 1 && rotation[3] == -1, "sensor axes remap correctly in place");
     check(!android.hardware.SensorManager.remapCoordinateSystem(rotation, 1, 1, new float[9]), "duplicate sensor axes are invalid");
+  }
+  private static void sparseRemovals() {
+    var items = new android.util.SparseArray<String>(8);
+    for (int i = 0; i < 6; ++i) items.append(i * 10, "v" + i);
+    items.removeAt(1);
+    items.removeAt(1);
+    check(items.get(10, "gone").equals("gone"), "SparseArray get sees a deleted key without shifting indices");
+    items.removeAt(2);
+    var copy = items.clone();
+    check(items.toString().equals("{0=v0, 30=v3, 40=v4, 50=v5}"), "SparseArray consecutive removals keep original indices");
+    copy.removeAtRange(2, 2);
+    copy.put(10, null);
+    copy.put(15, "new");
+    check(copy.size() == 5 && copy.get(10, "gone") == null && copy.indexOfKey(15) == 2
+        && copy.keyAt(3) == 40 && items.size() == 4, "SparseArray clone independently reuses deleted entries");
+    items.remove(30);
+    items.put(-1, "first");
+    items.removeAt(4);
+    check(items.indexOfValue("first") == 0 && items.indexOfKey(40) == 2 && items.size() == 3,
+        "SparseArray shifts pending deletions on insertion and compacts scattered gaps");
+    items.removeAt(0);
+    items.setValueAt(0, "zero");
+    check(items.keyAt(0) == 0 && items.get(0).equals("zero"), "SparseArray indexed writes compact pending deletions");
+
+    items.clear();
+    for (int i = 0; i < 6; ++i) items.append(i * 10, "v" + i);
+    items.removeAt(4);
+    items.removeAt(3);
+    items.removeAt(1);
+    items.delete(20);
+    check(items.size() == 2 && items.keyAt(0) == 0 && items.keyAt(1) == 50,
+        "SparseArray deletes by key after backward and scattered removals");
+
+    var full = new android.util.SparseArray<String>(3);
+    full.append(1, "a"); full.append(2, "b"); full.append(3, "c");
+    full.removeAtRange(0, 2);
+    full.put(1, "a"); full.put(2, "b"); full.append(4, "d");
+    full.delete(3);
+    var expected = new android.util.SparseArray<String>();
+    expected.append(1, "a"); expected.append(2, "b"); expected.append(4, "d");
+    check(expected.contentEquals(full) && expected.contentHashCode() == full.contentHashCode(),
+        "SparseArray growth after restoration preserves content equality");
+    full.removeAtRange(0, 3);
+    full.clear(); full.put(0, "reset");
+    check(full.size() == 1 && full.valueAt(0).equals("reset"), "SparseArray clear drops pending deletions");
   }
   private static void censusWidgets(android.content.Context context) {
     var box = new android.widget.CheckBox(context);
