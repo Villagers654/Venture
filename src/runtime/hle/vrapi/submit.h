@@ -210,11 +210,13 @@ void submit_legacy_frame(Mobile *mobile, const LegacyFrame *legacy) {
   Projection storage[4]{};
   const LayerHeader *layers[4]{};
   FenceMap fences;
+  // VrApi 1.0 expressed INHIBIT_SRGB_FRAMEBUFFER once for the entire frame.
+  const auto layer_flags = (legacy->flags & 1) ? inhibit_srgb_framebuffer : 0u;
   for (int i = 0; i < legacy->layer_count; ++i) {
     auto &p = storage[i];
     auto &l = legacy->layers[i];
     p.header = {1,
-                std::uint32_t(l.flags),
+                std::uint32_t(l.flags) | layer_flags,
                 {l.color_scale, l.color_scale, l.color_scale, l.color_scale},
                 l.src_blend,
                 l.dst_blend,
@@ -236,12 +238,10 @@ void submit_legacy_frame(Mobile *mobile, const LegacyFrame *legacy) {
     }
     layers[i] = &p.header;
   }
-  // VrApi 1.0's frame flags besides FLUSH, FINAL and INHIBIT_VOLUME_LAYER are
-  // compositor hints and debug overlays (INHIBIT_SRGB_FRAMEBUFFER, the timewarp
-  // graph, layer complexity, texture density): nothing a host shows, so they are
-  // dropped instead of refusing the frame. MinimumVsyncs 0 means every vsync.
-  constexpr std::uint32_t legacy_hints = 1u | 8u | 16u | 32u | 128u | 256u;
-  const auto flags = std::uint32_t(legacy->flags);
+  // Drop debug overlays (timewarp graph, layer complexity, texture density).
+  // MinimumVsyncs 0 means every vsync.
+  constexpr std::uint32_t legacy_hints = 8u | 16u | 32u | 128u | 256u;
+  const auto flags = std::uint32_t(legacy->flags) & ~1u;
   if (flags & legacy_hints) {
     static std::once_flag hinted;
     std::call_once(hinted, [&] {

@@ -31,6 +31,7 @@ add_library(venture_common STATIC
   library/import.cpp
   library/save_import.cpp
   library/mods.cpp
+  library/obb_paks.cpp
   android/adb.cpp
   android/apk_salvage.cpp
   android/archive.cpp
@@ -61,6 +62,7 @@ else()
   file(READ "${venture_steam_art_db}" VENTURE_STEAM_PORTRAITS)
   configure_file(steam_portraits.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/steam_portraits.h" @ONLY)
 endif()
+include(${PROJECT_SOURCE_DIR}/cmake/QuestLayerExtensions.cmake)
 target_include_directories(venture_common PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(venture_common PUBLIC nlohmann_json::nlohmann_json CURL::libcurl PRIVATE miniz)
 if(VENTURE_BUILD_LAUNCHER)

@@ -1,4 +1,8 @@
 #include "common/download/manager.h"
+#include "common/download/network_retry.h"
+#ifdef __ANDROID__
+#include "common/platform/android/jni.h"
+#endif
 
 #include "common/android/apk_salvage.h"
 
@@ -15,6 +19,27 @@
 #include <thread>
 namespace venture::download {
 namespace {
+#ifdef __ANDROID__
+struct DownloadActivity {
+  bool active;
+  explicit DownloadActivity(bool download) : active(download && notify(true)) {}
+  ~DownloadActivity() { if (active) notify(false); }
+
+  static bool notify(bool entering) noexcept {
+    if (!android::ready() || !android::classes().device) return false;
+    try {
+      auto *env = android::env();
+      auto device = android::classes().device;
+      auto method = env->GetStaticMethodID(device, "downloadActive", "(Z)V");
+      if (method) env->CallStaticVoidMethod(device, method, jboolean(entering));
+      return android::take_exception(env).empty() && method;
+    } catch (...) {
+      return false;
+    }
+  }
+};
+#endif
+
 bool valid_source(std::string_view source) {
   return source.starts_with("path:") ? source.size() > 5
          : source.starts_with("adb:") ? source.size() > 4 && source.size() < 260
@@ -579,12 +604,22 @@ void Manager::run(std::stop_token shutdown) {
       std::shared_ptr<Entry> entry;
       ~Release() { manager.release(entry); }
     } release{*this, e};
+#ifdef __ANDROID__
+    DownloadActivity activity(e->job.source.empty());
+#endif
     wake_();
     try {
       std::optional<meta::Store> signed_in;
-      if (!token.empty())
-        signed_in.emplace(std::move(token), stop, services_.query,
-                          services_.read);
+      if (!token.empty()) {
+        auto query = services_.query;
+#ifdef __ANDROID__
+        if (!query && e->job.source.empty())
+          query = [stop](std::string_view url, const http::Fields &fields) {
+            return with_network_retry(stop, [&] { return meta::post(url, fields, stop); }, pause_for);
+          };
+#endif
+        signed_in.emplace(std::move(token), stop, std::move(query), services_.read);
+      }
       if (!e->job.source.empty()) {
         const auto total =
             run_import(*e, signed_in ? &*signed_in : nullptr, stop);
@@ -793,7 +828,12 @@ void Manager::run(std::stop_token shutdown) {
                  };
         const auto target = dir / paths::from_utf8(f.name);
         try {
-          transfer(store.download_url(f), target, f.size, stop, progress);
+          with_network_retry(stop, [&] {
+            first = true;
+            transfer(store.download_url(f), target, f.size, stop, progress);
+          }, pause_for);
+        } catch (const http::NetworkInterrupted &) {
+          throw; // A network outage says nothing about the integrity of the APK.
         } catch (const std::exception &failure) {
           // An APK the file server keeps stopping at the same byte: Meta's storage lost the rest
           // of some Gear VR era builds (CubeyTube 2 stops at 20 MB). Two more tries that bring
@@ -817,6 +857,8 @@ void Manager::run(std::stop_token shutdown) {
               transfer(store.download_url(f), target, f.size, stop, progress);
               done = true;
               break;
+            } catch (const http::NetworkInterrupted &) {
+              throw;
             } catch (const std::exception &) {
               if (stop.stop_requested() || part_size() != stopped_at) throw;
             }

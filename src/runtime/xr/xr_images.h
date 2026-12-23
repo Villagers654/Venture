@@ -12,7 +12,7 @@ struct ImageDesc {
   std::int64_t gl_format;
   VkFormat vk_format;
   std::uint32_t width, height, layers, samples, mip_count, face_count;
-  // Format of the copy destination when the host lacks vk_format (UNDEFINED: same). Copies then convert by value.
+  // Format of the copy destination when the host lacks copy_format() (UNDEFINED: same). Copies then convert by value.
   VkFormat host_format = VK_FORMAT_UNDEFINED;
   // Destination mip count when presentation uses fewer levels than the guest
   // texture. Zero preserves the source count; the guest storage is unchanged.
@@ -24,6 +24,15 @@ struct ImageDesc {
   bool scaled() const {
     return host_width && host_height && (host_width != width || host_height != height);
   }
+  // A VrApi layer can supply display-encoded bytes in an ordinary UNORM
+  // texture. Interpret those bytes as sRGB for presentation only.
+  bool encoded_srgb = false;
+  VkFormat srgb_format() const {
+    if (vk_format == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
+    if (vk_format == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
+    return vk_format;
+  }
+  VkFormat copy_format() const { return encoded_srgb ? srgb_format() : vk_format; }
 };
 // Provider storage that holds one OpenXR GLES slot's released contents for
 // host presentation, in place of a private Vulkan image plus a bridge copy.

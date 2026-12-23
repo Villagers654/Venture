@@ -15,6 +15,7 @@
 #include "core/linker.h"
 #include "core/process.h"
 #include "core/thread.h"
+#include "cpu/pretranslate.h"
 #include "hle/openxr/openxr.h"
 #include "hle/registry.h"
 #include "java/jvm.h"
@@ -111,7 +112,16 @@ TEST_CASE("Meta's OpenXR loader under another name finds Venture's runtime throu
 
   const auto root = fs::temp_directory_path() /
       ("venture-meta-xr-loader-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-  struct Cleanup { fs::path path; ~Cleanup() { std::error_code ignored; fs::remove_all(path, ignored); } } cleanup{root};
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      // This test runs guest ARM code without the runtime's process exit path.
+      // Stop background translation before its cache and the decoder are destroyed.
+      pretranslate::stop();
+      std::error_code ignored;
+      fs::remove_all(path, ignored);
+    }
+  } cleanup{root};
   for (const char* dir : {"data", "cache", "obb", "lib"}) fs::create_directories(root / dir);
   const auto apk = root / "base.apk";
   {
@@ -148,8 +158,8 @@ TEST_CASE("Meta's OpenXR loader under another name finds Venture's runtime throu
   REQUIRE(env->PushLocalFrame(32) == JNI_OK);
   auto string_class = env->FindClass("java/lang/String");
   const std::string sdk = "32";
-  const std::string values[] = {kPackage, paths::utf8(apk), paths::utf8(root / "data"), paths::utf8(root / "cache"),
-                                paths::utf8(root / "obb"), paths::utf8(root / "lib"), sdk, paths::utf8(apk)};
+  const std::string values[] = {kPackage, paths::utf8(apk), paths::utf8(config.data_dir), paths::utf8(config.guest_cache_dir),
+                                paths::utf8(config.obb_dir), paths::utf8(config.native_lib_dir), sdk, paths::utf8(apk)};
   auto args = env->NewObjectArray(8, string_class, nullptr);
   for (jsize i = 0; i < 8; ++i) env->SetObjectArrayElement(args, i, env->NewStringUTF(values[i].c_str()));
   auto runtime = env->FindClass("com/venture/runtime/RuntimeEnvironment");
@@ -205,4 +215,5 @@ TEST_CASE("Meta's OpenXR loader under another name finds Venture's runtime throu
   require_no_exception(env);
   env->DeleteGlobalRef(activity);
   env->PopLocalFrame(nullptr);
+  REQUIRE_MESSAGE(java::stop_jvm(&error), error);
 }

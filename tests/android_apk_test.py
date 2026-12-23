@@ -6,6 +6,8 @@ by the same script in CI."""
 from pathlib import Path
 import hashlib
 import ssl
+import shutil
+import subprocess
 import struct
 import sys
 import tempfile
@@ -788,6 +790,9 @@ class ManifestPermissions(unittest.TestCase):
     # Install-time permissions (normal, signature or app-op): no runtime dialog.
     NORMAL = {
         'android.permission.INTERNET',
+        'android.permission.WAKE_LOCK',
+        'android.permission.FOREGROUND_SERVICE',
+        'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
         'android.permission.ACCESS_NETWORK_STATE',
         'android.permission.REQUEST_INSTALL_PACKAGES',
         'android.permission.REQUEST_DELETE_PACKAGES',
@@ -814,6 +819,22 @@ class ManifestPermissions(unittest.TestCase):
 
     def permissions(self):
         return {e.get(ANDROID + 'name'): e for e in self.root.findall('uses-permission')}
+
+    def test_private_headset_components(self):
+        app = self.root.find('application')
+        service = next(e for e in app.findall('service') if e.get(ANDROID + 'name') == '.DownloadService')
+        self.assertEqual(service.get(ANDROID + 'foregroundServiceType'), 'dataSync')
+        self.assertEqual(service.get(ANDROID + 'exported'), 'false')
+        activity = next(e for e in app.findall('activity') if e.get(ANDROID + 'name') == '.PicoSignInActivity')
+        self.assertEqual(activity.get(ANDROID + 'exported'), 'false')
+
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'JDK required')
+    def test_pico_sign_in_navigation(self):
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(['javac', '-d', work,
+                            ROOT / 'src/android_app/java/org/venture_emu/venture/SignInOrigin.java',
+                            ROOT / 'tests/android/SignInOriginTest.java'], check=True)
+            subprocess.run(['java', '-cp', work, 'org.venture_emu.venture.SignInOriginTest'], check=True)
 
     def test_report_service_trust_is_scoped_to_dpaste(self):
         app = self.root.find('application')

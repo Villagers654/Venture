@@ -157,6 +157,7 @@ struct Plan {
   bool quest_layer = false;  // Venture's implicit OpenXR API layer is added
   // Quest extensions the device's runtime lacks that the layer answers.
   std::vector<std::string> layer_extensions;
+  bool pico_scene = false;  // game requested scene access and the host supplies a native scene provider
   bool lower_api_version = false;  // the runtime accepts only OpenXR 1.0: the layer serves 1.1 games on it
   bool meta_java = false;          // Meta's Java classes (horizonos/metavr Build, com.oculus.*) are added
   // The platform loader is Venture's: the manifest declares its start-up
@@ -199,6 +200,8 @@ inline constexpr std::string_view kVenturePackage = "org.venture_emu.venture";
 inline constexpr std::string_view kPlatformProvider = "org.venture_emu.game.PlatformInit";
 inline constexpr std::string_view kPlatformXrProvider = "org.venture_emu.game.PlatformInit$WithXr";
 inline constexpr std::string_view kSettingsProvider = "org.venture_emu.game.PlatformInit$SettingsOnly";
+inline constexpr std::string_view kPlatformOpenXrProvider = "org.venture_emu.game.PlatformInit$WithOpenXr";
+inline constexpr std::string_view kOpenXrProvider = "org.venture_emu.game.PlatformInit$OpenXrOnly";
 inline constexpr std::string_view kPlatformLoader = "libovrplatformloader.so";
 // The Khronos Android loader's runtime brokers and permissions (OpenXR
 // loader specification, Android): a game whose loader Venture supplies

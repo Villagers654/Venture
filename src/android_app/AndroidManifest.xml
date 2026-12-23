@@ -14,6 +14,9 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Adapted games are installed through the system PackageInstaller; the
          user confirms each install. -->
@@ -101,6 +104,13 @@
                 <data android:scheme="oculus-client" />
             </intent-filter>
         </activity>
+
+        <activity android:name=".PicoSignInActivity" android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <service android:name=".DownloadService" android:exported="false"
+            android:foregroundServiceType="dataSync" android:stopWithTask="true" />
 
         <!-- The Meta Platform broker for the games Venture installed. Exported
              so they can bind it; every call checks that the caller is one of

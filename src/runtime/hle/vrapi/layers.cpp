@@ -496,6 +496,7 @@ static XrResult draw_layer(const LayerHeader &header, const XrView *eyes, LayerS
   // its top in Vulkan (see the native cylinder above).
   const float up = state().init.graphics_api != vulkan_api ? 1.f : -1.f;
   DrawnLayer layer;
+  layer.inhibit_srgb = (header.flags & inhibit_srgb_framebuffer) != 0;
   layer.space = head_locked ? state().view : state().app;
   auto finite = [](const Matrix &m) {
     for (const auto &row : m.m)
@@ -661,10 +662,8 @@ XrResult translate_layer(const LayerHeader &header, const XrView *eyes, LayerIma
                          std::vector<const XrCompositionLayerBaseHeader *> &layers, int first_eye,
                          DrawnLayers *drawn) {
   dst.reason = nullptr;
-  // Flags other than those below change nothing VrApi's compositor shows on a
-  // PC host (chromatic aberration correction, sRGB framebuffer and filter
-  // hints); keep the layer rather than lose it over one.
-  constexpr std::uint32_t known_flags = 2 | 4 | 16 | 256 | (1u << 19);
+  // Keep the layer even for an unknown compositor hint.
+  constexpr std::uint32_t known_flags = 2 | 4 | 16 | inhibit_srgb_framebuffer | (1u << 19);
   if (header.flags & ~known_flags || header.reserved) {
     static std::once_flag reported;
     std::call_once(reported, [&] {

@@ -17,7 +17,7 @@ std::vector<HapticSample> pcm_envelope(std::span<const float>, float rate,
 
 // The next host pulse of an emulated stream, taken from the front of `samples` (4 ms each).
 // A host call per sample is 250 a second per hand, more than any native game sends; Index
-// controllers' lighthouse driver then stalls both controllers' input. So host calls are at
+// controllers' lighthouse driver then stalls both controllers' input. PCM host calls are at
 // least host_pulse_spacing apart, and within that the pulse follows the stream's shape:
 // - the first host_pulse_spacing of samples always go into one pulse, at their RMS level but
 //   never below host_pulse_peak_kept of their peak, so a short hit keeps its punch;
@@ -31,9 +31,10 @@ constexpr XrDuration host_pulse_spacing = 20'000'000;
 constexpr float host_pulse_peak_kept = 0.7f, host_pulse_step = 0.05f, host_pulse_step_fraction = 0.12f,
                 host_pulse_silent = 0.02f;
 struct HostPulse { float amplitude; XrDuration duration; XrDuration span; };
-// VrApi supplies explicit actuator levels. Keep quiet taps and avoid
-// stretching a sharp peak across the whole window at the peak floor.
-enum class PulseSource { pcm, vrapi };
+// VrApi supplies explicit actuator levels. Keep quiet taps, split at motor-off
+// gaps even within a PCM window, and avoid stretching a sharp peak across it.
+// The limited fallback retains the PCM spacing for the Index driver.
+enum class PulseSource { pcm, vrapi, vrapi_limited };
 HostPulse next_host_pulse(std::deque<HapticSample> &samples, PulseSource source = PulseSource::pcm);
 // Advance the view over a contiguous VrApi buffer without moving its samples.
 HostPulse next_host_pulse(std::span<const HapticSample> &samples, PulseSource source = PulseSource::pcm);

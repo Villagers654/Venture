@@ -3,9 +3,13 @@
 #include <functional>
 #include <map>
 #include <stop_token>
+#include <stdexcept>
 #include <vector>
 
 namespace venture::http {
+struct NetworkInterrupted : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 using Fields = std::vector<std::pair<std::string, std::string>>;
 struct Response {
   long status = 0;

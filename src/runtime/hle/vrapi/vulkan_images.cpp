@@ -18,9 +18,12 @@
 namespace venture::hle::vrapi {
 namespace {
 class VulkanImages final : public XrImages {
-  struct Image {
+  struct Storage {
     VkImage image{};
     VkDeviceMemory memory{};
+  };
+  struct Image : Storage {
+    Storage encoded; // lazy sRGB intermediate for a converting or filtered blit
     ImageDesc desc{};
     std::unique_ptr<vulkan::FullRateImage> full_rate;
   };
@@ -63,13 +66,49 @@ class VulkanImages final : public XrImages {
     return r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY
         ? XR_ERROR_OUT_OF_MEMORY : XR_ERROR_RUNTIME_FAILURE;
   }
+  static VkImageCreateInfo image_info(const ImageDesc &desc) {
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.flags = desc.face_count == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = desc.vk_format;
+    ci.extent = {desc.width, desc.height, 1}; ci.mipLevels = desc.mip_count;
+    ci.arrayLayers = desc.layers * desc.face_count; ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return ci;
+  }
+  VkResult allocate(Storage &image, const VkImageCreateInfo &ci) {
+    VkPhysicalDeviceMemoryProperties memory{};
+    physical_vk<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(
+        physical(), &memory);
+    auto r = vk<PFN_vkCreateImage>("vkCreateImage")(device(), &ci, nullptr, &image.image);
+    if (r == VK_SUCCESS) {
+      VkMemoryRequirements requirements{};
+      vk<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(
+          device(), image.image, &requirements);
+      const auto type = gfx::gpu_only_memory_type(memory, requirements.memoryTypeBits);
+      if (type == memory.memoryTypeCount) r = VK_ERROR_FEATURE_NOT_PRESENT;
+      else {
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr,
+                               requirements.size, type};
+        r = vk<PFN_vkAllocateMemory>("vkAllocateMemory")(device(), &ai, nullptr, &image.memory);
+        if (r == VK_SUCCESS) r = vk<PFN_vkBindImageMemory>("vkBindImageMemory")(
+            device(), image.image, image.memory, 0);
+      }
+    }
+    return r;
+  }
+  void free_storage(Storage &storage) {
+    if (storage.image) vk<PFN_vkDestroyImage>("vkDestroyImage")(device(), storage.image, nullptr);
+    if (storage.memory) vk<PFN_vkFreeMemory>("vkFreeMemory")(device(), storage.memory, nullptr);
+    storage = {};
+  }
   void release(Image &image) {
     if (image.image) {
       vulkan::forget_image(image.image);
       vulkan::untrack_layouts(image.image);
-      vk<PFN_vkDestroyImage>("vkDestroyImage")(device(), image.image, nullptr);
     }
-    if (image.memory) vk<PFN_vkFreeMemory>("vkFreeMemory")(device(), image.memory, nullptr);
+    free_storage(image.encoded);
+    free_storage(image);
     image = {};
   }
   void barrier(VkImage image, VkImageLayout before, VkImageLayout after,
@@ -327,36 +366,13 @@ public:
         physical(), desc.vk_format, &format);
     if (!(format.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
       return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
-    VkPhysicalDeviceMemoryProperties memory{};
-    physical_vk<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(
-        physical(), &memory);
     std::fill(names.begin(), names.end(), 0);
     XrResult result = XR_SUCCESS;
     for (auto &name : names) {
       Image image{}; image.desc = desc;
-      VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-      ci.flags = desc.face_count == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
-      ci.imageType = VK_IMAGE_TYPE_2D; ci.format = desc.vk_format;
-      ci.extent = {desc.width, desc.height, 1}; ci.mipLevels = desc.mip_count;
-      ci.arrayLayers = desc.layers * desc.face_count; ci.samples = VK_SAMPLE_COUNT_1_BIT;
-      ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-      ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-      auto r = vk<PFN_vkCreateImage>("vkCreateImage")(device(), &ci, nullptr, &image.image);
-      if (r == VK_SUCCESS) {
-        VkMemoryRequirements requirements{};
-        vk<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(
-            device(), image.image, &requirements);
-        const auto type = gfx::gpu_only_memory_type(memory, requirements.memoryTypeBits);
-        if (type == memory.memoryTypeCount) r = VK_ERROR_FEATURE_NOT_PRESENT;
-        else {
-          VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr,
-                                 requirements.size, type};
-          r = vk<PFN_vkAllocateMemory>("vkAllocateMemory")(device(), &ai, nullptr, &image.memory);
-          if (r == VK_SUCCESS) r = vk<PFN_vkBindImageMemory>("vkBindImageMemory")(
-              device(), image.image, image.memory, 0);
-        }
-      }
+      auto ci = image_info(desc);
+      ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      const auto r = allocate(image, ci);
       if (r != VK_SUCCESS) {
         release(image); result = error("Create eye image", r); break;
       }
@@ -429,16 +445,18 @@ public:
       host_desc.height = desc.host_height;
       host_desc.mip_count = 1;
     }
-    if (bottom_up || scaled) {
+    const bool blit = bottom_up || scaled || (desc.host_format && desc.host_format != desc.copy_format());
+    if (blit) {
       VkFormatProperties format{};
       physical_vk<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(
-          physical(), desc.vk_format, &format);
-      constexpr auto blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-      if ((format.optimalTilingFeatures & blit) != blit) {
+          physical(), desc.copy_format(), &format);
+      VkFormatFeatureFlags required = VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+      if (scaled) required |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+      if ((format.optimalTilingFeatures & required) != required) {
         static std::once_flag reported;
         std::call_once(reported, [&] {
-          log::warn("vrapi-vulkan", "Row-reversed eye copy unsupported for format {}",
-                    int(desc.vk_format));
+          log::warn("vrapi-vulkan", "Eye blit unsupported for format {}",
+                    int(desc.copy_format()));
         });
         return XR_ERROR_FEATURE_UNSUPPORTED;
       }
@@ -454,6 +472,22 @@ public:
     const auto index = next_slot_;
     auto r = retire(index);
     if (r != VK_SUCCESS) { failed_ = true; return error("Retire eye copy", r); }
+    // A plain UNORM -> sRGB copy preserves every byte. A blit would encode
+    // them again. Give only those blits a byte-identical sRGB source, owned
+    // and retired with this ring slot. Copies run on the same queue.
+    VkImage blit_source = source;
+    if (blit && desc.copy_format() != desc.vk_format) {
+      auto &encoded = images_.at(name).encoded;
+      if (!encoded.image) {
+        auto ci = image_info(desc);
+        ci.format = desc.copy_format();
+        if (auto created = allocate(encoded, ci); created != VK_SUCCESS) {
+          free_storage(encoded);
+          return error("Create sRGB eye copy", created);
+        }
+      }
+      blit_source = encoded.image;
+    }
     auto &slot = slots_[index];
     command_ = slot.command;
     r = vk<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(command_, 0);
@@ -475,8 +509,21 @@ public:
       barrier(source, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, range);
     barrier(destination, destinations_[destination] ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
         : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, host_desc);
-    // A substituted host format (e.g. SRGB for a host without 8-bit UNORM) needs a converting blit, not a copy.
-    if (bottom_up || scaled || (desc.host_format && desc.host_format != desc.vk_format)) {
+    if (!blit || blit_source != source) {
+      const auto target = blit ? blit_source : destination;
+      if (blit) barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, desc);
+      std::vector<VkImageCopy> copies(host_desc.mip_count);
+      for (std::uint32_t level = 0; level < host_desc.mip_count; ++level) {
+        auto &copy = copies[level];
+        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0,
+                                                   desc.layers * desc.face_count};
+        copy.extent = {std::max(1u, desc.width >> level), std::max(1u, desc.height >> level), 1};
+      }
+      vk<PFN_vkCmdCopyImage>("vkCmdCopyImage")(command_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, std::uint32_t(copies.size()), copies.data());
+      if (blit) barrier(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, desc);
+    }
+    if (blit) {
       // Same-size nearest blits with reversed source rows are exact copies;
       // a scaled blit filters linearly.
       std::vector<VkImageBlit> blits(host_desc.mip_count);
@@ -491,19 +538,9 @@ public:
         blit.dstOffsets[1] = {std::int32_t(std::max(1u, host_desc.width >> level)),
                               std::int32_t(std::max(1u, host_desc.height >> level)), 1};
       }
-      vk<PFN_vkCmdBlitImage>("vkCmdBlitImage")(command_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      vk<PFN_vkCmdBlitImage>("vkCmdBlitImage")(command_, blit_source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, std::uint32_t(blits.size()),
           blits.data(), scaled ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
-    } else {
-      std::vector<VkImageCopy> copies(host_desc.mip_count);
-      for (std::uint32_t level = 0; level < host_desc.mip_count; ++level) {
-        auto &copy = copies[level];
-        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0,
-                                                   desc.layers * desc.face_count};
-        copy.extent = {std::max(1u, desc.width >> level), std::max(1u, desc.height >> level), 1};
-      }
-      vk<PFN_vkCmdCopyImage>("vkCmdCopyImage")(command_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-          destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copies.size(), copies.data());
     }
     for (const auto &[range, layout] : source_layouts)
       barrier(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,

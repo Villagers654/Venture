@@ -3144,6 +3144,23 @@ PFN_vkVoidFunction raw_device_proc_uncached(VkDevice device, const char* name) {
     }
   return nullptr;
 }
+PFN_vkVoidFunction FixedDeviceProcedure::lookup(VkDevice device, const char* name) {
+  if (reference_forwarding) return raw_device_proc(device, name);
+  const auto generation = layer_procedure_generation.load(std::memory_order_acquire);
+  const auto gipa = loader();
+  // Keep a few devices warm together. The general cache handles the
+  // rest without evicting an existing entry on each device switch.
+  for (auto& entry : entries) {
+    if (entry.generation == generation && entry.loader == gipa) {
+      if (entry.device == device) return entry.function;
+      continue;
+    }
+    auto function = raw_device_proc_uncached(device, name);
+    if (function) entry = {device, generation, gipa, function};
+    return function;
+  }
+  return raw_device_proc(device, name);
+}
 PFN_vkVoidFunction cleanup_device_proc(VkDevice device, const char* name) {
   return host_proc(Scope::device, h2g(device), name);
 }

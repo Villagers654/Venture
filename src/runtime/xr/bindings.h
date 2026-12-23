@@ -54,6 +54,8 @@ XrResult suggest_translated(XrInstance instance, XrPath profile, std::vector<XrA
 // its own Quest 3 profile either way, and the player controls of the evident
 // controller apply on the host profile (resolved_controls).
 void report_controllers(XrInstance instance, XrPath left, XrPath right);
+// Hold time in ns for a Sense Options menu button behind Touch, if selected.
+std::optional<std::int64_t> sense_options_hold(std::string_view right_profile);
 // Tests: the render models the host runtime gives the controllers (left, right)
 // in place of the runtime's own answer; nullopt reads the runtime again.
 void override_controller_models(std::optional<std::array<std::string, 2>> models);

@@ -1486,6 +1486,10 @@ std::string module_lines(const fs::path &log) {
 }
 
 std::string latest_launched_package(const fs::path &data) {
+#ifdef __ANDROID__
+  const auto last = read_file(data / "headset" / "last-launch", 512);
+  if (paths::safe_package(last)) return last;
+#endif
   std::error_code ec;
   std::string package;
   // libstdc++'s file clock epoch is in 2174, so present times are negative.

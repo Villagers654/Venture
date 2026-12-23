@@ -263,7 +263,13 @@ uint decodeTrit(uvec4 data, uint offset, uint numBits, uint i) {
         lowBits = bitfieldExtract(block, j * inumBits + deltas[j], inumBits);
     }
 
-    const uint decoded = kTritEncodings[packedTrits];
+    // C.2.12: the escape pattern encodes two high trits of 2 and
+    // moves the upper three bits into the low trit group.
+    const bool escape = (packedTrits & 28u) == 28u;
+    const uint low = escape ? (packedTrits & 3u) | ((packedTrits >> 3u) & 28u) : packedTrits & 31u;
+    const uint high = packedTrits >> 5u;
+    const uint pair = escape ? 10u : (high & 3u) == 3u ? 8u + (high >> 2u) : high;
+    const uint decoded = kLowTrits[low] | (pair << 6u);
     return bitfieldExtract(decoded, 2 * int(i), 2) << numBits | lowBits;
 }
 
@@ -288,7 +294,19 @@ uint decodeQuint(uvec4 data, uint offset, uint numBits, uint i) {
     const ivec3 deltas = {0, 3, 5};
     const uint lowBits = bitfieldExtract(block, int(i) * inumBits + deltas[i], inumBits);
 
-    const uint decoded = kQuintEncodings[packedQuints];
+    // C.2.12: codes 5-7 signal a quint of 4. Pack the result
+    // into three 3-bit fields for the extraction below. The all-4
+    // pattern is 292 = (4 << 6) | (4 << 3) | 4.
+    const uint code = packedQuints & 7u;
+    const uint mid = (packedQuints >> 3u) & 3u;
+    const uint high = packedQuints >> 5u;
+    uint decoded = (high << 6u) | (mid << 3u) | code;
+    if (code == 5u) decoded = (high << 6u) | (4u << 3u) | mid;
+    if (code >= 6u) {
+        if (high == 0u) decoded = code == 7u ? 292u : (mid << 6u) | (4u << 3u) | 4u;
+        else if (high == 1u) decoded = (4u << 6u) | (code == 7u ? (4u << 3u) | mid : (mid << 3u) | 4u);
+        else decoded = (4u << 6u) | (mid << 3u) | ((3u - high) << 1u) | (code & 1u);
+    }
     return bitfieldExtract(decoded, 3 * int(i), 3) << numBits | lowBits;
 }
 
@@ -748,6 +766,18 @@ uint lnsToHalf(uint value) {
     return min(((value >> 11u) << 10u) | (mt >> 3u), 0x7bffu);
 }
 
+// ASTC color unquantization. The low bit selects the complement.
+// For each bit count, scale.x represents the binary expansion factor
+// in quarters and scale.y is the digit multiplier. Keep two fractional
+// bits until the final division by four. These coefficients reproduce
+// all 378 trit and 310 quint entries of the original color tables.
+uint unquantColor(uint ep, uint numBits, uvec2 scale) {
+    uint digit = ep >> numBits;
+    uint binary = (ep & ((1u << numBits) - 1u)) >> 1u;
+    uint value = (binary * scale.x + digit * scale.y * 4u) >> 4u;
+    return (ep & 1u) == 0u ? value : 255u - value;
+}
+
 uint decode1Endpoint(uvec4 data, uint startOffset, uint index, uvec3 encoding) {
     uint numBits = encoding.z;
 
@@ -755,12 +785,14 @@ uint decode1Endpoint(uvec4 data, uint startOffset, uint index, uvec3 encoding) {
         // 1 trit
         uint offset = (index / 5) * (5 * numBits + 8) + startOffset;
         uint ep = decodeTrit(data, offset, numBits, index % 5);
-        return kUnquantTritColorMap[3 * ((1 << numBits) - 1) + ep];
+        const uvec2 scales[] = {{0, 204}, {1112, 93}, {528, 44}, {260, 22}, {129, 11}, {64, 5}};
+        return unquantColor(ep, numBits, scales[numBits - 1u]);
     } else if (encoding.y == 1) {
         // 1 quint
         uint offset = (index / 3) * (3 * numBits + 7) + startOffset;
         uint ep = decodeQuint(data, offset, numBits, index % 3);
-        return kUnquantQuintColorMap[5 * ((1 << numBits) - 1) + ep];
+        const uvec2 scales[] = {{0, 113}, {1072, 54}, {520, 26}, {258, 13}, {128, 6}};
+        return unquantColor(ep, numBits, scales[numBits - 1u]);
     } else {
         // only bits, no trits or quints. We can have between 1 and 8 bits.
         uint offset = index * numBits + startOffset;

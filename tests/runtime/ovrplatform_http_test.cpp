@@ -494,6 +494,31 @@ TEST_CASE(
         std::string::npos);
 }
 
+TEST_CASE("Platform entitlement still requires a matching live item after a missing library entry") {
+  Server server;
+  auto store = std::make_shared<optest::FakeStore>();
+  auto provider = owned_library_provider(optest::app(), store, loopback_http_transport(server.port));
+  REQUIRE_FALSE(provider->prepare());
+  auto body = library();
+  auto& nodes = body["data"]["viewer"]["user"]["active_entitlements"]["nodes"];
+  nodes.insert(nodes.begin(), Json(nullptr));
+  SUBCASE("a matching item follows") {
+    server.push(body.dump());
+    CHECK_FALSE(provider->entitlement({}).error);
+  }
+  SUBCASE("a missing item is not proof of ownership") {
+    nodes[1]["item"] = nullptr;
+    server.push(body.dump());
+    server.push("{}");
+    CHECK(provider->entitlement({}).error.code == ErrorCode::incomplete);
+  }
+  SUBCASE("the wrong package still fails") {
+    nodes[1]["item"]["latest_supported_binary"]["package_name"] = "com.example.other";
+    server.push(body.dump());
+    CHECK(provider->entitlement({}).error.code == ErrorCode::identity_mismatch);
+  }
+}
+
 TEST_CASE("Platform entitlement accepts the app's Gear VR and Go listings") {
   Server server;
   auto store = std::make_shared<optest::FakeStore>();

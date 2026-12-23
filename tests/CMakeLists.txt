@@ -19,6 +19,7 @@ add_executable(venture_tests
   auth_test.cpp
   sign_in_link_test.cpp
   debug_report_test.cpp
+  download_retry_test.cpp
   stall_record_test.cpp
   environment_test.cpp
   log_test.cpp
@@ -1231,7 +1232,7 @@ endif()
 if(TARGET venture_quest_layer AND TARGET venture_mock_openxr_runtime)
   # The Quest compatibility layer through the Khronos loader against the mock
   # runtime wearing each headset profile (mock_openxr_runtime/headsets.h).
-  add_executable(venture_quest_layer_tests test_main.cpp runtime/quest_layer_test.cpp)
+  add_executable(venture_quest_layer_tests test_main.cpp runtime/quest_layer_test.cpp runtime/quest_scene_test.cpp)
   target_include_directories(venture_quest_layer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/mock_openxr_runtime)
   target_link_libraries(venture_quest_layer_tests PRIVATE venture_quest_layer_core venture_common OpenXR::openxr_loader
     Vulkan::Headers doctest::doctest ${CMAKE_DL_LIBS})

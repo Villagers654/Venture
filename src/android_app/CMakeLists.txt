@@ -75,7 +75,7 @@ foreach(name ${venture_a32_libraries})
 endforeach()
 # The 32-bit test game (tools/android/headset_play_test.py), a few KiB.
 set(venture_a32_test_game)
-foreach(name testgame vrapi ovrplatformloader)
+foreach(name testgame vrapi ovrplatformloader openxr_loader)
   list(APPEND venture_a32_test_game ${venture_a32_dir}/test_game/lib/lib${name}.so)
 endforeach()
 set(venture_a32_cache
@@ -104,7 +104,7 @@ ExternalProject_Add(venture_game_libraries_a32
   CMAKE_CACHE_ARGS ${venture_a32_cache}
   BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target venture_platform_loader venture_vrapi venture_vrintegration
     venture_platform_alias venture_openxr_loader venture_quest_layer venture_gles ${venture_audit_target}
-    venture_test_game venture_test_game_vrapi venture_test_game_ovrplatformloader
+    venture_test_game venture_test_game_vrapi venture_test_game_ovrplatformloader venture_test_game_openxr_loader
   INSTALL_COMMAND ""
   BUILD_ALWAYS ON
   BUILD_BYPRODUCTS ${venture_a32_outputs} ${venture_a32_test_game}
@@ -172,11 +172,15 @@ set(venture_test_game_apks)
 foreach(abi arm64-v8a armeabi-v7a)
   if(abi STREQUAL "arm64-v8a")
     set(suffix a64)
+    # Exercise a legacy manifest on the emulator. The adapted game's
+    # signature must verify from its minimum SDK through the current SDK.
+    set(TEST_GAME_MIN_SDK 23)
     set(libs --lib $<TARGET_FILE:venture_test_game> --lib $<TARGET_FILE:venture_test_game_vrapi>
-      --lib $<TARGET_FILE:venture_test_game_ovrplatformloader>)
-    set(depends venture_test_game venture_test_game_vrapi venture_test_game_ovrplatformloader)
+      --lib $<TARGET_FILE:venture_test_game_ovrplatformloader> --lib $<TARGET_FILE:venture_test_game_openxr_loader>)
+    set(depends venture_test_game venture_test_game_vrapi venture_test_game_ovrplatformloader venture_test_game_openxr_loader)
   else()
     set(suffix a32)
+    set(TEST_GAME_MIN_SDK 29)
     set(libs)
     foreach(lib ${venture_a32_test_game})
       list(APPEND libs --lib ${lib})
@@ -196,7 +200,7 @@ foreach(abi arm64-v8a armeabi-v7a)
       --res ${venture_test_game_dir}/res
       --abi ${abi} ${libs}
       --strip ${CMAKE_STRIP}
-      --min-sdk 29 --target-sdk 32 --version 1.0
+      --min-sdk ${TEST_GAME_MIN_SDK} --target-sdk 32 --version 1.0
       --work ${venture_test_game_dir}/${abi}/work
       --out ${apk}
     DEPENDS ${depends} ${PROJECT_SOURCE_DIR}/tests/android/test_game/AndroidManifest.xml

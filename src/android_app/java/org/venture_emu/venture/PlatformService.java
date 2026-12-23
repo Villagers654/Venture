@@ -38,12 +38,6 @@ public final class PlatformService extends Service {
     };
 
     @Override
-    public void onCreate() {
-        super.onCreate();
-        Native.ensure(this);
-    }
-
-    @Override
     public IBinder onBind(Intent intent) {
         return binder;
     }
@@ -57,6 +51,11 @@ public final class PlatformService extends Service {
         try {
             for (String name : names) {
                 if (!GameKey.signs(packages, name)) continue;
+                // Publish the Binder before loading the native launcher. A cold
+                // load in onCreate can exhaust the game's connection timeout
+                // and block the service's main thread. This call runs on a
+                // Binder thread, and an unrelated signer never loads the core.
+                Native.ensure(this);
                 String answer = Native.platformRequest(name, request);
                 if (answer != null) return answer;
             }

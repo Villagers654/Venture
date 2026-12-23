@@ -11,6 +11,7 @@
 #include "common/json.h"
 #include "common/quest_xr_surface.h"
 #include "headsets.h"
+#include "quest_layer/haptics.h"
 #include "quest_layer/layer.h"
 #include "quest_layer/stereo_images.h"
 #include "runtime/xr/layer_resolution.h"
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -153,6 +155,132 @@ TEST_CASE("portable headset profiles expose no native Meta extensions") {
   }
 }
 
+TEST_CASE("buffered vibrations preserve energy, limit the backlog and honor native errors") {
+  struct Controller {
+    XrHapticVibration pulse{};
+    XrStructureType type{};
+    XrResult result = XR_SUCCESS;
+    static XrResult XRAPI_CALL apply(XrSession session, const XrHapticActionInfo*, const XrHapticBaseHeader* payload) {
+      auto& self = *reinterpret_cast<Controller*>(session);
+      self.type = payload->type;
+      if (self.type == XR_TYPE_HAPTIC_VIBRATION) self.pulse = *reinterpret_cast<const XrHapticVibration*>(payload);
+      return self.result;
+    }
+  } controller;
+  auto session = reinterpret_cast<XrSession>(&controller);
+  quest_layer::Haptics haptics;
+  haptics.pcm = true;
+  haptics.vibrate = &Controller::apply;
+  XrHapticActionInfo action{XR_TYPE_HAPTIC_ACTION_INFO};
+  auto apply = [&](const auto& payload) {
+    return haptics.apply(session, &action, reinterpret_cast<const XrHapticBaseHeader*>(&payload));
+  };
+  std::uint32_t consumed{};
+  float samples[] = {-1, 0, 1, 1};
+  XrHapticPcmVibrationFB clip{XR_TYPE_HAPTIC_PCM_VIBRATION_FB, nullptr, 4, samples, 20, XR_FALSE, &consumed};
+  REQUIRE(apply(clip) == XR_SUCCESS);
+  CHECK(consumed == 2);
+  CHECK(controller.type == XR_TYPE_HAPTIC_VIBRATION);
+  CHECK(controller.pulse.duration == 100'000'000);
+  CHECK(controller.pulse.amplitude == doctest::Approx(std::sqrt(0.5)));
+  haptics.forget(session);
+  clip.append = XR_TRUE;
+  clip.sampleRate = 250;
+  REQUIRE(apply(clip) == XR_SUCCESS);
+  CHECK(consumed == 4);
+  CHECK(controller.pulse.duration == 16'000'000);
+  controller.result = XR_ERROR_ACTION_TYPE_MISMATCH;
+  CHECK(apply(clip) == XR_ERROR_ACTION_TYPE_MISMATCH);
+  CHECK(consumed == 0);
+  controller.result = XR_SUCCESS;
+  samples[0] = std::numeric_limits<float>::quiet_NaN();
+  CHECK(apply(clip) == XR_ERROR_VALIDATION_FAILURE);
+  CHECK(consumed == 0);
+  // The host supplies envelopes natively, even when PCM needs a fallback.
+  XrHapticAmplitudeEnvelopeVibrationFB envelope{XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB, nullptr,
+                                               25'000'000, 3, samples + 1};
+  CHECK(apply(envelope) == XR_SUCCESS);
+  CHECK(controller.type == XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB);
+}
+
+TEST_CASE("a game can require buffered haptics at startup on a core vibration controller") {
+  if (loader_ignores_test_environment() || profile().name != "pico") return;
+  // Request these by name, independently of the layer's advertised list.
+  // A game can require them before asking for a system or submitting a frame.
+  const char* extensions[] = {"XR_KHR_vulkan_enable2", "XR_FB_haptic_pcm", "XR_FB_haptic_amplitude_envelope"};
+  const char* layer = VENTURE_QUEST_LAYER_NAME;
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  std::strcpy(create.applicationInfo.applicationName, "Buffered haptics");
+  create.applicationInfo.apiVersion = XR_API_VERSION_1_1;
+  create.enabledApiLayerCount = 1;
+  create.enabledApiLayerNames = &layer;
+  create.enabledExtensionCount = std::size(extensions);
+  create.enabledExtensionNames = extensions;
+  XrInstance instance{};
+  REQUIRE(xrCreateInstance(&create, &instance) == XR_SUCCESS);
+  const auto rate = function<PFN_xrGetDeviceSampleRateFB>(instance, "xrGetDeviceSampleRateFB");
+  REQUIRE(rate);
+  XrSystemGetInfo system_info{XR_TYPE_SYSTEM_GET_INFO, nullptr, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
+  XrSystemId system{};
+  REQUIRE(xrGetSystem(instance, &system_info, &system) == XR_SUCCESS);
+  XrGraphicsBindingVulkanKHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR};
+  binding.device = reinterpret_cast<VkDevice>(std::uintptr_t{1});
+  XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO, &binding, 0, system};
+  XrSession session{};
+  REQUIRE(xrCreateSession(instance, &session_info, &session) == XR_SUCCESS);
+  XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+  std::strcpy(set_info.actionSetName, "game");
+  std::strcpy(set_info.localizedActionSetName, "Game");
+  XrActionSet set{};
+  REQUIRE(xrCreateActionSet(instance, &set_info, &set) == XR_SUCCESS);
+  XrActionCreateInfo action_info{XR_TYPE_ACTION_CREATE_INFO};
+  action_info.actionType = XR_ACTION_TYPE_VIBRATION_OUTPUT;
+  std::strcpy(action_info.actionName, "rumble");
+  std::strcpy(action_info.localizedActionName, "Rumble");
+  XrActionSuggestedBinding rumble{};
+  REQUIRE(xrCreateAction(set, &action_info, &rumble.action) == XR_SUCCESS);
+  REQUIRE(xrStringToPath(instance, "/user/hand/right/output/haptic", &rumble.binding) == XR_SUCCESS);
+  XrInteractionProfileSuggestedBinding touch{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, nullptr, 0, 1, &rumble};
+  REQUIRE(xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &touch.interactionProfile) ==
+          XR_SUCCESS);
+  REQUIRE(xrSuggestInteractionProfileBindings(instance, &touch) == XR_SUCCESS);
+  XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr, 1, &set};
+  REQUIRE(xrAttachSessionActionSets(session, &attach) == XR_SUCCESS);
+  const auto drain = [&] {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xrPollEvent(instance, &event) == XR_SUCCESS) event = {XR_TYPE_EVENT_DATA_BUFFER};
+  };
+  drain();
+  // The SDK can query the rate once and cache it before the session has focus.
+  XrHapticActionInfo action{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, rumble.action};
+  XrDevicePcmSampleRateStateFB device{XR_TYPE_DEVICE_PCM_SAMPLE_RATE_STATE_FB};
+  REQUIRE(rate(session, &action, &device) == XR_SUCCESS);
+  REQUIRE(device.sampleRate > 0);
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  REQUIRE(xrBeginSession(session, &begin) == XR_SUCCESS);
+  drain();
+  const float samples[] = {-0.5f, 0.5f, 1.0f};
+  std::uint32_t consumed = 0;
+  XrHapticPcmVibrationFB pcm{XR_TYPE_HAPTIC_PCM_VIBRATION_FB, nullptr, 3, samples, device.sampleRate, XR_FALSE, &consumed};
+  const auto apply = [&](const auto& payload) {
+    return xrApplyHapticFeedback(session, &action, reinterpret_cast<const XrHapticBaseHeader*>(&payload));
+  };
+  CHECK(apply(pcm) == XR_SUCCESS);
+  CHECK(consumed == 3);
+  pcm.sampleRate = 0;
+  CHECK(apply(pcm) == XR_ERROR_VALIDATION_FAILURE);
+  CHECK(consumed == 0);
+  XrHapticAmplitudeEnvelopeVibrationFB envelope{XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB, nullptr,
+                                               40'000'000, 2, samples + 1};
+  CHECK(apply(envelope) == XR_SUCCESS);
+  envelope.amplitudes = samples;
+  CHECK(apply(envelope) == XR_ERROR_VALIDATION_FAILURE);
+  CHECK(xrStopHapticFeedback(session, &action) == XR_SUCCESS);
+  CHECK(xrDestroyActionSet(set) == XR_SUCCESS);
+  CHECK(xrDestroySession(session) == XR_SUCCESS);
+  CHECK(xrDestroyInstance(instance) == XR_SUCCESS);
+}
+
 TEST_CASE("a Quest OpenXR 1.1 game runs on this headset's runtime through the layer") {
   if (loader_ignores_test_environment()) return;
   const auto& headset = profile();
@@ -279,10 +407,12 @@ TEST_CASE("a Quest OpenXR 1.1 game runs on this headset's runtime through the la
       break;
   }
   if (expected_emulated.contains("XR_META_spatial_entity_discovery")) {
-    XrSystemSpaceDiscoveryPropertiesMETA capabilities{XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META};
+    XrSystemSpatialEntityPropertiesFB entities{XR_TYPE_SYSTEM_SPATIAL_ENTITY_PROPERTIES_FB};
+    XrSystemSpaceDiscoveryPropertiesMETA capabilities{XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META, &entities};
     XrSystemProperties system_properties{XR_TYPE_SYSTEM_PROPERTIES, &capabilities};
     REQUIRE(xrGetSystemProperties(instance, system, &system_properties) == XR_SUCCESS);
     CHECK(capabilities.supportsSpaceDiscovery == XR_TRUE);
+    if (expected_emulated.contains("XR_FB_spatial_entity")) CHECK(entities.supportsSpatialEntity == XR_TRUE);
     const auto discover = function<PFN_xrDiscoverSpacesMETA>(instance, "xrDiscoverSpacesMETA");
     const auto retrieve = function<PFN_xrRetrieveSpaceDiscoveryResultsMETA>(instance, "xrRetrieveSpaceDiscoveryResultsMETA");
     XrAsyncRequestIdFB request{};
@@ -324,6 +454,139 @@ TEST_CASE("a Quest OpenXR 1.1 game runs on this headset's runtime through the la
   REQUIRE(xrEndFrame(session, &end) == XR_SUCCESS);
   // A rejected repeat is not an extra submission in the 21-frame report.
   CHECK(xrEndFrame(session, &end) == XR_ERROR_CALL_ORDER_INVALID);
+  SUBCASE("an app's local anchors can be saved, queried and erased without a room scan") {
+    const auto create_anchor = function<PFN_xrCreateSpatialAnchorFB>(instance, "xrCreateSpatialAnchorFB");
+    const auto uuid = function<PFN_xrGetSpaceUuidFB>(instance, "xrGetSpaceUuidFB");
+    const auto components = function<PFN_xrEnumerateSpaceSupportedComponentsFB>(
+        instance, "xrEnumerateSpaceSupportedComponentsFB");
+    const auto set = function<PFN_xrSetSpaceComponentStatusFB>(instance, "xrSetSpaceComponentStatusFB");
+    const auto get = function<PFN_xrGetSpaceComponentStatusFB>(instance, "xrGetSpaceComponentStatusFB");
+    const auto save = function<PFN_xrSaveSpaceFB>(instance, "xrSaveSpaceFB");
+    const auto erase = function<PFN_xrEraseSpaceFB>(instance, "xrEraseSpaceFB");
+    const auto query = function<PFN_xrQuerySpacesFB>(instance, "xrQuerySpacesFB");
+    const auto retrieve = function<PFN_xrRetrieveSpaceQueryResultsFB>(instance, "xrRetrieveSpaceQueryResultsFB");
+    const auto discover = function<PFN_xrDiscoverSpacesMETA>(instance, "xrDiscoverSpacesMETA");
+    const auto discovery = function<PFN_xrRetrieveSpaceDiscoveryResultsMETA>(
+        instance, "xrRetrieveSpaceDiscoveryResultsMETA");
+    REQUIRE(create_anchor);
+    REQUIRE(uuid);
+    REQUIRE(components);
+    REQUIRE(set);
+    REQUIRE(get);
+    REQUIRE(save);
+    REQUIRE(erase);
+    REQUIRE(query);
+    REQUIRE(retrieve);
+    REQUIRE(discover);
+    REQUIRE(discovery);
+
+    XrAsyncRequestIdFB id{};
+    const auto next = [&]<typename T>(T event) {
+      XrEventDataBuffer buffer{XR_TYPE_EVENT_DATA_BUFFER};
+      do {
+        buffer = {XR_TYPE_EVENT_DATA_BUFFER};
+        REQUIRE(xrPollEvent(instance, &buffer) == XR_SUCCESS);
+      } while (buffer.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED);
+      REQUIRE(buffer.type == event.type);
+      std::memcpy(&event, &buffer, sizeof(event));
+      CHECK(event.requestId == id);
+      return event;
+    };
+    XrReferenceSpaceCreateInfo origin{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_LOCAL,
+                                      {{0, 0, 0, 1}, {0.5f, 0, 1}}};
+    XrSpace base{};
+    REQUIRE(xrCreateReferenceSpace(session, &origin, &base) == XR_SUCCESS);
+    XrSpatialAnchorCreateInfoFB offset{XR_TYPE_SPATIAL_ANCHOR_CREATE_INFO_FB, nullptr, base,
+                                       {{0, 0, 0, 1}, {1, 2, 3}}, frame.predictedDisplayTime};
+    REQUIRE(create_anchor(session, &offset, &id) == XR_SUCCESS);
+    auto created = next(XrEventDataSpatialAnchorCreateCompleteFB{XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB});
+    REQUIRE(created.result == XR_SUCCESS);
+    XrUuidEXT original{};
+    REQUIRE(uuid(created.space, &original) == XR_SUCCESS);
+    CHECK(std::memcmp(&original, &created.uuid, sizeof(original)) == 0);
+    std::uint32_t count{};
+    REQUIRE(components(created.space, 0, &count, nullptr) == XR_SUCCESS);
+    CHECK(count == 2);
+    XrSpaceComponentStatusSetInfoFB change{XR_TYPE_SPACE_COMPONENT_STATUS_SET_INFO_FB, nullptr,
+                                           XR_SPACE_COMPONENT_TYPE_LOCATABLE_FB, XR_FALSE};
+    for (XrBool32 enabled : {XR_FALSE, XR_TRUE}) {
+      change.enabled = enabled;
+      REQUIRE(set(created.space, &change, &id) == XR_SUCCESS);
+      CHECK(next(XrEventDataSpaceSetStatusCompleteFB{XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB}).enabled == enabled);
+      XrSpaceComponentStatusFB status{XR_TYPE_SPACE_COMPONENT_STATUS_FB};
+      REQUIRE(get(created.space, change.componentType, &status) == XR_SUCCESS);
+      CHECK(status.enabled == enabled);
+      XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+      REQUIRE(xrLocateSpace(created.space, base, offset.time, &location) == XR_SUCCESS);
+      CHECK(bool(location.locationFlags) == bool(enabled));
+      // Hosts with 1.1 core batching and those lowered to single-space
+      // locates must agree about a disabled anchor in the same batch.
+      for (const auto* name : {"xrLocateSpaces", "xrLocateSpacesKHR"}) {
+        const auto locate = function<PFN_xrLocateSpaces>(instance, name);
+        REQUIRE(locate);
+        const XrSpace spaces[]{created.space, base};
+        XrSpacesLocateInfo batch{XR_TYPE_SPACES_LOCATE_INFO, nullptr, base, offset.time, 2, spaces};
+        XrSpaceLocationData data[2]{};
+        XrSpaceVelocityData velocity[2]{};
+        XrSpaceVelocities velocities{XR_TYPE_SPACE_VELOCITIES, nullptr, 2, velocity};
+        XrSpaceLocations locations{XR_TYPE_SPACE_LOCATIONS, &velocities, 2, data};
+        REQUIRE(locate(session, &batch, &locations) == XR_SUCCESS);
+        CHECK(data[0].locationFlags == location.locationFlags);
+        CHECK(data[1].locationFlags != 0);
+        if (!enabled) CHECK(velocity[0].velocityFlags == 0);
+      }
+      if (enabled) CHECK(same_pose(location.pose, offset.poseInSpace));
+      else {
+        auto relative = offset;
+        relative.space = created.space;
+        CHECK(create_anchor(session, &relative, &id) == XR_ERROR_SPACE_COMPONENT_NOT_ENABLED_FB);
+      }
+    }
+    XrSpaceSaveInfoFB storage{XR_TYPE_SPACE_SAVE_INFO_FB, nullptr, created.space, XR_SPACE_STORAGE_LOCATION_CLOUD_FB,
+                              XR_SPACE_PERSISTENCE_MODE_INDEFINITE_FB};
+    REQUIRE(save(session, &storage, &id) == XR_SUCCESS);
+    CHECK(next(XrEventDataSpaceSaveCompleteFB{XR_TYPE_EVENT_DATA_SPACE_SAVE_COMPLETE_FB}).result ==
+          XR_ERROR_SPACE_CLOUD_STORAGE_DISABLED_FB);
+    storage.location = XR_SPACE_STORAGE_LOCATION_LOCAL_FB;
+    REQUIRE(save(session, &storage, &id) == XR_SUCCESS);
+    REQUIRE(next(XrEventDataSpaceSaveCompleteFB{XR_TYPE_EVENT_DATA_SPACE_SAVE_COMPLETE_FB}).result == XR_SUCCESS);
+    REQUIRE(xrDestroySpace(created.space) == XR_SUCCESS);
+    XrSpaceUuidFilterInfoFB ids{XR_TYPE_SPACE_UUID_FILTER_INFO_FB, nullptr, 1, &original};
+    XrSpaceQueryInfoFB find{XR_TYPE_SPACE_QUERY_INFO_FB, nullptr, XR_SPACE_QUERY_ACTION_LOAD_FB, 1, 0,
+                            reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&ids)};
+    REQUIRE(query(session, reinterpret_cast<const XrSpaceQueryInfoBaseHeaderFB*>(&find), &id) == XR_SUCCESS);
+    next(XrEventDataSpaceQueryResultsAvailableFB{XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB});
+    XrSpaceQueryResultsFB results{XR_TYPE_SPACE_QUERY_RESULTS_FB};
+    REQUIRE(retrieve(session, id, &results) == XR_SUCCESS);
+    REQUIRE(results.resultCountOutput == 1);
+    XrSpaceQueryResultFB hit{};
+    results.resultCapacityInput = 1;
+    results.results = &hit;
+    REQUIRE(retrieve(session, id, &results) == XR_SUCCESS);
+    CHECK(std::memcmp(&original, &hit.uuid, sizeof(original)) == 0);
+    REQUIRE(next(XrEventDataSpaceQueryCompleteFB{XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB}).result == XR_SUCCESS);
+    XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+    REQUIRE(xrLocateSpace(hit.space, base, offset.time, &location) == XR_SUCCESS);
+    CHECK(same_pose(location.pose, offset.poseInSpace));
+
+    for (unsigned expected : {1u, 0u}) {
+      if (!expected) {
+        XrSpaceEraseInfoFB remove{XR_TYPE_SPACE_ERASE_INFO_FB, nullptr, hit.space, XR_SPACE_STORAGE_LOCATION_LOCAL_FB};
+        REQUIRE(erase(session, &remove, &id) == XR_SUCCESS);
+        REQUIRE(next(XrEventDataSpaceEraseCompleteFB{XR_TYPE_EVENT_DATA_SPACE_ERASE_COMPLETE_FB}).result == XR_SUCCESS);
+      }
+      XrSpaceDiscoveryInfoMETA search{XR_TYPE_SPACE_DISCOVERY_INFO_META};
+      REQUIRE(discover(session, &search, &id) == XR_SUCCESS);
+      next(XrEventDataSpaceDiscoveryResultsAvailableMETA{XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META});
+      XrSpaceDiscoveryResultsMETA found{XR_TYPE_SPACE_DISCOVERY_RESULTS_META};
+      REQUIRE(discovery(session, id, &found) == XR_SUCCESS);
+      CHECK(found.resultCountOutput == expected);
+      CHECK(next(XrEventDataSpaceDiscoveryCompleteMETA{XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META}).result ==
+            XR_SUCCESS);
+    }
+    CHECK(xrDestroySpace(hit.space) == XR_SUCCESS);
+    CHECK(xrDestroySpace(base) == XR_SUCCESS);
+  }
   SUBCASE("layer resolution follows the host stereo size and frame time") {
     if (expected_emulated.contains("XR_META_recommended_layer_resolution")) {
       const auto recommend = function<PFN_xrGetRecommendedLayerResolutionMETA>(
@@ -596,6 +859,10 @@ TEST_CASE("a Quest OpenXR 1.1 game runs on this headset's runtime through the la
       std::vector<XrColorSpaceFB> spaces(count);
       REQUIRE(list(session, count, &count, spaces.data()) == XR_SUCCESS);
       CHECK(spaces == std::vector<XrColorSpaceFB>{XR_COLOR_SPACE_UNMANAGED_FB});
+      XrSystemColorSpacePropertiesFB color{XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB, nullptr, XR_COLOR_SPACE_REC2020_FB};
+      XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES, &color};
+      REQUIRE(xrGetSystemProperties(instance, system, &props) == XR_SUCCESS);
+      CHECK(color.colorSpace == XR_COLOR_SPACE_UNMANAGED_FB);
       CHECK(set(session, XR_COLOR_SPACE_REC2020_FB) == XR_SUCCESS);
     }
     if (expected_emulated.contains("XR_KHR_android_thread_settings")) {
@@ -608,9 +875,12 @@ TEST_CASE("a Quest OpenXR 1.1 game runs on this headset's runtime through the la
 
   CHECK(xrEndSession(session) != XR_ERROR_HANDLE_INVALID);
   CHECK(xrDestroySession(session) == XR_SUCCESS);
-  // The session's frame timing, written when it ends.
-  CHECK(recorded("frame timing, session 1 ended: 21 frames in "));
-  CHECK(recorded(" fps average; frame time p95 "));
+  // Check this session's summary even if an earlier test created a session.
+  const auto log = layer_records();
+  const auto summary = log.rfind("frame timing, session ");
+  REQUIRE(summary != std::string::npos);
+  CHECK(log.find(" ended: 21 frames in ", summary) != std::string::npos);
+  CHECK(log.find(" fps average; frame time p95 ", summary) != std::string::npos);
   CHECK(xrDestroyInstance(instance) == XR_SUCCESS);
 }
 

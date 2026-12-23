@@ -2,4 +2,6 @@
 <resources>
     <string name="app_name" translatable="false">Venture</string>
     <string name="storage_reason">Venture places each game\'s expansion files in Android/obb, where the game reads them. On this Android version that needs storage access.</string>
+    <string name="download_active">Venture is downloading games</string>
+    <string name="open_browser">Open in browser</string>
 </resources>

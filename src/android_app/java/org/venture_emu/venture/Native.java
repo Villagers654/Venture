@@ -15,7 +15,8 @@ import java.io.File;
 public final class Native {
     private Native() {}
 
-    static Context appContext;
+    // A game's first Binder call can initialize the core before the activity.
+    static volatile Context appContext;
     private static boolean loaded;
 
     /**
@@ -32,13 +33,15 @@ public final class Native {
     }
 
     static synchronized void init(Context context) {
-        appContext = context.getApplicationContext();
-        File data = new File(appContext.getFilesDir(), "venture");
+        if (appContext != null) return;
+        Context app = context.getApplicationContext();
+        File data = new File(app.getFilesDir(), "venture");
         data.mkdirs();
         // The interface languages in the user's order ("fr-FR,en-US"), for "auto".
         String locales = LocaleList.getDefault().toLanguageTags();
-        nativeInit(appContext, data.getAbsolutePath(), appContext.getCacheDir().getAbsolutePath(),
-                appContext.getApplicationInfo().sourceDir, Build.VERSION.SDK_INT, locales);
+        nativeInit(app, data.getAbsolutePath(), app.getCacheDir().getAbsolutePath(),
+                app.getApplicationInfo().sourceDir, Build.VERSION.SDK_INT, locales);
+        appContext = app;
     }
 
     /** Sets the data folder and caches the helper classes; once per process. */

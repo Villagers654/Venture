@@ -347,6 +347,32 @@ TEST_CASE("Vulkan GPU ASTC HDR decode is bit-exact to astcenc for all footprints
     }
 }
 
+TEST_CASE("ASTC 6x6 LDR decodes a tightly sized 256x128 upload including both clipped edges") {
+  test::VulkanDevice gpu;
+  constexpr unsigned width = 256, height = 128;
+  std::vector<std::uint8_t> pixels(width * height * 4);
+  std::mt19937 random(2718);
+  for (unsigned i = 0; i < width * height; ++i) {
+    pixels[4 * i] = std::uint8_t(i % width);
+    pixels[4 * i + 1] = std::uint8_t(i / width);
+    pixels[4 * i + 2] = std::uint8_t(random());
+    pixels[4 * i + 3] = i % width < 128 ? 255 : std::uint8_t(random());
+  }
+  // 43 by 22 blocks with no padding after the last block.
+  std::vector<std::uint8_t> blocks(43 * 22 * 16);
+  astcenc_config config{};
+  REQUIRE(astcenc_config_init(ASTCENC_PRF_LDR, 6, 6, 1, ASTCENC_PRE_FASTEST, 0, &config) == ASTCENC_SUCCESS);
+  astcenc_context* raw{};
+  REQUIRE(astcenc_context_alloc(&config, 1, &raw) == ASTCENC_SUCCESS);
+  std::unique_ptr<astcenc_context, decltype(&astcenc_context_free)> context(raw, astcenc_context_free);
+  void* input = pixels.data();
+  astcenc_image in{width, height, 1, ASTCENC_TYPE_U8, &input};
+  astcenc_swizzle swizzle{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
+  REQUIRE(astcenc_compress_image(raw, &in, &swizzle, blocks.data(), blocks.size(), 0) == ASTCENC_SUCCESS);
+  astc_mismatches(gpu, vulkan::texture_format(VK_FORMAT_ASTC_6x6_UNORM_BLOCK), ASTCENC_PRF_LDR, blocks, width, height);
+  astc_mismatches(gpu, vulkan::texture_format(VK_FORMAT_ASTC_6x6_SRGB_BLOCK), ASTCENC_PRF_LDR_SRGB, blocks, width, height);
+}
+
 TEST_CASE("ASTC 6x6 HDR decodes the partial blocks at the edges of a 128x128 face") {
   // Batman: Arkham Shadow, first mip. The last block in each direction
   // contains only two visible texels. Mix valid HDR colors and encoded data.

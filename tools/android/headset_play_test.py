@@ -30,7 +30,8 @@ description go to /data/local/tmp/venture: from Android 11 on, the shell
 cannot use Venture's external files folder.
 
 The emulator has no OpenXR runtime, so --smoke-headset makes the probe report
-an OpenXR 1.0 runtime with OpenGL ES. The game's vrapi_Initialize then fails
+an OpenXR 1.0 runtime with OpenGL ES. Set VENTURE_HEADSET_PICO=1 to test
+the PICO launch tags and OpenXR 1.1 profile. The game's vrapi_Initialize then fails
 cleanly, because no runtime answers. The test clears Venture's data first, so
 it runs only on an emulator.
 
@@ -45,6 +46,10 @@ the same, without the Venture app's part or the debug report.
 For each game the test drives the launcher's smoke options: --smoke-import
 then --smoke-play. It taps Install in the system's confirmation, then checks:
 - the game is installed for the expected ABI;
+- Android build-tools verify the signature on the installed test APK;
+- Venture identifies the game during synchronous SDK startup, both from
+  Play and with the launcher process stopped, and the OpenXR loader
+  discovers Venture's layer before and after engine init;
 - the game's log lines show Venture's libraries answering;
 - the game's own Venture logs are in Android/obb/<package>/venture;
 - a debug report (--smoke-debug-report log, written to logcat) shows the
@@ -62,6 +67,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -125,8 +131,10 @@ def shell(command: str, check: bool = True) -> str:
     return adb("shell", command, check=check)
 
 
-def logcat() -> str:
-    return adb("logcat", "-d", "-v", "brief")
+def launch_log() -> Callable[[], str]:
+    """Read just this run, even on a busy emulator where clearing logcat fails."""
+    since = shell("date +%s.%N").strip()
+    return lambda: adb("logcat", "-d", "-v", "brief", "-T", since)
 
 
 def wait_for(what: str, test, seconds: float, step: float = 2.0):
@@ -139,12 +147,13 @@ def wait_for(what: str, test, seconds: float, step: float = 2.0):
     sys.exit(f"headset_play_test: timed out waiting for {what}")
 
 
-def run_venture(arguments: list[str]) -> None:
+def run_venture(arguments: list[str]) -> Callable[[], str]:
     shell(f"am force-stop {VENTURE}")
     lines = "\\n".join(arguments)
     shell(f"printf '{lines}\\n' > {ARGS} && chmod 644 {ARGS}")
-    adb("logcat", "-c")
+    logcat = launch_log()
     shell(f"am start -n {VENTURE}/.VentureActivity")
+    return logcat
 
 
 def tap_install() -> bool:
@@ -200,7 +209,7 @@ def sign(unsigned: Path, signed: Path, build_dir: Path) -> None:
     store, password, alias = signing_key(argparse.Namespace(keystore=None), java_bin)
     subprocess.run([str(exe(java_bin, "java")), "-jar", str(Path(tools["build_tools"]) / "lib" / "apksigner.jar"),
                     "sign", "--ks", str(store), "--ks-pass", "env:VENTURE_APK_SIGN_PASS", "--ks-key-alias", alias,
-                    "--min-sdk-version", "29", "--out", str(signed), str(unsigned)],
+                    "--out", str(signed), str(unsigned)],
                    env={**os.environ, "VENTURE_APK_SIGN_PASS": password}, check=True)
 
 
@@ -421,7 +430,7 @@ def observe_hardware(abi, package, marker, boundary):
     shell(f"log -t VentureTestGame {marker}")
     profile = os.environ.get("VENTURE_REQUIRE_XR_FALLBACKS")
     category = "" if profile in ("generic", "fixed") else "-c com.oculus.intent.category.VR"
-    shell(f"{start_command()} -a android.intent.action.MAIN {category} -n {package}/android.app.NativeActivity")
+    shell(f"{start_command()} -a android.intent.action.MAIN {category} -n {package}/.Play")
     end = time.monotonic() + 50
     log = ""
     while True:
@@ -481,14 +490,48 @@ def direct(abi: str, apk: Path, venture_apk: Path, args) -> list[str]:
         return hardware(abi, package, signed)
     shell(f"pm uninstall {package}", check=False)
     adb("install", str(signed))
-    adb("logcat", "-c")
+    logcat = launch_log()
     print(f"headset_play_test: {abi}: starting the game")
     shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1")
     wait_for("the game", lambda: re.search(rf"done {abi}|Fatal signal|FATAL EXCEPTION", logcat()), 120)
     return game_checks(abi, package, logcat())
 
 
-def play(abi: str, apk: Path, a32: bool) -> list[str]:
+def verify_game_signature(build_dir: Path, package: str) -> None:
+    """Check the APK Android actually installed using the SDK's verifier."""
+    from tools.android.build_apk import exe
+    tools = json.loads((build_dir / "test_game" / "tools.json").read_text())
+    java = exe(Path(tools["java_home"]) / "bin", "java")
+    verifier = Path(tools["build_tools"]) / "lib" / "apksigner.jar"
+    paths = shell(f"pm path {package}").splitlines()
+    base = next((path.removeprefix("package:") for path in paths
+                 if path.startswith("package:/") and path.endswith("/base.apk")), None)
+    if not base:
+        sys.exit(f"headset_play_test: cannot locate the installed base APK for {package}")
+    with tempfile.TemporaryDirectory() as folder:
+        installed = Path(folder) / "base.apk"
+        adb("pull", base, str(installed))
+        subprocess.run([str(java), "-jar", str(verifier), "verify", str(installed)], check=True)
+
+
+def cold_platform_check(abi: str, package: str) -> list[str]:
+    """Start the emulator fixture as a headset library would, without an open launcher."""
+    print(f"headset_play_test: {abi}: cold Platform service")
+    shell(f"am force-stop {package}")
+    shell(f"am force-stop {VENTURE}")
+    logcat = launch_log()
+    shell(f"am start -n {package}/.Play")
+    wait_for("the cold game start", lambda: re.search(rf"done {abi}|Fatal signal|FATAL EXCEPTION", logcat()), 120)
+    log = logcat()
+    if f"done {abi}" not in log or f"serving {package} (app " not in log:
+        return [f"{abi}: cold Platform service did not identify the game"]
+    # The emulator test imports its own local game without signing in.
+    if f"{package} platform identity error -20001" not in log:
+        return [f"{abi}: the cold broker did not report the signed-out account"]
+    return []
+
+
+def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
     package = f"org.venture_emu.testgame.{SUFFIX[abi]}"
     remote = f"{FILES}/{apk.name}"
     problems: list[str] = []
@@ -498,14 +541,14 @@ def play(abi: str, apk: Path, a32: bool) -> list[str]:
     shell(f"chmod 644 {remote}")
 
     print(f"headset_play_test: {abi}: importing")
-    run_venture(["--smoke-import", remote, "--smoke-import-start"])
+    logcat = run_venture(["--smoke-import", remote, "--smoke-import-start"])
     imported = wait_for("the import", lambda: re.search(r"Smoke import (completed|failed.*)", logcat()), 180)
     if imported.group(1) != "completed":
         return [f"{abi}: {imported.group(0)}"]
 
     print(f"headset_play_test: {abi}: playing")
-    run_venture(["--smoke-headset", f"{FILES}/runtime.json", "--smoke-play", "--smoke-select", package,
-                 "--smoke-seconds", "600"])
+    logcat = run_venture(["--smoke-headset", f"{FILES}/runtime.json", "--smoke-play", "--smoke-select", package,
+                          "--smoke-seconds", "600"])
     expect_run = abi != "armeabi-v7a" or a32
     end = time.monotonic() + 300
     tapped = False
@@ -530,22 +573,35 @@ def play(abi: str, apk: Path, a32: bool) -> list[str]:
         return problems
 
     problems += game_checks(abi, package, log)
+    # The fixture calls the Platform SDK synchronously in NativeActivity.onCreate.
+    # Even a signed-out import must reach the app's broker and pass its caller
+    # and signer checks. A failed identity lookup still returns from the SDK.
+    if f"serving {package} (app " not in log:
+        problems.append(f"{abi}: the Platform broker did not identify the game during startup")
+    if "openxr: layer before=1 init=0 after=1" not in log:
+        problems.append(f"{abi}: the game's OpenXR loader did not discover the Quest layer at startup")
     if any("not installed" in problem for problem in problems):
         return problems
+    verify_game_signature(build_dir, package)
+    problems += cold_platform_check(abi, package)
 
     # The debug report's headset check, with the game's Venture logs.
     print(f"headset_play_test: {abi}: debug report")
-    run_venture(["--smoke-headset", f"{FILES}/runtime.json", "--smoke-select", package,
-                 "--smoke-debug-report", "log"])
+    logcat = run_venture(["--smoke-headset", f"{FILES}/runtime.json", "--smoke-select", package,
+                          "--smoke-debug-report", "log"])
     done = wait_for("the debug report", lambda: re.search(r"Smoke debug report (written|failed.*)", logcat()), 300)
     if done.group(1) != "written":
         return problems + [f"{abi}: {done.group(0)}"]
     marker = "[report] | "
     report = "\n".join(line.split(marker, 1)[1] for line in logcat().splitlines() if marker in line)
-    for needed in ("=== Headset ===", "OpenXR: Emulated OpenXR runtime", f"({package})",
-                   f"Runs: natively, {abi}", "Replaced: libvrapi.so with Venture's VrApi",
-                   "adapted by this Venture: yes", "=== platform.log", "=== vrapi.log",
-                   "Venture's Platform loader is attached", f"vrapi for {abi}"):
+    expected = ["=== Headset ===", "OpenXR: Emulated OpenXR runtime", f"({package})",
+                f"Runs: natively, {abi}", "Replaced: libvrapi.so with Venture's VrApi",
+                "Replaced: libopenxr_loader.so with the Khronos loader",
+                "signed by Venture: yes, adapted by this Venture: yes", "=== platform.log", "=== vrapi.log",
+                "Venture's Platform loader is attached", f"vrapi for {abi}"]
+    if os.environ.get("VENTURE_HEADSET_PICO") == "1":
+        expected.extend(["com.picovr.intent.category.VR", "Meta-data set: pvr.app.type=vr"])
+    for needed in expected:
         if needed not in report:
             problems.append(f"{abi}: the debug report lacks '{needed}'")
     return problems
@@ -621,10 +677,11 @@ def main() -> int:
     shell(f"pm clear {VENTURE}")
     shell(f"appops set {VENTURE} REQUEST_INSTALL_PACKAGES allow")
     shell(f"rm -rf {FILES} && mkdir -p {FILES} && chmod 755 {FILES}")
-    shell(f"echo '{RUNTIME}' > {FILES}/runtime.json && chmod 644 {FILES}/runtime.json")
+    profile = runtime_profile(os.environ.get("VENTURE_HEADSET_PICO") == "1")
+    shell(f"echo {shlex.quote(json.dumps(profile))} > {FILES}/runtime.json && chmod 644 {FILES}/runtime.json")
     try:
         for abi in args.abi or ["arm64-v8a", "armeabi-v7a"]:
-            problems += play(abi, games[abi], a32)
+            problems += play(abi, games[abi], a32, args.build_dir)
     finally:
         shell(f"rm -rf {ARGS} {FILES}", check=False)
         shell(f"am force-stop {VENTURE}", check=False)

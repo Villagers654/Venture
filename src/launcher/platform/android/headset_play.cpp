@@ -45,7 +45,7 @@ namespace nh = venture::android::native_host;
 namespace {
 // Changes whenever Venture's adaptation of a game changes, so a new Venture
 // reinstalls the games it adapted with the older one.
-constexpr std::string_view kAdaptation = VENTURE_VERSION " android-xr-18";
+constexpr std::string_view kAdaptation = VENTURE_VERSION " android-xr-20";
 
 jmethodID method(JNIEnv* env, const char* name, const char* signature) {
   if (!jni::ready() || !jni::classes().installer) throw std::runtime_error("Venture's installer is unavailable.");
@@ -563,7 +563,7 @@ void play(const library::Install& install, const std::string& account, const fs:
     {
       jni::LocalFrame frame(env);
       check(call("sign", "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;", java_path(env, unsigned_apk),
-                 java_path(env, signed_apk), jint(std::max(profile.min_sdk, 24))));
+                 java_path(env, signed_apk), jint(profile.min_sdk)));
     }
     fs::remove(unsigned_apk, ec);
 #ifdef VENTURE_TEST_FIXED_POSE
@@ -630,6 +630,7 @@ void play(const library::Install& install, const std::string& account, const fs:
   status("Copying the game's expansion files\xE2\x80\xA6");
   copy_to_obb(package, files);
   register_game();
+  reset_platform_session(plan.package);
   // Asset downloads the game asks for while it runs.
   if (assets) serve_assets(package, install.directory, std::move(assets));
 
@@ -644,6 +645,13 @@ void play(const library::Install& install, const std::string& account, const fs:
   test_display = !installer_test.empty();
 #endif
   check(call("launch", "(Ljava/lang/String;Z)Ljava/lang/String;", text(env, package), jboolean(test_display)));
+  // Android launches another app, so no runtime-<package>.log is created.
+  // Remember the handoff even if the game exits before its first log line.
+  try {
+    paths::atomic_write(data / "headset" / "last-launch", plan.package);
+  } catch (const std::exception&) {
+    log::warn("headset", "Could not save the last launch for debug reports.");
+  }
 }
 
 Check check(const std::vector<library::Install>& installs,

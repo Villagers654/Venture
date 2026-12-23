@@ -1,9 +1,8 @@
 #pragma once
 // The OpenXR extensions a Quest game can enable that Venture answers itself,
 // whatever the host runtime supports. The PC runtime advertises them to the
-// game (hle/openxr/state.cpp capabilities()); a native host plan
-// (common/android/native_host.h) compares them with a headset's own runtime to
-// decide which ones Venture must still supply there. One list, so both agree.
+// game (hle/openxr/state.cpp capabilities()). On Android the implicit Quest
+// layer supplies a subset. Only translated A32 calls need these ABI restrictions.
 #include <array>
 #include <cstdint>
 #include <string_view>

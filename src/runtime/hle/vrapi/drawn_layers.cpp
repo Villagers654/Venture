@@ -66,7 +66,7 @@ XrResult DrawnLayers::gather(const Sources &sources, std::vector<const XrComposi
       std::array<Source, 2> found{};
       XrResult result = XR_SUCCESS;
       for (int eye = 0; eye < 2 && XR_SUCCEEDED(result); ++eye)
-        result = sources(layer->eyes[eye].chain, layer->eyes[eye].slot, found[eye]);
+        result = sources(layer->eyes[eye].chain, layer->eyes[eye].slot, layer->inhibit_srgb, found[eye]);
       if (result == XR_ERROR_FEATURE_UNSUPPORTED) {
         layer = run->layers.erase(layer);
         continue;

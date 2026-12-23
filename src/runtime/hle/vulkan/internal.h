@@ -302,8 +302,6 @@ PFN_vkVoidFunction next_proc(Layer self, std::string_view name);
 // The dispatch-level entry for `name` when it is a layer function and every
 // layer intercepting `name` is audited for in-JIT forwarding, else nullptr.
 PFN_vkVoidFunction jit_dispatch_proc(Layer self, std::string_view name);
-// Only layer entry points are cached here. Native procedures retain their
-// device/loader-scoped resolver and observation wrappers.
 inline std::atomic<std::uint64_t> layer_procedure_generation{1};
 inline void invalidate_layer_procedures() {
   layer_procedure_generation.fetch_add(1, std::memory_order_release);
@@ -314,6 +312,28 @@ template <std::size_t N> struct ProcedureName {
     for (std::size_t i = 0; i < N; ++i) value[i] = name[i];
   }
 };
+// A literal command name identifies its own slot, so the hot path can
+// skip dynamic-name hashing and string comparison. Keep device, loader
+// and lifetime checks distinct from the layer-only cache below.
+class FixedDeviceProcedure {
+ public:
+  template <ProcedureName Name> static PFN_vkVoidFunction get(VkDevice device) {
+    thread_local FixedDeviceProcedure cache;
+    return cache.lookup(device, Name.value);
+  }
+
+ private:
+  struct Entry {
+    VkDevice device{};
+    std::uint64_t generation{};
+    PFN_vkGetInstanceProcAddr loader{};
+    PFN_vkVoidFunction function{};
+  };
+  std::array<Entry, 4> entries{};
+  PFN_vkVoidFunction lookup(VkDevice device, const char* name);
+};
+// Only layer entry points are cached here. Native procedures retain their
+// device/loader-scoped resolver and observation wrappers.
 template <Layer Self, ProcedureName Name, auto Resolve = next_proc>
 struct LayerProcedureSlot {
   struct Entry {

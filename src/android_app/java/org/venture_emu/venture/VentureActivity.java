@@ -45,6 +45,11 @@ public class VentureActivity extends SDLActivity {
         scrollRate = rate;
     }
 
+    @Override public void onResume() {
+        super.onResume();
+        DownloadService.onVisible();
+    }
+
     @Override public void onPause() {
         setScrollRate(0);
         super.onPause();

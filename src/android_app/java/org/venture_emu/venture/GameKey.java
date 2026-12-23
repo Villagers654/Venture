@@ -77,16 +77,10 @@ final class GameKey {
             PackageInfo info = packages.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES);
             SigningInfo signing = info.signingInfo;
             if (signing == null) return false;
-            Signature[] signers = signing.hasMultipleSigners() ? signing.getApkContentsSigners()
-                                                               : signing.getSigningCertificateHistory();
-            if (signers == null || signers.length == 0) return false;
-            // The current signer: the last of a rotation history, or every signer of a multi-signer APK.
-            if (signing.hasMultipleSigners()) {
-                for (Signature signer : signers)
-                    if (!Arrays.equals(signer.toByteArray(), ours)) return false;
-                return true;
-            }
-            return Arrays.equals(signers[signers.length - 1].toByteArray(), ours);
+            // Venture always uses a single signer. Check the installed APK
+            // directly, without relying on the OS reporting a rotation history.
+            Signature[] signers = signing.getApkContentsSigners();
+            return signers != null && signers.length == 1 && Arrays.equals(signers[0].toByteArray(), ours);
         } catch (PackageManager.NameNotFoundException e) {
             return false;
         }

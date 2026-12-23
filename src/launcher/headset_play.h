@@ -28,6 +28,9 @@ std::vector<android::native_host::LayerProvider> available_layers();
 // "extensions": {name: version, ...}}. Call before the first probe.
 void use_runtime(const std::filesystem::path& file);
 
+// Drop the previous launch's cached Platform identity before a new launch.
+void reset_platform_session(const std::string& package);
+
 // Installs `install` on the headset if this version is not installed yet (or
 // Venture's adaptation changed), then starts it. Records it for the Platform
 // broker with `account`, and serves its asset downloads with `assets` (see

@@ -5,18 +5,24 @@
     package="org.venture_emu.testgame.@SUFFIX@"
     android:versionCode="1"
     android:versionName="1.0">
-    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />
-    <application android:label="Venture test game @SUFFIX@">
+    <uses-sdk android:minSdkVersion="@TEST_GAME_MIN_SDK@" android:targetSdkVersion="32" />
+    <!-- A native-only game. Venture must enable Java when it adds its provider. -->
+    <application android:label="Venture test game @SUFFIX@" android:hasCode="false">
         <meta-data android:name="com.samsung.android.vr.application.mode" android:value="vr_only" />
-        <activity android:name="android.app.NativeActivity"
-            android:exported="true"
+        <activity android:name="android.app.NativeActivity" android:process=":engine"
+            android:exported="false"
             android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode">
             <meta-data android:name="android.app.lib_name" android:value="testgame" />
+        </activity>
+        <!-- The alias needs the target's native entry point. The provider
+             needs its process, even though the launcher only sees .Play. -->
+        <activity-alias android:name=".Play" android:targetActivity="android.app.NativeActivity"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="com.oculus.intent.category.VR" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
     </application>
 </manifest>

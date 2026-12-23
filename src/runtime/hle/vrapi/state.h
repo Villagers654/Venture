@@ -16,7 +16,8 @@ struct HostChain {
   XrSwapchain handle{};
   std::vector<XrSwapchainImageVulkanKHR> images;
   bool sampler_current = false;
-  VkFormat format{};  // host image format; differs from the ring's when the host lacks it
+  bool encoded_srgb = false;
+  VkFormat format{};  // actual host image format after negotiation
   std::uint32_t width = 0, height = 0;  // host image size; smaller than the ring's for a scaled eye
 };
 struct Ring {
@@ -28,16 +29,18 @@ struct Ring {
   // An application texture whose format no host image takes (RGB565: Easter Rising): its slot
   // keeps the ring's own RGBA8 texture, which each frame takes a converting blit of it. 0: none.
   std::vector<std::uint32_t> converted;
-  // Four host chains per slot: one per displayed row order (XrImages
-  // bottom_up), and the same again sampled by drawn layers (drawn_layers.h).
-  // Each is created when first used.
+  // Host images are created on first use. The same slot may be submitted
+  // with different row orders, sampling requirements or color encodings.
   std::vector<HostChain> host;
   // Size of the displayed (unsampled) host chains, chosen at the ring's first
   // displayed use: smaller than the ring for an eye past the reported eye size
   // (presentation_size in swapchains.cpp). Zero until then.
   VkExtent2D present{};
-  static std::size_t host_chain(int slot, bool bottom_up, bool sampled = false) {
-    return std::size_t(slot) * 4 + (bottom_up ? 1 : 0) + (sampled ? 2 : 0);
+  static constexpr std::size_t sampled = 2, encoded = 4, chains_per_slot = 8;
+  std::size_t host_chain(int slot, bool bottom_up, bool sample = false, bool inhibit_srgb = false) const {
+    const bool encoded_bytes = inhibit_srgb && desc.srgb_format() != desc.vk_format;
+    return std::size_t(slot) * chains_per_slot + (bottom_up ? 1 : 0) +
+           (sample ? sampled : 0) + (encoded_bytes ? encoded : 0);
   }
   // VrApi does not document initial sampler values. Use linear/edge sampling
   // for a fresh compositor texture, transparent border and no anisotropy.

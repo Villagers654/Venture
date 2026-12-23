@@ -122,9 +122,20 @@ class OwnedLibrary final : public Provider {
         }
       }
       if (!nodes || !nodes->is_array()) return {failure(ErrorCode::invalid_response)};
+      // A removed item can leave a hole in the library. Keep looking for
+      // the requested app, but never infer non-ownership from a partial list.
+      bool partial = false;
       for (const auto& entry : *nodes) {
+        if (entry.is_null() || (edges && entry.is_object() && entry.contains("node") && entry["node"].is_null())) {
+          partial = true;
+          continue;
+        }
         const auto& node = edges ? entry.at("node") : entry;
         const auto& item = node.at("item");
+        if (item.is_null()) {
+          partial = true;
+          continue;
+        }
         if (string(item, "id") != app_.app_id) continue;
         std::string platform = string(item, "platform");
         if (platform.empty() && item.contains("latest_supported_binary"))
@@ -160,7 +171,7 @@ class OwnedLibrary final : public Provider {
       }
       // Missing/partial pagination must not assert that the user is unowned.
       // A positive item remains useful even when other pages are unavailable.
-      if (connection.is_object() && connection.contains("page_info")) {
+      if (!partial && connection.is_object() && connection.contains("page_info")) {
         const auto& page = connection["page_info"];
         if (page.contains("has_next_page") && page["has_next_page"].is_boolean() &&
             !page["has_next_page"].get<bool>())

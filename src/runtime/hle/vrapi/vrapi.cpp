@@ -467,6 +467,7 @@ Mobile *vrapi_EnterVrMode(const Mode *mode) {
   }
   if (XR_FAILED(host::create_session(*mode)))
     return nullptr;
+  log::info("vrapi", "Entering VR with {} mode flags={:#x}", vulkan ? "Vulkan" : "GLES", mode->flags);
   v.mobile = reinterpret_cast<Mobile *>(++v.generation);
   v.token = v.next_token = false;
   v.frame_bound = false;

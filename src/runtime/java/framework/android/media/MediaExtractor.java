@@ -101,7 +101,18 @@ public final class MediaExtractor {
   // decoded RGBA pixels for this call, so the Bitmap must own a copy.
   private static android.graphics.Bitmap bitmap(java.nio.ByteBuffer pixels, int w, int h) {
     var image = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
-    image.copyPixelsFromBuffer(pixels);
+    // Raw ARGB_8888 storage differs between Layoutlib (BGRA) and the
+    // classic framework (RGBA). setPixels accepts logical ARGB on both.
+    // Read RRGGBBAA words in bounded batches even for full-size previews.
+    var rgba = pixels.slice().order(java.nio.ByteOrder.BIG_ENDIAN).asIntBuffer();
+    int rows = Math.min(h, Math.max(1, 16384 / w));
+    int[] colors = new int[rows * w];
+    for (int y = 0; y < h; y += rows) {
+      int count = Math.min(rows, h - y);
+      rgba.get(colors, 0, count * w);
+      for (int i = 0; i < count * w; ++i) colors[i] = Integer.rotateRight(colors[i], 8);
+      image.setPixels(colors, 0, w, 0, y, w, count);
+    }
     return image;
   }
   private void select(int index, int operation) {

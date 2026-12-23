@@ -5,6 +5,7 @@
 #include "common/android/archive.h"
 #include "common/android/manifest.h"
 #include "common/digest.h"
+#include "common/file_ops.h"
 #include "common/layoutlib_component.h"
 #include "common/download/manager.h"
 #include "common/download/unity_bundle.h"
@@ -145,12 +146,13 @@ std::vector<std::uint8_t> axml(std::string package, std::uint32_t code, std::str
   return out;
 }
 // A ZIP with the given members.
-void zip(const fs::path &file, const std::vector<std::pair<std::string, std::string>> &members) {
+void zip(const fs::path &file, const std::vector<std::pair<std::string, std::string>> &members,
+         mz_uint level = MZ_DEFAULT_COMPRESSION, mz_uint flags = 0) {
   fs::create_directories(file.parent_path());
   mz_zip_archive z{};
-  REQUIRE(mz_zip_writer_init_file(&z, paths::utf8(file).c_str(), 0));
+  REQUIRE(mz_zip_writer_init_file_v2(&z, paths::utf8(file).c_str(), 0, flags));
   for (auto &[name, content] : members)
-    REQUIRE(mz_zip_writer_add_mem(&z, name.c_str(), content.data(), content.size(), MZ_DEFAULT_COMPRESSION));
+    REQUIRE(mz_zip_writer_add_mem(&z, name.c_str(), content.data(), content.size(), level));
   REQUIRE(mz_zip_writer_finalize_archive(&z));
   REQUIRE(mz_zip_writer_end(&z));
 }
@@ -749,6 +751,184 @@ TEST_CASE("a partly downloaded install names the files that make it so") {
   write("gone.bin", 6);
   CHECK(library::install_problems(d.root, plan).empty());
 }
+TEST_CASE("RE4-style loose PAKs appear inside the main expansion and leave the source intact") {
+  Directory d;
+  const auto install = d.root / "install", folder = d.root / "mods", view = d.root / "view";
+  const std::string main = "main.203.com.Armature.VR4.obb", patch = "patch.203.com.Armature.VR4.obb";
+  const std::array<std::string, 3> names{main, patch, "voices.pak"};
+  const std::string root = "VR4/Content/Paks/";
+  const std::string mods = root + "~mods/";
+  zip(install / main, {{root + "VR4-Android_ASTC.pak", "original"}, {"Engine/Content/Paks/engine.pak", "engine"},
+                       {"VR4/other.bin", "other"}}, MZ_NO_COMPRESSION);
+  zip(install / patch, {{root + "patch.pak", "patch"}});
+  write(install / "voices.pak", "old");
+  const auto original = paths::read(install / main);
+  sync_obb_view(install, view, names);
+  write(folder / "UI_P.pak", "first");
+  write(folder / "~mods" / "gun.PAK", "second");
+  write(folder / "voices.pak", "language");
+  write(folder / "optional" / "disabled.pak", "disabled");
+  write(folder / "empty.pak", "");
+  write(folder / "notes.txt", "not a mod");
+  sync_obb_view(install, view, names, folder);
+
+  const auto launch = view / main;
+  CHECK_FALSE(fs::equivalent(install / main, launch));
+  CHECK(paths::read(install / main) == original);
+  CHECK(paths::read(view / patch) == paths::read(install / patch));
+  CHECK(paths::read(view / "voices.pak") == "language");
+  CHECK_FALSE(fs::exists(view / "UI_P.pak"));
+  const auto check = [&](std::string_view member, std::string_view value) {
+    android::Archive archive(launch);
+    const auto *entry = archive.find(member);
+    REQUIRE(entry);
+    CHECK(as_string(archive.read(*entry)) == value);
+  };
+  check(root + "VR4-Android_ASTC.pak", "original");
+  check("VR4/other.bin", "other");
+  check(mods + "UI_P.pak", "first");
+  check(mods + "gun.pak", "second");
+  CHECK(android::Archive(launch).entries().size() == 5);
+  // A streaming game reads the PAK at its offset inside the OBB.
+  mz_zip_archive reader{};
+  REQUIRE(mz_zip_reader_init_file(&reader, paths::utf8(launch).c_str(), 0));
+  mz_zip_archive_file_stat info{};
+  CHECK(mz_zip_reader_file_stat(&reader, mz_zip_reader_locate_file(&reader, (mods + "UI_P.pak").c_str(), nullptr, 0), &info));
+  CHECK(info.m_method == 0);
+  CHECK((info.m_bit_flag & 8) == 0);
+  CHECK(mz_zip_reader_end(&reader));
+
+  // Reuse on the next run, and invalidate on edits, additions, removal and disabling mods.
+  const auto cached = file_identity(launch);
+  REQUIRE(cached);
+  sync_obb_view(install, view, names, folder);
+  CHECK(file_identity(launch) == cached);
+  write(folder / "UI_P.pak", "changed");
+  fs::remove(folder / "~mods" / "gun.PAK");
+  sync_obb_view(install, view, names, folder);
+  check(mods + "UI_P.pak", "changed");
+  CHECK_FALSE(android::Archive(launch).find(mods + "gun.pak"));
+  fs::remove(folder / "UI_P.pak");
+  sync_obb_view(install, view, names, folder);
+  CHECK(paths::read(launch) == original);
+  write(folder / "new.pak", "new");
+  sync_obb_view(install, view, names, folder);
+  check(mods + "new.pak", "new");
+  sync_obb_view(install, view, names);
+  CHECK(paths::read(launch) == original);
+  CHECK(paths::read(install / main) == original);
+  CHECK(paths::read(folder / "new.pak") == "new");
+  // A write after reverting belongs to the current unmodded installation.
+  detach_obb_file(view, main);
+  write(launch, "game data");
+  sync_obb_view(install, view, names);
+  CHECK(paths::read(launch) == "game data");
+  CHECK(paths::read(install / main) == original);
+}
+
+TEST_CASE("an updated base OBB invalidates the modded copy and a failed update leaves it usable") {
+  Directory d;
+  const auto install = d.root / "install", folder = d.root / "mods", view = d.root / "view";
+  const std::array<std::string, 1> names{"main.1.com.example.game.obb"};
+  const auto &main = names.front();
+  const std::string base = "Game/Content/Paks/base.pak";
+  zip(install / main, {{base, "old"}});
+  write(folder / "Extra.pak", "addon");
+  sync_obb_view(install, view, names, folder);
+  zip(install / main, {{base, "new release"}});
+  sync_obb_view(install, view, names, folder);
+  {
+    android::Archive archive(view / main);
+    REQUIRE(archive.find(base));
+    CHECK(as_string(archive.read(*archive.find(base))) == "new release");
+    CHECK(archive.find("Game/Content/Paks/~mods/Extra.pak"));
+  }
+  const auto before = paths::read(view / main);
+  write(folder / "~mods" / "extra.PAK", "conflict");
+  CHECK_THROWS_AS(sync_obb_view(install, view, names, folder), std::runtime_error);
+  CHECK(paths::read(view / main) == before);
+}
+
+TEST_CASE("loose PAKs layer on a replacement OBB without duplicate members") {
+  Directory d;
+  const auto install = d.root / "install", folder = d.root / "mods", view = d.root / "view";
+  const std::array<std::string, 1> names{"main.1.com.example.game.obb"};
+  const auto &main = names.front();
+  const std::string root = "Example/Content/Paks/", mods = root + "~mods/";
+  write(install / main, "installed");
+  zip(folder / main, {{root + "game.pak", "patch"}, {mods + "Mod.pak", "old"},
+                      {mods + "keep.pak", "keep"}}, MZ_NO_COMPRESSION, MZ_ZIP_FLAG_WRITE_ZIP64);
+  const auto original = paths::read(folder / main);
+  write(folder / "mod.pak", "override");
+  sync_obb_view(install, view, names, folder);
+  {
+    android::Archive archive(view / main);
+    CHECK(archive.entries().size() == 3);
+    REQUIRE(archive.find(mods + "mod.pak"));
+    CHECK(as_string(archive.read(*archive.find(mods + "mod.pak"))) == "override");
+    REQUIRE(archive.find(mods + "keep.pak"));
+    CHECK(as_string(archive.read(*archive.find(mods + "keep.pak"))) == "keep");
+  }
+  CHECK(paths::read(install / main) == "installed");
+  CHECK(paths::read(folder / main) == original);
+  fs::remove(folder / "mod.pak");
+  sync_obb_view(install, view, names, folder);
+  CHECK(paths::read(view / main) == original);
+}
+
+TEST_CASE("loose PAKs load from long Unicode paths and keep their original names") {
+  Directory d;
+  const auto install = d.root / "install", view = d.root / "view";
+  const auto folder = d.root / paths::from_utf8("コレクション") / std::string(105, 'a');
+  const auto mod = std::string(135, 'b') + "-été.pak";
+  const std::array<std::string, 1> names{"main.203.com.Armature.VR4.obb"};
+  zip(install / names.front(), {{"VR4/Content/Paks/Base.pak", "base"}});
+  const auto file = folder / "~mods" / paths::from_utf8(mod);
+  REQUIRE(file.native().size() > 260);
+  write(paths::io_path(file), "mod");
+  sync_obb_view(install, view, names, folder);
+  android::Archive archive(view / names.front());
+  const auto *entry = archive.find("VR4/Content/Paks/~mods/" + mod);
+  REQUIRE(entry);
+  CHECK(as_string(archive.read(*entry)) == "mod");
+  fs::remove(paths::io_path(file));
+}
+
+TEST_CASE("a repacked Unreal expansion can identify its Paks folder without a base PAK") {
+  Directory d;
+  const auto install = d.root / "install", folder = d.root / "mods", view = d.root / "view";
+  const std::array<std::string, 1> names{"main.203.com.Armature.VR4.obb"};
+  const auto &main = names.front();
+  const std::string root = "VR4/Content/Paks/";
+  SUBCASE("explicit directory entry") { zip(install / main, {{root, ""}}); }
+  SUBCASE("only a nested mod") { zip(install / main, {{root + "~mods/first.pak", "first"}}); }
+  write(folder / "extra.pak", "extra");
+  sync_obb_view(install, view, names, folder);
+  android::Archive archive(view / main);
+  const auto *entry = archive.find(root + "~mods/extra.pak");
+  REQUIRE(entry);
+  CHECK(as_string(archive.read(*entry)) == "extra");
+}
+
+TEST_CASE("loose PAKs never rewrite unrelated or ambiguous expansion formats") {
+  Directory d;
+  const auto install = d.root / "install", folder = d.root / "mods", view = d.root / "view";
+  const std::array<std::string, 1> names{"main.1.com.example.game.obb"};
+  const auto &main = names.front();
+  write(folder / "add.pak", "new");
+  SUBCASE("not a ZIP") { write(install / main, "raw expansion"); }
+  SUBCASE("Engine only") { zip(install / main, {{"Engine/Content/Paks/shared.pak", "engine"}}); }
+  SUBCASE("other game directories") { zip(install / main, {{"VR4/Content/Movies/", ""}}); }
+  SUBCASE("unsafe project name") { zip(install / main, {{"../Content/Paks/", ""}}); }
+  SUBCASE("multiple projects") {
+    zip(install / main, {{"A/Content/Paks/a.pak", "one"}, {"B/Content/Paks/b.pak", "two"}});
+  }
+  const auto original = paths::read(install / main);
+  sync_obb_view(install, view, names, folder);
+  CHECK(paths::read(view / main) == original);
+  CHECK(paths::read(install / main) == original);
+}
+
 TEST_CASE("the mod folder overrides matching APK and OBB files without replacing the installation") {
   Directory d;
   const auto install = d.root / "install", folder = d.root / "custom", mods_root = d.root / "mods";

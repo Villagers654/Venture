@@ -34,34 +34,41 @@ import org.json.JSONObject;
  * broker, so the game's own load of the library finds it ready.
  */
 public class PlatformInit extends ContentProvider {
-    // Games that only need XR get the same language override without loading
-    // a Platform SDK, binding to the broker or adding network permissions.
-    public static final class SettingsOnly extends PlatformInit {
-        @Override
-        public boolean onCreate() {
-            loadGles();
-            Context context = getContext();
-            if (context == null) return false;
-            applyGameSettings(context, context.getObbDir());
-            return true;
-        }
+    // The manifest selects what Venture actually put in this ABI. VrApi
+    // initializes its private loader itself. Never load a headset's or
+    // game's own OpenXR loader here.
+    private enum Xr { NONE, VRAPI, OPENXR }
+    private final Xr xr;
+    private final boolean platform;
+
+    private PlatformInit(Xr xr, boolean platform) {
+        this.xr = xr;
+        this.platform = platform;
     }
 
-    // Only games receiving Venture's XR loader also receive libventure_gles.
+    public PlatformInit() { this(Xr.NONE, true); }
+    public static final class SettingsOnly extends PlatformInit {
+        public SettingsOnly() { super(Xr.VRAPI, false); }
+    }
     public static final class WithXr extends PlatformInit {
-        @Override
-        public boolean onCreate() {
-            loadGles();
-            return super.onCreate();
-        }
+        public WithXr() { super(Xr.VRAPI, true); }
+    }
+    public static final class OpenXrOnly extends PlatformInit {
+        public OpenXrOnly() { super(Xr.OPENXR, false); }
+    }
+    public static final class WithOpenXr extends PlatformInit {
+        public WithOpenXr() { super(Xr.OPENXR, true); }
     }
 
     @Override
     public boolean onCreate() {
+        if (xr != Xr.NONE) loadGles();
         Context context = getContext();
         if (context == null) return false;
         File obb = context.getObbDir();
         applyGameSettings(context, obb);
+        if (xr == Xr.OPENXR) loadOpenXr(context.getApplicationContext());
+        if (!platform) return true;
         try {
             System.loadLibrary("ovrplatformloader");
         } catch (UnsatisfiedLinkError e) {
@@ -74,6 +81,22 @@ public class PlatformInit extends ContentProvider {
         PlatformBroker.start(context);
         return true;
     }
+
+    // Older engines can enumerate layers before calling xrInitializeLoaderKHR.
+    // Give the Khronos loader the app's AssetManager in time to discover
+    // them. Engines may still initialize it with their own Android activity.
+    private static void loadOpenXr(Context application) {
+        if (application == null) return;
+        try {
+            System.loadLibrary("openxr_loader");
+            int result = nativeInitLoader(application);
+            if (result < 0) android.util.Log.w("Venture", "[xr] Loader initialization returned " + result);
+        } catch (UnsatisfiedLinkError e) {
+            android.util.Log.w("Venture", "[xr] Could not initialize the OpenXR loader at startup", e);
+        }
+    }
+
+    private static native int nativeInitLoader(Context application);
 
     /**
      * Venture's libventure_gles.so, before any of the game's own libraries:

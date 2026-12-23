@@ -23,6 +23,7 @@ fs::path mods_dir(const fs::path &data, std::string_view package, std::string_vi
 // The installed OBB or PAK asset, or its same-named replacement in the selected folder.
 fs::path obb_source(const fs::path& installed, const fs::path& overrides);
 // Reconcile a dedicated Java/native OBB directory with the installed plan.
+// A main Unreal expansion with loose PAK mods gets its own cached ZIP view.
 // Hard links are an optimization; other filesystems use atomically published copies.
 // Files the game created there stay; expansion/asset files no longer installed go.
 void sync_obb_view(const fs::path& install, const fs::path& view,

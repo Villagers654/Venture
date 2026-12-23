@@ -33,6 +33,7 @@ struct DrawnEye {
 struct DrawnLayer {
   XrSpace space{};
   std::array<DrawnEye, 2> eyes{};
+  bool inhibit_srgb = false;
 };
 class DrawnLayers {
 public:
@@ -47,7 +48,7 @@ public:
     VkFormat format{};
     std::uint32_t layers = 1;
   };
-  using Sources = std::function<XrResult(TextureSwapChain *, int slot, Source &)>;
+  using Sources = std::function<XrResult(TextureSwapChain *, int slot, bool inhibit_srgb, Source &)>;
   // Fetches every eye's source. A layer whose source the host cannot have
   // (FEATURE_UNSUPPORTED) is left out; other failures fail the frame.
   XrResult gather(const Sources &, std::vector<const XrCompositionLayerBaseHeader *> &layers);

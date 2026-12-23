@@ -229,6 +229,19 @@ XrResult suggest_translated(XrInstance instance, XrPath profile, std::vector<XrA
   return result;
 }
 
+std::optional<std::int64_t> sense_options_hold(std::string_view right_profile) {
+  if (right_profile != controls::kTouchProfilePath ||
+      controls::evident_profile(right_profile, controller_models()[1]) != controls::kSenseProfilePath)
+    return {};
+  // Check the original choice, before Touch validation drops Options. A
+  // two-button chord must never fire from Options alone.
+  const auto sense = resolved_controls(controls::kSenseProfilePath);
+  if (!sense || sense->menu.sources.size() != 1 || sense->menu.sources[0].size() != 1 ||
+      sense->menu.sources[0][0] != "/user/hand/right/input/options_mndx/click")
+    return {};
+  return sense->menu.hold_ns;
+}
+
 void override_controller_models(std::optional<std::array<std::string, 2>> models) {
   std::lock_guard lock(models_mutex);
   models_override = std::move(models);

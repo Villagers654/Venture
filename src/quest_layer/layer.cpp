@@ -1,11 +1,14 @@
 #include "quest_layer/layer.h"
 
+#include "quest_layer/anchors.h"
 #include "quest_layer/frame_timing.h"
+#include "quest_layer/haptics.h"
 #include "quest_layer/stereo_images.h"
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
 #include "quest_layer/android_overlay.h"
 #endif
+#include "common/android/pico_scene.h"
 #include "common/controls.h"
 #include "runtime/core/device_identity.h"
 #include "runtime/xr/display_size.h"
@@ -21,7 +24,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -70,18 +72,8 @@ struct Instance {
   PFN_xrGetSwapchainStateFB read_chain = nullptr;
   bool runtime_space_warp = false;
   std::atomic<bool> stereo_target_created{false};
-  // A runtime without a spatial entity store has no saved entities to
-  // discover. Retain completed requests for two-call result retrieval.
-  struct Discovery {
-    XrSession session;
-    XrAsyncRequestIdFB id;
-    unsigned events = 0;
-  };
-  std::mutex discovery_mutex;
-  std::deque<Discovery> discoveries;
-  XrAsyncRequestIdFB next_discovery = 1;
+  anchors::Runtime spatial{};
   PFN_xrPollEvent poll = nullptr;
-  bool empty_discovery = false;
   std::atomic<std::int64_t> display_period{0};   // from xrWaitFrame, for the emulated refresh rate
   std::atomic<std::uint32_t> refresh_fallbacks{0};
   PFN_xrDestroyInstance destroy_instance = nullptr;
@@ -92,12 +84,15 @@ struct Instance {
   std::unique_ptr<FrameTiming> timing;  // the session's frame timing (frame_timing.h)
   XrSession timing_session = XR_NULL_HANDLE;
   PFN_xrLocateSpace locate_space = nullptr;
+  PFN_xrLocateSpaces locate_many = nullptr;
+  bool batch_core = false, batch_khr = false;
   PFN_xrCreateReferenceSpace create_reference_space = nullptr;
   PFN_xrDestroySpace destroy_space = nullptr;
   std::atomic<unsigned> retired_spaces{0};
   PFN_xrEnumerateReferenceSpaces enumerate_reference_spaces = nullptr;
   PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh_rates = nullptr;
   PFN_xrRequestDisplayRefreshRateFB request_refresh_rate = nullptr;
+  Haptics haptics;
   bool emulates(std::string_view name) const { return emulated.find(name) != emulated.end(); }
 };
 
@@ -135,6 +130,7 @@ struct Reference {
 std::unordered_map<XrSpace, Reference> references;
 
 void forget_session(XrSession session) {
+  anchors::finish(session);
   collecting_metrics.erase(session);
   std::erase_if(references, [&](const auto& entry) {
     if (entry.second.session != session) return false;
@@ -146,6 +142,8 @@ void forget_session(XrSession session) {
 }
 
 Instance* newest = nullptr;
+// Space-only calls have no session parameter. The loader has one active runtime.
+std::atomic<PFN_xrLocateSpace> next_locate{nullptr};
 // The next link of the latest xrCreateApiLayerInstance, for calls without an
 // instance (global functions).
 std::atomic<PFN_xrGetInstanceProcAddr> global_next{nullptr};
@@ -244,10 +242,14 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_instance(XrInstance handle) {
     instances.erase(found);
     std::erase_if(sessions, [&](const auto& entry) {
       if (entry.second != owned.get()) return false;
+      anchors::stop(entry.first);
       forget_session(entry.first);
       return true;
     });
-    if (newest == owned.get()) newest = instances.empty() ? nullptr : instances.begin()->second.get();
+    if (newest == owned.get()) {
+      newest = instances.empty() ? nullptr : instances.begin()->second.get();
+      next_locate.store(newest ? newest->locate_space : nullptr, std::memory_order_release);
+    }
     if (hot_instance.load(std::memory_order_relaxed) == owned.get()) hot_session.store(XR_NULL_HANDLE);
     last = instances.empty();
   }
@@ -294,6 +296,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSession
 #endif
   if (XR_SUCCEEDED(result)) {
     // An instance has one session at a time; its frame timing starts here.
+    if (instance->spatial.active()) anchors::start(*session, instance->spatial);
     instance->stereo_target_created.store(false, std::memory_order_relaxed);
     if (info && instance->emulates("XR_META_recommended_layer_resolution")) {
       instance->budget = layer_budget(*instance, info->systemId);
@@ -327,16 +330,14 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_session(XrSession session) {
 #ifdef __ANDROID__
   if (session == instance->timing_session) instance->stats.reset();
 #endif
+  anchors::stop(session);
   const auto result = instance->destroy_session(session);
   if (XR_SUCCEEDED(result)) {
+    instance->haptics.forget(session);
     std::unique_ptr<FrameTiming> timing;  // its final summary, outside the lock
     std::lock_guard lock(mutex);
     forget_session(session);
     sessions.erase(session);
-    {
-      std::lock_guard guard(instance->discovery_mutex);
-      std::erase_if(instance->discoveries, [session](const auto& item) { return item.session == session; });
-    }
     if (hot_session.load(std::memory_order_relaxed) == session) hot_session.store(XR_NULL_HANDLE);
     if (instance->timing_session == session) {
       timing = std::move(instance->timing);
@@ -382,7 +383,10 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_space(XrSpace space) {
   // loader has one active runtime for the process.
   const auto destroy = newest ? newest->destroy_space : nullptr;
   lock.unlock();
-  return destroy ? destroy(space) : XR_ERROR_HANDLE_INVALID;
+  if (!destroy) return XR_ERROR_HANDLE_INVALID;
+  const auto result = destroy(space);
+  if (XR_SUCCEEDED(result)) anchors::destroyed(space);
+  return result;
 }
 
 void collect_spaces(Instance& instance, XrSession session, const XrFrameEndInfo& info) {
@@ -427,10 +431,23 @@ XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo
   return result;
 }
 
-// xrLocateSpaces (1.1 core) and xrLocateSpacesKHR, one xrLocateSpace per space.
+XRAPI_ATTR XrResult XRAPI_CALL locate_space(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation* out) {
+  const auto locate = next_locate.load(std::memory_order_acquire);
+  if (!locate) return XR_ERROR_HANDLE_INVALID;
+  const auto result = locate(space, base, time, out);
+  if (XR_SUCCEEDED(result) && out && (!anchors::locatable(space) || !anchors::locatable(base))) {
+    out->locationFlags = 0;
+    for (auto* item = static_cast<XrBaseOutStructure*>(out->next); item; item = item->next)
+      if (item->type == XR_TYPE_SPACE_VELOCITY) reinterpret_cast<XrSpaceVelocity*>(item)->velocityFlags = 0;
+  }
+  return result;
+}
+
+// xrLocateSpaces (1.1 core) and xrLocateSpacesKHR. Use the native batch
+// when available and honor the LOCATABLE component for local anchors.
 XRAPI_ATTR XrResult XRAPI_CALL locate_spaces(XrSession session, const XrSpacesLocateInfo* info,
                                              XrSpaceLocations* locations) {
-  auto* instance = find_session(session);
+  auto* instance = frame_instance(session);
   if (!instance) return XR_ERROR_HANDLE_INVALID;
   if (!info || !locations || info->type != XR_TYPE_SPACES_LOCATE_INFO || locations->type != XR_TYPE_SPACE_LOCATIONS ||
       info->spaceCount != locations->locationCount || (info->spaceCount && (!info->spaces || !locations->locations)))
@@ -440,11 +457,24 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_spaces(XrSession session, const XrSpacesLo
     if (next->type == XR_TYPE_SPACE_VELOCITIES) velocities = reinterpret_cast<XrSpaceVelocities*>(next);
   if (velocities && (velocities->velocityCount != info->spaceCount || (info->spaceCount && !velocities->velocities)))
     return XR_ERROR_VALIDATION_FAILURE;
+  if (instance->locate_many) {
+    const auto result = instance->locate_many(session, info, locations);
+    // A runtime can expose a dispatch stub for a missing batch operation.
+    if (result != XR_ERROR_FUNCTION_UNSUPPORTED) {
+      if (XR_SUCCEEDED(result))
+        for (std::uint32_t i = 0; i < info->spaceCount; ++i)
+          if (!anchors::locatable(info->spaces[i]) || !anchors::locatable(info->baseSpace)) {
+            locations->locations[i].locationFlags = 0;
+            if (velocities) velocities->velocities[i].velocityFlags = 0;
+          }
+      return result;
+    }
+  }
   VENTURE_QUEST_RECORD_ONCE(std::string("shim: xrLocateSpaces answered with one xrLocateSpace per space"));
   for (std::uint32_t i = 0; i < info->spaceCount; ++i) {
     XrSpaceVelocity velocity{XR_TYPE_SPACE_VELOCITY};
     XrSpaceLocation location{XR_TYPE_SPACE_LOCATION, velocities ? &velocity : nullptr};
-    const auto result = instance->locate_space(info->spaces[i], info->baseSpace, info->time, &location);
+    const auto result = locate_space(info->spaces[i], info->baseSpace, info->time, &location);
     if (XR_FAILED(result)) return result;
     locations->locations[i] = {location.locationFlags, location.pose};
     if (velocities)
@@ -1070,70 +1100,50 @@ XRAPI_ATTR XrResult XRAPI_CALL system_properties(XrInstance handle, XrSystemId s
     const auto name = instance->device->system_name;
     out->vendorId = 0x2833;
     std::snprintf(out->systemName, sizeof(out->systemName), "%.*s", int(name.size()), name.data());
-    if (instance->emulates("XR_META_spatial_entity_discovery")) {
-      for (auto* item = static_cast<XrBaseOutStructure*>(out->next); item; item = item->next)
-        if (item->type == XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META)
-          reinterpret_cast<XrSystemSpaceDiscoveryPropertiesMETA*>(item)->supportsSpaceDiscovery = XR_TRUE;
-    }
-    if (instance->emulates("XR_META_boundary_visibility")) {
-      for (auto* item = static_cast<XrBaseOutStructure*>(out->next); item; item = item->next)
-        if (item->type == XR_TYPE_SYSTEM_BOUNDARY_VISIBILITY_PROPERTIES_META)
-          reinterpret_cast<XrSystemBoundaryVisibilityPropertiesMETA*>(item)->supportsBoundaryVisibility = XR_TRUE;
-    }
-    if (!instance->emulates("XR_META_headset_id")) return result;
     for (auto* item = static_cast<XrBaseOutStructure*>(out->next); item; item = item->next) {
-      if (item->type != XR_TYPE_SYSTEM_HEADSET_ID_PROPERTIES_META) continue;
-      const auto& id = instance->device->headset_id;
-      std::memcpy(reinterpret_cast<XrSystemHeadsetIdPropertiesMETA*>(item)->id.data, id.data(), id.size());
+      if (item->type == XR_TYPE_SYSTEM_SPATIAL_ENTITY_PROPERTIES_FB && instance->spatial.entities)
+        reinterpret_cast<XrSystemSpatialEntityPropertiesFB*>(item)->supportsSpatialEntity = XR_TRUE;
+      if (item->type == XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META &&
+          instance->emulates("XR_META_spatial_entity_discovery"))
+        reinterpret_cast<XrSystemSpaceDiscoveryPropertiesMETA*>(item)->supportsSpaceDiscovery = XR_TRUE;
+      if (item->type == XR_TYPE_SYSTEM_BOUNDARY_VISIBILITY_PROPERTIES_META &&
+          instance->emulates("XR_META_boundary_visibility"))
+        reinterpret_cast<XrSystemBoundaryVisibilityPropertiesMETA*>(item)->supportsBoundaryVisibility = XR_TRUE;
+      if (item->type == XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB && instance->emulates("XR_FB_color_space"))
+        reinterpret_cast<XrSystemColorSpacePropertiesFB*>(item)->colorSpace = XR_COLOR_SPACE_UNMANAGED_FB;
+      if (item->type == XR_TYPE_SYSTEM_HEADSET_ID_PROPERTIES_META && instance->emulates("XR_META_headset_id")) {
+        const auto& id = instance->device->headset_id;
+        std::memcpy(reinterpret_cast<XrSystemHeadsetIdPropertiesMETA*>(item)->id.data, id.data(), id.size());
+      }
     }
   }
   return result;
 }
 
-XRAPI_ATTR XrResult XRAPI_CALL discover_spaces(XrSession session, const XrSpaceDiscoveryInfoMETA* info,
-                                              XrAsyncRequestIdFB* request) {
+XRAPI_ATTR XrResult XRAPI_CALL sample_rate(XrSession session, const XrHapticActionInfo* info,
+                                          XrDevicePcmSampleRateStateFB* rate) {
   auto* instance = find_session(session);
   if (!instance) return XR_ERROR_HANDLE_INVALID;
-  if (!instance->empty_discovery) return XR_ERROR_FUNCTION_UNSUPPORTED;
-  if (!request || !info || info->type != XR_TYPE_SPACE_DISCOVERY_INFO_META || (info->filterCount && !info->filters))
+  if (!instance->emulates("XR_FB_haptic_pcm")) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (!info || info->type != XR_TYPE_HAPTIC_ACTION_INFO || !rate || rate->type != XR_TYPE_DEVICE_PCM_SAMPLE_RATE_STATE_FB)
     return XR_ERROR_VALIDATION_FAILURE;
-  for (std::uint32_t i = 0; i < info->filterCount; ++i) {
-    const auto* filter = info->filters[i];
-    if (!filter) return XR_ERROR_VALIDATION_FAILURE;
-    if (filter->type == XR_TYPE_SPACE_FILTER_UUID_META) {
-      const auto& ids = *reinterpret_cast<const XrSpaceFilterUuidMETA*>(filter);
-      if (!ids.uuidCount || !ids.uuids) return XR_ERROR_VALIDATION_FAILURE;
-    } else if (filter->type != XR_TYPE_SPACE_FILTER_COMPONENT_META) {
-      return XR_ERROR_VALIDATION_FAILURE;
-    }
-  }
-  std::lock_guard lock(instance->discovery_mutex);
-  auto& queue = instance->discoveries;
-  if (queue.size() >= 64) {
-    if (queue.front().events != 2) return XR_ERROR_LIMIT_REACHED;
-    queue.pop_front();
-  }
-  *request = instance->next_discovery++;
-  queue.push_back({session, *request});
-  VENTURE_QUEST_RECORD_ONCE(std::string("shim: space discovery returned an empty store"));
+  if (!info->action) return XR_ERROR_HANDLE_INVALID;
+  // Some engines cache this at startup, before the first session focus event.
+  rate->sampleRate = 250.0f;  // Same fallback rate as the PC bridge.
   return XR_SUCCESS;
 }
 
-XRAPI_ATTR XrResult XRAPI_CALL retrieve_discovery(XrSession session, XrAsyncRequestIdFB request,
-                                                  XrSpaceDiscoveryResultsMETA* results) {
+XRAPI_ATTR XrResult XRAPI_CALL apply_haptics(XrSession session, const XrHapticActionInfo* action,
+                                            const XrHapticBaseHeader* payload) {
   auto* instance = find_session(session);
   if (!instance) return XR_ERROR_HANDLE_INVALID;
-  if (!instance->empty_discovery) return XR_ERROR_FUNCTION_UNSUPPORTED;
-  if (!results || results->type != XR_TYPE_SPACE_DISCOVERY_RESULTS_META ||
-      (results->resultCapacityInput && !results->results)) return XR_ERROR_VALIDATION_FAILURE;
-  std::lock_guard lock(instance->discovery_mutex);
-  for (const auto& item : instance->discoveries) {
-    if (item.session == session && item.id == request) {
-      results->resultCountOutput = 0;
-      return XR_SUCCESS;
-    }
-  }
-  return XR_ERROR_VALIDATION_FAILURE;
+  return instance->haptics.apply(session, action, payload);
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL stop_haptics(XrSession session, const XrHapticActionInfo* action) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  return instance->haptics.stop(session, action);
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL poll_event(XrInstance handle, XrEventDataBuffer* out) {
@@ -1145,23 +1155,13 @@ XRAPI_ATTR XrResult XRAPI_CALL poll_event(XrInstance handle, XrEventDataBuffer* 
 #endif
     return XR_ERROR_VALIDATION_FAILURE;
   }
-  const auto result = instance->poll(handle, out);
-  if (result != XR_EVENT_UNAVAILABLE) return result;
-  std::lock_guard lock(instance->discovery_mutex);
-  for (auto& item : instance->discoveries) {
-    if (item.events == 2) continue;
-    if (item.events++ == 0) {
-      XrEventDataSpaceDiscoveryResultsAvailableMETA ready{
-          XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META, nullptr, item.id};
-      std::memcpy(out, &ready, sizeof(ready));
-    } else {
-      XrEventDataSpaceDiscoveryCompleteMETA done{XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META,
-                                                nullptr, item.id, XR_SUCCESS};
-      std::memcpy(out, &done, sizeof(done));
-    }
-    return XR_SUCCESS;
+  auto result = instance->poll(handle, out);
+  while (result == XR_SUCCESS && anchors::internal_event(handle, *out)) {
+    out->type = XR_TYPE_EVENT_DATA_BUFFER;
+    out->next = nullptr;
+    result = instance->poll(handle, out);
   }
-  return XR_EVENT_UNAVAILABLE;
+  return result == XR_EVENT_UNAVAILABLE ? anchors::poll(handle, out) : result;
 }
 
 PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
@@ -1172,10 +1172,12 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   if (name == "xrGetInstanceProcAddr") return fn(&get_instance_proc_addr);
   if (name == "xrGetInstanceProperties") return fn(&instance_properties);
   if (name == "xrGetSystemProperties") return fn(&system_properties);
-  if (instance.empty_discovery && instance.poll) {
+  if (name == "xrGetDeviceSampleRateFB" && instance.haptics.pcm) return fn(&sample_rate);
+  if (name == "xrApplyHapticFeedback" && instance.haptics.vibrate) return fn(&apply_haptics);
+  if (name == "xrStopHapticFeedback" && instance.haptics.cancel) return fn(&stop_haptics);
+  if (instance.poll && instance.spatial.active()) {
     if (name == "xrPollEvent") return fn(&poll_event);
-    if (name == "xrDiscoverSpacesMETA") return fn(&discover_spaces);
-    if (name == "xrRetrieveSpaceDiscoveryResultsMETA") return fn(&retrieve_discovery);
+    if (auto handler = anchors::function(instance.spatial, name)) return handler;
   }
   if (name == "xrDestroyInstance") return fn(&destroy_instance);
   if (name == "xrCreateSession") return fn(&create_session);
@@ -1200,6 +1202,11 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   if (name == "xrEndFrame") return fn(&end_frame);
   if (name == "xrCreateReferenceSpace") return fn(&create_reference_space);
   if (name == "xrDestroySpace" && instance.destroy_space) return fn(&destroy_space);
+  if (instance.spatial.entities) {
+    if (name == "xrLocateSpace") return fn(&locate_space);
+    if (name == "xrLocateSpaces" && instance.batch_core) return fn(&locate_spaces);
+    if (name == "xrLocateSpacesKHR" && instance.batch_khr) return fn(&locate_spaces);
+  }
   if (instance.lowered) {
     if (name == "xrLocateSpaces") return fn(&locate_spaces);
     if (name == "xrEnumerateReferenceSpaces") return fn(&enumerate_reference_spaces);
@@ -1304,7 +1311,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   // Some Unity clients request the function directly without listing the
   // extension at instance creation. Only answer on hosts without native
   // discovery. Advertise the capability bit only when enabled by the game.
-  state->empty_discovery = !available.contains("XR_META_spatial_entity_discovery");
+  state->spatial.discovery = !available.contains("XR_META_spatial_entity_discovery");
 
   // Extensions the runtime has go down; the ones it lacks and this layer
   // answers stay here. Anything else goes down too, for the runtime to refuse.
@@ -1317,6 +1324,10 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
       (requested_extension("XR_FB_foveation_configuration") && !available.contains("XR_FB_foveation_configuration")))
     available.erase("XR_FB_foveation");
   if (!available.contains("XR_FB_foveation")) available.erase("XR_FB_foveation_configuration");
+#ifndef VENTURE_TEST_XR_FALLBACKS
+  const bool pico = pico_scene::supported([&](const char* name) { return available.contains(name); });
+  bool needs_scene = false;
+#endif
   std::vector<const char*> names;
   for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
     const std::string_view name = info->enabledExtensionNames[i];
@@ -1326,6 +1337,13 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
         !(name == "XR_BD_controller_interaction" && available.contains(name)) && !emulated_extension(name)) {
       records::write("Test build: refused vendor extension " + std::string(name));
       return XR_ERROR_EXTENSION_NOT_PRESENT;
+    }
+#else
+    if (pico && (name != pico_scene::mesh || available.contains(pico_scene::mesh_provider)) &&
+        std::ranges::any_of(pico_scene::extensions, [&](const auto& e) { return name == e.name; })) {
+      needs_scene = true;
+      state->emulated.emplace(name);
+      continue;
     }
 #endif
     if (!available.contains(name) && emulated_extension(name)) state->emulated.emplace(name);
@@ -1346,6 +1364,11 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
       names.push_back(extension);
     return true;
   };
+#ifndef VENTURE_TEST_XR_FALLBACKS
+  if (needs_scene)
+    for (const auto* extension : pico_scene::required) enable(extension);
+  if (state->emulates(pico_scene::mesh)) enable(pico_scene::mesh_provider);
+#endif
   for (const auto& profile : controls::kProfiles) {
     if (controls::is_touch(profile.path)) continue;
     if (profile.extension.empty() || enable(profile.extension.data()))
@@ -1389,6 +1412,12 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
 
   state->handle = *handle;
   const auto next = state->next;
+  state->haptics.pcm = state->emulates("XR_FB_haptic_pcm");
+  state->haptics.envelope = state->emulates("XR_FB_haptic_amplitude_envelope");
+  if (state->haptics.pcm || state->haptics.envelope) {
+    state->haptics.vibrate = resolve<PFN_xrApplyHapticFeedback>(next, *handle, "xrApplyHapticFeedback");
+    state->haptics.cancel = resolve<PFN_xrStopHapticFeedback>(next, *handle, "xrStopHapticFeedback");
+  }
   if (state->emulates("XR_FB_foveation") || state->emulates("XR_FB_swapchain_update_state") ||
       state->emulates("XR_META_recommended_layer_resolution")) {
     state->destroy_chain = resolve<PFN_xrDestroySwapchain>(next, *handle, "xrDestroySwapchain");
@@ -1406,6 +1435,26 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   state->end_frame = resolve<PFN_xrEndFrame>(next, *handle, "xrEndFrame");
   state->locate_space = resolve<PFN_xrLocateSpace>(next, *handle, "xrLocateSpace");
   state->create_reference_space = resolve<PFN_xrCreateReferenceSpace>(next, *handle, "xrCreateReferenceSpace");
+  state->spatial.instance = *handle;
+  state->spatial.create = state->create_reference_space;
+  state->spatial.locate = state->locate_space;
+  state->spatial.destroy = state->destroy_space;
+  state->spatial.entities = state->emulates("XR_FB_spatial_entity");
+  if (state->spatial.entities) {
+    state->batch_core = requested >= XR_MAKE_VERSION(1, 1, 0);
+    state->batch_khr = requested_extension("XR_KHR_locate_spaces");
+    if (state->batch_core && !state->lowered)
+      state->locate_many = resolve<PFN_xrLocateSpaces>(next, *handle, "xrLocateSpaces");
+    if (!state->locate_many && state->batch_khr && !state->emulates("XR_KHR_locate_spaces"))
+      state->locate_many = resolve<PFN_xrLocateSpaces>(next, *handle, "xrLocateSpacesKHR");
+  }
+  state->spatial.query = state->emulates("XR_FB_spatial_entity_query");
+  state->spatial.storage = state->emulates("XR_FB_spatial_entity_storage");
+  state->spatial.next = next;
+  state->spatial.scene = state->emulates("XR_FB_scene");
+  state->spatial.container = state->emulates("XR_FB_spatial_entity_container");
+  state->spatial.capture = state->emulates("XR_FB_scene_capture");
+  state->spatial.mesh = state->emulates(pico_scene::mesh);
   state->enumerate_reference_spaces =
       resolve<PFN_xrEnumerateReferenceSpaces>(next, *handle, "xrEnumerateReferenceSpaces");
   if (state->runtime_refresh) {
@@ -1416,7 +1465,11 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     state->runtime_refresh = state->enumerate_refresh_rates && state->request_refresh_rate;
   }
   if (!state->destroy_instance || !state->create_session || !state->destroy_session || !state->wait_frame ||
-      !state->end_frame ||
+      !state->end_frame || ((state->spatial.entities || state->spatial.reads_scene() ||
+                             state->spatial.mesh) && !state->destroy_space) ||
+      (!state->poll && (state->spatial.entities || state->spatial.query || state->spatial.storage ||
+                        state->spatial.capture || state->spatial.reads_scene() || state->spatial.mesh ||
+                        state->emulates("XR_META_spatial_entity_discovery"))) ||
       !state->locate_space || !state->create_reference_space || !state->enumerate_reference_spaces) {
     if (state->destroy_instance) state->destroy_instance(*handle);
     records::write("instance creation failed: the runtime lacks a core function the layer calls");
@@ -1437,6 +1490,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   }
   std::lock_guard lock(mutex);
   newest = state.get();
+  next_locate.store(newest->locate_space, std::memory_order_release);
   instances[*handle] = std::move(state);
   return XR_SUCCESS;
 }

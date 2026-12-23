@@ -30,43 +30,31 @@ struct Buffer {
   std::size_t played = 0;
   std::int64_t submitted = 0;
   bool native_envelope = false;
+  venture::xr::PulseSource source = venture::xr::PulseSource::vrapi;
 };
-// Quest simple haptics set a level until the next change, zero, or two
-// seconds from the last write. Reissuing the same level every game frame
-// should extend it without repeatedly starting the host motor.
-// https://developers.meta.com/vr/documentation/unity/unity-haptics-apis/
+// VrApi_Input.h specifies at most one simple write per frame and supplies
+// no duration. An isolated write must finish on its own. Only another
+// game write may extend it, including when the host ignores a later stop.
 struct Level {
-  static constexpr std::int64_t timeout = 2'000'000'000;
-  XrSession session{};
-  XrHapticActionInfo action{};
   float amplitude = 0;
-  std::int64_t until = 0, onset = 0, sent_until = 0;
+  std::int64_t onset = 0, until = 0, frame = -1;
   bool released = false;
-
-  void send(std::int64_t now, std::string_view stage) {
-    XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr, until - now,
-                            XR_FREQUENCY_UNSPECIFIED, amplitude};
-    venture::xr::queue_vibration("vrapi_simple", session, action, pulse, stage);
-    sent_until = until;
-  }
-  void refresh(std::int64_t now, std::int64_t& delay) {
-    if (until <= sent_until || now >= until) return;
-    // Renew just before expiry. A stop or changed strength cancels this timer.
-    const auto due = sent_until - venture::xr::host_pulse_spacing;
-    if (now >= due) send(now, "host_pulse");
-    else delay = std::min(delay, due - now);
-  }
 };
 // Ordinary debug reports can distinguish a title asking for full strength
 // from one losing variation in the host. Avoid logging every frame.
 struct InputStats {
   unsigned levels = 0, repeats = 0, overdrive = 0, stops = 0, clips = 0;
   float low = std::numeric_limits<float>::max(), high = 0;
+  unsigned envelopes = 0, lowest_byte = 255, highest_byte = 0;
+  std::uint64_t samples = 0, zeros = 0;
   void report(int hand) const {
     if (!levels && !clips) return;
     log::info("haptics", "VrApi {} input: {} positive levels ({} unchanged, {} above 1), "
               "range {:.4f}..{:.4f}, {} simple stops, {} buffers",
               hand ? "right" : "left", levels, repeats, overdrive, levels ? low : 0, high, stops, clips);
+    if (samples)
+      log::info("haptics", "VrApi {} buffers: {} samples ({} silent), nonzero levels {}..{}/255, {} native envelopes queued",
+                hand ? "right" : "left", samples, zeros, highest_byte ? lowest_byte : 0, highest_byte, envelopes);
   }
 };
 struct Haptics {
@@ -96,94 +84,89 @@ struct Haptics {
     worker.request_stop();
     wake();
   }
-  void run(std::stop_token stop) {
-    std::unique_lock lock(mutex);
-    constexpr auto idle = std::numeric_limits<std::int64_t>::max();
-    bool use_timer = true;
-    while (!stop.stop_requested()) {
-      auto delay = idle;
-      const auto now = monotonic_ns();
-      for (unsigned hand = 0; hand < 2; ++hand) {
-        auto& queue = buffers[hand];
-        auto& level = levels[hand];
-        // A slow wake can cross more than one scheduled start. Only the
-        // latest due clip should reach the motor.
-        while (queue.size() > 1 && queue[1].start <= now) queue.pop_front();
-        if (queue.empty() || queue.front().start > now) level.refresh(now, delay);
-        if (queue.empty())
-          continue;
-        auto &b = queue.front();
-        auto due = b.start + std::int64_t(b.played) * sample_ns;
-        if (now < due) {
-          delay = std::min(delay, due - now);
-          continue;
-        }
-        if (b.samples.empty()) {
-          // A timestamped end marker must stop the motor at its own time.
-          level = {};
-          venture::xr::queue_stop("vrapi_buffer", b.session, b.action, "host_stop");
-          queue.pop_front();
-          delay = 0;
-          continue;
-        }
-        auto late = std::size_t((now - due) / sample_ns);
-        // A single 4 ms tap can expire before the worker wakes up. Apply the
-        // same first-window grace as a longer buffer before testing expiry.
-        if (!b.played && now - due < venture::xr::host_pulse_spacing) late = 0;
-        auto remaining = std::span<const venture::xr::HapticSample>(b.samples).subspan(b.played);
-        if (late >= remaining.size()) {
-          if (!remaining.empty()) {
-            expired_buffers.fetch_add(1, std::memory_order_relaxed);
-            if (av::enabled()) {
-              const auto peak = std::ranges::max_element(remaining, {}, &venture::xr::HapticSample::amplitude);
-              av::emit({{"kind", "haptic_buffer_drop"}, {"api", "vrapi_buffer"}, {"reason", "expired"},
-                  {"hand", hand == 0 ? "/user/hand/left" : "/user/hand/right"},
-                  {"submit_ns", b.submitted}, {"scheduled_start_ns", b.start}, {"worker_ns", now},
-                  {"buffer_samples", b.samples.size()}, {"played_samples", b.played},
-                  {"expired_samples", remaining.size()}, {"amplitude", peak->amplitude}});
-            }
-          }
-          queue.pop_front();
-          delay = 0;
-          continue;
-        }
-        level = {};
-        remaining = remaining.subspan(late);
-        // Meta's envelope extension can play each original 4 ms level, including
-        // brief peaks and gaps that a single core vibration cannot represent.
-        if (b.native_envelope && remaining.size() > 1 &&
-            std::ranges::any_of(remaining, [](const auto& s) { return s.amplitude > 0; })) {
-          std::vector<float> amplitudes;
-          amplitudes.reserve(remaining.size());
-          for (const auto &sample : remaining) amplitudes.push_back(sample.amplitude);
-          venture::xr::queue_native_envelope(b.session, b.action, amplitudes,
-                                             std::int64_t(amplitudes.size()) * sample_ns, "vrapi_buffer");
-          queue.pop_front();
-          delay = 0;
-          continue;
-        }
-        // A host call per sample overwhelms some PC drivers. Keep even the
-        // lightest nonzero VrApi taps when shaping the core fallback.
-        const auto output = venture::xr::next_host_pulse(remaining, venture::xr::PulseSource::vrapi);
-        if (output.duration) {
-          XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr, output.duration,
-                                  XR_FREQUENCY_UNSPECIFIED, output.amplitude};
-          venture::xr::queue_vibration("vrapi_buffer", b.session, b.action, pulse, "host_pulse");
-        } else if (!b.played) {
-          // Leading silence replaces any still-playing pulse from the previous stream.
-          venture::xr::queue_stop("vrapi_buffer", b.session, b.action, "host_stop");
-        }
-        b.played = b.samples.size() - remaining.size();
-        // A submitted pulse already has a finite lifetime on the host. Never
-        // leave an exhausted buffer at the front until that pulse ends: a
-        // replacement may be due much earlier, even during a long silence.
-        if (remaining.empty()) {
-          queue.pop_front();
-          if (!queue.empty()) delay = 0;
-        } else {
-          delay = std::min(delay, std::max<std::int64_t>(0, b.start + std::int64_t(b.played) * sample_ns - now));
+  static constexpr auto idle = std::numeric_limits<std::int64_t>::max();
+  // Under mutex. Queue the next due output without ever calling the host
+  // here. Return how long the producer can wait before checking again.
+  std::int64_t dispatch(unsigned hand, std::int64_t now) {
+    auto& queue = buffers[hand];
+    auto& level = levels[hand];
+    // A slow wake can cross more than one scheduled start. Only the
+    // latest due clip should reach the motor.
+    while (queue.size() > 1 && queue[1].start <= now) queue.pop_front();
+    if (queue.empty()) return idle;
+    auto &b = queue.front();
+    const auto due = b.start + std::int64_t(b.played) * sample_ns;
+    if (now < due) return due - now;
+    if (b.samples.empty()) {
+      // A timestamped end marker must stop the motor at its own time.
+      level = {};
+      venture::xr::queue_stop("vrapi_buffer", b.session, b.action, "host_stop");
+      queue.pop_front();
+      return queue.empty() ? idle : 0;
+    }
+    auto late = std::size_t((now - due) / sample_ns);
+    // A single 4 ms tap can expire before the worker wakes up. Apply the
+    // same first-window grace as a longer buffer before testing expiry.
+    if (!b.played && now - due < venture::xr::host_pulse_spacing) late = 0;
+    auto remaining = std::span<const venture::xr::HapticSample>(b.samples).subspan(b.played);
+    if (late >= remaining.size()) {
+      if (!remaining.empty()) {
+        expired_buffers.fetch_add(1, std::memory_order_relaxed);
+        if (av::enabled()) {
+          const auto peak = std::ranges::max_element(remaining, {}, &venture::xr::HapticSample::amplitude);
+          av::emit({{"kind", "haptic_buffer_drop"}, {"api", "vrapi_buffer"}, {"reason", "expired"},
+              {"hand", hand == 0 ? "/user/hand/left" : "/user/hand/right"},
+              {"submit_ns", b.submitted}, {"scheduled_start_ns", b.start}, {"worker_ns", now},
+              {"buffer_samples", b.samples.size()}, {"played_samples", b.played},
+              {"expired_samples", remaining.size()}, {"amplitude", peak->amplitude}});
         }
       }
+      queue.pop_front();
+      return queue.empty() ? idle : 0;
+    }
+    level = {};
+    remaining = remaining.subspan(late);
+    // Meta's envelope extension can play each original 4 ms level, including
+    // brief peaks and gaps that a single core vibration cannot represent.
+    if (b.native_envelope && remaining.size() > 1 &&
+        std::ranges::any_of(remaining, [](const auto& s) { return s.amplitude > 0; })) {
+      std::vector<float> amplitudes;
+      amplitudes.reserve(remaining.size());
+      for (const auto &sample : remaining) amplitudes.push_back(sample.amplitude);
+      venture::xr::queue_native_envelope(b.session, b.action, amplitudes,
+                                         std::int64_t(amplitudes.size()) * sample_ns, "vrapi_buffer");
+      ++stats[hand].envelopes;
+      queue.pop_front();
+      return queue.empty() ? idle : 0;
+    }
+    // A host call per sample overwhelms some PC drivers. Keep even the
+    // lightest nonzero VrApi taps when shaping the core fallback.
+    const auto output = venture::xr::next_host_pulse(remaining, b.source);
+    if (output.duration) {
+      XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr, output.duration,
+                              XR_FREQUENCY_UNSPECIFIED, output.amplitude};
+      venture::xr::queue_vibration("vrapi_buffer", b.session, b.action, pulse, "host_pulse");
+    } else if (!b.played) {
+      // Leading silence replaces any still-playing pulse from the previous stream.
+      venture::xr::queue_stop("vrapi_buffer", b.session, b.action, "host_stop");
+    }
+    b.played = b.samples.size() - remaining.size();
+    // A submitted pulse already has a finite lifetime on the host. Never
+    // leave an exhausted buffer at the front until that pulse ends: a
+    // replacement may be due much earlier, even during a long silence.
+    if (remaining.empty()) {
+      queue.pop_front();
+      return queue.empty() ? idle : 0;
+    }
+    return std::max<std::int64_t>(0, b.start + std::int64_t(b.played) * sample_ns - now);
+  }
+  void run(std::stop_token stop) {
+    std::unique_lock lock(mutex);
+    bool use_timer = true;
+    while (!stop.stop_requested()) {
+      const auto now = monotonic_ns();
+      const auto left = dispatch(0, now);
+      const auto delay = std::min(left, dispatch(1, now));
       // Use an absolute deadline and Windows' high-resolution timer: the
       // normal Windows scheduler tick can be longer than several samples.
       if (delay == idle) {
@@ -245,7 +228,10 @@ std::int32_t vrapi_SetHapticVibrationSimple(Mobile *mobile, std::uint32_t id, fl
   const auto hand = controller_hand(id);
   auto &h = haptics();
   std::lock_guard queue_lock(h.mutex);
-  h.buffers[hand].clear();
+  if (!h.buffers[hand].empty()) {
+    h.buffers[hand].clear();
+    h.wake();
+  }
   auto &level = h.levels[hand];
   auto &stats = h.stats[hand];
   XrHapticActionInfo ai{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, state().input.haptic, state().input.hands[hand]};
@@ -257,7 +243,6 @@ std::int32_t vrapi_SetHapticVibrationSimple(Mobile *mobile, std::uint32_t id, fl
     venture::xr::release_level("vrapi_simple", session().handle, ai, level.onset);
     level = {};
     level.released = true;
-    h.wake();
     return result(XR_SUCCESS, "StopHaptic");
   }
   ++stats.levels;
@@ -265,21 +250,23 @@ std::int32_t vrapi_SetHapticVibrationSimple(Mobile *mobile, std::uint32_t id, fl
   stats.low = std::min(stats.low, amplitude);
   stats.high = std::max(stats.high, amplitude);
   const auto now = monotonic_ns();
-  if (now < level.until && std::min(level.amplitude, 1.f) == std::min(amplitude, 1.f)) {
+  const auto period = session().display_timing.period.load(std::memory_order_relaxed);
+  const auto duration = std::min(venture::xr::host_pulse_spacing,
+      DisplayTiming::valid_period(period) ? period : DisplayTiming::default_period);
+  const auto strength = std::min(amplitude, 1.f);
+  // Use the game's input frame when available. A slow render can leave one
+  // frame open for longer than the motor pulse, or two frames can arrive
+  // close together. Before the first wait/prediction only time is available.
+  const auto frame = state().token || state().prediction_input_sampled ? state().input_frame_index : -1;
+  if (level.amplitude == strength) {
     ++stats.repeats;
-    const bool renewal_pending = level.until > level.sent_until;
-    level.until = now + Level::timeout;
-    // Only the first repeat needs to arm the timer. Further writes extend
-    // the eventual renewal without changing its wake time.
-    if (renewal_pending) return success;
-  } else {
-    // Only a new onset can form a short tap. A strength change during an
-    // already playing effect must stop normally on release.
-    const auto onset = now >= level.until ? now : 0;
-    level = {session().handle, ai, amplitude, now + Level::timeout, onset};
-    level.send(now, "guest_request");
+    if (frame >= 0 && level.frame >= 0 ? frame == level.frame : level.until - now > duration / 2)
+      return success;
   }
-  h.wake();
+  const auto onset = now >= level.until ? now : 0;
+  level = {strength, onset, now + duration, frame};
+  XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION, nullptr, duration, XR_FREQUENCY_UNSPECIFIED, amplitude};
+  venture::xr::queue_vibration("vrapi_simple", session().handle, ai, pulse);
   return result(XR_SUCCESS, "Haptic");
 }
 std::int32_t vrapi_SetHapticVibrationBuffer(Mobile *mobile, std::uint32_t id,
@@ -333,11 +320,23 @@ std::int32_t vrapi_SetHapticVibrationBuffer(Mobile *mobile, std::uint32_t id,
   b.submitted = now;
   b.native_envelope = buffer->count > 1 &&
       host_xr().enabled_extensions.contains(XR_FB_HAPTIC_AMPLITUDE_ENVELOPE_EXTENSION_NAME);
+  // Keep the 50 Hz fallback for the Index lighthouse driver. Sending every
+  // short gap in a dense clip can stall tracking on those controllers.
+  if (state().input.profile_names[hand] == "/interaction_profiles/valve/index_controller")
+    b.source = venture::xr::PulseSource::vrapi_limited;
   b.samples.reserve(buffer->count);
-  for (std::uint32_t i = 0; i < buffer->count; ++i)
-    b.samples.push_back({float(buffer->samples[i]) / 255, sample_ns});
+  auto &stats = h.stats[hand];
+  for (std::uint32_t i = 0; i < buffer->count; ++i) {
+    const unsigned byte = buffer->samples[i];
+    b.samples.push_back({float(byte) / 255, sample_ns});
+    if (byte) {
+      stats.lowest_byte = std::min(stats.lowest_byte, byte);
+      stats.highest_byte = std::max(stats.highest_byte, byte);
+    } else ++stats.zeros;
+  }
   queue.push_back(std::move(b));
-  if (buffer->count) ++h.stats[hand].clips;
+  stats.samples += buffer->count;
+  if (buffer->count) ++stats.clips;
   if (av::enabled()) {
     float amplitude = 0;
     for (const auto &sample : queue.back().samples) amplitude = std::max(amplitude, sample.amplitude);
@@ -345,6 +344,9 @@ std::int32_t vrapi_SetHapticVibrationBuffer(Mobile *mobile, std::uint32_t id,
         int64_t(buffer->count) * sample_ns, 0, "enqueue_core_sequence", XR_SUCCESS,
         {{"stage", "guest_request"}, {"submit_ns", now}, {"scheduled_start_ns", start}, {"buffer_size", buffer->count}});
   }
+  // Start immediate clips on the same host queue as simple vibrations.
+  // A separate producer wake can cost more than the entire first attack.
+  if (start <= now) h.dispatch(hand, now);
   h.wake();
   return success;
 }

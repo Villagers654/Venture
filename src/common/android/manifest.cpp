@@ -269,11 +269,7 @@ bool uses_android_views(const fs::path &apk, std::string_view package) {
   std::unordered_map<std::string, std::string> parents;
   Archive archive(apk);
   for (const auto &entry : archive.entries()) {
-    // classes.dex, classes2.dex, ... at the root, as ART loads them.
-    const std::string_view member = entry.name;
-    if (!member.starts_with("classes") || !member.ends_with(".dex") ||
-        !std::ranges::all_of(member.substr(7, member.size() - 11), [](char c) { return c >= '0' && c <= '9'; }))
-      continue;
+    if (!dex::is_entry(entry.name)) continue;
     for (auto &[name, parent] : dex::class_parents(archive.read(entry, 512ull << 20))) {
       if (name == "Landroidx/compose/ui/platform/AndroidComposeView;") return true;
       parents.emplace(std::move(name), std::move(parent));

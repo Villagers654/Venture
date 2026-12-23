@@ -56,6 +56,8 @@ After a crash, choose **Report issue**. Otherwise, use **Settings → Upload deb
 
 [Open an issue](https://github.com/Villagers654/Venture/issues/new/choose) with the game, steps to reproduce the problem and the report link. If the upload fails, choose **Show file** and attach the report. You can also ask for help on [Discord](https://discord.gg/Ey9hHszvwa).
 
+**PICO shows “Verification failed: illegal signature” at launch.** [PICO documents this message](https://developer.picoxr.com/document/platform_service/user-entitlement-check/#2bec6e6b) for a build its store check rejects. Venture signs the adapted Android app with a key on your headset. Signing in to Meta again won't change that signature. If the game works in Venture on Windows, you can stream it with [PICO Connect and SteamVR](https://www.picoxr.com/global/software/pico-link?product=PICO+4+Ultra). For standalone play, use the publisher's PICO build if you have access to it. Back up local saves before uninstalling a game.
+
 ### Build (Windows)
 
 ```sh

@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <string>
+#include <optional>
 
 namespace venture::xr {
 // The render model the host runtime gives the controller in each hand (left,
@@ -10,4 +11,6 @@ namespace venture::xr {
 // process. SteamVR's OpenXR runtime is that client; no other runtime loads it,
 // and both stay "" there. VR_Init never runs here: it must not in an OpenXR process.
 std::array<std::string, 2> openvr_controller_render_models();
+// No value when the runtime does not supply legacy controller state.
+std::optional<bool> openvr_right_menu();
 }  // namespace venture::xr

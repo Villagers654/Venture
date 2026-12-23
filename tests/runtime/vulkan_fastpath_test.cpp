@@ -168,6 +168,32 @@ struct Resolver {
 };
 }
 
+TEST_CASE("Vulkan fixed-name device commands respect loader changes and dispatch invalidation") {
+  using namespace venture;
+  test::VulkanDevice guest, other;
+  const auto resolve = [](VkDevice device) {
+    return vulkan::FixedDeviceProcedure::get<"vkCmdPipelineBarrier">(device);
+  };
+  const auto native = resolve(guest.device);
+  REQUIRE(native);
+  {
+    Resolver resolver;
+    const auto intercepted = reinterpret_cast<PFN_vkVoidFunction>(Resolver::pipeline_barrier);
+    CHECK(resolve(guest.device) == intercepted);
+    REQUIRE(resolver.barrier);
+    resolver.barrier = nullptr;
+    CHECK(resolve(guest.device) == intercepted);
+    CHECK_FALSE(resolver.barrier);
+    CHECK(resolve(other.device) == intercepted);
+    CHECK(resolver.barrier);
+    resolver.barrier = nullptr;
+    vulkan::invalidate_layer_procedures();
+    CHECK(resolve(guest.device) == intercepted);
+    CHECK(resolver.barrier);
+  }
+  CHECK(resolve(guest.device) == native);
+}
+
 TEST_CASE("Vulkan fast forwarding admits warm scalar commands and declines interrupted or stale calls") {
   using namespace venture;
   Resolver resolver;

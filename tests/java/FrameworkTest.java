@@ -2973,6 +2973,67 @@ public final class FrameworkTest {
     thread.quitSafely();
   }
 
+  private static void longSparseArray() {
+    var values = new android.util.LongSparseArray<Object>(0);
+    Object a = new String("value"), b = new String("value");
+    long key = (1L << 40) + 5;
+    values.append(Long.MAX_VALUE, b);
+    values.append(Long.MIN_VALUE, a);
+    values.put(5L, b);
+    values.append(key, a);
+    values.put(key, null);
+    check(values.size() == 4 && values.keyAt(0) == Long.MIN_VALUE && values.keyAt(3) == Long.MAX_VALUE
+        && values.get(5L) == b && values.get(key, a) == null && values.get(key + 1, a) == a,
+        "LongSparseArray keeps full-width keys and distinguishes missing and null");
+    check(values.indexOfValue(b) == 1 && values.indexOfValue(new String("value")) == -1
+        && values.indexOfKey(key - 1) == ~2, "LongSparseArray uses identity lookup and sorted insertion points");
+    values.removeAt(1);
+    var copy = values.clone();
+    values.removeAt(2);
+    check(values.size() == 2 && values.valueAt(1) == b && copy.size() == 3 && copy.keyAt(1) == key,
+        "LongSparseArray clone owns pending deletions and shares values");
+    copy.setValueAt(1, b);
+    copy.remove(Long.MAX_VALUE);
+    copy.delete(Long.MIN_VALUE);
+    check(copy.size() == 1 && copy.get(key) == b && values.size() == 2, "LongSparseArray indexed writes and key removal");
+    copy.clear();
+    copy.put(-1, copy);
+    check(copy.toString().equals("{-1=(this Map)}"), "LongSparseArray formats self references");
+  }
+
+  private static void parcelSparseArrays() {
+    var objects = new android.util.SparseArray<Object>();
+    var flags = new android.util.SparseBooleanArray();
+    byte[] bytes = {1, 2};
+    var state = new android.os.Bundle();
+    state.putInt("count", 3);
+    objects.put(7, null); objects.put(-9, bytes); objects.put(3, state);
+    flags.put(7, false); flags.put(-9, true);
+    Parcel p = Parcel.obtain();
+    p.writeSparseArray(objects);
+    p.writeSparseBooleanArray(flags);
+    p.writeSparseArray(null);
+    p.writeSparseBooleanArray(null);
+    p.writeInt(42);
+    bytes[0] = 9;
+    objects.clear(); flags.clear(); state.clear();
+    for (int i = 0; i < 2; ++i) {
+      p.setDataPosition(0);
+      var items = p.readSparseArray(null);
+      var enabled = p.readSparseBooleanArray();
+      check(items.size() == 3 && items.keyAt(0) == -9 && items.get(7, "missing") == null
+          && ((byte[]) items.get(-9))[0] == 1 && ((android.os.Bundle) items.get(3)).getInt("count") == 3,
+          "Parcel preserves sparse keys, nulls and independent snapshots");
+      check(enabled.size() == 2 && enabled.keyAt(0) == -9 && enabled.get(-9) && !enabled.get(7, true)
+          && p.readSparseArray(null) == null && p.readSparseBooleanArray() == null && p.readInt() == 42
+          && p.dataAvail() == 0, "Parcel reads sparse booleans and null maps without disturbing following slots");
+      ((byte[]) items.get(-9))[0] = 4;
+      ((android.os.Bundle) items.get(3)).clear();
+      items.clear(); enabled.clear();
+    }
+    p.recycle();
+  }
+
   private static void parcelArrays() {
     Parcel parcel = Parcel.obtain();
     parcel.writeBoolean(true);
@@ -3940,6 +4001,8 @@ public final class FrameworkTest {
     b.putInt("count", 8);
     check(copy.getInt("count") == 4, "Bundle map copied");
     parcelArrays();
+    parcelSparseArrays();
+    longSparseArray();
     Parcel p = Parcel.obtain();
     p.writeBundle(copy);
     p.writeLong(0x1122334455667788L);

@@ -3,6 +3,7 @@
 #include "common/android/archive.h"
 #include "common/android/dex.h"
 #include "common/android/elf.h"
+#include "common/android/pico_scene.h"
 #include "common/json.h"
 #include "common/log.h"
 
@@ -19,11 +20,6 @@ constexpr std::uint64_t kDexLimit = 512ull << 20;
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error(what); }
 
-bool is_dex(std::string_view name) {
-  if (!name.starts_with("classes") || !name.ends_with(".dex")) return false;
-  const auto middle = name.substr(7, name.size() - 11);
-  return std::ranges::all_of(middle, [](char c) { return c >= '0' && c <= '9'; });
-}
 }  // namespace
 
 std::string next_dex_name(std::span<const std::string> entries) {
@@ -107,8 +103,17 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
   if (plan.supplies_xr_loader()) edit.files[lib + "libventure_gles.so"] = file(ours + "libventure_gles.so");
   if (plan.quest_layer) {
     edit.files[lib + "libventure_quest_layer.so"] = file(quest_layer);
-    edit.bytes["assets/openxr/1/api_layers/implicit.d/venture_quest_layer.json"] =
-        bytes("assets/quest_layer/venture_quest_layer.json");
+    auto manifest = bytes("assets/quest_layer/venture_quest_layer.json");
+    if (plan.pico_scene) {
+      auto json = parse_json(std::string_view(reinterpret_cast<const char*>(manifest.data()), manifest.size()));
+      auto& list = json.at("api_layer").at("instance_extensions");
+      for (const auto& extension : pico_scene::extensions)
+        if (std::ranges::find(plan.layer_extensions, extension.name) != plan.layer_extensions.end())
+          list.push_back({{"name", extension.name}, {"extension_version", std::to_string(extension.version)}});
+      const auto encoded = json.dump();
+      manifest.assign(encoded.begin(), encoded.end());
+    }
+    edit.bytes["assets/openxr/1/api_layers/implicit.d/venture_quest_layer.json"] = std::move(manifest);
   }
   // The implicit layers installed apps offer: each manifest as its provider
   // ships it, and the library it names from the provider's slice for this ABI.
@@ -173,7 +178,7 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
   std::set<std::string> defined;
   for (const auto& entry : source.entries()) {
     names.push_back(entry.name);
-    if (is_dex(entry.name))
+    if (dex::is_entry(entry.name))
       for (auto& c : dex::classes(source.read(entry, kDexLimit))) defined.insert(std::move(c));
   }
   auto add_dex = [&](std::vector<std::uint8_t> data) {

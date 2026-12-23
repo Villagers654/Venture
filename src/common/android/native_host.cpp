@@ -3,6 +3,7 @@
 #include "common/android/archive.h"
 #include "common/android/axml.h"
 #include "common/android/elf.h"
+#include "common/android/pico_scene.h"
 #include "common/quest_xr_surface.h"
 
 #include <algorithm>
@@ -14,6 +15,11 @@
 namespace venture::android::native_host {
 namespace {
 constexpr std::string_view kArm64 = "arm64-v8a", kArm32 = "armeabi-v7a";
+
+// Keep the plan in sync with what the Android loader will find in the APK.
+constexpr std::pair<std::string_view, std::uint32_t> kLayerExtensions[] = {
+#include "quest_layer/extensions.inc"
+};
 
 // Game libraries by the file names Meta's SDKs ship them under. A copy under
 // another name (an SDK's renamed platform loader) is recognised by its exports
@@ -193,6 +199,7 @@ std::vector<std::string_view> xr_permission_names() {
   for (const auto& entry : kXrPermissions)
     for (const auto name : entry.android)
       if (!name.empty() && std::ranges::find(out, name) == out.end()) out.push_back(name);
+  out.push_back(pico_scene::permission);
   return out;
 }
 
@@ -287,14 +294,30 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
         !host.xr_extensions.contains("XR_KHR_vulkan_enable") &&
         !host.xr_extensions.contains("XR_KHR_vulkan_enable2"))
       out.blockers.push_back("The headset's OpenXR runtime offers neither OpenGL ES nor Vulkan rendering.");
-    // The Android loader interface belongs to the device; Venture answers the
-    // Quest extensions its runtime lacks, as the PC runtime does.
-    const bool a64 = out.execution == Execution::native && out.abi == kArm64;
-    for (const auto& extension : quest_xr::kExtensions) {
-      if (extension.kind != quest_xr::Kind::emulated) continue;
-      if (extension.isa == quest_xr::Isa::a64 && !a64) continue;
-      if (!host.xr_extensions.contains(std::string(extension.name)))
-        out.layer_extensions.emplace_back(extension.name);
+    // Only the layer can supply extensions on a native host. The PC bridge
+    // implements additional features that are absent from the APK.
+    for (const auto& [name, version] : kLayerExtensions) {
+      // Both native ABIs run the layer directly. Only an A32 game
+      // translated to A64 needs the PC bridge's structure adapters.
+      if (out.execution == Execution::translated_a32) {
+        const auto* extension = quest_xr::find(name);
+        if (!extension || extension->isa == quest_xr::Isa::a64) continue;
+      }
+      if (!host.xr_extensions.contains(std::string(name))) out.layer_extensions.emplace_back(name);
+    }
+    // A local anchor alone doesn't require access to the user's room.
+    // Ask only where the app declared scene access, the headset defines
+    // the permission, and the game will run with our layer on that host.
+    const bool declared = contains(apk.permissions, pico_scene::permission);
+    if (out.execution == Execution::native && out.supplies_xr_loader() &&
+        (declared || contains(apk.permissions, "com.oculus.permission.USE_SCENE")) &&
+        contains(host.xr_permissions, pico_scene::permission) &&
+        pico_scene::supported([&](const char* name) { return host.xr_extensions.contains(name); })) {
+      out.pico_scene = true;
+      if (!declared) out.xr_permissions.emplace_back(pico_scene::permission);
+      for (const auto& extension : pico_scene::extensions)
+        if (extension.name != pico_scene::mesh || host.xr_extensions.contains(pico_scene::mesh_provider))
+          out.layer_extensions.emplace_back(extension.name);
     }
     out.lower_api_version = host.xr_api_major == 1 && host.xr_api_minor == 0;
     out.quest_layer = !out.layer_extensions.empty() || out.lower_api_version;
@@ -319,6 +342,7 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
 namespace {
 constexpr std::uint32_t kNameId = 0x01010003, kValueId = 0x01010024, kTargetActivityId = 0x01010202,
                         kExportedId = 0x01010010, kAuthoritiesId = 0x01010018, kInitOrderId = 0x0101001a,
+                        kProcessId = 0x01010011, kEnabledId = 0x0101000e, kHasCodeId = 0x0101000c,
                         kRequiredId = 0x0101028e;
 
 std::string attribute_text(const axml::Node& node, std::uint32_t id, std::string_view name) {
@@ -339,6 +363,71 @@ bool is_main_filter(const axml::Node& filter) {
       return true;
   return false;
 }
+
+// A panel and an immersive activity may both have MAIN filters. An alias
+// can be the only public entry to a private VR activity. Its target, not
+// the alias, specifies which process Android starts.
+struct Launch {
+  axml::Node* activity = nullptr;
+  axml::Node* filter = nullptr;
+  axml::Node* alias = nullptr;
+};
+
+Launch game_launch(axml::Node& application, const std::string& package) {
+  Launch best;
+  int rank = 0;
+  for (auto& component : application.children) {
+    const bool alias = component.name == "activity-alias";
+    if (component.text || (!alias && component.name != "activity")) continue;
+    const auto off = [&](std::uint32_t id, std::string_view name) {
+      const auto* a = component.attribute(id, name);
+      return a && a->type == axml::kBoolean && !a->data;
+    };
+    if (off(kEnabledId, "enabled") || off(kExportedId, "exported")) continue;
+    for (auto& filter : component.children) {
+      if (!is_main_filter(filter)) continue;
+      int priority = 1;
+      for (const auto& c : filter.children) {
+        if (c.text || c.name != "category") continue;
+        const auto name = attribute_text(c, kNameId, "name");
+        if (name == "com.oculus.intent.category.VR" || name == "com.picovr.intent.category.VR" ||
+            name == "org.khronos.openxr.intent.category.IMMERSIVE_HMD") {
+          priority = 3;
+          break;
+        }
+        if (name == "android.intent.category.LAUNCHER") priority = 2;
+      }
+      // Among equally suitable entries prefer a real activity.
+      const auto score = 2 * priority + !alias;
+      if (score <= rank) continue;
+      auto* activity = &component;
+      if (alias) {
+        const auto target = class_name(attribute_text(component, kTargetActivityId, "targetActivity"), package);
+        const auto it = std::ranges::find_if(application.children, [&](const axml::Node& child) {
+          return !child.text && child.name == "activity" &&
+                 class_name(attribute_text(child, kNameId, "name"), package) == target;
+        });
+        if (it == application.children.end()) continue;
+        activity = &*it;
+      }
+      rank = score;
+      best = {activity, &filter, alias ? &component : nullptr};
+      // Some shells only see real activities. Give an already public
+      // target its own filter, but never expose a private target or add
+      // its first filter without android:exported (invalid on target 31+).
+      if (alias) {
+        const auto* exported = activity->attribute(kExportedId, "exported");
+        if (exported ? exported->type == axml::kBoolean && exported->data
+                     : std::ranges::any_of(activity->children, [](const axml::Node& child) {
+                         return !child.text && child.name == "intent-filter";
+                       }))
+          best.filter = nullptr;
+      }
+    }
+  }
+  return best;
+}
+
 axml::Node named(std::string tag, std::string name) {
   axml::Node node{.name = std::move(tag)};
   node.set(kNameId, "name", std::move(name));
@@ -384,46 +473,11 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
     }
   if (!application) throw std::runtime_error("The APK manifest has no application.");
 
+  auto [activity, filter, alias] = game_launch(*application, package);
+  const auto process = activity ? attribute_text(*activity, kProcessId, "process") : std::string();
   if (!plan.add_categories.empty()) {
-    axml::Node* activity = nullptr;
-    axml::Node* filter = nullptr;
-    // A companion panel or a settings activity can have a MAIN filter
-    // before the game's immersive entry point, even on the same activity.
-    // Attach the host categories to that VR filter if the APK declares it.
-    bool immersive = false;
-    for (auto& child : application->children) {
-      if (child.text || child.name != "activity") continue;
-      for (auto& f : child.children) {
-        if (!is_main_filter(f)) continue;
-        immersive = std::ranges::any_of(f.children, [](const axml::Node& c) {
-          if (c.text || c.name != "category") return false;
-          const auto name = attribute_text(c, kNameId, "name");
-          return name == "com.oculus.intent.category.VR" || name == "com.picovr.intent.category.VR" ||
-                 name == "org.khronos.openxr.intent.category.IMMERSIVE_HMD";
-        });
-        if (!filter || immersive) {
-          activity = &child;
-          filter = &f;
-        }
-        if (immersive) break;
-      }
-      if (immersive) break;
-    }
-    if (!activity) {
-      // Only an alias launches: the activity it names gets a MAIN filter.
-      std::string target;
-      for (auto& child : application->children)
-        if (!child.text && child.name == "activity-alias" && std::ranges::any_of(child.children, is_main_filter)) {
-          target = class_name(attribute_text(child, kTargetActivityId, "targetActivity"), package);
-          break;
-        }
-      for (auto& child : application->children)
-        if (!target.empty() && !child.text && child.name == "activity" &&
-            class_name(attribute_text(child, kNameId, "name"), package) == target) {
-          activity = &child;
-          break;
-        }
-      if (!activity) throw std::runtime_error("The APK manifest has no activity to launch.");
+    if (!activity) throw std::runtime_error("The APK manifest has no activity to launch.");
+    if (!filter) {
       auto& added = activity->children.emplace_back(axml::Node{.name = "intent-filter"});
       added.children.push_back(named("action", "android.intent.action.MAIN"));
       filter = &added;
@@ -436,11 +490,31 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
     }
   }
 
+  // NativeActivity reads ActivityInfo for the component in the intent.
+  // An alias has its own meta-data bundle. Without the target's native
+  // entry point Android falls back to libmain.so / ANativeActivity_onCreate.
+  if (alias) {
+    for (const auto& entry : activity->children) {
+      if (entry.text || entry.name != "meta-data") continue;
+      const auto key = attribute_text(entry, kNameId, "name");
+      if (key != "android.app.lib_name" && key != "android.app.func_name") continue;
+      if (std::ranges::none_of(alias->children, [&](const axml::Node& c) {
+            return !c.text && c.name == "meta-data" && attribute_text(c, kNameId, "name") == key;
+          }))
+        alias->children.push_back(entry);
+    }
+  }
+
   // The Khronos Android loader Venture supplies (as libopenxr_loader.so or
   // inside libvrapi.so) finds the runtime through the runtime broker's content
   // provider, which Android 11 hides unless the game declares it.
   const bool khronos_loader = plan.supplies_xr_loader();
   if (plan.platform_broker || khronos_loader) {
+    // A native-only game can tell Android to skip classes.dex. The new
+    // startup provider must be loadable before Android creates the activity.
+    if (application->attribute(kHasCodeId, "hasCode"))
+      application->set_value(kHasCodeId, "hasCode", axml::kBoolean, 0xffffffffu);
+
     auto has = [](const axml::Node& parent, std::string_view tag, std::string_view name) {
       return std::ranges::any_of(parent.children, [&](const axml::Node& c) {
         return !c.text && c.name == tag && attribute_text(c, kNameId, "name") == name;
@@ -510,13 +584,19 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
     }) - root.children.begin();
     root.children.insert(root.children.begin() + index, before.begin(), before.end());
     application = &root.children[std::size_t(index) + before.size()];
-    const auto startup = !plan.platform_broker ? kSettingsProvider
-                         : khronos_loader      ? kPlatformXrProvider
-                                               : kPlatformProvider;
+    auto startup = kPlatformProvider;
+    if (std::ranges::any_of(plan.replace, [](const auto& r) { return r.with == Supply::openxr_loader; }))
+      startup = plan.platform_broker ? kPlatformOpenXrProvider : kOpenXrProvider;
+    else if (khronos_loader)
+      startup = plan.platform_broker ? kPlatformXrProvider : kSettingsProvider;
     if (!has(*application, "provider", startup)) {
       auto provider = named("provider", std::string(startup));
       provider.set(kAuthoritiesId, "authorities", package + ".venture_platform");
       provider.set_value(kExportedId, "exported", axml::kBoolean, 0);
+      // Each process has its own Java VM and native libraries. Attaching
+      // the broker or XR settings in the panel process cannot initialize
+      // an engine running in a separate process.
+      if (!process.empty()) provider.set(kProcessId, "process", process);
       // Started before the game's own providers, so its first Platform call finds the library ready.
       provider.set_value(kInitOrderId, "initOrder", axml::kIntDec, 1000);
       application->children.push_back(std::move(provider));

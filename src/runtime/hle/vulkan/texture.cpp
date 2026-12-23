@@ -73,20 +73,27 @@ namespace bc7 {
 #include "texture_bc7.inc"
 }
 template <class F>
+F required_device_proc(PFN_vkVoidFunction function, const char* name) {
+  if (!function) throw std::runtime_error(std::string("missing Vulkan device command ") + name);
+  return reinterpret_cast<F>(function);
+}
+template <class F>
 F vk(VkDevice device, const char* name) {
-  auto f = reinterpret_cast<F>(raw_device_proc(device, name));
-  if (!f) throw std::runtime_error(std::string("missing Vulkan device command ") + name);
-  return f;
+  return required_device_proc<F>(raw_device_proc(device, name), name);
+}
+template <class F, ProcedureName Name>
+F vk(VkDevice device) {
+  return required_device_proc<F>(FixedDeviceProcedure::get<Name>(device), Name.value);
 }
 template <class F, ProcedureName Name>
 F next_cmd(VkCommandBuffer cmd) {
   if (auto f = cached_layer_proc<Layer::texture, Name>()) return reinterpret_cast<F>(f);
-  return vk<F>(command_device(cmd), Name.value);
+  return vk<F, Name>(command_device(cmd));
 }
 template <class F, ProcedureName Name>
 F next_dev(VkDevice device) {
   if (auto f = cached_layer_proc<Layer::texture, Name>()) return reinterpret_cast<F>(f);
-  return vk<F>(device, Name.value);
+  return vk<F, Name>(device);
 }
 template <class F>
 F phys(VkPhysicalDevice physical, const char* name) {
@@ -775,7 +782,7 @@ VkResult restore_device_source(const Image& img, const VkImageCreateInfo& sharin
   VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-  vk<PFN_vkCmdPipelineBarrier>(d, "vkCmdPipelineBarrier")(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+  vk<PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier">(d)(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
   if (auto r = vk<PFN_vkEndCommandBuffer>(d, "vkEndCommandBuffer")(cmd); r != VK_SUCCESS) return r;
   VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -1043,7 +1050,7 @@ void memory_barrier(VkDevice device, VkCommandBuffer cmd, VkPipelineStageFlags s
   VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   barrier.srcAccessMask = src_access;
   barrier.dstAccessMask = dst_access;
-  vk<PFN_vkCmdPipelineBarrier>(device, "vkCmdPipelineBarrier")(cmd, src_stage, dst_stage, 0, 1, &barrier, 0,
+  vk<PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier">(device)(cmd, src_stage, dst_stage, 0, 1, &barrier, 0,
                                                                nullptr, 0, nullptr);
 }
 // Extent of one depth slice of a mip; 3D mips hold mip_depth() such slices.
@@ -2680,7 +2687,7 @@ void VKAPI_CALL barrier(VkCommandBuffer cmd, VkPipelineStageFlags source, VkPipe
                         std::uint32_t image_count, const VkImageMemoryBarrier* image_barriers) {
   note_layouts(cmd, image_count, image_barriers);
   auto submit = [&] {
-    vk<PFN_vkCmdPipelineBarrier>(command_device(cmd), "vkCmdPipelineBarrier")(
+    vk<PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier">(command_device(cmd))(
         cmd, source, dest, flags, memory_count, memory, buffer_count, buffers, image_count, image_barriers);
   };
   if (forward_image_barriers(image_count, image_barriers)) return submit();
@@ -2716,14 +2723,14 @@ void VKAPI_CALL wait_events(VkCommandBuffer cmd, std::uint32_t event_count, cons
     image_barriers = images->data();
     image_count = static_cast<std::uint32_t>(images->size());
   }
-  vk<PFN_vkCmdWaitEvents>(command_device(cmd), "vkCmdWaitEvents")(cmd, event_count, events, source, dest,
+  vk<PFN_vkCmdWaitEvents, "vkCmdWaitEvents">(command_device(cmd))(cmd, event_count, events, source, dest,
                                                                   memory_count, memory, buffer_count, buffers,
                                                                   image_count, image_barriers);
 }
 void VKAPI_CALL barrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
   note_layouts(cmd, info);
   auto submit = [&](const VkDependencyInfo* dependency) {
-    vk<PFN_vkCmdPipelineBarrier2>(command_device(cmd), "vkCmdPipelineBarrier2")(cmd, dependency);
+    vk<PFN_vkCmdPipelineBarrier2, "vkCmdPipelineBarrier2">(command_device(cmd))(cmd, dependency);
   };
   if (forward_image_barriers(info->imageMemoryBarrierCount, info->pImageMemoryBarriers)) return submit(info);
   std::vector<VkBufferMemoryBarrier2> buffers;
@@ -2764,7 +2771,7 @@ void VKAPI_CALL barrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
 void VKAPI_CALL set_event2(VkCommandBuffer cmd, VkEvent event, const VkDependencyInfo* info) {
   std::vector<VkImageMemoryBarrier2> images;
   auto copy = with_companions(*info, images);
-  vk<PFN_vkCmdSetEvent2>(command_device(cmd), "vkCmdSetEvent2")(cmd, event, &copy);
+  vk<PFN_vkCmdSetEvent2, "vkCmdSetEvent2">(command_device(cmd))(cmd, event, &copy);
 }
 void VKAPI_CALL wait_events2(VkCommandBuffer cmd, std::uint32_t count, const VkEvent* events,
                              const VkDependencyInfo* infos) {
@@ -2785,7 +2792,7 @@ void VKAPI_CALL wait_events2(VkCommandBuffer cmd, std::uint32_t count, const VkE
     copies[i].pImageMemoryBarriers = storage.data();
   }
   if (!copies.empty()) infos = copies.data();
-  vk<PFN_vkCmdWaitEvents2>(command_device(cmd), "vkCmdWaitEvents2")(cmd, count, events, infos);
+  vk<PFN_vkCmdWaitEvents2, "vkCmdWaitEvents2">(command_device(cmd))(cmd, count, events, infos);
 }
 void VKAPI_CALL execute_commands(VkCommandBuffer cmd, std::uint32_t count, const VkCommandBuffer* secondary) {
   vk<PFN_vkCmdExecuteCommands>(command_device(cmd), "vkCmdExecuteCommands")(cmd, count, secondary);
@@ -3268,7 +3275,7 @@ void VKAPI_CALL update_template(VkDevice d, VkDescriptorSet set, VkDescriptorUpd
   std::vector<std::byte> payload;
   if (companions || sampled) payload = template_payload(d, t, data, sampled, companions);
   // Host callbacks may create or destroy templates. Never call them under texture_lock.
-  vk<PFN_vkUpdateDescriptorSetWithTemplate>(d, "vkUpdateDescriptorSetWithTemplate")(
+  vk<PFN_vkUpdateDescriptorSetWithTemplate, "vkUpdateDescriptorSetWithTemplate">(d)(
       d, set, t, payload.empty() ? data : payload.data());
 }
 // Both query versions already have the native feature bits. Use that answer
@@ -3566,7 +3573,7 @@ VkResult materialize_companion_impl(const std::shared_ptr<Image>& img, std::size
   barrier.image = companion.image;
   barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, img->info.mipLevels, 0, img->info.arrayLayers};
   barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  vk<PFN_vkCmdPipelineBarrier>(d, "vkCmdPipelineBarrier")(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+  vk<PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier">(d)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
   if (auto r = write_activation(companion.activation, 1); r != VK_SUCCESS) return r;
   for (const auto& [mip, layer, z] : img->uploaded) {

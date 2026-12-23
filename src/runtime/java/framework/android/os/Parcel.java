@@ -1,5 +1,7 @@
 package android.os;
 
+import android.util.SparseArray;
+import android.util.SparseBooleanArray;
 import java.util.ArrayList;
 
 /** In-process parcel. Deliberately not a Binder wire-format implementation. */
@@ -146,6 +148,43 @@ public final class Parcel {
   public String[] createStringArray() {
     String[] v = (String[]) get();
     return v == null ? null : v.clone();
+  }
+  // Sparse values follow the same in-process rules as the individual writes.
+  // Array and Bundle slots own snapshots. Other parcelables remain live references.
+  @SuppressWarnings("unchecked")
+  private static <T> SparseArray<T> copySparseArray(SparseArray<T> source) {
+    if (source == null) return null;
+    int n = source.size();
+    var copy = new SparseArray<T>(n);
+    for (int i = 0; i < n; ++i) {
+      Object value = source.valueAt(i);
+      if (value != null && value.getClass().isArray()) {
+        int length = java.lang.reflect.Array.getLength(value);
+        Object array = java.lang.reflect.Array.newInstance(value.getClass().getComponentType(), length);
+        System.arraycopy(value, 0, array, 0, length);
+        value = array;
+      } else if (value != null && value.getClass() == Bundle.class) {
+        value = new Bundle((Bundle) value);
+      }
+      copy.append(source.keyAt(i), (T) value);
+    }
+    return copy;
+  }
+  public <T> void writeSparseArray(SparseArray<T> value) { put(copySparseArray(value)); }
+  @SuppressWarnings("unchecked")
+  public <T> SparseArray<T> readSparseArray(ClassLoader loader) {
+    return copySparseArray((SparseArray<T>) get());
+  }
+  public void writeSparseBooleanArray(SparseBooleanArray value) {
+    if (value == null) { put(null); return; }
+    int n = value.size();
+    var copy = new SparseBooleanArray(n);
+    for (int i = 0; i < n; ++i) copy.append(value.keyAt(i), value.valueAt(i));
+    put(copy);
+  }
+  public SparseBooleanArray readSparseBooleanArray() {
+    var value = (SparseBooleanArray) get();
+    return value == null ? null : value.clone();
   }
   public void writeBundle(Bundle v) {
     put(v == null ? null : new Bundle(v));

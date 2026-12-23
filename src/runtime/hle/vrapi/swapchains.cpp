@@ -178,11 +178,11 @@ XrResult ensure_host_chain(Ring &ring, std::size_t chain) {
   XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
   ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
   // The desktop blit reads the resolved host image, including for MSAA guest rings.
-  if (!(chain & 2) && venture::xr::mirror_mode() != venture::xr::MirrorMode::off)
+  if (!(chain & Ring::sampled) && venture::xr::mirror_mode() != venture::xr::MirrorMode::off)
     ci.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
-  if (chain & 2) ci.usageFlags |= XR_SWAPCHAIN_USAGE_SAMPLED_BIT;  // drawn layers sample it
+  if (chain & Ring::sampled) ci.usageFlags |= XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
   // Drawn layers sample the whole ring; displayed chains take its presentation size.
-  const bool sized = !(chain & 2) && ring.present.width && ring.present.height;
+  const bool sized = !(chain & Ring::sampled) && ring.present.width && ring.present.height;
   ci.width = sized ? ring.present.width : ring.desc.width;
   ci.height = sized ? ring.present.height : ring.desc.height;
   ci.sampleCount = 1;
@@ -192,20 +192,23 @@ XrResult ensure_host_chain(Ring &ring, std::size_t chain) {
   // use a single-level presentation image instead of depending on host support
   // for mipmapped swapchains (some hosts accept the count but allocate one).
   ci.mipCount = 1;
-  // VrApi has no format negotiation; an unavailable ring format gets a converting copy.
-  ci.format = ring.desc.vk_format;
+  // Inhibit sRGB writes means the guest already encoded the color. Give
+  // those bytes an sRGB host interpretation so the compositor decodes them
+  // before its final display conversion. Leave the guest texture untouched.
+  h.encoded_srgb = (chain & Ring::encoded) != 0;
+  ci.format = h.encoded_srgb ? ring.desc.srgb_format() : ring.desc.vk_format;
   auto r = venture::xr::create_host_swapchain(session().handle, ci, &h.handle);
   if (XR_FAILED(r))
     return r;
   h.sampler_current = false;
   h.format = static_cast<VkFormat>(ci.format);
-  if (!(chain & 2)) {
+  if (!(chain & Ring::sampled)) {
     // Keep the application's and the compositor's transfer functions visible
     // in reports without logging once per frame or per swapchain slot.
-    static std::set<std::pair<VkFormat, VkFormat>> reported;
-    if (reported.emplace(ring.desc.vk_format, h.format).second)
-      log::info("vrapi", "Presentation formats: guest VkFormat={} host VkFormat={} samples={} mirror={}",
-                int(ring.desc.vk_format), int(h.format), ring.desc.samples,
+    static std::set<std::tuple<VkFormat, VkFormat, bool>> reported;
+    if (reported.emplace(ring.desc.vk_format, h.format, h.encoded_srgb).second)
+      log::info("vrapi", "Presentation formats: guest VkFormat={} host VkFormat={} encoded_srgb={} samples={} mirror={}",
+                int(ring.desc.vk_format), int(h.format), h.encoded_srgb, ring.desc.samples,
                 venture::xr::mirror_mode() != venture::xr::MirrorMode::off);
   }
   h.width = ci.width;
@@ -257,13 +260,14 @@ struct Submission {
     return result;
   }
   ~Submission() { if (batched || !releases.empty()) finish(); }
-  std::map<std::tuple<TextureSwapChain *, int, bool>, XrSwapchain> copied;
-  std::map<std::pair<TextureSwapChain *, int>, DrawnLayers::Source> sampled;
+  std::set<XrSwapchain> copied;
+  std::map<std::pair<TextureSwapChain *, std::size_t>, DrawnLayers::Source> sampled;
   const FenceMap *fences = nullptr;
   // The desktop mirror shows the first projection layer's chosen eye.
   bool mirror_layer = false, mirrored = false;
   // The layer being translated is a projection: its rings may present scaled (presentation_size).
   bool projection = false;
+  bool inhibit_srgb = false;
   int mirror_eye = 0;
   XrFovf mirror_fov{};
   // Acquires and waits one of `h`'s images (the result), then copies the
@@ -290,7 +294,8 @@ struct Submission {
       return XR_ERROR_RUNTIME_FAILURE;
     auto copy_desc = ring.desc;
     copy_desc.host_mip_count = 1;
-    if (h.format != ring.desc.vk_format) copy_desc.host_format = h.format;
+    copy_desc.encoded_srgb = h.encoded_srgb;
+    if (h.format != copy_desc.copy_format()) copy_desc.host_format = h.format;
     if (h.width != ring.desc.width || h.height != ring.desc.height) {
       copy_desc.host_width = h.width;
       copy_desc.host_height = h.height;
@@ -317,7 +322,7 @@ struct Submission {
   }
   // A drawn layer's source: the slot in memory row order, in a sampled host
   // image held until finish().
-  XrResult source(TextureSwapChain *token, int slot, std::uint64_t fence, DrawnLayers::Source &out) {
+  XrResult source(TextureSwapChain *token, int slot, bool encoded, std::uint64_t fence, DrawnLayers::Source &out) {
     if (reinterpret_cast<std::uintptr_t>(token) <= 2) return XR_ERROR_FEATURE_UNSUPPORTED;
     auto it = state().rings.find(token);
     if (it == state().rings.end())
@@ -326,11 +331,11 @@ struct Submission {
     if (slot < 0 || std::size_t(slot) >= ring.textures.size())
       return XR_ERROR_INDEX_OUT_OF_RANGE;
     if (ring.desc.samples != 1) return XR_ERROR_FEATURE_UNSUPPORTED;
-    if (auto held = sampled.find({token, slot}); held != sampled.end()) {
+    const auto chain = ring.host_chain(slot, false, true, encoded);
+    if (auto held = sampled.find({token, chain}); held != sampled.end()) {
       out = held->second;
       return XR_SUCCESS;
     }
-    const auto chain = Ring::host_chain(slot, false, true);
     auto r = ensure_host_chain(ring, chain);
     if (XR_FAILED(r))
       return r;
@@ -344,7 +349,7 @@ struct Submission {
     releases.push_back({h.handle, h.images[acquired].image});
     if (XR_FAILED(r)) return r;
     out = {h.images[acquired].image, h.format, ring.desc.layers * ring.desc.face_count};
-    sampled[{token, slot}] = out;
+    sampled[{token, chain}] = out;
     return XR_SUCCESS;
   }
   XrResult image(TextureSwapChain *token, int slot, Rect rect, int eye, bool bottom_up,
@@ -380,13 +385,11 @@ struct Submission {
           }
       ring.present = presentation_size(ring, rect, projection);
     }
-    // A slot shown with both row orders needs one host chain for each.
-    const auto chain = Ring::host_chain(slot, bottom_up);
+    const auto chain = ring.host_chain(slot, bottom_up, false, inhibit_srgb);
     auto r = ensure_host_chain(ring, chain);
     if (XR_FAILED(r))
       return r;
     auto &h = ring.host[chain];
-    const auto k = std::make_tuple(token, slot, bottom_up);
     out.swapchain = h.handle;
     out.imageArrayIndex = ring.desc.layers > 1 ? eye : 0;
     // VrApi texture rects count rows from memory row 0; reversed rows move it.
@@ -400,7 +403,7 @@ struct Submission {
     const auto [x, width] = span(rect.x, rect.width, h.width);
     const auto [y, height] = span(top, rect.height, h.height);
     out.imageRect = {{x, y}, {width, height}};
-    if (!copied.contains(k)) {
+    if (!copied.contains(h.handle)) {
       std::uint32_t acquired = 0;
       XrResult copied_result = XR_SUCCESS;
       r = fill(ring, h, token, slot, bottom_up, fence, acquired, copied_result);
@@ -429,7 +432,7 @@ struct Submission {
         return r;
       if (XR_FAILED(released))
         return released;
-      copied[k] = h.handle;
+      copied.insert(h.handle);
     }
     return XR_SUCCESS;
   }
@@ -451,6 +454,7 @@ class PcImages {
   int begin_layer(const LayerHeader &header, const XrView *eyes) {
     submission_->mirror_layer = header.type == 1;
     submission_->projection = header.type == 1;
+    submission_->inhibit_srgb = (header.flags & inhibit_srgb_framebuffer) != 0;
     submission_->mirror_eye = venture::xr::mirror_mode() == venture::xr::MirrorMode::off ? 0 : int(venture::xr::mirror_eye());
     submission_->mirror_fov = eyes[submission_->mirror_eye].fov;
     return submission_->mirror_eye;
@@ -461,8 +465,8 @@ class PcImages {
   DrawnLayers *drawn() { return &drawn_; }
   XrResult gather(std::vector<const XrCompositionLayerBaseHeader *> &layers) {
     if (drawn_.empty()) return XR_SUCCESS;
-    return drawn_.gather([&](TextureSwapChain *token, int slot, DrawnLayers::Source &out) {
-      return submission_->source(token, slot, completion_fence_, out);
+    return drawn_.gather([&](TextureSwapChain *token, int slot, bool encoded, DrawnLayers::Source &out) {
+      return submission_->source(token, slot, encoded, completion_fence_, out);
     }, layers);
   }
   XrResult finish(std::vector<const XrCompositionLayerBaseHeader *> &layers) {
@@ -586,7 +590,7 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
   ring->owned.assign(ci->count, true);
   ring->adopted.assign(ci->count, false);
   ring->converted.assign(ci->count, 0);
-  ring->host.resize(4 * std::size_t(ci->count));  // Ring::host_chain
+  ring->host.resize(Ring::chains_per_slot * std::size_t(ci->count));
   std::unique_lock queue(gfx::gpu_device().queue_lock, std::defer_lock);
   if (state().init.graphics_api != vulkan_api) queue.lock();
   auto r = xr_images()->create_ring(ring->desc, ring->textures);

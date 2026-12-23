@@ -1,4 +1,5 @@
 #include "common/android/apk_rewrite.h"
+#include "common/android/dex.h"
 
 #include <miniz.h>
 
@@ -187,14 +188,15 @@ void rewrite_apk(const fs::path& source, const ApkEdit& edit, const fs::path& ou
     entries.push_back(e);
   }
 
-  // Venture's: libraries stored (loaded straight from the APK), the rest deflated.
+  // Store both libraries and startup code for direct loading from the APK.
+  // Apps declaring android:useEmbeddedDex require every DEX to be stored.
   for (const auto& [name, bytes] : edit.bytes) {
     Written e{name};
     e.time = kTime;
     e.date = kDate;
     e.size = bytes.size();
     e.crc = std::uint32_t(mz_crc32(MZ_CRC32_INIT, bytes.data(), bytes.size()));
-    if (stored_alignment(name) > 4) {
+    if (stored_alignment(name) > 4 || dex::is_entry(name)) {
       e.compressed = e.size;
       w.header(e);
       w.write(bytes.data(), bytes.size());

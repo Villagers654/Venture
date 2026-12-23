@@ -60,9 +60,25 @@ Json answer(const android::HeadsetGame& game, const Json& request) {
     }
     broker = served.broker;
   }
-  return broker->handle(request);
+  auto reply = broker->handle(request);
+  // Keep just the result code. The full packet contains private account data.
+  if (str(request, "op") == "entitlement")
+    log::info("platform", "{} entitlement result {}", game.package, reply.at("error").get<int>());
+  else if (str(request, "op") == "credentials") {
+    const int code = reply.value("error", reply.value("identityError", 0));
+    if (code) log::warn("platform", "{} platform identity error {}", game.package, code);
+  }
+  return reply;
 }
 }  // namespace
+
+// A game's version and account key can stay the same across sign-outs,
+// renewed sessions and transient errors. Start each launch like desktop does,
+// with a fresh broker that reads the current credentials and calls Meta.
+void venture::launcher::headset::reset_platform_session(const std::string& package) {
+  std::lock_guard lock(g_mutex);
+  g_served.erase(package);
+}
 
 extern "C" JNIEXPORT jstring JNICALL Java_org_venture_1emu_venture_Native_platformRequest(JNIEnv* env, jclass,
                                                                                           jstring package,

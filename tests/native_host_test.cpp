@@ -10,6 +10,7 @@
 #include "common/android/game_adapter.h"
 #include "common/android/manifest.h"
 #include "common/android/native_host.h"
+#include "common/json.h"
 #include "common/quest_xr_surface.h"
 #include "launcher/headset_check.h"
 
@@ -355,6 +356,9 @@ TEST_CASE("on another headset Venture supplies only the Meta pieces its Android 
   CHECK_FALSE(has(plan.layer_extensions, "XR_FB_display_refresh_rate"));
   CHECK(has(plan.layer_extensions, "XR_FB_foveation"));
   CHECK(has(plan.layer_extensions, "XR_META_headset_id"));
+  // Composition fallbacks in the PC renderer don't ship in the Android layer.
+  CHECK_FALSE(has(plan.layer_extensions, "XR_KHR_composition_layer_cylinder"));
+  CHECK_FALSE(has(plan.layer_extensions, "XR_FB_composition_layer_image_layout"));
   CHECK_FALSE(has(plan.layer_extensions, "XR_KHR_loader_init"));  // the device's loader owns it
   for (const auto& name : plan.layer_extensions) {
     const auto* extension = quest_xr::find(name);
@@ -401,6 +405,8 @@ TEST_CASE("an ARM32-only game runs natively where the CPU has AArch32 and transl
   const auto native = nh::plan(apk, with_a32);
   CHECK(native.execution == nh::Execution::native);
   CHECK(native.abi == "armeabi-v7a");
+  CHECK(has(native.layer_extensions, "XR_META_headset_id"));
+  CHECK(has(native.layer_extensions, "XR_FB_spatial_entity"));
 
   const auto translated = nh::plan(apk, other_host());
   CHECK(translated.execution == nh::Execution::translated_a32);
@@ -664,6 +670,87 @@ TEST_CASE("host headset launch categories go to the immersive MAIN filter ahead 
   CHECK(m.launch_filters[2].categories == std::vector<std::string>{kQuestVr, pico, kImmersive});
 }
 
+TEST_CASE("the Platform and XR provider starts in the chosen game's process, including through a VR alias") {
+  constexpr auto process = 0x01010011u;
+  const Attr hidden{"exported", 0x01010010, Attr::boolean, {}, 0};
+  const Attr visible{"exported", 0x01010010, Attr::boolean, {}, 1};
+  const char* pico = "com.picovr.intent.category.VR";
+  Node app{"application", {}, {
+      {"activity", {text("name", kName, ".Panel"), visible}, {filter({kMain}, {kLauncher})}},
+      {"activity", {text("name", kName, ".Play"), text("process", process, ":engine"), hidden}},
+      {"activity-alias", {text("name", kName, ".VR"), text("targetActivity", 0x01010202, ".Play"), visible},
+       {filter({kMain}, {kQuestVr})}}}};
+  nh::Plan plan;
+  plan.platform_broker = true;
+  plan.replace.push_back({"libopenxr_loader.so", nh::Supply::openxr_loader});
+  SUBCASE("an exported alias and a private target stay that way on Android 12 and later") {
+    plan.add_categories = {pico, kImmersive};
+  }
+  SUBCASE("the host already understands the game's VR category") {}
+  SUBCASE("a real VR activity runs outside the application's default process") {
+    app.children.pop_back();
+    app.children.back().attrs.back() = visible;
+    app.children.back().children.push_back(filter({kMain}, {kQuestVr}));
+  }
+  Node root{"manifest", {text("package", 0, "com.example.dual")},
+            {{"uses-sdk", {integer("targetSdkVersion", kTargetSdk, 32)}}, app}};
+  for (bool named : {true, false}) {
+    const auto adapted = nh::adapt_manifest(compile(root, named), plan);
+    const auto m = android::parse_manifest(adapted);
+    REQUIRE(m.launch_filters.size() == 2);
+    CHECK(m.launch_filters[0].categories == std::vector<std::string>{kLauncher});
+    CHECK(m.launch_filters[1].alias == (app.children.size() == 3));
+    CHECK(has(m.launch_filters[1].categories, pico) == !plan.add_categories.empty());
+    const auto doc = android::axml::parse(adapted);
+    const auto* application = child(doc.root, "application");
+    REQUIRE(application);
+    const auto* provider = child(*application, "provider", nh::kPlatformOpenXrProvider);
+    REQUIRE(provider);
+    const auto* target = provider->attribute(process, "process");
+    REQUIRE(target);
+    CHECK(android::axml::text(*target) == ":engine");
+    CHECK(nh::adapt_manifest(adapted, plan) == adapted);
+  }
+}
+
+TEST_CASE("a NativeActivity launched by alias can find its library and entry point") {
+  constexpr auto value_id = 0x01010024u;
+  auto meta = [&](std::string key, std::string value) {
+    return Node{"meta-data", {text("name", kName, key), text("value", value_id, value)}};
+  };
+  Node app{"application", {}, {
+      {"activity", {text("name", kName, "android.app.NativeActivity"), {"exported", 0x01010010, Attr::boolean, {}, 0}},
+       {meta("android.app.lib_name", "engine"), meta("android.app.func_name", "start_game"), meta("other", "private")}},
+      {"activity-alias", {text("name", kName, ".Play"), text("targetActivity", 0x01010202, "android.app.NativeActivity"),
+                          {"exported", 0x01010010, Attr::boolean, {}, 1}},
+       {filter({kMain}, {kQuestVr})}}}};
+  std::string library = "engine";
+  SUBCASE("a missing library name would make Android try libmain.so") {}
+  SUBCASE("an alias can explicitly select another library") {
+    library = "alternate";
+    app.children.back().children.push_back(meta("android.app.lib_name", library));
+  }
+  nh::Plan plan;
+  plan.add_categories = {"com.picovr.intent.category.VR"};
+  for (bool named : {true, false}) {
+    auto bytes = nh::adapt_manifest(compile({"manifest", {text("package", 0, "example.game")}, {app}}, named), plan);
+    const auto doc = android::axml::parse(bytes);
+    const auto* application = child(doc.root, "application");
+    REQUIRE(application);
+    const auto* play = child(*application, "activity-alias", ".Play");
+    REQUIRE(play);
+    auto value = [&](std::string_view key) {
+      auto* item = child(*play, "meta-data", key);
+      auto* attr = item ? item->attribute(value_id, "value") : nullptr;
+      return attr ? android::axml::text(*attr) : std::string();
+    };
+    CHECK(value("android.app.lib_name") == library);
+    CHECK(value("android.app.func_name") == "start_game");
+    CHECK(value("other").empty());
+    CHECK(nh::adapt_manifest(bytes, plan) == bytes);
+  }
+}
+
 TEST_CASE("when only an alias launches, the activity it names gets the launch filter") {
   Node alias_only{"manifest", {text("package", 0, "com.example.alias")},
                   {{"application", {},
@@ -809,6 +896,54 @@ TEST_CASE("a Quest game's Meta XR permissions become the ones the headset define
   for (const auto& name : aura) CHECK(std::ranges::find(names, name) != names.end());
 }
 
+TEST_CASE("PICO's room provider and spatial permission are offered only to scene apps") {
+  auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
+  nh::HostProfile host{.abis = {"arm64-v8a", "armeabi-v7a"}, .android_api = 34, .xr_api_minor = 1,
+                       .xr_extensions = {{"XR_KHR_opengl_es_enable", 10}, {"XR_EXT_future", 1},
+                                         {"XR_BD_controller_interaction", 2}, {"XR_BD_spatial_sensing", 1},
+                                         {"XR_BD_spatial_scene", 1}, {"XR_FB_foveation", 1},
+                                         {"XR_FB_swapchain_update_state", 3}, {"XR_FB_display_refresh_rate", 1}}};
+  nh::complete_launch_markers(host, "PICO", "", "");
+  constexpr auto permission = "com.picovr.permission.SPATIAL_DATA";
+  const auto names = nh::xr_permission_names();
+  CHECK(std::ranges::find(names, permission) != names.end());
+  host.xr_permissions = {permission};
+  apk.permissions = {"com.oculus.permission.USE_ANCHOR_API"};
+  const auto anchors = nh::plan(apk, host);
+  CHECK_FALSE(anchors.pico_scene);
+  CHECK(anchors.xr_permissions.empty());
+  CHECK(has(anchors.layer_extensions, "XR_FB_spatial_entity"));
+  CHECK_FALSE(has(anchors.layer_extensions, "XR_FB_scene"));
+  apk.permissions.emplace_back("com.oculus.permission.USE_SCENE");
+  const auto scene = nh::plan(apk, host);
+  REQUIRE(scene.pico_scene);
+  CHECK(scene.xr_permissions == std::vector<std::string>{permission});
+  CHECK(has(scene.layer_extensions, "XR_FB_scene"));
+  CHECK(has(scene.layer_extensions, "XR_FB_scene_capture"));
+  CHECK(has(scene.layer_extensions, "XR_FB_spatial_entity_container"));
+  CHECK_FALSE(has(scene.layer_extensions, "XR_META_spatial_entity_mesh"));
+  CHECK_FALSE(has(scene.layer_extensions, "XR_FB_foveation"));
+  CHECK_FALSE(has(scene.layer_extensions, "XR_FB_display_refresh_rate"));
+  const auto manifest = android::parse_manifest(nh::adapt_manifest(compile(quest_manifest()), scene));
+  CHECK(has(manifest.permissions, permission));
+  SUBCASE("missing Android permission") { host.xr_permissions.clear(); }
+  SUBCASE("the host also supports meshes") {
+    host.xr_extensions.emplace("XR_BD_spatial_mesh", 1);
+    CHECK(has(nh::plan(apk, host).layer_extensions, "XR_META_spatial_entity_mesh"));
+    return;
+  }
+  SUBCASE("no access to the provider's futures") { host.xr_extensions.erase("XR_EXT_future"); }
+  SUBCASE("Meta's own spatial handles") { host.xr_extensions.emplace("XR_FB_spatial_entity", 3); }
+  SUBCASE("the game itself declares PICO's permission") {
+    apk.permissions.emplace_back(permission);
+    CHECK(nh::plan(apk, host).pico_scene);
+    CHECK(nh::plan(apk, host).xr_permissions.empty());
+    return;
+  }
+  CHECK_FALSE(nh::plan(apk, host).pico_scene);
+  CHECK(nh::plan(apk, host).xr_permissions.empty());
+}
+
 TEST_CASE("a game asking Meta's XR permissions is given the headset's own, declared in its manifest") {
   auto manifest = quest_manifest();
   manifest.children.insert(manifest.children.begin(),
@@ -867,7 +1002,8 @@ TEST_CASE("a game using only Venture XR gets settings without a Platform connect
   const auto doc = android::axml::parse(nh::adapt_manifest(compile(quest_manifest()), plan));
   const auto* app = child(doc.root, "application");
   REQUIRE(app);
-  CHECK(child(*app, "provider", nh::kSettingsProvider));
+  CHECK(child(*app, "provider", nh::kOpenXrProvider));
+  CHECK_FALSE(child(*app, "provider", nh::kSettingsProvider));
   CHECK_FALSE(child(*app, "provider", nh::kPlatformProvider));
   CHECK_FALSE(child(doc.root, "uses-permission", "android.permission.INTERNET"));
 }
@@ -902,6 +1038,39 @@ TEST_CASE("a game with Venture's platform loader declares its provider and may r
   // The manifest still reads, and adapting again adds nothing.
   CHECK(android::parse_manifest(adapted).package == "com.example.questgame");
   CHECK(nh::adapt_manifest(adapted, plan) == android::axml::serialize(android::axml::parse(adapted)));
+}
+
+TEST_CASE("a native-only game loads the Java startup provider added by an adaptation") {
+  constexpr auto has_code = 0x0101000cu;
+  Node root{"manifest", {text("package", 0, "com.example.nativegame")},
+            {{"application", {{"hasCode", has_code, Attr::boolean, {}, 0}},
+              {{"activity", {text("name", kName, "android.app.NativeActivity")}, {filter({kMain}, {kQuestVr})}}}}}};
+  for (bool named : {true, false}) {
+    const auto xml = compile(root, named);
+    for (auto kind : {nh::Supply::platform, nh::Supply::openxr_loader, nh::Supply::vrapi}) {
+      nh::Plan plan;
+      plan.platform_broker = kind == nh::Supply::platform;
+      if (!plan.platform_broker) plan.replace.push_back({"", kind});
+      const auto adapted = nh::adapt_manifest(xml, plan);
+      const auto doc = android::axml::parse(adapted);
+      const auto* app = child(doc.root, "application");
+      REQUIRE(app);
+      const auto* code = app->attribute(has_code, "hasCode");
+      REQUIRE(code);
+      CHECK(code->type == android::axml::kBoolean);
+      CHECK(code->data != 0);
+      if (kind == nh::Supply::vrapi) CHECK(child(*app, "provider", nh::kSettingsProvider));
+      CHECK(nh::adapt_manifest(adapted, plan) == adapted);
+    }
+    // A shell-only change must not make Android expect a missing classes.dex.
+    nh::Plan shell;
+    shell.add_categories = {kImmersive};
+    const auto doc = android::axml::parse(nh::adapt_manifest(xml, shell));
+    const auto* app = child(doc.root, "application");
+    REQUIRE(app);
+    REQUIRE(app->attribute(has_code, "hasCode"));
+    CHECK(app->attribute(has_code, "hasCode")->data == 0);
+  }
 }
 
 namespace {
@@ -1084,6 +1253,8 @@ TEST_CASE("an adapted APK keeps the game's entries, drops its signature and alig
     for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); ++i) {
       mz_zip_archive_file_stat st;
       REQUIRE(mz_zip_reader_file_stat(&z, i, &st));
+      // android:useEmbeddedDex requires uncompressed, aligned DEX files.
+      if (std::string_view(st.m_filename) == "classes2.dex") CHECK(st.m_method == 0);
       if (st.m_method != 0) continue;
       ++stored;
       std::uint8_t header[30];
@@ -1104,6 +1275,49 @@ TEST_CASE("an adapted APK keeps the game's entries, drops its signature and alig
   fs::remove(game, ec);
   fs::remove(out, ec);
   fs::remove(library, ec);
+}
+
+TEST_CASE("a PICO game's packaged OpenXR manifest grants only the scene commands in its plan") {
+  const auto venture_apk = temp_file("-venture.apk"), game = temp_file("-game.apk");
+  const auto work = temp_file("-work");
+  constexpr auto base = R"({"api_layer":{"instance_extensions":[{"name":"XR_FB_haptic_pcm","extension_version":"1"}]}})";
+  write_zip(venture_apk, {{"assets/game/classes.dex", dex_file({"Lorg/venture_emu/game/PlatformInit;"})},
+                          {"assets/game/lib/arm64-v8a/libopenxr_loader.so", bytes_of("loader")},
+                          {"assets/game/lib/arm64-v8a/libventure_gles.so", bytes_of("gles")},
+                          {"assets/quest_layer/libventure_quest_layer.so", bytes_of("core")},
+                          {"assets/quest_layer/venture_quest_layer.json", bytes_of(base)}});
+  auto host = other_host();
+  host.android_api = 34;
+  host.xr_api_minor = 1;
+  host.xr_permissions = {"com.picovr.permission.SPATIAL_DATA"};
+  host.xr_extensions.insert({{"XR_EXT_future", 1}, {"XR_BD_spatial_sensing", 1}, {"XR_BD_spatial_scene", 1}});
+  for (int mode : {0, 1, 2}) {
+    auto manifest = quest_manifest();
+    if (mode) manifest.children.push_back({"uses-permission", {text("name", kName, "com.oculus.permission.USE_SCENE")}});
+    if (mode == 2) host.xr_extensions.emplace("XR_BD_spatial_mesh", 1);
+    write_zip(game, {{"AndroidManifest.xml", compile(manifest)},
+                     {"lib/arm64-v8a/libopenxr_loader.so", bytes_of("bundled loader")}});
+    const auto plan = nh::plan(nh::profile(game), host);
+    REQUIRE(plan.blockers.empty());
+    const auto edit = android::adapt_game(game, plan, venture_apk, work);
+    const auto& raw = edit.bytes.at("assets/openxr/1/api_layers/implicit.d/venture_quest_layer.json");
+    const auto json = parse_json(std::string(raw.begin(), raw.end()));
+    const auto& extensions = json.at("api_layer").at("instance_extensions");
+    REQUIRE(extensions.size() == (mode == 0 ? 1 : mode == 1 ? 4 : 5));
+    CHECK(extensions[0].at("name") == "XR_FB_haptic_pcm");
+    for (const auto& extension : extensions) {
+      const std::string name = extension.at("name");
+      REQUIRE(has(plan.layer_extensions, name));
+      REQUIRE(quest_xr::find(name));
+      CHECK(extension.at("extension_version") == std::to_string(quest_xr::find(name)->version));
+    }
+    CHECK(has(android::parse_manifest(edit.bytes.at("AndroidManifest.xml")).permissions,
+              "com.picovr.permission.SPATIAL_DATA") == (mode != 0));
+  }
+  std::error_code ec;
+  fs::remove(venture_apk, ec);
+  fs::remove(game, ec);
+  fs::remove_all(work, ec);
 }
 
 TEST_CASE("a game is adapted from the assets the Venture APK carries") {

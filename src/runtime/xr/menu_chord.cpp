@@ -4,6 +4,7 @@
 #include "xr/grip_toggle.h"
 #include "xr/haptic_output.h"
 #include "xr/bindings.h"
+#include "xr/openvr_devices.h"
 #include "common/controls.h"
 #include <algorithm>
 #include "xr/host_xr.h"
@@ -45,6 +46,8 @@ bool conflict_warned = false;
 struct Merged { bool value = false; XrTime changed = 0; std::uint64_t sync = 0; XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN}; };
 struct Snapshot {
   MenuChord chord;
+  std::optional<MenuChord> options;
+  bool options_checked = false, options_seen = false;
   bool pulse = false, active = false, attached = false;
   bool profiles_stale = true;
   std::uint64_t sync = 0;
@@ -129,7 +132,7 @@ std::optional<unsigned> native_source_hands(XrSession session, XrAction action) 
   return available;
 }
 unsigned fallback_hands(const Snapshot &snapshot, XrAction action) {
-  if (snapshot.synthesized) return 3u;
+  if (snapshot.synthesized || snapshot.options) return 3u;
   auto found = snapshot.unbound_menus.find(action);
   unsigned allowed = found == snapshot.unbound_menus.end() ? 0 : found->second;
   for (int hand = 0; hand < 2; ++hand)
@@ -300,6 +303,12 @@ XrResult sync_with_menu_chord(XrSession session, const XrActionsSyncInfo* info) 
       snapshot.profiles[hand] = XR_SUCCEEDED(::xrGetCurrentInteractionProfile(session, hands[hand], &profile)) ? profile.interactionProfile : XR_NULL_PATH;
     }
     report_controllers(host_xr().instance, snapshot.profiles[0], snapshot.profiles[1]);
+    // SteamVR may identify the device only after binding suggestions. Touch
+    // has no right menu path, so use the legacy application menu if available.
+    const auto hold = snapshot.profiles[1] ? sense_options_hold(path_string(host_xr().instance, snapshot.profiles[1]))
+                                           : std::nullopt;
+    if (!hold) snapshot.options.reset();
+    else if (!snapshot.options || snapshot.options->threshold != *hold) snapshot.options = MenuChord{*hold};
     // The menu is a left-hand Quest input: the left controller's profile decides.
     const auto current = snapshot.profiles[0] ? snapshot.profiles[0] : snapshot.profiles[1];
     const auto plan_it = plans.find(current);
@@ -349,6 +358,21 @@ XrResult sync_with_menu_chord(XrSession session, const XrActionsSyncInfo* info) 
   const auto now = venture::monotonic_ns();
   snapshot.active = result == XR_SUCCESS && chord && values[0].isActive && values[1].isActive;
   snapshot.pulse = snapshot.chord.update(now, values[0].currentState, values[1].currentState, snapshot.active);
+  if (snapshot.options) {
+    const auto down = result == XR_SUCCESS ? openvr_right_menu() : std::nullopt;
+    if (result == XR_SUCCESS && !snapshot.options_checked) {
+      snapshot.options_checked = true;
+      log::info("facts", "Sense Options menu: OpenVR right controller state {}", down ? "available" : "unavailable");
+    }
+    const bool pressed = down.value_or(false);
+    if (pressed && !snapshot.options_seen) {
+      snapshot.options_seen = true;
+      log::info("facts", "Sense Options menu: received OpenVR right application menu");
+    }
+    const bool pulse = snapshot.options->update(now, pressed, pressed, down.has_value());
+    snapshot.pulse |= pulse;
+    snapshot.active |= down.has_value();
+  }
   if (XR_FAILED(monotonic_to_time(now, &snapshot.time))) { snapshot.pulse = false; snapshot.active = false; }
   // Update every mapped menu at each sync, even if the app skips a state query.
   for (const auto& [action, parent] : parents) {
@@ -401,7 +425,7 @@ void reset_menu_session(XrSession session) {
 bool menu_chord_pulse(XrSession session) {
   std::lock_guard lock(mutex); auto it = sessions.find(session);
   return it != sessions.end() && it->second.active && it->second.pulse &&
-         (it->second.synthesized || it->second.chord_hands[0]);
+         (it->second.synthesized || it->second.options || it->second.chord_hands[0]);
 }
 void menu_action_state(XrSession session, const XrActionStateGetInfo* info, XrActionStateBoolean* value) {
   std::lock_guard lock(mutex);

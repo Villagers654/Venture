@@ -117,6 +117,7 @@ if(VENTURE_TEST_XR_FALLBACKS)
     xrEnumerateInstanceExtensionProperties=ventureUnfilteredExtensions
     xrGetInstanceProcAddr=ventureUnfilteredProcAddr)
   target_sources(openxr_loader PRIVATE ${PROJECT_SOURCE_DIR}/tests/android/portable_loader.cpp)
+  target_include_directories(openxr_loader PRIVATE ${PROJECT_BINARY_DIR}/src/quest_layer/generated)
   option(VENTURE_TEST_FIXED_POSE "Use the in-process test runtime on Android" OFF)
   if(VENTURE_TEST_FIXED_POSE)
     include(${PROJECT_SOURCE_DIR}/tests/android/fixed_pose.cmake)
@@ -156,16 +157,17 @@ target_link_options(venture_openxr_loader PRIVATE -Wl,--no-undefined
 set_property(TARGET venture_openxr_loader APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vrapi/openxr_loader.map)
 
 # The test game of tools/android/headset_play_test.py (tests/android/test_game):
-# a NativeActivity library and stand-ins for Meta's libvrapi.so and
-# libovrplatformloader.so, in test_game/lib, apart from Venture's own.
+# a NativeActivity library and stand-ins for the game's XR and Platform
+# loaders, in test_game/lib, apart from Venture's own.
 set(venture_test_game ${PROJECT_SOURCE_DIR}/tests/android/test_game)
 add_library(venture_test_game SHARED EXCLUDE_FROM_ALL ${venture_test_game}/game.c ${venture_test_game}/frames.cpp)
 target_compile_options(venture_test_game PRIVATE -iquote ${PROJECT_SOURCE_DIR}/src/runtime)
-target_link_libraries(venture_test_game PRIVATE android log EGL GLESv3)
+target_link_libraries(venture_test_game PRIVATE android log EGL GLESv3 OpenXR::headers)
 set_target_properties(venture_test_game PROPERTIES OUTPUT_NAME testgame)
-foreach(name vrapi ovrplatformloader)
+foreach(name vrapi ovrplatformloader openxr_loader)
   add_library(venture_test_game_${name} SHARED EXCLUDE_FROM_ALL ${venture_test_game}/stub.c)
   set_target_properties(venture_test_game_${name} PROPERTIES OUTPUT_NAME ${name})
 endforeach()
-set_target_properties(venture_test_game venture_test_game_vrapi venture_test_game_ovrplatformloader PROPERTIES
+set_target_properties(venture_test_game venture_test_game_vrapi venture_test_game_ovrplatformloader
+  venture_test_game_openxr_loader PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/test_game/lib)

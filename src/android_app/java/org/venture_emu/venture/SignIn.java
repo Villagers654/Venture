@@ -3,6 +3,7 @@ package org.venture_emu.venture;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 
@@ -16,6 +17,12 @@ final class SignIn {
     private static final int AUTH = 0x5642;
 
     static boolean open(Activity activity, Intent view) {
+        // PICO Browser can consume the Continue navigation without sending
+        // either an Auth Tab result or a VIEW intent back to Venture.
+        if (SignInOrigin.isPico(Build.MANUFACTURER, Build.BRAND, Build.MODEL)) {
+            activity.startActivity(new Intent(activity, PicoSignInActivity.class).setData(view.getData()));
+            return true;
+        }
         // AndroidX AuthTabIntent's wire contract. Older browsers fall back
         // to a Custom Tab or ordinary VIEW and the manifest's callback.
         Bundle options = new Bundle();

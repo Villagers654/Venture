@@ -234,8 +234,8 @@ TEST_CASE("VrApi legacy stereo producers copy a shared slot only once") {
   REQUIRE(mobile);
   vr::abi::LegacyFrame frame{};
   frame.type = 3;
-  // VrApi 1.0 integrations leave MinimumVsyncs 0 (every vsync) and set compositor hints
-  // (INHIBIT_SRGB_FRAMEBUFFER here); neither refuses the frame.
+  // VrApi 1.0 integrations leave MinimumVsyncs 0 (every vsync) and set
+  // INHIBIT_SRGB_FRAMEBUFFER on the frame instead of the layer.
   frame.swap_interval = 0;
   frame.flags = 1;
   frame.frame_index = 1;
@@ -266,6 +266,9 @@ TEST_CASE("VrApi legacy stereo producers copy a shared slot only once") {
   CHECK(images.last_destination_mips == 1);
   CHECK(images.producer_syncs == std::vector<std::uint64_t>{100, 101});
   CHECK(ventureMockXrStats().released == before.released + 1);
+  const auto &native = *vr::state().rings.at(ring);
+  CHECK(native.desc.vk_format == VK_FORMAT_R8G8B8A8_UNORM);
+  CHECK(native.host[native.host_chain(0, true, false, true)].format == VK_FORMAT_R8G8B8A8_SRGB);
   vg::vrapi_LeaveVrMode(mobile);
   vg::vrapi_DestroyTextureSwapChain(ring);
   vg::vrapi_Shutdown();
@@ -873,7 +876,8 @@ TEST_CASE("VrApi Vulkan copies persistent guest images on the guest-owned device
                 &color, 1u, &range);
   barrier(source, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   gpu.submit();
-  test::VulkanImage destination(gpu, VK_FORMAT_R8G8B8A8_UNORM, 32, 32, 1, 2);
+  test::VulkanImage destination(gpu, VK_FORMAT_R8G8B8A8_UNORM, 32, 32, 1, 2, 0, nullptr, 1,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
   auto &native_ring = *vr::state().rings.at(ring);
   REQUIRE(xr::xr_images()->copy_to_image(native_ring.textures[0], destination.image, native_ring.desc, 0, false) == XR_SUCCESS);
   test::VulkanBuffer readback(gpu, 8);
@@ -898,6 +902,35 @@ TEST_CASE("VrApi Vulkan copies persistent guest images on the guest-owned device
     CHECK(bytes[eye * 4 + 2] == 191);
     CHECK(bytes[eye * 4 + 3] == 255);
   }
+  // A midtone in a plain UNORM image needs an sRGB encode on a substituted
+  // sRGB host. With INHIBIT_SRGB_FRAMEBUFFER it already has that encoding.
+  // Read actual Vulkan pixels for the copy, blit and host fallback paths.
+  auto color_copy = [&](bool encoded, VkFormat format, bool flip, unsigned size, std::array<int, 3> expected) {
+    INFO("encoded=" << encoded << " format=" << int(format) << " flip=" << flip << " size=" << size);
+    test::VulkanImage output(gpu, format, size, size, 1, 2, 0, nullptr, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    auto desc = native_ring.desc;
+    desc.encoded_srgb = encoded;
+    if (format != desc.copy_format()) desc.host_format = format;
+    desc.host_width = desc.host_height = size;
+    REQUIRE(xr::xr_images()->copy_to_image(native_ring.textures[0], output.image, desc, 0, flip) == XR_SUCCESS);
+    gpu.begin();
+    barrier(output.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    test::vk_call("vkCmdCopyImageToBuffer", gpu.command, output.image,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 2u, copies);
+    gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    gpu.submit();
+    for (int eye = 0; eye < 2; ++eye) {
+      for (int c = 0; c < 3; ++c) CHECK(std::abs(bytes[eye * 4 + c] - expected[c]) <= 2);
+      CHECK(bytes[eye * 4 + 3] == 255);
+    }
+    REQUIRE(xr::xr_images()->release_images({&output.image, 1}) == XR_SUCCESS);
+  };
+  color_copy(false, VK_FORMAT_R8G8B8A8_SRGB, false, 32, {137, 188, 225});
+  color_copy(true, VK_FORMAT_R8G8B8A8_SRGB, false, 32, {64, 128, 191});
+  color_copy(true, VK_FORMAT_R8G8B8A8_SRGB, true, 32, {64, 128, 191});
+  color_copy(true, VK_FORMAT_B8G8R8A8_SRGB, false, 16, {191, 128, 64});
+  color_copy(true, VK_FORMAT_R8G8B8A8_UNORM, true, 16, {13, 55, 133});
   // A slot the guest never drew is copied as transparent black: eye images
   // start cleared, in the shader-read layout every copy assumes.
   REQUIRE(xr::xr_images()->copy_to_image(native_ring.textures[1], destination.image, native_ring.desc, 0, false) == XR_SUCCESS);
@@ -1161,8 +1194,8 @@ TEST_CASE("VrApi copies a slot shown with both row orders into separate host cha
   CHECK_FALSE(images.destinations[1].second);
   CHECK(images.destinations[0].first != images.destinations[1].first);
   auto &native = *vr::state().rings.at(ring);
-  const auto up = native.host[vr::Ring::host_chain(0, true)].handle;
-  const auto down = native.host[vr::Ring::host_chain(0, false)].handle;
+  const auto up = native.host[native.host_chain(0, true)].handle;
+  const auto down = native.host[native.host_chain(0, false)].handle;
   CHECK(up);
   CHECK(down);
   CHECK(up != down);
@@ -1172,6 +1205,19 @@ TEST_CASE("VrApi copies a slot shown with both row orders into separate host cha
   REQUIRE(vg::vrapi_SubmitFrame2(mobile, &submit) == 0);
   REQUIRE(images.destinations.size() == 3);
   CHECK(images.destinations[2].second);
+  // One image can be read by two layers with different transfer functions
+  // in the same frame. Neither the original ring nor the first layer changes.
+  auto encoded = eye_buffer;
+  encoded.header.flags |= 1u << 8;
+  const vr::abi::LayerHeader *mixed[]{&eye_buffer.header, &encoded.header};
+  submit = {0, 1, 3, 0, 0x1234, 2, mixed};
+  REQUIRE(vg::vrapi_SubmitFrame2(mobile, &submit) == 0);
+  REQUIRE(images.destinations.size() == 5);
+  const auto &srgb = native.host[native.host_chain(0, true, false, true)];
+  CHECK(srgb.handle != up);
+  CHECK(srgb.format == VK_FORMAT_R8G8B8A8_SRGB);
+  CHECK(native.host[native.host_chain(0, true)].format == VK_FORMAT_R8G8B8A8_UNORM);
+  CHECK(native.desc.vk_format == VK_FORMAT_R8G8B8A8_UNORM);
   vg::vrapi_LeaveVrMode(mobile);
   vg::vrapi_DestroyTextureSwapChain(ring);
   vg::vrapi_Shutdown();
@@ -2137,6 +2183,46 @@ TEST_CASE("VrApi core haptics keep the energy of a short attack without lengthen
   CHECK(clip.empty());
 }
 
+TEST_CASE("VrApi haptics do not fill a brief silence between two different hits") {
+  using namespace venture::xr;
+  constexpr XrDuration tick = 4'000'000;
+  const std::array<HapticSample, 5> levels{{{.05f, tick}, {0, tick}, {0, tick}, {1, tick}, {0, tick}}};
+  std::span<const HapticSample> clip(levels);
+  const auto tap = next_host_pulse(clip, PulseSource::vrapi);
+  CHECK(tap.duration == tick);
+  CHECK(tap.amplitude == .05f);
+  const auto rest = next_host_pulse(clip, PulseSource::vrapi);
+  CHECK(rest.duration == 0);
+  CHECK(rest.span == 2 * tick);
+  const auto next = next_host_pulse(clip, PulseSource::vrapi);
+  CHECK(next.duration == tick);
+  CHECK(next.amplitude == 1);
+  CHECK(next_host_pulse(clip, PulseSource::vrapi).duration == 0);
+  CHECK(clip.empty());
+}
+
+TEST_CASE("VrApi haptic fallback keeps the Index driver within its call budget") {
+  using namespace venture::xr;
+  std::vector<HapticSample> input;
+  for (int i = 0; i < 250; ++i) input.push_back({i % 2 ? 0.f : 1.f / 255, 4'000'000});
+  std::span<const HapticSample> clip(input);
+  XrDuration elapsed = 0, last = -host_pulse_spacing;
+  int calls = 0;
+  while (!clip.empty()) {
+    const auto pulse = next_host_pulse(clip, PulseSource::vrapi_limited);
+    REQUIRE(pulse.span > 0);
+    if (pulse.duration) {
+      CHECK(elapsed - last >= host_pulse_spacing);
+      last = elapsed;
+      ++calls;
+    }
+    elapsed += pulse.span;
+  }
+  CHECK(elapsed == 1'000'000'000);
+  CHECK(calls > 0);
+  CHECK(calls <= 50);
+}
+
 TEST_CASE("VrApi haptics preserve levels, short hits and timed handoffs") {
   using namespace std::chrono_literals;
   VrApiFrames game;
@@ -2158,11 +2244,12 @@ TEST_CASE("VrApi haptics preserve levels, short hits and timed handoffs") {
     REQUIRE(ventureMockXrHapticLog(hits.data(), count) == count);
     return hits.back();
   };
-  SUBCASE("a held level does not retrigger, a changed level plays, and zero releases it") {
+  SUBCASE("same-tick duplicates coalesce, a changed level plays, and zero releases it") {
+    REQUIRE(vg::vrapi_WaitFrame(game.mobile, 1) == 0);
     simple(1, .125f);
     auto first = output(1);
     CHECK(first.hand == 0);
-    CHECK(first.duration_ns == 2'000'000'000);
+    CHECK(first.duration_ns == venture::xr::session().display_timing.period.load());
     CHECK(first.amplitude == .125f);
     for (int i = 0; i < 5; ++i) simple(1, .125f);
     CHECK(ventureMockXrStats().haptic_pulses == before.haptic_pulses + 1);
@@ -2178,6 +2265,113 @@ TEST_CASE("VrApi haptics preserve levels, short hits and timed handoffs") {
     CHECK(output(4).hand == 0);
     simple(2, .875f);
     CHECK(ventureMockXrStats().haptic_pulses == before.haptic_pulses + 4);
+  }
+  SUBCASE("same-strength writes in distinct guest frames renew a held effect") {
+    for (unsigned frame = 1; frame <= 3; ++frame) {
+      REQUIRE(vg::vrapi_WaitFrame(game.mobile, frame) == 0);
+      REQUIRE(vg::vrapi_BeginFrame(game.mobile, frame) == 0);
+      simple(1, .1875f);
+      const auto hit = output(frame);
+      CHECK(hit.amplitude == .1875f);
+      CHECK(hit.duration_ns == venture::xr::session().display_timing.period.load());
+      REQUIRE(game.submit_frame(frame) == 0);
+    }
+  }
+  SUBCASE("an isolated write lasts one frame and each later grab has its own onset") {
+    auto &period = venture::xr::session().display_timing.period;
+    struct Restore {
+      std::atomic<std::int64_t> &period;
+      std::int64_t original;
+      ~Restore() { period.store(original); }
+    } restore{period, period.load()};
+    unsigned count = 0;
+    for (int hz : {72, 90, 120}) {
+      period = 1'000'000'000 / hz;
+      simple(1, .08f);
+      const auto tap = output(++count);
+      CHECK(tap.amplitude == .08f);
+      CHECK(tap.duration_ns == period.load());
+      // No explicit zero. A second identical hit after quiet must still play.
+      CHECK_FALSE(ventureMockXrAwaitHaptics(before.haptic_pulses + count + 1, 35));
+      simple(1, .08f);
+      const auto grab = output(++count);
+      CHECK(grab.time_ns > tap.time_ns + tap.duration_ns);
+      CHECK(grab.duration_ns == period.load());
+      simple(1, 0);
+    }
+  }
+  SUBCASE("VirtualDesktopXR ends short vibrations even if the game never syncs input again") {
+    auto &name = venture::xr::host_xr().runtime_name;
+    struct Restore {
+      std::string &name, original;
+      ~Restore() { name = original; }
+    } restore{name, name};
+    name = "VirtualDesktopXR";
+    SUBCASE("no frame or explicit zero is needed to stop the motor") {
+      simple(1, .08f);
+      CHECK(output(1).duration_ns < 20'000'000);
+      CHECK(ventureMockXrStats().haptic_stops == before.haptic_stops + 1);
+      const std::array<std::uint8_t, 1> tap{12};
+      play(2, tap);
+      CHECK(output(2).duration_ns == 4'000'000);
+      REQUIRE(ventureMockXrAwaitHapticStops(before.haptic_stops + 2, 500));
+    }
+    SUBCASE("a replacement retires only its own hand's previous deadline") {
+      std::array<std::uint8_t, 48> first;
+      first.fill(64);
+      play(1, first);
+      CHECK(output(1).hand == 0);
+      play(2, first);
+      CHECK(output(2).hand == 1);
+      std::array<std::uint8_t, 80> replacement;
+      replacement.fill(32);
+      play(1, replacement);
+      CHECK(output(3).duration_ns == 320'000'000);
+      REQUIRE(venture::xr::haptics_settled(2s));
+      CHECK(ventureMockXrStats().haptic_stops == before.haptic_stops + 2);
+    }
+  }
+  SUBCASE("a simple pulse cannot stay on through a hitch or a blocked host") {
+    ventureMockXrGateHaptics(true);
+    struct Gate { ~Gate() { ventureMockXrGateHaptics(false); } } gate;
+    REQUIRE(vg::vrapi_SetHapticVibrationSimple(game.mobile, 1, .8f) == 0);
+    REQUIRE(ventureMockXrAwaitGatedHaptic(500));
+    REQUIRE(vg::vrapi_SetHapticVibrationSimple(game.mobile, 2, .4f) == 0);
+    CHECK_FALSE(ventureMockXrAwaitHaptics(before.haptic_pulses + 1, 80));
+    ventureMockXrGateHaptics(false);
+    REQUIRE(venture::xr::haptics_settled(2s));
+    CHECK(ventureMockXrStats().haptic_pulses == before.haptic_pulses + 1);
+    CHECK(output(1).duration_ns <= venture::xr::host_pulse_spacing);
+  }
+  SUBCASE("a host stall must not replay a buffered shot behind the other hand") {
+    ventureMockXrGateHaptics(true);
+    struct Gate { ~Gate() { ventureMockXrGateHaptics(false); } } gate;
+    REQUIRE(vg::vrapi_SetHapticVibrationSimple(game.mobile, 1, .125f) == 0);
+    REQUIRE(ventureMockXrAwaitGatedHaptic(500));
+    const auto &input = vr::state().input;
+    const auto session = venture::xr::session().handle;
+    XrHapticActionInfo right{XR_TYPE_HAPTIC_ACTION_INFO, nullptr, input.haptic, input.hands[1]};
+    SUBCASE("an expired core tap is discarded") {
+      const XrHapticVibration tap{XR_TYPE_HAPTIC_VIBRATION, nullptr, 4'000'000, 0, 1};
+      venture::xr::queue_vibration("vrapi_buffer", session, right, tap, "host_pulse");
+      CHECK_FALSE(ventureMockXrAwaitHaptics(before.haptic_pulses + 1, 50));
+      ventureMockXrGateHaptics(false);
+      REQUIRE(venture::xr::haptics_settled(2s));
+      CHECK(ventureMockXrStats().haptic_pulses == before.haptic_pulses + 1);
+    }
+    SUBCASE("a native envelope resumes in its quiet tail") {
+      std::array<float, 128> clip;
+      clip.fill(.0625f);
+      std::fill_n(clip.begin(), 4, 1.f);
+      venture::xr::queue_native_envelope(session, right, clip, 512'000'000, "vrapi_buffer");
+      CHECK_FALSE(ventureMockXrAwaitHaptics(before.haptic_pulses + 1, 50));
+      ventureMockXrGateHaptics(false);
+      const auto tail = output(2);
+      CHECK(tail.hand == 1);
+      CHECK(tail.amplitude == .0625f);
+      CHECK(tail.duration_ns <= 472'000'000);
+      CHECK(ventureMockXrHapticEnvelope(nullptr, 0) < clip.size());
+    }
   }
   SUBCASE("the new controller receives the same level after a profile change") {
     REQUIRE(vr::sync_input() == XR_SUCCESS);

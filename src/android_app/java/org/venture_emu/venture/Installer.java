@@ -73,8 +73,12 @@ final class Installer {
             new ApkSigner.Builder(Collections.singletonList(signer))
                     .setInputApk(new File(unsigned))
                     .setOutputApk(new File(signed))
-                    .setMinSdkVersion(minSdk)
-                    .setV1SigningEnabled(false)
+                    // Keep the APK verifiable over its declared SDK range.
+                    // API 23 and earlier need a JAR signature as well as
+                    // the modern signing block. The game key uses SHA-256
+                    // or better, supported for JAR signatures from API 18.
+                    .setMinSdkVersion(Math.max(minSdk, 18))
+                    .setV1SigningEnabled(minSdk < 24)
                     .setV2SigningEnabled(true)
                     .setV3SigningEnabled(true)
                     .setAlignmentPreserved(true)
@@ -178,6 +182,12 @@ final class Installer {
         }
         switch (status[0]) {
             case PackageInstaller.STATUS_SUCCESS:
+                // Verify the same identity the Platform broker will require
+                // before recording an install, copying OBBs or starting it.
+                // A launcher update uses the release key, not the game key.
+                if (!packageName.equals(context.getPackageName()) && !GameKey.signs(packages, packageName))
+                    return "Android installed the game, but Venture could not verify this headset's game signing key. "
+                            + "The game was not started.";
                 return null;
             case PackageInstaller.STATUS_FAILURE_ABORTED:
                 return "The install was cancelled.";
@@ -505,7 +515,8 @@ final class Installer {
     private static boolean standard(String category) {
         return category.equals(Intent.CATEGORY_LAUNCHER) || category.equals(Intent.CATEGORY_DEFAULT)
                 || category.equals(Intent.CATEGORY_INFO) || category.equals(Intent.CATEGORY_LEANBACK_LAUNCHER)
-                || category.equals(Intent.CATEGORY_HOME);
+                || category.equals(Intent.CATEGORY_HOME) || category.equals(Intent.CATEGORY_BROWSABLE)
+                || category.startsWith("com.android.settings.");
     }
 
     /**

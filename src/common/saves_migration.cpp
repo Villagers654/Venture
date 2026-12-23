@@ -1,6 +1,7 @@
 #include "common/saves_migration.h"
 #include "common/file_ops.h"
 #include "common/log.h"
+#include "common/library/obb_paks.h"
 #include "common/meta/accounts.h"
 #ifdef _WIN32
 #include "common/platform/win32/native_path.h"
@@ -104,7 +105,26 @@ fs::path obb_published_sidecar(const fs::path& view) {
 Json identity_record(const FileIdentity& id) {
   return Json::array({id.volume, id.file, id.size, id.write_seconds, id.write_nanoseconds});
 }
-void publish_obb_file_locked(const fs::path& source, const fs::path& view) {
+bool matches_copy(const Json& record, const FileIdentity& id) {
+  // The game's own copy can change in size and time after detach_obb_file.
+  return field(record, "copy") == (field(record, "written") == true
+      ? Json::array({id.volume, id.file}) : identity_record(id));
+}
+// An unmodified source keeps the existing identity format. A generated
+// expansion also depends on the ordered names and identities of its PAKs.
+Json obb_inputs(const fs::path& source, std::span<const fs::path> paks) {
+  const auto id = file_identity(source);
+  if (!id) return {};
+  auto result = identity_record(*id);
+  for (const auto& pak : paks) {
+    const auto mod = file_identity(pak);
+    if (!mod) return {};
+    result.push_back(Json::array({paths::utf8(pak.filename()), identity_record(*mod)}));
+  }
+  return result;
+}
+void publish_obb_file_locked(const fs::path& source, const fs::path& view,
+                             std::span<const fs::path> paks = {}) {
   const auto target = view / source.filename();
   if (!fs::is_regular_file(source)) {
     remove_tree(view, target);
@@ -112,8 +132,10 @@ void publish_obb_file_locked(const fs::path& source, const fs::path& view) {
   }
   if (!paths::within(source.parent_path(), source)) throw std::runtime_error("Linked OBB source escapes installation");
   std::error_code ec;
-  if (!is_link(target) && fs::equivalent(source, target, ec) && !ec) return;
-  const auto source_id = file_identity(source), target_id = file_identity(target);
+  const bool linked = !is_link(target) && fs::equivalent(source, target, ec) && !ec;
+  if (linked && paks.empty()) return;
+  const auto inputs = obb_inputs(source, paks);
+  const auto target_id = file_identity(target);
   const auto sidecar = obb_copy_sidecar(view);
   const auto name = paths::utf8(source.filename());
   Json copies = Json::object();
@@ -124,30 +146,35 @@ void publish_obb_file_locked(const fs::path& source, const fs::path& view) {
   }
   // Bind the record to the destination too: backups/copies of a data directory
   // must repair their view even if they also copied this sidecar.
-  if (source_id && target_id &&
-      field(field(copies, name), "source") == identity_record(*source_id) &&
-      field(field(copies, name), "copy") == identity_record(*target_id)) return;
-  // A copy the game wrote to (detach_obb_file) is its own while the installed
-  // file is unchanged; only its file ID is bound, its size and time are the game's.
-  if (source_id && target_id && field(field(copies, name), "written") == true &&
-      field(field(copies, name), "source") == identity_record(*source_id) &&
-      field(field(copies, name), "copy") == Json::array({target_id->volume, target_id->file})) return;
+  const auto& record = field(copies, name);
+  if (!linked && !inputs.is_null() && target_id && field(record, "source") == inputs &&
+      matches_copy(record, *target_id)) return;
   // Publish outside the enumerated directory so temporary files never leak
   // into getObbDir().list() or native getdents.
   auto temporary = view.parent_path() / (".obb-" + random_account_key());
   struct Cleanup { fs::path path; ~Cleanup() { std::error_code ignored; fs::remove(path, ignored); } } cleanup{temporary};
-  fs::create_hard_link(source, temporary, ec);
-  const bool copied = bool(ec);
-  if (copied) {
-    log::info("obb", "Hard links unavailable; copying expansion/asset {}", paths::utf8(source.filename()));
-    fs::copy_file(source, temporary);
+  const bool generated = !paks.empty() && mods::write_obb_with_paks(source, temporary, paks);
+  bool copied = generated;
+  if (!generated) {
+    if (!paks.empty())
+      log::warn("mods", "Skipped {} loose PAK(s): {} has no unique Unreal Content/Paks directory", paks.size(), name);
+    if (linked) return;
+    fs::create_hard_link(source, temporary, ec);
+    copied = bool(ec);
+    if (copied) {
+      log::info("obb", "Hard links unavailable; copying expansion/asset {}", name);
+      fs::copy_file(source, temporary);
+    }
   }
+  const bool stable = copied && !inputs.is_null() && inputs == obb_inputs(source, paks);
+  if (generated && !inputs.is_null() && !stable)
+    throw std::runtime_error("The expansion or a PAK mod changed while preparing the game. Launch again.");
   if (fs::is_directory(target) || is_link(target)) remove_tree(view, target);
   paths::replace_file(temporary, target);
   // Do not cache a copy if the source changed while it was being read.
-  if (copied && source_id && source_id == file_identity(source)) {
+  if (stable) {
     if (const auto copy_id = file_identity(target)) {
-      copies[name] = Json{{"source", identity_record(*source_id)}, {"copy", identity_record(*copy_id)}};
+      copies[name] = Json{{"source", inputs}, {"copy", identity_record(*copy_id)}};
       paths::atomic_write(sidecar, copies.dump());
     }
   }
@@ -168,16 +195,14 @@ fs::path obb_source(const fs::path& installed, const fs::path& overrides) {
   if (fs::is_regular_file(file, ec) && !is_link(file) && fs::file_size(file, ec) > 0 && !ec) return file;
   return installed;
 }
-void sync_obb_view(const fs::path& install, const fs::path& raw_view,
-                   std::span<const std::string> names, const fs::path& overrides) {
-  if (fs::weakly_canonical(install) == fs::weakly_canonical(raw_view))
+void sync_obb_view(const fs::path& raw_install, const fs::path& raw_view,
+                   std::span<const std::string> names, const fs::path& raw_overrides) {
+  // Both the per-account view and a player's mod collection can exceed
+  // MAX_PATH on Windows, even during the initial canonical path check.
+  const auto install = paths::io_path(raw_install), view = paths::io_path(raw_view);
+  const auto overrides = raw_overrides.empty() ? fs::path{} : paths::io_path(raw_overrides);
+  if (fs::weakly_canonical(install) == fs::weakly_canonical(view))
     throw std::runtime_error("OBB view must be separate from installation");
-#ifdef _WIN32
-  // Per-account expansion views repeat the package name and can exceed MAX_PATH.
-  const fs::path view{platform::native_path(raw_view)};
-#else
-  const auto& view = raw_view;
-#endif
   for (const auto& name : names)
     if (!paths::safe_name(name)) throw std::runtime_error("Invalid OBB view filename");
   fs::create_directories(view.parent_path());
@@ -202,8 +227,11 @@ void sync_obb_view(const fs::path& install, const fs::path& raw_view,
     if (entry.path().extension() == ".obb" || std::ranges::find(published, Json(name)) != published.end())
       remove_tree(view, entry.path());
   }
-  for (const auto& name : names)
-    publish_obb_file_locked(obb_source(install / paths::from_utf8(name), overrides), view);
+  const auto paks = mods::obb_paks(overrides, names);
+  for (const auto& name : names) {
+    const auto source = obb_source(install / paths::from_utf8(name), overrides);
+    publish_obb_file_locked(source, view, name == paks.main ? std::span(paks.files) : std::span<const fs::path>{});
+  }
   const Json current(std::vector<std::string>(names.begin(), names.end()));
   if (current != published) paths::atomic_write(record, current.dump());
 }
@@ -226,9 +254,13 @@ void detach_obb_file(const fs::path& raw_view, std::string_view name) {
   const auto key = std::string(name);
   // The installed file's identity: the entry's own while it is a hard link,
   // or the one recorded when it was published as a copy.
-  Json source = field(field(copies, key), "source");
-  if (!source.is_array())
-    if (const auto id = file_identity(target)) source = identity_record(*id);
+  // Disabling mods may have restored a hard link in place of an older modded copy.
+  const auto& record = field(copies, key);
+  Json source;
+  if (const auto id = file_identity(target)) {
+    if (matches_copy(record, *id)) source = field(record, "source");
+    if (!source.is_array()) source = identity_record(*id);
+  }
   auto temporary = view.parent_path() / (".obb-" + random_account_key());
   struct Cleanup { fs::path path; ~Cleanup() { std::error_code ignored; fs::remove(path, ignored); } } cleanup{temporary};
   fs::copy_file(target, temporary);

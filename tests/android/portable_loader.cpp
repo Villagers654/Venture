@@ -20,19 +20,13 @@ namespace {
 bool hidden(const XrExtensionProperties& property) {
   const char* name = property.extensionName;
   if (!std::strcmp(name, "XR_EXT_hand_tracking")) return std::getenv("VENTURE_MOCK_TRACKED_HANDS") == nullptr;
-  // The implicit Venture layer implements these on non-Meta hosts.
-  if (!std::strcmp(name, "XR_FB_touch_controller_pro") ||
-      !std::strcmp(name, "XR_META_touch_controller_plus") ||
-      !std::strcmp(name, "XR_EXT_performance_settings") ||
-      !std::strcmp(name, "XR_META_performance_metrics") ||
-      !std::strcmp(name, "XR_META_recommended_layer_resolution") ||
-      !std::strcmp(name, "XR_META_boundary_visibility")) return false;
-  if (!std::strcmp(name, "XR_META_headset_id") ||
-      !std::strcmp(name, "XR_META_spatial_entity_discovery")) return false;
+  // Keep all capabilities of the implicit layer visible to the test engine.
+  static constexpr struct { const char* name; uint32_t version; } layer[] = {
+#include "quest_layer/extensions.inc"
+  };
+  for (const auto& extension : layer)
+    if (!std::strcmp(name, extension.name)) return false;
   if (!std::strcmp(name, "XR_EXT_local_floor") || !std::strcmp(name, "XR_BD_controller_interaction")) return false;
-  if (!std::strcmp(name, "XR_FB_swapchain_update_state") || !std::strcmp(name, "XR_FB_foveation") ||
-      !std::strcmp(name, "XR_FB_foveation_configuration")) return false;
-  if (!std::strcmp(name, "XR_FB_display_refresh_rate") || !std::strcmp(name, "XR_FB_color_space")) return false;
   return std::strncmp(name, "XR_KHR_", 7) != 0;
 }
 }  // namespace

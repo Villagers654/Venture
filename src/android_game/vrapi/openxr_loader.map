@@ -1,7 +1,8 @@
-/* The Khronos loader's OpenXR entry points (openxr_loader.c); everything else stays internal. */
+/* OpenXR entry points and the game startup provider's Android initialization. */
 {
   global:
     xr*;
+    Java_org_venture_1emu_game_PlatformInit_nativeInitLoader;
   local:
     *;
 };

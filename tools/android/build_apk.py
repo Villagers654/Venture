@@ -237,7 +237,8 @@ def main() -> None:
     signed = work / "signed.apk"
     run([exe(java_bin, "java"), "-jar", tools / "lib" / "apksigner.jar", "sign", "--ks", store,
          "--ks-pass", "env:VENTURE_APK_SIGN_PASS", "--ks-key-alias", alias, "--min-sdk-version", args.min_sdk,
-         "--v1-signing-enabled", "false", "--v2-signing-enabled", "true", "--v3-signing-enabled", "true",
+         "--v1-signing-enabled", "true" if int(args.min_sdk) < 24 else "false",
+         "--v2-signing-enabled", "true", "--v3-signing-enabled", "true",
          "--out", signed, aligned], env={**os.environ, "VENTURE_APK_SIGN_PASS": password})
     run([exe(java_bin, "java"), "-jar", tools / "lib" / "apksigner.jar", "verify", "--min-sdk-version",
          args.min_sdk, signed])

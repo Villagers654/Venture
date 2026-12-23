@@ -211,16 +211,18 @@ void check(const android::Result &result, std::stop_token stop) {
   case android::Failure::none:
     return;
   case android::Failure::timeout:
-    throw std::runtime_error("Connection timed out. Check your connection and retry.");
+    throw NetworkInterrupted("Connection timed out. Check your connection and retry.");
   case android::Failure::tls:
     throw std::runtime_error(std::format(
         "The secure connection could not be verified ({}). This system's certificate store may be out of date.",
         result.message));
   case android::Failure::write:
     throw std::runtime_error("Network transfer failed (the response was refused). Check your connection and retry.");
-  default:
-    throw std::runtime_error(std::format(
+  case android::Failure::network:
+    throw NetworkInterrupted(std::format(
         "Network transfer failed ({}). Check your connection and retry.", result.message));
+  case android::Failure::stopped:
+    return; // handled above
   }
 }
 // Request headers as libcurl sends them, plus the caller's.

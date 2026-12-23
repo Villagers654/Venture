@@ -1,8 +1,11 @@
 #include "xr/haptic_sequence.h"
 #include "xr/haptic_output.h"
+#include "xr/host_xr.h"
 #include "common/log.h"
+#include "core/error.h"
 #include "core/wait.h"
 #include "core/av_telemetry.h"
+#include "platform/timed_wait.h"
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -150,7 +153,7 @@ std::vector<HapticSample> pcm_envelope(std::span<const float> input, float rate,
 namespace {
 template <class Samples>
 HostPulse consume_pulse(Samples &samples, PulseSource source = PulseSource::pcm) {
-  const bool levels = source == PulseSource::vrapi;
+  const bool levels = source != PulseSource::pcm;
   const float silence = levels ? 0.f : host_pulse_silent;
   const float step = levels ? 1.f / 255 : host_pulse_step;
   HostPulse out{0, 0, 0};
@@ -170,6 +173,9 @@ HostPulse consume_pulse(Samples &samples, PulseSource source = PulseSource::pcm)
   while (!samples.empty()) {
     const auto next = samples.front();
     const bool silent = next.amplitude <= silence;
+    // A zero VrApi byte is an explicit motor-off interval. A second hit
+    // can fall within the same 20 ms window and must not fill that gap.
+    if (source == PulseSource::vrapi && silent) break;
     if (out.span >= host_pulse_spacing) {
       const auto current = level();
       if (silent || std::abs(next.amplitude - current) > std::max(step, host_pulse_step_fraction * current))
@@ -229,7 +235,7 @@ struct Op {
   XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION};
   std::vector<float> amplitudes;
   XrDuration duration = 0;
-  std::int64_t tap_deadline = 0;
+  std::int64_t queued_ns = 0;
 };
 // Take ownership of the generated PCM block. The producer can check its
 // remaining duration at each append without walking every queued sample.
@@ -290,6 +296,10 @@ class Worker {
  public:
   std::mutex mutex;
   std::condition_variable changed, settled;
+  platform::TimedWait timer;
+  bool timed_wait = false;
+  struct End { std::int64_t due; Op stop; };
+  std::vector<End> ends;
   std::deque<Op> ops;
   std::map<Key, Stream> streams;
   std::map<Key, RenewalCap> renewals;  // plain vibrations per target (queue_vibration)
@@ -307,11 +317,14 @@ class Worker {
     thread = std::thread([this] { run(); });
   }
   ~Worker() {
-    { std::lock_guard lock(mutex); stopping = true; }
-    changed.notify_one();
+    { std::lock_guard lock(mutex); stopping = true; wake(); }
     thread.join();
   }
   // --- under mutex ---------------------------------------------------------------------------
+  void wake() {
+    if (timed_wait) timer.notify();
+    else changed.notify_one();
+  }
   void push(Op op) {
     op.action.next = nullptr;  // the caller's chain does not outlive its call
     if (op.kind == Op::Kind::stop) {
@@ -320,6 +333,8 @@ class Worker {
       });
     } else {
       std::erase_if(ops, [&](const Op &old) { return old.kind != Op::Kind::stop && old.key == op.key; });
+      if (op.api == "vrapi_buffer" || (op.api == "vrapi_simple" && op.stage == "guest_request"))
+        op.queued_ns = monotonic_ns();
     }
     if (ops.size() >= kMaxOps) {
       auto oldest = std::find_if(ops.begin(), ops.end(), [](const Op &o) { return o.kind != Op::Kind::stop; });
@@ -327,13 +342,16 @@ class Worker {
       ++dropped;
     }
     ops.push_back(std::move(op));
-    changed.notify_one();
+    wake();
   }
   void stop(std::string_view api, std::string_view stage, XrSession session, const XrHapticActionInfo &action) {
     push(Op{Op::Kind::stop, key_of(session, action), action, std::string(api), std::string(stage)});
   }
   // Ends the sequences `keep` does not name that match, stopping their output.
   template <class Keep> void withdraw(XrSession session, const XrHapticActionInfo *info, Keep keep) {
+    // Replacing a pulse also replaces its end. A stale deadline must never
+    // cut off the new effect, including a handoff to a native envelope.
+    std::erase_if(ends, [&](const End &end) { return matches(end.stop.key, session, info); });
     for (auto it = streams.begin(); it != streams.end();) {
       if (matches(it->first, session, info) && !keep(it->first, it->second)) {
         const auto action = it->second.action;
@@ -363,13 +381,24 @@ class Worker {
       // VrApi uses only one-shots. For OpenXR streams, drain preceding
       // operations (including stops) before submitting the next samples.
       batch.clear();
+      const auto now = monotonic_ns();
+      std::int64_t delay = 1'000'000'000;
+      for (auto it = ends.begin(); it != ends.end();) {
+        if (it->due <= now) {
+          batch.push_back(std::move(it->stop));
+          it = ends.erase(it);
+        } else {
+          delay = std::min(delay, it->due - now);
+          ++it;
+        }
+      }
       while (!ops.empty()) {
+        if (ops.front().queued_ns && !batch.empty()) break;
+        if (ops.front().queued_ns) prepare_vrapi(ops.front(), now);
         batch.push_back(std::move(ops.front()));
         ops.pop_front();
         if (streams.empty()) break;
       }
-      const auto now = monotonic_ns();
-      std::int64_t delay = 1'000'000'000;
       std::vector<Pulse> pulses;
       std::vector<Send> sends;
       for (auto it = streams.begin(); it != streams.end();) {
@@ -405,6 +434,13 @@ class Worker {
       }
       if (batch.empty() && pulses.empty() && sends.empty()) {
         report(now);
+        // Windows' ordinary scheduler tick can exceed an entire VrApi tap.
+        if (!ends.empty()) {
+          timed_wait = true;
+          const auto result = timer.wait_until(lock, now + delay);
+          timed_wait = false;
+          if (!result || result == -err::kETIMEDOUT) continue;
+        }
         changed.wait_for(lock, std::chrono::nanoseconds(delay));
         continue;
       }
@@ -473,14 +509,42 @@ class Worker {
     slow_calls = dropped = late_pulses = 0;
     worst_call_ns = 0;
   }
+  // Under the worker lock, immediately before this pulse becomes active.
+  void prepare_vrapi(Op &op, std::int64_t now) {
+    // One controller can block the host while the other is playing a clip.
+    // Timestamped buffers get their first-window grace. A simple request
+    // has no guest timestamp, so use the normal worker lateness limit. This
+    // affects whether it is still useful, never how long the motor runs.
+    const auto late = now - op.queued_ns;
+    auto &duration = op.kind == Op::Kind::vibrate ? op.pulse.duration : op.duration;
+    if (late >= (op.api == "vrapi_buffer" ? host_pulse_spacing : kLateNs)) {
+      if (late >= duration) {
+        ++late_pulses;
+        if (av::enabled() && op.api == "vrapi_buffer")
+          av::emit({{"kind", "haptic_buffer_drop"}, {"api", op.api}, {"reason", "host_queue"},
+                    {"submit_ns", op.queued_ns}, {"duration_ns", duration}, {"late_ns", late}});
+        op.kind = Op::Kind::stop;
+        op.stage = "host_stop";
+        return;
+      }
+      if (op.kind == Op::Kind::envelope) {
+        const auto skip = late * std::int64_t(op.amplitudes.size()) / duration;
+        op.amplitudes.erase(op.amplitudes.begin(), op.amplitudes.begin() + skip);
+      }
+      duration -= late;
+    }
+    // VirtualDesktopXR's core path rounds short requests up to 20 ms and
+    // checks for expiry at xrSyncActions. End the pulse ourselves so a short
+    // tap survives as a tap even if the game misses its next input frame.
+    if (op.kind == Op::Kind::vibrate && host_xr().runtime_name == "VirtualDesktopXR") {
+      ends.push_back({now + duration, Op{Op::Kind::stop, op.key, op.action, op.api, "host_stop"}});
+    }
+  }
   static void execute(Op &op) {
     const auto session = std::get<0>(op.key);
     switch (op.kind) {
       case Op::Kind::vibrate:
-        if (op.tap_deadline && monotonic_ns() > op.tap_deadline)
-          stop_haptic(op.api, session, op.action);
-        else
-          apply_haptic(op.api, session, op.action, op.pulse, op.stage);
+        apply_haptic(op.api, session, op.action, op.pulse, op.stage);
         break;
       case Op::Kind::stop: stop_haptic(op.api, session, op.action, op.stage); break;
       case Op::Kind::envelope: {
@@ -543,14 +607,16 @@ void cancel_sequence(XrSession session, const XrHapticActionInfo *info, bool wai
   auto &w = worker();
   std::unique_lock lock(w.mutex);
   std::erase_if(w.ops, [&](const Op &op) { return op.kind != Op::Kind::stop && matches(op.key, session, info); });
+  for (const auto &end : w.ends)
+    if (matches(end.stop.key, session, info)) w.push(end.stop);
   w.withdraw(session, info);
-  w.changed.notify_one();
+  w.wake();
   if (wait) w.settled.wait(lock, [&] { return !w.busy(session, info); });
 }
 bool haptics_settled(std::chrono::milliseconds timeout) {
   auto &w = worker();
   std::unique_lock lock(w.mutex);
-  return w.settled.wait_for(lock, timeout, [&] { return w.ops.empty() && w.active.empty(); });
+  return w.settled.wait_for(lock, timeout, [&] { return w.ops.empty() && w.active.empty() && w.ends.empty(); });
 }
 void queue_vibration(std::string_view api, XrSession session, const XrHapticActionInfo &action,
                      const XrHapticVibration &pulse, std::string_view stage) {
@@ -559,7 +625,7 @@ void queue_vibration(std::string_view api, XrSession session, const XrHapticActi
   w.withdraw(session, &action);
   const Key key = key_of(session, action);
   // The stall cap is for repeatedly renewed OpenXR buzzes. VrApi already
-  // schedules its own level timeout and exact lengths for buffered effects.
+  // has bounded frame pulses and exact lengths for buffered effects.
   const auto duration = api == "xr_core" ? w.renewals[key].duration(pulse.duration, monotonic_ns())
                                           : pulse.duration;
   if (!(pulse.amplitude > 0)) {  // validated finite and >= 0 by the caller
@@ -592,10 +658,9 @@ void release_level(std::string_view api, XrSession session, const XrHapticAction
     for (auto &op : w.ops) {
       if (op.kind != Op::Kind::vibrate || op.key != key_of(session, action) || op.api != api ||
           op.stage != "guest_request") continue;
-      // No host call yet: replace the two-second level with the actual tap.
+      // Shorten a pending tap on early release. Never extend it or reset its deadline.
       // A further stop, handoff or teardown can still withdraw this operation.
-      op.pulse.duration = length;
-      op.tap_deadline = now + host_pulse_spacing;
+      op.pulse.duration = std::min(op.pulse.duration, length);
       return;
     }
   }
@@ -633,7 +698,7 @@ XrResult queue_haptic(XrSession session, const XrHapticActionInfo &action,
       : waiting >= native_pcm_backlog ? 0
       : std::min<std::size_t>(room, std::size_t((native_pcm_backlog - waiting + pulse_ns - 1) / pulse_ns));
   it->second.samples.append(pcm_envelope(input, rate, capacity, consumed));
-  w.changed.notify_one();
+  w.wake();
   return XR_SUCCESS;
 }
 XrResult queue_envelope(XrSession session, const XrHapticActionInfo &action,
@@ -663,7 +728,7 @@ XrResult queue_envelope(XrSession session, const XrHapticActionInfo &action,
   }
   stream.samples.append(std::move(samples));
   w.streams[key_of(session, action)] = std::move(stream);
-  w.changed.notify_one();
+  w.wake();
   return XR_SUCCESS;
 }
 std::uint32_t queue_native_pcm(XrSession session, const XrHapticActionInfo &action, std::span<const float> input,
@@ -693,7 +758,7 @@ std::uint32_t queue_native_pcm(XrSession session, const XrHapticActionInfo &acti
   s.pending.insert(s.pending.end(), input.begin(), input.begin() + std::ptrdiff_t(room));
   if (room) {
     s.due = std::min(s.due, monotonic_ns());
-    w.changed.notify_one();
+    w.wake();
   }
   return std::uint32_t(room);
 }

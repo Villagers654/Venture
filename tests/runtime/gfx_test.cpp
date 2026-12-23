@@ -2035,6 +2035,49 @@ TEST_CASE("gfx multisampled render-to-texture depth survives a render pass break
   }
 }
 
+TEST_CASE("gfx VrApi preserves sRGB-encoded RGBA8 eyes through ANGLE") {
+  if (!have_angle()) return;
+  EglSession egl;
+  REQUIRE(xr::install_angle_xr_images());
+  auto *provider = xr::xr_images();
+  for (unsigned layers : {1u, 2u}) {
+    CAPTURE(layers);
+    xr::ImageDesc desc{GL_RGBA8, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, layers, 1, 1, 1};
+    GLuint texture{}, fbo{};
+    REQUIRE(provider->create_ring(desc, {&texture, 1}) == XR_SUCCESS);
+    call("glGenFramebuffers", 1, &fbo);
+    call("glBindFramebuffer", GL_FRAMEBUFFER, fbo);
+    for (unsigned layer = 0; layer < layers; ++layer) {
+      if (layers == 1)
+        call("glFramebufferTexture2D", GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+      else
+        call("glFramebufferTextureLayer", GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+      REQUIRE(call("glCheckFramebufferStatus", GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+      call("glClearColor", .25f, .5f, layer ? .25f : .75f, .5f);
+      call("glClear", GL_COLOR_BUFFER_BIT);
+    }
+    call("glBindFramebuffer", GL_FRAMEBUFFER, 0);
+    call("glDeleteFramebuffers", 1, &fbo);
+    desc.encoded_srgb = true;
+    for (unsigned size : {4u, 2u}) {
+      desc.host_width = desc.host_height = size;
+      CopyTarget target(layers, size, size, 1, VK_FORMAT_R8G8B8A8_SRGB);
+      REQUIRE(provider->copy_to_image(texture, target.image, desc, 0, true) == XR_SUCCESS);
+      const auto bytes = target.read();
+      for (unsigned layer = 0; layer < layers; ++layer) {
+        const auto p = layer * size * size * 4;
+        CHECK(std::abs(int(bytes[p]) - 64) <= 2);
+        CHECK(std::abs(int(bytes[p + 1]) - 128) <= 2);
+        CHECK(std::abs(int(bytes[p + 2]) - (layer ? 64 : 191)) <= 2);
+        CHECK(std::abs(int(bytes[p + 3]) - 128) <= 1);
+      }
+      REQUIRE(provider->release_images({&target.image, 1}) == XR_SUCCESS);
+    }
+    provider->destroy_ring({&texture, 1});
+    CHECK(call("glGetError") == GL_NO_ERROR);
+  }
+}
+
 TEST_CASE("gfx XR staging exports every GLES ring layer for Vulkan and hands it back") {
   // OpenXR GLES chains stage the ring into per-layer exported images that the
   // host copy reads directly (a Beat Saber report ran out of VRAM with four

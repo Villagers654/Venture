@@ -11,12 +11,14 @@ import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
 import java.io.File;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
 /**
  * The game's side of the Venture app's Platform broker (PlatformService):
- * one Binder call per request from the Platform loader, which calls call()
- * from its own threads. The binding starts at application start and comes
+ * one Binder call per request from the Platform loader, including synchronous
+ * calls during activity startup. The binding starts at application start and comes
  * back by itself if the Venture app's process restarts.
  */
 final class PlatformBroker {
@@ -31,6 +33,10 @@ final class PlatformBroker {
     private static final String UNAVAILABLE = "{\"error\":-20003}";
 
     private static final Object lock = new Object();
+    // The engine can ask for its identity on the main thread in onCreate,
+    // or block that thread waiting for a worker's first SDK call. Deliver
+    // connection events in order without needing the main looper to run.
+    private static final Executor callbacks = Executors.newSingleThreadExecutor();
     private static Context context;
     private static IBinder binder;
     private static boolean binding;
@@ -74,10 +80,8 @@ final class PlatformBroker {
 
         @Override
         public void onNullBinding(ComponentName name) {
-            synchronized (lock) {
-                binding = false;
-                lock.notifyAll();
-            }
+            // Both outcomes end this binding and require an explicit unbind.
+            onBindingDied(name);
         }
     };
 
@@ -119,7 +123,7 @@ final class PlatformBroker {
         Intent intent = new Intent();
         intent.setClassName(VENTURE, SERVICE);
         try {
-            binding = context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
+            binding = context.bindService(intent, Context.BIND_AUTO_CREATE, callbacks, connection);
         } catch (SecurityException e) {
             binding = false;
         }

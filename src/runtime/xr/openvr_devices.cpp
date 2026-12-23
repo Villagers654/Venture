@@ -16,7 +16,7 @@ constexpr std::uint32_t kInvalidDevice = 0xFFFFFFFFu;  // k_unTrackedDeviceIndex
 constexpr std::int32_t kLeftHand = 1, kRightHand = 2;  // TrackedControllerRole_LeftHand / RightHand
 constexpr std::int32_t kRenderModelName = 1003;        // Prop_RenderModelName_String
 struct SystemTable {
-  void* f[28];
+  void* f[34];
   std::uint32_t device_for_role(std::int32_t role) const {
     return reinterpret_cast<std::uint32_t (*)(std::int32_t)>(f[17])(role);
   }
@@ -68,5 +68,32 @@ std::array<std::string, 2> openvr_controller_render_models() {
     if (!error && size > 1 && size <= sizeof(name)) out[std::size_t(hand)].assign(name, size - 1);
   }
   return out;
+}
+
+std::optional<bool> openvr_right_menu() {
+  // IVRSystem_022::GetControllerState, VRControllerState_t. OpenVR preserves
+  // its original 4-byte packing on Linux and macOS.
+#ifndef _WIN32
+#pragma pack(push, 4)
+#endif
+  struct State {
+    std::uint32_t packet;
+    std::uint64_t pressed, touched;
+    float axes[5][2];
+  };
+#ifndef _WIN32
+#pragma pack(pop)
+  static_assert(sizeof(State) == 60);
+#else
+  static_assert(sizeof(State) == 64);
+#endif
+  const auto* system = system_table();
+  if (!system || !system->f[33]) return {};
+  const auto device = system->device_for_role(kRightHand);
+  if (device == kInvalidDevice || !system->connected(device)) return {};
+  State state{};
+  using GetState = bool (*)(std::uint32_t, State*, std::uint32_t);
+  if (!reinterpret_cast<GetState>(system->f[33])(device, &state, sizeof(state))) return {};
+  return (state.pressed & (1ull << 1)) != 0;  // k_EButton_ApplicationMenu
 }
 }  // namespace venture::xr

@@ -1864,6 +1864,38 @@ TEST_CASE("A runtime that reports Touch for Touch Plus controllers: the report a
   CHECK(json.find("\"right\":\"/interaction_profiles/meta/touch_controller_plus\"") != std::string::npos);
 }
 
+TEST_CASE("Only a Sense Options menu button behind Touch uses the OpenVR right menu") {
+  using venture::xr::sense_options_hold;
+  ScopedModels models({"{playstation_vr2}playstation_vr2_sense_left", "{playstation_vr2}playstation_vr2_sense_right"});
+  Config config;
+  auto& menu = config[std::string(kSenseProfilePath)].menu;
+  menu = {MenuMode::button, "/user/hand/right/input/options_mndx/click", {}, 500};
+  {
+    ScopedControls controls(encode(config));
+    CHECK(sense_options_hold(kTouchProfilePath) == 0);
+    CHECK_FALSE(sense_options_hold(kSenseProfilePath));
+    CHECK_FALSE(sense_options_hold(kTouchPlusProfilePath));
+    venture::xr::override_controller_models(std::array<std::string, 2>{"", "oculus_quest2_controller_right"});
+    CHECK_FALSE(sense_options_hold(kTouchProfilePath));
+    venture::xr::override_controller_models(std::array<std::string, 2>{"", "playstation_vr2_sense_right"});
+  }
+  menu.mode = MenuMode::hold;
+  {
+    ScopedControls controls(encode(config));
+    CHECK(sense_options_hold(kTouchProfilePath) == 500'000'000);
+  }
+  menu.mode = MenuMode::chord;
+  menu.second = "/user/hand/left/input/thumbstick/click";
+  {
+    ScopedControls controls(encode(config));
+    CHECK_FALSE(sense_options_hold(kTouchProfilePath));
+  }
+  menu.mode = MenuMode::button;
+  menu.first = "/user/hand/right/input/cross_mndx/click";
+  ScopedControls controls(encode(config));
+  CHECK_FALSE(sense_options_hold(kTouchProfilePath));
+}
+
 TEST_CASE("SteamVR Sense controllers use Sense remaps on Touch and report Sense to the launcher") {
   venture::test::ScopedMenuMode automatic("");
   ScopedModels models({"{playstation_vr2}playstation_vr2_sense_left", "{playstation_vr2}playstation_vr2_sense_right"});
