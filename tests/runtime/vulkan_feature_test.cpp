@@ -29,6 +29,7 @@ void VKAPI_CALL properties2(VkPhysicalDevice, VkPhysicalDeviceProperties2* value
 }
 struct FormatProbe {
   unsigned legacy = 0, extended = 0, features = 0;
+  unsigned hdr_queries = 0;
   unsigned images = 0;
   VkResult image_result = VK_SUCCESS;
   VkFormat image_format{};
@@ -47,6 +48,7 @@ void VKAPI_CALL features(VkPhysicalDevice, VkPhysicalDeviceFeatures* out) {
 }
 void VKAPI_CALL formats(VkPhysicalDevice, VkFormat f, VkFormatProperties* value) {
   ++formats_seen.legacy;
+  if (f == VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK) ++formats_seen.hdr_queries;
   *value = {};
   if ((formats_seen.missing_r32 && f == VK_FORMAT_R32_SFLOAT) ||
       (formats_seen.missing_eac && f == VK_FORMAT_EAC_R11_SNORM_BLOCK)) return;
@@ -230,25 +232,23 @@ TEST_CASE("OS quit idles a guest-owned Vulkan device without destroying its live
   }
   CHECK(quit_destroy_calls == 0);
 }
-struct DensityProbe {
+struct ExtensionProbe {
   bool active = false, native = false;
   VkResult result = VK_SUCCESS;
   unsigned counts = 0;
+  const char* name = VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME;
 };
-thread_local DensityProbe density;
-VkResult VKAPI_CALL density_extensions(VkPhysicalDevice, const char*, std::uint32_t* count, VkExtensionProperties* out) {
-  if (!out) ++density.counts;
-  if (density.result != VK_SUCCESS) return density.result;
-  *count = density.native ? 1 : 0;
-  if (density.native && out) std::strcpy(out->extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+thread_local ExtensionProbe extensions;
+VkResult VKAPI_CALL device_extensions(VkPhysicalDevice, const char*, std::uint32_t* count, VkExtensionProperties* out) {
+  if (!out) ++extensions.counts;
+  if (extensions.result != VK_SUCCESS) return extensions.result;
+  *count = extensions.native ? 1 : 0;
+  if (extensions.native && out) std::strcpy(out->extensionName, extensions.name);
   return VK_SUCCESS;
 }
-void VKAPI_CALL density_destroy(VkInstance, const VkAllocationCallbacks*) {}
 PFN_vkVoidFunction VKAPI_CALL proc(VkInstance, const char* name) {
-  if (density.active && std::strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
-    return reinterpret_cast<PFN_vkVoidFunction>(density_extensions);
-  if (density.active && std::strcmp(name, "vkDestroyInstance") == 0)
-    return reinterpret_cast<PFN_vkVoidFunction>(density_destroy);
+  if (extensions.active && std::strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(device_extensions);
   if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
     return reinterpret_cast<PFN_vkVoidFunction>(device_proc);
   if (std::strcmp(name, "vkGetPhysicalDeviceImageFormatProperties") == 0)
@@ -537,6 +537,54 @@ TEST_CASE("Vulkan format queries reuse host properties and preserve native 64-bi
   CHECK(properties.formatProperties.optimalTilingFeatures == VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
 }
 
+TEST_CASE("ASTC HDR format queries require the host extension or core Vulkan 1.3") {
+  using namespace venture;
+  auto physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0x7500});
+  auto instance = reinterpret_cast<VkInstance>(std::uintptr_t{0x7600});
+  const auto saved = host_properties.apiVersion;
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  info.pApplicationInfo = &app;
+  auto check = [&](unsigned api, unsigned device, bool extension, bool native) {
+    app.apiVersion = api;
+    host_properties.apiVersion = device;
+    formats_seen = {};
+    extensions = {true, extension, VK_SUCCESS, 0, VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME};
+    vulkan::adopt_instance(instance, info);
+    vulkan::adopt_physical_device(instance, physical);
+    const auto format = VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK;
+    VkFormatProperties legacy{};
+    VkFormatProperties2 newer{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+    if (extension) {
+      // A failed enumeration must neither submit an invalid query nor
+      // permanently hide native support for this physical device.
+      extensions.result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      test::vk_call("vkGetPhysicalDeviceFormatProperties", physical, format, &legacy);
+      CHECK((legacy.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0);
+      CHECK(formats_seen.hdr_queries == 0);
+      extensions.result = VK_SUCCESS;
+    }
+    test::vk_call("vkGetPhysicalDeviceFormatProperties", physical, format, &legacy);
+    test::vk_call("vkGetPhysicalDeviceFormatProperties2", physical, format, &newer);
+    CHECK((legacy.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0);
+    CHECK(newer.formatProperties.optimalTilingFeatures == legacy.optimalTilingFeatures);
+    CHECK(formats_seen.hdr_queries == (native ? 1 : 0));
+    CHECK(formats_seen.extended == (native ? 1 : 0));
+    if (api >= VK_API_VERSION_1_3 && device >= VK_API_VERSION_1_3)
+      CHECK(extensions.counts == 0);
+    else
+      CHECK(extensions.counts == (vulkan::physical_query_version(physical) ? 1u : 2u) + extension);
+    test::vk_call("vkDestroyInstance", instance, nullptr);
+  };
+  check(VK_API_VERSION_1_2, VK_API_VERSION_1_3, false, false);
+  check(VK_API_VERSION_1_2, VK_API_VERSION_1_2, true, true);
+  check(VK_API_VERSION_1_3, VK_API_VERSION_1_3, false, true);
+  check(VK_API_VERSION_1_3, VK_API_VERSION_1_2, false, false);
+  extensions = {};
+  formats_seen = {};
+  host_properties.apiVersion = saved;
+}
+
 TEST_CASE("Vulkan compressed features require a sampleable backing or native support for every format") {
   auto physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0x1000});
   VkPhysicalDeviceFeatures features{};
@@ -684,16 +732,16 @@ TEST_CASE("Vulkan density map capabilities recover from enumeration errors and r
   const auto* setting = environment::getenv("VENTURE_VULKAN_QUEST_DENSITY_MAPS");
   const bool requested = !setting || std::string_view(setting) != "0";
   for (bool native : {false, true, false}) {
-    density = {true, native, VK_ERROR_OUT_OF_HOST_MEMORY};
+    extensions = {true, native, VK_ERROR_OUT_OF_HOST_MEMORY};
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     vulkan::adopt_instance(instance, info);
     vulkan::adopt_physical_device(instance, physical);
     CHECK_FALSE(vulkan::emulated_density_maps(physical));
-    density.result = VK_SUCCESS;
+    extensions.result = VK_SUCCESS;
     CHECK(vulkan::emulated_density_maps(physical) == (requested && !native));
     CHECK(vulkan::emulated_density_maps(physical) == (requested && !native));
-    CHECK(density.counts == (requested ? 2u : 0u));
+    CHECK(extensions.counts == (requested ? 2u : 0u));
     test::vk_call("vkDestroyInstance", instance, nullptr);
   }
-  density = {};
+  extensions = {};
 }

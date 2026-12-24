@@ -111,7 +111,7 @@ add_custom_command(OUTPUT ${vk_generated}/texture_decode.inc
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
     ${vk_generated}/texture_decode.spv ${vk_generated}/texture_decode.inc
   DEPENDS glslang-standalone shaders/decode.comp shaders/astc_decompressor.glsl
-    shaders/astc_lookup_tables.glsl ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
+    ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
   VERBATIM)
 add_custom_command(OUTPUT ${vk_generated}/etc2_decode.inc
   COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.0
@@ -168,7 +168,7 @@ foreach(mode float_array srgb_array float_volume srgb_volume unorm_array unorm_v
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
       ${vk_generated}/texture_decode_${mode}.spv ${vk_generated}/texture_decode_${mode}.inc
     DEPENDS glslang-standalone shaders/decode.comp shaders/astc_decompressor.glsl
-      shaders/astc_lookup_tables.glsl ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
+      ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
     VERBATIM)
   target_sources(venture_vulkan PRIVATE ${vk_generated}/texture_decode_${mode}.inc)
 endforeach()

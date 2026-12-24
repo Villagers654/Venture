@@ -179,6 +179,7 @@ PFN_vkVoidFunction raw_device_proc(VkDevice device, const char* name);
 // this bypasses result-observer wrappers, which resolve the driver again at call time.
 PFN_vkVoidFunction cleanup_device_proc(VkDevice device, const char* name);
 PFN_vkVoidFunction raw_physical_proc(VkPhysicalDevice physical, const char* name);
+std::uint32_t physical_instance_version(VkPhysicalDevice physical);
 // Zero for unregistered physicals and reference forwarding, which bypass caches.
 std::uint32_t physical_query_version(VkPhysicalDevice physical);
 VkDevice command_device(VkCommandBuffer command);

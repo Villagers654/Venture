@@ -3202,12 +3202,14 @@ PFN_vkVoidFunction raw_physical_proc_uncached(VkPhysicalDevice physical, const c
     }
   return nullptr;
 }
-std::uint32_t physical_query_version(VkPhysicalDevice physical) {
-  if (reference_forwarding) return 0;
+std::uint32_t physical_instance_version(VkPhysicalDevice physical) {
   std::lock_guard lock(state_lock);
   if (auto p = physicals.find(physical); p != physicals.end())
     if (auto i = instances.find(p->second); i != instances.end()) return i->second.version;
   return 0;
+}
+std::uint32_t physical_query_version(VkPhysicalDevice physical) {
+  return reference_forwarding ? 0 : physical_instance_version(physical);
 }
 PFN_vkVoidFunction raw_physical_proc(VkPhysicalDevice physical, const char* name) {
   if (reference_forwarding) return raw_physical_proc_uncached(physical, name);

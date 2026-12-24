@@ -121,9 +121,11 @@ void checked(VkResult result) {
 }
 std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) { return a / b + (a % b != 0); }
 std::atomic<bool> emulation_forced{false};
+bool astc_hdr(VkFormat format) {
+  return format >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && format <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK;
+}
 bool astc(VkFormat format) {
-  return (format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) ||
-         (format >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && format <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK);
+  return (format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) || astc_hdr(format);
 }
 // Vulkan "Lifetime of Retrieved Results" makes raw format features invariant
 // for the same physical device and parameters. Keep the three query shapes
@@ -155,12 +157,13 @@ struct NativeFormats {
   };
   std::optional<Limits> limits;
   std::optional<VkPhysicalDeviceFeatures> features;
+  std::optional<bool> hdr_extension;
   bool all_sampled = false;
 
   template <class T, class Query>
   T read(Table<T>& table, VkFormat f, Query query) {
     auto index = static_cast<std::size_t>(f);
-    if (f >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && f <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK)
+    if (astc_hdr(f))
       index = core + (f - VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK);
     else if (index >= core)
       return query();
@@ -186,11 +189,12 @@ struct NativeFormats {
     if (cache && cache->key == before) cache->limits = result;
     return result;
   }
-  bool supports_flags2() {
+  static bool core_1_3(VkPhysicalDevice p, NativeFormats* cache) {
+    const auto version = cache ? cache->version : physical_instance_version(p);
     if (version < VK_API_VERSION_1_3) return false;
-    const auto before = key;
-    const auto result = read_limits(before.physical, this);
-    return key == before && result && result->api_version >= VK_API_VERSION_1_3;
+    const auto before = cache ? cache->key : Key{};
+    const auto result = read_limits(p, cache);
+    return (!cache || cache->key == before) && result && result->api_version >= VK_API_VERSION_1_3;
   }
 };
 
@@ -211,17 +215,38 @@ NativeFormats* native_formats(VkPhysicalDevice physical) {
     formats->wide.valid.reset();
     formats->limits.reset();
     formats->features.reset();
+    formats->hdr_extension.reset();
     formats->all_sampled = false;
   }
   return formats->version ? formats : nullptr;
 }
+// Before Vulkan 1.3 even a format-properties query needs the host's
+// ASTC HDR extension. The guest can still use our FP16 backing without it.
+bool can_query_astc_hdr(VkPhysicalDevice p, NativeFormats*& formats) {
+  if (formats && formats->hdr_extension) return *formats->hdr_extension;
+  const auto before = formats ? formats->key : NativeFormats::Key{};
+  if (NativeFormats::core_1_3(p, formats)) return true;
+  auto enumerate = phys<PFN_vkEnumerateDeviceExtensionProperties>(p, "vkEnumerateDeviceExtensionProperties");
+  if (!enumerate) return false;
+  std::vector<VkExtensionProperties> extensions;
+  auto result = gfx::enumerate_vulkan(extensions, [&](auto n, auto out) { return enumerate(p, nullptr, n, out); });
+  const bool supported = std::ranges::any_of(extensions, [](const auto& e) {
+    return std::string_view(e.extensionName) == VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME;
+  });
+  // A host callback may have switched the thread's cache to another device.
+  if (formats && formats->key != before) formats = nullptr;
+  if (result == VK_SUCCESS && formats) formats->hdr_extension = supported;
+  return supported;
+}
 VkFormatProperties native_format_properties(VkPhysicalDevice p, VkFormat f) {
+  auto* formats = native_formats(p);
+  if (astc_hdr(f) && !can_query_astc_hdr(p, formats)) return {};
   auto query = [&] {
     VkFormatProperties properties{};
     phys<PFN_vkGetPhysicalDeviceFormatProperties>(p, "vkGetPhysicalDeviceFormatProperties")(p, f, &properties);
     return properties;
   };
-  if (auto* formats = native_formats(p)) return formats->read(formats->legacy, f, query);
+  if (formats) return formats->read(formats->legacy, f, query);
   return query();
 }
 void native_format_properties2(VkPhysicalDevice p, VkFormat f, VkFormatProperties2* out) {
@@ -229,6 +254,10 @@ void native_format_properties2(VkPhysicalDevice p, VkFormat f, VkFormatPropertie
     phys<PFN_vkGetPhysicalDeviceFormatProperties2>(p, "vkGetPhysicalDeviceFormatProperties2")(p, f, out);
   };
   auto* formats = native_formats(p);
+  if (astc_hdr(f) && !can_query_astc_hdr(p, formats)) {
+    out->formatProperties = {};
+    return;
+  }
   if (!formats) return query();
   if (!out->pNext) {
     out->formatProperties = formats->read(formats->plain, f, [&] {
@@ -240,7 +269,7 @@ void native_format_properties2(VkPhysicalDevice p, VkFormat f, VkFormatPropertie
   auto* next = static_cast<VkBaseOutStructure*>(out->pNext);
   // Extension arrays can be in/out. Only store an isolated core flags2 result
   // when both the instance and physical device support that structure.
-  if (next->sType != VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 || next->pNext || !formats->supports_flags2())
+  if (next->sType != VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 || next->pNext || !NativeFormats::core_1_3(p, formats))
     return query();
   auto& wide = *reinterpret_cast<VkFormatProperties3*>(next);
   auto result = formats->read(formats->wide, f, [&] {
@@ -510,7 +539,7 @@ struct Image {
   std::shared_ptr<void> decoded_allocation;
   std::mutex binding_mutex;
   VkMemoryRequirements guest_requirements{};
-  bool memory_bound = false;
+  std::atomic<bool> guest_bound{false};
   TextureFormat format;  // the guest's create format: block geometry for copies
   TextureStorage storage;
   VkImageCreateInfo info{};
@@ -1123,12 +1152,15 @@ void decode_mip(VkCommandBuffer cmd, const std::shared_ptr<Image>& img, std::uin
     skipped_texture(std::format("decoding a {}x{} texture mip", extent.width, extent.height), failure.result);
     return;
   }
-  // This execution dependency also finishes the previous decode's transfer
-  // reads before a new dispatch writes reused output scratch. Each plane has
-  // separate storage because all planes are dispatched before their copies.
+  // Even disjoint guest updates copy the entire decoded mip back to the
+  // image. Order those transfer writes too, including across command buffers.
+  // The execution dependency also finishes earlier transfer reads of scratch
+  // before the next decode reuses it.
   memory_barrier(d, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (img->pageable_source ? VK_PIPELINE_STAGE_HOST_BIT : 0),
-                 VK_ACCESS_SHADER_READ_BIT | (img->pageable_source ? VK_ACCESS_HOST_READ_BIT : 0));
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                     (img->pageable_source ? VK_PIPELINE_STAGE_HOST_BIT : 0),
+                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                     (img->pageable_source ? VK_ACCESS_HOST_READ_BIT : 0));
   {
     std::lock_guard lock(texture_lock);
     command_state[cmd].resources.push_back(img);
@@ -1940,15 +1972,22 @@ void VKAPI_CALL image_requirements2(VkDevice d, const VkImageMemoryRequirementsI
   }
   vk<PFN_vkGetImageMemoryRequirements2>(d, "vkGetImageMemoryRequirements2")(d, info, out);
 }
+// Called with binding_mutex held. A guest can create a view before its
+// first bind. Vulkan requires the host image to be backed by then, and
+// Venture owns that backing independently of the guest's allocation.
+VkResult ensure_decoded_memory(VkDevice d, Image& img) {
+  if (img.decoded_allocation) return VK_SUCCESS;
+  const auto result = bind_decoded_image(d, img.image, img.decoded_allocation);
+  if (result == VK_SUCCESS && census::enabled()) census::bound(d, img.image);
+  return result;
+}
 VkResult bind_private_image(VkDevice d, const std::shared_ptr<Image>& img) {
   // Serialize only competing binds of this image, never unrelated texture
   // creation or command recording while the driver allocates pooled memory.
   std::lock_guard lock(img->binding_mutex);
-  if (img->memory_bound) return VK_ERROR_VALIDATION_FAILED;
-  const auto r = bind_decoded_image(d, img->image, img->decoded_allocation);
-  if (r != VK_SUCCESS) return r;
-  img->memory_bound = true;
-  if (census::enabled()) census::bound(d, img->image);
+  if (img->guest_bound.load(std::memory_order_relaxed)) return VK_ERROR_VALIDATION_FAILED;
+  if (auto r = ensure_decoded_memory(d, *img); r != VK_SUCCESS) return r;
+  img->guest_bound.store(true, std::memory_order_release);
   return VK_SUCCESS;
 }
 VkResult VKAPI_CALL bind_image(VkDevice d, VkImage handle, VkDeviceMemory memory, VkDeviceSize offset) {
@@ -2128,6 +2167,10 @@ VkResult VKAPI_CALL create_view(VkDevice d, const VkImageViewCreateInfo* info,
     }
     copy.image = img->plane(view->plane);
     copy.format = view->format;
+    if (!view->plane && !img->guest_bound.load(std::memory_order_acquire)) {
+      std::lock_guard lock(img->binding_mutex);
+      if (auto r = ensure_decoded_memory(d, *img); r != VK_SUCCESS) return r;
+    }
     if (view->plane && img->companions[view->plane - 1]->lazy) {
       // Cancel/reclaim retirement before the activation path takes texture_lock.
       std::shared_ptr<Buffer> source;

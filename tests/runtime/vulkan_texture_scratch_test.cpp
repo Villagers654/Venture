@@ -146,10 +146,18 @@ void VKAPI_CALL copy_image(VkCommandBuffer, VkBuffer b, VkImage, VkImageLayout, 
   copies.push_back(b);
 }
 void VKAPI_CALL barrier(VkCommandBuffer, VkPipelineStageFlags source, VkPipelineStageFlags dest,
-                        VkDependencyFlags, unsigned, const VkMemoryBarrier*, unsigned,
+                        VkDependencyFlags, unsigned count, const VkMemoryBarrier* barriers, unsigned,
                         const VkBufferMemoryBarrier*, unsigned, const VkImageMemoryBarrier*) {
-  if ((source & VK_PIPELINE_STAGE_TRANSFER_BIT) && (dest & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT))
-    ++transfer_compute_dependencies;
+  if (!(source & VK_PIPELINE_STAGE_TRANSFER_BIT) || !(dest & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)) return;
+  ++transfer_compute_dependencies;
+  if (lazy_mock) return;
+  // The same barrier that makes the shadow readable must order full-mip
+  // writebacks even when the guest updates disjoint parts of the image.
+  CHECK((dest & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0);
+  REQUIRE(count == 1);
+  CHECK((barriers[0].srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) != 0);
+  CHECK((barriers[0].dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0);
+  CHECK((barriers[0].dstAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) != 0);
 }
 void VKAPI_CALL properties(VkPhysicalDevice, VkPhysicalDeviceProperties* out) {
   *out = {}; out->limits.maxStorageBufferRange = 1 << 20;
@@ -274,7 +282,9 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
     copies.clear(); transfer_compute_dependencies = 0;
     for (unsigned upload_index = 0; upload_index < 32; ++upload_index) {
       VkBufferImageCopy region{};
-      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {8, 8, 1};
+      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.imageOffset.x = (upload_index % 2) * 4;
+      region.imageExtent = {4, 8, 1};
       vk_call("vkCmdCopyBufferToImage", command, upload, image,
               VK_IMAGE_LAYOUT_GENERAL, 1u, &region);
     }
