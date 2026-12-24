@@ -3,6 +3,7 @@
 #include "launcher/diagnosis.h"
 #include "launcher/updater.h"
 #include "common/environment.h"
+#include "common/digest.h"
 #include "common/http/client.h"
 #include "common/injected_modules.h"
 #include "common/library/library.h"
@@ -1799,6 +1800,30 @@ fs::path write_debug_report(const DebugReport &request) {
       }
       out += std::format("\n=== {} (written {}) ===\n{}", paths::utf8(crash.filename()), local_time(crash_time), text);
       if (!text.empty() && text.back() != '\n') out += '\n';
+    }
+    if (package == "com.rustltd.h3vr2") {
+      out += "\n=== H3VR2 archive diagnostics ===\n";
+      if (!request.plan.empty()) {
+        const auto dir = request.plan.parent_path();
+        const auto archive = dir / "footlong.base.hdog";
+        try {
+          if (paths::within(dir, archive) && fs::is_regular_file(archive)) {
+            std::ifstream input(archive, std::ios::binary);
+            out += "Installed footlong.base.hdog SHA-256 " + digest::sha256(input) + "\n";
+          }
+        } catch (const std::exception&) {
+          out += "Could not hash the installed archive.\n";
+        }
+      }
+      // A busy session can push the load failure out of both log excerpts.
+      std::ifstream runtime(runtime_log);
+      unsigned kept = 0;
+      for (std::string line; kept < 320 && std::getline(runtime, line);)
+        if (line.find(" [bundle-io] ") != std::string::npos) {
+          out += line.substr(0, 300) + "\n";
+          ++kept;
+        }
+      if (!kept) out += "No archive snapshots captured.\n";
     }
     facts_section(out, logs / (base + ".log"));
     timeline_section(out, logs / (base + ".log"));

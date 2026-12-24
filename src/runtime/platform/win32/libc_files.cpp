@@ -1,3 +1,4 @@
+#include "hle/libc/bundle_trace.h"
 #include "hle/libc/vfs.h"
 #include "core/os_quit.h"
 #include "platform/win32/file_mutation.h"
@@ -292,7 +293,12 @@ class DiskFile final : public File {
   }
   std::int64_t read(void* p, std::uint64_t n) override {
     std::lock_guard lock(mutex);
-    return io(handle_, false, p, n);
+    if (!bundle_trace::matches(path)) return io(handle_, false, p, n);
+    LARGE_INTEGER position;
+    const auto offset = SetFilePointerEx(handle_, {}, &position, FILE_CURRENT) ? position.QuadPart : -1;
+    const auto r = io(handle_, false, p, n);
+    bundle_trace::record("read", offset, n, r, p);
+    return r;
   }
   std::int64_t write(const void* p, std::uint64_t n) override {
     std::lock_guard lock(mutex);
@@ -333,13 +339,19 @@ class DiskFile final : public File {
     CloseHandle(handle);
     return r;
   }
-  std::int64_t pread(void* p, std::uint64_t n, std::int64_t off) override { return positioned(false, p, n, off); }
+  std::int64_t pread(void* p, std::uint64_t n, std::int64_t off) override {
+    const auto r = positioned(false, p, n, off);
+    if (bundle_trace::matches(path)) bundle_trace::record("pread", off, n, r, p);
+    return r;
+  }
   std::int64_t pwrite(const void* p, std::uint64_t n, std::int64_t off) override { return positioned(true, const_cast<void*>(p), n, off); }
   std::int64_t seek(std::int64_t off, int whence) override {
     if (whence < 0 || whence > 2) return -err::einval;
     std::lock_guard lock(mutex);
     LARGE_INTEGER distance, position; distance.QuadPart = off;
-    return SetFilePointerEx(handle_, distance, &position, whence) ? position.QuadPart : error();
+    const auto r = SetFilePointerEx(handle_, distance, &position, whence) ? position.QuadPart : error();
+    if (bundle_trace::matches(path)) bundle_trace::seek(off, whence, r);
+    return r;
   }
   int stat(Stat* s) override { return fill(handle_, s); }
   int truncate(std::int64_t n) override {

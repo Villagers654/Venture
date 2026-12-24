@@ -241,6 +241,15 @@ void configure_game(const std::filesystem::path& install,
   sync_obb_view(std::filesystem::absolute(install), config.obb_dir, obb_names, overrides);
   log::info("launch", "Expansion view ready in {:.3f} s",
             std::chrono::duration<double>(std::chrono::steady_clock::now() - expansion_start).count());
+  if (config.package == "com.rustltd.h3vr2") {
+    const auto archive = config.obb_dir / "footlong.base.hdog";
+    std::error_code ec;
+    const bool same = std::filesystem::equivalent(archive, install / "footlong.base.hdog", ec);
+    const int identity_error = ec.value();
+    const auto size = std::filesystem::file_size(archive, ec);
+    log::info("bundle-io", "guest archive size={} stat_error={} same_file_as_install={} identity_error={} overrides={}",
+              size, ec.value(), same, identity_error, !overrides.empty());
+  }
   // Installed mods (.qmod) and their loader at the /sdcard paths the loader reads.
   try {
     mods::sync(mod_root, config.package, config.data_dir);

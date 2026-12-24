@@ -7,6 +7,7 @@
 
 #include "common/log.h"
 #include "core/linker.h"
+#include "hle/libc/bundle_trace.h"
 #include "hle/libc/libc_a.h"
 #include "platform/memory.h"
 namespace venture::hle::libc {
@@ -76,6 +77,7 @@ void host_logger(const LogMessage* m) {
   }
   log::write(level(m->priority), tag, message);
   if (m->priority >= 6) {  // ANDROID_LOG_ERROR, ANDROID_LOG_FATAL
+    if (tag == "Unity" && bundle_trace::failure(message)) bundle_trace::dump();
     std::lock_guard lock(tag_mutex);
     last_error = tag + ": " + std::string(message.substr(0, 400));
   }

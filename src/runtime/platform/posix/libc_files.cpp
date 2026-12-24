@@ -1,3 +1,4 @@
+#include "hle/libc/bundle_trace.h"
 #include "hle/libc/vfs.h"
 #include "core/os_quit.h"
 #include <fcntl.h>
@@ -44,8 +45,12 @@ class DiskFile final : public File {
   }
   std::int64_t read(void* p, std::uint64_t n) override {
     std::lock_guard lock(mutex);
+    const bool trace = bundle_trace::matches(path);
+    const auto offset = trace ? ::lseek(fd_, 0, SEEK_CUR) : 0;
     auto r = ::read(fd_, p, n);
-    return r < 0 ? native_error() : r;
+    if (r < 0) r = native_error();
+    if (trace) bundle_trace::record("read", offset, n, r, p);
+    return r;
   }
   std::int64_t write(const void* p, std::uint64_t n) override {
     os_quit::DiskWrite writing;
@@ -59,7 +64,9 @@ class DiskFile final : public File {
   }
   std::int64_t pread(void* p, std::uint64_t n, std::int64_t off) override {
     auto r = ::pread(fd_, p, n, off);
-    return r < 0 ? native_error() : r;
+    if (r < 0) r = native_error();
+    if (bundle_trace::matches(path)) bundle_trace::record("pread", off, n, r, p);
+    return r;
   }
   std::int64_t pwrite(const void* p, std::uint64_t n, std::int64_t off) override {
     os_quit::DiskWrite writing;
@@ -69,7 +76,9 @@ class DiskFile final : public File {
   std::int64_t seek(std::int64_t off, int whence) override {
     std::lock_guard lock(mutex);
     auto r = ::lseek(fd_, off, whence);
-    return r < 0 ? native_error() : r;
+    if (r < 0) r = native_error();
+    if (bundle_trace::matches(path)) bundle_trace::seek(off, whence, r);
+    return r;
   }
   int stat(Stat* s) override {
     struct ::stat native;

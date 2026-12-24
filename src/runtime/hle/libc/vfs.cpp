@@ -1,3 +1,4 @@
+#include "bundle_trace.h"
 #include "common/paths.h"
 #include "common/saves_migration.h"
 #include "vfs.h"
@@ -610,7 +611,10 @@ std::int64_t fd_write(int fd, const void* p, std::uint64_t n) {
 std::int64_t fd_pread(int fd, void* p, std::uint64_t n, std::int64_t off) {
   auto f = FdTable::get().file(fd);
   if (!f || (f->flags.load() & 3) == 1) return -err::ebadf;
-  if (off < 0 || n > INT64_MAX) return -err::einval;
+  if (off < 0 || n > INT64_MAX) {
+    if (bundle_trace::matches(f->path)) bundle_trace::record("pread", off, n, -err::einval);
+    return -err::einval;
+  }
   if (n && !p) return -err::efault;
   const auto start = file_io_trace::start();
   auto r = f->pread(p, n, off);
