@@ -79,6 +79,12 @@ std::string describe_linux(const LinuxFacts& facts) {
   return out;
 }
 
+std::string_view install_conflict(std::int64_t installed_version, bool signed_by_venture) {
+  if (installed_version < 0 || signed_by_venture) return {};
+  return "Venture cannot verify the installed copy with this headset's game key. "
+         "The game and its saves were left in place. Uninstalling the game may erase saves.";
+}
+
 std::string describe_game(const GameFacts& game, const nh::HostProfile& host) {
   std::string out = std::format("\n--- {} ({}) {} ---\n", game.name.empty() ? game.package : game.name, game.package,
                                 game.version);
@@ -87,6 +93,8 @@ std::string describe_game(const GameFacts& game, const nh::HostProfile& host) {
   else
     out += std::format("On the headset: version code {}, signed by Venture: {}, adapted by this Venture: {}\n",
                        game.installed_version, yes(game.signed_by_venture), yes(game.adapted_current));
+  if (const auto reason = install_conflict(game.installed_version, game.signed_by_venture); !reason.empty())
+    out += std::format("Blocked before installation: {}\n", reason);
   if (!game.apk) {
     out += std::format("APK: could not be read ({})\n", game.apk_error.empty() ? "missing" : game.apk_error);
     return out;

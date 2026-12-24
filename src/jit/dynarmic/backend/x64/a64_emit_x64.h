@@ -230,11 +230,11 @@ public:
     FastDispatchTable fast_dispatch_table;
     // Diagnostic census only: simulated 2^18- and 2^16-entry tag arrays.
     std::optional<FastDispatchTable> census_shadow;
-    // dispatch_site_cache: one slot (last target PC, host code) per indirect-branch
-    // site, assigned in emission order and reused round robin once all are taken.
-    // Demand-paged (pages=true) and lazily initialized so idle threads commit
-    // only the pages they actually emit while large titles avoid slot aliasing.
+    // Count sites, not entries. Both policies wrap after 64K sites. Portable
+    // captures record the primary entry and replay allocates a fresh site.
     static constexpr size_t dispatch_site_count = size_t(1) << 16;
+    size_t DispatchSiteWays() const { return conf.dispatch_site_second_target ? 2 : 1; }
+    size_t DispatchSiteBytes() const { return dispatch_site_count * DispatchSiteWays() * sizeof(FastDispatchEntry); }
     std::optional<FastDispatchTable> dispatch_sites;
     size_t next_dispatch_site = 0;
     size_t initialized_dispatch_sites = 0;

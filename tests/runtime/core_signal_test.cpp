@@ -381,6 +381,12 @@ TEST_CASE("HLE string faults use guest signals and retry repaired arguments") {
   REQUIRE(signals::set_action(signals::kSigSegv, &action, &previous) == 0);
   CHECK(thread.call(libc->find_symbol("strlen"), {0}) == 8);
   CHECK(thread.call(libc->find_symbol("strnlen"), {0, 0}) == 0);
+  CHECK(thread.call(libc->find_symbol("strncasecmp"), {0, 0, 0}) == 0);
+  // Repair the first argument on a guarded comparison or a scan through
+  // the same guest signal path as strlen, then retry from the beginning.
+  CHECK(thread.call(libc->find_symbol("strcasecmp"), {0, h2g("RepaiRED")}) == 0);
+  CHECK(thread.call(libc->find_symbol("strcspn"), {0, h2g("p")}) == 2);
+  CHECK(thread.call(libc->find_symbol("strcasestr"), {0, h2g("Z")}) == 0);
   CHECK(signals::set_action(signals::kSigSegv, &previous, nullptr) == 0);
   auto page = AddressSpace::get().allocate(kGuestPageSize*2, kProtRead | kProtWrite, "[string boundary]");
   REQUIRE(page);
@@ -400,6 +406,33 @@ TEST_CASE("HLE string faults use guest signals and retry repaired arguments") {
   CHECK(thread.call(libc->find_symbol("strstr"), {boundary, h2g("k")}) == boundary+1);
   CHECK(thread.call(libc->find_symbol("strstr"), {boundary, h2g("ok")}) == boundary);
   CHECK(thread.call(libc->find_symbol("strstr"), {boundary, h2g("oka")}) == 0);
+  CHECK(thread.call(libc->find_symbol("strnlen"), {boundary, 8}) == 2);
+  CHECK(thread.call(libc->find_symbol("strchr"), {boundary, 'k'}) == boundary + 1);
+  CHECK(thread.call(libc->find_symbol("strchr"), {boundary, 0}) == boundary + 2);
+  CHECK(call_int("strcasecmp", {boundary, h2g("OK")}) == 0);
+  CHECK(call_int("strncasecmp", {boundary, h2g("OKAY"), 3}) == -'a');
+  CHECK(thread.call(libc->find_symbol("strcasestr"), {boundary, h2g("K")}) == boundary + 1);
+  CHECK(thread.call(libc->find_symbol("strcasestr"), {h2g("abc"), boundary}) == 0);
+  CHECK(thread.call(libc->find_symbol("strchrnul"), {boundary, 'z'}) == boundary + 2);
+  CHECK(thread.call(libc->find_symbol("strchrnul"), {boundary, 'k'}) == boundary + 1);
+  CHECK(thread.call(libc->find_symbol("strrchr"), {boundary, 'x'}) == 0);
+  CHECK(thread.call(libc->find_symbol("strspn"), {boundary, boundary}) == 2);
+  CHECK(thread.call(libc->find_symbol("strcspn"), {boundary, h2g("x")}) == 2);
+  CHECK(thread.call(libc->find_symbol("strpbrk"), {boundary, h2g("k")}) == boundary + 1);
+  CHECK(thread.call(libc->find_symbol("memrchr"), {boundary, 'o', 3}) == boundary);
+  CHECK(thread.call(libc->find_symbol("memmem"), {boundary, 3, boundary + 1, 2}) == boundary + 1);
+  CHECK(thread.call(libc->find_symbol("memmem"), {boundary, 2, 0, 0}) == boundary);
+  CHECK(thread.call(libc->find_symbol("memrchr"), {0, 'x', 0}) == 0);
+  // These calls stop on the last readable byte without requiring a NUL.
+  *g2h<char>(boundary + 2) = 'z';
+  CHECK(thread.call(libc->find_symbol("strchr"), {boundary, 'z'}) == boundary + 2);
+  CHECK(thread.call(libc->find_symbol("strnlen"), {boundary, 3}) == 3);
+  CHECK(call_int("strncasecmp", {boundary, h2g("OKZ"), 3}) == 0);
+  CHECK(call_int("strcasecmp", {boundary, h2g("OKC")}) == 'z' - 'c');
+  CHECK(thread.call(libc->find_symbol("strcasestr"), {boundary, h2g("KZ")}) == boundary + 1);
+  CHECK(thread.call(libc->find_symbol("strspn"), {h2g("k"), boundary}) == 1);
+  CHECK(thread.call(libc->find_symbol("strcspn"), {h2g("k"), boundary}) == 0);
+  CHECK(thread.call(libc->find_symbol("strspn"), {h2g(""), page + kGuestPageSize}) == 0);
   AddressSpace::get().free(page);
   Linker::get().close(libc);
 }
@@ -420,8 +453,43 @@ TEST_CASE("HLE string comparisons and searches match across block boundaries") {
   CHECK(strstr_at(std::string(600, 'a'), std::string(300, 'a')) == 0);
   CHECK(strstr_at(std::string(500, 'a') + "b", std::string(299, 'a') + "b") == 201);
   CHECK(strstr_at("short", std::string(300, 's')) == -1);
+  CHECK(strstr_at(std::string(1021, 'a') + "bcdefg", "aabcdefg") == 1019);
+  CHECK(strstr_at(std::string(4097, 'q') + "z", std::string(62, 'q') + "z") == 4035);
   CHECK(strstr_at("", "a") == -1);
   CHECK(strstr_at("abc", "") == 0);
+  std::string text(3200, 'a');
+  text[1023] = text[2049] = char(0xff);
+  const auto start = h2g(text.c_str());
+  CHECK(thread.call(libc->find_symbol("strchr"), {start, 0x1ff}) == start + 1023);
+  CHECK(thread.call(libc->find_symbol("strrchr"), {start, 0xff}) == start + 2049);
+  CHECK(thread.call(libc->find_symbol("strrchr"), {start, 0}) == start + text.size());
+  const std::string first_only = "Z" + std::string(2100, 'a');
+  const auto head = h2g(first_only.c_str());
+  CHECK(thread.call(libc->find_symbol("strrchr"), {head, 'Z'}) == head);
+  CHECK(thread.call(libc->find_symbol("strchrnul"), {head, 'b'}) == head + first_only.size());
+  CHECK(thread.call(libc->find_symbol("strspn"), {start, h2g("a")}) == 1023);
+  CHECK(thread.call(libc->find_symbol("strcspn"), {start, h2g("\xff")}) == 1023);
+  const auto long_set = std::string(64, 'a') + char(0xff);
+  CHECK(thread.call(libc->find_symbol("strspn"), {start, h2g(long_set.c_str())}) == text.size());
+  CHECK(thread.call(libc->find_symbol("strcspn"), {h2g("xy\xff"), h2g(long_set.c_str())}) == 2);
+  CHECK(thread.call(libc->find_symbol("strpbrk"), {start + 1023, h2g(long_set.c_str())}) == start + 1023);
+  CHECK(thread.call(libc->find_symbol("memrchr"), {start, 0xff, 2049}) == start + 1023);
+  std::string needle(80, 'a');
+  needle.back() = char(0xff);
+  CHECK(thread.call(libc->find_symbol("memmem"), {start, text.size(), h2g(needle.data()), needle.size()}) == start + 944);
+  const char binary[] = {'a', 0, 'b', 0, 'a', 0, 'c'};
+  CHECK(thread.call(libc->find_symbol("memmem"), {h2g(binary), 7, h2g(binary + 4), 3}) == h2g(binary + 4));
+  std::array<char, 8> out{};
+  out.fill('!');
+  CHECK(thread.call(libc->find_symbol("stpncpy"), {h2g(out.data()), h2g("ok"), 6}) == h2g(out.data() + 2));
+  CHECK(std::memcmp(out.data(), "ok\0\0\0\0!!", 8) == 0);
+  CHECK(thread.call(libc->find_symbol("stpncpy"), {h2g(out.data()), start, 6}) == h2g(out.data() + 6));
+  CHECK(std::memcmp(out.data(), "aaaaaa!!", 8) == 0);
+  const std::uint32_t wide[] = {0x1f3ae, 9, 0x1f3ae, 0};
+  CHECK(thread.call(libc->find_symbol("wcschr"), {h2g(wide), 9}) == h2g(wide + 1));
+  CHECK(thread.call(libc->find_symbol("wcsrchr"), {h2g(wide), 0x1f3ae}) == h2g(wide + 2));
+  CHECK(thread.call(libc->find_symbol("wcsrchr"), {h2g(wide + 1), 9}) == h2g(wide + 1));
+  CHECK(thread.call(libc->find_symbol("wcscspn"), {h2g(wide), h2g(wide + 2)}) == 0);
   const auto compare = [&](const char* name, const std::string& a, const std::string& b, std::uint64_t n = 0) {
     const auto r = static_cast<int>(thread.call(libc->find_symbol(name), {h2g(a.c_str()), h2g(b.c_str()), n}));
     return (r > 0) - (r < 0);
@@ -440,6 +508,25 @@ TEST_CASE("HLE string comparisons and searches match across block boundaries") {
   CHECK(compare("strcmp", std::string(800, 'q'), std::string(800, 'q')) == 0);
   CHECK(compare("strcmp", "\xff", "a") == 1); // unsigned char comparison
   CHECK(compare("strncmp", "abc", "abd", 0) == 0);
+  CHECK(compare("strcasecmp", "\xff", "A") == 1);
+  CHECK(compare("strncasecmp", "AB", "aBcd", 2) == 0);
+  CHECK(compare("strncasecmp", "AB", "aBcd", 3) == -1);
+  for (std::size_t at : {1u, 15u, 16u, 17u, 255u, 271u, 272u, 273u, 1023u, 2049u}) {
+    auto a = std::string(3000, 'x'), b = std::string(3000, 'X');
+    a[at] = char(0xff);
+    b[at] = 'Z';
+    CHECK(compare("strncasecmp", a, b, at) == 0);
+    CHECK(compare("strncasecmp", a, b, at + 1) == 1);
+    CHECK(static_cast<int>(thread.call(libc->find_symbol("strcasecmp"), {h2g(b.data()), h2g(a.data())})) == 'z' - 255);
+    a[at - 1] = b[at - 1] = 0;
+    CHECK(compare("strcasecmp", a, b) == 0);
+  }
+  for (std::size_t n : {1u, 2u, 5u, 63u, 64u, 65u}) {
+    const auto haystack = std::string(2047, 'a') + "Bzz";
+    const auto key = std::string(n - 1, 'A') + "b";
+    const auto result = thread.call(libc->find_symbol("strcasestr"), {h2g(haystack.c_str()), h2g(key.c_str())});
+    CHECK(result == h2g(haystack.c_str()) + 2048 - n);
+  }
   // Guest strcmp: word loop for equal alignment, bytes otherwise, every offset.
   alignas(16) char x[64], y[64];
   for (int ox = 0; ox < 8; ++ox)

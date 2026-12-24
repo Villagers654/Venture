@@ -305,7 +305,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     if (conf.fast_dispatch_census)
         census_shadow.emplace((size_t(1) << 18) * sizeof(u64) + (size_t(1) << 16) * sizeof(u64), true);
     if (conf.dispatch_site_cache && conf.HasOptimization(OptimizationFlag::FastDispatch) && !conf.fast_dispatch_census)
-        dispatch_sites.emplace(dispatch_site_count * sizeof(FastDispatchEntry), true);
+        dispatch_sites.emplace(DispatchSiteBytes(), true);
     host_return_stack = UsesHostReturnStack(conf);
     GenMemory128Accessors();
 #ifdef _WIN32
@@ -1279,10 +1279,11 @@ void A64EmitX64::EmitExitNZCV() {
 }
 
 size_t A64EmitX64::AllocDispatchSite() {
-    const size_t index = next_dispatch_site++ & (dispatch_site_count - 1);
+    const size_t ways = DispatchSiteWays();
+    const size_t index = (next_dispatch_site++ & (dispatch_site_count - 1)) * ways;
     if (index >= initialized_dispatch_sites) {
-        dispatch_sites->data()[index] = FastDispatchEntry{~u64(0), terminal_handler_site_miss};
-        initialized_dispatch_sites = index + 1;
+        std::fill_n(dispatch_sites->data() + index, ways, FastDispatchEntry{~u64(0), terminal_handler_site_miss});
+        initialized_dispatch_sites = index + ways;
     }
     return index;
 }
@@ -1469,9 +1470,23 @@ void A64EmitX64::GenTerminalHandlers() {
             // lookup, then the slot takes the PC and code. A PC with bits above
             // the location's 56 is never cached, so every slot tag is a plain
             // location of the sites' zero FPCR.
+            constexpr size_t second_tag = sizeof(FastDispatchEntry) + offsetof(FastDispatchEntry, location_descriptor);
+            constexpr size_t second_code = sizeof(FastDispatchEntry) + offsetof(FastDispatchEntry, code_ptr);
             Xbyak::Label table_miss, fill, done;
             code.align();
             terminal_handler_site_miss = code.getCurr<const void*>();
+            if (conf.dispatch_site_second_target) {
+                // A tagged PC must take the full descriptor path. In particular
+                // it must never match an empty secondary entry.
+                Xbyak::Label primary_miss;
+                code.mov(r9, rax);
+                code.shr(r9, A64::LocationDescriptor::pc_bit_count);
+                code.jnz(terminal_handler_fast_dispatch_hint);
+                code.cmp(rax, qword[r8 + second_tag]);
+                code.jne(primary_miss);
+                code.jmp(qword[r8 + second_code]);
+                code.L(primary_miss);
+            }
             code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, dispatch_site_scratch)], r8);
             calculate_location_descriptor();
             code.mov(r8, u64(fast_dispatch_table.data()));
@@ -1493,6 +1508,14 @@ void A64EmitX64::GenTerminalHandlers() {
             code.shr(r8, A64::LocationDescriptor::pc_bit_count);
             code.jnz(done, code.T_NEAR);
             code.mov(r8, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, dispatch_site_scratch)]);
+            if (conf.dispatch_site_second_target) {
+                // Only rotate on a successful refill. The first target may
+                // become cold when the site switches to a different pair.
+                code.mov(r9, qword[r8 + offsetof(FastDispatchEntry, location_descriptor)]);
+                code.mov(rdx, qword[r8 + offsetof(FastDispatchEntry, code_ptr)]);
+                code.mov(qword[r8 + second_tag], r9);
+                code.mov(qword[r8 + second_code], rdx);
+            }
             code.mov(qword[r8 + offsetof(FastDispatchEntry, location_descriptor)], rcx);
             code.mov(qword[r8 + offsetof(FastDispatchEntry, code_ptr)], rax);
             code.L(done);

@@ -241,9 +241,15 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
       config.host_return_stack = std::string_view(host_returns) == "1" && !platform::user_shadow_stack_active();
     // Indirect branches (virtual calls, PLT and icall pointers) jump through a
     // per-site slot holding their last target. "0" uses the shared lookup.
+    // "2" opts into the experimental two-target policy on x64.
     config.dispatch_site_cache = true;
-    if (const auto* site_cache = environment::getenv("VENTURE_JIT_SITE_CACHE"))
-      config.dispatch_site_cache = std::string_view(site_cache) == "1";
+    if (const auto* site_cache = environment::getenv("VENTURE_JIT_SITE_CACHE")) {
+      const std::string_view policy{site_cache};
+#if defined(__x86_64__) || defined(_M_X64)
+      config.dispatch_site_second_target = policy == "2";
+#endif
+      config.dispatch_site_cache = policy == "1" || config.dispatch_site_second_target;
+    }
     // Conditional exits store NZCV only where the successor's code may read it
     // before overwriting it. "0" stores it on every exit.
     config.nzcv_exit_liveness = true;

@@ -16,6 +16,7 @@
 //   aliases its source register; bits 32-63 must never leak into word results).
 // Every configuration: register cache, AVX, Unsafe_InaccurateNaN, FPCR.DN.
 #include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/backend/x64/host_feature.h>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -44,7 +45,7 @@ alignas(16) std::uint8_t memory[64];
 
 u64 address(const void* p) { return reinterpret_cast<std::uintptr_t>(p); }
 
-struct Config { bool cache, avx, inaccurate_nan, dn; };
+struct Config { bool cache, avx, inaccurate_nan, dn; u32 disabled = 0; };
 
 class Cpu final : private A64::UserCallbacks {
  public:
@@ -56,6 +57,7 @@ class Cpu final : private A64::UserCallbacks {
     c.fastmem_pointer = 0; c.fastmem_address_space_bits = 64; c.silently_mirror_fastmem = false;
     c.enable_register_cache = config.cache;
     if (!config.avx) c.disabled_host_features = vex_features;
+    c.disabled_host_features |= config.disabled;
     if (config.inaccurate_nan) {
       c.unsafe_optimizations = true;
       c.optimizations |= OptimizationFlag::Unsafe_InaccurateNaN;
@@ -378,6 +380,67 @@ unsigned fused(Cpu& cpu, const Config& config) {
   return checks;
 }
 
+// Keep a finite comparison in the other lane. The exceptional input may
+// influence the cumulative flags but must not change its neighbour's result.
+unsigned vector_min_max(Cpu& cpu, const Config& config) {
+  unsigned checks = 0;
+  for (const unsigned size : {32u, 64u}) {
+    const u64 sign = sign_bit(size);
+    const u64 snan = sign | (default_nan(size) ^ (size == 32 ? 0x00400000 : 0x0008000000000000)) | 7;
+    const u64 normal = size == 32 ? 0x00800000 : 0x0010000000000000;
+    const u64 inf = default_nan(size) ^ (normal >> 1);
+    const u64 neg = fp(size, -2.5), pos = fp(size, 1.25);
+    const u64 inputs[] = {0, sign, 1, sign | 1, normal - 1, sign | (normal - 1), normal,
+                          sign | normal, neg, pos, inf, sign | inf, snan, quiet(size, snan), default_nan(size)};
+    const auto mixed = [size](u64 x, u64 y) {
+      return size == 32 ? A64::Vector{x | (y << 32), y | (x << 32)} : A64::Vector{x, y};
+    };
+    const auto subnormal = [=](u64 v) {
+      return (v & ~sign) != 0 && (v & ~sign) < normal;
+    };
+    for (const bool maximum : {false, true}) {
+      const auto pc = cpu.load({fp3(maximum ? 0x4e20f400 : 0x4ea0f400, size, 0, 1, 2)});
+      for (const bool fz : {false, true}) {
+        for (const auto a : inputs) {
+          for (const auto b : inputs) {
+            cpu.reset(config);
+            cpu.jit->SetFpcr((config.dn ? fpcr_dn : 0) | (fz ? 1u << 24 : 0));
+            constexpr u32 sticky = (1u << 27) | (1u << 4); // preserve QC and IXC
+            cpu.jit->SetFpsr(sticky);
+            cpu.jit->SetVector(1, mixed(a, neg));
+            cpu.jit->SetVector(2, mixed(b, pos));
+            cpu.run(pc);
+            const auto result = cpu.jit->GetVector(0);
+            const auto lane = mask(size, result[0]);
+            const std::string what = describe(config) + (maximum ? " fmax" : " fmin") + std::to_string(size)
+                                   + (fz ? " FZ" : "") + " disabled " + hex(config.disabled)
+                                   + " inputs " + hex(a) + " " + hex(b) + " result " + vec(result);
+            require(result == mixed(lane, maximum ? pos : neg), what);
+            if (is_nan(size, a) || is_nan(size, b)) {
+              require(is_nan(size, lane) && !is_snan(size, lane), what);
+              const auto nan = is_snan(size, a) ? a : is_snan(size, b) ? b : is_nan(size, a) ? a : b;
+              if (config.dn || !config.inaccurate_nan)
+                require(lane == (config.dn ? default_nan(size) : quiet(size, nan)), what);
+            } else {
+              const auto x = fz && subnormal(a) ? a & sign : a;
+              const auto y = fz && subnormal(b) ? b & sign : b;
+              const auto order = fcmp_nzcv(size, x, y);
+              const auto expected = order == 0x6 ? (maximum ? x & y : x | y) : ((order == 0x2) == maximum ? x : y);
+              require(lane == expected, what);
+            }
+            const auto ioc = is_snan(size, a) || is_snan(size, b);
+            const auto idc = fz && (subnormal(a) || subnormal(b));
+            const u32 expected = sticky | u32(ioc) | (u32(idc) << 7);
+            require(cpu.jit->GetFpsr() == expected, what + " FPSR " + hex(cpu.jit->GetFpsr()) + " expected " + hex(expected));
+            ++checks;
+          }
+        }
+      }
+    }
+  }
+  return checks;
+}
+
 unsigned words(Cpu& cpu, const Config& config) {
   unsigned checks = 0;
   const u64 pc = cpu.load({
@@ -523,10 +586,21 @@ int main() {
             Cpu cpu(config);
             checks += compare_select(cpu, config);
             checks += arithmetic(cpu, config);
+            checks += vector_min_max(cpu, config);
             checks += words(cpu, config);
             checks += simd_lanes(cpu, config);
             checks += fused(cpu, config);
           }
+    // Only remove available features. Exercise AVX2, AVX and SSE2 lowerings
+    // on a newer host, including the path without SSE4.1 PTEST.
+    using Feature = Dynarmic::Backend::X64::HostFeature;
+    for (const u32 disabled : {u32(Feature::AVX512F), u32(Feature::AVX512F | Feature::AVX2), ~u32(0)})
+      for (const bool inaccurate_nan : {false, true})
+        for (const bool dn : {false, true}) {
+          const Config config{true, disabled != ~u32(0), inaccurate_nan, dn, disabled};
+          Cpu cpu(config);
+          checks += vector_min_max(cpu, config);
+        }
     std::printf("jit_scalar_fp: %u cases passed\n", checks);
     return 0;
   } catch (const std::exception& e) {

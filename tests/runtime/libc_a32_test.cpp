@@ -299,6 +299,40 @@ std::uint32_t call(HleLibrary& lib, const char* name, std::initializer_list<std:
   return static_cast<std::uint32_t>(cpu.x(0));
 }
 }
+TEST_CASE("A32 bounded string operations preserve byte offsets, counts and padding") {
+  test::LowMemory32 memory;
+  auto* text = memory.at<char>(4096 - 15);
+  auto* folded = memory.at<char>(8192 - 19);
+  auto* key = memory.at<char>(12288 - 2);
+  const auto a = h2g32(text), b = h2g32(folded), k = h2g32(key);
+  std::memset(text, 'A', 1100);
+  std::memset(folded, 'a', 1100);
+  text[0] = 'Q';
+  folded[0] = 'q';
+  text[1100] = folded[1100] = 0;
+  text[16] = 'B';
+  folded[16] = 'c';
+  std::strcpy(key, "aBa");
+  CHECK(call("strncasecmp", {a, b, 16}) == 0);
+  CHECK(call("strncasecmp", {a, b, 17}) == UINT32_MAX);
+  CHECK(call("strcasestr", {a, k}) == a + 15);
+  CHECK(call("strrchr", {a, 'Q'}) == a);
+  CHECK(call("strchrnul", {a, 'Z'}) == a + 1100);
+  CHECK(call("strnlen", {a, 17}) == 17);
+  CHECK(call("strcspn", {a, k}) == 16);
+  folded[16] = 'b';
+  CHECK(call("strcasecmp", {a, b}) == 0);
+  auto* out = memory.at<char>(14000);
+  std::memset(out, '!', 8);
+  CHECK(call("stpncpy", {h2g32(out), k, 7}) == h2g32(out + 3));
+  CHECK(std::memcmp(out, "aBa\0\0\0\0!", 8) == 0);
+  // The first match is in the second page of the set. Later matches
+  // use the prefix on its first page, then B stops the scan.
+  std::strcpy(key, "AaQ");
+  CHECK(call("strspn", {a, k}) == 16);
+  CHECK(call("strcspn", {a, k}) == 0);
+  CHECK(call("strpbrk", {a, k}) == a);
+}
 TEST_CASE("A32 pthread wire sizes, static types and live owner indices") {
   test::LowMemory32 memory;
   auto p = h2g32(memory.at<void>());

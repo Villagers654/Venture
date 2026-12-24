@@ -348,18 +348,22 @@ Json permissions_to_ask(const std::string& package) {
 Installed installed(const meta::Plan& plan, const fs::path& data, const std::vector<nh::LayerProvider>& enabled) {
   JNIEnv* env = jni::env();
   jni::LocalFrame frame(env);
-  auto package = text(env, plan.package);
   Installed out;
-  out.version = env->CallStaticLongMethod(jni::classes().installer,
-                                          method(env, "installedVersion", "(Ljava/lang/String;)J"), package);
-  out.ours = env->CallStaticBooleanMethod(jni::classes().installer,
-                                          method(env, "signedByUs", "(Ljava/lang/String;)Z"), package);
+  const auto stamp_path = stamp_file(data, plan.package);
+  auto result = static_cast<jstring>(env->CallStaticObjectMethod(
+      jni::classes().installer, method(env, "installedGame", "(Ljava/lang/String;)Ljava/lang/String;"),
+      text(env, plan.package)));
   check(jni::take_exception(env));
-  const auto written = read_text(stamp_file(data, plan.package));
+  if (!result) return out;
+  const auto info = parse_json(jni::utf8(env, result));
+  out.version = info.at("version").get<std::int64_t>();
+  out.ours = info.at("signedByVenture").get<bool>();
+  if (!out.ours) return out;
+  const auto written = read_text(stamp_path);
   const auto bare = stamp(plan, nullptr);
   // Use the same snapshot for comparison and adaptation, including after consent is revoked.
   const auto expected = written.starts_with(bare + " layers") ? stamp(plan, &enabled) : bare;
-  out.current = out.version == version_code(plan) && out.ours && written == expected;
+  out.current = out.version == version_code(plan) && written == expected;
   return out;
 }
 
@@ -443,6 +447,15 @@ void play(const library::Install& install, const std::string& account, const fs:
   const auto& plan = install.plan;
   const auto* apk_file = first(plan, "apk");
   if (!apk_file) throw std::runtime_error("This game's install has no APK.");
+  auto now = host();
+  now.approved_layers = approvals;
+  if (!approvals.empty()) now.layer_providers = available_layers();
+  const auto previous = installed(plan, data, now.enabled_layers());
+  // A different signer (or a lost Keystore key) cannot update an existing
+  // install. Stop before preparing any files for this package.
+  if (const auto reason = install_conflict(previous.version, previous.ours); !reason.empty())
+    throw std::runtime_error(std::string(reason));
+
   const auto apk = install.directory / paths::from_utf8(apk_file->name);
   const auto config = jni::app().cache / "play" / paths::from_utf8(plan.package) / "venture-settings.json";
   fs::create_directories(config.parent_path());
@@ -507,10 +520,6 @@ void play(const library::Install& install, const std::string& account, const fs:
   };
 
   JNIEnv* env = jni::env();
-  auto now = host();
-  now.approved_layers = approvals;
-  if (!approvals.empty()) now.layer_providers = available_layers();
-  const auto previous = installed(plan, data, now.enabled_layers());
 #ifdef VENTURE_TEST_FIXED_POSE
   fs::path installer_test;
   Json test_profile;

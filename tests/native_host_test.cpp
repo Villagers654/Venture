@@ -471,6 +471,28 @@ TEST_CASE("the headset check reports the host, its 32-bit support and each game'
   CHECK(described.find("APK: could not be read (no such file)") != std::string::npos);
 }
 
+TEST_CASE("headset installs keep an existing unverified package and its saves intact") {
+  namespace check = venture::launcher::headset;
+  // A fresh install has no certificate. Version 0 is already installed.
+  CHECK(check::install_conflict(-1, false).empty());
+  CHECK(check::install_conflict(0, true).empty());
+  CHECK(check::install_conflict(205018173, true).empty());
+  const auto reason = check::install_conflict(0, false);
+  REQUIRE_FALSE(reason.empty());
+  CHECK(check::install_conflict(205018173, false) == reason);
+  CHECK(reason.find("saves") != std::string_view::npos);
+
+  check::GameFacts game{.package = "example.game", .installed_version = 0};
+  auto description = check::describe_game(game, other_host());
+  CHECK(description.find("Blocked before installation") != std::string::npos);
+  CHECK(description.find(reason) != std::string::npos);
+  game.signed_by_venture = true;
+  CHECK(check::describe_game(game, other_host()).find(reason) == std::string::npos);
+  game.installed_version = -1;
+  game.signed_by_venture = false;
+  CHECK(check::describe_game(game, other_host()).find(reason) == std::string::npos);
+}
+
 TEST_CASE("the Linux headset check reports the sandbox and the runtime's own lines") {
   namespace check = venture::launcher::headset;
   const auto text = check::describe_linux({.sandbox = "Flatpak org.venture_emu.Venture (stable)",

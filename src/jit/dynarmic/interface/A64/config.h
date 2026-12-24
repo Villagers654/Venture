@@ -418,6 +418,10 @@ struct UserConfig {
     /// lookup. Sites whose FPCR may change or is nonzero use the shared handler.
     /// Takes precedence over inline_fast_dispatch.
     bool dispatch_site_cache = false;
+    /// Experimental x64 policy for dispatch_site_cache. Hold two targets per
+    /// site and replace the older one on a miss. Hits never write either slot.
+    /// This doubles the site table's reservation, with pages committed on use.
+    bool dispatch_site_second_target = false;
 
     /// A conditional block exit stores the NZCV of its final ADDS/SUBS only on the
     /// paths whose successor may read it. A successor whose straight-line code

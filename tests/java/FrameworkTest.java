@@ -1265,6 +1265,12 @@ public final class FrameworkTest {
         "recreating a channel updates its name but cannot raise its importance");
     check(notifications.areNotificationsEnabled() && notifications.getImportance() == android.app.NotificationManager.IMPORTANCE_DEFAULT,
         "the app's notifications are enabled");
+    class Listener extends android.service.notification.NotificationListenerService {}
+    var listenerComponent = new android.content.ComponentName(context, Listener.class);
+    check(!notifications.isNotificationListenerAccessGranted(listenerComponent),
+        "posting notifications does not grant notification listener access");
+    check(new Listener().onBind(new android.content.Intent(Listener.SERVICE_INTERFACE)) == null,
+        "notification listeners have no system binding");
     var action = new android.app.Notification.Action.Builder(
         android.graphics.drawable.Icon.createWithResource(context, 5), "Pause", alarm).build();
     var notification = new android.app.Notification.Builder(context, "emulation").addAction(action)

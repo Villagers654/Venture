@@ -334,6 +334,47 @@ void EmitTwoOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
+// DAZ makes both zeros and nonzero subnormals compare equal to zero.
+// Inspect their original magnitude bits before a NaN in the other operand
+// can mask them out. Only the nonzero magnitudes contribute to FPSR.IDC.
+template<size_t fsize, typename OnDenormal>
+static void HandleMinMaxInputDenormals(BlockOfCode& code, EmitContext& ctx, Xbyak::Xmm a, Xbyak::Xmm b,
+                                      Xbyak::Xmm tmp, OnDenormal on_denormal) {
+    const auto zero = code.Const(xword, u64(0));
+    const auto mask = xmm0;
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        FCODE(vcmpeqp)(mask, a, zero);
+        FCODE(vcmpeqp)(tmp, b, zero);
+        code.vandps(mask, mask, a);
+        code.vandps(tmp, tmp, b);
+        code.vorps(mask, mask, tmp);
+    } else {
+        code.movaps(mask, a);
+        code.movaps(tmp, b);
+        FCODE(cmpeqp)(mask, zero);
+        FCODE(cmpeqp)(tmp, zero);
+        code.andps(mask, a);
+        code.andps(tmp, b);
+        code.orps(mask, tmp);
+    }
+    if (code.HasHostFeature(HostFeature::SSE41)) {
+        code.ptest(mask, GetNonSignMaskVector<fsize>(code));
+    } else {
+        // SSE2 has no PTEST. Testing all four words also covers a double
+        // whose only nonzero mantissa bit is in its low word.
+        const auto bits = ctx.reg_alloc.ScratchGpr(code).cvt32();
+        code.andps(mask, GetNonSignMaskVector<fsize>(code));
+        code.pcmpeqd(mask, zero);
+        code.movmskps(bits, mask);
+        code.cmp(bits, 15);
+    }
+    Xbyak::Label normal;
+    code.jz(normal, code.T_NEAR);
+    code.or_(code.dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc], u32(0x80));
+    on_denormal();
+    code.L(normal);
+}
+
 enum class CheckInputNaN {
     Yes,
     No,
@@ -411,6 +452,10 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
 
     Xbyak::Xmm operand_b = xmm_b;
     if (check_input_nan == CheckInputNaN::Yes) {
+        // Accurate min/max rebuilds NaNs from the original operands. Only
+        // record IDC here, leaving the flush to the sanitized copies below.
+        if (ctx.FPCR(fpcr_controlled).FZ())
+            HandleMinMaxInputDenormals<fsize>(code, ctx, xmm_a, xmm_b, nan_mask, [] {});
         if (code.HasHostFeature(HostFeature::AVX)) {
             FCODE(vcmpunordp)(nan_mask, xmm_a, xmm_b);
         } else {
@@ -982,28 +1027,61 @@ template<size_t fsize, bool is_max>
 static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     const bool fpcr_controlled = inst->GetArg(2).GetU1();
 
-    if (ctx.FPCR(fpcr_controlled).DN()) {
+    // Raw x86 min/max can return a number for a NaN first operand,
+    // propagate a signalling second operand, or set IOC for a quiet NaN.
+    // In relaxed mode the payload can vary, but the NaN must be quiet.
+    const bool dn = ctx.FPCR(fpcr_controlled).DN();
+    if (dn || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-        const Xbyak::Xmm xmm_b = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[1]) : ctx.reg_alloc.UseXmm(code, args[1]);
+        const bool fz = ctx.FPCR(fpcr_controlled).FZ();
+        const bool write_b = fz || (!dn && !code.HasHostFeature(HostFeature::AVX));
+        const Xbyak::Xmm xmm_b = write_b ? ctx.reg_alloc.UseScratchXmm(code, args[1]) : ctx.reg_alloc.UseXmm(code, args[1]);
 
         const Xbyak::Xmm mask = xmm0;
-        const Xbyak::Xmm eq = ctx.reg_alloc.ScratchXmm(code);
-        const Xbyak::Xmm nan_mask = ctx.reg_alloc.ScratchXmm(code);
-        const Xbyak::Xmm clean_b = ctx.reg_alloc.ScratchXmm(code);
-
-        // x86 max/min raise MXCSR.IE for a quiet NaN, and FMAX/FMIN raise IOC
-        // only for a signalling one (as the quiet compares do): max/min see
-        // zeros in the NaN lanes, which become the default NaN anyway.
+        const bool use_range = code.HasHostFeature(HostFeature::AVX512_OrthoFloat);
+        // The range path needs no temporary unless it checks for denormals.
+        const auto tmp = use_range && !fz ? mask : ctx.reg_alloc.ScratchXmm(code);
         MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
-            DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {result, xmm_b}, mask);
+            if (fz) {
+                HandleMinMaxInputDenormals<fsize>(code, ctx, result, xmm_b, tmp, [&] {
+                    DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {result, xmm_b}, mask);
+                });
+            }
 
-            if (code.HasHostFeature(HostFeature::AVX512_OrthoFloat)) {
+            if (use_range) {
                 constexpr FpRangeSelect range_select = is_max ? FpRangeSelect::Max : FpRangeSelect::Min;
                 FCODE(vcmpp)(k1, result, xmm_b, Cmp::Unordered_Q);
                 FCODE(vrangep)(result, result, xmm_b, FpRangeLUT(range_select, FpRangeSign::Preserve));
-                FCODE(vblendmp)(result | k1, result, GetNaNVector<fsize>(code));
+                if (dn)
+                    FCODE(vblendmp)(result | k1, result, GetNaNVector<fsize>(code));
+                else if constexpr (fsize == 32)
+                    code.vpternlogd(result | k1, result, result, 0xff);
+                else
+                    code.vpternlogq(result | k1, result, result, 0xff);
+            } else if (!dn && code.HasHostFeature(HostFeature::AVX)) {
+                // The two quiet masks are (a > b || unordered) and
+                // (a < b || unordered). Both are clear for a tie and both
+                // are set for NaNs, producing an all-ones quiet NaN.
+                const auto gt = mask;
+                const auto lt = tmp;
+                FCODE(vcmpp)(gt, result, xmm_b, Cmp::NotLessEqual_UQ);
+                FCODE(vcmpp)(lt, xmm_b, result, Cmp::NotLessEqual_UQ);
+                if constexpr (is_max) {
+                    // (gt | b) & (lt | a) chooses +0 for a mixed-zero tie.
+                    code.vorps(gt, gt, xmm_b);
+                    code.vorps(result, result, lt);
+                    code.vandps(result, result, gt);
+                } else {
+                    // (gt ? lt : a) | (~lt & b) chooses -0 for the same tie.
+                    FCODE(vblendvp)(result, result, lt, gt);
+                    code.vandnps(lt, lt, xmm_b);
+                    code.vorps(result, result, lt);
+                }
             } else if (code.HasHostFeature(HostFeature::AVX)) {
+                const auto eq = tmp;
+                const auto nan_mask = ctx.reg_alloc.ScratchXmm(code);
+                const auto clean_b = ctx.reg_alloc.ScratchXmm(code);
                 FCODE(vcmpeqp)(mask, result, xmm_b);
                 FCODE(vcmpunordp)(nan_mask, result, xmm_b);
                 code.vandnps(result, nan_mask, result);
@@ -1017,7 +1095,32 @@ static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
                 }
                 FCODE(blendvp)(result, eq);
                 FCODE(vblendvp)(result, result, GetNaNVector<fsize>(code), nan_mask);
+            } else if (!dn) {
+                // MIN/MAX select the second operand for signed-zero ties.
+                // Combining both operand orders handles the sign without
+                // a second comparison. Keep NaNs out of both operations.
+                const auto clean_a = tmp;
+                code.movaps(mask, result);
+                FCODE(cmpordp)(mask, xmm_b);
+                code.andps(result, mask);
+                code.andps(xmm_b, mask);
+                code.movaps(clean_a, result);
+                if constexpr (is_max) {
+                    FCODE(maxp)(result, xmm_b);
+                    FCODE(maxp)(xmm_b, clean_a);
+                    code.andps(result, xmm_b);
+                } else {
+                    FCODE(minp)(result, xmm_b);
+                    FCODE(minp)(xmm_b, clean_a);
+                    code.orps(result, xmm_b);
+                }
+                // Invert the full-lane ordered mask, including both words of a double.
+                code.pcmpeqd(mask, code.Const(xword, u64(0)));
+                code.orps(result, mask);
             } else {
+                const auto eq = tmp;
+                const auto nan_mask = ctx.reg_alloc.ScratchXmm(code);
+                const auto clean_b = ctx.reg_alloc.ScratchXmm(code);
                 code.movaps(mask, result);
                 code.movaps(eq, result);
                 code.movaps(nan_mask, result);

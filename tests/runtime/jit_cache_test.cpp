@@ -419,8 +419,8 @@ TEST_CASE("A64 fast dispatch keeps location zero empty across table sizes, clear
       ++no_execute; jit->HaltExecution();
     }
   };
-  // sites: 0 shared handler, 1 inline lookups, 2 per-site slots.
-  for (const bool pages : {false, true}) for (const unsigned bits : {10u, 20u}) for (const bool census : {false, true}) for (const int sites : {0, 1, 2}) {
+  // sites: 0 shared handler, 1 inline lookups, 2 one-way, 3 two-way.
+  for (const bool pages : {false, true}) for (const unsigned bits : {10u, 20u}) for (const bool census : {false, true}) for (const int sites : {0, 1, 2, 3}) {
     CAPTURE(pages);
     CAPTURE(bits);
     CAPTURE(census);
@@ -435,7 +435,8 @@ TEST_CASE("A64 fast dispatch keeps location zero empty across table sizes, clear
     config.fast_dispatch_table_pages = pages; // OS zero pages, or upstream's filled array
     if (census) config.fast_dispatch_census = counts.data();
     config.inline_fast_dispatch = sites == 1;
-    config.dispatch_site_cache = sites == 2;
+    config.dispatch_site_cache = sites >= 2;
+    config.dispatch_site_second_target = sites == 3;
     Dynarmic::A64::Jit jit(config); cb.jit = &jit;
     // 2^10 entries cannot hold 2048 targets: evictions and refills on every pass.
     const auto calls = [&](std::uint64_t expected) {
@@ -496,6 +497,70 @@ TEST_CASE("A64 automatic inline returns require a recognized Linux x64 Zen 4 mod
 #endif
 }
 
+TEST_CASE("A64 dispatch handles colliding branch targets across invalidation and clears") {
+  struct Callbacks final : A64CacheCallbacks {
+    std::array<unsigned, 4> values{1, 2, 3, 4};
+    std::optional<std::uint32_t> MemoryReadCode(Addr p) override {
+      if (p == 0x3000) return 0xd61f00c0; // br x6
+      if (p == 0x3100) return 0xd63f00c0; // blr x6
+      // Without SSE4.2 all four map to the same 10-bit table index.
+      if (p >= 0x4000 && p <= 0x10004) {
+        if (p % 0x4000 == 0) return 0xd2800000 | (values[p / 0x4000 - 1] << 5); // mov x0,#n
+        if (p % 0x4000 == 4) return 0xd4000021; // svc #1
+      }
+      return std::nullopt;
+    }
+    void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
+  };
+  for (const unsigned ways : {0u, 1u, 2u}) for (const bool collide : {false, true}) {
+    CAPTURE(ways);
+    CAPTURE(collide);
+    Callbacks cb;
+    Dynarmic::A64::UserConfig config{};
+    config.callbacks = &cb;
+    config.enable_cycle_counting = false;
+    config.enable_bounded_halt_polling = true;
+    config.enable_register_cache = true;
+    config.fastmem_pointer = 0;
+    config.fastmem_address_space_bits = 64;
+    config.silently_mirror_fastmem = false;
+    config.dispatch_site_cache = ways != 0;
+    config.dispatch_site_second_target = ways == 2;
+    if (collide)
+      config.disabled_host_features = static_cast<std::uint32_t>(Dynarmic::Backend::X64::HostFeature::SSE42);
+    config.fast_dispatch_table_bits = 10;
+    config.fast_dispatch_table_pages = true;
+    Dynarmic::A64::Jit jit(config); cb.jit = &jit;
+    for (const unsigned pc : {0x3000, 0x3100}) {
+      CAPTURE(pc);
+      const auto run = [&](unsigned target, std::uint64_t tag = 0) {
+        const auto address = (target + 1) * 0x4000;
+        const auto x9 = 0x0909090909090909ull + target;
+        const auto x10 = 0x1010101010101010ull + target;
+        jit.SetPC(pc); jit.SetRegister(0, 0); jit.SetRegister(6, tag | address);
+        jit.SetRegister(9, x9); jit.SetRegister(10, x10);
+        jit.Run();
+        REQUIRE(jit.GetRegister(0) == cb.values[target]);
+        CHECK(jit.GetRegister(9) == x9);
+        CHECK(jit.GetRegister(10) == x10);
+        CHECK(jit.GetPC() == address + 8);
+        if (pc == 0x3100) CHECK(jit.GetRegister(30) == pc + 4);
+      };
+      // Two disjoint phases. In two-way mode target 2 is now secondary
+      // and target 3 is primary. Invalidate each immediately before reuse.
+      for (auto index : {0, 1, 0, 1, 2, 3, 2, 3}) run(index);
+      cb.values[2] += 4; jit.InvalidateCacheRange(0xc000, 4);
+      run(2); run(3); run(2);
+      cb.values[3] += 4; jit.InvalidateCacheRange(0x10000, 4);
+      run(3); run(1); run(0, 0xab00000000000000ull);
+      jit.SetFpcr(1u << 24); run(0); run(1);
+      jit.SetFpcr(0); run(2); run(0);
+      ++cb.values[0]; ++cb.values[2]; jit.ClearCache();
+      run(2); run(0);
+    }
+  }
+}
+
 TEST_CASE("A64 inline fast dispatch and RSB pops look up targets with the FPCR they run under") {
   struct Callbacks final : A64CacheCallbacks {
     std::optional<std::uint32_t> MemoryReadCode(Addr p) override {
@@ -517,15 +582,16 @@ TEST_CASE("A64 inline fast dispatch and RSB pops look up targets with the FPCR t
     void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
   };
   constexpr std::uint32_t fz = 1u << 24;
-  for (const int sites : {0, 1, 2, 3, 4}) {
+  for (const int sites : {0, 1, 2, 3, 4, 5}) {
     CAPTURE(sites);
     Callbacks cb;
     Dynarmic::A64::UserConfig config{}; config.callbacks = &cb;
     config.enable_cycle_counting = false; config.inline_fast_dispatch = sites == 1;
-    // Site mode 4 combines the inline return with the runtime's branch site cache.
-    config.inline_rsb_pop = sites == 1 || sites == 4;
-    config.dispatch_site_cache = sites == 2 || sites == 4;
-    if (sites == 4) {
+    // Combine inline returns with either a single target or a pair.
+    config.inline_rsb_pop = sites == 1 || sites >= 4;
+    config.dispatch_site_cache = sites == 2 || sites >= 4;
+    config.dispatch_site_second_target = sites == 5;
+    if (sites >= 4) {
       config.fastmem_pointer = 0; config.fastmem_address_space_bits = 64; config.silently_mirror_fastmem = false;
       config.enable_register_cache = true;
     }

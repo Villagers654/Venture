@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/android/native_host.h"
@@ -46,6 +47,10 @@ struct GameFacts {
   bool signed_by_venture = false;
   bool adapted_current = false;  // installed from this version and this Venture
 };
+
+// Empty for a new install or an update signed with the headset's game key.
+// A missing Venture key is an unverified installation, not a new one.
+std::string_view install_conflict(std::int64_t installed_version, bool signed_by_venture);
 
 std::string describe_host(const android::native_host::HostProfile& host, const HostFacts& facts);
 

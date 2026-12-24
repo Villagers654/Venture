@@ -114,7 +114,7 @@ void A64EmitX64::InitPortableBlocks() {
     }
     if (dispatch_sites) {
         const u64 sites = reinterpret_cast<u64>(dispatch_sites->data());
-        ranges.push_back({sites, sites + dispatch_site_count * sizeof(FastDispatchEntry), PortableRefKind::SiteSlot, 0});
+        ranges.push_back({sites, sites + DispatchSiteBytes(), PortableRefKind::SiteSlot, 0});
     }
     const auto& modules = HostModules();
     for (size_t i = 0; i < modules.size(); ++i)

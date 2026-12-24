@@ -44,7 +44,9 @@ with the development key, installed with adb and started; the game checks are
 the same, without the Venture app's part or the debug report.
 
 For each game the test drives the launcher's smoke options: --smoke-import
-then --smoke-play. It taps Install in the system's confirmation, then checks:
+then --smoke-play. First, the arm64 test leaves the independently signed
+fixture installed and checks that Play refuses to replace it. For the fresh
+install it taps Install in the system's confirmation, then checks:
 - the game is installed for the expected ABI;
 - Android build-tools verify the signature on the installed test APK;
 - Venture identifies the game during synchronous SDK startup, both from
@@ -549,6 +551,21 @@ def cold_platform_check(abi: str, package: str) -> list[str]:
     return []
 
 
+def check_install_conflict(package: str, apk: Path) -> None:
+    """On the emulator only, the original test APK uses a different key from Play."""
+    adb("install", "-R", str(apk))
+    logcat = run_venture(["--smoke-headset", f"{FILES}/runtime.json", "--smoke-play", "--smoke-select", package,
+                          "--smoke-seconds", "600"])
+    wait_for("Play to report the existing signing key conflict",
+             lambda: "Venture cannot verify the installed copy" in logcat(), 120)
+    base = next((p[8:] for p in shell(f"pm path {package}").splitlines()
+                 if p.startswith("package:/data/app/") and p.endswith("/base.apk")), None)
+    if not base or shell(f"sha256sum {shlex.quote(base)}").split()[:1] != [hashlib.sha256(apk.read_bytes()).hexdigest()]:
+        sys.exit("headset_play_test: installed fixture changed during the conflict check")
+    print("headset_play_test: existing game kept its original APK")
+    shell(f"pm uninstall {package}")
+
+
 def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
     package = f"org.venture_emu.testgame.{SUFFIX[abi]}"
     remote = f"{FILES}/{apk.name}"
@@ -563,6 +580,9 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
     imported = wait_for("the import", lambda: re.search(r"Smoke import (completed|failed.*)", logcat()), 180)
     if imported.group(1) != "completed":
         return [f"{abi}: {imported.group(0)}"]
+
+    if abi == "arm64-v8a":
+        check_install_conflict(package, apk)
 
     print(f"headset_play_test: {abi}: playing")
     logcat = run_venture(["--smoke-headset", f"{FILES}/runtime.json", "--smoke-play", "--smoke-select", package,

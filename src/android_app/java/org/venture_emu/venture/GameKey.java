@@ -71,18 +71,22 @@ final class GameKey {
 
     /** Whether the installed package is signed with the user's game key. */
     static boolean signs(PackageManager packages, String packageName) {
-        byte[] ours = certificate();
-        if (ours == null) return false;
         try {
-            PackageInfo info = packages.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES);
-            SigningInfo signing = info.signingInfo;
-            if (signing == null) return false;
-            // Venture always uses a single signer. Check the installed APK
-            // directly, without relying on the OS reporting a rotation history.
-            Signature[] signers = signing.getApkContentsSigners();
-            return signers != null && signers.length == 1 && Arrays.equals(signers[0].toByteArray(), ours);
+            return signs(packages.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES));
         } catch (PackageManager.NameNotFoundException e) {
             return false;
         }
+    }
+
+    /** Use the same package snapshot as the version check during Play. */
+    static boolean signs(PackageInfo info) {
+        SigningInfo signing = info.signingInfo;
+        if (signing == null) return false;
+        // Venture always uses a single signer. Check the installed APK
+        // directly, without relying on the OS reporting a rotation history.
+        Signature[] signers = signing.getApkContentsSigners();
+        if (signers == null || signers.length != 1 || signers[0] == null) return false;
+        byte[] ours = certificate();
+        return ours != null && Arrays.equals(signers[0].toByteArray(), ours);
     }
 }

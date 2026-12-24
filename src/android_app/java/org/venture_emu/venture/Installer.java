@@ -91,20 +91,20 @@ final class Installer {
         }
     }
 
-    /** The installed version code of a package, or -1 when it is not installed. */
-    static long installedVersion(String packageName) {
+    /** The installed version code and signer from one PackageManager lookup, or null if absent. */
+    static String installedGame(String packageName) throws org.json.JSONException {
         try {
-            PackageInfo info = Native.appContext.getPackageManager().getPackageInfo(packageName, 0);
-            return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+            PackageInfo info = Native.appContext.getPackageManager()
+                    .getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES);
+            return new JSONObject().put("version", info.getLongVersionCode())
+                    .put("signedByVenture", GameKey.signs(info)).toString();
         } catch (PackageManager.NameNotFoundException e) {
-            return -1;
+            return null;
         }
     }
 
-    /** Whether the installed package is signed with the user's game key. */
-    static boolean signedByUs(String packageName) {
-        return GameKey.signs(Native.appContext.getPackageManager(), packageName);
-    }
+    private static final String UNVERIFIED_GAME =
+            "Venture could not verify the installed game's signing key. Press Play again to recheck it.";
 
     /**
      * Installs (or updates over, keeping its data) `apk` for `packageName`. The
@@ -192,9 +192,10 @@ final class Installer {
             case PackageInstaller.STATUS_FAILURE_ABORTED:
                 return "The install was cancelled.";
             case PackageInstaller.STATUS_FAILURE_CONFLICT:
-                // Another copy of the game, signed by someone else, is installed:
-                // only uninstalling it (and its saves) makes room.
-                return "Another copy of this game is installed. Uninstall it first; its saves on this headset go with it.";
+                // Android also reports conflicts for shared permissions or providers.
+                // Removing the game can destroy saves without resolving the conflict.
+                return "Android reported a conflict with an installed app. The update was not applied. "
+                        + "Keep your installed copy and its saves.";
             case PackageInstaller.STATUS_FAILURE_STORAGE:
                 return "There is not enough space on the headset to install this game.";
             case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
@@ -267,6 +268,7 @@ final class Installer {
      * into Android/obb/<package>, where the game reads them, replacing older copies.
      */
     static String copyObbs(String packageName, String[] files, String subdir) {
+        if (!GameKey.signs(Native.appContext.getPackageManager(), packageName)) return UNVERIFIED_GAME;
         String access = obbAccess();
         if (access != null) return access;
         File root = obbFolder(packageName);
@@ -316,6 +318,7 @@ final class Installer {
 
     /** Removes a file Venture put in Android/obb/<package> (a deleted asset file). */
     static String removeObb(String packageName, String name) {
+        if (!GameKey.signs(Native.appContext.getPackageManager(), packageName)) return UNVERIFIED_GAME;
         File target = new File(obbFolder(packageName), name);
         if (!target.getParentFile().equals(obbFolder(packageName))) return "Not a file of this game.";
         return !target.exists() || target.delete() ? null : "Could not remove " + target + ".";
@@ -325,6 +328,9 @@ final class Installer {
     static String launch(String packageName, boolean onTestDisplay) {
         PackageManager packages = Native.appContext.getPackageManager();
         try {
+            // A large expansion copy can take minutes. Recheck the installed
+            // package before handing it the launch intent.
+            if (!GameKey.signs(packages, packageName)) return UNVERIFIED_GAME;
             // A single APK may also have a 2D launcher. Prefer an explicit
             // immersive activity and keep every lookup scoped to the game.
             Intent intent = null;
