@@ -1,5 +1,6 @@
 package android.app;
 
+import android.content.ComponentName;
 import android.content.Context;
 import android.os.Build;
 import java.util.ArrayList;
@@ -112,6 +113,7 @@ public class NotificationManager {
   public boolean areBubblesAllowed() { return false; }
   public boolean areBubblesEnabled() { return false; }
   public int getImportance() { return IMPORTANCE_DEFAULT; }
+  public boolean isNotificationListenerAccessGranted(ComponentName listener) { return false; }
   public boolean isNotificationPolicyAccessGranted() { return false; }
   public int getCurrentInterruptionFilter() { return INTERRUPTION_FILTER_ALL; }
   public boolean canNotifyAsPackage(String pkg) { return pkg().equals(pkg); }
