@@ -99,22 +99,16 @@ VkResult VKAPI_CALL pipelines(VkDevice, VkPipelineCache, unsigned count,
   for (unsigned i = 0; i < count; ++i) out[i] = handle<VkPipeline>();
   return VK_SUCCESS;
 }
+unsigned allocated_sets = 0;
 VkResult VKAPI_CALL sets(VkDevice, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* out) {
+  allocated_sets += info->descriptorSetCount;
   for (unsigned i = 0; i < info->descriptorSetCount; ++i) out[i] = handle<VkDescriptorSet>();
   return VK_SUCCESS;
 }
-void VKAPI_CALL update_sets(VkDevice, unsigned, const VkWriteDescriptorSet*, unsigned, const VkCopyDescriptorSet*) {}
-void VKAPI_CALL bind_pipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
-void VKAPI_CALL bind_sets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, unsigned, unsigned,
-                          const VkDescriptorSet*, unsigned, const unsigned*) {}
-void VKAPI_CALL push(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, unsigned, unsigned, const void*) {}
-bool descriptors_pushed = false;
-void VKAPI_CALL push_descriptors(VkCommandBuffer, VkPipelineBindPoint point, VkPipelineLayout layout,
-                                 unsigned set, unsigned count, const VkWriteDescriptorSet* writes) {
-  CHECK(point == VK_PIPELINE_BIND_POINT_COMPUTE);
-  CHECK(layout != VK_NULL_HANDLE);
-  CHECK(set == 0);
-  REQUIRE(count == 2);
+std::map<VkDescriptorSet, VkBuffer> set_outputs;
+std::vector<VkBuffer> dispatch_outputs;
+VkBuffer bound_output{};
+void check_writes(unsigned count, const VkWriteDescriptorSet* writes) {
   for (unsigned i = 0; i < count; ++i) {
     CHECK(writes[i].dstBinding == i);
     CHECK(writes[i].descriptorCount == 1);
@@ -124,14 +118,48 @@ void VKAPI_CALL push_descriptors(VkCommandBuffer, VkPipelineBindPoint point, VkP
     CHECK(info.offset == 0);
     CHECK(info.range == buffers.at(info.buffer));
   }
-  descriptors_pushed = true;
+}
+void VKAPI_CALL update_sets(VkDevice, unsigned count, const VkWriteDescriptorSet* writes, unsigned,
+                             const VkCopyDescriptorSet*) {
+  if (lazy_mock) return;
+  REQUIRE(count == 3);
+  check_writes(count, writes);
+  REQUIRE(writes[0].dstSet != VK_NULL_HANDLE);
+  CHECK(writes[0].dstSet == writes[1].dstSet);
+  CHECK(writes[0].dstSet == writes[2].dstSet);
+  CHECK(writes[2].pBufferInfo->buffer == writes[1].pBufferInfo->buffer);
+  // Rewriting a set within a recording would redirect the earlier
+  // dispatches recorded before a scratch buffer grew.
+  const bool inserted = set_outputs.emplace(writes[0].dstSet, writes[1].pBufferInfo->buffer).second;
+  CHECK(inserted);
+}
+void VKAPI_CALL bind_pipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
+void VKAPI_CALL bind_sets(VkCommandBuffer, VkPipelineBindPoint point, VkPipelineLayout layout, unsigned first,
+                          unsigned count, const VkDescriptorSet* sets, unsigned, const unsigned*) {
+  if (lazy_mock) return;
+  CHECK(point == VK_PIPELINE_BIND_POINT_COMPUTE);
+  CHECK(layout != VK_NULL_HANDLE);
+  CHECK(first == 0);
+  REQUIRE(count == 1);
+  bound_output = set_outputs.at(sets[0]);
+}
+void VKAPI_CALL push(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, unsigned, unsigned, const void*) {}
+void VKAPI_CALL push_descriptors(VkCommandBuffer, VkPipelineBindPoint point, VkPipelineLayout layout,
+                                 unsigned set, unsigned count, const VkWriteDescriptorSet* writes) {
+  CHECK(point == VK_PIPELINE_BIND_POINT_COMPUTE);
+  CHECK(layout != VK_NULL_HANDLE);
+  CHECK(set == 0);
+  REQUIRE(count == 2);
+  check_writes(count, writes);
+  bound_output = writes[1].pBufferInfo->buffer;
 }
 void VKAPI_CALL dispatch(VkCommandBuffer, unsigned, unsigned, unsigned) {
   if (!lazy_mock) {
-    CHECK(descriptors_pushed);
-    descriptors_pushed = false;
+    CHECK(bound_output != VK_NULL_HANDLE);
+    dispatch_outputs.push_back(bound_output);
+    bound_output = VK_NULL_HANDLE;
+    CHECK(transfer_compute_dependencies == copies.size() / 2 + 1);
   }
-  if (!lazy_mock) CHECK(transfer_compute_dependencies == copies.size() / 2 + 1);
 }
 void VKAPI_CALL copy_buffer(VkCommandBuffer, VkBuffer source, VkBuffer dest, unsigned count,
                             const VkBufferCopy* regions) {
@@ -279,7 +307,8 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
     VkCommandBufferBeginInfo begin_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin_info.flags = flags;
     REQUIRE(vk_call("vkBeginCommandBuffer", command, &begin_info) == VK_SUCCESS);
     const auto before = created_buffers;
-    copies.clear(); transfer_compute_dependencies = 0;
+    set_outputs.clear();
+    copies.clear(); dispatch_outputs.clear(); transfer_compute_dependencies = 0;
     for (unsigned upload_index = 0; upload_index < 32; ++upload_index) {
       VkBufferImageCopy region{};
       region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -289,6 +318,14 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
               VK_IMAGE_LAYOUT_GENERAL, 1u, &region);
     }
     REQUIRE(copies.size() == 64);
+    CHECK(dispatch_outputs == copies);
+    // A normal recording can reuse one set per plane. Simultaneous use
+    // gives each dispatch distinct scratch and therefore a distinct set.
+    if (!set_outputs.empty()) {
+      CHECK(set_outputs.size() == (flags ? 64 : 2));
+      // The second recording reuses the first one's two retired sets.
+      CHECK(allocated_sets == set_outputs.size());
+    }
     CHECK(transfer_compute_dependencies == 32);
     CHECK(created_buffers - before == (flags ? 62 : 2)); // The reset pool supplies two existing buffers.
     for (unsigned upload = 0; upload < 32; ++upload) {
@@ -309,7 +346,9 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
   VkCommandBufferBeginInfo begin_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   REQUIRE(vk_call("vkBeginCommandBuffer", command, &begin_info) == VK_SUCCESS);
   const auto before = created_buffers;
-  copies.clear(); transfer_compute_dependencies = 0;
+  set_outputs.clear();
+  const auto previous_sets = allocated_sets;
+  copies.clear(); dispatch_outputs.clear(); transfer_compute_dependencies = 0;
   for (unsigned i = 0; i < 36; ++i) {
     const unsigned width = i == 0 ? 8 : i == 1 ? 12 : i == 2 ? 16 : 18;
     VkBufferImageCopy region{};
@@ -319,6 +358,11 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
   }
   CHECK(created_buffers - before == 8);
   REQUIRE(copies.size() == 72);
+  CHECK(dispatch_outputs == copies);
+  if (!set_outputs.empty()) {
+    CHECK(set_outputs.size() == 8);
+    CHECK(allocated_sets - previous_sets == 8); // Trimmed pools cannot come back.
+  }
   VkDeviceSize retained = 0;
   for (unsigned i = 0; i < 8; ++i) retained += buffers.at(copies[i]);
   CHECK(retained == VkDeviceSize(8 * 8 + 12 * 12 + 16 * 16 + 18 * 18) * 8);

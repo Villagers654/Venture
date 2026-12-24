@@ -485,6 +485,45 @@ struct Pipeline {
     if (descriptors) destroy_descriptors(device, descriptors, nullptr);
   }
 };
+struct TextureDescriptorPool {
+  VkDevice device{};
+  VkDescriptorPool handle{};
+  PFN_vkDestroyDescriptorPool destroy{};
+  std::array<VkDescriptorSet, 32> sets{};
+  unsigned used{}, capacity{};
+  ~TextureDescriptorPool() {
+    if (handle) destroy(device, handle, nullptr);
+  }
+};
+}  // namespace
+
+struct DecodeResources {
+  std::shared_ptr<Pipeline> pipeline, encoder;
+  std::vector<std::unique_ptr<TextureDescriptorPool>> pools;
+};
+
+namespace {
+struct BufferBinding {
+  VkDescriptorSet set{};
+  std::array<VkDescriptorBufferInfo, 3> buffers{};
+  bool matches(const std::array<VkDescriptorBufferInfo, 3>& other) const {
+    return set && std::ranges::equal(buffers, other, [](const auto& a, const auto& b) {
+      return a.buffer == b.buffer && a.offset == b.offset && a.range == b.range;
+    });
+  }
+};
+struct BufferDecodes {
+  DecodeResources ldr, hdr, etc2;
+  DecodeResources& for_format(VkFormat format) {
+    if (!astc(format)) return etc2;
+    return astc_hdr(format) ? hdr : ldr;
+  }
+  // A mutable image can alternate between two outputs as its mips are uploaded.
+  std::array<BufferBinding, TextureStorage::max_planes> planes{};
+};
+void decode_buffer(DecodeResources& resources, VkDevice device, VkCommandBuffer cmd,
+                   VkDescriptorBufferInfo source, VkDescriptorBufferInfo dest, VkDescriptorBufferInfo encoded,
+                   const DecodeRegion& region, const fault_markers::Site& site, BufferBinding* binding = nullptr);
 // Private host image for TextureStorage::planes[1..].
 struct Companion {
   VkDevice device{};
@@ -560,6 +599,7 @@ struct Image {
 struct Commands {
   VkResult recording_error = VK_SUCCESS; // Sticky until begin/reset, reported by vkEndCommandBuffer.
   std::vector<std::shared_ptr<void>> resources;
+  std::shared_ptr<BufferDecodes> buffer_decodes;
   std::pair<VkDevice, VkCommandPool> decode_pool{};
   std::vector<std::shared_ptr<Buffer>> decoded;
   bool reuse_decoded = true;
@@ -641,7 +681,8 @@ ComputeState* find_compute_state(VkCommandBuffer cmd, bool create) {
 std::recursive_mutex texture_lock;
 // Objects of Venture's passes the GPU may read from the command buffer's executions.
 static bool holds_pass_objects(const Commands& c) {
-  return !c.resources.empty() || !c.decoded.empty() || !c.decoded_planes.empty() || !c.uploads.empty();
+  return c.buffer_decodes || !c.resources.empty() || !c.decoded.empty() || !c.decoded_planes.empty() ||
+         !c.uploads.empty();
 }
 // Commands a guest reset, freed or re-recorded, kept until the GPU work
 // submitted before that completes (release_texture_commands).
@@ -663,8 +704,10 @@ std::map<VkDevice, LazyTextureDevice> lazy_devices;
 std::map<std::pair<VkDevice, VkImageView>, std::weak_ptr<Image>> companion_views;
 std::atomic<std::size_t> companion_view_count{0};
 VkResult materialize_companion(const std::shared_ptr<Image>& image, std::size_t plane);
-std::map<VkDevice, std::shared_future<std::shared_ptr<Pipeline>>> pipelines;
-std::map<std::pair<VkDevice, unsigned>, std::shared_future<std::shared_ptr<Pipeline>>> image_pipelines;
+using PipelineFuture = std::shared_future<std::shared_ptr<Pipeline>>;
+// The same shader can be used with two incompatible descriptor layouts.
+// Key by the actual layout so devices without push descriptors compile it once.
+std::map<std::tuple<VkDevice, unsigned, bool>, PipelineFuture> pipelines;
 struct SourceWorker {
   std::shared_future<void> pending;
   std::chrono::steady_clock::time_point next_scan{};
@@ -682,12 +725,11 @@ bool pageable_sources_enabled() {
   return enabled || pageable_sources_forced.load(std::memory_order_relaxed);
 }
 void finish_pipeline_workers() {
-  std::vector<std::shared_future<std::shared_ptr<Pipeline>>> pending;
+  std::vector<PipelineFuture> pending;
   std::vector<std::shared_future<void>> sources;
   {
     std::lock_guard lock(texture_lock);
-    for (const auto& [device, future] : pipelines) pending.push_back(future);
-    for (const auto& [key, future] : image_pipelines) pending.push_back(future);
+    for (const auto& [key, future] : pipelines) pending.push_back(future);
     for (const auto& [device, worker] : source_workers) sources.push_back(worker.pending);
   }
   for (auto& future : pending) if (future.valid()) future.wait();
@@ -710,11 +752,16 @@ std::map<VkImage, TextureFormat> native_blocks;
 // Reset returns scratch allocations to the parent pool, including when the
 // guest requests RELEASE_RESOURCES (VkCommandBufferResetFlagBits). Reuse only
 // within that pool: exclusive buffers keep their queue-family ownership.
-std::map<std::pair<VkDevice, VkCommandPool>, std::vector<std::shared_ptr<Buffer>>> scratch_pools;
-struct ScratchBudget { VkDeviceSize bytes{}; std::size_t count{}; };
+struct ScratchPool {
+  std::vector<std::shared_ptr<Buffer>> buffers;
+  std::vector<std::unique_ptr<TextureDescriptorPool>> descriptors;
+};
+std::map<std::pair<VkDevice, VkCommandPool>, ScratchPool> scratch_pools;
+struct ScratchBudget { VkDeviceSize bytes{}; std::size_t count{}, descriptor_pools{}; };
 std::map<VkDevice, ScratchBudget> scratch_budgets;
 constexpr VkDeviceSize scratch_byte_limit = 64 * 1024 * 1024;
 constexpr std::size_t scratch_count_limit = 64;
+constexpr std::size_t idle_descriptor_pool_limit = 32; // At most 1024 idle sets per device.
 
 std::shared_ptr<Buffer> decoded_buffer(VkDevice device, VkCommandBuffer cmd, std::size_t plane,
                                        VkDeviceSize size) {
@@ -729,7 +776,7 @@ std::shared_ptr<Buffer> decoded_buffer(VkDevice device, VkCommandBuffer cmd, std
       // A larger decode needs new storage: recorded descriptors still refer
       // to the old buffer. Allocate only the requested size, as before.
     }
-    auto& idle = scratch_pools[key];
+    auto& idle = scratch_pools[key].buffers;
     auto best = idle.end();
     for (auto it = idle.begin(); it != idle.end(); ++it)
       if ((*it)->size >= size && (best == idle.end() || (*it)->size < (*best)->size)) best = it;
@@ -974,12 +1021,26 @@ void retire_sources(VkDevice device, bool force_idle) {
     }
   }
 }
+constexpr unsigned astc_mode = 0;
 // image_pipeline mode of the in-place depth word conversion (shaders/depth_convert.comp).
 constexpr unsigned depth_mode = 7;
 // image_pipeline mode of the BC7 encoder (shaders/bc7_encode.comp): RGBA8 words in, blocks out.
 constexpr unsigned bc7_mode = 8;
 constexpr unsigned etc2_decode_mode = 9;
-std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) {
+std::optional<bool> texture_push_override() {
+  static const auto setting = []() -> std::optional<bool> {
+    if (const auto* value = std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS")) return std::strcmp(value, "0") != 0;
+    return {};
+  }();
+  return setting;
+}
+PFN_vkCmdPushDescriptorSetKHR texture_push(VkDevice device, bool by_default = true) {
+  if (!texture_push_override().value_or(by_default)) return nullptr;
+  // The KHR spelling resolves only when the device extension is enabled.
+  return reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+      FixedDeviceProcedure::get<"vkCmdPushDescriptorSetKHR">(device));
+}
+std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode, PFN_vkCmdPushDescriptorSetKHR push) {
   auto created = std::make_shared<Pipeline>();
   created->device = device;
   created->destroy_pipeline = vk<PFN_vkDestroyPipeline>(device, "vkDestroyPipeline");
@@ -992,19 +1053,7 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) 
           1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
   VkDescriptorSetLayoutCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  // Query the KHR spelling through vkGetDeviceProcAddr. Unlike the promoted
-  // core command this resolves only when the device extension is enabled.
-  // Keep the choice fixed for the lifetime of all compatible layouts.
-  // This isolates descriptor delivery without changing compression or sampling.
-  static const bool allow_push = [] {
-    const auto* value = std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS");
-    return !value || std::strcmp(value, "0") != 0;
-  }();
-  if (image_mode != depth_mode && allow_push)
-    created->push = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(raw_device_proc(device, "vkCmdPushDescriptorSetKHR"));
-  if (image_mode == 0)
-    log::info("facts", "Texture upload descriptors: {}", created->push ? "push" :
-              allow_push ? "allocated" : "allocated (VENTURE_TEXTURE_PUSH_DESCRIPTORS=0)");
+  created->push = push;
   if (created->push) di.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
   // Compatible set 0 and push ranges let the decode and BC7 pipelines
   // share one immutable mapping: compressed input, RGBA scratch, BC7 output.
@@ -1055,35 +1104,20 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) 
   checked(result);
   return created;
 }
-std::shared_ptr<Pipeline> pipeline(VkDevice device) {
+PipelineFuture start_pipeline(VkDevice device, unsigned mode, PFN_vkCmdPushDescriptorSetKHR push) {
   register_pipeline_exit();
-  std::shared_future<std::shared_ptr<Pipeline>> pending;
-  {
-    std::lock_guard lock(texture_lock);
-    auto [it, inserted] = pipelines.try_emplace(device);
-    if (inserted) {
-      try { it->second = std::async(std::launch::async, create_pipeline, device, 0u).share(); }
-      catch (...) { pipelines.erase(it); throw; }
-    }
-    pending = it->second;
+  std::lock_guard lock(texture_lock);
+  auto [it, inserted] = pipelines.try_emplace(std::tuple{device, mode, push != nullptr});
+  if (inserted) {
+    try { it->second = std::async(std::launch::async, create_pipeline, device, mode, push).share(); }
+    catch (...) { pipelines.erase(it); throw; }
   }
   // First upload can race device setup. All callers share the same result or
   // exception, and never hold texture_lock while waiting for the worker.
-  return pending.get();
+  return it->second;
 }
 std::shared_ptr<Pipeline> image_pipeline(VkDevice device, unsigned mode) {
-  register_pipeline_exit();
-  std::shared_future<std::shared_ptr<Pipeline>> pending;
-  {
-    std::lock_guard lock(texture_lock);
-    auto [it, inserted] = image_pipelines.try_emplace(std::pair{device, mode});
-    if (inserted) {
-      try { it->second = std::async(std::launch::async, create_pipeline, device, mode).share(); }
-      catch (...) { image_pipelines.erase(it); throw; }
-    }
-    pending = it->second;
-  }
-  return pending.get();
+  return start_pipeline(device, mode, mode == depth_mode ? nullptr : texture_push(device)).get();
 }
 void memory_barrier(VkDevice device, VkCommandBuffer cmd, VkPipelineStageFlags src_stage,
                     VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
@@ -1161,16 +1195,19 @@ void decode_mip(VkCommandBuffer cmd, const std::shared_ptr<Image>& img, std::uin
                      (img->pageable_source ? VK_PIPELINE_STAGE_HOST_BIT : 0),
                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                      (img->pageable_source ? VK_ACCESS_HOST_READ_BIT : 0));
+  std::shared_ptr<BufferDecodes> batch;
   {
     std::lock_guard lock(texture_lock);
-    command_state[cmd].resources.push_back(img);
+    auto& state = command_state[cmd];
+    state.resources.push_back(img);
+    if (!state.buffer_decodes) state.buffer_decodes = std::make_shared<BufferDecodes>();
+    batch = state.buffer_decodes;
     if (std::ranges::any_of(img->companions, [](const auto& c) { return c->lazy; }))
-      command_state[cmd].uploads.push_back({img, mip, layer, z});
+      state.uploads.push_back({img, mip, layer, z});
   }
   const fault_markers::Site site{img->info.tiling, img->info.extent, mip, layer, z};
-  // Each plane's descriptor pool is retained by the command buffer
-  // before the next plane's decode can fail, and a failure still hands the
-  // application its compute state back.
+  // Each recording owns its pools until retirement. Only the recording
+  // thread allocates from them, with no driver calls under texture_lock.
   try {
     for (std::size_t i = 0; i < planes.size(); ++i) {
       DecodeRegion region{texture_format(planes[i].decode), extent.width, extent.height,
@@ -1178,23 +1215,25 @@ void decode_mip(VkCommandBuffer cmd, const std::shared_ptr<Image>& img, std::uin
                           static_cast<std::uint32_t>(raw_offset(*img, mip, layer, z) / 4)};
       region.format.decoded = planes[i].format;
       region.format.texel_bytes = planes[i].texel_bytes;
-      std::shared_ptr<DecodeResources> resources;
       if (i && img->companions[i - 1]->lazy) {
         auto& companion = *img->companions[i - 1];
-        resources = record_decode_image(d, cmd, source->buffer, source->size,
+        auto resources = record_decode_image(d, cmd, source->buffer, source->size,
             companion.storage_views.at(mip), companion.activation->buffer, region,
             img->info.imageType == VK_IMAGE_TYPE_3D, img->info.imageType == VK_IMAGE_TYPE_3D ? z : layer, site);
-      } else if (texels[i]) {
+        std::lock_guard lock(texture_lock);
+        command_state[cmd].resources.push_back(std::move(resources));
+        continue;
+      }
+      VkDescriptorBufferInfo encoded{};
+      if (texels[i]) {
         region.format.decoded = planes[i].format == VK_FORMAT_BC7_SRGB_BLOCK ? VK_FORMAT_R8G8B8A8_SRGB
                                                                               : VK_FORMAT_R8G8B8A8_UNORM;
-        resources = record_decode(d, cmd, source->buffer, source->size, texels[i]->buffer, texels[i]->size,
-                                  region, site, {decoded[i]->buffer, 0, decoded[i]->size});
-      } else {
-        resources = record_decode(d, cmd, source->buffer, source->size, decoded[i]->buffer,
-                                  decoded[i]->size, region, site);
+        encoded = {decoded[i]->buffer, 0, decoded[i]->size};
       }
-      std::lock_guard lock(texture_lock);
-      command_state[cmd].resources.push_back(std::move(resources));
+      const auto& dest = texels[i] ? texels[i] : decoded[i];
+      auto& resources = batch->for_format(region.format.compressed);
+      decode_buffer(resources, d, cmd, {source->buffer, 0, source->size}, {dest->buffer, 0, dest->size},
+                    encoded, region, site, &batch->planes[i]);
     }
   } catch (const TextureFailure& failure) {
     restore_compute(cmd);
@@ -1220,8 +1259,8 @@ void decode_mip(VkCommandBuffer cmd, const std::shared_ptr<Image>& img, std::uin
     if (!decoded[i]) continue;
     FaultPass pass(cmd, {fault_markers::PassKind::decoded_copy, img->info.format, planes[i].format, extent.width,
                          extent.height, 0, decoded[i]->size, {}, site});
-    vk<PFN_vkCmdCopyBufferToImage>(d, "vkCmdCopyBufferToImage")(cmd, decoded[i]->buffer, img->plane(i), layout,
-                                                                1, &copy);
+    vk<PFN_vkCmdCopyBufferToImage, "vkCmdCopyBufferToImage">(d)(cmd, decoded[i]->buffer, img->plane(i),
+                                                                 layout, 1, &copy);
   }
   // Finish reads of the compressed shadow before a later upload overwrites it.
   memory_barrier(d, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -1478,20 +1517,17 @@ std::atomic<std::int64_t> live_memory{0};
 // Venture's idle decode scratch (scratch_pools), released before a refused
 // allocation is retried. Recorded commands keep the scratch they use.
 std::uint64_t release_idle_scratch() {
-  std::vector<std::shared_ptr<Buffer>> released;
+  decltype(scratch_pools) released;
   std::uint64_t bytes = 0;
   {
     std::unique_lock lock(texture_lock, std::try_to_lock);
     // A thread holding texture_lock may wait on this one; skip rather than deadlock.
     if (!lock.owns_lock()) return 0;
-    for (auto& [key, idle] : scratch_pools) {
-      for (auto& b : idle) {
-        bytes += b->allocation_size;
-        released.push_back(std::move(b));
-      }
-      idle.clear();
+    released.swap(scratch_pools);
+    for (auto& [device, budget] : scratch_budgets) {
+      bytes += budget.bytes;
+      budget = {};
     }
-    for (auto& [device, budget] : scratch_budgets) budget = {};
   }
   return bytes;
 }
@@ -1789,6 +1825,8 @@ VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo* info,
                info->pNext ? int(static_cast<const VkBaseInStructure*>(info->pNext)->sType) : -1);
     return VK_ERROR_FORMAT_NOT_SUPPORTED;
   }
+  // Start a distinct HDR layout only for guests that actually need it.
+  if (astc_hdr(info->format)) start_pipeline(d, astc_mode, texture_push(d));
   if (info->tiling == VK_IMAGE_TILING_LINEAR) {
     static std::atomic<bool> reported{false};
     if (!reported.exchange(true))
@@ -2463,8 +2501,8 @@ void VKAPI_CALL copy_buffer_image(VkCommandBuffer cmd, VkBuffer source, VkImage 
       copies.clear();
       append_block_rows(copies, img->format, r.imageExtent, buffer_rows(img->format, r, k),
                         image_rows(*img, r.imageSubresource.mipLevel, layer, z, r.imageOffset));
-      vk<PFN_vkCmdCopyBuffer>(d, "vkCmdCopyBuffer")(cmd, source, target->buffer,
-                                                    static_cast<std::uint32_t>(copies.size()), copies.data());
+      vk<PFN_vkCmdCopyBuffer, "vkCmdCopyBuffer">(d)(cmd, source, target->buffer,
+                                                     static_cast<std::uint32_t>(copies.size()), copies.data());
       decode_mip(cmd, img, r.imageSubresource.mipLevel, layer, z, layout);
     }
   }
@@ -3482,14 +3520,6 @@ void VKAPI_CALL features2(VkPhysicalDevice p, VkPhysicalDeviceFeatures2* out) {
 }
 }  // namespace
 
-struct DecodeResources {
-  std::shared_ptr<Pipeline> pipeline, encoder;
-  VkDescriptorPool pool{};
-  PFN_vkDestroyDescriptorPool destroy_pool{};
-  ~DecodeResources() {
-    if (pool) destroy_pool(pipeline->device, pool, nullptr);
-  }
-};
 void configure_lazy_texture_device(VkDevice d, VkQueue queue, std::uint32_t family,
                                     const VkPhysicalDeviceFeatures& features) {
   std::lock_guard lock(texture_lock);
@@ -3918,31 +3948,89 @@ fault_markers::Pass decode_pass(fault_markers::PassKind kind, const DecodeRegion
           source_size, {groups[0], groups[1], groups[2]}, site};
 }
 }  // namespace
-// Bind once per upload, including after any guest pipeline change. A standalone
-// encode starts at binding 1. Only bindings used by the shaders need writes.
-static void bind_texture(DecodeResources& resources, VkCommandBuffer cmd, VkDescriptorBufferInfo input,
-                         VkDescriptorBufferInfo rgba, VkDescriptorBufferInfo encoded = {},
-                         VkImageView destination = VK_NULL_HANDLE) {
-  auto& p = *resources.pipeline;
-  const auto d = p.device;
-  VkDescriptorSet set{};
-  if (!p.push) {
-    resources.destroy_pool = vk<PFN_vkDestroyDescriptorPool>(d, "vkDestroyDescriptorPool");
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, destination ? 2u : 3u},
-                                    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+// All pooled buffer sets use the same three storage bindings. A direct
+// image or a standalone pass owns just one set and never recycles it.
+static std::unique_ptr<TextureDescriptorPool> texture_descriptor_pool(const Pipeline& p, VkCommandBuffer cmd,
+                                                                     bool image_output, bool batch) {
+  if (batch) {
+    const auto key = std::pair{p.device, command_pool(cmd)};
+    std::lock_guard lock(texture_lock);
+    auto& idle = scratch_pools[key].descriptors;
+    if (!idle.empty()) {
+      auto pool = std::move(idle.back());
+      idle.pop_back();
+      --scratch_budgets.at(p.device).descriptor_pools;
+      return pool;
+    }
+  }
+  auto pool = std::make_unique<TextureDescriptorPool>();
+  pool->device = p.device;
+  pool->destroy = vk<PFN_vkDestroyDescriptorPool, "vkDestroyDescriptorPool">(p.device);
+  auto create = [&](unsigned count) {
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (image_output ? 2u : 3u) * count},
+                                    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, count}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = 1;
-    pi.poolSizeCount = destination ? 2 : 1;
+    pi.maxSets = count;
+    pi.poolSizeCount = image_output ? 2 : 1;
     pi.pPoolSizes = sizes;
-    checked(vk<PFN_vkCreateDescriptorPool>(d, "vkCreateDescriptorPool")(d, &pi, nullptr, &resources.pool));
+    VkDescriptorPool handle{};
+    const auto result = vk<PFN_vkCreateDescriptorPool, "vkCreateDescriptorPool">(p.device)(
+        p.device, &pi, nullptr, &handle);
+    if (result == VK_SUCCESS) {
+      pool->handle = handle;
+      pool->capacity = count;
+    }
+    return result;
+  };
+  auto result = create(batch ? unsigned(pool->sets.size()) : 1);
+  if (batch && out_of_memory_result(result)) result = create(1);
+  checked(result);
+  return pool;
+}
+static VkDescriptorSet allocate_texture_set(DecodeResources& resources, VkCommandBuffer cmd,
+                                             bool image_output, bool batch) {
+  const auto& p = *resources.pipeline;
+  auto& pools = resources.pools;
+  if (pools.empty() || pools.back()->used == pools.back()->capacity)
+    pools.push_back(texture_descriptor_pool(p, cmd, image_output, batch));
+  auto& pool = *pools.back();
+  auto& slot = pool.sets[pool.used];
+  if (!slot) {
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = resources.pool;
+    ai.descriptorPool = pool.handle;
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &p.descriptors;
-    checked(vk<PFN_vkAllocateDescriptorSets>(d, "vkAllocateDescriptorSets")(d, &ai, &set));
+    VkDescriptorSet set{};
+    checked(vk<PFN_vkAllocateDescriptorSets, "vkAllocateDescriptorSets">(p.device)(p.device, &ai, &set));
+    slot = set;
   }
+  ++pool.used;
+  return slot;
+}
+// Bind once per upload, including after any guest pipeline change. A standalone
+// encode starts at binding 1.
+static void bind_texture(DecodeResources& resources, VkCommandBuffer cmd, VkDescriptorBufferInfo input,
+                         VkDescriptorBufferInfo rgba, VkDescriptorBufferInfo encoded = {},
+                         VkImageView destination = VK_NULL_HANDLE, BufferBinding* binding = nullptr) {
+  auto& p = *resources.pipeline;
+  const auto d = p.device;
+  const auto bind_set = [&](VkDescriptorSet set) {
+    vk<PFN_vkCmdBindDescriptorSets, "vkCmdBindDescriptorSets">(d)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                                  p.layout, 0, 1, &set, 0, nullptr);
+  };
+  // A recycled set may have encoded BC7 for a previous recording. Overwrite
+  // its unused third slot too, so it never retains a retired buffer.
+  if (binding && !p.push && !encoded.buffer) encoded = rgba;
   // Direct image output uses binding 1 for the view and 2 for its activation word.
-  const VkDescriptorBufferInfo buffers[] = {input, rgba, destination ? rgba : encoded};
+  const std::array buffers{input, rgba, destination ? rgba : encoded};
+  // Mips address the same buffers through push constants. The source and
+  // scratch stay alive for the recording, even if a later upload grows them.
+  const bool reuse = !p.push && binding && binding->matches(buffers);
+  VkDescriptorSet set{};
+  if (!p.push && !reuse)
+    set = allocate_texture_set(resources, cmd, destination != VK_NULL_HANDLE, binding != nullptr);
+  vk<PFN_vkCmdBindPipeline, "vkCmdBindPipeline">(d)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+  if (reuse) return bind_set(binding->set);
   VkDescriptorImageInfo image{VK_NULL_HANDLE, destination, VK_IMAGE_LAYOUT_GENERAL};
   VkWriteDescriptorSet writes[3]{};
   const unsigned first = input.buffer ? 0 : 1;
@@ -3961,13 +4049,12 @@ static void bind_texture(DecodeResources& resources, VkCommandBuffer cmd, VkDesc
       w.pBufferInfo = &buffers[w.dstBinding];
     }
   }
-  vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
   if (p.push) {
     p.push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, count, writes);
   } else {
-    vk<PFN_vkUpdateDescriptorSets>(d, "vkUpdateDescriptorSets")(d, count, writes, 0, nullptr);
-    vk<PFN_vkCmdBindDescriptorSets>(d, "vkCmdBindDescriptorSets")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                                                  p.layout, 0, 1, &set, 0, nullptr);
+    vk<PFN_vkUpdateDescriptorSets, "vkUpdateDescriptorSets">(d)(d, count, writes, 0, nullptr);
+    if (binding) *binding = {set, buffers};
+    bind_set(set);
   }
 }
 static void dispatch_bc7(VkDevice d, VkCommandBuffer cmd, const Pipeline& encoder, VkDeviceSize source_size,
@@ -3978,26 +4065,33 @@ static void dispatch_bc7(VkDevice d, VkCommandBuffer cmd, const Pipeline& encode
                              {ceil_div(ceil_div(width, 4), 8), ceil_div(ceil_div(height, 4), 8), 1}, site};
   FaultPass pass(cmd, marked);
   std::uint32_t push[8] = {width, height};
-  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, encoder.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                                      sizeof(push), push);
-  vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, marked.groups[0], marked.groups[1], marked.groups[2]);
+  vk<PFN_vkCmdPushConstants, "vkCmdPushConstants">(d)(cmd, encoder.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                                       sizeof(push), push);
+  vk<PFN_vkCmdDispatch, "vkCmdDispatch">(d)(cmd, marked.groups[0], marked.groups[1], marked.groups[2]);
 }
-std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, VkBuffer source,
-                                               VkDeviceSize source_size, VkBuffer dest,
-                                               VkDeviceSize dest_size, const DecodeRegion& region,
-                                               const fault_markers::Site& site, VkDescriptorBufferInfo encoded) {
-  auto resources = std::make_shared<DecodeResources>();
+namespace {
+void decode_buffer(DecodeResources& resources, VkDevice d, VkCommandBuffer cmd, VkDescriptorBufferInfo source,
+                   VkDescriptorBufferInfo dest, VkDescriptorBufferInfo encoded, const DecodeRegion& region,
+                   const fault_markers::Site& site, BufferBinding* binding) {
   // One workgroup per ASTC block, or 8x8 ETC2/EAC blocks per workgroup.
   const bool is_astc = astc(region.format.compressed);
-  resources->pipeline = is_astc ? pipeline(d) : image_pipeline(d, etc2_decode_mode);
-  if (encoded.buffer) resources->encoder = image_pipeline(d, bc7_mode);
+  if (!resources.pipeline) {
+    // Device loss was reported with pushes on LDR and with ordinary sets
+    // on HDR. Select by ASTC profile, independent of the optional BC7 pass.
+    const auto push = texture_push(d, !is_astc || astc_hdr(region.format.compressed));
+    resources.pipeline = start_pipeline(d, is_astc ? astc_mode : etc2_decode_mode, push).get();
+  }
+  // The encoder consumes the set bound by its decoder. The push flag is
+  // part of layout compatibility even when the three slots are identical.
+  if (encoded.buffer && !resources.encoder)
+    resources.encoder = start_pipeline(d, bc7_mode, resources.pipeline->push).get();
   count_pass(decode_passes, cmd);
   const std::uint32_t groups[] = {ceil_div(region.width, is_astc ? region.format.width : 32u),
                                   ceil_div(region.height, is_astc ? region.format.height : 32u), 1};
   {
-    FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode, region, region.format.decoded, source_size,
+    FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode, region, region.format.decoded, source.range,
                                     groups, site));
-    bind_texture(*resources, cmd, {source, 0, source_size}, {dest, 0, dest_size}, encoded);
+    bind_texture(resources, cmd, source, dest, encoded, VK_NULL_HANDLE, binding);
     std::uint32_t push[8] = {static_cast<std::uint32_t>(region.format.compressed),
                              region.format.width,
                              region.format.height,
@@ -4006,17 +4100,25 @@ std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, 
                              region.row_blocks,
                              region.source_word,
                              region.format.texel_bytes == 8 ? 0x80000000u : 0u};
-    vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, resources->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                                        sizeof(push), push);
-    vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, groups[0], groups[1], groups[2]);
+    vk<PFN_vkCmdPushConstants, "vkCmdPushConstants">(d)(cmd, resources.pipeline->layout,
+                                                         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+    vk<PFN_vkCmdDispatch, "vkCmdDispatch">(d)(cmd, groups[0], groups[1], groups[2]);
   }
-  if (resources->encoder) {
+  if (encoded.buffer) {
     memory_barrier(d, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                                      resources->encoder->pipeline);
-    dispatch_bc7(d, cmd, *resources->encoder, dest_size, region.width, region.height, site);
+    vk<PFN_vkCmdBindPipeline, "vkCmdBindPipeline">(d)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                       resources.encoder->pipeline);
+    dispatch_bc7(d, cmd, *resources.encoder, dest.range, region.width, region.height, site);
   }
+}
+}  // namespace
+std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, VkBuffer source,
+                                               VkDeviceSize source_size, VkBuffer dest,
+                                               VkDeviceSize dest_size, const DecodeRegion& region,
+                                               const fault_markers::Site& site, VkDescriptorBufferInfo encoded) {
+  auto resources = std::make_shared<DecodeResources>();
+  decode_buffer(*resources, d, cmd, {source, 0, source_size}, {dest, 0, dest_size}, encoded, region, site);
   return resources;
 }
 std::shared_ptr<DecodeResources> record_encode_bc7(VkDevice d, VkCommandBuffer cmd, VkBuffer source,
@@ -4304,7 +4406,19 @@ static void finish_retiring(std::uint64_t id) {
         continue;
       budget.bytes += b->allocation_size;
       ++budget.count;
-      idle.push_back(std::move(b));
+      idle.buffers.push_back(std::move(b));
+    }
+    // Only completed recordings hand their sets back. The buffer mappings
+    // are recording-local, so the next owner rewrites each set before use.
+    if (done.buffer_decodes) {
+      for (auto* decoder : {&done.buffer_decodes->ldr, &done.buffer_decodes->hdr, &done.buffer_decodes->etc2}) {
+        for (auto& pool : decoder->pools) {
+          if (budget.descriptor_pools == idle_descriptor_pool_limit) break;
+          pool->used = 0;
+          idle.descriptors.push_back(std::move(pool));
+          ++budget.descriptor_pools;
+        }
+      }
     }
   }
 }
@@ -4355,7 +4469,7 @@ std::size_t texture_commands_retiring(VkDevice device) {
   return std::size_t(std::ranges::count_if(retiring, [&](const auto& r) { return r.second.device == device; }));
 }
 void trim_texture_pool(VkDevice device, VkCommandPool pool) {
-  std::vector<std::shared_ptr<Buffer>> removed;
+  ScratchPool removed;
   {
     std::lock_guard lock(texture_lock);
     ++scratch_trims[{device, pool}];
@@ -4364,7 +4478,8 @@ void trim_texture_pool(VkDevice device, VkCommandPool pool) {
     removed = std::move(it->second);
     scratch_pools.erase(it);
     auto& budget = scratch_budgets[device];
-    for (const auto& b : removed) {
+    budget.descriptor_pools -= removed.descriptors.size();
+    for (const auto& b : removed.buffers) {
       budget.bytes -= b->allocation_size;
       --budget.count;
     }
@@ -4379,8 +4494,7 @@ void release_texture_device(VkDevice device) {
   }
   // Also on device loss: no mapped staging can be freed while a CPU reader runs.
   wait_texture_sources(device);
-  std::shared_future<std::shared_ptr<Pipeline>> pending;
-  std::vector<std::shared_future<std::shared_ptr<Pipeline>>> pending_images;
+  std::vector<PipelineFuture> pending;
   {
     std::lock_guard lock(texture_lock);
     if (auto it = lazy_devices.find(device); it != lazy_devices.end()) {
@@ -4388,23 +4502,18 @@ void release_texture_device(VkDevice device) {
       std::lock_guard queue_lock(*mutex);
       it->second.wait_idle(it->second.queue);
     }
-    if (auto it = pipelines.find(device); it != pipelines.end()) {
-      pending = std::move(it->second);
-      pipelines.erase(it);
-    }
-    std::erase_if(image_pipelines, [&](auto& entry) {
-      if (entry.first.first != device) return false;
-      pending_images.push_back(std::move(entry.second));
+    std::erase_if(pipelines, [&](auto& entry) {
+      if (std::get<0>(entry.first) != device) return false;
+      pending.push_back(std::move(entry.second));
       return true;
     });
   }
   // Finish creation before the host device dies; destroy future-owned objects
   // outside texture_lock, even if creation failed halfway through.
-  if (pending.valid()) pending.wait();
-  for (auto& future : pending_images) if (future.valid()) future.wait();
+  for (auto& future : pending) if (future.valid()) future.wait();
   std::vector<Commands> removed_commands;
   std::vector<std::shared_ptr<Image>> removed_images;
-  std::vector<std::vector<std::shared_ptr<Buffer>>> removed_scratch;
+  std::vector<ScratchPool> removed_scratch;
   {
     std::lock_guard lock(compute_states_mutex);
     for (auto it = compute_states.begin(); it != compute_states.end();) {
@@ -4463,15 +4572,17 @@ void prepare_texture_device(VkDevice device) {
   // The debug report may be generated after the launcher settings changed.
   const int mode = compression_mode();
   log::info("facts", "Texture compression at launch: {}", mode == 0 ? "Off" : mode == 2 ? "Automatic" : "Always");
-  register_pipeline_exit();
   alloc_failure::add_relief(release_idle_scratch);
-  std::lock_guard lock(texture_lock);
-  auto [it, inserted] = pipelines.try_emplace(device);
-  if (!inserted) return;
-  try { it->second = std::async(std::launch::async, create_pipeline, device, 0u).share(); }
-  catch (...) { pipelines.erase(it); throw; }
+  const auto setting = texture_push_override();
+  const auto ldr = texture_push(device, false);
+  const auto override_note = setting ? std::format(" (VENTURE_TEXTURE_PUSH_DESCRIPTORS={})", int(*setting)) : "";
+  log::info("facts", "Texture upload descriptors: ASTC LDR {}, ASTC HDR and ETC2/EAC {}{}",
+            ldr ? "push" : "pooled", texture_push(device) ? "push" : "pooled", override_note);
+  start_pipeline(device, astc_mode, ldr);
 }
-VkPipeline wait_texture_pipeline(VkDevice device) { return pipeline(device)->pipeline; }
+VkPipeline wait_texture_pipeline(VkDevice device) {
+  return start_pipeline(device, astc_mode, texture_push(device, false)).get()->pipeline;
+}
 PFN_vkVoidFunction texture_proc(std::string_view name) {
 #define FN(command, function) \
   if (name == #command) return reinterpret_cast<PFN_vkVoidFunction>(function)

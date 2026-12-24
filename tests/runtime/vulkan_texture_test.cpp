@@ -1424,11 +1424,16 @@ struct HostHooks {
   static inline unsigned image_binds{};
   static inline bool refuse_image_bind = false;
   static inline PFN_vkCreateDescriptorPool create_pool{};
-  static inline PFN_vkDestroyDescriptorPool destroy_pool{};
-  static inline PFN_vkCmdPushConstants push_constants{};
-  static inline int pools_until_failure = -1;
+  static inline PFN_vkAllocateDescriptorSets allocate_sets{};
+  static inline PFN_vkCmdPushDescriptorSetKHR push_set{};
+  static inline VkCommandBuffer watched_uploads{};
+  static inline std::vector<VkDeviceSize> pushed_sources;
+  static inline PFN_vkCmdDispatch dispatch{};
+  static inline VkCommandBuffer watched_dispatch{};
+  static inline std::size_t pools_created{}, sets_allocated{};
+  static inline bool refuse_large_pools = false;
+  static inline unsigned refused_pools{};
   static inline bool hide_push_descriptors = false;
-  static inline std::vector<VkDescriptorPool> created, destroyed;
   static inline PFN_vkGetPhysicalDeviceMemoryProperties memory_properties{};
   static inline PFN_vkGetBufferMemoryRequirements buffer_requirements{};
   static inline PFN_vkAllocateMemory allocate_memory{};
@@ -1524,19 +1529,34 @@ struct HostHooks {
   }
   static VkResult VKAPI_CALL on_create_pool(VkDevice d, const VkDescriptorPoolCreateInfo* info,
                                             const VkAllocationCallbacks* a, VkDescriptorPool* out) {
-    if (pools_until_failure == 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (pools_until_failure > 0) --pools_until_failure;
+    if (refuse_large_pools && info->maxSets > 1 && info->poolSizeCount == 1 &&
+        info->pPoolSizes[0].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+      ++refused_pools;
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     auto r = create_pool(d, info, a, out);
-    if (r == VK_SUCCESS) created.push_back(*out);
+    if (r == VK_SUCCESS) ++pools_created;
     return r;
   }
-  static void VKAPI_CALL on_destroy_pool(VkDevice d, VkDescriptorPool pool, const VkAllocationCallbacks* a) {
-    destroyed.push_back(pool);
-    destroy_pool(d, pool, a);
+  static VkResult VKAPI_CALL on_allocate_sets(VkDevice d, const VkDescriptorSetAllocateInfo* info,
+                                              VkDescriptorSet* out) {
+    auto r = allocate_sets(d, info, out);
+    if (r == VK_SUCCESS) sets_allocated += info->descriptorSetCount;
+    return r;
   }
-  static void VKAPI_CALL on_push_constants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
-                                           std::uint32_t offset, std::uint32_t size, const void* values) {
-    push_constants(cmd, layout, stages, offset, size, values);
+  static void VKAPI_CALL on_push_set(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout,
+                                     unsigned set, unsigned count, const VkWriteDescriptorSet* writes) {
+    if (cmd == watched_uploads && point == VK_PIPELINE_BIND_POINT_COMPUTE && set == 0 && count >= 2 &&
+        writes[0].dstBinding == 0 && writes[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+      pushed_sources.push_back(writes[0].pBufferInfo->range);
+    push_set(cmd, point, layout, set, count, writes);
+  }
+  static void VKAPI_CALL on_dispatch(VkCommandBuffer cmd, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    dispatch(cmd, x, y, z);
+    if (cmd == watched_dispatch) {
+      watched_dispatch = VK_NULL_HANDLE;
+      pools_created = sets_allocated = 0;
+    }
   }
   template <class F, class H>
   static PFN_vkVoidFunction hook(PFN_vkVoidFunction real, F& saved, H handler) {
@@ -1547,12 +1567,12 @@ struct HostHooks {
     auto real = gdpa(d, name);
     std::string_view n = name;
     if (!real) return real;
-    if (hide_push_descriptors && n == "vkCmdPushDescriptorSetKHR") return nullptr;
+    if (n == "vkCmdPushDescriptorSetKHR") return hide_push_descriptors ? nullptr : hook(real, push_set, on_push_set);
     if (n == "vkDestroyImage") return hook(real, destroy_image, on_destroy_image);
     if (n == "vkBindImageMemory") return hook(real, bind_image, on_bind_image);
     if (n == "vkCreateDescriptorPool") return hook(real, create_pool, on_create_pool);
-    if (n == "vkDestroyDescriptorPool") return hook(real, destroy_pool, on_destroy_pool);
-    if (n == "vkCmdPushConstants") return hook(real, push_constants, on_push_constants);
+    if (n == "vkAllocateDescriptorSets") return hook(real, allocate_sets, on_allocate_sets);
+    if (n == "vkCmdDispatch") return hook(real, dispatch, on_dispatch);
     if (n == "vkGetBufferMemoryRequirements") return hook(real, buffer_requirements, on_buffer_requirements);
     if (n == "vkAllocateMemory") return hook(real, allocate_memory, on_allocate);
     if (n == "vkMapMemory") return hook(real, map_memory, on_map);
@@ -1575,6 +1595,11 @@ struct HostHooks {
   ~HostHooks() {
     gfx::gpu_device().get_instance_proc_addr = gipa;
     hide_push_descriptors = false;
+    watched_uploads = VK_NULL_HANDLE;
+    pushed_sources.clear();
+    refuse_large_pools = false;
+    refused_pools = 0;
+    watched_dispatch = VK_NULL_HANDLE;
     watched_image = VK_NULL_HANDLE;
     image_binds = 0;
     refuse_image_bind = false;
@@ -2324,6 +2349,101 @@ TEST_CASE("Vulkan paired texture passes keep each mip's input, RGBA scratch and 
     REQUIRE(std::abs(blue[i] - (i % 4 >= 2 ? 255 : 0)) <= 1);
 }
 
+TEST_CASE("Vulkan texture uploads switch between a tightly sized ASTC 6x6 mip and an HDR cube") {
+  HostHooks hooks;
+  bool bc7 = true;
+  SUBCASE("RGBA8") { bc7 = false; }
+  SUBCASE("BC7") {}
+  SUBCASE("Only single-set pools fit") {
+    HostHooks::hide_push_descriptors = HostHooks::refuse_large_pools = true;
+    bc7 = false;
+  }
+  EmulatedTextures force(bc7 ? 1 : 0);
+  test::VulkanDevice gpu;
+  VkPhysicalDeviceFeatures features{};
+  test::vk_call("vkGetPhysicalDeviceFeatures", gpu.physical, &features);
+  if (bc7 && !features.textureCompressionBC) {
+    MESSAGE("host has no BC textures");
+    return;
+  }
+  // H3VR2's first reported pass: exactly 43x22 blocks, no trailing mips.
+  constexpr unsigned width = 256, height = 128;
+  test::VulkanImage texture(gpu, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, width, height);
+  // The other reported pass starts a six-face, eight-mip, 63,072-byte HDR cube.
+  constexpr unsigned side = 128;
+  test::VulkanImage hdr(gpu, VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK, side, side, 8, 6, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+  test::VulkanBuffer upload(gpu, 15136), result(gpu, width * height * 4);
+  test::VulkanBuffer face(gpu, 22 * 22 * 16), hdr_result(gpu, side * side * 8);
+  const std::uint8_t solid[16]{0xfc, 0xff, 255, 255, 255, 255, 255, 255, 0, 0x40, 0, 0x38, 0, 0x48, 0, 0x3c};
+  for (unsigned i = 0; i < 22 * 22; ++i)
+    std::memcpy(static_cast<std::uint8_t*>(face.mapped) + 16 * i, solid, sizeof(solid));
+  // Two adjacent blocks of the same color keep the BC7 blocks solid,
+  // including at the right and bottom edges. All components are odd.
+  auto red = [](unsigned x, unsigned y) { return std::uint8_t(1 + 2 * (x / 12 + 22 * (y / 12))); };
+  for (unsigned i = 0; i < 43 * 22; ++i) {
+    const auto r = red((i % 43) * 6, (i / 43) * 6);
+    const std::uint8_t block[16]{0xfc, 0xfd, 255, 255, 255, 255, 255, 255, r, r, 31, 31, 191, 191, 255, 255};
+    std::memcpy(static_cast<std::uint8_t*>(upload.mapped) + 16 * i, block, sizeof(block));
+  }
+  const bool can_push = vulkan::raw_device_proc(gpu.device, "vkCmdPushDescriptorSetKHR") != nullptr;
+  const auto* setting = std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS");
+  const bool push_hdr = can_push && (!setting || std::strcmp(setting, "0") != 0);
+  const bool push_ldr = push_hdr && setting != nullptr;
+  const auto before = recorded_texture_passes();
+  gpu.begin();
+  texture.transition();
+  hdr.transition();
+  HostHooks::watched_uploads = gpu.command;
+  std::vector<VkDeviceSize> expected_pushes;
+  for (auto* image : {&texture, &hdr, &texture}) {
+    const bool is_hdr = image == &hdr;
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = is_hdr ? VkExtent3D{side, side, 1} : VkExtent3D{width, height, 1};
+    test::vk_call("vkCmdCopyBufferToImage", gpu.command, is_hdr ? face.buffer : upload.buffer, image->image,
+                  VK_IMAGE_LAYOUT_GENERAL, 1u, &copy);
+    if (is_hdr ? push_hdr : push_ldr) expected_pushes.push_back(is_hdr ? 63072 : 15136);
+  }
+  gpu.submit();
+  CHECK(HostHooks::pushed_sources == expected_pushes);
+  const auto after = recorded_texture_passes();
+  CHECK(after.decodes - before.decodes == 3);
+  CHECK(after.encodes - before.encodes == 2 * unsigned(bc7)); // HDR must never inherit the encoder.
+  if (HostHooks::refuse_large_pools) CHECK(HostHooks::refused_pools > 0);
+  REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+  gpu.begin();
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  VkBufferImageCopy read{};
+  read.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  read.imageExtent = {width, height, 1};
+  const auto read_back = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
+      vulkan::raw_device_proc(gpu.device, "vkCmdCopyImageToBuffer"));
+  read_back(gpu.command, texture.image, VK_IMAGE_LAYOUT_GENERAL, result.buffer, 1, &read);
+  read.imageExtent = {side, side, 1};
+  read_back(gpu.command, hdr.image, VK_IMAGE_LAYOUT_GENERAL, hdr_result.buffer, 1, &read);
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  const auto* hdr_bytes = static_cast<const std::uint8_t*>(hdr_result.mapped);
+  unsigned hdr_mismatches = 0;
+  for (unsigned i = 0; i < side * side; ++i)
+    hdr_mismatches += std::memcmp(hdr_bytes + 8 * i, solid + 8, 8) != 0;
+  CHECK(hdr_mismatches == 0);
+  const auto* bytes = static_cast<const std::uint8_t*>(result.mapped);
+  unsigned mismatches = 0;
+  for (unsigned y = 0; y < height; y += 4) {
+    for (unsigned x = 0; x < width; x += 4) {
+      const auto pixels = bc7 ? decode_bc7_mode6(bytes + y * width + x * 4) : std::array<std::uint8_t, 64>{};
+      for (unsigned i = 0; i < 16; ++i) {
+        const auto* p = bc7 ? pixels.data() + 4 * i : bytes + 4 * ((y + i / 4) * width + x + i % 4);
+        mismatches += p[0] != red(x, y) || p[1] != 31 || p[2] != 191 || p[3] != 255;
+      }
+    }
+  }
+  CHECK(mismatches == 0);
+}
+
 // RUMBLE on an RX 9060 XT lost the device in its first texture uploads, stored as BC7, before it had any
 // descriptor set layout of its own. Venture's decode and BC7 passes in a guest command buffer bind every
 // descriptor their shaders use and give the guest its compute state back: the guest's pipeline, both its
@@ -2456,6 +2576,8 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
 
   const auto before = recorded_texture_passes();
   std::uint64_t uploaded = 0;
+  std::uint64_t pooled_images = 0, pooled_uploads = 0, pushed_mips = 0;
+  const auto* push_setting = std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS");
   gpu.begin();
   for (auto& image : images) image->transition();
   test::vk_call("vkCmdBindPipeline", gpu.command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -2471,14 +2593,24 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
     test::vk_call("vkCmdDispatch", gpu.command, 1u, 1u, 1u);
     expected[push[0]] += 40 + push[1];
   };
+  // The first guest dispatch can lazily allocate a pool. Start counting
+  // when it reaches the host, even if recording waits until vkEndCommandBuffer.
+  HostHooks::watched_dispatch = gpu.command;
+  HostHooks::watched_uploads = gpu.command;
   dispatch();
-  // Exclude pools the first guest compute dispatch allocates lazily.
-  const auto pools = HostHooks::created.size();
   for (std::uint32_t round = 0; uploaded < 1536; ++round) {
     for (std::size_t i = 0; i < images.size(); ++i) {
       test::vk_call("vkCmdCopyBufferToImage", gpu.command, upload.buffer, images[i]->image, VK_IMAGE_LAYOUT_GENERAL,
                     std::uint32_t(copies[i].size()), copies[i].data());
       uploaded += copies[i].size();
+      const bool etc2 = shapes[i].format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK ||
+                        shapes[i].format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK;
+      if (push_descriptors && (push_setting ? std::strcmp(push_setting, "0") != 0 : etc2)) {
+        pushed_mips += copies[i].size();
+      } else {
+        if (!round) ++pooled_images;
+        ++pooled_uploads;
+      }
       // Between uploads the guest dispatches with the state it bound before them.
       if (i % 16 == 15) dispatch();
     }
@@ -2499,11 +2631,19 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
   CHECK(recorded.decodes - before.decodes == uploaded);
   CHECK(recorded.encodes - before.encodes == (bc7 ? uploaded : 0));
   const auto passes = bc7 ? 2 * uploaded : uploaded;
-  const auto* push_setting = std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS");
-  if (push_descriptors && (!push_setting || std::strcmp(push_setting, "0") != 0))
-    CHECK(HostHooks::created.size() == pools);
-  else
-    CHECK(HostHooks::created.size() == pools + uploaded);
+  CHECK(HostHooks::watched_dispatch == VK_NULL_HANDLE);
+  CHECK(HostHooks::pushed_sources.size() == pushed_mips);
+  if (!pooled_uploads) {
+    CHECK(HostHooks::pools_created == 0);
+    CHECK(HostHooks::sets_allocated == 0);
+  } else {
+    // The same buffers cover a complete mip chain and both passes. New
+    // images need independent sets, but not independent pools (#235).
+    CHECK(HostHooks::sets_allocated >= pooled_images);
+    CHECK(HostHooks::sets_allocated <= pooled_uploads);
+    CHECK(HostHooks::pools_created > 0);
+    CHECK(HostHooks::pools_created < pooled_uploads / 8);
+  }
   // The census tells passes that reached the driver from passes only recorded.
   CHECK(recorded.submitted == before.submitted);
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -2554,6 +2694,7 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
 // work held behind a timeline value the host signals only afterwards. Under VK_LAYER_KHRONOS_validation no descriptor
 // pool, buffer or image of Venture's is destroyed in use (VUID-vkDestroyDescriptorPool-descriptorPool-00303).
 TEST_CASE("Vulkan texture passes keep their descriptor pools, scratch and sources while a released command buffer still runs") {
+  HostHooks hooks;
   EmulatedTextures force(1);
   test::VulkanDevice gpu(false, false, true);  // timeline semaphores
   VkPhysicalDeviceFeatures features{};
@@ -2607,6 +2748,8 @@ TEST_CASE("Vulkan texture passes keep their descriptor pools, scratch and source
   alloc.commandBufferCount = 2;
   VkCommandBuffer primaries[2]{};
   REQUIRE(test::vk_call("vkAllocateCommandBuffers", gpu.device, &alloc, primaries) == VK_SUCCESS);
+  VkCommandBuffer probes[2]{};
+  REQUIRE(test::vk_call("vkAllocateCommandBuffers", gpu.device, &alloc, probes) == VK_SUCCESS);
   alloc.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
   alloc.commandBufferCount = 1;
   VkCommandBuffer secondary{};
@@ -2617,12 +2760,14 @@ TEST_CASE("Vulkan texture passes keep their descriptor pools, scratch and source
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;  // pending in both primaries at once
   begin.pInheritanceInfo = &inheritance;
+  const auto previous_sets = HostHooks::sets_allocated;
   REQUIRE(test::vk_call("vkBeginCommandBuffer", secondary, &begin) == VK_SUCCESS);
   for (std::size_t i = 0; i < images.size(); ++i)
     test::vk_call("vkCmdCopyBufferToImage", secondary, upload->buffer, images[i]->image, VK_IMAGE_LAYOUT_GENERAL,
                   std::uint32_t(copies[i].size()), copies[i].data());
   REQUIRE(test::vk_call("vkEndCommandBuffer", secondary) == VK_SUCCESS);
   CHECK(recorded_texture_passes().decodes - before.decodes == uploaded);
+  const bool pooled = HostHooks::sets_allocated > previous_sets;
 
   // The work waits on a timeline value the host signals only after the release.
   VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
@@ -2670,6 +2815,19 @@ TEST_CASE("Vulkan texture passes keep their descriptor pools, scratch and source
   // The secondary holds the passes; the primaries only count them.
   CHECK(vulkan::texture_commands_retiring(gpu.device) == 1);
   CHECK(vulkan::deferred_free_pending(gpu.device) == held + 1);
+  // The same command pool records another upload while the GPU still owns
+  // the secondary's sets. Keep this probe alive across the signal, so only
+  // the retired secondary can supply a reusable set to the second probe.
+  auto probe = [&](VkCommandBuffer cmd) {
+    VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(test::vk_call("vkBeginCommandBuffer", cmd, &info) == VK_SUCCESS);
+    const auto allocated = HostHooks::sets_allocated;
+    test::vk_call("vkCmdCopyBufferToImage", cmd, upload->buffer, images[0]->image, VK_IMAGE_LAYOUT_GENERAL,
+                  1u, copies[0].data());
+    CHECK(test::vk_call("vkEndCommandBuffer", cmd) == VK_SUCCESS);
+    return HostHooks::sets_allocated - allocated;
+  };
+  CHECK(probe(probes[0]) == unsigned(pooled));
   VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
   signal.semaphore = gate;
   signal.value = open;
@@ -2677,6 +2835,7 @@ TEST_CASE("Vulkan texture passes keep their descriptor pools, scratch and source
   REQUIRE(test::vk_call("vkQueueWaitIdle", gpu.queue) == VK_SUCCESS);
   CHECK(vulkan::deferred_free_pending(gpu.device) == 0);
   CHECK(vulkan::texture_commands_retiring(gpu.device) == 0);
+  CHECK(probe(probes[1]) == 0);
   // The guest's own frees, now that the work is done.
   REQUIRE(test::vk_call("vkResetCommandBuffer", primaries[1], 0u) == VK_SUCCESS);
   test::vk_call("vkFreeCommandBuffers", gpu.device, pool, 1u, &secondary);
