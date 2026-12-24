@@ -27,9 +27,11 @@ void publish(GuestThread& thread);
 Record read(GuestThread& thread);
 class HleScope {
  public:
-  HleScope(GuestThread& thread, std::uint32_t id);
-  ~HleScope();
+  HleScope(GuestThread& thread, std::uint32_t id) : thread_(thread) { if (enabled) enter(id); }
+  ~HleScope() { if (enabled) leave(); }
  private:
+  void enter(std::uint32_t id);
+  void leave();
   GuestThread& thread_;
   std::uint32_t previous_{};
   bool nested_{};
