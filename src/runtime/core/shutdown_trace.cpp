@@ -121,17 +121,15 @@ Record read(GuestThread& thread) {
   std::lock_guard lock(thread.shutdown_trace.mutex);
   return thread.shutdown_trace.record;
 }
-HleScope::HleScope(GuestThread& thread, std::uint32_t id) : thread_(thread) {
-  if (!enabled) return;
-  watch_transition(thread, id);
-  publish(thread);
-  std::lock_guard lock(thread.shutdown_trace.mutex);
-  auto& r = thread.shutdown_trace.record;
+void HleScope::enter(std::uint32_t id) {
+  watch_transition(thread_, id);
+  publish(thread_);
+  std::lock_guard lock(thread_.shutdown_trace.mutex);
+  auto& r = thread_.shutdown_trace.record;
   previous_ = r.last_hle; nested_ = r.entered;
   r.last_hle = id; r.entered = true;
 }
-HleScope::~HleScope() {
-  if (!enabled) return;
+void HleScope::leave() {
   publish(thread_);
   std::lock_guard lock(thread_.shutdown_trace.mutex);
   auto& r = thread_.shutdown_trace.record;
