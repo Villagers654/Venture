@@ -56,7 +56,8 @@ void recall_display_period(std::string_view runtime, std::string_view system) {
   }
   try {
     if (!fs::exists(file())) return;
-    const auto& entry = field(paths::read_json(file()), host_key);
+    // By value: field() refers into the parsed file, which does not outlive this line.
+    const Json entry = field(paths::read_json(file()), host_key);
     if (!entry.is_number_integer()) return;
     saved = entry.get<std::int64_t>();
     if (display_timing_state().remember(saved))
