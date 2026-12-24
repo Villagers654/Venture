@@ -1024,6 +1024,8 @@ if(TARGET venture_java_framework)
     VENTURE_TEST_FRAMEWORK_JAR="${VENTURE_FRAMEWORK_JAR}" VENTURE_TEST_JAVA_CLASSES="${CMAKE_CURRENT_BINARY_DIR}/java/classes")
   add_dependencies(venture_framework_sqlite_tests venture_framework_tests)
   add_test(NAME framework_sqlite COMMAND venture_framework_sqlite_tests)
+  # The fixture opens a non-ASCII file name; the JVM decodes paths with the process locale, which is POSIX under ssh/cron.
+  set_tests_properties(framework_sqlite PROPERTIES ENVIRONMENT "LC_ALL=C.UTF-8")
 endif()
 if(TARGET venture_xr)
   add_executable(venture_a32_xr_tests runtime/a32_memory_main.cpp runtime/a32_xr_test.cpp)
