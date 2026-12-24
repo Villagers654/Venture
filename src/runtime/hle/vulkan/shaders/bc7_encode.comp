@@ -7,8 +7,8 @@
 // alpha, so colors hidden under alpha 0 otherwise pull a cutout's alpha
 // (Batman: Arkham Shadow's combat icons showed their box).
 layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
-layout(set=0, binding=0, std430) readonly buffer Source { uint words[]; } src;
-layout(set=0, binding=1, std430) writeonly buffer Destination { uint words[]; } dst;
+layout(set=0, binding=1, std430) readonly buffer Source { uint words[]; } src;
+layout(set=0, binding=2, std430) writeonly buffer Destination { uint words[]; } dst;
 layout(push_constant) uniform Params {
     uint width;
     uint height;

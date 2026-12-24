@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 #include "hle/vrapi/abi32.h"
 
@@ -25,6 +26,9 @@ using vr::abi::TextureSwapChain;
 #define LOAD(name, type) auto name = reinterpret_cast<type>(dlsym(lib, "vrapi_" #name)); CHECK(name)
 
 bool render(void *lib, const game::Mode &mode) {
+  // Only the Android fixed-pose test runtime reads this. Check the image
+  // the compositor receives as well as the slot the game drew into.
+  setenv("VENTURE_MOCK_EYE_PIXELS", "1", 1);
   LOAD(EnterVrMode, Mobile *(*)(const game::Mode *));
   LOAD(LeaveVrMode, void (*)(Mobile *));
   LOAD(CreateTextureSwapChain3, TextureSwapChain *(*)(int, int64_t, int, int, int, int));
@@ -38,10 +42,7 @@ bool render(void *lib, const game::Mode &mode) {
   LOAD(SubmitFrame2, int (*)(Mobile *, const game::Submit *));
   auto *mobile = EnterVrMode(&mode);
   CHECK(mobile);
-  LOG("entered VR on %s", glGetString(GL_RENDERER));
-  GLint minor = 0;
-  glGetIntegerv(GL_MINOR_VERSION, &minor);
-  const bool independent_slots = minor >= 2;
+  LOG("entered VR on %s (%s)", glGetString(GL_RENDERER), glGetString(GL_VERSION));
   TextureSwapChain *chains[2];
   int lengths[2];
   game::Projection layer{};
@@ -52,8 +53,7 @@ bool render(void *lib, const game::Mode &mode) {
     chains[i] = CreateTextureSwapChain3(0, GL_RGBA8, 1440, 1440, 1, 3);
     CHECK(chains[i]);
     lengths[i] = GetTextureSwapChainLength(chains[i]);
-    CHECK(lengths[i] > 0);
-    if (independent_slots) CHECK(lengths[i] == 3);
+    CHECK(lengths[i] == 3);
     auto &eye = layer.textures[i];
     eye.chain = reinterpret_cast<decltype(eye.chain)>(chains[i]);
     eye.rect = {0, 0, 1, 1};
@@ -65,6 +65,7 @@ bool render(void *lib, const game::Mode &mode) {
   GLuint fbo;
   glGenFramebuffers(1, &fbo);
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glDisable(GL_DITHER);
   const auto *header = &layer.header;
   using Clock = std::chrono::steady_clock;
   auto last = Clock::now();
@@ -82,7 +83,7 @@ bool render(void *lib, const game::Mode &mode) {
     for (int i = 0; i < 2; ++i) {
       // Opposite slot orders during warmup. Submitting one eye image must
       // never overwrite another slot even if the runtime acquired that index.
-      const bool probe = independent_slots && frame <= warmup;
+      const bool probe = frame <= warmup;
       int slot = layer.textures[i].index = (frame - 1) * (probe && i ? 2 : 1) % lengths[i];
       GLuint id = GetTextureSwapChainHandle(chains[i], slot);
       CHECK(id);
@@ -93,14 +94,35 @@ bool render(void *lib, const game::Mode &mode) {
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
         CHECK(std::abs(int(pixel[0]) - (slot + 1) * 10) <= 1);
       }
-      glClearColor(probe ? float((slot + 1) * 10) / 255.f : 0.04f, 0.12f, 0.18f, 1);
+      // A fixed-pose runtime capture can verify the frame number and eye
+      // even when both SubmitFrame2 and xrEndFrame report success.
+      if (probe)
+        glClearColor(float((slot + 1) * 10) / 255.f, float(frame + 10) / 255.f, i ? 0.8f : 0.2f, 1);
+      else
+        glClearColor(0.04f, 0.12f, 0.18f, 1);
       glClear(GL_COLOR_BUFFER_BIT);
     }
     glFlush();
     CHECK(glGetError() == GL_NO_ERROR);
     game::Submit submit{0, 1, uint64_t(frame), time, 0, 1, {}};
     submit.layers = reinterpret_cast<decltype(submit.layers)>(&header);
+    if (frame <= 12) {
+      // The runtime copy must cover the entire image and restore our state.
+      glEnable(GL_SCISSOR_TEST);
+      glScissor(0, 0, 1, 1);
+      glEnable(GL_RASTERIZER_DISCARD);
+    }
     CHECK(SubmitFrame2(mobile, &submit) == 0);
+    if (frame <= 12) {
+      GLint read = 0, draw = 0;
+      glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+      CHECK(GLuint(read) == fbo && GLuint(draw) == fbo);
+      CHECK(glIsEnabled(GL_SCISSOR_TEST) && glIsEnabled(GL_RASTERIZER_DISCARD));
+      glDisable(GL_SCISSOR_TEST);
+      glDisable(GL_RASTERIZER_DISCARD);
+      CHECK(glGetError() == GL_NO_ERROR);
+    }
     auto now = Clock::now();
     if (frame > warmup) intervals[frame - warmup - 1] = std::chrono::duration<double, std::milli>(now - last).count();
     last = now;

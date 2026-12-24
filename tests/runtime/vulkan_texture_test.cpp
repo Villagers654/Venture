@@ -2119,6 +2119,47 @@ PassCensus recorded_texture_passes() {
   return counts;
 }
 }  // namespace
+TEST_CASE("Vulkan paired texture passes keep each mip's input, RGBA scratch and BC7 output distinct") {
+  HostHooks hooks;
+  SUBCASE("Device default") {}
+  SUBCASE("Allocated descriptor sets") { HostHooks::hide_push_descriptors = true; }
+  test::VulkanDevice gpu;
+  constexpr unsigned width = 256, height = 128, stride = width * height;
+  test::VulkanBuffer source(gpu, 43 * 22 * 16 + 16), scratch(gpu, stride * 4), blocks(gpu, stride);
+  // Red 6x6 ASTC blocks followed by a single green block at a nonzero source offset.
+  auto* input = static_cast<std::uint8_t*>(source.mapped);
+  for (unsigned i = 0; i <= 43 * 22; ++i) {
+    std::uint8_t color[16] = {0xfc, 0xfd, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255};
+    auto channel = i == 43 * 22 ? 10 : 8;
+    color[channel] = color[channel + 1] = 255;
+    std::memcpy(input + 16 * i, color, 16);
+  }
+  gpu.begin();
+  const auto format = vulkan::texture_format(VK_FORMAT_ASTC_6x6_UNORM_BLOCK);
+  auto large = vulkan::record_decode(gpu.device, gpu.command, source.buffer, source.size, scratch.buffer,
+      scratch.size, {format, width, height, 43, 0}, {}, {blocks.buffer, 0, stride});
+  gpu.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+  test::VulkanBuffer tail(gpu, 16);
+  auto small = vulkan::record_decode(gpu.device, gpu.command, source.buffer, source.size, scratch.buffer,
+      scratch.size, {format, 3, 2, 1, 43 * 22 * 4}, {}, {tail.buffer, 0, tail.size});
+  gpu.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+              VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  auto check = [](const test::VulkanBuffer& buffer, unsigned offset, unsigned channel) {
+    const auto pixels = decode_bc7_mode6(static_cast<const std::uint8_t*>(buffer.mapped) + offset);
+    for (unsigned i = 0; i < pixels.size(); ++i) {
+      const unsigned expected = i % 4 == channel || i % 4 == 3 ? 255 : 0;
+      REQUIRE(std::abs(int(pixels[i]) - int(expected)) <= 1);
+    }
+  };
+  check(blocks, 0, 0);
+  // All blocks of a constant-color image should agree, including at the edges.
+  const auto* bytes = static_cast<const std::uint8_t*>(blocks.mapped);
+  CHECK(std::memcmp(bytes, bytes + 16, stride - 16) == 0);
+  check(tail, 0, 1);
+}
+
 // RUMBLE on an RX 9060 XT lost the device in its first texture uploads, stored as BC7, before it had any
 // descriptor set layout of its own. Venture's decode and BC7 passes in a guest command buffer bind every
 // descriptor their shaders use and give the guest its compute state back: the guest's pipeline, both its
@@ -2283,10 +2324,11 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
   CHECK(recorded.decodes - before.decodes == uploaded);
   CHECK(recorded.encodes - before.encodes == (bc7 ? uploaded : 0));
   const auto passes = bc7 ? 2 * uploaded : uploaded;
-  if (push_descriptors)
+  const auto* push_setting = std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS");
+  if (push_descriptors && (!push_setting || std::strcmp(push_setting, "0") != 0))
     CHECK(HostHooks::created.size() == pools);
   else
-    CHECK(HostHooks::created.size() == pools + passes);
+    CHECK(HostHooks::created.size() == pools + uploaded);
   // The census tells passes that reached the driver from passes only recorded.
   CHECK(recorded.submitted == before.submitted);
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};

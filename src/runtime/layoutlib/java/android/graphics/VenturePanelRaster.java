@@ -234,9 +234,9 @@ public final class VenturePanelRaster {
           var plane = image.getPlanes()[0];
           // Only consume a complete, tightly packed RGBA frame.
           if (plane.getRowStride() != width * 4 || plane.getPixelStride() != 4 ||
-              plane.getBuffer().remaining() < width * height * 4) return null;
+              plane.ventureRawBuffer().remaining() < width * height * 4) return null;
           Bitmap copy = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-          copy.copyPixelsFromBuffer(plane.getBuffer());
+          copy.ventureRawPixelsFromBuffer(plane.ventureRawBuffer());
           return copy;
         }
       } finally {

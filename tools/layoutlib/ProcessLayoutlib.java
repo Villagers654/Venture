@@ -139,6 +139,9 @@ public class ProcessLayoutlib {
           String host = nestHost(data);
           if (host != null && matches(excluded, host)) { data = openNest(data); ++opened; }
           if (windowHandles.remove(cls)) data = addWindowHandle(data, cls);
+          if (cls.equals("android/media/Image$Plane") || cls.equals("android/media/ImageReader$SurfaceImage$SurfacePlane") ||
+              cls.equals("android/view/LayoutlibRenderer")) data = imagePlaneBuffers(data, cls);
+          if (cls.equals("android/graphics/Bitmap")) data = bitmapBuffers(data);
           if (cls.equals("android/graphics/HardwareRenderer")) data = guardWindowCopy(data);
           if (cls.equals("android/graphics/BaseRecordingCanvas")) data = guardPanelFills(data);
           if (cls.equals("android/graphics/RenderNode") || cls.equals("android/graphics/RecordingCanvas") ||
@@ -634,6 +637,94 @@ public class ProcessLayoutlib {
       }
     }, 0);
     if (!replacedTextureConstructor[0]) throw new IllegalStateException("window-handle: " + cls + "(SurfaceTexture) no longer calls nativeCreateFromSurfaceTexture");
+    return writer.toByteArray();
+  }
+
+  // Layoutlib's renderer and panel snapshots need the borrowed HWUI plane.
+  // Apps see the Android pixel order instead. Leave the native buffer under
+  // ImageReader's ownership and cache the converted view on this plane only.
+  static byte[] imagePlaneBuffers(byte[] data, String cls) {
+    String plane = "android/media/Image$Plane";
+    String surface = "android/media/ImageReader$SurfaceImage";
+    String bytes = "Ljava/nio/ByteBuffer;";
+    ClassReader reader = new ClassReader(data);
+    ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+    int[] patched = {0};
+    reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+      @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+        if (!name.equals("getBuffer") || !desc.equals("()" + bytes))
+          return super.visitMethod(access, name, desc, signature, exceptions);
+        if (cls.equals("android/view/LayoutlibRenderer")) {
+          return new MethodVisitor(Opcodes.ASM9, super.visitMethod(access, name, desc, signature, exceptions)) {
+            @Override public void visitMethodInsn(int opcode, String owner, String method, String type, boolean itf) {
+              if (owner.equals(plane) && method.equals("getBuffer") && type.equals(desc)) {
+                method = "ventureRawBuffer";
+                ++patched[0];
+              }
+              super.visitMethodInsn(opcode, owner, method, type, itf);
+            }
+          };
+        }
+        ++patched[0];
+        MethodVisitor original = super.visitMethod(access, name, desc, signature, exceptions);
+        if (cls.equals(plane)) {
+          MethodVisitor raw = super.visitMethod(Opcodes.ACC_PUBLIC, "ventureRawBuffer", desc, null, null);
+          raw.visitCode();
+          raw.visitVarInsn(Opcodes.ALOAD, 0);
+          raw.visitMethodInsn(Opcodes.INVOKEVIRTUAL, cls, name, desc, false);
+          raw.visitInsn(Opcodes.ARETURN);
+          raw.visitMaxs(0, 0);
+          raw.visitEnd();
+          return original;
+        }
+        super.visitField(Opcodes.ACC_PRIVATE, "venturePixels", bytes, null, null).visitEnd();
+        original.visitCode();
+        original.visitVarInsn(Opcodes.ALOAD, 0);
+        original.visitVarInsn(Opcodes.ALOAD, 0);
+        // Always call the original getter for its image lifetime check.
+        original.visitMethodInsn(Opcodes.INVOKEVIRTUAL, cls, "ventureRawBuffer", desc, false);
+        original.visitVarInsn(Opcodes.ALOAD, 0);
+        original.visitFieldInsn(Opcodes.GETFIELD, cls, "venturePixels", bytes);
+        original.visitVarInsn(Opcodes.ALOAD, 0);
+        original.visitFieldInsn(Opcodes.GETFIELD, cls, "this$1", "L" + surface + ";");
+        original.visitVarInsn(Opcodes.ALOAD, 0);
+        original.visitMethodInsn(Opcodes.INVOKESTATIC, "android/graphics/VentureBitmapBuffers", "planePixels",
+            "(" + bytes + bytes + "Landroid/media/Image;L" + plane + ";)" + bytes, false);
+        original.visitInsn(Opcodes.DUP_X1);
+        original.visitFieldInsn(Opcodes.PUTFIELD, cls, "venturePixels", bytes);
+        original.visitInsn(Opcodes.ARETURN);
+        original.visitMaxs(0, 0);
+        original.visitEnd();
+        return super.visitMethod(access, "ventureRawBuffer", desc, signature, exceptions);
+      }
+    }, 0);
+    if (patched[0] != 1) throw new IllegalStateException("Unexpected image plane access in " + cls);
+    return writer.toByteArray();
+  }
+
+  // Keep Layoutlib's native-order copies for panel composition. Android apps
+  // exchange RGBA with GL and codecs through the public Bitmap methods.
+  static byte[] bitmapBuffers(byte[] data) {
+    ClassReader reader = new ClassReader(data);
+    ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+    Set<String> copies = new HashSet<>(List.of("copyPixelsFromBuffer", "copyPixelsToBuffer"));
+    reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+      @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+        if (!desc.equals("(Ljava/nio/Buffer;)V") || !copies.remove(name))
+          return super.visitMethod(access, name, desc, signature, exceptions);
+        MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "android/graphics/VentureBitmapBuffers", name,
+            "(Landroid/graphics/Bitmap;Ljava/nio/Buffer;)V", false);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        return super.visitMethod(access, "ventureRaw" + name.substring(4), desc, signature, exceptions);
+      }
+    }, 0);
+    if (!copies.isEmpty()) throw new IllegalStateException("Missing Bitmap copies: " + copies);
     return writer.toByteArray();
   }
 

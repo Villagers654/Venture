@@ -87,10 +87,12 @@ struct DecodeRegion {
   std::uint32_t width{}, height{}, row_blocks{}, source_word{};
 };
 struct DecodeResources;
+// An optional BC7 output records both passes with the same descriptor set.
 std::shared_ptr<DecodeResources> record_decode(VkDevice device, VkCommandBuffer command, VkBuffer source,
                                                VkDeviceSize source_size, VkBuffer destination,
                                                VkDeviceSize destination_size, const DecodeRegion& region,
-                                               const fault_markers::Site& site = {});
+                                               const fault_markers::Site& site = {},
+                                               VkDescriptorBufferInfo encoded = {});
 // BC7 blocks of an RGBA8 image (tight 4-byte texels, as record_decode writes
 // them): ceil(width / 4) blocks per row, 16 bytes each.
 std::shared_ptr<DecodeResources> record_encode_bc7(VkDevice device, VkCommandBuffer command, VkBuffer source,

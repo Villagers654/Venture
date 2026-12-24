@@ -424,6 +424,22 @@ def hardware(abi: str, package: str, signed: Path) -> list[str]:
         adb("uninstall", package)
 
 
+def stereo_errors(log: str) -> list[str]:
+    """Compare the fixed-pose runtime's first twelve pairs with frames.cpp."""
+    pixels = {}
+    for match in re.finditer(r"Test eye pixel frame=(\d+) eye=(\d+) rgba=(\d+),(\d+),(\d+),(\d+)", log):
+        frame, eye, *rgba = map(int, match.groups())
+        pixels[frame, eye] = rgba
+    for frame in range(1, 13):
+        for eye in (0, 1):
+            slot = (frame - 1) * (eye + 1) % 3
+            expected = [(slot + 1) * 10, frame + 10, 204 if eye else 51, 255]
+            actual = pixels.get((frame, eye))
+            if actual != expected:
+                return [f"frame {frame} eye {eye} expected {expected}, got {actual}"]
+    return []
+
+
 def observe_hardware(abi, package, marker, boundary):
     from tools.android.headset_sweep import keep_display_awake, start_command
     keep_display_awake(shell)
@@ -450,6 +466,8 @@ def observe_hardware(abi, package, marker, boundary):
     print(log)
     if (profile == "fixed") != ("Venture fixed pose" in log):
         return [f"{abi}: wrong runtime or missing fixed pose evidence"]
+    if profile == "fixed" and (errors := stereo_errors(log)):
+        return [f"{abi}: {error}" for error in errors]
     runtime = shell(f"tail -80 /sdcard/Android/obb/{package}/venture/vrapi.log", check=False)
     print(runtime)
     if os.environ.get("VENTURE_REQUIRE_XR_FALLBACKS") and "Test build: minimal OpenXR" not in runtime:

@@ -129,7 +129,7 @@ public final class VentureWindow extends ViewRootImpl {
         padded = ByteBuffer.allocateDirect(frame.getByteCount());
       pixels = padded.clear().put(pixels).rewind();
     }
-    frame.copyPixelsFromBuffer(pixels);
+    frame.ventureRawPixelsFromBuffer(pixels);
     bitmapStale = false;
   }
 

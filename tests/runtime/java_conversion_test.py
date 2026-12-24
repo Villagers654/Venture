@@ -29,6 +29,57 @@ class ConversionTest(unittest.TestCase):
 
 
 
+    def test_large_method_with_wide_argument_fits_small_heap(self):
+        # Each result is read twice, so aggregation cannot inline the chain.
+        # Stock dex2jar exhausts this heap in SimpleLiveAnalyze.merge.
+        self.check_large_method(3000, "64m", "return offset - x + rounds;", """
+    if (test.run(offset, 1) != offset - 3000) throw new AssertionError();""")
+
+    def test_large_method_loop_and_handler(self):
+        self.check_large_method(1100, "256m", """
+    try {
+      for (int i = 0; i < rounds; i++) {
+        if (i == 1) throw new IllegalArgumentException();
+        x = next(x, x);
+      }
+    } catch (IllegalArgumentException e) { return offset + x; }
+    return offset - x;""", """
+    if (test.run(offset, 1) != offset - 1102 || test.run(offset, 3) != offset + 1102)
+      throw new AssertionError();""")
+
+    def check_large_method(self, count, heap, body, check):
+        with tempfile.TemporaryDirectory(prefix="java-large-", dir=ROOT / "build") as temp:
+            root = Path(temp)
+            source = root / "Large.java"
+            chain = "    x = next(x, x);\n" * count
+            source.write_text(f"""public class Large {{
+  int bias = 1;
+  static int next(int a, int b) {{ return a == b ? a + 1 : -1; }}
+  long run(long offset, int rounds) {{
+    int x = bias;
+{chain}
+    {body}
+  }}
+  public static void main(String[] args) {{
+    Large test = new Large();
+    long offset = 1L << 40;
+    {check}
+  }}
+}}""", encoding="utf-8")
+            subprocess.run([java_tool("javac"), "-Xlint:-options", "--release", "8", str(source)], check=True)
+            with zipfile.ZipFile(root / "input.jar", "w") as jar:
+                jar.write(root / "Large.class", "Large.class")
+            libs = str(DEPS / "dex2jar/lib/*")
+            subprocess.run([java_tool("java"), "-cp", libs, "com.android.dx.command.Main", "--dex",
+                            "--output=classes.dex", "input.jar"], cwd=root, check=True)
+            cp = os.pathsep.join([java_path(build_tools()), java_path(DEPS / "asm/asm.jar"), libs])
+            log = subprocess.check_output([java_tool("java"), "-Xmx" + heap, "-cp", cp, "com.venture.dex.Convert",
+                                           "classes.dex", "output.jar", "errors.tsv"], cwd=root, timeout=60)
+            self.assertIn(b"linear scan registers: LLarge;->run", log)
+            self.assertEqual((root / "errors.tsv").read_text(), "")
+            subprocess.run([java_tool("java"), "-Xverify:all", "-cp", "output.jar", "Large"],
+                           cwd=root, check=True)
+
     def test_multidex_keeps_cross_dex_linkage_and_native_declarations(self):
         with tempfile.TemporaryDirectory(prefix="java-multidex-", dir=ROOT / "build") as temp:
             root = Path(temp)

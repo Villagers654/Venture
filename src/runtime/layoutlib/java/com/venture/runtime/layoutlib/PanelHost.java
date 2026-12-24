@@ -33,7 +33,7 @@ public final class PanelHost {
       int size = image.getByteCount();
       if (pixels == null || pixels.capacity() != size) pixels = ByteBuffer.allocateDirect(size);
       pixels.rewind();
-      image.copyPixelsToBuffer(pixels);
+      image.ventureRawPixelsToBuffer(pixels);
       if (!started) {
         started = true;
         nativeTitle(title());

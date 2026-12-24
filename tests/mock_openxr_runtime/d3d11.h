@@ -28,6 +28,10 @@ std::uint64_t due(std::uint32_t next);
 std::int64_t wait(std::uint64_t value, std::uint64_t bound_ns);
 void capture(void* image, const XrSwapchainCreateInfo&, const XrSwapchainSubImage&,
              const std::filesystem::path&);
+#ifdef __ANDROID__
+void log_eye_pixel(void* image, const XrSwapchainCreateInfo&, XrSwapchainSubImage,
+                   std::uint32_t frame, std::uint32_t eye);
+#endif
 // Repeat detection for bridges that resubmit an unchanged image: copies the three
 // signature rows of `sub` (window) from frame `frame` into a staging ring and returns
 // the hash and signature of the rows copied three frames earlier, if any

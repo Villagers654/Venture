@@ -2093,6 +2093,17 @@ XrResult m_xrEndFrame(XrSession, const XrFrameEndInfo *info) {
       for (std::uint32_t eye = 0; eye < p.viewCount; ++eye) {
         submitted.push_back(p.views[eye].subImage);
         projection_fov.push_back(p.views[eye].fov);
+#ifdef __ANDROID__
+        // Opt-in for the stereo fixture only. Read the image OpenXR
+        // received, even if a different game slot was used to draw it.
+        if (stats.projection < 12 && d3d11::active() && std::getenv("VENTURE_MOCK_EYE_PIXELS")) {
+          const auto& sub = p.views[eye].subImage;
+          const auto& chain = chains.at(sub.swapchain);
+          if (chain.last_released < chain.d3d_images.size())
+            d3d11::log_eye_pixel(chain.d3d_images[chain.last_released], chain.info, sub,
+                                 std::uint32_t(stats.projection + 1), eye);
+        }
+#endif
       }
       ++stats.projection;
       break;

@@ -111,6 +111,21 @@ class HeadsetInstallerTest(unittest.TestCase):
 
 
 class HeadsetSweepTest(unittest.TestCase):
+    def test_fixed_pose_checks_each_released_eye_and_frame(self):
+        samples = []
+        for frame in range(1, 13):
+            left = (10, 20, 30)[(frame - 1) % 3]
+            right = (10, 30, 20)[(frame - 1) % 3]
+            samples += [f"Test eye pixel frame={frame} eye=0 rgba={left},{frame + 10},51,255",
+                        f"Test eye pixel frame={frame} eye=1 rgba={right},{frame + 10},204,255"]
+        log = "\n".join(samples)
+        self.assertEqual(headset_play_test.stereo_errors(log), [])
+        for bad in (log.replace("10,11,51,255", "0,0,0,0"),
+                    log.replace("30,13,51,255", "10,11,51,255"),
+                    log.replace("10,11,204,255", "10,11,51,255"),
+                    log.replace(samples[-1], "")):
+            self.assertTrue(headset_play_test.stereo_errors(bad))
+
     def test_signed_headset_launch_markers(self):
         pimax = """E: meta-data (line=1)
            A: android:name(0x01010003)="com.pimax.vr.application.mode"

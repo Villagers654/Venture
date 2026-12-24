@@ -7,6 +7,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.View;
 import android.view.WindowManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -19,7 +20,7 @@ import android.widget.LinearLayout;
 public final class PicoSignInActivity extends Activity {
     private WebView page;
     private Uri start;
-    private boolean delivered;
+    private boolean finished;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -51,14 +52,24 @@ public final class PicoSignInActivity extends Activity {
                     Uri uri = request.getUrl();
                     if (!request.isForMainFrame()) return !"https".equals(uri.getScheme());
                     if (Native.isCallback(uri.toString())) {
-                        if (!delivered) {
-                            delivered = true;
+                        if (!finished && !isFinishing()) {
+                            finished = true;
                             Native.signInLink(uri.toString());
                             finish();
                         }
                         return true;
                     }
                     return !SignInOrigin.allowed(uri.toString());
+                }
+
+                @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    // Android also terminates the launcher if a dead renderer is
+                    // left unhandled. Never reuse that WebView or its last URL.
+                    if (page == view) {
+                        destroyPage();
+                        openBrowser();
+                    }
+                    return true;
                 }
             });
             layout.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -70,19 +81,26 @@ public final class PicoSignInActivity extends Activity {
     }
 
     private void openBrowser() {
+        if (finished || isFinishing()) return;
+        finished = true;
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, start).addCategory(Intent.CATEGORY_BROWSABLE));
-        } catch (android.content.ActivityNotFoundException unavailable) {
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
             // The launcher still offers manual sign-in.
         }
         finish();
     }
 
-    @Override protected void onDestroy() {
+    private void destroyPage() {
         if (page != null) {
             if (page.getParent() instanceof LinearLayout) ((LinearLayout) page.getParent()).removeView(page);
             page.destroy();
+            page = null;
         }
+    }
+
+    @Override protected void onDestroy() {
+        destroyPage();
         super.onDestroy();
     }
 }

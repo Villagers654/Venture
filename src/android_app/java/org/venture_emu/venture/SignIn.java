@@ -8,9 +8,9 @@ import android.os.Bundle;
 import android.util.Log;
 
 /**
- * Meta sign-in happens in the device's browser; Venture receives the oculus://
- * address Meta's Continue button opens through its intent filter and hands it
- * to the waiting sign-in (launcher/platform/android/sign_in.cpp).
+ * Return Meta's sign-in link to the pending native challenge. PICO uses a
+ * private WebView activity. Other headsets use the browser's Auth Tab result
+ * or the launcher's VIEW intent filter.
  */
 final class SignIn {
     private SignIn() {}

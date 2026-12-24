@@ -965,10 +965,21 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned image_mode) 
   VkDescriptorSetLayoutCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   // Query the KHR spelling through vkGetDeviceProcAddr. Unlike the promoted
   // core command this resolves only when the device extension is enabled.
-  if (image_mode != depth_mode)
+  // Keep the choice fixed for the lifetime of all compatible layouts.
+  // This isolates descriptor delivery without changing compression or sampling.
+  static const bool allow_push = [] {
+    const auto* value = std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS");
+    return !value || std::strcmp(value, "0") != 0;
+  }();
+  if (image_mode != depth_mode && allow_push)
     created->push = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(raw_device_proc(device, "vkCmdPushDescriptorSetKHR"));
+  if (image_mode == 0)
+    log::info("facts", "Texture upload descriptors: {}", created->push ? "push" :
+              allow_push ? "allocated" : "allocated (VENTURE_TEXTURE_PUSH_DESCRIPTORS=0)");
   if (created->push) di.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-  di.bindingCount = image_mode == depth_mode ? 1 : image_output ? 3 : 2;
+  // Compatible set 0 and push ranges let the decode and BC7 pipelines
+  // share one immutable mapping: compressed input, RGBA scratch, BC7 output.
+  di.bindingCount = image_mode == depth_mode ? 1 : 3;
   di.pBindings = bindings;
   checked(vk<PFN_vkCreateDescriptorSetLayout>(device, "vkCreateDescriptorSetLayout")(device, &di, nullptr,
                                                                                      &created->descriptors));
@@ -1125,7 +1136,7 @@ void decode_mip(VkCommandBuffer cmd, const std::shared_ptr<Image>& img, std::uin
       command_state[cmd].uploads.push_back({img, mip, layer, z});
   }
   const fault_markers::Site site{img->info.tiling, img->info.extent, mip, layer, z};
-  // Each recorded dispatch's descriptor pool is retained by the command buffer
+  // Each plane's descriptor pool is retained by the command buffer
   // before the next plane's decode can fail, and a failure still hands the
   // application its compute state back.
   try {
@@ -1144,16 +1155,8 @@ void decode_mip(VkCommandBuffer cmd, const std::shared_ptr<Image>& img, std::uin
       } else if (texels[i]) {
         region.format.decoded = planes[i].format == VK_FORMAT_BC7_SRGB_BLOCK ? VK_FORMAT_R8G8B8A8_SRGB
                                                                               : VK_FORMAT_R8G8B8A8_UNORM;
-        resources = record_decode(d, cmd, source->buffer, source->size, texels[i]->buffer, texels[i]->size, region,
-                                  site);
-        {
-          std::lock_guard lock(texture_lock);
-          command_state[cmd].resources.push_back(std::move(resources));
-        }
-        memory_barrier(d, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        resources = record_encode_bc7(d, cmd, texels[i]->buffer, texels[i]->size, decoded[i]->buffer,
-                                      decoded[i]->size, extent.width, extent.height, site);
+        resources = record_decode(d, cmd, source->buffer, source->size, texels[i]->buffer, texels[i]->size,
+                                  region, site, {decoded[i]->buffer, 0, decoded[i]->size});
       } else {
         resources = record_decode(d, cmd, source->buffer, source->size, decoded[i]->buffer,
                                   decoded[i]->size, region, site);
@@ -3437,7 +3440,7 @@ void VKAPI_CALL features2(VkPhysicalDevice p, VkPhysicalDeviceFeatures2* out) {
 }  // namespace
 
 struct DecodeResources {
-  std::shared_ptr<Pipeline> pipeline;
+  std::shared_ptr<Pipeline> pipeline, encoder;
   VkDescriptorPool pool{};
   PFN_vkDestroyDescriptorPool destroy_pool{};
   ~DecodeResources() {
@@ -3872,17 +3875,17 @@ fault_markers::Pass decode_pass(fault_markers::PassKind kind, const DecodeRegion
           source_size, {groups[0], groups[1], groups[2]}, site};
 }
 }  // namespace
-// Push the complete set on every dispatch, including after a guest pipeline
-// change. On older devices the command buffer retains the pool until reset.
-static void bind_texture(DecodeResources& resources, VkCommandBuffer cmd, VkBuffer source,
-                         VkDeviceSize source_size, VkBuffer dest, VkDeviceSize dest_size,
+// Bind once per upload, including after any guest pipeline change. A standalone
+// encode starts at binding 1. Only bindings used by the shaders need writes.
+static void bind_texture(DecodeResources& resources, VkCommandBuffer cmd, VkDescriptorBufferInfo input,
+                         VkDescriptorBufferInfo rgba, VkDescriptorBufferInfo encoded = {},
                          VkImageView destination = VK_NULL_HANDLE) {
   auto& p = *resources.pipeline;
   const auto d = p.device;
   VkDescriptorSet set{};
   if (!p.push) {
     resources.destroy_pool = vk<PFN_vkDestroyDescriptorPool>(d, "vkDestroyDescriptorPool");
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, destination ? 2u : 3u},
                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 1;
@@ -3895,22 +3898,24 @@ static void bind_texture(DecodeResources& resources, VkCommandBuffer cmd, VkBuff
     ai.pSetLayouts = &p.descriptors;
     checked(vk<PFN_vkAllocateDescriptorSets>(d, "vkAllocateDescriptorSets")(d, &ai, &set));
   }
-  VkDescriptorBufferInfo buffers[] = {{source, 0, source_size}, {dest, 0, dest_size}};
+  // Direct image output uses binding 1 for the view and 2 for its activation word.
+  const VkDescriptorBufferInfo buffers[] = {input, rgba, destination ? rgba : encoded};
   VkDescriptorImageInfo image{VK_NULL_HANDLE, destination, VK_IMAGE_LAYOUT_GENERAL};
   VkWriteDescriptorSet writes[3]{};
-  const unsigned count = destination ? 3 : 2;
+  const unsigned first = input.buffer ? 0 : 1;
+  const unsigned count = (destination || encoded.buffer ? 3 : 2) - first;
   for (unsigned i = 0; i < count; ++i) {
     auto& w = writes[i];
     w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     w.dstSet = set;
-    w.dstBinding = i;
+    w.dstBinding = first + i;
     w.descriptorCount = 1;
-    if (i == 1 && destination) {
+    if (w.dstBinding == 1 && destination) {
       w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
       w.pImageInfo = &image;
     } else {
       w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      w.pBufferInfo = &buffers[i == 0 ? 0 : 1];
+      w.pBufferInfo = &buffers[w.dstBinding];
     }
   }
   vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
@@ -3922,31 +3927,53 @@ static void bind_texture(DecodeResources& resources, VkCommandBuffer cmd, VkBuff
                                                                   p.layout, 0, 1, &set, 0, nullptr);
   }
 }
+static void dispatch_bc7(VkDevice d, VkCommandBuffer cmd, const Pipeline& encoder, VkDeviceSize source_size,
+                         std::uint32_t width, std::uint32_t height, const fault_markers::Site& site) {
+  count_pass(bc7_passes, cmd);
+  fault_markers::Pass marked{fault_markers::PassKind::bc7_encode, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_BC7_UNORM_BLOCK,
+                             width, height, 0, source_size,
+                             {ceil_div(ceil_div(width, 4), 8), ceil_div(ceil_div(height, 4), 8), 1}, site};
+  FaultPass pass(cmd, marked);
+  std::uint32_t push[8] = {width, height};
+  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, encoder.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                                      sizeof(push), push);
+  vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, marked.groups[0], marked.groups[1], marked.groups[2]);
+}
 std::shared_ptr<DecodeResources> record_decode(VkDevice d, VkCommandBuffer cmd, VkBuffer source,
                                                VkDeviceSize source_size, VkBuffer dest,
                                                VkDeviceSize dest_size, const DecodeRegion& region,
-                                               const fault_markers::Site& site) {
+                                               const fault_markers::Site& site, VkDescriptorBufferInfo encoded) {
   auto resources = std::make_shared<DecodeResources>();
   // One workgroup per ASTC block, or 8x8 ETC2/EAC blocks per workgroup.
   const bool is_astc = astc(region.format.compressed);
   resources->pipeline = is_astc ? pipeline(d) : image_pipeline(d, etc2_decode_mode);
+  if (encoded.buffer) resources->encoder = image_pipeline(d, bc7_mode);
   count_pass(decode_passes, cmd);
   const std::uint32_t groups[] = {ceil_div(region.width, is_astc ? region.format.width : 32u),
                                   ceil_div(region.height, is_astc ? region.format.height : 32u), 1};
-  FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode, region, region.format.decoded, source_size,
-                                  groups, site));
-  bind_texture(*resources, cmd, source, source_size, dest, dest_size);
-  std::uint32_t push[8] = {static_cast<std::uint32_t>(region.format.compressed),
-                           region.format.width,
-                           region.format.height,
-                           region.width,
-                           region.height,
-                           region.row_blocks,
-                           region.source_word,
-                           region.format.texel_bytes == 8 ? 0x80000000u : 0u};
-  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, resources->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                                      sizeof(push), push);
-  vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, groups[0], groups[1], groups[2]);
+  {
+    FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode, region, region.format.decoded, source_size,
+                                    groups, site));
+    bind_texture(*resources, cmd, {source, 0, source_size}, {dest, 0, dest_size}, encoded);
+    std::uint32_t push[8] = {static_cast<std::uint32_t>(region.format.compressed),
+                             region.format.width,
+                             region.format.height,
+                             region.width,
+                             region.height,
+                             region.row_blocks,
+                             region.source_word,
+                             region.format.texel_bytes == 8 ? 0x80000000u : 0u};
+    vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, resources->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                                        sizeof(push), push);
+    vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, groups[0], groups[1], groups[2]);
+  }
+  if (resources->encoder) {
+    memory_barrier(d, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vk<PFN_vkCmdBindPipeline>(d, "vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                      resources->encoder->pipeline);
+    dispatch_bc7(d, cmd, *resources->encoder, dest_size, region.width, region.height, site);
+  }
   return resources;
 }
 std::shared_ptr<DecodeResources> record_encode_bc7(VkDevice d, VkCommandBuffer cmd, VkBuffer source,
@@ -3954,16 +3981,8 @@ std::shared_ptr<DecodeResources> record_encode_bc7(VkDevice d, VkCommandBuffer c
     const fault_markers::Site& site) {
   auto resources = std::make_shared<DecodeResources>();
   resources->pipeline = image_pipeline(d, bc7_mode);
-  count_pass(bc7_passes, cmd);
-  fault_markers::Pass marked{fault_markers::PassKind::bc7_encode, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_BC7_UNORM_BLOCK,
-                             width, height, 0, source_size,
-                             {ceil_div(ceil_div(width, 4), 8), ceil_div(ceil_div(height, 4), 8), 1}, site};
-  FaultPass pass(cmd, marked);
-  bind_texture(*resources, cmd, source, source_size, dest, dest_size);
-  std::uint32_t push[8] = {width, height};
-  vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, resources->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                                      sizeof(push), push);
-  vk<PFN_vkCmdDispatch>(d, "vkCmdDispatch")(cmd, marked.groups[0], marked.groups[1], marked.groups[2]);
+  bind_texture(*resources, cmd, {}, {source, 0, source_size}, {dest, 0, dest_size});
+  dispatch_bc7(d, cmd, *resources->pipeline, source_size, width, height, site);
   return resources;
 }
 std::shared_ptr<DecodeResources> record_decode_image(VkDevice d, VkCommandBuffer cmd, VkBuffer source,
@@ -3983,7 +4002,7 @@ std::shared_ptr<DecodeResources> record_decode_image(VkDevice d, VkCommandBuffer
                                   ceil_div(region.height, region.format.height), 1};
   FaultPass pass(cmd, decode_pass(fault_markers::PassKind::decode_image, region, region.format.decoded, source_size,
                                   groups, site));
-  bind_texture(*resources, cmd, source, source_size, activation, sizeof(std::uint32_t), destination);
+  bind_texture(*resources, cmd, {source, 0, source_size}, {activation, 0, sizeof(std::uint32_t)}, {}, destination);
   std::uint32_t push[] = {unsigned(region.format.compressed), region.format.width, region.format.height,
       region.width, region.height, region.row_blocks, region.source_word, slice};
   vk<PFN_vkCmdPushConstants>(d, "vkCmdPushConstants")(cmd, resources->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT,

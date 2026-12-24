@@ -3,6 +3,7 @@
 // opaque image slots. No display, compositor, HMD or tracking service.
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include <android/log.h>
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #include "d3d11.h"
 #include "capture.h"
@@ -81,10 +82,9 @@ XrResult enumerate_images(const std::vector<void*>& images, XrSwapchainImageBase
 void fence_frame(std::uint32_t) { glFlush(); }
 std::uint64_t due(std::uint32_t) { return 0; }
 std::int64_t wait(std::uint64_t, std::uint64_t) { return 0; }
-void capture(void* image, const XrSwapchainCreateInfo& info, const XrSwapchainSubImage& sub,
-             const std::filesystem::path& path) {
+static bool read_pixels(void* image, const XrSwapchainCreateInfo& info, const XrSwapchainSubImage& sub,
+                        GLubyte* pixels) {
   const auto [width, height] = sub.imageRect.extent;
-  std::vector<unsigned char> pixels(std::size_t(width) * height * 4);
   GLint saved, pack, row, skip_rows, skip_pixels, buffer;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &saved);
   glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
@@ -110,7 +110,7 @@ void capture(void* image, const XrSwapchainCreateInfo& info, const XrSwapchainSu
   glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
   const bool complete = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
   if (complete)
-    glReadPixels(sub.imageRect.offset.x, sub.imageRect.offset.y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glReadPixels(sub.imageRect.offset.x, sub.imageRect.offset.y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
   glBindFramebuffer(GL_READ_FRAMEBUFFER, saved);
   glDeleteFramebuffers(1, &fb);
   glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer);
@@ -118,7 +118,23 @@ void capture(void* image, const XrSwapchainCreateInfo& info, const XrSwapchainSu
   glPixelStorei(GL_PACK_ROW_LENGTH, row);
   glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
   glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
-  if (!complete || glGetError() != GL_NO_ERROR) return;
+  return complete && glGetError() == GL_NO_ERROR;
+}
+void log_eye_pixel(void* image, const XrSwapchainCreateInfo& info, XrSwapchainSubImage sub,
+                   std::uint32_t frame, std::uint32_t eye) {
+  sub.imageRect.offset.x += sub.imageRect.extent.width / 2;
+  sub.imageRect.offset.y += sub.imageRect.extent.height / 2;
+  sub.imageRect.extent = {1, 1};
+  GLubyte pixel[4]{};
+  if (read_pixels(image, info, sub, pixel))
+    __android_log_print(ANDROID_LOG_INFO, "VentureQuestLayer", "Test eye pixel frame=%u eye=%u rgba=%u,%u,%u,%u",
+                        frame, eye, pixel[0], pixel[1], pixel[2], pixel[3]);
+}
+void capture(void* image, const XrSwapchainCreateInfo& info, const XrSwapchainSubImage& sub,
+             const std::filesystem::path& path) {
+  const auto [width, height] = sub.imageRect.extent;
+  std::vector<unsigned char> pixels(std::size_t(width) * height * 4);
+  if (!read_pixels(image, info, sub, pixels.data())) return;
   const auto stride = width * 4;
   for (int i = 0; i < height / 2; ++i)
     std::swap_ranges(pixels.begin() + stride * i, pixels.begin() + stride * (i + 1),

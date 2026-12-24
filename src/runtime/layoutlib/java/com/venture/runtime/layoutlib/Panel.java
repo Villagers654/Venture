@@ -416,7 +416,7 @@ public final class Panel {
       outputPixels.set(pixels);
     }
     pixels.clear();
-    frame.copyPixelsToBuffer(pixels);
+    frame.ventureRawPixelsToBuffer(pixels);
     return com.venture.runtime.NativeHost.publishSurfaceBuffer(window, width, height, frame.getRowBytes(), pixels);
   }
 

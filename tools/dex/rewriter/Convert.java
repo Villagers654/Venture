@@ -51,7 +51,7 @@ public final class Convert {
                     super.handleMethodTranslateException(m, node, visitor, e);
                 }
             };
-            new ExDex2Asm(handler).convertDex(dex, name -> {
+            new ConvertRegisters(handler).convertDex(dex, name -> {
                 ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
                 return new ClassVisitor(Opcodes.ASM9, writer) {
                     String owner;

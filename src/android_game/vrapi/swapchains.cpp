@@ -23,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,7 @@ struct Chain {
 struct Native {
   bool vulkan = false;
   XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  GLint gl_minor = -1;  // ES 3.x minor version, or -1 without an ES 3 context
   GLuint program = 0;
   std::vector<bool> changed;  // app-supplied GL texture awaiting its size check
   std::vector<GLuint> gl_slots;  // owned even while the game supplies a replacement
@@ -117,6 +119,15 @@ XrResult release(Chain &chain) {
 GLenum gl_target(const Ring &ring) {
   return ring.desc.face_count == 6 ? GL_TEXTURE_CUBE_MAP : ring.desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
 }
+GLint gles3_minor() {
+  // Legacy VrApi games can still create ES 2 contexts, which have no
+  // GL_MINOR_VERSION query, immutable storage or core framebuffer blit.
+  const auto *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+  if (!version || !std::string_view(version).starts_with("OpenGL ES 3.")) return -1;
+  GLint minor = 0;
+  glGetIntegerv(GL_MINOR_VERSION, &minor);
+  return minor;
+}
 // A copy between runtime images can overwrite a different game slot, and
 // the index just released need not be the slot the game submitted.
 bool create_gl_slots(Native &n, std::size_t count) {
@@ -138,9 +149,11 @@ bool create_gl_slots(Native &n, std::size_t count) {
                      GLsizei(n.info.arraySize));
     else
       glTexStorage2D(target, 1, GLenum(n.info.format), GLsizei(n.info.width), GLsizei(n.info.height));
-    GLint width = 0;
-    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH, &width);
-    if (width != GLint(n.info.width)) {
+    // ES 3.0 has immutable storage but no glGetTexLevelParameteriv.
+    // Check the new object without consuming any pending game errors.
+    GLint allocated = GL_FALSE;
+    glGetTexParameteriv(target, GL_TEXTURE_IMMUTABLE_FORMAT, &allocated);
+    if (allocated != GL_TRUE) {
       valid = false;
       break;
     }
@@ -156,8 +169,22 @@ void gl_attach(GLenum framebuffer, const Ring &ring, GLuint texture, std::uint32
   else
     glFramebufferTexture2D(framebuffer, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
 }
-// Mirrors level 0 of every layer vertically, restoring the game's GL state.
-void gl_flip(const Ring &ring, GLuint from, GLuint to) {
+// Copy every eye before any per-eye blending. glCopyImageSubData is core
+// only in ES 3.2. On earlier contexts a call can silently leave the previous
+// frame in the runtime image. ES 3.0 framebuffer blits also handle mirroring.
+XrResult copy_gl_slot(const Ring &ring, const Native &n, int slot, Chain &chain, bool flip) {
+  if (n.gl_minor < 0) {
+    if (auto r = release(chain); XR_FAILED(r)) return r;
+    return XR_ERROR_FEATURE_UNSUPPORTED;
+  }
+  const GLuint from = ring.textures[std::size_t(slot)];
+  const GLuint to = GLuint(chain.images[std::size_t(chain.acquired)]);
+  const auto w = GLint(ring.desc.width), h = GLint(ring.desc.height);
+  if (!flip && n.gl_minor >= 2) {
+    glCopyImageSubData(from, gl_target(ring), 0, 0, 0, 0, to, gl_target(ring), 0, 0, 0, 0,
+                       w, h, GLsizei(layer_count(ring)));
+    return XR_SUCCESS;
+  }
   GLint read = 0, draw = 0;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
@@ -168,17 +195,25 @@ void gl_flip(const Ring &ring, GLuint from, GLuint to) {
   glGenFramebuffers(2, framebuffers);  // framebuffers are not shared between contexts
   glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffers[0]);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffers[1]);
-  const auto w = GLint(ring.desc.width), h = GLint(ring.desc.height);
-  for (std::uint32_t layer = 0; layer < layer_count(ring); ++layer) {
+  bool valid = framebuffers[0] && framebuffers[1];
+  for (std::uint32_t layer = 0; valid && layer < layer_count(ring); ++layer) {
     gl_attach(GL_READ_FRAMEBUFFER, ring, from, layer);
     gl_attach(GL_DRAW_FRAMEBUFFER, ring, to, layer);
-    glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+        glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      valid = false;
+      break;
+    }
+    glBlitFramebuffer(0, 0, w, h, 0, flip ? h : 0, w, flip ? 0 : h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
   }
   glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
   glDeleteFramebuffers(2, framebuffers);
   if (scissor) glEnable(GL_SCISSOR_TEST);
   if (discard) glEnable(GL_RASTERIZER_DISCARD);
+  if (valid) return XR_SUCCESS;
+  if (auto r = release(chain); XR_FAILED(r)) return r;
+  return XR_ERROR_RUNTIME_FAILURE;
 }
 
 void report_out_of_order() {
@@ -215,9 +250,7 @@ XrResult present(const Ring &ring, Native &n, std::int32_t slot) {
     });
     if (XR_FAILED(r)) return r;
   } else if (separate || slot != target) {
-    glCopyImageSubData(ring.textures[std::size_t(slot)], gl_target(ring), 0, 0, 0, 0,
-                       GLuint(chain.images[std::size_t(target)]), gl_target(ring), 0, 0, 0, 0,
-                       GLsizei(ring.desc.width), GLsizei(ring.desc.height), GLsizei(layer_count(ring)));
+    if (auto r = copy_gl_slot(ring, n, slot, chain, false); XR_FAILED(r)) return r;
   }
   if (auto r = release(chain); XR_FAILED(r)) return r;
   if (!n.gl_slots.empty()) return XR_SUCCESS;
@@ -247,7 +280,7 @@ XrResult present_flipped(const Ring &ring, Native &n, std::int32_t slot) {
     });
     if (XR_FAILED(r)) return r;
   } else {
-    gl_flip(ring, ring.textures[std::size_t(slot)], GLuint(chain.images[std::size_t(chain.acquired)]));
+    if (auto r = copy_gl_slot(ring, n, slot, chain, true); XR_FAILED(r)) return r;
   }
   if (auto r = release(chain); XR_FAILED(r)) return r;
   return acquire(ring, n, chain);
@@ -283,6 +316,7 @@ GLuint color_program() {
 }
 
 XrResult present_color(const Ring& ring, Native& n, int slot, bool flip, const LayerHeader& header) {
+  if (n.gl_minor < 0) return XR_ERROR_FEATURE_UNSUPPORTED;
   const auto& scale = header.color_scale;
   for (float v : {scale.x, scale.y, scale.z, scale.w})
     if (!(v >= 0 && v <= 1)) return XR_ERROR_FEATURE_UNSUPPORTED;
@@ -295,6 +329,7 @@ XrResult present_color(const Ring& ring, Native& n, int slot, bool flip, const L
   if (chain.acquired < 0) {
     if (auto r = acquire(ring, n, chain); XR_FAILED(r)) return r;
   }
+  if (auto r = copy_gl_slot(ring, n, slot, chain, flip); XR_FAILED(r)) return r;
   constexpr GLenum caps[]{GL_SCISSOR_TEST, GL_RASTERIZER_DISCARD, GL_CULL_FACE, GL_DEPTH_TEST, GL_STENCIL_TEST,
                           GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_BLEND, GL_DITHER};
   GLboolean enabled[std::size(caps)], mask[4];
@@ -332,12 +367,6 @@ XrResult present_color(const Ring& ring, Native& n, int slot, bool flip, const L
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]);
   const auto w = GLint(ring.desc.width), h = GLint(ring.desc.height);
   glViewport(0, 0, w, h);
-  // Copy both eye slices before drawing. Blitting and blending one layer
-  // at a time can leave the second slice blank on mobile GLES drivers.
-  if (!flip)
-    glCopyImageSubData(ring.textures[std::size_t(slot)], gl_target(ring), 0, 0, 0, 0,
-                       GLuint(chain.images[std::size_t(chain.acquired)]), gl_target(ring), 0, 0, 0, 0,
-                       w, h, GLsizei(layer_count(ring)));
   bool valid = true;
 #ifdef VENTURE_TEST_XR_FALLBACKS
   static std::atomic<unsigned> diagnostic_frame{0};
@@ -368,7 +397,6 @@ XrResult present_color(const Ring& ring, Native& n, int slot, bool flip, const L
       log::info("vrapi", "Test color copy input lit={} slot={} flip={} layer={}", (pixel[0] | pixel[1] | pixel[2]) != 0, slot, flip, layer);
     }
 #endif
-    if (flip) glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glDrawArrays(GL_TRIANGLES, 0, 3);
   }
   glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
@@ -404,6 +432,12 @@ XrResult fit_guest_texture(Ring &ring, Native &n, std::size_t slot) {
   if (!ring.adopted[slot] || !n.changed[slot]) return XR_SUCCESS;
   const auto name = ring.textures[slot];
   if (!glIsTexture(name)) return XR_ERROR_HANDLE_INVALID;
+  // ES 3.0 cannot query level dimensions. Use the declared size and
+  // validate the attachments when blitting.
+  if (n.gl_minor <= 0) {
+    n.changed[slot] = false;
+    return XR_SUCCESS;
+  }
   const GLenum target = gl_target(ring);
   GLint saved = 0, w = 0, h = 0, layers = 1;
   glGetIntegerv(target == GL_TEXTURE_2D_ARRAY ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D, &saved);
@@ -417,6 +451,7 @@ XrResult fit_guest_texture(Ring &ring, Native &n, std::size_t slot) {
   if (std::uint32_t(w) != n.info.width || std::uint32_t(h) != n.info.height) {
     Native next;
     next.info = n.info;
+    next.gl_minor = n.gl_minor;
     next.info.width = std::uint32_t(w);
     next.info.height = std::uint32_t(h);
     next.info.mipCount = 1;
@@ -565,11 +600,10 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
               int(r), ci->format, ci->width, ci->height, ci->array_size, ci->levels, ci->faces);
     return nullptr;
   }
-  // glCopyImageSubData is core in ES 3.2. Keep the direct path on older
-  // contexts, where even an in-order submit otherwise needs that entry point.
-  GLint minor = 0;
-  if (!vulkan) glGetIntegerv(GL_MINOR_VERSION, &minor);
-  if (!vulkan && minor >= 2 && ci->count > 1 && ci->levels == 1 && ci->faces == 1) {
+  if (!vulkan) n.gl_minor = gles3_minor();
+  // Even a one-slot game may face a rotating set of runtime images.
+  if (n.gl_minor >= 0 && ci->levels == 1 && ci->faces == 1 &&
+      (ci->count > 1 || n.slots.images.size() > 1)) {
     if (!create_gl_slots(n, std::size_t(ci->count))) {
       destroy_chains(n);
       failure("CreateTextureSwapChain4 GLES slots", XR_ERROR_OUT_OF_MEMORY);
@@ -578,8 +612,8 @@ TextureSwapChain *vrapi_CreateTextureSwapChain4(const SwapChainCreate *ci) {
     ring->textures = n.gl_slots;
     static std::once_flag reported;
     std::call_once(reported, [&] {
-      log::info("vrapi", "GLES swapchain: {} independent game slots, {} OpenXR images", ci->count,
-                n.slots.images.size());
+      log::info("vrapi", "GLES swapchain: {} independent game slots, {} OpenXR images, ES 3.{}",
+                ci->count, n.slots.images.size(), n.gl_minor);
     });
   } else {
     for (auto image : n.slots.images) ring->textures.push_back(vulkan ? 0 : std::uint32_t(image));

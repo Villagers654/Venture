@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Meta sign-in on Android happens in the device's browser; Venture's intent
-// filter receives the oculus:// address Meta's Continue button opens
-// (SignIn.deliverIntent) and hands it to the waiting sign-in here.
+// The Android browser or PicoSignInActivity returns Meta's callback to
+// the waiting sign-in, which verifies it against the pending challenge.
 #include <jni.h>
 
 #include "common/meta/auth.h"
