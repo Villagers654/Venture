@@ -2490,12 +2490,6 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
     }
   }
   dispatch();
-  // Read the backing image after the scratch and descriptors have been
-  // reused across all the uploads. Guest readback only sees the ASTC data.
-  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-  reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(vulkan::raw_device_proc(gpu.device, "vkCmdCopyImageToBuffer"))(
-      gpu.command, images.back()->image, VK_IMAGE_LAYOUT_GENERAL, result.buffer, unsigned(reads.size()), reads.data());
   gpu.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
               VK_ACCESS_HOST_READ_BIT);
@@ -2518,6 +2512,18 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
   REQUIRE(test::vk_call("vkQueueSubmit", gpu.queue, 1u, &submit, VkFence{}) == VK_SUCCESS);
   REQUIRE(test::vk_call("vkQueueWaitIdle", gpu.queue) == VK_SUCCESS);
   CHECK(recorded_texture_passes().submitted - before.submitted == passes);
+  // Native readback bypasses guest command recording. Finish the guest
+  // submission first so a deferred upload cannot follow the raw copy.
+  // Guest readback would return the original ASTC blocks.
+  REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+  gpu.begin();
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(vulkan::raw_device_proc(gpu.device, "vkCmdCopyImageToBuffer"))(
+      gpu.command, images.back()->image, VK_IMAGE_LAYOUT_GENERAL, result.buffer, unsigned(reads.size()), reads.data());
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
   for (unsigned mip = 0; mip < reads.size(); ++mip) {
     CAPTURE(mip);
     const auto* data = static_cast<const std::uint8_t*>(result.mapped) + reads[mip].bufferOffset;
