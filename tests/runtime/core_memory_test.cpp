@@ -7,6 +7,14 @@
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <atomic>
+#include <cstdio>
+#include <thread>
+#include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 using namespace venture;
 TEST_CASE("grow-down VMAs map only requested pages and honor the stack limit") {
   auto& space = AddressSpace::get();
@@ -255,6 +263,128 @@ TEST_CASE("core memory file private mapping and unsupported shared backing") {
   CHECK(space.map(0, 4096, kProtRead, kMapShared, &reader, 0, "shared-test") == -err::kEOPNOTSUPP);
   CHECK(space.unmap(p, 8192) == 0);
 }
+TEST_CASE("core memory madvise DONTNEED zeroes the range and keeps protections") {
+  auto& space = AddressSpace::get();
+  constexpr std::uint64_t page = kGuestPageSize;
+  auto p = space.allocate(4 * page, kProtRead | kProtWrite, "[advise test]");
+  REQUIRE(p != 0);
+  std::memset(g2h(p), 0xa5, 4 * page);
+  REQUIRE(space.protect(p + 2 * page, page, kProtRead) == 0);
+  REQUIRE(space.advise(p + page, 2 * page, 4) == 0);
+  CHECK(*g2h<unsigned char>(p) == 0xa5);
+  CHECK(*g2h<unsigned char>(p + 3 * page) == 0xa5);
+  for (std::uint64_t i = page; i < 3 * page; i += 509) CHECK(*g2h<unsigned char>(p + i) == 0);
+  CHECK(*g2h<unsigned char>(p + 3 * page - 1) == 0);
+  CHECK(space.is_guest_accessible(p + page, page, true));
+  CHECK(space.is_guest_accessible(p + 2 * page, page, false));
+  CHECK_FALSE(space.is_guest_accessible(p + 2 * page, page, true));
+  MemoryRegion r;
+  REQUIRE(space.find(p + 2 * page, &r));
+  CHECK(r.prot == kProtRead);
+  space.free(p);
+}
+TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access") {
+  // The old decommit+commit path mprotects every region PROT_NONE between two
+  // host calls; a thread touching the range in that window faults. One
+  // madvise(MADV_DONTNEED) never removes protections, so a concurrent access
+  // reads the old bytes or faults in a zero page and never fails. The advised
+  // range is partial (both neighbours stay outside it) and holds a read-only page.
+  auto& space = AddressSpace::get();
+  constexpr std::uint64_t page = kGuestPageSize;
+  const auto p = space.allocate(4 * page, kProtRead | kProtWrite, "[advise race test]");
+  REQUIRE(p != 0);
+  std::memset(g2h(p), 0xa5, 4 * page);
+  REQUIRE(space.protect(p + 2 * page, page, kProtRead) == 0);
+  std::atomic<bool> stop{false};
+  std::atomic<unsigned> failed{0};
+  std::thread hammer([&] {
+    std::array<unsigned char, 8> buf{};
+    const std::uint64_t value = 0x11;
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (!platform::read_memory(p + page, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
+      if (!platform::write_memory(p + page, &value, sizeof(value))) failed.fetch_add(1, std::memory_order_relaxed);
+      if (!platform::read_memory(p + 2 * page, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
+      if (!platform::read_memory(p, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
+      if (!platform::read_memory(p + 3 * page, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  std::int64_t rc = 0;
+  for (unsigned i = 0; i < 200 && rc == 0; ++i) rc = space.advise(p + page, 2 * page, 4);
+  stop.store(true, std::memory_order_relaxed);
+  hammer.join();
+  REQUIRE(rc == 0);
+  CHECK(failed.load(std::memory_order_relaxed) == 0);
+  REQUIRE(space.advise(p + page, 2 * page, 4) == 0);
+  CHECK(*g2h<unsigned char>(p) == 0xa5);
+  CHECK(*g2h<unsigned char>(p + 3 * page) == 0xa5);
+  CHECK(*g2h<unsigned char>(p + page) == 0);
+  CHECK(*g2h<unsigned char>(p + 2 * page) == 0);
+  CHECK(space.is_guest_accessible(p + page, page, true));
+  CHECK_FALSE(space.is_guest_accessible(p + 2 * page, page, true));
+  space.free(p);
+}
+
+TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access to a file mapping") {
+  // Private file mappings are host-anonymous pages filled once at map time, so
+  // DONTNEED zero-fills them in every variant; what must not appear is a
+  // protection window for a thread touching the range meanwhile.
+  unsigned reads = 0;
+  const AddressSpace::FileReader reader = [&reads](std::uint64_t offset, void* out, std::uint64_t n) {
+    ++reads;
+    auto* bytes = static_cast<unsigned char*>(out);
+    for (std::uint64_t i = 0; i < n; ++i) bytes[i] = static_cast<unsigned char>((offset + i) % 251);
+    return true;
+  };
+  auto& space = AddressSpace::get();
+  constexpr std::uint64_t page = kGuestPageSize;
+  const auto mapped = space.map(0, 4 * page, kProtRead | kProtWrite, kMapPrivate, &reader, 0, "[advise file race]");
+  REQUIRE(mapped > 0);
+  const auto p = static_cast<GuestAddr>(mapped);
+  REQUIRE(reads == 1);
+  std::atomic<bool> stop{false};
+  std::atomic<unsigned> failed{0};
+  std::thread hammer([&] {
+    std::array<unsigned char, 8> buf{};
+    const std::uint64_t value = 0x11;
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (!platform::read_memory(p, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
+      if (!platform::write_memory(p, &value, sizeof(value))) failed.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  std::int64_t rc = 0;
+  for (unsigned i = 0; i < 200 && rc == 0; ++i) rc = space.advise(p, 4 * page, 4);
+  stop.store(true, std::memory_order_relaxed);
+  hammer.join();
+  REQUIRE(rc == 0);
+  CHECK(failed.load(std::memory_order_relaxed) == 0);
+  REQUIRE(space.advise(p, 4 * page, 4) == 0);
+  CHECK(*g2h<unsigned char>(p) == 0);
+  CHECK(reads == 1);
+  CHECK(space.is_guest_accessible(p, 4 * page, true));
+  CHECK(space.unmap(p, 4 * page) == 0);
+}
+
+#if defined(__linux__)
+TEST_CASE("core memory madvise DONTNEED refuses a shared file view") {
+  // The shared-view check runs before any discarding or zeroing, so a coherent
+  // OS-backed view is never replaced with zero-filled anonymous pages.
+  std::FILE* file = std::tmpfile();
+  REQUIRE(file != nullptr);
+  REQUIRE(ftruncate(fileno(file), 2 * kGuestPageSize) == 0);
+  auto& space = AddressSpace::get();
+  const auto mapped = space.map_shared_file(fileno(file), 2 * kGuestPageSize, kProtRead | kProtWrite,
+                                            kMapShared, 0, "[advise shared test]");
+  REQUIRE(mapped > 0);
+  const auto p = static_cast<GuestAddr>(mapped);
+  *g2h<unsigned char>(p) = 0x5a;
+  *g2h<unsigned char>(p + kGuestPageSize) = 0x6b;
+  CHECK(space.advise(p, 2 * kGuestPageSize, 4) == -err::kEOPNOTSUPP);
+  CHECK(*g2h<unsigned char>(p) == 0x5a);
+  CHECK(*g2h<unsigned char>(p + kGuestPageSize) == 0x6b);
+  CHECK(space.unmap(p, 2 * kGuestPageSize) == 0);
+  std::fclose(file);
+}
+#endif
 TEST_CASE("core memory supports 2 GiB reservations without truncation") {
   auto& space = AddressSpace::get();
   constexpr std::uint64_t bytes = 2ull * 1024 * 1024 * 1024;

@@ -592,6 +592,9 @@ bool commit(GuestAddr address, std::uint64_t size, std::uint32_t prot) {
 bool decommit(GuestAddr address, std::uint64_t size) {
   return VirtualFree(g2h(address), size, MEM_DECOMMIT) != 0;
 }
+bool discard(GuestAddr address, std::uint64_t size, std::uint32_t prot) {
+  return decommit(address, size) && (!prot || commit(address, size, prot));
+}
 bool protect(GuestAddr address, std::uint64_t size, std::uint32_t prot) {
   const auto direct = [prot](GuestAddr a, GuestAddr b) {
     DWORD previous;

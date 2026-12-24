@@ -490,7 +490,7 @@ std::int64_t advise(GuestAddr p, std::uint64_t n, int advice) {
     auto& r = it->second;
     if (r.prot & kProtExec) cpu_backend().invalidate(r.start, r.size, InvalidationCause::advise);
     if (!each_backing(s, r.start, r.size, [&](auto p, auto n, bool) {
-          return platform::decommit(p, n) && (!r.prot || platform::commit(p, n, r.prot));
+          return platform::discard(p, n, r.prot);
         }))
       return -err::kENOMEM;
   }
