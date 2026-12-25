@@ -849,10 +849,21 @@ void Manager::run(std::stop_token shutdown) {
           const auto original = f.size;
           if (stop.stop_requested() || f.kind != "apk" || !stopped_at || stopped_at >= f.size)
             throw;
+          const auto range = services_.range ? services_.range : http::delivery_range;
+          auto latest = std::current_exception();
           bool done = false;
-          for (auto wait : {std::chrono::milliseconds(3000), std::chrono::milliseconds(10000)}) {
-            pause_for(wait, stop);
+          for (const bool last : {false, true}) {
+            pause_for(std::chrono::seconds(last ? 10 : 3), stop);
             if (stop.stop_requested()) throw;
+            // The last try counts only while the server still sends what did arrive. One that refuses that
+            // as well (too many requests, an expired session) is not missing the rest of the file.
+            if (last)
+              try {
+                const auto again = std::min<uint64_t>(stopped_at, 64 * 1024);
+                range(store.download_url(f), stopped_at - again, again, stop);
+              } catch (const std::exception &) {
+                std::rethrow_exception(latest);
+              }
             try {
               transfer(store.download_url(f), target, f.size, stop, progress);
               done = true;
@@ -861,13 +872,13 @@ void Manager::run(std::stop_token shutdown) {
               throw;
             } catch (const std::exception &) {
               if (stop.stop_requested() || part_size() != stopped_at) throw;
+              latest = std::current_exception();
             }
           }
           if (!done) {
             const auto mb = std::format("{:.1f}", double(stopped_at) / 1e6);
             log::warn("downloads", "Meta's file server stops {} of {} at byte {} of {} every time: {}", f.name,
                       e->job.app_id, stopped_at, f.size, failure.what());
-            const auto range = services_.range ? services_.range : http::delivery_range;
             const auto signer = other_build_signer(store, plan, dir, range, stop);
             if (signer.empty())
               throw std::runtime_error(std::format(

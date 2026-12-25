@@ -765,3 +765,40 @@ TEST_CASE("ownership comes from the app's own listing when Meta cannot list the 
   meta::Store silent("fixture", {}, queries());
   CHECK_THROWS(silent.owned_listing("123456"));
 }
+
+// Some Gear VR era APKs end early on Meta's storage: every request past that point fails. A server
+// that refuses the part it sent before as well (HTTP 429) is a different matter.
+TEST_CASE("an APK resume the file server refuses is not taken for one whose end Meta lost") {
+  for (const bool limited : {true, false}) {
+    Directory directory;
+    const auto dir = paths::game_dir(directory.root, "com.example.dlc", "12");
+    paths::atomic_write(dir / "com.example.dlc.apk.part", "ba");
+    std::atomic<int> build_lists{0}, transfers{0};
+    auto counted = [&, full = queries()](std::string_view url, const http::Fields &fields) {
+      for (auto &[key, value] : fields)
+        if (key == "doc_id" && value == "2885322071572384") ++build_lists;
+      return full(url, fields);
+    };
+    download::Manager::Services services;
+    services.query = counted;
+    services.transfer = [&](std::string, const fs::path &, uint64_t, std::stop_token, const http::Progress &) {
+      // The connection breaks first; the answer to the resumes is what the user has to know.
+      throw std::runtime_error(transfers++ ? http::refusal(limited ? 429 : 500) : "Network transfer failed.");
+    };
+    services.range = [&](std::string, uint64_t offset, uint64_t length, std::stop_token) {
+      if (limited) throw std::runtime_error(http::refusal(429));
+      return std::string("base").substr(offset, length);
+    };
+    download::Manager manager(directory.root / "state", [] {}, services);
+    manager.set_account("0123456789ab");
+    manager.enqueue("123456", "Game", directory.root, "fixture");
+    wait_job(manager);
+    REQUIRE(manager.snapshot()[0].state == download::State::failed);
+    const auto error = manager.snapshot()[0].error;
+    INFO(error);
+    CHECK((error == http::refusal(429)) == limited);
+    CHECK((error.find("missing on Meta's side") != std::string::npos) == !limited);
+    CHECK(build_lists == (limited ? 0 : 1));
+    CHECK(paths::read(dir / "com.example.dlc.apk.part") == "ba");
+  }
+}

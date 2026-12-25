@@ -657,6 +657,8 @@ std::string refusal(long status, bool meta) {
   if (status == 404)
     return "Meta won't send this game to this account (HTTP 404), as with apps that came with the headset. "
            "Get it from the Meta Horizon Store on this account, or download it with an account that owns it.";
+  if (status == 429)
+    return "The file server is limiting requests (HTTP 429). Wait a while, then resume.";
   return "File server refused the transfer (HTTP " + std::to_string(status) +
          "). Sign in again, then resume.";
 }
