@@ -11,6 +11,7 @@
 // keyboard (system_keyboard.h) goes on top of the panel and takes a ray that
 // meets it first.
 #include "xr/panel_window.h"
+#include "android/panel_pixels.h"
 #include "common/log.h"
 #include "core/process.h"
 #include "gfx/gpu_device.h"
@@ -282,8 +283,8 @@ class Headset {
   // Pictures and their upload.
   Image panel_, laser_, cursor_, backdrop_;
   std::uint64_t generation_ = 0;
-  bool dirty_ = false;  // pixels_ is newer than the panel swapchain's picture
-  std::vector<std::uint8_t> pixels_;
+  bool dirty_ = false;  // frame_ is newer than the panel swapchain's picture
+  std::shared_ptr<const PanelFrame> frame_;
   int width_ = 0, height_ = 0;
   VkCommandPool pool_{};
   VkCommandBuffer command_{};
@@ -498,6 +499,7 @@ void Headset::detach() {
   }
   handle_ = {};
   generation_ = 0;
+  frame_.reset();
   dirty_ = false;
   shown_logged_ = false;
   log::info("panel", "Host session for the 2D app's panel ended");
@@ -815,23 +817,19 @@ std::vector<std::uint32_t> cursor_pixels() {
 // Uploads a new panel picture (and the laser and cursor once). Never waits on
 // the GPU: a copy still in flight leaves the new picture for a later frame.
 bool Headset::upload() {
-  {
-    int width = 0, height = 0;
-    std::vector<std::uint8_t> fresh;
-    if (const auto generation = copy_frame(generation_, fresh, width, height)) {
-      pixels_ = std::move(fresh);
-      width_ = width;
-      height_ = height;
-      generation_ = generation;
-      dirty_ = true;
-    }
+  if (auto frame = latest_frame(generation_)) {
+    frame_ = std::move(frame);
+    width_ = frame_->width;
+    height_ = frame_->height;
+    generation_ = frame_->generation;
+    dirty_ = true;
   }
   if (!dirty_ && laser_.content && cursor_.content && backdrop_.content) return true;
   if (in_flight_) {
     if (vk<PFN_vkGetFenceStatus>("vkGetFenceStatus")(binding_.device, fence_) != VK_SUCCESS) return true;
     in_flight_ = false;
   }
-  if (width_ <= 0 || height_ <= 0 || pixels_.size() != std::size_t(width_) * std::size_t(height_) * 4) return true;
+  if (!frame_ || width_ <= 0 || height_ <= 0 || frame_->argb.size() != std::size_t(width_) * height_) return true;
   if (panel_.chain && (panel_.info.width != std::uint32_t(width_) || panel_.info.height != std::uint32_t(height_))) {
     HostQueueLock queue(session().uses_shared_gpu);
     if (panel_.acquired) {
@@ -858,21 +856,13 @@ bool Headset::upload() {
   auto *staging = static_cast<std::uint8_t *>(mapped_);
   if (panel) {
     const auto format = panel_.info.format;
-    if (format == VK_FORMAT_R8G8B8A8_SRGB) {
-      std::memcpy(staging, pixels_.data(), pixels_.size());
-    } else if (format == VK_FORMAT_B8G8R8A8_SRGB) {
-      for (std::size_t i = 0; i < pixels_.size(); i += 4) {
-        staging[i] = pixels_[i + 2];
-        staging[i + 1] = pixels_[i + 1];
-        staging[i + 2] = pixels_[i];
-        staging[i + 3] = pixels_[i + 3];
-      }
+    const auto& argb = frame_->argb;
+    if (format == VK_FORMAT_B8G8R8A8_SRGB) {
+      std::memcpy(staging, argb.data(), argb.size() * 4);
+    } else if (format == VK_FORMAT_R8G8B8A8_SRGB) {
+      android::copy_panel_rgba(staging, reinterpret_cast<const std::uint8_t*>(argb.data()),
+                               width_, height_, width_ * 4);
     } else {  // a linear image: through the keyboard's conversion
-      std::vector<std::uint32_t> argb(pixels_.size() / 4);
-      for (std::size_t i = 0; i < argb.size(); ++i) {
-        const auto *p = &pixels_[i * 4];
-        argb[i] = (std::uint32_t(p[3]) << 24) | (std::uint32_t(p[0]) << 16) | (std::uint32_t(p[1]) << 8) | p[2];
-      }
       keyboard::convert(argb.data(), argb.size(), format, staging);
     }
   }

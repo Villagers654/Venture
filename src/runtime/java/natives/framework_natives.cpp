@@ -232,15 +232,17 @@ jintArray JNICALL surface_frame(JNIEnv* env, jclass, jlong address, jlong after)
         frame->rgba.size() != std::size_t(frame->width) * frame->height * 4)
       return nullptr;
     const auto count = std::size_t(frame->width) * frame->height;
-    std::vector<jint> out(4 + count);
+    if (count > static_cast<std::size_t>(INT32_MAX) - 4) return nullptr;
+    auto result = env->NewIntArray(static_cast<jsize>(4 + count));
+    if (!result) return nullptr;
+    // The pinned snapshot is immutable. Fill the result without a second
+    // full-frame allocation, JNI calls or locks inside the critical section.
+    auto* out = static_cast<jint*>(env->GetPrimitiveArrayCritical(result, nullptr));
+    if (!out) return nullptr;
     out[0] = frame->width; out[1] = frame->height;
     out[2] = static_cast<jint>(frame->serial & 0xffffffffu); out[3] = static_cast<jint>(frame->serial >> 32);
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto* p = frame->rgba.data() + i*4;
-      out[4+i] = static_cast<jint>(std::uint32_t(p[3]) << 24 | std::uint32_t(p[0]) << 16 | std::uint32_t(p[1]) << 8 | p[2]);
-    }
-    auto result = env->NewIntArray(static_cast<jsize>(out.size()));
-    if (result) env->SetIntArrayRegion(result, 0, static_cast<jsize>(out.size()), out.data());
+    android::copy_panel_rgba(reinterpret_cast<std::uint8_t*>(out + 4), frame->rgba.data(), count, 1, count * 4);
+    env->ReleasePrimitiveArrayCritical(result, out, 0);
     return result;
   });
 }
@@ -316,12 +318,14 @@ jlong JNICALL asset_stream_length(JNIEnv* env, jclass, jlong handle) {
 }
 
 jint JNICALL read_asset_stream(JNIEnv* env, jclass, jlong handle, jbyteArray data,
-                              jint offset, jint count) {
+                              jint offset, jint count, jint capacity) {
   return guarded(env, [&]() -> jint {
     // A bounded native scratch buffer avoids pinning a Java array across I/O.
     std::array<jbyte, 16 * 1024> buffer;
-    auto result = asset_stream(handle)->read(buffer.data(),
-        std::min<std::uint64_t>(buffer.size(), static_cast<std::uint64_t>(count)));
+    const auto size = std::min<std::uint64_t>(buffer.size(), static_cast<std::uint64_t>(capacity));
+    auto* stream = asset_stream(handle);
+    auto result = count < capacity ? stream->read_window(buffer.data(), count, size)
+                                   : stream->read(buffer.data(), size);
     if (result < 0) {
       fail(env, "java/io/IOException", "Package asset read failed");
       return -1;
@@ -478,6 +482,14 @@ void JNICALL set_priority(JNIEnv* env, jobject, jint tid, jint priority) {
   });
 }
 
+// The owned publish path swaps in retired storage after the last reader
+// releases a frame. Both Java producer APIs can reuse it on this thread.
+std::vector<std::uint8_t>& surface_pixels(std::size_t size) {
+  thread_local std::vector<std::uint8_t> rgba;
+  rgba.resize(size);
+  return rgba;
+}
+
 // A software producer's whole frame (Android's lockCanvas/unlockCanvasAndPost
 // on a Surface, as a virtual display's compositor posts): ARGB pixels, top row
 // first, published to the window's consumer.
@@ -487,16 +499,13 @@ jint JNICALL publish_surface(JNIEnv* env, jclass, jlong address, jint width, jin
     if (!window) return -19; // -ENODEV: the Surface was released
     if (!source || width <= 0 || height <= 0 || std::int64_t(width)*height != env->GetArrayLength(source)) return -22;
     const auto count = static_cast<std::size_t>(width)*height;
-    std::vector<std::uint8_t> rgba(count*4);
+    if (count > INT32_MAX / 4) return -22;
+    auto& rgba = surface_pixels(count * 4);
     // Convert directly into the frame the window will own. Release the Java
     // array before taking any window locks or notifying a frame listener.
     auto* pixels = static_cast<jint*>(env->GetPrimitiveArrayCritical(source, nullptr));
     if (!pixels) return -12;
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto argb = static_cast<std::uint32_t>(pixels[i]);
-      rgba[i*4] = std::uint8_t(argb >> 16); rgba[i*4+1] = std::uint8_t(argb >> 8);
-      rgba[i*4+2] = std::uint8_t(argb); rgba[i*4+3] = std::uint8_t(argb >> 24);
-    }
+    android::copy_panel_rgba(rgba.data(), reinterpret_cast<const std::uint8_t*>(pixels), count, 1, count * 4);
     env->ReleasePrimitiveArrayCritical(source, pixels, JNI_ABORT);
     return android::publish_window_rgba(window.get(), std::move(rgba), width, height,
                                         std::numeric_limits<std::int64_t>::min());
@@ -515,9 +524,7 @@ jint JNICALL publish_surface_buffer(JNIEnv* env, jclass, jlong address, jint wid
         row * height > INT32_MAX) return -22;
     auto* src = static_cast<const std::uint8_t*>(env->GetDirectBufferAddress(source));
     if (!src) return -22;
-    // The owned publish path returns retired storage for the next frame.
-    thread_local std::vector<std::uint8_t> rgba;
-    rgba.resize(row * height);
+    auto& rgba = surface_pixels(row * height);
     android::copy_panel_rgba(rgba.data(), src, width, height, stride);
     return android::publish_window_rgba(window.get(), std::move(rgba), width, height,
                                         std::numeric_limits<std::int64_t>::min());
@@ -629,7 +636,7 @@ void register_natives(JNIEnv* env) {
        reinterpret_cast<void*>(open_asset_stream)},
       {const_cast<char*>("assetStreamLength"), const_cast<char*>("(J)J"),
        reinterpret_cast<void*>(asset_stream_length)},
-      {const_cast<char*>("readAssetStream"), const_cast<char*>("(J[BII)I"),
+      {const_cast<char*>("readAssetStream"), const_cast<char*>("(J[BIII)I"),
        reinterpret_cast<void*>(read_asset_stream)},
       {const_cast<char*>("seekAssetStream"), const_cast<char*>("(JJ)J"),
        reinterpret_cast<void*>(seek_asset_stream)},

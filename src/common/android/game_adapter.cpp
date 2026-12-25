@@ -3,7 +3,9 @@
 #include "common/android/archive.h"
 #include "common/android/dex.h"
 #include "common/android/elf.h"
+#include "common/android/pico_hands.h"
 #include "common/android/pico_scene.h"
+#include "common/android/pico_surface.h"
 #include "common/json.h"
 #include "common/log.h"
 
@@ -76,6 +78,10 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
                     quest_layer = a64 ? "assets/quest_layer/libventure_quest_layer.so" : ours + "libventure_quest_layer.so";
 
   ApkEdit edit;
+  if (plan.horizon_audio_fallback && a64) {
+    const std::string audio(native_host::kHorizonAudio);
+    if (!source.find(lib + audio)) edit.files[lib + audio] = file(ours + audio);
+  }
   std::vector<std::uint8_t> alias;
   auto add_alias = [&](const std::string& name) {
     if (alias.empty()) alias = bytes(alias_asset);
@@ -104,12 +110,22 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
   if (plan.quest_layer) {
     edit.files[lib + "libventure_quest_layer.so"] = file(quest_layer);
     auto manifest = bytes("assets/quest_layer/venture_quest_layer.json");
-    if (plan.pico_scene) {
+    const auto planned = [&](std::string_view name) {
+      return std::ranges::find(plan.layer_extensions, name) != plan.layer_extensions.end();
+    };
+    if (plan.pico_scene || planned(pico_surface::extension) ||
+        std::ranges::any_of(pico_hands::extensions, [&](auto e) { return planned(e.name); })) {
       auto json = parse_json(std::string_view(reinterpret_cast<const char*>(manifest.data()), manifest.size()));
       auto& list = json.at("api_layer").at("instance_extensions");
-      for (const auto& extension : pico_scene::extensions)
-        if (std::ranges::find(plan.layer_extensions, extension.name) != plan.layer_extensions.end())
-          list.push_back({{"name", extension.name}, {"extension_version", std::to_string(extension.version)}});
+      const auto append = [&](const auto& extensions) {
+        for (const auto& extension : extensions)
+          if (planned(extension.name))
+            list.push_back({{"name", extension.name}, {"extension_version", std::to_string(extension.version)}});
+      };
+      append(pico_scene::extensions);
+      append(pico_hands::extensions);
+      if (planned(pico_surface::extension))
+        list.push_back({{"name", pico_surface::extension}, {"extension_version", std::to_string(pico_surface::version)}});
       const auto encoded = json.dump();
       manifest.assign(encoded.begin(), encoded.end());
     }

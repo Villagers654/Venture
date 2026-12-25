@@ -3,7 +3,9 @@
 #include "common/android/archive.h"
 #include "common/android/axml.h"
 #include "common/android/elf.h"
+#include "common/android/pico_hands.h"
 #include "common/android/pico_scene.h"
+#include "common/android/pico_surface.h"
 #include "common/quest_xr_surface.h"
 
 #include <algorithm>
@@ -90,8 +92,10 @@ ApkProfile profile(const fs::path& apk) {
       if (std::ranges::any_of(kMetaLibraries, [&](const Library& l) { return l.name == library; })) continue;
       const auto* entry = archive.find("lib/" + abi + "/" + library);
       if (!entry || entry->size > kLoaderLimit) continue;
-      if (is_platform_loader(elf::exports(archive.read(*entry, kLoaderLimit))))
-        out.platform_copies[abi].push_back(library);
+      const auto bytes = archive.read(*entry, kLoaderLimit);
+      if (abi == kArm64 && library == "libMetaSpatialSDKSpatialAudio.so")
+        out.needs_horizon_audio = elf::needs(bytes, kHorizonAudio);
+      if (is_platform_loader(elf::exports(bytes))) out.platform_copies[abi].push_back(library);
     }
   return out;
 }
@@ -262,6 +266,12 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
   static const std::vector<std::string> none;
   const auto slice = apk.slices.find(out.abi);
   const auto& libraries = slice != apk.slices.end() ? slice->second : none;
+  // Android resolves the SDK's audio library before it can choose a non-spatial output.
+  // Keep device and bundled implementations authoritative.
+  out.horizon_audio_fallback = apk.needs_horizon_audio && out.abi == kArm64 && !host.vrapi &&
+      !host.platform_service && !contains(libraries, kHorizonAudio) &&
+      (contains(host.launch_categories, "com.picovr.intent.category.VR") ||
+       host.xr_extensions.contains("XR_BD_controller_interaction"));
   const bool xr = std::ranges::any_of(kXrLibraries, [&](auto name) { return contains(libraries, name); });
   // The game's loader opens the device's runtime in the game's own process,
   // where Android allows a system library only when the manifest declares it:
@@ -305,6 +315,15 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
       }
       if (!host.xr_extensions.contains(std::string(name))) out.layer_extensions.emplace_back(name);
     }
+    const auto has = [&](const char* name) { return host.xr_extensions.contains(name); };
+    if (out.execution == Execution::native && out.supplies_xr_loader()) {
+      if (pico_surface::supported(has)) out.layer_extensions.emplace_back(pico_surface::extension);
+      // Keep controller games on their existing input path. Only add
+      // geometry and aiming to a required, native hand-tracking source.
+      if (contains(apk.required_features, "oculus.software.handtracking") && pico_hands::supported(has))
+        for (const auto& extension : pico_hands::extensions)
+          if (!has(extension.name)) out.layer_extensions.emplace_back(extension.name);
+    }
     // A local anchor alone doesn't require access to the user's room.
     // Ask only where the app declared scene access, the headset defines
     // the permission, and the game will run with our layer on that host.
@@ -312,7 +331,7 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
     if (out.execution == Execution::native && out.supplies_xr_loader() &&
         (declared || contains(apk.permissions, "com.oculus.permission.USE_SCENE")) &&
         contains(host.xr_permissions, pico_scene::permission) &&
-        pico_scene::supported([&](const char* name) { return host.xr_extensions.contains(name); })) {
+        pico_scene::supported(has)) {
       out.pico_scene = true;
       if (!declared) out.xr_permissions.emplace_back(pico_scene::permission);
       for (const auto& extension : pico_scene::extensions)

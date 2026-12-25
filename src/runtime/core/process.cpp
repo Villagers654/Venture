@@ -256,7 +256,10 @@ std::vector<std::filesystem::path> extract_native_libraries() {
   if (config.no_native_code) return {};
   const auto started = std::chrono::steady_clock::now();
   mz_zip_archive zip{};
-  if (!mz_zip_reader_init_file(&zip, paths::utf8(paths::io_path(config.apk)).c_str(), 0)) throw std::runtime_error("cannot open APK ZIP");
+  // Both enumeration and extraction use ZIP ordinals.
+  if (!mz_zip_reader_init_file(&zip, paths::utf8(paths::io_path(config.apk)).c_str(),
+                               MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY))
+    throw std::runtime_error("cannot open APK ZIP");
   struct End { mz_zip_archive* zip; ~End() { mz_zip_reader_end(zip); } } end{&zip};
   std::vector<std::filesystem::path> files;
   const std::string prefix = "lib/" + config.abi + "/";

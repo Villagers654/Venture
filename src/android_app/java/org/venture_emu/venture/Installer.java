@@ -18,6 +18,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.StatFs;
 import android.provider.Settings;
 
 import com.android.apksig.ApkSigner;
@@ -282,21 +283,45 @@ final class Installer {
         return copyFiles(folder, files);
     }
 
-    static String copyFiles(File folder, String[] files) {
+    static String prepareFolder(File folder) {
         if (!folder.isDirectory() && !folder.mkdirs())
             return "Venture cannot write the game's expansion files to " + folder + " although Android gave it "
                     + "access. Restart Venture and press Play again; if this stays, send a debug report.";
+        return null;
+    }
+
+    static String checkSpace(File folder, ExpansionCopy plan) {
+        // Query this game's directory. A scoped storage grant need not cover
+        // its parent, and File.getUsableSpace also returns zero on errors.
+        try {
+            return plan.checkSpace(new StatFs(folder.getAbsolutePath()).getAvailableBytes());
+        } catch (IllegalArgumentException | SecurityException ignored) {
+            return null;  // Unknown free space. Let the copy report any error.
+        }
+    }
+
+    static String copyFiles(File folder, String[] files) {
+        String error = prepareFolder(folder);
+        if (error != null) return error;
+        ExpansionCopy plan = new ExpansionCopy(folder, files, 0);
+        if (plan.pending.isEmpty()) return null;
+        String shortage = checkSpace(folder, plan);
+        if (shortage != null) return shortage;
         byte[] buffer = new byte[1 << 20];
-        for (String path : files) {
-            File source = new File(path);
+        for (File source : plan.pending) {
             File target = new File(folder, source.getName());
-            if (!source.getName().equals("venture-settings.json") && target.isFile() && target.length() == source.length()
-                    && target.lastModified() >= source.lastModified()) continue;
             File partial = new File(folder, source.getName() + ".part");
             try (InputStream in = new FileInputStream(source); OutputStream out = new FileOutputStream(partial)) {
                 for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
             } catch (IOException e) {
                 partial.delete();
+                // Another download can consume space after the initial check.
+                if (e.getCause() instanceof android.system.ErrnoException
+                        && ((android.system.ErrnoException) e.getCause()).errno == android.system.OsConstants.ENOSPC) {
+                    shortage = checkSpace(folder, new ExpansionCopy(folder, files, 0));
+                    return shortage != null ? shortage : "The headset ran out of space while copying expansion files. "
+                            + "Free space and press Play again.";
+                }
                 return "Could not copy " + source.getName() + " to " + folder + ": " + e.getMessage();
             }
             // Files directly under Android/obb/<package> acquire the game
@@ -413,6 +438,10 @@ final class Installer {
         }
     }
 
+    static boolean permissionGranted(String packageName, String name) {
+        return Native.appContext.getPackageManager().checkPermission(name, packageName) == PackageManager.PERMISSION_GRANTED;
+    }
+
     /**
      * Of `names` (one per line), the permissions the installed `packageName`
      * declares and has not been granted, one per line: what the game asks when it
@@ -427,7 +456,7 @@ final class Installer {
             if (info.requestedPermissions != null) java.util.Collections.addAll(declared, info.requestedPermissions);
             for (String name : names.split("\n")) {
                 if (name.isEmpty() || !declared.contains(name)) continue;
-                if (packages.checkPermission(name, packageName) != PackageManager.PERMISSION_GRANTED)
+                if (!permissionGranted(packageName, name))
                     out.append(name).append('\n');
             }
         } catch (PackageManager.NameNotFoundException ignored) {

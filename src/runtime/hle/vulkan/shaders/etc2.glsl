@@ -185,42 +185,6 @@ ivec4[16] etc2_decode_block_P(uint high, uint low, bool isPunchthroughAlpha) {
     return ret;
 }
 
-void decode_subblock(inout ivec4 pOut[16], int r, int g, int b, ivec4 table, uint low, bool second,
-                     bool flipped, bool isPunchthroughAlpha, bool opaque) {
-    uint baseX = 0;
-    uint baseY = 0;
-    if (second) {
-        if (flipped) {
-            baseY = 2;
-        } else {
-            baseX = 2;
-        }
-    }
-    for (int i = 0; i < 8; i++) {
-        uint x, y;
-        if (flipped) {
-            x = baseX + (i >> 1);
-            y = baseY + (i & 1);
-        } else {
-            x = baseX + (i >> 2);
-            y = baseY + (i & 3);
-        }
-        uint k = y + (x * 4);
-        uint msb = ((low >> (k + 15)) & 2);
-        uint lsb = ((low >> k) & 1);
-        uint q = x + 4 * y;
-        if (isPunchthroughAlpha && (!opaque) && (msb != 0) && (lsb == 0)) {
-            // rgba all 0
-            pOut[q] = ivec4(0, 0, 0, 0);
-        } else {
-            uint offset = lsb | msb;
-            int delta = table[offset];
-            pOut[q] =
-                ivec4(_clamp(int(r) + delta), _clamp(int(g) + delta), _clamp(int(b) + delta), 255);
-        }
-    }
-}
-
 ivec4[16] allZeros() {
     ivec4[16] ret;
     for (int i = 0; i < 16; i++) {
@@ -272,10 +236,22 @@ ivec4[16] etc2_decode_rgb_block(uint high, uint low, bool isPunchthroughAlpha) {
         tableA = kRGBOpaqueModifierTable[tableIndexA];
         tableB = kRGBOpaqueModifierTable[tableIndexB];
     }
-    bool flipped = ((high & 1) != 0);
-    ivec4[16] ret;
-    decode_subblock(ret, r1, g1, b1, tableA, low, false, flipped, isPunchthroughAlpha, opaque);
-    decode_subblock(ret, r2, g2, b2, tableB, low, true, flipped, isPunchthroughAlpha, opaque);
+    // Venture writes in texel order so the compiler can keep the block in
+    // registers. Bit 3 selects the bottom half for a row split and bit 1
+    // selects the right half for a column split.
+    uint secondMask = (high & 1u) != 0u ? 8u : 2u;
+    ivec3 first = ivec3(r1, g1, b1), second = ivec3(r2, g2, b2);
+    ivec4 ret[16];
+    for (uint i = 0u; i < 16u; ++i) {
+        // ETC selectors are column-major.
+        uint k = (i >> 2u) + 4u * (i & 3u);
+        uint selector = ((low >> (k + 15u)) & 2u) | ((low >> k) & 1u);
+        bool useSecond = (i & secondMask) != 0u;
+        int delta = useSecond ? tableB[selector] : tableA[selector];
+        ivec3 base = useSecond ? second : first;
+        ret[i] = isPunchthroughAlpha && !opaque && selector == 2u
+            ? ivec4(0) : ivec4(_clamp(base + delta), 255);
+    }
     return ret;
 }
 

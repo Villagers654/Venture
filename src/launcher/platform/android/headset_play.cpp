@@ -14,6 +14,7 @@
 #include "runtime/core/device_identity.h"
 #include "common/android/game_adapter.h"
 #include "common/android/headset_games.h"
+#include "common/android/pico_scene.h"
 #include "common/download/manager.h"
 #include "common/json.h"
 #include "common/log.h"
@@ -45,7 +46,7 @@ namespace nh = venture::android::native_host;
 namespace {
 // Changes whenever Venture's adaptation of a game changes, so a new Venture
 // reinstalls the games it adapted with the older one.
-constexpr std::string_view kAdaptation = VENTURE_VERSION " android-xr-21";
+constexpr std::string_view kAdaptation = VENTURE_VERSION " android-xr-23";
 
 jmethodID method(JNIEnv* env, const char* name, const char* signature) {
   if (!jni::ready() || !jni::classes().installer) throw std::runtime_error("Venture's installer is unavailable.");
@@ -611,7 +612,9 @@ void play(const library::Install& install, const std::string& account, const fs:
   // The XR permissions Venture added that the game does not hold and has not
   // asked yet (native_host::xr_permissions_to_ask): the game asks them as it
   // starts (game/PlatformInit.java), with Android's own prompt, since it asks
-  // only Meta's. Once each: a denial stands.
+  // only Meta's. Once each: a denial stands. Keep this pending until the
+  // expansion copy and Android's launch handoff have both succeeded.
+  std::optional<std::string> pending_permissions;
   {
     const auto file = permissions_file(data, package);
     auto permissions = read_permissions(file);
@@ -624,7 +627,7 @@ void play(const library::Install& install, const std::string& account, const fs:
       paths::atomic_write(config, effective.dump());
       asked.insert(asked.end(), ask.begin(), ask.end());
       permissions["asked"] = asked;
-      paths::atomic_write(file, permissions.dump());
+      pending_permissions = permissions.dump();
     }
   }
   // Expansion and asset files go to Android/obb/<package>, where the game
@@ -633,9 +636,12 @@ void play(const library::Install& install, const std::string& account, const fs:
   // Venture may write that folder once the user allowed it to install apps,
   // which the install asks for; Android 10 asks for storage access here
   // (Installer.obbAccess).
-  std::vector<fs::path> files{install.directory / "plan.json", config};
+  std::vector<fs::path> files;
   for (const auto& f : plan.files)
     if (f.kind == "obb" || f.kind == "asset") files.push_back(install.directory / paths::from_utf8(f.name));
+  // Publish the catalog and launch settings only after their assets.
+  files.push_back(install.directory / "plan.json");
+  files.push_back(config);
   status("Copying the game's expansion files\xE2\x80\xA6");
   copy_to_obb(package, files);
   register_game();
@@ -654,6 +660,14 @@ void play(const library::Install& install, const std::string& account, const fs:
   test_display = !installer_test.empty();
 #endif
   check(call("launch", "(Ljava/lang/String;Z)Ljava/lang/String;", text(env, package), jboolean(test_display)));
+  log::info("headset", "Android accepted the launch request for {}", package);
+  if (pending_permissions) {
+    try {
+      paths::atomic_write(permissions_file(data, package), *pending_permissions);
+    } catch (const std::exception&) {
+      log::warn("headset", "Could not save the XR permission prompt state for {}", package);
+    }
+  }
   // Android launches another app, so no runtime-<package>.log is created.
   // Remember the handoff even if the game exits before its first log line.
   try {
@@ -661,6 +675,13 @@ void play(const library::Install& install, const std::string& account, const fs:
   } catch (const std::exception&) {
     log::warn("headset", "Could not save the last launch for debug reports.");
   }
+}
+
+static fs::path game_obb(std::string_view package) {
+  JNIEnv* env = jni::env();
+  jni::LocalFrame frame(env);
+  const auto path = call("obbPath", "(Ljava/lang/String;)Ljava/lang/String;", text(env, package));
+  return paths::from_utf8(path);
 }
 
 Check check(const std::vector<library::Install>& installs,
@@ -689,19 +710,29 @@ Check check(const std::vector<library::Install>& installs,
         game.installed_version = state.version;
         game.signed_by_venture = state.ours;
         game.adapted_current = state.current;
+        if (state.current && std::ranges::find(current.xr_permissions, pico_scene::permission) != current.xr_permissions.end()) {
+          JNIEnv* env = jni::env();
+          jni::LocalFrame frame(env);
+          const auto granted = env->CallStaticBooleanMethod(jni::classes().installer,
+              method(env, "permissionGranted", "(Ljava/lang/String;Ljava/lang/String;)Z"),
+              text(env, game.package), text(env, pico_scene::permission));
+          if (jni::take_exception(env).empty()) game.spatial_permission = granted;
+        }
       } catch (const std::exception& e) {
         game.apk_error += (game.apk_error.empty() ? "" : "; ") + std::string(e.what());
       }
       out.text += describe_game(game, current);
+      if (game.adapted_current && paths::safe_name(game.package)) {
+        const auto obb = game_obb(game.package);
+        if (obb.is_absolute()) out.text += describe_activity(obb);
+      }
     }
     if (installs.empty()) out.text += "\nNo games installed in Venture.\n";
     // The logs the Venture libraries in the game wrote (android_game/game_log.h,
     // and the Quest layer's quest_layer/records.h).
     if (!package.empty() && paths::safe_name(package)) {
-      JNIEnv* env = jni::env();
-      jni::LocalFrame frame(env);
-      const auto folder = paths::from_utf8(call("obbPath","(Ljava/lang/String;)Ljava/lang/String;",
-                                                text(env, std::string(package)))) / "venture";
+      const auto folder = game_obb(package) / "venture";
+      if (!folder.is_absolute()) return out;
       for (const char* file : {"vrapi.log", "platform.log", "questlayer.log", "vrapi.prev.log", "platform.prev.log",
                                "questlayer.prev.log"})
         if (std::error_code ec; fs::is_regular_file(folder / file, ec)) out.logs.push_back(folder / file);

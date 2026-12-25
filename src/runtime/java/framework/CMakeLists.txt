@@ -55,8 +55,10 @@ target_sources(venture_java_framework PRIVATE ../natives/media_bridge.cpp ../nat
 target_include_directories(venture_java_framework PUBLIC "${PROJECT_SOURCE_DIR}/src/runtime"
   PRIVATE "${VENTURE_JAVA_HOME}/include")
 if(WIN32)
-  target_include_directories(venture_java_framework PRIVATE "${VENTURE_JAVA_HOME}/include/win32")
-  target_sources(venture_java_framework PRIVATE ../../platform/win32/network.cpp ../../platform/win32/sqlite_library.cpp)
+  target_include_directories(venture_java_framework PRIVATE "${VENTURE_JAVA_HOME}/include/win32" "${sqlite_SOURCE_DIR}")
+  target_sources(venture_java_framework PRIVATE ../../platform/win32/network.cpp ../../platform/win32/sqlite_library.cpp
+    ../../platform/win32/sqlite_reads.cpp)
+  set_source_files_properties(../../platform/win32/sqlite_reads.cpp PROPERTIES COMPILE_OPTIONS "-fms-extensions")
   target_link_libraries(venture_java_framework PRIVATE iphlpapi ole32 uuid)
 else()
   target_include_directories(venture_java_framework PRIVATE "${VENTURE_JAVA_HOME}/include/linux")

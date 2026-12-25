@@ -178,6 +178,35 @@ class File {
   virtual bool epoll_supported() const { return false; }
   virtual std::int64_t available() { return 0; }
   virtual int entries(std::vector<Dirent>&) { return -err::enotdir; }
+  virtual std::int64_t getdents(void*, std::uint64_t) { return -err::enotdir; }
+};
+
+// Disk files and virtual directories can enumerate names. Keep a snapshot
+// only during a paged getdents scan. Duplicated descriptors share the same
+// snapshot and offset, just as they share the open file description.
+class DirectorySource : public File {
+ public:
+  int entries(std::vector<Dirent>& out) final;
+  std::int64_t seek(std::int64_t offset, int whence) final;
+  std::int64_t getdents(void* out, std::uint64_t size) final;
+
+ protected:
+  // opendir wants full Dirents. getdents uses the much smaller wire records
+  // and their end offsets so a whole batch can be copied at once.
+  struct Listing {
+    std::vector<Dirent>* full = nullptr;
+    std::vector<char> bytes;
+    std::vector<std::size_t> ends;
+    void add(std::uint64_t ino, std::uint8_t type, std::string_view name);
+  };
+  virtual int enumerate(Listing& out) = 0;
+  // Both external seeks and advancing a batch run under File::mutex.
+  // Backends without seekable directory handles use logical entry offsets.
+  virtual std::int64_t seek_locked(std::int64_t offset, int whence);
+
+ private:
+  std::int64_t directory_position_ = 0;
+  std::unique_ptr<Listing> listing_;
 };
 class FdTable {
  public:

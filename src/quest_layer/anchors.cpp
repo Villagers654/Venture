@@ -1,4 +1,5 @@
 #include "quest_layer/anchors.h"
+#include "quest_layer/records.h"
 #include "quest_layer/scene.h"
 
 #include "xr/math.h"
@@ -66,6 +67,7 @@ struct Request {
   Filter include;
   std::optional<Filter> exclude;
   bool query_scene = false, query_mesh = false;
+  bool scene_updated = false, retried = false;
   std::vector<scene::Entity> results;
   XrDuration timeout = XR_INFINITE_DURATION;
   std::chrono::steady_clock::time_point submitted{};
@@ -318,18 +320,18 @@ bool Filter::matches(const Session& store, const Anchor& anchor, bool any) const
 
 // The scene provider enumerates objects. Only group them into a room if
 // there is a single, unambiguous floor and ceiling and at least one wall.
-void group_room(Session& store, std::vector<scene::Entity>& items) {
+bool group_room(Session& store, std::vector<scene::Entity>& items) {
   scene::Entity room;
   bool floor = false, ceiling = false;
   for (const auto& entity : items) {
     const auto has = [&](auto label) { return std::ranges::find(entity.labels, label) != entity.labels.end(); };
     if (has(XR_SEMANTIC_LABEL_FLOOR_BD)) {
-      if (floor) return;
+      if (floor) return false;
       floor = true;
       room.floor = entity.uuid;
       room.pose = entity.pose;
     } else if (has(XR_SEMANTIC_LABEL_CEILING_BD)) {
-      if (ceiling) return;
+      if (ceiling) return false;
       ceiling = true;
       room.ceiling = entity.uuid;
     } else if (has(XR_SEMANTIC_LABEL_WALL_BD) || has(XR_SEMANTIC_LABEL_VIRTUAL_WALL_BD)) {
@@ -337,13 +339,14 @@ void group_room(Session& store, std::vector<scene::Entity>& items) {
     }
     room.children.push_back(entity.uuid);
   }
-  if (!floor || !ceiling || room.walls.empty()) return;
+  if (!floor || !ceiling || room.walls.empty()) return false;
   if (!same(store.floor_id, room.floor) || same(store.room_id, {})) {
     store.floor_id = room.floor;
     store.room_id = new_uuid();
   }
   room.uuid = store.room_id;
   items.push_back(std::move(room));
+  return true;
 }
 
 // A saved application anchor can be reopened. A scene space lives only
@@ -580,8 +583,14 @@ bool internal_event(XrInstance instance, const XrEventDataBuffer& event) {
   else
     return false;
   std::lock_guard lock(mutex);
-  for (const auto& [_, store] : sessions)
-    if (store.runtime.instance == instance && (store.provider.owns(provider) || store.mesh.owns(provider))) return true;
+  for (auto& [_, store] : sessions) {
+    if (store.runtime.instance != instance) continue;
+    if (store.mesh.owns(provider)) return true;
+    if (!store.provider.owns(provider)) continue;
+    if (event.type == XR_TYPE_EVENT_DATA_SENSE_DATA_UPDATED_BD && store.provider.querying() && !store.pending.empty())
+      store.pending.front().scene_updated = true;
+    return true;
+  }
   return false;
 }
 
@@ -608,9 +617,29 @@ XrResult poll(XrInstance instance, XrEventDataBuffer* out) {
       if (!result) continue;
       if (mesh) provider.pause(store.runtime);
       if (task.query_scene && *result == XR_SUCCESS) {
-        group_room(store, task.results);
+        // A provider can start running before the saved scene arrives.
+        // If an update overtook an empty snapshot, read it once more under
+        // the same request ID, permission checks and original time budget.
+        if (task.results.empty() && task.scene_updated && !task.retried) {
+          task.retried = true;
+          continue;
+        }
+        // Never put room coordinates, labels or UUIDs in a debug report.
+        if (group_room(store, task.results))
+          VENTURE_QUEST_RECORD_ONCE("scene: room layout available");
+        else if (task.results.empty())
+          VENTURE_QUEST_RECORD_ONCE("scene: no usable entities");
+        else
+          VENTURE_QUEST_RECORD_ONCE("scene: no complete room layout");
         task.query_scene = false;
         if (task.query_mesh) continue;
+      } else if (task.query_scene) {
+        // Async provider failures are returned as events, so the normal
+        // error recorder for OpenXR function results cannot see them.
+        if (*result == XR_ERROR_PERMISSION_INSUFFICIENT)
+          VENTURE_QUEST_RECORD_ONCE("scene: spatial data permission denied");
+        else
+          VENTURE_QUEST_RECORD_ONCE("scene: query failed " + records::result_name(*result));
       }
       complete(session, store, task, *result, std::move(task.results));
       store.pending.pop_front();

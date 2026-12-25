@@ -5,11 +5,14 @@
 // layer discovery and the engine's explicit loader initialization. The game
 // logs each step to logcat under VentureTestGame and finishes.
 #include <android/log.h>
+#include <android/looper.h>
 #include <android/native_activity.h>
 #include <dlfcn.h>
 #include <jni.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #define XR_USE_PLATFORM_ANDROID
 #include <openxr/openxr.h>
@@ -42,6 +45,28 @@ typedef int32_t (*VrapiInit)(const InitParms*);
 typedef const char* (*VrapiVersion)(void);
 
 void start_frames(ANativeActivity* activity, ANativeWindow* window);
+
+// The native app's lifecycle commands are delivered on its looper. Queue
+// one readable descriptor before VrApi startup and check it was not polled.
+static int event_seen(int fd, int events, void* data) {
+  (void)fd;
+  (void)events;
+  *(int*)data = 1;
+  return 0;
+}
+
+static int initialize_vrapi(VrapiInit init, const InitParms* parms) {
+  ALooper* looper = ALooper_forThread();
+  int seen = 0;
+  int fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+  int queued = looper && fd >= 0 &&
+               ALooper_addFd(looper, fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, event_seen, &seen) == 1;
+  int result = init(parms);
+  if (queued && !seen) ALooper_removeFd(looper, fd);
+  if (fd >= 0) close(fd);
+  say("vrapi: startup event %s", !queued ? "unavailable" : seen ? "consumed" : "preserved");
+  return result;
+}
 
 // Listing the game's own layers works even on an emulator with no runtime.
 static int has_quest_layer(PFN_xrEnumerateApiLayerProperties enumerate) {
@@ -98,7 +123,7 @@ static void run(ANativeActivity* activity) {
     if (init) {
       // VRAPI_STRUCTURE_TYPE_INIT_PARMS, VrApi 1.1, OpenGL ES 3.
       InitParms parms = {1, 1, 1, 1, 0, 0x10300, {activity->vm, env, activity->clazz}};
-      int result = init(&parms);
+      int result = initialize_vrapi(init, &parms);
       say("vrapi: vrapi_Initialize returned %d", result);
       if (result == 0) {
         activity->instance = vrapi;

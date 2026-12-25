@@ -36,7 +36,7 @@ namespace read_shader {
 constexpr std::uint32_t size = 64, view_count = 2;
 constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
 // Version of the probe in the cache file name: a changed probe runs again.
-constexpr int probe_version = 1;
+constexpr int probe_version = 2;
 
 struct Probe {
   VkPhysicalDevice physical{};
@@ -230,8 +230,12 @@ struct Probe {
     subpasses[1].colorAttachmentCount = 2;
     subpasses[1].pColorAttachments = copies.data();
     std::array<VkSubpassDependency, 2> dependencies{};
-    dependencies[0] = {0, 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+    // DONT_CARE still performs a store. Order both last-use stores after
+    // the transition to shader-read layouts, as well as the subpass reads.
+    dependencies[0] = {0, 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                        VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT};
     dependencies[1] = {1, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,

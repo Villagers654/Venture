@@ -145,6 +145,7 @@ target_link_libraries(venture-runtime PRIVATE venture_ovrplatform)
 # Android NDK HLE shares the integrated core and guest VFS.
 add_library(venture_android STATIC
   android/handles32.cpp
+  android/asset_inflater.cpp
   android/package_assets.cpp
   android/native_window.cpp
   android/native_activity.cpp
@@ -166,7 +167,8 @@ add_library(venture_android STATIC
   hle/ovravatar/driver.cpp
 )
 target_include_directories(venture_android PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(venture_android PUBLIC venture_common venture_runtime PRIVATE venture_hle venture_java zlibstatic)
+target_link_libraries(venture_android PUBLIC venture_common venture_runtime
+  PRIVATE venture_hle venture_java zlibstatic zlib-ng::zlibstatic)
 target_link_libraries(venture-runtime PRIVATE venture_runtime venture_hle)
 if(TARGET venture_native_a64_interpose)
   target_link_libraries(venture-runtime PRIVATE venture_native_a64_interpose)

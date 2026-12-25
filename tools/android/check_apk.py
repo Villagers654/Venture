@@ -36,6 +36,7 @@ REQUIRED = {
     "assets/game/lib/arm64-v8a/libovrplatformloader.so": None,
     "assets/game/lib/arm64-v8a/libvrapi.so": None,
     "assets/game/lib/arm64-v8a/libventure_gles.so": None,
+    "assets/game/lib/arm64-v8a/libhzos.meta.so": None,
     "assets/game/lib/arm64-v8a/libvrintegrationloader.so": None,
     "assets/game/platform_alias.so": None,
     "assets/game/meta/com.oculus.os.dex": None,

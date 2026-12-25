@@ -10,11 +10,12 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
 
 /**
  * AOSP android.database.sqlite.SQLiteDatabase over the host's system SQLite.
- * Like an AOSP database without write-ahead logging, it has one connection: a
- * thread holds it for each call and for the whole of a transaction. BEGIN,
+ * A transaction holds the primary connection until it ends. With write-ahead
+ * logging, other threads can read the last commit on a read-only connection. BEGIN,
  * COMMIT/END and ROLLBACK statements drive the same transaction stack as
  * beginTransaction()/endTransaction() (SQLiteSession.executeSpecial). The
  * LOCALIZED and UNICODE collations are not registered.
@@ -24,6 +25,7 @@ public final class SQLiteDatabase extends SQLiteClosable {
   public static final int OPEN_READONLY = 0x00000001;
   public static final int NO_LOCALIZED_COLLATORS = 0x00000010;
   public static final int CREATE_IF_NECESSARY = 0x10000000;
+  public static final int ENABLE_WRITE_AHEAD_LOGGING = 0x20000000;
   public static final String MEMORY_DB_PATH = ":memory:";
 
   public interface CursorFactory {
@@ -40,9 +42,17 @@ public final class SQLiteDatabase extends SQLiteClosable {
   private final int flags;
   private final CursorFactory factory;
   private final ReentrantLock connection = new ReentrantLock();
-  private long handle;
+  private volatile long handle;
   private Transaction transaction;
-  private boolean writeAheadLogging;
+  private volatile boolean writeAheadLogging;
+  // A reader never waits for the primary while holding this monitor,
+  // including when the extra connection cannot be opened.
+  private final Object readerLock = new Object();
+  private long reader;
+  // Published after a successful outer BEGIN and cleared before COMMIT or ROLLBACK.
+  private volatile boolean allowSnapshot;
+  // Once the primary has private schema or settings, keep using it until reopen.
+  private boolean primaryOnly;
 
   private SQLiteDatabase(String path, int flags, CursorFactory factory) {
     this.path = path;
@@ -56,9 +66,16 @@ public final class SQLiteDatabase extends SQLiteClosable {
     // READWRITE|CREATE, and CREATE_IF_NECESSARY takes precedence.
     int sqliteFlags = (flags & CREATE_IF_NECESSARY) != 0 ? SQLiteNative.OPEN_READWRITE | SQLiteNative.OPEN_CREATE
         : (flags & OPEN_READONLY) != 0 ? SQLiteNative.OPEN_READONLY : SQLiteNative.OPEN_READWRITE;
-    byte[] utf8 = path.getBytes(StandardCharsets.UTF_8);
-    db.handle = SQLiteNative.open(Arrays.copyOf(utf8, utf8.length + 1), sqliteFlags);
+    db.handle = db.openConnection(sqliteFlags);
+    if ((flags & ENABLE_WRITE_AHEAD_LOGGING) != 0) {
+      try { db.enableWriteAheadLogging(); }
+      catch (RuntimeException failure) { db.close(); throw failure; }
+    }
     return db;
+  }
+  private long openConnection(int sqliteFlags) {
+    byte[] utf8 = path.getBytes(StandardCharsets.UTF_8);
+    return SQLiteNative.open(Arrays.copyOf(utf8, utf8.length + 1), sqliteFlags);
   }
   public static SQLiteDatabase openOrCreateDatabase(File file, CursorFactory factory) {
     return openOrCreateDatabase(file.getPath(), factory);
@@ -132,16 +149,29 @@ public final class SQLiteDatabase extends SQLiteClosable {
   /** AOSP refuses write-ahead logging for read-only and in-memory databases. */
   public boolean enableWriteAheadLogging() {
     if (isReadOnly() || MEMORY_DB_PATH.equals(path)) return false;
-    if (!writeAheadLogging) {
-      try (Cursor c = rawQuery("PRAGMA journal_mode=WAL;", null)) { c.moveToFirst(); }
-      writeAheadLogging = true;
-    }
-    return true;
+    if (writeAheadLogging) return true;
+    connection.lock();
+    try {
+      if (!writeAheadLogging) setJournalMode("WAL");
+      return writeAheadLogging;
+    } finally { connection.unlock(); }
   }
   public void disableWriteAheadLogging() {
     if (!writeAheadLogging) return;
-    try (Cursor c = rawQuery("PRAGMA journal_mode=DELETE;", null)) { c.moveToFirst(); }
-    writeAheadLogging = false;
+    connection.lock();
+    try {
+      if (writeAheadLogging) setJournalMode("DELETE");
+    } finally { connection.unlock(); }
+  }
+  private void setJournalMode(String mode) {
+    retireReader();
+    var rows = new ArrayList<Object[]>();
+    SQLiteNative.query(open(), "PRAGMA journal_mode=" + mode, null, rows);
+    recordJournalMode(rows);
+  }
+  private void recordJournalMode(List<Object[]> rows) {
+    // SQLite can return the previous mode when it cannot switch.
+    writeAheadLogging = !isReadOnly() && !rows.isEmpty() && "wal".equalsIgnoreCase((String) rows.get(0)[0]);
   }
   public boolean isWriteAheadLoggingEnabled() { return writeAheadLogging; }
   /** PRAGMA database_list as (name, file) pairs, main first. */
@@ -153,15 +183,15 @@ public final class SQLiteDatabase extends SQLiteClosable {
     return out;
   }
   public boolean isReadOnly() { return (flags & OPEN_READONLY) != 0; }
-  public boolean isOpen() {
-    connection.lock();
-    try { return handle != 0; } finally { connection.unlock(); }
-  }
+  // SQLiteOpenHelper checks this before handing the same database to a reader.
+  public boolean isOpen() { return handle != 0; }
   @Override public void close() {
     connection.lock();
     try {
+      retireReader();
       if (handle != 0) SQLiteNative.close(handle);
       handle = 0;
+      writeAheadLogging = false;
     } finally { connection.unlock(); }
   }
 
@@ -322,6 +352,7 @@ public final class SQLiteDatabase extends SQLiteClosable {
       if (transaction != null) {
         if (!successful) transaction.childFailed = true;
       } else {
+        allowSnapshot = false;
         SQLiteNative.execute(open(), successful ? "COMMIT;" : "ROLLBACK;", null, SQLiteNative.RESULT_NONE);
       }
     } finally {
@@ -331,19 +362,94 @@ public final class SQLiteDatabase extends SQLiteClosable {
   public boolean inTransaction() { return connection.isHeldByCurrentThread() && transaction != null; }
   @Override public String toString() { return "SQLiteDatabase: " + path; }
 
-  Object[] describe(String sql) {
+  // CREATE TEMP ... and CREATE TABLE temp.name can shadow a main table.
+  // Be conservative around quoted names and comments, but don't disable
+  // snapshots for a column named "temp" or "changes" in an ordinary table.
+  private static final Pattern TEMP_SCHEMA = Pattern.compile(
+      "(?i)^CREATE\\s+TEMP(?:ORARY)?\\b|\\btemp\\b[`'\"\\]]?\\s*(?:\\.|/\\*|--)|^CREATE\\s*(?:/\\*|--)");
+  // Only calls to connection-local functions need their owner's state.
+  // Allow a closing identifier quote or a comment before the opening paren.
+  private static final Pattern LOCAL_READ = Pattern.compile(
+      "(?i)\\b(?:changes|total_changes|last_insert_rowid)\\b[`'\"\\]]?\\s*(?:\\(|/\\*|--)"
+      + "|\\b(?:temp(?:orary)?|sqlite_temp_master|sqlite_temp_schema|pragma_\\w+)\\b");
+  private static final Pattern JOURNAL_CHANGE = Pattern.compile("(?i)^PRAGMA\\s+(?:main\\.)?journal_mode\\s*[=(]");
+  private static final Pattern MAINTENANCE = Pattern.compile(
+      "(?i)^PRAGMA\\s+(?:main\\.)?(?:wal_checkpoint|auto_vacuum|incremental_vacuum)\\b");
+  // These PRAGMAs run on the primary and do not change the result of a plain SELECT.
+  private static final Pattern READ_NEUTRAL_PRAGMA = Pattern.compile(
+      "(?i)^PRAGMA\\s+(?:main\\.)?(?:journal_mode\\s*;?$|(?:user_version|schema_version|table_info|table_xinfo|"
+      + "index_info|index_list|index_xinfo|foreign_keys|foreign_key_list|integrity_check|database_list|"
+      + "page_size|max_page_count|page_count|synchronous|busy_timeout|cache_size|wal_autocheckpoint|"
+      + "journal_size_limit|quick_check|freelist_count|mmap_size)\\b)");
+  private void retireReader() {
+    allowSnapshot = false;
+    synchronized (readerLock) {
+      if (reader != 0) SQLiteNative.close(reader);
+      reader = 0;
+    }
+  }
+  private static boolean starts(String sql, String word) {
+    return sql.regionMatches(true, 0, word, 0, word.length());
+  }
+  // A temporary table can shadow a main table even in an unqualified SELECT.
+  // Keep unfamiliar connection settings and attached schemas on their owner.
+  private void beforePrimary(String sql) {
+    if (primaryOnly || starts(sql, "SELECT") || starts(sql, "INSERT") || starts(sql, "UPDATE")
+        || starts(sql, "DELETE") || starts(sql, "REPLACE") || starts(sql, "WITH")
+        || starts(sql, "SAVEPOINT") || starts(sql, "RELEASE") || starts(sql, "ROLLBACK")
+        || READ_NEUTRAL_PRAGMA.matcher(sql).find()) return;
+    boolean schema = starts(sql, "CREATE") || starts(sql, "ALTER") || starts(sql, "DROP");
+    if (schema) {
+      primaryOnly = starts(sql, "CREATE") && TEMP_SCHEMA.matcher(sql).find();
+    } else {
+      primaryOnly = !starts(sql, "VACUUM") && !JOURNAL_CHANGE.matcher(sql).find() && !MAINTENANCE.matcher(sql).find();
+    }
+    // After DDL or file maintenance, reopen against the updated database on
+    // the next transaction. Neither VACUUM nor a checkpoint adds private state.
+    retireReader();
+  }
+  // Both statement construction and execution need the same routing rule.
+  private interface Read<T> { T run(long db); }
+  private <T> T read(String sql, Read<T> operation) {
+    if (allowSnapshot && !connection.isHeldByCurrentThread() && starts(sql, "SELECT")
+        && !LOCAL_READ.matcher(sql).find()) {
+      synchronized (readerLock) {
+        if (allowSnapshot) {
+          if (reader == 0) {
+            try { reader = openConnection(SQLiteNative.OPEN_READONLY); }
+            catch (SQLiteException unavailable) { allowSnapshot = false; }
+          }
+          // A query can already have appended rows when it fails. Never replay it.
+          if (reader != 0) return operation.run(reader);
+        }
+      }
+    }
     connection.lock();
-    try { return SQLiteNative.prepare(open(), sql); } finally { connection.unlock(); }
+    try {
+      beforePrimary(sql);
+      return operation.run(open());
+    } finally { connection.unlock(); }
+  }
+  Object[] describe(String sql) {
+    return read(sql, db -> SQLiteNative.prepare(db, sql));
   }
   long execute(String sql, Object[] args, int result) {
     if (executeSpecial(sql)) return 0;
     connection.lock();
-    try { return SQLiteNative.execute(open(), sql, args, result); } finally { connection.unlock(); }
+    try {
+      beforePrimary(sql);
+      // execSQL rejects the result row even if SQLite already switched modes.
+      if (starts(sql, "PRAGMA") && JOURNAL_CHANGE.matcher(sql).find()) writeAheadLogging = false;
+      return SQLiteNative.execute(open(), sql, args, result);
+    } finally { connection.unlock(); }
   }
   void query(String sql, Object[] args, List<Object[]> rows) {
     if (executeSpecial(sql)) return;
-    connection.lock();
-    try { SQLiteNative.query(open(), sql, args, rows); } finally { connection.unlock(); }
+    read(sql, db -> {
+      SQLiteNative.query(db, sql, args, rows);
+      if (starts(sql, "PRAGMA") && JOURNAL_CHANGE.matcher(sql).find()) recordJournalMode(rows);
+      return null;
+    });
   }
 
   static boolean isTransactionStatement(String sql) { return transactionVerb(sql) != null; }
@@ -372,7 +478,10 @@ public final class SQLiteDatabase extends SQLiteClosable {
   private void begin(String sql) {
     connection.lock();  // held until the matching endTransaction()
     try {
-      if (transaction == null) SQLiteNative.execute(open(), sql, null, SQLiteNative.RESULT_NONE);
+      if (transaction == null) {
+        SQLiteNative.execute(open(), sql, null, SQLiteNative.RESULT_NONE);
+        allowSnapshot = writeAheadLogging && !primaryOnly;
+      }
       transaction = new Transaction(transaction);
     } catch (RuntimeException e) {
       connection.unlock();

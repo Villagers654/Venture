@@ -25,6 +25,7 @@ add_executable(venture_tests
   log_test.cpp
   dlc_test.cpp
   import_test.cpp
+  import_plan_test.cpp
   native_host_test.cpp
   mods_test.cpp
   accounts_test.cpp
@@ -52,8 +53,10 @@ add_executable(venture_tests
   runtime/hle_marshal_test.cpp
   runtime/process_paths_test.cpp
   runtime/invalidation_gate_test.cpp
+  runtime/mapped_readback_test.cpp
   runtime/engine_choice_test.cpp
   ${PROJECT_SOURCE_DIR}/src/runtime/cpu/engine_choice.cpp
+  runtime/decoder_index_test.cpp
   runtime/guest_entry_test.cpp
   ${PROJECT_SOURCE_DIR}/src/runtime/cpu/guest_entry.cpp
   ${PROJECT_SOURCE_DIR}/src/runtime/cpu/stubs.cpp
@@ -749,6 +752,7 @@ if(TARGET venture_android)
     target_sources(venture_tests PRIVATE
       runtime/android_test_support.cpp
       runtime/android_assets_test.cpp
+      runtime/package_index_test.cpp
       runtime/android_runtime_test.cpp)
     target_compile_definitions(venture_tests PRIVATE
       VENTURE_ANDROID_FIXTURES="${VENTURE_ANDROID_FIXTURES}"
@@ -1018,7 +1022,9 @@ if(TARGET venture_java_framework)
   # Existing data-safety quit guard; developer menu suites remain removed.
   add_test(NAME menu_quit_barriers COMMAND venture_menu_quit_tests)
   set_tests_properties(menu_quit_barriers PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
-  add_executable(venture_framework_sqlite_tests test_main.cpp runtime/framework_sqlite_test.cpp)
+  add_executable(venture_framework_sqlite_tests test_main.cpp runtime/framework_sqlite_test.cpp
+    runtime/sqlite_read_vfs_test.cpp)
+  target_include_directories(venture_framework_sqlite_tests PRIVATE "${sqlite_SOURCE_DIR}")
   target_link_libraries(venture_framework_sqlite_tests PRIVATE venture_java_framework venture_hle doctest::doctest)
   target_compile_definitions(venture_framework_sqlite_tests PRIVATE VENTURE_TEST_JAVA_HOME="${VENTURE_JAVA_HOME}"
     VENTURE_TEST_FRAMEWORK_JAR="${VENTURE_FRAMEWORK_JAR}" VENTURE_TEST_JAVA_CLASSES="${CMAKE_CURRENT_BINARY_DIR}/java/classes")
@@ -1234,7 +1240,10 @@ endif()
 if(TARGET venture_quest_layer AND TARGET venture_mock_openxr_runtime)
   # The Quest compatibility layer through the Khronos loader against the mock
   # runtime wearing each headset profile (mock_openxr_runtime/headsets.h).
-  add_executable(venture_quest_layer_tests test_main.cpp runtime/quest_layer_test.cpp runtime/quest_scene_test.cpp)
+  add_executable(venture_quest_layer_tests test_main.cpp runtime/quest_layer_test.cpp runtime/pico_runtime.cpp
+    runtime/quest_scene_test.cpp
+    runtime/quest_compositor_test.cpp
+    runtime/quest_hand_test.cpp)
   target_include_directories(venture_quest_layer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/mock_openxr_runtime)
   target_link_libraries(venture_quest_layer_tests PRIVATE venture_quest_layer_core venture_common OpenXR::openxr_loader
     Vulkan::Headers doctest::doctest ${CMAKE_DL_LIBS})

@@ -24,8 +24,8 @@
 
 namespace venture::gfx::multiview_resolve {
 namespace {
-// Version of the self-test in the cache file name: a changed test runs again.
-constexpr int probe_version = 1;
+// Version 1 could cache a result from a device without multiview enabled.
+constexpr int probe_version = 2;
 
 struct View {
   VkImage image{};
@@ -720,9 +720,18 @@ template <class F> F next(PFN_vkGetDeviceProcAddr raw, VkDevice device, const ch
 }
 }  // namespace
 
+bool enabled(const VkDeviceCreateInfo& info) {
+  for (auto* p = static_cast<const VkBaseInStructure*>(info.pNext); p; p = p->pNext) {
+    if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES)
+      return reinterpret_cast<const VkPhysicalDeviceMultiviewFeatures*>(p)->multiview != VK_FALSE;
+    if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+      return reinterpret_cast<const VkPhysicalDeviceVulkan11Features*>(p)->multiview != VK_FALSE;
+  }
+  return false;
+}
+
 void register_device(VkDevice device, VkPhysicalDevice physical, PFN_vkGetInstanceProcAddr gipa,
-                     VkInstance instance, PFN_vkGetDeviceProcAddr raw,
-                     std::span<const VkDeviceQueueCreateInfo> queues) {
+                     VkInstance instance, PFN_vkGetDeviceProcAddr raw, const VkDeviceCreateInfo& info) {
   if (!device || !gipa || !raw) {
     log::warn("gfx", "Multiview resolve: no device or loader to check (device={} gipa={} raw={})",
               device != VK_NULL_HANDLE, gipa != nullptr, raw != nullptr);
@@ -733,6 +742,7 @@ void register_device(VkDevice device, VkPhysicalDevice physical, PFN_vkGetInstan
     fallback_gipa = gipa;
     fallback_instance = instance;
   }
+  if (!enabled(info)) return;
   try {
     VkPhysicalDeviceProperties p{};
     reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(instance, "vkGetPhysicalDeviceProperties"))(physical, &p);
@@ -747,7 +757,8 @@ void register_device(VkDevice device, VkPhysicalDevice physical, PFN_vkGetInstan
     double milliseconds = 0;
     if (!known) {
       const auto start = std::chrono::steady_clock::now();
-      outcome = run_probe(device, physical, gipa, instance, raw, queues);
+      outcome = run_probe(device, physical, gipa, instance, raw,
+                          std::span(info.pQueueCreateInfos, info.queueCreateInfoCount));
       milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       keep(file, outcome);
     }

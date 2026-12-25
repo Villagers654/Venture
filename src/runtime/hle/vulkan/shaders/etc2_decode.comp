@@ -5,11 +5,16 @@
 // Each invocation decodes one 4x4 block. The UNORM and sRGB variants
 // share stored bytes. Sampling the host image handles the color space.
 layout(local_size_x=8, local_size_y=8) in;
+#ifdef TEXTURE_ADDRESS
+#include "texture_address.glsl"
+#else
 layout(set=0, binding=0, std430) readonly buffer Source { uint words[]; } src;
 layout(set=0, binding=1, std430) writeonly buffer Destination { uint words[]; } dst;
+// Shared prefix of DecodePush in texture.cpp.
 layout(push_constant) uniform Params {
-    uint format, blockWidth, blockHeight, width, height, rowBlocks, sourceWord, outputMode;
+    uint width, height, format, rowBlocks, sourceWord;
 } p;
+#endif
 
 void main() {
     uvec2 block = gl_GlobalInvocationID.xy;
@@ -19,7 +24,10 @@ void main() {
     bool rg = p.format >= VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
     bool rgba = !eac && p.format >= VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
     uint words = rgba || rg ? 4u : 2u;
-    uint base = p.sourceWord + words * (block.y * p.rowBlocks + block.x);
+    uint base = words * (block.y * p.rowBlocks + block.x);
+#ifndef TEXTURE_ADDRESS
+    base += p.sourceWord;
+#endif
     uvec2 first = uvec2(flip32(src.words[base]), flip32(src.words[base+1u]));
     uvec2 second = uvec2(0);
     if (words == 4u) second = uvec2(flip32(src.words[base+2u]), flip32(src.words[base+3u]));

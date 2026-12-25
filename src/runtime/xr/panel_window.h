@@ -13,6 +13,7 @@
 // thread waits for events, and the window thread owns SDL.
 #pragma once
 #include "xr/api.h"
+#include "xr/panel_frames.h"
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -38,9 +39,8 @@ bool close_requested();
 void request_close();
 
 // ---- Shared with the headset view (panel_xr.cpp) ---------------------------------
-// The newest panel picture (RGBA, premultiplied, row 0 at the top) if it is newer
-// than `seen`: copies it into `out` and returns its generation; 0 when there is none.
-std::uint64_t copy_frame(std::uint64_t seen, std::vector<std::uint8_t> &out, int &width, int &height);
+// An immutable snapshot, or null when the consumer has already seen it.
+std::shared_ptr<const PanelFrame> latest_frame(std::uint64_t seen);
 // The panel's size in pixels (0 x 0 before its first frame).
 std::array<int, 2> frame_size();
 // Queues input events (the records above) as the desktop window does.

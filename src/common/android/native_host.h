@@ -35,6 +35,7 @@ struct ApkProfile {
   // another name (an SDK's renamed copy), found by what they export.
   std::map<std::string, std::vector<std::string>> platform_copies;
   bool horizon_platform = false;
+  bool needs_horizon_audio = false;  // ARM64 Meta Spatial SDK requires Horizon OS spatial audio at load time
 };
 ApkProfile profile(const Manifest& manifest, std::span<const std::string> entry_names);
 ApkProfile profile(const fs::path& apk);
@@ -163,6 +164,7 @@ struct Plan {
   // The platform loader is Venture's: the manifest declares its start-up
   // provider, lets the game see and call the Venture app, and use the network.
   bool platform_broker = false;
+  bool horizon_audio_fallback = false;  // supply the missing library and report spatial audio unavailable
   // System libraries the manifest declares (<uses-native-library>, not
   // required) so the game's loader may open the device's OpenXR runtime.
   std::vector<std::string> native_libraries;
@@ -203,6 +205,7 @@ inline constexpr std::string_view kSettingsProvider = "org.venture_emu.game.Plat
 inline constexpr std::string_view kPlatformOpenXrProvider = "org.venture_emu.game.PlatformInit$WithOpenXr";
 inline constexpr std::string_view kOpenXrProvider = "org.venture_emu.game.PlatformInit$OpenXrOnly";
 inline constexpr std::string_view kPlatformLoader = "libovrplatformloader.so";
+inline constexpr std::string_view kHorizonAudio = "libhzos.meta.so";
 // The Khronos Android loader's runtime brokers and permissions (OpenXR
 // loader specification, Android): a game whose loader Venture supplies
 // declares them.

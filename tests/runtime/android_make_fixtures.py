@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import random
 import struct
+import warnings
 import zipfile
 import zlib
 
@@ -51,6 +52,30 @@ def zip64(path):
         assert z.read(name.decode()) == data
 
 
+def deflate_boundary(path, ending="valid"):
+    # A stored DEFLATE block uses a 5-byte header. The final empty block
+    # therefore starts at the next 64 KiB input refill in the asset reader.
+    name = b"assets/boundary.bin"
+    data = bytes(i % 251 for i in range(65536 - 5))
+    crc = zlib.crc32(data)
+    header = struct.pack("<BHH", 0, len(data), len(data) ^ 0xffff)
+    last = struct.pack("<BHH", 1, 0, 0xffff)
+    endings = {"valid": last, "truncated": last[:-1], "trailing": last + b"x",
+               "overflow": struct.pack("<BHH", 1, 1, 0xfffe) + b"x"}
+    payload = header + (data[:777] if ending == "short" else data + endings[ending])
+    fields = (8, 0, 0, crc, len(payload), len(data), len(name), 0)
+    with path.open("wb") as f:
+        f.write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, *fields))
+        f.write(name + payload)
+        offset = f.tell()
+        f.write(struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, *fields, 0, 0, 0, 0, 0))
+        f.write(name)
+        f.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, f.tell() - offset, offset, 0))
+    if ending == "valid":
+        with zipfile.ZipFile(path) as z:
+            assert z.read(name.decode()) == data
+
+
 def oracle(path):
     with zipfile.ZipFile(path) as z:
         entries = [i for i in z.infolist() if not i.is_dir()]
@@ -90,6 +115,67 @@ def unflagged_utf8(path):
             "samples": [{"name": name, "offset": 0, "hex": data.hex()}]}
 
 
+def indexed_assets(out):
+    with zipfile.ZipFile(out / "indexed.apk", "w") as z:
+        z.writestr("assets/names/", b"")
+        # ZIP64 adds an extra field only to the local header for a small file.
+        with z.open("assets/names/File", "w", force_zip64=True) as f:
+            f.write(b"first")
+        z.writestr("assets/names/file", b"lower", compress_type=zipfile.ZIP_DEFLATED)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Duplicate name", category=UserWarning)
+            z.writestr("assets/names/File", b"second")
+        z.writestr("assets/names/File/child", b"nested")
+        z.writestr("assets/names/empty/", b"")
+        for i in range(256):
+            z.writestr(f"assets/batch/{i}", str(i).encode())
+
+    # A single damaged local header leaves the central directory readable.
+    data = bytearray((out / "indexed.apk").read_bytes())
+    with zipfile.ZipFile(out / "indexed.apk") as z:
+        data[z.getinfo("assets/names/file").header_offset] = 0
+    (out / "bad-local.apk").write_bytes(data)
+
+    # A late expansion large enough to grow the name index. Only explicit
+    # mounts should see this file, including its shadowed APK name.
+    with zipfile.ZipFile(out / "catalog.obb", "w") as z:
+        z.writestr("assets/names/File", b"expansion")
+        z.writestr("assets/scenes/empty/", b"")
+        for i in reversed(range(400)):
+            z.writestr(f"assets/scenes/{i:03}/image.bin", str(i).encode())
+
+    # Exercise both sides of the importer's short forward-skip limit.
+    with zipfile.ZipFile(out / "zip-gaps.apk", "w") as z:
+        for n in (15, 255, 256, 257, 410):
+            entry = zipfile.ZipInfo("x" * (n - 8))
+            entry.extra = struct.pack("<HHI", 0xCAFE, 4, n)
+            z.writestr(entry, bytes([n % 251]) * (n + 2),
+                       compress_type=zipfile.ZIP_DEFLATED if n % 2 else zipfile.ZIP_STORED)
+
+    # Keep these expansions isolated from the other automatic mount tests.
+    sibling = out / "expansions"
+    sibling.mkdir(exist_ok=True)
+    with zipfile.ZipFile(sibling / "base.apk", "w") as z:
+        z.writestr("assets/levels/base", b"apk")
+    with zipfile.ZipFile(sibling / "main.1.test.obb", "w") as z:
+        z.writestr("assets/levels/same", b"main")
+        z.writestr("assets/levels/both/child", b"child")
+    broken = sibling / "patch.2.test.obb"
+    with zipfile.ZipFile(broken, "w") as z:
+        z.writestr("assets/levels/rejected", b"not mounted")
+        z.writestr("assets/levels/ghost/", b"")
+        z.writestr("assets/levels/last", b"bad")
+    data = bytearray(broken.read_bytes())
+    # Reject only the last central record, after a file and directory.
+    data[data.rindex(b"PK\x01\x02")] = 0
+    broken.write_bytes(data)
+    with zipfile.ZipFile(sibling / "patch.3.test.obb", "w") as z:
+        z.writestr("assets/levels/same", b"patch")
+        z.writestr("assets/levels/both", b"file")
+        z.writestr("assets/levels/both/", b"")
+        z.writestr("assets/levels/empty/", b"")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
@@ -109,6 +195,9 @@ def main():
             ("res/raw/test.txt", b"resource", 0),
         ]:
             z.writestr(name, data, compress_type=method)
+    with zipfile.ZipFile(out / "asset-paths.apk", "w") as z:
+        for length in (246, 247, 248, 249, 250, 2046):
+            z.writestr("assets/" + "s" * length + "/x", bytes([length % 256]))
     with zipfile.ZipFile(out / "main.test.obb", "w") as z:
         z.writestr("assets/obb.txt", b"expansion")
         z.writestr("assets/plain.bin", b"must not override APK")
@@ -116,6 +205,10 @@ def main():
         z.writestr("assets/bin/Data/Managed/Metadata/global-metadata.dat", b"synthetic metadata" * 8192)
         z.writestr("assets/bin/Data/Managed/Resources/test.dll-resources.dat", b"synthetic resources")
     zip64(out / "zip64.apk")
+    deflate_boundary(out / "deflate-boundary.apk")
+    for ending in ("short", "truncated", "trailing", "overflow"):
+        deflate_boundary(out / f"deflate-{ending}.apk", ending)
+    indexed_assets(out)
     broken = bytearray((out / "test.apk").read_bytes())
     with zipfile.ZipFile(out / "test.apk") as z:
         i = z.getinfo("assets/deflated.bin")

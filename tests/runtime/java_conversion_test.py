@@ -80,6 +80,16 @@ class ConversionTest(unittest.TestCase):
             subprocess.run([java_tool("java"), "-Xverify:all", "-cp", "output.jar", "Large"],
                            cwd=root, check=True)
 
+    def test_archive_output_format_order_and_failed_publication(self):
+        with tempfile.TemporaryDirectory(prefix="jar-output-", dir=ROOT / "build") as temp:
+            src = ROOT / "tools/dex/rewriter"
+            sources = [src / name for name in ("ApkCache.java", "DexSurface.java", "ConvertOutput.java")]
+            sources.append(ROOT / "tests/java/ConvertOutputTest.java")
+            subprocess.run([java_tool("javac"), "--release", "21", "-encoding", "UTF-8", "-d", java_path(temp),
+                            *map(java_path, sources)], check=True, env=java_environment())
+            subprocess.run([java_tool("java"), "-cp", java_path(temp), "com.venture.dex.ConvertOutputTest",
+                            java_path(Path(temp) / "output")], check=True, env=java_environment())
+
     def test_multidex_keeps_cross_dex_linkage_and_native_declarations(self):
         with tempfile.TemporaryDirectory(prefix="java-multidex-", dir=ROOT / "build") as temp:
             root = Path(temp)
@@ -111,7 +121,12 @@ class ConversionTest(unittest.TestCase):
                              (dexsha, len(classes), len(natives)))
             self.assertEqual(report["jar_classes"], 2)
             self.assertEqual(report["jar_natives"], 1)
-            self.assertEqual((Path(report["translation_report"]).parent / "conversion.log").read_text().count("phases parse="), 2)
+            raw = Path(report["translation_report"]).parent
+            self.assertEqual((raw / "conversion.log").read_text().count("phases parse="), 2)
+            self.assertEqual(sorted(p.name for p in raw.glob("*.errors.tsv")), ["classes.dex.errors.tsv", "classes2.dex.errors.tsv"])
+            self.assertEqual(list(raw.glob("*.jar")), [raw / "app.jar"])
+            with zipfile.ZipFile(raw / "app.jar") as archive:
+                self.assertEqual(archive.namelist(), ["First.class", "Second.class"])
             subprocess.run([java_tool("java"), "-Xverify:all", "-cp", java_path(dest / "app.jar"), "First"], check=True)
 
     def test_conversion_verification_rewrites_behavior_and_cache(self):

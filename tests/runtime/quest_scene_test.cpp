@@ -1,317 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Exercise the scene path without a headset, a game, or a room recording.
 // The fake BD provider takes two polls for each future and keeps capture
 // separate from queries of its existing scene.
-#include "quest_layer/anchors.h"
-#include "quest_layer/layer.h"
-
+#include "pico_runtime.h"
+#include <cstring>
+#include <string_view>
 #include <doctest/doctest.h>
 
-#include <algorithm>
-#include <array>
-#include <cstdint>
-#include <cstring>
-#include <set>
-#include <string_view>
-
 namespace {
+using namespace pico_test;
 using namespace venture::quest_layer;
-
-const auto instance = reinterpret_cast<XrInstance>(std::uintptr_t{11});
-const auto session = reinterpret_cast<XrSession>(std::uintptr_t{22});
-const auto provider = reinterpret_cast<XrSenseDataProviderBD>(std::uintptr_t{33});
-const auto snapshot = reinterpret_cast<XrSenseDataSnapshotBD>(std::uintptr_t{44});
-const auto starting = reinterpret_cast<XrFutureEXT>(std::uintptr_t{1});
-const auto querying = reinterpret_cast<XrFutureEXT>(std::uintptr_t{2});
-const auto capturing = reinterpret_cast<XrFutureEXT>(std::uintptr_t{3});
-
-struct Host {
-  XrResult allowed = XR_SUCCESS, query_result = XR_SUCCESS;
-  XrSenseDataProviderStateBD state = XR_SENSE_DATA_PROVIDER_STATE_INITIALIZED_BD;
-  unsigned starts{}, queries{}, captures{}, cancels{}, releases{}, stops{}, destroys{}, polls{};
-  std::uintptr_t space = 100;
-  bool missing_ceiling = false;
-  bool mesh = false, invalid_index = false, stop_fails = false;
-} host;
-
-XrResult XRAPI_CALL create_space(XrSession s, const XrReferenceSpaceCreateInfo* info, XrSpace* space) {
-  CHECK(s == session);
-  CHECK(info->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL);
-  *space = reinterpret_cast<XrSpace>(++host.space);
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL destroy_space(XrSpace) { return XR_SUCCESS; }
-
-XrResult XRAPI_CALL create(XrSession s, const XrSenseDataProviderCreateInfoBD* info, XrSenseDataProviderBD* out) {
-  CHECK(s == session);
-  host.mesh = info->providerType == XR_SENSE_DATA_PROVIDER_TYPE_MESH_BD;
-  if (host.mesh) {
-    REQUIRE(info->next != nullptr);
-    CHECK(static_cast<const XrSenseDataProviderCreateInfoSpatialMeshBD*>(info->next)->type ==
-          XR_TYPE_SENSE_DATA_PROVIDER_CREATE_INFO_SPATIAL_MESH_BD);
-  } else {
-    CHECK(info->providerType == XR_SENSE_DATA_PROVIDER_TYPE_SCENE_BD);
-    CHECK(info->next == nullptr);
-  }
-  *out = provider;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL state(XrSenseDataProviderBD p, XrSenseDataProviderStateBD* out) {
-  CHECK(p == provider);
-  *out = host.state;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL start(XrSenseDataProviderBD p, const XrSenseDataProviderStartInfoBD*, XrFutureEXT* future) {
-  CHECK(p == provider);
-  ++host.starts;
-  *future = starting;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL started(XrSession s, XrFutureEXT future, XrFutureCompletionEXT* done) {
-  CHECK(s == session);
-  CHECK(future == starting);
-  done->futureResult = host.allowed;
-  if (host.allowed == XR_SUCCESS) host.state = XR_SENSE_DATA_PROVIDER_STATE_RUNNING_BD;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL query(XrSenseDataProviderBD p, const XrSenseDataQueryInfoBD*, XrFutureEXT* future) {
-  CHECK(p == provider);
-  CHECK(host.state == XR_SENSE_DATA_PROVIDER_STATE_RUNNING_BD);
-  ++host.queries;
-  *future = querying;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL queried(XrSenseDataProviderBD p, XrFutureEXT future, XrSenseDataQueryCompletionBD* done) {
-  CHECK(p == provider);
-  CHECK(future == querying);
-  done->futureResult = host.query_result;
-  if (host.query_result == XR_SUCCESS) done->snapshot = snapshot;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL capture(XrSenseDataProviderBD p, const XrSceneCaptureInfoBD*, XrFutureEXT* future) {
-  CHECK(p == provider);
-  CHECK(host.state == XR_SENSE_DATA_PROVIDER_STATE_RUNNING_BD);
-  ++host.captures;
-  *future = capturing;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL captured(XrSenseDataProviderBD p, XrFutureEXT future, XrFutureCompletionEXT* done) {
-  CHECK(p == provider);
-  CHECK(future == capturing);
-  done->futureResult = XR_ERROR_SCENE_CAPTURE_FAILURE_BD;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL poll(XrInstance owner, const XrFuturePollInfoEXT*, XrFuturePollResultEXT* out) {
-  CHECK(owner == instance);
-  out->state = ++host.polls % 2 ? XR_FUTURE_STATE_PENDING_EXT : XR_FUTURE_STATE_READY_EXT;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL cancel(XrInstance owner, const XrFutureCancelInfoEXT*) {
-  CHECK(owner == instance);
-  ++host.cancels;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL stop(XrSenseDataProviderBD) {
-  ++host.stops;
-  if (host.stop_fails) return XR_ERROR_RUNTIME_FAILURE;
-  host.state = XR_SENSE_DATA_PROVIDER_STATE_STOPPED_BD;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL destroy(XrSenseDataProviderBD) {
-  ++host.destroys;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL release(XrSenseDataSnapshotBD data) {
-  CHECK(data == snapshot);
-  ++host.releases;
-  return XR_SUCCESS;
-}
-
-// Exercise the actual layer negotiation as well as the provider below. A
-// headset will reject instance creation if even one Quest-only name leaks
-// through. The game may already have enabled a dependency such as EXT_future.
-constexpr std::array native_names{"XR_EXT_future", "XR_BD_spatial_sensing", "XR_BD_spatial_scene",
-                                  "XR_BD_spatial_mesh", "XR_FB_passthrough"};
-
-XrResult XRAPI_CALL list_extensions(const char*, std::uint32_t capacity, std::uint32_t* count,
-                                   XrExtensionProperties* out) {
-  *count = static_cast<std::uint32_t>(native_names.size());
-  if (!capacity) return XR_SUCCESS;
-  if (capacity < *count) return XR_ERROR_SIZE_INSUFFICIENT;
-  for (std::uint32_t i = 0; i < *count; ++i) {
-    std::memcpy(out[i].extensionName, native_names[i], std::strlen(native_names[i]) + 1);
-    out[i].extensionVersion = 1;
-  }
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL create_instance(const XrInstanceCreateInfo* info, const XrApiLayerCreateInfo*, XrInstance* out) {
-  const std::set<std::string_view> native(native_names.begin(), native_names.end());
-  std::set<std::string_view> requested;
-  for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
-    const auto* name = info->enabledExtensionNames[i];
-    if (!native.contains(name)) return XR_ERROR_EXTENSION_NOT_PRESENT;
-    CHECK(requested.insert(name).second);
-  }
-  CHECK(requested == native);
-  *out = instance;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL create_session(XrInstance, const XrSessionCreateInfo*, XrSession* out) {
-  *out = session;
-  return XR_SUCCESS;
-}
-XrResult XRAPI_CALL no_events(XrInstance, XrEventDataBuffer*) { return XR_EVENT_UNAVAILABLE; }
-XrResult XRAPI_CALL destroy_session(XrSession) { return XR_SUCCESS; }
-XrResult XRAPI_CALL destroy_instance(XrInstance) { return XR_SUCCESS; }
-XrResult XRAPI_CALL no_wait(XrSession, const XrFrameWaitInfo*, XrFrameState*) { return XR_ERROR_SESSION_NOT_RUNNING; }
-XrResult XRAPI_CALL no_end(XrSession, const XrFrameEndInfo*) { return XR_ERROR_SESSION_NOT_RUNNING; }
-XrResult XRAPI_CALL no_locate(XrSpace, XrSpace, XrTime, XrSpaceLocation*) { return XR_ERROR_HANDLE_INVALID; }
-XrResult XRAPI_CALL no_spaces(XrSession, std::uint32_t, std::uint32_t*, XrReferenceSpaceType*) {
-  return XR_ERROR_FUNCTION_UNSUPPORTED;
-}
-
-XrResult XRAPI_CALL enumerate(XrSenseDataSnapshotBD data, XrQueriedSenseDataGetInfoBD*, XrQueriedSenseDataBD* out) {
-  CHECK(data == snapshot);
-  out->stateCountOutput = host.mesh ? 1 : 4;
-  if (!out->stateCapacityInput) return XR_SUCCESS;
-  REQUIRE(out->stateCapacityInput == out->stateCountOutput);
-  for (std::uint32_t i = 0; i < out->stateCountOutput; ++i) {
-    CHECK(out->states[i].type == XR_TYPE_SPATIAL_ENTITY_STATE_BD);
-    out->states[i].entityId = i + 1;
-    out->states[i].uuid.data[0] = static_cast<std::uint8_t>(i + 1);
-  }
-  return XR_SUCCESS;
-}
-
-XrResult XRAPI_CALL types(XrSenseDataSnapshotBD, XrSpatialEntityIdBD id, std::uint32_t capacity,
-                          std::uint32_t* count, XrSpatialEntityComponentTypeBD* out) {
-  *count = host.mesh ? 2 : id == 4 ? 3 : 4;
-  if (!capacity) return XR_SUCCESS;
-  REQUIRE(capacity >= *count);
-  out[0] = XR_SPATIAL_ENTITY_COMPONENT_TYPE_LOCATION_BD;
-  if (host.mesh) {
-    out[1] = XR_SPATIAL_ENTITY_COMPONENT_TYPE_TRIANGLE_MESH_BD;
-    return XR_SUCCESS;
-  }
-  out[1] = XR_SPATIAL_ENTITY_COMPONENT_TYPE_SEMANTIC_BD;
-  out[2] = id == 4 ? XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_3D_BD :
-                     XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_2D_BD;
-  if (id != 4) out[3] = XR_SPATIAL_ENTITY_COMPONENT_TYPE_POLYGON_BD;
-  return XR_SUCCESS;
-}
-
-XrResult XRAPI_CALL get(XrSenseDataSnapshotBD data, const XrSpatialEntityComponentGetInfoBD* info,
-                        XrSpatialEntityComponentDataBaseHeaderBD* out) {
-  CHECK(data == snapshot);
-  const auto id = info->entityId;
-  if (info->componentType == XR_SPATIAL_ENTITY_COMPONENT_TYPE_LOCATION_BD) {
-    REQUIRE(info->next != nullptr);
-    const auto& relative = *static_cast<const XrSpatialEntityLocationGetInfoBD*>(info->next);
-    CHECK(relative.type == XR_TYPE_SPATIAL_ENTITY_LOCATION_GET_INFO_BD);
-    CHECK(relative.baseSpace != XR_NULL_HANDLE);
-    auto& where = reinterpret_cast<XrSpatialEntityComponentDataLocationBD*>(out)->location;
-    if (host.missing_ceiling && id == 2) return XR_SUCCESS;
-    where.locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-    where.pose.orientation.w = 1;
-  } else if (info->componentType == XR_SPATIAL_ENTITY_COMPONENT_TYPE_SEMANTIC_BD) {
-    auto& labels = *reinterpret_cast<XrSpatialEntityComponentDataSemanticBD*>(out);
-    labels.labelCountOutput = 1;
-    constexpr std::array names{XR_SEMANTIC_LABEL_FLOOR_BD, XR_SEMANTIC_LABEL_CEILING_BD,
-                               XR_SEMANTIC_LABEL_WALL_BD, XR_SEMANTIC_LABEL_TABLE_BD};
-    if (labels.labelCapacityInput) labels.labels[0] = names.at(id - 1);
-  } else if (info->componentType == XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_2D_BD) {
-    reinterpret_cast<XrSpatialEntityComponentDataBoundingBox2DBD*>(out)->boundingBox2D = {{-2, -1}, {4, 2}};
-  } else if (info->componentType == XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_3D_BD) {
-    auto& box = reinterpret_cast<XrSpatialEntityComponentDataBoundingBox3DBD*>(out)->boundingBox3D;
-    box.center = {{0, 0, 0, 1}, {1, 2, 3}};
-    box.extents = {2, 2, 2};
-  } else if (info->componentType == XR_SPATIAL_ENTITY_COMPONENT_TYPE_POLYGON_BD) {
-    auto& polygon = *reinterpret_cast<XrSpatialEntityComponentDataPolygonBD*>(out);
-    polygon.vertexCountOutput = 3;
-    if (polygon.vertexCapacityInput) {
-      REQUIRE(polygon.vertexCapacityInput >= 3);
-      polygon.vertices[0] = {-2, -1};
-      polygon.vertices[1] = {2, -1};
-      polygon.vertices[2] = {0, 1};
-    }
-  } else if (info->componentType == XR_SPATIAL_ENTITY_COMPONENT_TYPE_TRIANGLE_MESH_BD) {
-    auto& mesh = *reinterpret_cast<XrSpatialEntityComponentDataTriangleMeshBD*>(out);
-    mesh.vertexCountOutput = mesh.indexCountOutput = 3;
-    if (mesh.vertexCapacityInput && mesh.indexCapacityInput) {
-      mesh.vertices[0] = {0, 0, 0};
-      mesh.vertices[1] = {1, 0, 0};
-      mesh.vertices[2] = {0, 1, 0};
-      mesh.indices[0] = 0;
-      mesh.indices[1] = 1;
-      mesh.indices[2] = host.invalid_index ? 3 : 2;
-    }
-  } else return XR_ERROR_FUNCTION_UNSUPPORTED;
-  return XR_SUCCESS;
-}
-
-XrResult XRAPI_CALL resolve(XrInstance, const char* name, PFN_xrVoidFunction* out) {
-#define ENTRY(command, callback) \
-  if (std::string_view{name} == #command) { \
-    *out = reinterpret_cast<PFN_xrVoidFunction>(static_cast<PFN_##command>(&callback)); \
-    return XR_SUCCESS; \
-  }
-  ENTRY(xrEnumerateInstanceExtensionProperties, list_extensions)
-  ENTRY(xrCreateSession, create_session)
-  ENTRY(xrDestroySession, destroy_session)
-  ENTRY(xrDestroyInstance, destroy_instance)
-  ENTRY(xrWaitFrame, no_wait)
-  ENTRY(xrEndFrame, no_end)
-  ENTRY(xrPollEvent, no_events)
-  ENTRY(xrLocateSpace, no_locate)
-  ENTRY(xrCreateReferenceSpace, create_space)
-  ENTRY(xrDestroySpace, destroy_space)
-  ENTRY(xrEnumerateReferenceSpaces, no_spaces)
-  ENTRY(xrCreateSenseDataProviderBD, create)
-  ENTRY(xrGetSenseDataProviderStateBD, state)
-  ENTRY(xrStartSenseDataProviderAsyncBD, start)
-  ENTRY(xrStartSenseDataProviderCompleteBD, started)
-  ENTRY(xrQuerySenseDataAsyncBD, query)
-  ENTRY(xrQuerySenseDataCompleteBD, queried)
-  ENTRY(xrCaptureSceneAsyncBD, capture)
-  ENTRY(xrCaptureSceneCompleteBD, captured)
-  ENTRY(xrPollFutureEXT, poll)
-  ENTRY(xrCancelFutureEXT, cancel)
-  ENTRY(xrGetQueriedSenseDataBD, enumerate)
-  ENTRY(xrEnumerateSpatialEntityComponentTypesBD, types)
-  ENTRY(xrGetSpatialEntityComponentDataBD, get)
-  ENTRY(xrDestroySenseDataSnapshotBD, release)
-  ENTRY(xrStopSenseDataProviderBD, stop)
-  ENTRY(xrDestroySenseDataProviderBD, destroy)
-#undef ENTRY
-  return XR_ERROR_FUNCTION_UNSUPPORTED;
-}
 
 TEST_CASE("a Quest scene client can initialize on a PICO runtime with native passthrough") {
   host = {};
-  XrNegotiateLoaderInfo loader{XR_LOADER_INTERFACE_STRUCT_LOADER_INFO, XR_LOADER_INFO_STRUCT_VERSION,
-      sizeof(XrNegotiateLoaderInfo), 1, XR_CURRENT_LOADER_API_LAYER_VERSION, XR_API_VERSION_1_0, XR_API_VERSION_1_1};
-  XrNegotiateApiLayerRequest layer{XR_LOADER_INTERFACE_STRUCT_API_LAYER_REQUEST, XR_API_LAYER_INFO_STRUCT_VERSION,
-                                    sizeof(XrNegotiateApiLayerRequest)};
-  REQUIRE(negotiate(&loader, "XR_APILAYER_VENTURE_quest_compat", &layer) == XR_SUCCESS);
-  XrApiLayerNextInfo next{};
-  next.nextGetInstanceProcAddr = resolve;
-  next.nextCreateApiLayerInstance = create_instance;
-  XrApiLayerCreateInfo chain{};
-  chain.nextInfo = &next;
-  constexpr std::array names{"XR_EXT_future", "XR_FB_passthrough", "XR_FB_spatial_entity",
-      "XR_FB_spatial_entity_query", "XR_FB_spatial_entity_container", "XR_FB_scene", "XR_FB_scene_capture",
-      "XR_META_spatial_entity_mesh", "XR_META_spatial_entity_discovery"};
-  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
-  create.applicationInfo.apiVersion = XR_API_VERSION_1_1;
-  create.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
-  create.enabledExtensionNames = names.data();
   XrInstance xr{};
-  REQUIRE(layer.createApiLayerInstance(&create, &chain, &xr) == XR_SUCCESS);
-  const auto resolve_game = [&](const char* name) {
-    PFN_xrVoidFunction fn{};
-    REQUIRE(layer.getInstanceProcAddr(xr, name, &fn) == XR_SUCCESS);
-    REQUIRE(fn != nullptr);
-    return fn;
-  };
+  const auto resolve_game = start_layer(xr);
   for (auto name : {"xrGetSpaceRoomLayoutFB", "xrGetSpaceContainerFB", "xrGetSpaceTriangleMeshMETA",
                     "xrRequestSceneCaptureFB", "xrDiscoverSpacesMETA"})
     resolve_game(name);
@@ -319,6 +22,72 @@ TEST_CASE("a Quest scene client can initialize on a PICO runtime with native pas
   XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};
   REQUIRE(reinterpret_cast<PFN_xrCreateSession>(resolve_game("xrCreateSession"))(xr, &info, &game) == XR_SUCCESS);
   CHECK(host.starts == 0);
+  // A rounded Quest eye crop must preserve the frame and its passthrough underlay.
+  {
+    XrSwapchainCreateInfo image{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    image.width = 6528;
+    image.height = 4992;
+    image.arraySize = 2;
+    image.faceCount = image.sampleCount = image.mipCount = 1;
+    image.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    XrSwapchain swapchain{};
+    const auto make = reinterpret_cast<PFN_xrCreateSwapchain>(resolve_game("xrCreateSwapchain"));
+    const auto destroy = reinterpret_cast<PFN_xrDestroySwapchain>(resolve_game("xrDestroySwapchain"));
+    const auto end = reinterpret_cast<PFN_xrEndFrame>(resolve_game("xrEndFrame"));
+    REQUIRE(make(game, &image, &swapchain) == XR_SUCCESS);
+    XrCompositionLayerPassthroughFB background{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+    XrCompositionLayerProjectionView views[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                               {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+    views[0].subImage = {swapchain, {{-1, 0}, {6529, 4992}}, 0};
+    views[1].subImage = {swapchain, {{2, 1}, {6528, 4992}}, 1};
+    XrCompositionLayerProjection eyes{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    eyes.viewCount = 2;
+    eyes.views = views;
+    const XrCompositionLayerBaseHeader* layers[]{reinterpret_cast<const XrCompositionLayerBaseHeader*>(&background),
+                                                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&eyes)};
+    XrFrameEndInfo frame{XR_TYPE_FRAME_END_INFO, nullptr, 123, XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 2, layers};
+    host.original = &frame;
+    CHECK(end(game, &frame) == XR_SUCCESS);
+    CHECK(host.submissions == 1);
+    CHECK(views[0].subImage.imageRect.offset.x == -1);
+    CHECK(views[1].subImage.imageRect.extent.width == 6528);
+    host.expect_original = true;
+    views[0].subImage.imageRect.offset.x = 6528;
+    views[1].subImage.imageRect.extent = {6526, 4991};
+    CHECK(end(game, &frame) == XR_ERROR_SWAPCHAIN_RECT_INVALID);
+    views[0].subImage.imageRect = {{0, 0}, {6528, 4992}};
+    CHECK(end(game, &frame) == XR_SUCCESS);
+    image.width = 32;
+    image.height = 64;
+    XrSwapchain auxiliary{};
+    REQUIRE(make(game, &image, &auxiliary) == XR_SUCCESS);
+    XrBaseInStructure tail{XR_TYPE_UNKNOWN};
+    XrCompositionLayerSpaceWarpInfoFB warp{XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB, &tail};
+    warp.motionVectorSubImage = {auxiliary, {{-1, 0}, {32, 64}}, 0};
+    warp.depthSubImage = {auxiliary, {{0, 1}, {32, 64}}, 0};
+    XrCompositionLayerDepthInfoKHR depth{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR, &warp};
+    depth.subImage = {auxiliary, {{0, 0}, {33, 65}}, 0};
+    views[0].next = &depth;
+    host.tail = &tail;
+    host.expect_original = false;
+    CHECK(end(game, &frame) == XR_SUCCESS);
+    CHECK(depth.subImage.imageRect.extent.width == 33);
+    CHECK(warp.motionVectorSubImage.imageRect.offset.x == -1);
+    REQUIRE(destroy(auxiliary) == XR_SUCCESS);
+    // The runtime reuses the handle with larger dimensions. No stale crop.
+    image.width = image.height = 128;
+    REQUIRE(make(game, &image, &auxiliary) == XR_SUCCESS);
+    REQUIRE(auxiliary == depth.subImage.swapchain);
+    warp.motionVectorSubImage.imageRect.offset.x = 0;
+    host.expect_original = true;
+    host.tail = nullptr;
+    CHECK(end(game, &frame) == XR_SUCCESS);
+    views[0].next = nullptr;
+    REQUIRE(destroy(auxiliary) == XR_SUCCESS);
+    REQUIRE(destroy(swapchain) == XR_SUCCESS);
+    host.original = nullptr;
+    CHECK(host.starts == 0);
+  }
   XrSpaceQueryInfoFB room{XR_TYPE_SPACE_QUERY_INFO_FB, nullptr, XR_SPACE_QUERY_ACTION_LOAD_FB, 32, XR_INFINITE_DURATION};
   XrAsyncRequestIdFB request{};
   const auto query_spaces = reinterpret_cast<PFN_xrQuerySpacesFB>(resolve_game("xrQuerySpacesFB"));
@@ -338,9 +107,6 @@ TEST_CASE("a Quest scene client can initialize on a PICO runtime with native pas
 }
 
 constexpr auto label_type = XR_SPACE_COMPONENT_TYPE_SEMANTIC_LABELS_FB;
-const anchors::Runtime runtime{instance, create_space, nullptr, destroy_space, true, true, true, true,
-                               resolve, true, true, true, true};
-
 struct Session {
   Session() {
     host = {};
@@ -384,6 +150,8 @@ TEST_CASE("PICO scene queries convert a real snapshot into read-only, filtered s
   CHECK(host.starts == 0);
   SUBCASE("never group an incomplete room") { host.missing_ceiling = true; }
   SUBCASE("layout, child discovery and labels") {}
+  SUBCASE("polygon without a separate bounding rectangle") { host.polygon_only = true; }
+  SUBCASE("rectangular plane without a separate boundary") { host.rectangle_only = true; }
   next<XrEventDataSpaceQueryResultsAvailableFB>(XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB, room);
   XrSpaceQueryResultFB hit;
   XrSpaceQueryResultsFB results{XR_TYPE_SPACE_QUERY_RESULTS_FB, nullptr, 1, 0, &hit};
@@ -434,10 +202,10 @@ TEST_CASE("PICO scene queries convert a real snapshot into read-only, filtered s
   XrRect2Df plane{};
   REQUIRE(CALL(xrGetSpaceBoundingBox2DFB)(session, space, &plane) == XR_SUCCESS);
   CHECK(plane.extent.width == 4);
-  XrVector2f vertices[3];
-  XrBoundary2DFB boundary{XR_TYPE_BOUNDARY_2D_FB, nullptr, 3, 0, vertices};
+  XrVector2f vertices[4];
+  XrBoundary2DFB boundary{XR_TYPE_BOUNDARY_2D_FB, nullptr, 4, 0, vertices};
   REQUIRE(CALL(xrGetSpaceBoundary2DFB)(session, space, &boundary) == XR_SUCCESS);
-  CHECK(boundary.vertexCountOutput == 3);
+  REQUIRE(boundary.vertexCountOutput == (host.rectangle_only ? 4 : 3));
   CHECK(vertices[1].x == 2);
   XrRect3DfFB box{};
   REQUIRE(CALL(xrGetSpaceBoundingBox3DFB)(session, items[1].space, &box) == XR_SUCCESS);
@@ -458,6 +226,80 @@ TEST_CASE("PICO scene queries convert a real snapshot into read-only, filtered s
   CHECK(host.captures == 0);
 }
 
+TEST_CASE("PICO polygon floors and ceilings and rectangular walls are discoverable as Quest planes") {
+  Session active;
+  host.pico_room = true;
+  SUBCASE("the L-shaped floor keeps all its corners") {}
+  SUBCASE("invalid coordinates do not produce a plane") { host.invalid_polygon = true; }
+  SUBCASE("a floor box alone is not a room perimeter") { host.pico_room = false; host.rectangle_only = true; }
+  XrSpaceComponentFilterInfoFB only_planes{XR_TYPE_SPACE_COMPONENT_FILTER_INFO_FB, nullptr,
+                                           XR_SPACE_COMPONENT_TYPE_BOUNDED_2D_FB};
+  XrSpaceQueryInfoFB info{XR_TYPE_SPACE_QUERY_INFO_FB, nullptr, XR_SPACE_QUERY_ACTION_LOAD_FB, 8,
+                           XR_INFINITE_DURATION, reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&only_planes)};
+  XrAsyncRequestIdFB id{};
+  REQUIRE(CALL(xrQuerySpacesFB)(session, reinterpret_cast<const XrSpaceQueryInfoBaseHeaderFB*>(&info), &id)
+          == XR_SUCCESS);
+  next<XrEventDataSpaceQueryResultsAvailableFB>(XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB, id);
+  XrSpaceQueryResultFB hits[3];
+  XrSpaceQueryResultsFB found{XR_TYPE_SPACE_QUERY_RESULTS_FB, nullptr, 3, 0, hits};
+  REQUIRE(CALL(xrRetrieveSpaceQueryResultsFB)(session, id, &found) == XR_SUCCESS);
+  REQUIRE(found.resultCountOutput == (host.invalid_polygon ? 1 : 3));
+  XrVector2f vertices[6]{};
+  XrBoundary2DFB boundary{XR_TYPE_BOUNDARY_2D_FB, nullptr, 6, 0, vertices};
+  auto wall = hits[found.resultCountOutput - 1];
+  REQUIRE(wall.uuid.data[0] == 3);
+  REQUIRE(CALL(xrGetSpaceBoundary2DFB)(session, wall.space, &boundary) == XR_SUCCESS);
+  REQUIRE(boundary.vertexCountOutput == 4);
+  CHECK(vertices[0].x == -2);
+  CHECK(vertices[2].y == 1);
+  if (host.invalid_polygon) return;
+  REQUIRE(CALL(xrGetSpaceBoundary2DFB)(session, hits[0].space, &boundary) == XR_SUCCESS);
+  if (host.rectangle_only) {
+    CHECK(boundary.vertexCountOutput == 0);
+    return;
+  }
+  REQUIRE(boundary.vertexCountOutput == 6);
+  CHECK(vertices[3].x == 1);
+  CHECK(vertices[3].y == 1);
+  XrRect2Df plane{};
+  REQUIRE(CALL(xrGetSpaceBoundingBox2DFB)(session, hits[1].space, &plane) == XR_SUCCESS);
+  CHECK(plane.offset.x == -2);
+  CHECK(plane.offset.y == -1);
+  CHECK(plane.extent.width == 5);
+  CHECK(plane.extent.height == 4);
+  CHECK(host.captures == 0);
+  CHECK_FALSE(host.mesh);
+}
+
+TEST_CASE("a PICO update racing the first empty scene snapshot can supply the saved room") {
+  Session active;
+  host.empty_snapshots = 1;
+  bool updated = true;
+  SUBCASE("an empty snapshot followed by updated room data") {}
+  SUBCASE("an empty room without an update completes immediately") { updated = false; }
+  SUBCASE("an empty room with repeated updates still completes") { host.empty_snapshots = 2; }
+  const auto id = query_room();
+  XrEventDataBuffer buffer{XR_TYPE_EVENT_DATA_BUFFER};
+  const XrEventDataSenseDataUpdatedBD event{XR_TYPE_EVENT_DATA_SENSE_DATA_UPDATED_BD, nullptr, provider};
+  unsigned updates = 0;
+  for (int i = 0; i < 10; ++i) {
+    if (updated && host.queries > updates) {
+      std::memcpy(&buffer, &event, sizeof(event));
+      CHECK(anchors::internal_event(instance, buffer));
+      ++updates;
+    }
+    if (anchors::poll(instance, &buffer) == XR_SUCCESS) break;
+  }
+  REQUIRE(buffer.type == XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB);
+  XrSpaceQueryResultsFB result{XR_TYPE_SPACE_QUERY_RESULTS_FB};
+  REQUIRE(CALL(xrRetrieveSpaceQueryResultsFB)(session, id, &result) == XR_SUCCESS);
+  CHECK(result.resultCountOutput == (updated && host.empty_snapshots == 1 ? 1 : 0));
+  CHECK(host.queries == (updated ? 2 : 1));
+  CHECK(host.releases == host.queries);
+  CHECK(host.captures == 0);
+  CHECK(next<XrEventDataSpaceQueryCompleteFB>(XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB, id).result == XR_SUCCESS);
+}
+
 TEST_CASE("PICO scene provider preserves consent, native events, cancellation and failure results") {
   Session active;
   SUBCASE("permission denied on provider startup") {
@@ -475,6 +317,19 @@ TEST_CASE("PICO scene provider preserves consent, native events, cancellation an
     CHECK(done.result == XR_ERROR_PERMISSION_INSUFFICIENT);
     CHECK(host.queries == 1);
     CHECK(host.releases == 0);
+    CHECK(host.captures == 0);
+  }
+  SUBCASE("an update cannot turn a denied room request into a retry") {
+    host.query_result = XR_ERROR_PERMISSION_INSUFFICIENT;
+    const auto id = query_room();
+    XrEventDataBuffer buffer{XR_TYPE_EVENT_DATA_BUFFER};
+    for (int i = 0; i < 3; ++i) REQUIRE(anchors::poll(instance, &buffer) == XR_EVENT_UNAVAILABLE);
+    const XrEventDataSenseDataUpdatedBD update{XR_TYPE_EVENT_DATA_SENSE_DATA_UPDATED_BD, nullptr, provider};
+    std::memcpy(&buffer, &update, sizeof(update));
+    REQUIRE(anchors::internal_event(instance, buffer));
+    CHECK(next<XrEventDataSpaceQueryCompleteFB>(XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB, id).result ==
+          XR_ERROR_PERMISSION_INSUFFICIENT);
+    CHECK(host.queries == 1);
     CHECK(host.captures == 0);
   }
   SUBCASE("discovery reports permission denial in the requested API") {

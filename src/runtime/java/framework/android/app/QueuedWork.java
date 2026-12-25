@@ -8,6 +8,7 @@ public final class QueuedWork {
   private QueuedWork() {}
   private static final Object lock = new Object();
   private static int pending, finishing;
+  private static CompletableFuture<Boolean> lastQueuedWrite;
   private static volatile Thread workerThread;
   private static long failures, lastWriteCompletion;
   private static boolean completedWrite;
@@ -26,6 +27,10 @@ public final class QueuedWork {
   }
   public static boolean hasPendingWork() {
     synchronized (lock) { return pending != 0; }
+  }
+  /** Only adjacent writes can share a snapshot. An intervening task can observe the file. */
+  public static boolean isLastQueuedWrite(CompletableFuture<Boolean> write) {
+    synchronized (lock) { return write != null && write == lastQueuedWrite; }
   }
   /** Failure history is process-wide and never reset by a later successful write. */
   public static long getFailureCount() { synchronized (lock) { return failures; } }
@@ -72,7 +77,13 @@ public final class QueuedWork {
         try {
           if (thrown == null) result.complete(success);
           else result.completeExceptionally(thrown);
-        } finally { synchronized (lock) { --pending; lock.notifyAll(); } }
+        } finally {
+          synchronized (lock) {
+            if (lastQueuedWrite == result) lastQueuedWrite = null;
+            --pending;
+            lock.notifyAll();
+          }
+        }
       }
     };
     boolean inline = synchronous && Thread.currentThread() == workerThread;
@@ -87,6 +98,7 @@ public final class QueuedWork {
           throw failure;
         }
       }
+      lastQueuedWrite = write && !synchronous ? result : null;
     }
     // A worker cannot wait for its own executor. Complete nested writes through
     // the same accounting path, without holding the queue-state lock during IO.

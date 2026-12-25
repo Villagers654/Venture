@@ -73,6 +73,44 @@ bool valid(const XrPosef& pose) {
   return std::abs(norm - 1) < 0.01f && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
 }
 
+bool valid_plane(const XrRect2Df& rect) {
+  const auto& [p, size] = rect;
+  const float right = p.x + size.width, top = p.y + size.height;
+  return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(right) && std::isfinite(top) &&
+         right > p.x && top > p.y;
+}
+
+// PICO Scene Capture describes these surfaces by their Box2D. Floors
+// and ceilings instead have a polygon which can be concave.
+bool rectangular_surface(XrSemanticLabelBD label) {
+  switch (label) {
+    case XR_SEMANTIC_LABEL_WALL_BD:
+    case XR_SEMANTIC_LABEL_VIRTUAL_WALL_BD:
+    case XR_SEMANTIC_LABEL_DOOR_BD:
+    case XR_SEMANTIC_LABEL_WINDOW_BD:
+    case XR_SEMANTIC_LABEL_OPENING_BD: return true;
+    default: return false;
+  }
+}
+
+// PICO exposes the polygon and the bounding box as independent components.
+// Quest clients discover both through BOUNDED_2D, in the same local XY plane.
+std::optional<XrRect2Df> polygon_bounds(const std::vector<XrVector2f>& vertices) {
+  if (vertices.size() < 3) return {};
+  auto low = vertices.front(), high = low, last = vertices.back();
+  double area = 0;
+  for (const auto p : vertices) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) return {};
+    low = {std::min(low.x, p.x), std::min(low.y, p.y)};
+    high = {std::max(high.x, p.x), std::max(high.y, p.y)};
+    area += double(last.x) * p.y - double(last.y) * p.x;
+    last = p;
+  }
+  XrRect2Df bounds{{low.x, low.y}, {high.x - low.x, high.y - low.y}};
+  if (area == 0 || !valid_plane(bounds)) return {};
+  return bounds;
+}
+
 // BD uses entity-local XY coordinates for both its plane and polygon.
 // Ask only for the components present on this entity, and bound every
 // variable-sized field before allocating space for it.
@@ -91,8 +129,11 @@ std::optional<Entity> read_entity(const Snapshot& snapshot,
   if (XR_FAILED(snapshot.types(snapshot.handle, state.entityId, static_cast<std::uint32_t>(types.size()),
                                &count, types.data())) || count > types.size())
     return {};
+  const auto has = [&](XrSpatialEntityComponentTypeBD type) {
+    return std::find(types.begin(), types.begin() + count, type) != types.begin() + count;
+  };
   const auto get = [&](XrSpatialEntityComponentTypeBD type, auto& data, const void* next = nullptr) {
-    if (std::find(types.begin(), types.begin() + count, type) == types.begin() + count) return false;
+    if (!has(type)) return false;
     XrSpatialEntityComponentGetInfoBD info{XR_TYPE_SPATIAL_ENTITY_COMPONENT_GET_INFO_BD, next, state.entityId, type};
     return XR_SUCCEEDED(snapshot.read(snapshot.handle, &info,
                                       reinterpret_cast<XrSpatialEntityComponentDataBaseHeaderBD*>(&data)));
@@ -134,18 +175,30 @@ std::optional<Entity> read_entity(const Snapshot& snapshot,
     return item;
   }
   XrSpatialEntityComponentDataBoundingBox2DBD plane{XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_BOUNDING_BOX_2D_BD};
-  if (get(XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_2D_BD, plane)) {
+  if (get(XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_2D_BD, plane) && valid_plane(plane.boundingBox2D))
     item.plane = plane.boundingBox2D;
+  if (has(XR_SPATIAL_ENTITY_COMPONENT_TYPE_POLYGON_BD)) {
     XrSpatialEntityComponentDataPolygonBD polygon{XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_POLYGON_BD};
     if (get(XR_SPATIAL_ENTITY_COMPONENT_TYPE_POLYGON_BD, polygon) &&
-        polygon.vertexCountOutput && polygon.vertexCountOutput <= 4096) {
+        polygon.vertexCountOutput >= 3 && polygon.vertexCountOutput <= 4096) {
       item.boundary.resize(polygon.vertexCountOutput);
       polygon.vertexCapacityInput = polygon.vertexCountOutput;
       polygon.vertices = item.boundary.data();
       if (get(XR_SPATIAL_ENTITY_COMPONENT_TYPE_POLYGON_BD, polygon) &&
           polygon.vertexCountOutput <= item.boundary.size()) item.boundary.resize(polygon.vertexCountOutput);
       else item.boundary.clear();
+      if (const auto bounds = polygon_bounds(item.boundary)) {
+        if (!item.plane) item.plane = bounds;
+      } else {
+        item.boundary.clear();
+      }
     }
+  } else if (item.plane && item.labels.size() == 1 && rectangular_surface(item.labels.front())) {
+    // A rectangular surface can supply its four corners. Never turn a floor
+    // bounding box into a room perimeter or replace a failed polygon read.
+    const auto& [p, size] = *item.plane;
+    item.boundary = {{p.x, p.y}, {p.x + size.width, p.y}, {p.x + size.width, p.y + size.height},
+                     {p.x, p.y + size.height}};
   }
   XrSpatialEntityComponentDataBoundingBox3DBD box{XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_BOUNDING_BOX_3D_BD};
   if (get(XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_3D_BD, box) && valid(box.boundingBox3D.center)) {

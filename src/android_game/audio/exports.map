@@ -1,0 +1,10 @@
+LIBHZOS_BASE {
+  global:
+    HzSpatialAudioStreamObject_create;
+    HzSpatialAudioStreamObject_executeParameters;
+    HzSpatialAudioStreamObject_destroy;
+    HzSpatialAudioStreamAmbisonic_create;
+    HzSpatialAudioStreamAmbisonic_executeParameters;
+    HzSpatialAudioStreamAmbisonic_destroy;
+  local: *;
+};

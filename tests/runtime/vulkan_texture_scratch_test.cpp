@@ -108,11 +108,11 @@ VkResult VKAPI_CALL sets(VkDevice, const VkDescriptorSetAllocateInfo* info, VkDe
 std::map<VkDescriptorSet, VkBuffer> set_outputs;
 std::vector<VkBuffer> dispatch_outputs;
 VkBuffer bound_output{};
-void check_writes(unsigned count, const VkWriteDescriptorSet* writes) {
+void check_writes(unsigned count, const VkWriteDescriptorSet* writes, VkDescriptorType type) {
   for (unsigned i = 0; i < count; ++i) {
     CHECK(writes[i].dstBinding == i);
     CHECK(writes[i].descriptorCount == 1);
-    CHECK(writes[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    CHECK(writes[i].descriptorType == type);
     REQUIRE(writes[i].pBufferInfo);
     const auto& info = *writes[i].pBufferInfo;
     CHECK(info.offset == 0);
@@ -123,7 +123,7 @@ void VKAPI_CALL update_sets(VkDevice, unsigned count, const VkWriteDescriptorSet
                              const VkCopyDescriptorSet*) {
   if (lazy_mock) return;
   REQUIRE(count == 3);
-  check_writes(count, writes);
+  check_writes(count, writes, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
   REQUIRE(writes[0].dstSet != VK_NULL_HANDLE);
   CHECK(writes[0].dstSet == writes[1].dstSet);
   CHECK(writes[0].dstSet == writes[2].dstSet);
@@ -135,12 +135,15 @@ void VKAPI_CALL update_sets(VkDevice, unsigned count, const VkWriteDescriptorSet
 }
 void VKAPI_CALL bind_pipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
 void VKAPI_CALL bind_sets(VkCommandBuffer, VkPipelineBindPoint point, VkPipelineLayout layout, unsigned first,
-                          unsigned count, const VkDescriptorSet* sets, unsigned, const unsigned*) {
+                          unsigned count, const VkDescriptorSet* sets, unsigned dynamic_count, const unsigned* offsets) {
   if (lazy_mock) return;
   CHECK(point == VK_PIPELINE_BIND_POINT_COMPUTE);
   CHECK(layout != VK_NULL_HANDLE);
   CHECK(first == 0);
   REQUIRE(count == 1);
+  REQUIRE(dynamic_count == 3);
+  REQUIRE(offsets);
+  for (unsigned i = 0; i < dynamic_count; ++i) CHECK(offsets[i] == 0);
   bound_output = set_outputs.at(sets[0]);
 }
 void VKAPI_CALL push(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, unsigned, unsigned, const void*) {}
@@ -150,7 +153,7 @@ void VKAPI_CALL push_descriptors(VkCommandBuffer, VkPipelineBindPoint point, VkP
   CHECK(layout != VK_NULL_HANDLE);
   CHECK(set == 0);
   REQUIRE(count == 2);
-  check_writes(count, writes);
+  check_writes(count, writes, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
   bound_output = writes[1].pBufferInfo->buffer;
 }
 void VKAPI_CALL dispatch(VkCommandBuffer, unsigned, unsigned, unsigned) {

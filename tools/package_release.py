@@ -25,7 +25,7 @@ NOTICES = {
     "sdl3": ["LICENSE.txt"], "imgui": ["LICENSE.txt"],
     "freetype": ["docs/FTL.TXT", "LICENSE.TXT"], "webp": ["COPYING", "PATENTS"],
     "stb": ["LICENSE"], "nanosvg": ["LICENSE.txt"], "openxr_sdk": ["LICENSE"],
-    "zlib": ["LICENSE"], "boost_headers": ["LICENSE_1_0.txt"],
+    "zlib": ["LICENSE"], "venture_zlib_ng": ["LICENSE.md"], "boost_headers": ["LICENSE_1_0.txt"],
     "fmt": ["LICENSE"], "mcl": ["LICENSE"], "xbyak": ["COPYRIGHT"], "robin_map": ["LICENSE"],
     "miniz": ["LICENSE"], "mimalloc": ["LICENSE"],
     "venture_astcenc": ["LICENSE.txt"], "utf8proc": ["LICENSE.md"],

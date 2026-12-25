@@ -152,23 +152,60 @@ TEST_CASE("AssetManager streams stored and deflated content through production J
     REQUIRE_FALSE(env->ExceptionCheck());
     REQUIRE(stream);
     CHECK(env->CallBooleanMethod(stream, env->GetMethodID(input, "markSupported", "()Z")));
+    REQUIRE_FALSE(env->ExceptionCheck());
     CHECK(env->CallIntMethod(stream, available) == expected.size());
+    REQUIRE_FALSE(env->ExceptionCheck());
     // The stream owns its archive record independently of manager/archive reload.
     env->CallVoidMethod(manager, env->GetMethodID(cls, "close", "()V"));
+    REQUIRE_FALSE(env->ExceptionCheck());
     REQUIRE(assets.open_apk((fixtures / "test.apk").string()));
     CHECK(env->CallIntMethod(stream, read) == (static_cast<unsigned char>(expected[0])));
+    REQUIRE_FALSE(env->ExceptionCheck());
     env->CallVoidMethod(stream, reset); // Default mark is start.
+    REQUIRE_FALSE(env->ExceptionCheck());
     CHECK(env->CallIntMethod(stream, available) == expected.size());
+    REQUIRE_FALSE(env->ExceptionCheck());
     CHECK(env->CallLongMethod(stream, skip, jlong{1}) == 1);
+    REQUIRE_FALSE(env->ExceptionCheck());
     env->CallVoidMethod(stream, mark, 0); // readlimit does not invalidate an asset mark.
+    REQUIRE_FALSE(env->ExceptionCheck());
+    if (expected.size() > 8194) {
+      // Refill on a small read, reset inside the window, then cross its end.
+      CHECK(env->CallIntMethod(stream, read) == static_cast<unsigned char>(expected[1]));
+      REQUIRE_FALSE(env->ExceptionCheck());
+      CHECK(env->CallLongMethod(stream, skip, jlong{11}) == 11);
+      REQUIRE_FALSE(env->ExceptionCheck());
+      env->CallVoidMethod(stream, reset);
+      REQUIRE_FALSE(env->ExceptionCheck());
+      auto block = env->NewByteArray(8194);
+      REQUIRE(block);
+      REQUIRE(env->CallIntMethod(stream, bulk, block, 1, 8192) == 8192);
+      REQUIRE_FALSE(env->ExceptionCheck());
+      std::vector<jbyte> bytes(8194);
+      env->GetByteArrayRegion(block, 0, 8194, bytes.data());
+      CHECK(bytes.front() == 0);
+      CHECK(bytes.back() == 0);
+      CHECK(std::equal(bytes.begin() + 1, bytes.end() - 1, expected.begin() + 1));
+      CHECK(env->CallIntMethod(stream, available) == expected.size() - 8193);
+      REQUIRE_FALSE(env->ExceptionCheck());
+      env->CallVoidMethod(stream, reset);
+      REQUIRE_FALSE(env->ExceptionCheck());
+    }
     CHECK(env->CallLongMethod(stream, skip, jlong{INT64_MAX}) == expected.size() - 1);
+    REQUIRE_FALSE(env->ExceptionCheck());
     CHECK(env->CallIntMethod(stream, read) == -1);
+    REQUIRE_FALSE(env->ExceptionCheck());
     auto buffer = env->NewByteArray(4);
     CHECK(env->CallIntMethod(stream, bulk, buffer, 4, 0) == 0);
+    REQUIRE_FALSE(env->ExceptionCheck());
     CHECK(env->CallLongMethod(stream, skip, jlong{-1}) == 0);
+    REQUIRE_FALSE(env->ExceptionCheck());
     env->CallVoidMethod(stream, reset);
+    REQUIRE_FALSE(env->ExceptionCheck());
     CHECK(env->CallIntMethod(stream, read) == static_cast<unsigned char>(expected[1]));
+    REQUIRE_FALSE(env->ExceptionCheck());
     env->CallVoidMethod(stream, reset);
+    REQUIRE_FALSE(env->ExceptionCheck());
     auto tail = static_cast<jbyteArray>(env->CallObjectMethod(stream, all));
     REQUIRE_FALSE(env->ExceptionCheck());
     REQUIRE(tail);
@@ -177,6 +214,7 @@ TEST_CASE("AssetManager streams stored and deflated content through production J
     env->GetByteArrayRegion(tail, 0, actual.size(), actual.data());
     CHECK(std::equal(actual.begin(), actual.end(), expected.begin() + 1));
     env->CallVoidMethod(stream, close);
+    REQUIRE_FALSE(env->ExceptionCheck());
     env->CallVoidMethod(stream, close);
     REQUIRE_FALSE(env->ExceptionCheck());
     env->CallIntMethod(stream, available);
@@ -185,6 +223,43 @@ TEST_CASE("AssetManager streams stored and deflated content through production J
     env->ExceptionClear();
     CHECK(env->IsInstanceOf(closed, env->FindClass("java/lang/IllegalStateException")));
   }
+  REQUIRE(assets.open_apk((fixtures / "bad-crc.apk").string()));
+  auto damaged = env->CallObjectMethod(manager, open, env->NewStringUTF("deflated.bin"), 2);
+  REQUIRE_FALSE(env->ExceptionCheck());
+  REQUIRE(damaged);
+  auto length = env->CallIntMethod(damaged, available);
+  REQUIRE_FALSE(env->ExceptionCheck());
+  REQUIRE(length > 2);
+  REQUIRE(env->CallLongMethod(damaged, skip, jlong{length - 2}) == length - 2);
+  REQUIRE_FALSE(env->ExceptionCheck());
+  CHECK(env->CallIntMethod(damaged, read) >= 0);
+  REQUIRE_FALSE(env->ExceptionCheck());
+  env->CallIntMethod(damaged, read);
+  REQUIRE(env->ExceptionCheck());
+  auto crc = env->ExceptionOccurred();
+  env->ExceptionClear();
+  CHECK(env->IsInstanceOf(crc, env->FindClass("java/io/IOException")));
+  env->CallVoidMethod(damaged, close);
+  REQUIRE_FALSE(env->ExceptionCheck());
+  // Java's next refill would cross the truncated tail. All 777 valid
+  // bytes must remain readable before the exception.
+  REQUIRE(assets.open_apk((fixtures / "deflate-short.apk").string()));
+  auto prefix = env->CallObjectMethod(manager, open, env->NewStringUTF("boundary.bin"), 2);
+  REQUIRE_FALSE(env->ExceptionCheck());
+  REQUIRE(prefix);
+  for (int i = 0; i < 777; ++i) {
+    const auto value = env->CallIntMethod(prefix, read);
+    REQUIRE_FALSE(env->ExceptionCheck());
+    REQUIRE(value == i % 251);
+  }
+  env->CallIntMethod(prefix, read);
+  REQUIRE(env->ExceptionCheck());
+  auto truncated = env->ExceptionOccurred();
+  env->ExceptionClear();
+  CHECK(env->IsInstanceOf(truncated, env->FindClass("java/io/IOException")));
+  env->CallVoidMethod(prefix, close);
+  REQUIRE_FALSE(env->ExceptionCheck());
+  REQUIRE(assets.open_apk((fixtures / "test.apk").string()));
   env->PopLocalFrame(nullptr);
 }
 #endif

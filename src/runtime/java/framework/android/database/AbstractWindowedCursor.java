@@ -31,6 +31,10 @@ public abstract class AbstractWindowedCursor extends AbstractCursor {
     if (mWindow == null) mWindow = new CursorWindow(name);
     else mWindow.clear();
   }
+  /** Transfer a freshly materialized result to a framework window. The caller gives up ownership. */
+  protected final void setWindowRows(java.util.ArrayList<Object[]> rows, int columns) {
+    mWindow.replaceRows(rows, columns);
+  }
   protected void closeWindow() {
     if (mWindow != null) {
       mWindow.close();

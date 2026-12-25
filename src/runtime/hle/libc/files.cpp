@@ -531,27 +531,83 @@ int fd_ioctl(int fd, std::uint64_t request, void* arg) {
   }
   return -err::enotty;
 }
+void DirectorySource::Listing::add(std::uint64_t ino, std::uint8_t type, std::string_view name) {
+  name = name.substr(0, sizeof(Dirent::name) - 1);
+  if (full) {
+    auto& entry = full->emplace_back();
+    entry.ino = ino;
+    entry.type = type;
+    entry.reclen = sizeof(Dirent);
+    std::memcpy(entry.name, name.data(), name.size());
+    return;
+  }
+  if (ends.empty()) {
+    ends.reserve(16);
+    bytes.reserve(640);
+  }
+  constexpr auto header = offsetof(Dirent, name);
+  Dirent entry{};
+  entry.ino = ino;
+  entry.off = static_cast<std::int64_t>(ends.size() + 1);
+  entry.type = type;
+  entry.reclen = static_cast<std::uint16_t>(align_up(header + name.size() + 1, 8));
+  auto at = bytes.size();
+  bytes.resize(at + entry.reclen);  // Zero terminator and padding.
+  std::memcpy(bytes.data() + at, &entry, header);
+  std::memcpy(bytes.data() + at + header, name.data(), name.size());
+  ends.push_back(bytes.size());
+}
+int DirectorySource::entries(std::vector<Dirent>& out) {
+  Listing list;
+  list.full = &out;
+  return enumerate(list);
+}
+std::int64_t DirectorySource::seek_locked(std::int64_t off, int whence) {
+  const auto base = whence == 0 ? 0 : whence == 1 ? directory_position_ : -1;
+  if (base < 0 || off < -base || off > INT64_MAX - base) return -err::einval;
+  return directory_position_ = base + off;
+}
+std::int64_t DirectorySource::seek(std::int64_t off, int whence) {
+  std::lock_guard lock(mutex);
+  auto position = seek_locked(off, whence);
+  // A rewind begins a new scan. A position query must not discard a page.
+  const bool query = whence == 1 && off == 0;
+  if (listing_ && position >= 0 && !query && (!position || listing_->ends.empty()))
+    listing_.reset();
+  return position;
+}
+std::int64_t DirectorySource::getdents(void* out, std::uint64_t size) {
+  std::lock_guard lock(mutex);
+  if (!listing_) {
+    auto page = std::make_unique<Listing>();
+    if (auto r = enumerate(*page)) return r;
+    listing_ = std::move(page);
+  }
+  auto position = seek_locked(0, 1);
+  if (position < 0) return position;
+  const auto& ends = listing_->ends;
+  if (static_cast<std::uint64_t>(position) >= ends.size()) {
+    listing_.reset();
+    return 0;
+  }
+  if (!out && size) return -err::efault;
+  const auto start = position ? ends[position - 1] : 0;
+  const auto limit = start + std::min<std::uint64_t>(size, ends.back() - start);
+  const auto first = ends.begin() + position;
+  const auto next = std::upper_bound(first, ends.end(), limit);
+  if (next == first) return -err::einval;
+  const auto used = next[-1] - start;
+  auto advanced = seek_locked(next - ends.begin(), 0);
+  if (advanced < 0) return advanced;
+  std::memcpy(out, listing_->bytes.data() + start, used);
+  // Release the potentially large listing immediately. Keep a small EOF
+  // marker so the final zero-byte call needs no extra host enumeration.
+  if (next == ends.end()) *listing_ = {};
+  return static_cast<std::int64_t>(used);
+}
 std::int64_t fd_getdents(int fd, void* out, std::uint64_t size) {
   auto f = FdTable::get().file(fd);
-  if (!f) return -err::ebadf;
-  std::vector<Dirent> entries;
-  int r = f->entries(entries);
-  if (r) return r;
-  auto position = f->seek(0, 1);
-  if (position < 0) return position;
-  std::uint64_t used = 0;
-  while (static_cast<std::uint64_t>(position) < entries.size()) {
-    auto& d = entries[position];
-    auto len = align_up(19 + std::strlen(d.name) + 1, 8);
-    if (used + len > size) break;
-    d.off = ++position;
-    d.reclen = static_cast<std::uint16_t>(len);
-    std::memcpy(static_cast<char*>(out) + used, &d, len);
-    used += len;
-  }
-  if (!used && static_cast<std::uint64_t>(position) < entries.size()) return -err::einval;
-  f->seek(position, 0);
-  return used;
+  return f ? f->getdents(out, size) : -err::ebadf;
 }
 namespace {
 // bionic sys/stat.h __STAT64_BODY for ARM: stat and stat64 share this

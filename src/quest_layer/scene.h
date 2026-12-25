@@ -43,6 +43,7 @@ class Provider {
                                   Operation operation, std::vector<Entity>& entities, std::size_t mesh_budget);
   bool owns(XrSenseDataProviderBD provider) const { return handle && provider == handle; }
   bool pending() const { return step != Step::idle; }
+  bool querying() const { return step == Step::query; }
   void pause(const anchors::Runtime& runtime);
   void close(const anchors::Runtime& runtime);
 

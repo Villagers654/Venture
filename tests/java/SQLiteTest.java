@@ -3,13 +3,46 @@ import android.database.sqlite.*;
 import java.io.File;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** android.database.sqlite over the host's system SQLite; run by framework_sqlite_test.cpp through JNI. */
 public final class SQLiteTest {
   private static void check(boolean ok, String message) {
     if (!ok) throw new AssertionError(message);
+  }
+  private static void checkpoint(SQLiteDatabase db) {
+    try (Cursor c = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)) {
+      check(c.moveToFirst() && c.getInt(0) == 0, "WAL checkpoint");
+    }
+  }
+  private static void scatteredReads(String directory, boolean wal) {
+    var file = new File(directory, wal ? "scatter-wal.db" : "scatter.db");
+    try (var db = SQLiteDatabase.openOrCreateDatabase(file.getPath(), null)) {
+      if (wal) check(db.enableWriteAheadLogging(), "enable WAL for scattered reads");
+      db.execSQL("CREATE TABLE messages(id INTEGER PRIMARY KEY, sent INTEGER, data BLOB)");
+      db.execSQL("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<8192) "
+          + "INSERT INTO messages SELECT x, (x*7919)%8192, zeroblob(960) FROM n");
+      db.execSQL("CREATE INDEX by_date ON messages(sent)");
+      if (wal) checkpoint(db);
+      long large = file.length();
+      check(large > 2 * 1024 * 1024, "database exceeds the read threshold");
+      try (var other = SQLiteDatabase.openDatabase(file.getPath(), null, SQLiteDatabase.OPEN_READONLY);
+           var sum = other.compileStatement("SELECT sum(length(data)) FROM messages INDEXED BY by_date")) {
+        check(sum.simpleQueryForLong() == 8192L * 960, "scattered index reads");
+        // An idle second connection must not pin a Windows file view across transactions.
+        db.execSQL("DELETE FROM messages WHERE id>16");
+        db.execSQL("VACUUM");
+        if (wal) checkpoint(db);
+        check(file.length() < large, "vacuum can shrink an open database");
+        check(sum.simpleQueryForLong() == 16L * 960, "reader sees the vacuumed database");
+        db.execSQL("UPDATE messages SET data = zeroblob(2048)");
+        check(sum.simpleQueryForLong() == 16L * 2048, "reader sees new pages");
+        check(other.isDatabaseIntegrityOk(), "database intact after resize");
+      }
+    }
   }
   private interface Action { void run() throws Exception; }
   private static <T extends Throwable> T expect(Class<T> type, Action action, String message) {
@@ -21,6 +54,80 @@ public final class SQLiteTest {
     }
     throw new AssertionError(message + ": nothing thrown");
   }
+  private static void resultRows(SQLiteDatabase db) {
+    // Exercise full and partial integer batches and a storage-class change in
+    // the middle of a row. No row may be skipped, repeated or narrowed to int.
+    String series = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1100) ";
+    try (Cursor c = db.rawQuery(series + "SELECT i, -5000000000-i, CASE i WHEN 725 THEN 'text' "
+        + "WHEN 726 THEN NULL WHEN 727 THEN 0.5 WHEN 728 THEN x'FF' ELSE i*2 END FROM n", null)) {
+      check(c.getCount() == 1100, "batched row count");
+      for (int i = 1; i <= 1100; ++i) {
+        check(c.moveToNext() && c.getLong(0) == i && c.getLong(1) == -5000000000L - i, "batched integers");
+        switch (i) {
+          case 725 -> check("text".equals(c.getString(2)), "text after integers");
+          case 726 -> check(c.isNull(2), "NULL after integers");
+          case 727 -> check(c.getDouble(2) == 0.5, "double after integers");
+          case 728 -> check(c.getBlob(2)[0] == -1, "blob after integers");
+          default -> check(c.getLong(2) == i * 2L, "integer after mixed rows");
+        }
+      }
+    }
+    try (Cursor c = db.rawQuery(series + "SELECT CASE WHEN i=900 THEN abs(-9223372036854775808) ELSE i END FROM n", null)) {
+      expect(SQLiteException.class, c::getCount, "an error after a batch still reaches the cursor");
+    }
+    // A scalar consumes the first row only. The second row would raise integer overflow.
+    String sql = "SELECT 7, 'unused' UNION ALL SELECT abs(-9223372036854775808), 'later'";
+    try (var statement = db.compileStatement(sql)) {
+      check(statement.simpleQueryForLong() == 7 && "7".equals(statement.simpleQueryForString()),
+          "scalar reads just the first cell and releases the statement");
+    }
+    try (Cursor c = db.rawQuery(sql, null)) {
+      expect(SQLiteException.class, c::getCount, "cursors still evaluate every row");
+    }
+    try (var statement = db.compileStatement("SELECT NULL UNION ALL SELECT 1")) {
+      check(statement.simpleQueryForString() == null && statement.simpleQueryForLong() == 0, "scalar NULL");
+    }
+    // RETURNING is available from SQLite 3.35. Some older Windows hosts lack it.
+    try (var version = db.compileStatement("SELECT sqlite_version()")) {
+      String[] parts = version.simpleQueryForString().split("\\.");
+      if (Integer.parseInt(parts[0]) > 3 || Integer.parseInt(parts[1]) >= 35) {
+        db.setForeignKeyConstraintsEnabled(true);
+        db.execSQL("CREATE TABLE child(pid INTEGER REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)");
+        try (var insert = db.compileStatement("INSERT INTO child VALUES(1),(999) RETURNING pid")) {
+          expect(SQLiteConstraintException.class, insert::simpleQueryForLong, "scalar propagates a late commit error");
+        }
+        check(count(db, "child") == 0, "failed scalar write rolls back");
+        try (var insert = db.compileStatement("INSERT INTO child VALUES(1),(2) RETURNING pid")) {
+          check(insert.simpleQueryForLong() == 1 && count(db, "child") == 2, "all rows of a scalar write commit");
+        }
+        db.execSQL("DROP TABLE child");
+        db.setForeignKeyConstraintsEnabled(false);
+      }
+    }
+    try (var c = (SQLiteCursor) db.rawQuery("SELECT data, name FROM t WHERE id >= ? ORDER BY id",
+                                            new String[]{"1"})) {
+      check(c.getCount() == 2 && c.moveToFirst(), "both rows copied from SQLite");
+      var window = c.getWindow();
+      byte[] blob = c.getBlob(0);
+      blob[0] = 42;
+      check(c.getBlob(0)[0] == 1, "reading a BLOB does not expose the backing bytes");
+      c.setSelectionArguments(new String[]{"9"});
+      check(c.requery() && c.getCount() == 0 && c.getWindow() == window && window.getNumRows() == 0,
+          "empty requery clears the same window");
+      c.setSelectionArguments(new String[]{"2"});
+      check(c.requery() && c.moveToFirst() && c.isNull(0) && "beta".equals(c.getString(1)), "requery refills window");
+      var custom = new android.database.CursorWindow("custom") {
+        boolean wrote;
+        @Override public boolean putString(String value, int row, int col) {
+          wrote = true;
+          return super.putString(value, row, col);
+        }
+      };
+      c.setWindow(custom);
+      check(c.getCount() == 1 && custom.wrote && "beta".equals(custom.getString(0, 1)), "custom window callbacks");
+    }
+  }
+
   private static long count(SQLiteDatabase db, String table) {
     try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM " + table, null)) {
       check(c.moveToNext(), "count row");
@@ -28,8 +135,144 @@ public final class SQLiteTest {
     }
   }
 
+  // A writer may wait for a UI read before it decides whether to commit.
+  // Always release the transaction on timeout so a regression cannot hang the suite.
+  private static void checkSnapshot(SQLiteDatabase db, boolean commit, long expected) throws Exception {
+    if (commit) db.beginTransaction();
+    else db.beginTransactionNonExclusive();
+    var result = new FutureTask<Long>(() -> {
+      check(db.isOpen() && !db.inTransaction(), "reader has no transaction");
+      try (var statement = db.compileStatement("select count(*) from items where id >= ?")) {
+        statement.bindLong(1, 1);
+        check(statement.simpleQueryForLong() == expected, "statement reads the last commit");
+      }
+      return count(db, "items");
+    });
+    var other = new Thread(result);
+    try {
+      db.execSQL("INSERT INTO items DEFAULT VALUES");
+      check(count(db, "items") == expected + 1, "writer sees its own row");
+      db.beginTransaction();
+      try { db.setTransactionSuccessful(); } finally { db.endTransaction(); }
+      other.start();
+      check(result.get(5, TimeUnit.SECONDS) == expected, "cursor reads before writer ends");
+      if (commit) db.setTransactionSuccessful();
+    } finally {
+      db.endTransaction();
+      other.join(5000);
+    }
+    check(count(db, "items") == expected + (commit ? 1 : 0), "commit or rollback visible");
+  }
+
+  private static void checkPrimary(SQLiteDatabase db, String sql, long expected) throws Exception {
+    var started = new CountDownLatch(1);
+    var result = new FutureTask<Long>(() -> {
+      started.countDown();
+      try (var statement = db.compileStatement(sql)) {
+        return statement.simpleQueryForLong();
+      }
+    });
+    var other = new Thread(result);
+    db.beginTransaction();
+    try {
+      other.start();
+      check(started.await(5, TimeUnit.SECONDS), "worker started");
+      expect(TimeoutException.class, () -> result.get(150, TimeUnit.MILLISECONDS), "must wait for primary");
+    } finally {
+      db.endTransaction();
+      other.join(5000);
+    }
+    check(result.get(5, TimeUnit.SECONDS) == expected, "reader used primary for " + sql);
+  }
+
+  private static void wal(String directory) throws Exception {
+    File file = new File(directory, "wal ü.sqlite3");
+    int flags = SQLiteDatabase.CREATE_IF_NECESSARY | SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING;
+    try (var db = SQLiteDatabase.openDatabase(file.getPath(), null, flags)) {
+      check(db.isWriteAheadLoggingEnabled(), "open flag enabled WAL");
+      try (Cursor c = db.rawQuery("PRAGMA journal_mode;", null)) {
+        check(c.moveToFirst() && "wal".equalsIgnoreCase(c.getString(0)), "host confirmed WAL");
+      }
+      db.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY)");
+      db.execSQL("INSERT INTO items DEFAULT VALUES");
+      checkSnapshot(db, true, 1);
+      checkPrimary(db, "SELECT last_insert_rowid()", 2);
+      // A column named like a connection-local function must not disable
+      // snapshots for every subsequent transaction on this database.
+      db.execSQL("CREATE TABLE audit (changes INTEGER, temp REAL)");
+      db.execSQL("INSERT INTO audit VALUES (7, 1.5)");
+      checkPrimary(db, "SELECT changes()", 1);
+      checkPrimary(db, "SELECT [changes] /* local */ ()", 1);
+      checkSnapshot(db, false, 2);
+      var readColumn = new FutureTask<Long>(() -> {
+        try (var query = db.compileStatement("SELECT changes FROM audit")) {
+          return query.simpleQueryForLong();
+        }
+      });
+      db.beginTransaction();
+      try {
+        db.execSQL("UPDATE audit SET changes = 8");
+        new Thread(readColumn).start();
+        check(readColumn.get(5, TimeUnit.SECONDS) == 7, "ordinary column reads the last commit");
+      } finally { db.endTransaction(); }
+      db.execSQL("ALTER TABLE items ADD COLUMN label TEXT");
+      checkSnapshot(db, true, 2);
+      db.disableWriteAheadLogging();
+      check(!db.isWriteAheadLoggingEnabled(), "secondary closed before disabling WAL");
+      checkPrimary(db, "SELECT count(*) FROM items", 3);
+      check(db.enableWriteAheadLogging(), "WAL re-enabled");
+      checkSnapshot(db, false, 3);
+      try (Cursor c = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)) {
+        check(c.moveToFirst() && c.getInt(0) == 0, "checkpoint finished");
+      }
+      checkSnapshot(db, false, 3);
+      db.execSQL("VACUUM");
+      checkSnapshot(db, false, 3);
+      try (Cursor c = db.rawQuery("PRAGMA main.incremental_vacuum(1)", null)) { c.getCount(); }
+      checkSnapshot(db, false, 3);
+      for (String sql : new String[]{"PRAGMA auto_vacuum", "PRAGMA main.freelist_count", "PRAGMA mmap_size",
+                                     "PRAGMA quick_check(1)"}) {
+        try (Cursor c = db.rawQuery(sql, null)) { c.getCount(); }
+      }
+      checkSnapshot(db, false, 3);
+      try (Cursor c = db.rawQuery("PRAGMA main.journal_mode=DELETE", null)) {
+        check(c.moveToFirst() && !db.isWriteAheadLoggingEnabled(), "direct journal mode change");
+      }
+      try (Cursor c = db.rawQuery("PRAGMA journal_mode(WAL)", null)) {
+        check(c.moveToFirst() && db.isWriteAheadLoggingEnabled(), "direct WAL request");
+      }
+      checkSnapshot(db, false, 3);
+
+      // An unqualified name may now resolve to a different table on the primary.
+      db.execSQL("CREATE TEMP TABLE items (id INTEGER PRIMARY KEY)");
+      db.execSQL("VACUUM");
+      checkPrimary(db, "SELECT count(*) FROM items", 0);
+    }
+    try (var db = SQLiteDatabase.openDatabase(file.getPath(), null, flags)) {
+      db.execSQL("CREATE TABLE [temp].items (id INTEGER PRIMARY KEY)");
+      checkPrimary(db, "SELECT count(*) FROM items", 0);
+    }
+    try (var db = SQLiteDatabase.openDatabase(file.getPath(), null, flags)) {
+      db.execSQL("ATTACH DATABASE ':memory:' AS aux");
+      db.execSQL("CREATE TABLE aux.attached (id INTEGER PRIMARY KEY)");
+      checkPrimary(db, "SELECT count(*) FROM aux.attached", 0);
+    }
+    try (var db = SQLiteDatabase.openDatabase(file.getPath(), null, flags)) {
+      db.execSQL("PRAGMA reverse_unordered_selects = ON");
+      checkPrimary(db, "SELECT count(*) FROM items", 3);
+    }
+    try (var db = SQLiteDatabase.openDatabase(file.getPath(), null, SQLiteDatabase.OPEN_READONLY)) {
+      check(!db.enableWriteAheadLogging(), "read-only database refuses WAL");
+      check(count(db, "items") == 3, "only committed rows survive reopen");
+    }
+    try (var db = SQLiteDatabase.openDatabase("", null, flags)) {
+      check(!db.isWriteAheadLoggingEnabled(), "SQLite declines WAL on a temporary database");
+    }
+  }
+
   public static void run(String directory) throws Exception {
     var db = SQLiteDatabase.create(null);
+    check(!db.enableWriteAheadLogging(), "in-memory database refuses WAL");
     db.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, score REAL, data BLOB, note TEXT, v, w);");
     db.execSQL("INSERT INTO t(name, score, data, note) VALUES(?, ?, ?, ?)",
                new Object[]{"alpha", 1.5f, new byte[]{1, 2, 3}, null});
@@ -47,6 +290,7 @@ public final class SQLiteTest {
       check(c.getColumnIndex("t.name") == 1 && c.getColumnIndex("NAME") == -1, "SQLiteCursor column names are exact");
       check(!c.moveToNext() && c.isAfterLast(), "rows end");
     }
+    resultRows(db);
     try (Cursor c = db.rawQuery("SELECT v, w FROM t WHERE name = 'beta'", null)) {
       check(c.moveToNext() && c.getType(0) == Cursor.FIELD_TYPE_INTEGER && c.getLong(0) == 7
           && c.getType(1) == Cursor.FIELD_TYPE_INTEGER && c.getLong(1) == 1, "Integer and Boolean bind as integers");
@@ -147,6 +391,8 @@ public final class SQLiteTest {
     check(!db.isOpen(), "closed");
     expect(IllegalStateException.class, () -> db.rawQuery("SELECT 1", null), "closed databases refuse work");
 
+    scatteredReads(directory, false);
+    scatteredReads(directory, true);
     var file = new File(directory, "ga ü.sqlite3");
     var disk = SQLiteDatabase.openOrCreateDatabase(file.getPath(), null);
     check(disk.getPath().equals(file.getPath()) && !disk.isReadOnly(), "file database path");
@@ -169,5 +415,6 @@ public final class SQLiteTest {
         SQLiteDatabase.OPEN_READONLY | SQLiteDatabase.CREATE_IF_NECESSARY);
     check(both.isReadOnly() && created.isFile(), "OPEN_READONLY | CREATE_IF_NECESSARY creates the database");
     both.close();
+    wal(directory);
   }
 }

@@ -13,4 +13,6 @@ namespace venture::android::elf {
 std::vector<std::string> exports(std::span<const std::uint8_t> library);
 // Its DT_SONAME, or empty.
 std::string soname(std::span<const std::uint8_t> library);
+// Whether the dynamic linker must resolve this exact DT_NEEDED name at load time.
+bool needs(std::span<const std::uint8_t> library, std::string_view name);
 }  // namespace venture::android::elf

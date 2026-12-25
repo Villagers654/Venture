@@ -26,6 +26,7 @@ const auto transient = reinterpret_cast<Destructor>(static_cast<std::intptr_t>(-
 
 struct Api {
   int (*cacheflush)(sqlite3*) = nullptr;
+  int (*stmt_readonly)(sqlite3_stmt*) = nullptr;
   int (*open_v2)(const char*, sqlite3**, int, const char*);
   int (*close_v2)(sqlite3*);
   int (*extended_result_codes)(sqlite3*, int);
@@ -77,6 +78,7 @@ const Api* api() {
     bind(a.last_insert_rowid, "sqlite3_last_insert_rowid"); bind(a.extended_errcode, "sqlite3_extended_errcode");
     bind(a.errmsg16, "sqlite3_errmsg16"); bind(a.errstr, "sqlite3_errstr");
     a.cacheflush = reinterpret_cast<decltype(a.cacheflush)>(platform::sqlite_symbol("sqlite3_db_cacheflush"));
+    a.stmt_readonly = reinterpret_cast<decltype(a.stmt_readonly)>(platform::sqlite_symbol("sqlite3_stmt_readonly"));
     return complete ? &a : nullptr;
   }();
   return loaded;
@@ -84,6 +86,7 @@ const Api* api() {
 
 jclass native_class, long_class, double_class, integer_class, string_class, list_class, bytes_class, object_class;
 jmethodID make_exception, long_value_of, double_value_of, integer_value_of, list_add, long_value, double_value;
+jmethodID add_integer_rows;
 
 jstring utf16(JNIEnv* env, const void* text, std::size_t units) {
   return env->NewString(static_cast<const jchar*>(text), static_cast<jsize>(units));
@@ -209,7 +212,7 @@ jlong JNICALL native_open(JNIEnv* env, jclass, jbyteArray path, jint flags) {
   std::vector<char> name(static_cast<std::size_t>(env->GetArrayLength(path)));
   env->GetByteArrayRegion(path, 0, static_cast<jsize>(name.size()), reinterpret_cast<jbyte*>(name.data()));
   sqlite3* db = nullptr;
-  const int result = api()->open_v2(name.data(), &db, flags, nullptr);
+  const int result = api()->open_v2(name.data(), &db, flags, platform::sqlite_read_vfs());
   if (result != sqlite_ok) {
     if (db) {
       throw_sqlite(env, db, ascii(env, "Could not open database"));
@@ -271,13 +274,46 @@ jlong JNICALL native_execute(JNIEnv* env, jclass, jlong handle, jstring sql, job
   if (mode == 2) return api()->changes(db) > 0 ? api()->last_insert_rowid(db) : -1;
   return 0;
 }
-void JNICALL native_query(JNIEnv* env, jclass, jlong handle, jstring sql, jobjectArray args, jobject rows) {
+// Transfer integer lists in batches instead of making one JNI call per boxed
+// value. Stop on the first mixed row and let the normal path consume it.
+int integer_rows(JNIEnv* env, sqlite3_stmt* statement, jobject rows, int columns) {
+  constexpr int capacity = 512;
+  jlong data[capacity];
+  jlongArray batch = nullptr;
+  int rc = sqlite_row;
+  while (rc == sqlite_row) {
+    int count = 0;
+    while (count + columns <= capacity && rc == sqlite_row) {
+      int i = 0;
+      for (; i < columns && api()->column_type(statement, i) == type_integer; ++i)
+        data[count + i] = api()->column_int64(statement, i);
+      if (i != columns) break;
+      count += columns;
+      rc = api()->step(statement);
+    }
+    if (!count) break;
+    if (!batch) batch = env->NewLongArray(count);
+    if (!batch) return sqlite_done;
+    env->SetLongArrayRegion(batch, 0, count, data);
+    if (env->ExceptionCheck()) return sqlite_done;
+    env->CallStaticVoidMethod(native_class, add_integer_rows, rows, batch, count, columns);
+    if (env->ExceptionCheck()) return sqlite_done;
+    if (count + columns <= capacity) break;  // Partial batch, mixed row or end.
+  }
+  if (batch) env->DeleteLocalRef(batch);
+  return rc;
+}
+void JNICALL native_query(JNIEnv* env, jclass, jlong handle, jstring sql, jobjectArray args, jobject rows,
+                          jboolean first_cell) {
   auto* db = db_of(handle);
   Statement statement;
   if (!prepare(env, db, sql, statement) || !statement.handle || !bind(env, db, statement.handle, args)) return;
-  const int columns = api()->column_count(statement.handle);
+  const int columns = first_cell ? 1 : api()->column_count(statement.handle);
+  unsigned seen = 0;
   for (;;) {
-    const int result = api()->step(statement.handle);
+    int result = api()->step(statement.handle);
+    if (result == sqlite_row && ++seen == 33 && columns > 0 && columns <= 16)
+      result = integer_rows(env, statement.handle, rows, columns);
     if (result == sqlite_done) return;
     if (result != sqlite_row) {
       throw_sqlite(env, db);
@@ -294,6 +330,16 @@ void JNICALL native_query(JNIEnv* env, jclass, jlong handle, jstring sql, jobjec
     env->CallBooleanMethod(rows, list_add, row);
     env->DeleteLocalRef(row);
     if (env->ExceptionCheck()) return;
+    if (first_cell) {
+      // Read-only scalars are done. A write with RETURNING can still fail at
+      // commit (e.g. a deferred constraint). Step it to completion without
+      // allocating the discarded results. Be conservative on older hosts.
+      if (api()->stmt_readonly && api()->stmt_readonly(statement.handle)) return;
+      int rc;
+      do { rc = api()->step(statement.handle); } while (rc == sqlite_row);
+      if (rc != sqlite_done) throw_sqlite(env, db);
+      return;
+    }
   }
 }
 
@@ -322,13 +368,14 @@ void register_natives(JNIEnv* env) {
   long_value = env->GetMethodID(long_class, "longValue", "()J");
   double_value = env->GetMethodID(double_class, "doubleValue", "()D");
   list_add = env->GetMethodID(list_class, "add", "(Ljava/lang/Object;)Z");
+  add_integer_rows = env->GetStaticMethodID(native_class, "addIntegerRows", "(Ljava/util/List;[JII)V");
   if (env->ExceptionCheck()) return;
 #define METHOD(name, signature, function) {const_cast<char*>(name), const_cast<char*>(signature), reinterpret_cast<void*>(function)}
   const JNINativeMethod methods[]{
       METHOD("open", "([BI)J", native_open), METHOD("close", "(J)V", native_close),
       METHOD("prepare", "(JLjava/lang/String;)[Ljava/lang/Object;", native_prepare),
       METHOD("execute", "(JLjava/lang/String;[Ljava/lang/Object;I)J", native_execute),
-      METHOD("query", "(JLjava/lang/String;[Ljava/lang/Object;Ljava/util/List;)V", native_query)};
+      METHOD("queryRows", "(JLjava/lang/String;[Ljava/lang/Object;Ljava/util/List;Z)V", native_query)};
 #undef METHOD
   env->RegisterNatives(native_class, methods, static_cast<jint>(std::size(methods)));
 }

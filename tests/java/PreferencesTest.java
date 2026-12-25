@@ -33,6 +33,37 @@ public final class PreferencesTest {
     main.post(task);
     return task;
   }
+  static void applyBatches(Path root) throws Exception {
+    var file = root.resolve("batches.xml");
+    var store = new XmlPreferences(file);
+    var seen = new ArrayList<Integer>();
+    store.registerOnSharedPreferenceChangeListener((prefs, key) -> {
+      if (key.equals("value")) seen.add(prefs.getInt(key, -1));
+    });
+    var observer = new FutureTask<Integer>(() -> new XmlPreferences(file).getInt("value", -1));
+    var release = blockDisk();
+    try {
+      store.edit().putInt("value", 1).putString("old", "before").apply();
+      store.edit().putInt("value", 2).apply();
+      QueuedWork.queue(observer, false);
+      store.edit().clear().putInt("value", 3).apply();
+      store.edit().putInt("value", 4).apply();
+      check(seen.equals(List.of(1, 2, 3, 4)), "each apply publishes and notifies before the batch is saved");
+      check(!Files.exists(file) && QueuedWork.hasPendingWork(), "disk work stays queued");
+    } finally { release.countDown(); }
+    check(observer.get(3, TimeUnit.SECONDS) == 2, "queued work sees the preceding batch only");
+    check(store.edit().commit(), "empty commit waits for applied changes");
+    check(new XmlPreferences(file).getAll().equals(Map.of("value", 4)), "last batch persists clear and updates");
+
+    // Apps may hold this public monitor across a read-modify-write and commit.
+    // Use a bounded queue barrier so a writer that needs the monitor fails promptly.
+    synchronized (store) {
+      store.edit().putInt("value", 5).apply();
+      var saved = new FutureTask<Integer>(() -> new XmlPreferences(file).getInt("value", -1));
+      QueuedWork.queue(saved, false);
+      check(saved.get(3, TimeUnit.SECONDS) == 5, "writer runs while the app holds the store monitor");
+    }
+  }
   public static class SavingActivity extends Activity {
     protected void onPause() { preferences.edit().putString("lifecycle", "paused").apply(); }
     protected void onStop() { preferences.edit().putString("lifecycle", "stopped").apply(); }
@@ -56,6 +87,7 @@ public final class PreferencesTest {
     field.setAccessible(true); field.setBoolean(activity, true);
   }
   private static void exercise(Path root, AtomicInteger writeFailures) throws Exception {
+    onMain(() -> { applyBatches(root); return null; }).get(5, TimeUnit.SECONDS);
     Path file = root.resolve("preferences.xml");
     // Android starts empty when the file is unreadable (Talsec creates an empty one first).
     Path empty = Files.createFile(root.resolve("empty.xml"));
@@ -171,8 +203,12 @@ public final class PreferencesTest {
     // product test hook: a regular file cannot be the preference directory.
     Path obstacle = root.resolve("not-a-directory"); Files.writeString(obstacle, "test");
     var broken = new XmlPreferences(obstacle.resolve("failed.xml"));
-    broken.edit().putBoolean("memory", true).apply();
-    check(!QueuedWork.finishPendingWrites() && QueuedWork.getFailureCount() == 1, "drain reports asynchronous IO failure");
+    release = blockDisk();
+    try {
+      for (int i = 0; i < 16; ++i) broken.edit().putBoolean("memory", i % 2 != 0).apply();
+    } finally { release.countDown(); }
+    check(!QueuedWork.finishPendingWrites() && QueuedWork.getFailureCount() == 1,
+        "sixteen adjacent applies result in exactly one failed disk attempt");
     check(broken.getBoolean("memory", false) && writeFailures.get() == 1, "failed asynchronous write logs and keeps published memory without throwing from apply");
     check(!broken.edit().putBoolean("memory", false).commit() && !broken.getBoolean("memory", true), "commit returns disk failure while retaining memory publication");
 

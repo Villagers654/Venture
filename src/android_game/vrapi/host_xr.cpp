@@ -5,6 +5,8 @@
 // (xr/host_extensions.h) plus the Android ones, each only where offered.
 #include "android_game/vrapi/platform_xr.h"
 
+#include "common/android/xr_startup.h"
+
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -179,6 +181,15 @@ void initialize(HostXr &h, JavaVM *vm, jobject activity) {
   log::info("xr", "Host runtime {} with {} of its {} extensions", h.runtime_name, h.enabled_extensions.size(),
             h.available_extensions.size());
 }
+
+// Only initialize the runtime away from the looper. Session creation stays
+// on the game's graphics thread. ovrJava supplies a global activity reference.
+void start_runtime(HostXr &h, JavaVM *vm, jobject activity) {
+  if (!android::xr_startup::pico_looper()) return initialize(h, vm, activity);
+  log::info("xr", "Starting OpenXR away from the game's Android looper");
+  if (!android::xr_startup::on_fresh_thread(vm, [&] { initialize(h, vm, activity); }))
+    h.error = "The headset's OpenXR startup thread could not initialize VR";
+}
 }  // namespace
 
 HostXr &host_xr() {
@@ -191,7 +202,7 @@ HostXr &host_xr() {
   if (!started) {
     if (auto *vm = vrapi_native::java_vm()) {
       started = true;
-      initialize(h, vm, vrapi_native::activity());
+      start_runtime(h, vm, vrapi_native::activity());
       if (!h.available) log::warn("xr", "VR is unavailable: {}", h.error);
     }
   }

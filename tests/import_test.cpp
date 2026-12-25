@@ -393,6 +393,51 @@ TEST_CASE("APKs and archives are read through miniz from files and memory") {
   CHECK_THROWS(archive.extract(*dex, [](auto) {}, stop.get_token()));
 }
 
+TEST_CASE("loose import streams small and resumed expansion files and detects a changed size") {
+  Directory d;
+  const auto game = d.root / "game.apk";
+  const auto expansion = d.root / "main.7.com.example.game.obb";
+  apk(game, "com.example.game", 7);
+  for (const std::size_t size : {0u, 13u, (1u << 20) - 1, 1u << 20, (1u << 20) + 27}) {
+    CAPTURE(size);
+    std::string contents(size, 'a');
+    if (size) contents.back() = 'b';
+    write(expansion, contents);
+    auto found = import::open_local(game);
+    REQUIRE(found.size() == 1);
+    const auto &source = *found.front();
+    REQUIRE(source.data.size() == 1);
+    const auto &file = source.data.front();
+    const auto read = [&](std::uint64_t offset) {
+      std::string out;
+      source.read(file, [&](auto bytes) { out.append(bytes.begin(), bytes.end()); }, {}, offset);
+      return out;
+    };
+    CHECK(read(0) == contents);
+    if (size >= android::adb::kPullBlock)
+      CHECK(read(android::adb::kPullBlock) == contents.substr(android::adb::kPullBlock));
+    std::stop_source stop;
+    stop.request_stop();
+    CHECK_THROWS(source.read(file, [](auto) {}, stop.get_token()));
+    if (size > (1u << 20)) {
+      std::stop_source pause;
+      std::size_t received = 0;
+      CHECK_THROWS(source.read(file, [&](auto chunk) {
+        received += chunk.size();
+        pause.request_stop();
+      }, pause.get_token()));
+      CHECK(received == (1u << 20));
+    }
+    write(expansion, contents + "extra");
+    CHECK_THROWS(read(0));
+    if (size) {
+      contents.pop_back();
+      write(expansion, contents);
+      CHECK_THROWS(read(0));
+    }
+  }
+}
+
 namespace {
 // Documents as a system picker hands them out (Android's SAF): addresses
 // ("doc://<name>"), each read through a path the host gives for it. Here the

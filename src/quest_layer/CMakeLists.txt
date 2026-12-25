@@ -8,8 +8,15 @@ include(${PROJECT_SOURCE_DIR}/cmake/OpenXRSdk.cmake)
 include(${PROJECT_SOURCE_DIR}/cmake/QuestLayerExtensions.cmake)
 
 add_library(venture_quest_layer_core STATIC layer.cpp anchors.cpp scene.cpp records.cpp frame_timing.cpp
+  hands.cpp hand_actions.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/xr/hands.cpp
   ${PROJECT_SOURCE_DIR}/src/runtime/core/device_identity.cpp)
-target_include_directories(venture_quest_layer_core PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
+if(ANDROID)
+  # Our PC runtime has an android/looper.h, too. Use the NDK for angle includes.
+  target_compile_options(venture_quest_layer_core PRIVATE -iquote ${PROJECT_SOURCE_DIR}/src/runtime)
+else()
+  target_include_directories(venture_quest_layer_core PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
+endif()
 target_include_directories(venture_quest_layer_core PUBLIC ${PROJECT_SOURCE_DIR}/src
   PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_definitions(venture_quest_layer_core PUBLIC
@@ -23,7 +30,7 @@ endif()
 if(ANDROID)
   target_sources(venture_quest_layer_core PRIVATE android_overlay.cpp
     ${PROJECT_SOURCE_DIR}/src/runtime/xr/stats_panel.cpp)
-  target_link_libraries(venture_quest_layer_core PUBLIC log EGL GLESv3 vulkan)
+  target_link_libraries(venture_quest_layer_core PUBLIC android log EGL GLESv3 vulkan)
   option(VENTURE_TEST_XR_FALLBACKS "Exercise Android OpenXR fallbacks on capable hardware (test builds only)" OFF)
   if(VENTURE_TEST_XR_FALLBACKS)
     target_compile_definitions(venture_quest_layer_core PRIVATE VENTURE_TEST_XR_FALLBACKS)

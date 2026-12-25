@@ -1,5 +1,6 @@
 package com.venture.runtime;
 
+import android.app.QueuedWork;
 import android.content.SharedPreferences;
 import java.nio.file.*;
 import java.util.*;
@@ -18,12 +19,13 @@ public final class XmlPreferences implements SharedPreferences {
   // Confined to the QueuedWork writer, including reentrant inline writes.
   private long diskGeneration;
   // Opt-in menu quit barriers. QueuedWork owns write accounting and failures.
-  public static boolean finishPendingWrites() { return android.app.QueuedWork.finishPendingWrites(); }
+  public static boolean finishPendingWrites() { return QueuedWork.finishPendingWrites(); }
   public static boolean writesQuiet() {
-    return android.app.QueuedWork.getFailureCount() == 0 && android.app.QueuedWork.writesQuiet(1000);
+    return QueuedWork.getFailureCount() == 0 && QueuedWork.writesQuiet(1000);
   }
   private final Path file;
   private final Map<String, Object> values = new HashMap<>();
+  private PendingApply pendingApply;
   private final Set<OnSharedPreferenceChangeListener> listeners = new HashSet<>();
   public XmlPreferences(Path path) {
     file = path;
@@ -159,6 +161,27 @@ public final class XmlPreferences implements SharedPreferences {
       return false;
     } finally { trace("persist", version, TRACE ? System.nanoTime() - begin : 0, success, next.size()); }
   }
+  // Publications still synchronize with the public getters. The writer takes
+  // only the private values lock. An app may hold the store or editor monitor
+  // while it waits for a synchronous commit behind this write.
+  private final class PendingApply implements java.util.function.BooleanSupplier {
+    CompletableFuture<Boolean> written;
+    private Map<String, Object> snapshot;
+    private long version;
+
+    void capture() {
+      snapshot = new HashMap<>(values);
+      version = generation;
+      pendingApply = null;
+    }
+    @Override public boolean getAsBoolean() {
+      synchronized (values) {
+        if (snapshot == null) capture();
+      }
+      return save(snapshot, version);
+    }
+  }
+
   private final class Edit implements Editor {
     private final Map<String, Object> updates = new HashMap<>();
     private boolean clear;
@@ -191,38 +214,54 @@ public final class XmlPreferences implements SharedPreferences {
       clear = true;
       return this;
     }
+    // Called with the editor and values locked, in that order.
+    private List<String> applyChanges() {
+      Set<String> changed = new LinkedHashSet<>();
+      if (clear) {
+        changed.addAll(values.keySet());
+        values.clear();
+        clear = false;
+      }
+      updates.forEach((k, v) -> {
+        if (!Objects.equals(values.get(k), v)) {
+          changed.add(k);
+          if (v == null) values.remove(k);
+          else values.put(k, v);
+        }
+      });
+      updates.clear();
+      return new ArrayList<>(changed);
+    }
     private Publication publish(boolean synchronous) {
       Map<String, Object> next;
       List<String> changedKeys;
       List<OnSharedPreferenceChangeListener> callbacks;
       long version;
       synchronized (XmlPreferences.this) {
-        next = new HashMap<>(values);
-        Set<String> changed = new LinkedHashSet<>();
-        synchronized (this) {
-          if (clear) {
-            changed.addAll(next.keySet());
-            next.clear();
-            clear = false;
-          }
-          updates.forEach((k, v) -> {
-            if (!Objects.equals(next.get(k), v)) {
-              changed.add(k);
-              if (v == null) next.remove(k);
-              else next.put(k, v);
-            }
-          });
-          updates.clear();
-        }
-        version = ++generation;
-        values.clear();
-        values.putAll(next);
-        changedKeys = new ArrayList<>(changed);
         callbacks = new ArrayList<>(listeners);
+        synchronized (this) {
+          synchronized (values) {
+            // Preserve the state visible to intervening work and give each commit its own result.
+            if (pendingApply != null && (synchronous || !QueuedWork.isLastQueuedWrite(pendingApply.written)))
+              pendingApply.capture();
+            changedKeys = applyChanges();
+            version = ++generation;
+            if (!synchronous) {
+              if (pendingApply == null) {
+                var write = new PendingApply();
+                // Asynchronous submissions never run inline, even on the worker.
+                write.written = QueuedWork.queueWrite(write);
+                pendingApply = write;
+              }
+              return new Publication(changedKeys, callbacks, version, pendingApply.written);
+            }
+            next = new HashMap<>(values);
+          }
+        }
       }
       // A worker-thread submission can perform IO inline. Leave the memory
       // monitor first; diskGeneration prevents older snapshots rolling it back.
-      var written = android.app.QueuedWork.queueWrite(() -> save(next, version), synchronous);
+      var written = QueuedWork.queueWrite(() -> save(next, version), true);
       return new Publication(changedKeys, callbacks, version, written);
     }
 

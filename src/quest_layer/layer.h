@@ -9,7 +9,8 @@
 //  - where the runtime has XR_FB_display_refresh_rate but refuses a rate it
 //    lists, the request succeeds and the runtime keeps its rate, as a Quest
 //    game expects of a listed rate.
-// Everything follows from what the runtime reports; nothing names a headset.
+// Some compositor workarounds depend on PICO's reported runtime name. No
+// decision depends on the game's title or on a particular headset model.
 #include <openxr/openxr.h>
 #include <openxr/openxr_loader_negotiation.h>
 

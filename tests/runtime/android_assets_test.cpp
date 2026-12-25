@@ -7,6 +7,8 @@
 #include "common/paths.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <array>
+#include <barrier>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +16,48 @@
 
 using namespace venture;
 using namespace venture::android;
+
+TEST_CASE("android assets: the DEFLATE end marker can start on a fresh input chunk") {
+  auto& assets = PackageAssets::get();
+  REQUIRE(assets.open_apk(test::android_fixture("deflate-boundary.apk")));
+  for (const auto first : {0, 1, 16384, 65530}) {
+    CAPTURE(first);
+    auto stream = assets.open("assets/boundary.bin");
+    REQUIRE(stream);
+    REQUIRE(stream->length() == 65531);
+    std::vector<unsigned char> bytes(stream->length());
+    REQUIRE(stream->read(bytes.data(), first) == first);
+    REQUIRE(stream->read(bytes.data() + first, bytes.size() - first) == 65531 - first);
+    REQUIRE(stream->read(bytes.data(), 1) == 0);
+    for (std::size_t i = 0; i < bytes.size(); ++i)
+      if (bytes[i] != i % 251) FAIL("unexpected byte at ", i);
+    REQUIRE(stream->seek(0, 0) == 0);
+    CHECK(stream->seek(0, 2) == 65531);
+  }
+  // Reading ahead for the second byte would cross a truncated block.
+  // The first 777 bytes can still be read without touching its missing tail.
+  REQUIRE(assets.open_apk(test::android_fixture("deflate-short.apk")));
+  auto short_stream = assets.open("assets/boundary.bin");
+  REQUIRE(short_stream);
+  unsigned char prefix[778];
+  REQUIRE(short_stream->read(prefix, 1) == 1);
+  REQUIRE(short_stream->read(prefix + 1, 1) == 1);
+  REQUIRE(short_stream->read(prefix + 2, 775) == 775);
+  for (int i = 0; i < 777; ++i)
+    if (prefix[i] != i % 251) FAIL("unexpected prefix byte at ", i);
+  CHECK(short_stream->read(prefix + 777, 1) == -err::io);
+  for (const char* file : {"deflate-truncated.apk", "deflate-trailing.apk", "deflate-overflow.apk"}) {
+    CAPTURE(file);
+    REQUIRE(assets.open_apk(test::android_fixture(file)));
+    auto stream = assets.open("assets/boundary.bin");
+    REQUIRE(stream);
+    std::vector<unsigned char> bytes(stream->length() + 1, 0xff);
+    CHECK(stream->read(bytes.data(), stream->length()) == -err::io);
+    CHECK(bytes.back() == 0xff);
+    CHECK(stream->read(bytes.data(), 1) == -err::io);
+    CHECK(stream->seek(0, 0) == -err::io);
+  }
+}
 namespace {
 const std::filesystem::path fixture_dir = test::android_fixture_dir();
 std::string path(const char* name) { return (fixture_dir / name).string(); }
@@ -176,6 +220,147 @@ TEST_CASE("android ZIP: seek boundaries, CRC failure and atomic index replacemen
   CHECK(plain->read(bytes, 16) == 16);
   CHECK(bytes[15] == 15);
 }
+TEST_CASE("android ZIP: repeated seeks reuse decoded bytes and still validate the last read") {
+  auto& assets = PackageAssets::get();
+  REQUIRE(assets.open_apk(path("test.apk")));
+  auto stream = assets.open("assets/random.bin");
+  REQUIRE(stream);
+  std::vector<unsigned char> reference(stream->length());
+  REQUIRE(stream->read(reference.data(), reference.size()) == static_cast<std::int64_t>(reference.size()));
+  auto other = assets.open("assets/random.bin");
+  REQUIRE(other);
+  REQUIRE(assets.open_apk(path("bad-crc.apk")));
+  for (const auto pos : {131071, 5, 131077, 65000, 0, 260000, 90000, 262143}) {
+    CAPTURE(pos);
+    REQUIRE(stream->seek(pos, 0) == pos);
+    unsigned char bytes[4096];
+    auto n = std::min(sizeof(bytes), reference.size() - pos);
+    REQUIRE(stream->read(bytes, sizeof(bytes)) == static_cast<std::int64_t>(n));
+    CHECK(std::equal(bytes, bytes + n, reference.begin() + pos));
+    CHECK(stream->seek(0, 1) == static_cast<std::int64_t>(pos + n));
+    CHECK(other->seek(0, 1) == 0);
+  }
+  auto damaged = assets.open("assets/deflated.bin");
+  REQUIRE(damaged);
+  REQUIRE(damaged->seek(-10, 2) == 149990);
+  REQUIRE(damaged->seek(5, 0) == 5);
+  REQUIRE(damaged->seek(-1, 2) == 149999);
+  char byte;
+  CHECK(damaged->read(&byte, 1) == -err::io);
+  CHECK(damaged->seek(5, 0) == -err::io);
+}
+TEST_CASE("android ZIP: short probes and bulk reads agree across rewind and CRC failure") {
+  auto& assets = PackageAssets::get();
+  const std::string_view pattern("Hello Venture!\0", 15);
+  for (int first : {1, 64, 1023, 1024, 1025, 65536}) {
+    CAPTURE(first);
+    REQUIRE(assets.open_apk(path("test.apk")));
+    auto stream = assets.open("assets/deflated.bin");
+    REQUIRE(stream);
+    REQUIRE(stream->length() == 150000);
+    std::vector<char> bytes(stream->length());
+    REQUIRE(stream->read(bytes.data(), first) == first);
+    REQUIRE(stream->read(bytes.data() + first, 1) == 1);
+    REQUIRE(stream->read(bytes.data() + first + 1, 149999 - first) == 149999 - first);
+    for (std::size_t i = 0; i < bytes.size(); ++i)
+      if (bytes[i] != pattern[i % pattern.size()]) FAIL("unexpected byte at ", i);
+    REQUIRE(stream->seek(0, 0) == 0);
+    std::vector<char> again(bytes.size());
+    REQUIRE(stream->read(again.data(), again.size()) == 150000);
+    CHECK(again == bytes);
+
+    REQUIRE(assets.open_apk(path("bad-crc.apk")));
+    auto damaged = assets.open("assets/deflated.bin");
+    REQUIRE(damaged);
+    REQUIRE(damaged->read(bytes.data(), first) == first);
+    REQUIRE(damaged->read(bytes.data() + first, 149999 - first) == 149999 - first);
+    CHECK(damaged->read(bytes.data(), 1) == -err::io);
+    CHECK(damaged->read(bytes.data(), 1) == -err::io);
+  }
+}
+TEST_CASE("android ZIP: a header probe followed by a large read keeps the same cursor and CRC") {
+  auto& assets = PackageAssets::get();
+  const std::string_view pattern("Hello Venture!\0", 15);
+  for (int prefix : {1, 64, 1023, 1024}) {
+    for (int next : {16383, 16384, 65536}) {
+      CAPTURE(prefix);
+      CAPTURE(next);
+      REQUIRE(assets.open_apk(path("test.apk")));
+      auto stream = assets.open("assets/deflated.bin");
+      REQUIRE(stream);
+      std::vector<char> bytes(stream->length());
+      REQUIRE(stream->read(bytes.data(), prefix) == prefix);
+      REQUIRE(stream->read(bytes.data() + prefix, next) == next);
+      CHECK(stream->seek(0, 1) == prefix + next);
+      const auto rest = static_cast<std::int64_t>(bytes.size()) - prefix - next;
+      REQUIRE(stream->read(bytes.data() + prefix + next, rest) == rest);
+      for (std::size_t i = 0; i < bytes.size(); ++i)
+        if (bytes[i] != pattern[i % pattern.size()]) FAIL("unexpected byte at ", i);
+      REQUIRE(stream->seek(prefix, 0) == prefix);
+      REQUIRE(stream->seek(next, 1) == prefix + next);
+      char byte;
+      REQUIRE(stream->read(&byte, 1) == 1);
+      CHECK(byte == pattern[(prefix + next) % pattern.size()]);
+      REQUIRE(assets.open_apk(path("bad-crc.apk")));
+      auto bad = assets.open("assets/deflated.bin");
+      REQUIRE(bad);
+      REQUIRE(bad->read(bytes.data(), prefix) == prefix);
+      REQUIRE(bad->read(bytes.data(), next) == next);
+      CHECK(bad->read(bytes.data(), rest) == -err::io);
+    }
+  }
+}
+TEST_CASE("android ZIP: buffered reads after rewind stop at the failing byte") {
+  auto& assets = PackageAssets::get();
+  REQUIRE(assets.open_apk(path("deflate-short.apk")));
+  auto stream = assets.open("assets/boundary.bin");
+  REQUIRE(stream);
+  // Enough rewinds to exercise the retained prefix when memory permits.
+  for (int i = 0; i < 30; ++i) {
+    REQUIRE(stream->seek(700, 0) == 700);
+    REQUIRE(stream->seek(10, 0) == 10);
+  }
+  unsigned char data[4096];
+  int pos = 10;
+  while (pos < 777) {
+    auto n = stream->read_window(data, std::min(16, 777 - pos), sizeof(data));
+    REQUIRE(n > 0);
+    REQUIRE(n <= 777 - pos);
+    for (int i = 0; i < n; ++i)
+      if (data[i] != (pos + i) % 251) FAIL("unexpected byte at ", pos + i);
+    pos += static_cast<int>(n);
+  }
+  CHECK(stream->seek(0, 1) == 777);
+  CHECK(stream->read_window(data, 1, sizeof(data)) == -err::io);
+}
+TEST_CASE("android ZIP: concurrent reads on one default stream each advance the cursor once") {
+  auto& assets = PackageAssets::get();
+  REQUIRE(assets.open_apk(path("test.apk")));
+  auto stream = assets.open("assets/random.bin");
+  REQUIRE(stream);
+  using Chunk = std::array<unsigned char, 63>;
+  REQUIRE(stream->length() == 4161 * sizeof(Chunk));
+  std::vector<Chunk> expected(4161);
+  REQUIRE(stream->read(expected.data(), stream->length()) == 262143);
+  REQUIRE(stream->seek(0, 0) == 0);
+  std::array<std::vector<Chunk>, 4> parts;
+  std::barrier start(4);
+  std::vector<std::thread> workers;
+  for (auto& part : parts) {
+    workers.emplace_back([&stream, &start, &part] {
+      start.arrive_and_wait();
+      Chunk chunk{};
+      while (stream->read(chunk.data(), chunk.size()) == 63) part.push_back(chunk);
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  std::vector<Chunk> actual;
+  for (auto& part : parts) actual.insert(actual.end(), part.begin(), part.end());
+  std::sort(expected.begin(), expected.end());
+  std::sort(actual.begin(), actual.end());
+  CHECK(actual == expected);
+  CHECK(stream->seek(0, 1) == 262143);
+}
 TEST_CASE("android assets: HLE read seek buffer descriptor and directory semantics") {
   using test::android_call;
   REQUIRE(PackageAssets::get().open_apk(path("test.apk")));
@@ -210,7 +395,23 @@ TEST_CASE("android assets: HLE read seek buffer descriptor and directory semanti
   REQUIRE(compressed);
   CHECK(static_cast<std::int64_t>(call("AAsset_openFileDescriptor", {compressed, h2g(&start), h2g(&len)})) ==
         -1);
-  CHECK(call("AAsset_getBuffer", {compressed}) != 0);
+  REQUIRE(call("AAsset_seek64", {compressed, 75001, 0}) == 75001);
+  auto contents = call("AAsset_getBuffer", {compressed});
+  REQUIRE(contents != 0);
+  CHECK(call("AAsset_getBuffer", {compressed}) == contents);
+  CHECK(call("AAsset_getRemainingLength64", {compressed}) == 74999);
+  REQUIRE(call("AAsset_read", {compressed, h2g(bytes), 16}) == 16);
+  CHECK(std::memcmp(bytes, g2h<unsigned char>(contents) + 75001, 16) == 0);
+  CHECK(call("AAsset_seek64", {compressed, 0, 1}) == 75017);
+  CHECK(static_cast<std::int64_t>(call("AAsset_seek64", {compressed, INT64_MAX, 1})) == -1);
+  CHECK(call("AAsset_getRemainingLength", {compressed}) == 74983);
+  REQUIRE(call("AAsset_seek64", {compressed, std::uint64_t(-15), 2}) == 149985);
+  CHECK(call("AAsset_read", {compressed, h2g(bytes), 16}) == 15);
+  CHECK(std::memcmp(bytes, "Hello Venture!", 15) == 0);
+  CHECK(call("AAsset_read", {compressed, h2g(bytes), 1}) == 0);
+  CHECK(call("AAsset_seek", {compressed, 0, 0}) == 0);
+  CHECK(call("AAsset_getRemainingLength", {compressed}) == 150000);
+  CHECK(static_cast<std::int64_t>(call("AAsset_openFileDescriptor", {compressed, h2g(&start), h2g(&len)})) == -1);
   call("AAsset_close", {compressed});
   auto dir = call("AAssetManager_openDir", {manager, h2g("")});
   REQUIRE(dir);
@@ -227,5 +428,25 @@ TEST_CASE("android assets: HLE read seek buffer descriptor and directory semanti
     REQUIRE(empty);
     CHECK(call("AAssetDir_getNextFileName", {empty}) == 0);
     call("AAssetDir_close", {empty});
+  }
+  REQUIRE(PackageAssets::get().open_apk(path("asset-paths.apk")));
+  for (int n : {246, 247, 248, 249, 250, 2046}) {
+    CAPTURE(n);
+    std::string folder(n, 's');
+    auto name = folder + "/x";
+    auto file = call("AAssetManager_open", {manager, h2g(name.c_str()), 1});
+    REQUIRE(file);
+    REQUIRE(call("AAsset_read", {file, h2g(bytes), 1}) == 1);
+    CHECK(bytes[0] == n % 256);
+    call("AAsset_close", {file});
+    for (const auto& prefix : {folder, folder + "//"}) {
+      auto d = call("AAssetManager_openDir", {manager, h2g(prefix.c_str())});
+      REQUIRE(d);
+      auto entry = call("AAssetDir_getNextFileName", {d});
+      REQUIRE(entry);
+      CHECK(std::string_view(g2h<char>(entry)) == "x");
+      CHECK(call("AAssetDir_getNextFileName", {d}) == 0);
+      call("AAssetDir_close", {d});
+    }
   }
 }

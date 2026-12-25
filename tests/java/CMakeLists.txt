@@ -19,6 +19,7 @@ if(TARGET venture-framework)
       "${CMAKE_CURRENT_SOURCE_DIR}/RecordingHost.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/TestNatives.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/GraphicsTest.java"
+      "${CMAKE_CURRENT_SOURCE_DIR}/BitmapIoTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/ThermalTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/MenuQuitTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/SQLiteTest.java"
@@ -27,7 +28,7 @@ if(TARGET venture-framework)
       "${CMAKE_CURRENT_SOURCE_DIR}/DownloadManagerTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/AndroidKeyStoreTest.java"
       "${CMAKE_CURRENT_SOURCE_DIR}/InstrumentationProbe.java"
-    DEPENDS "${VENTURE_FRAMEWORK_JAR}" FrameworkTest.java AbiProfileTest.java VMStackTest.java ProcessExitTest.java ProcessCommandsTest.java
+    DEPENDS "${VENTURE_FRAMEWORK_JAR}" FrameworkTest.java BitmapIoTest.java AbiProfileTest.java VMStackTest.java ProcessExitTest.java ProcessCommandsTest.java
       ColdRestartTest.java LifecycleTest.java LocalServicesTest.java SharedFolderTest.java PreferencesTest.java AssetReadTraceTest.java RecordingHost.java TestNatives.java GraphicsTest.java ThermalTest.java MenuQuitTest.java SQLiteTest.java WebkitTest.java WebComponentTest.java DownloadManagerTest.java AndroidKeyStoreTest.java InstrumentationProbe.java VERBATIM)
   add_custom_target(venture_framework_tests ALL DEPENDS "${framework_test_classes}/FrameworkTest.class")
   if(WIN32)
@@ -37,6 +38,8 @@ if(TARGET venture-framework)
   endif()
 
   add_test(NAME framework_java COMMAND "${VENTURE_JAVA}" -Xverify:all -cp "${framework_classpath}" FrameworkTest)
+  add_test(NAME framework_bitmap_io COMMAND "${VENTURE_JAVA}" -Xverify:all -Djava.awt.headless=true -cp "${framework_classpath}" BitmapIoTest)
+  set_tests_properties(framework_bitmap_io PROPERTIES TIMEOUT 30)
 
   set(shared_movies "${CMAKE_CURRENT_BINARY_DIR}/Shared Movies")
   file(MAKE_DIRECTORY "${shared_movies}")
@@ -60,6 +63,9 @@ if(TARGET venture-framework)
 
   add_test(NAME framework_virtual_files COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/virtual_files_rewrite_test.py" "${VENTURE_FRAMEWORK_JAR}" "${VENTURE_JAVA_BRIDGE_JAR}")
+  add_test(NAME framework_android_http COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/android_http_rewrite_test.py" "${VENTURE_FRAMEWORK_JAR}")
+  set_tests_properties(framework_android_http PROPERTIES TIMEOUT 120)
   # R8's superclass-constructor calls on a new-instance (Open Brush, Unity's UnityPlayer).
   add_test(NAME dex_super_init COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/super_init_test.py")
   set_tests_properties(dex_super_init PROPERTIES TIMEOUT 120)

@@ -18,7 +18,7 @@ public class CursorWindow implements Closeable {
   private static final Pattern DOUBLE_PREFIX =
       Pattern.compile("^\\s*([+-]?(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?)");
   private final String name;
-  private final ArrayList<Object[]> rows = new ArrayList<>();
+  private ArrayList<Object[]> rows = new ArrayList<>();
   private int columns, start;
   private boolean closed;
 
@@ -26,6 +26,13 @@ public class CursorWindow implements Closeable {
   @Deprecated public CursorWindow(boolean localWindow) { this((String) null); }
   public String getName() { return name; }
   public synchronized void clear() { rows.clear(); columns = 0; start = 0; }
+  // The framework owns this fresh result list, including the byte arrays allocated by SQLite.
+  // Public putBlob/getBlob still copy at the caller boundary.
+  synchronized void replaceRows(ArrayList<Object[]> result, int columnCount) {
+    rows = result;
+    columns = columnCount;
+    start = 0;
+  }
   public synchronized int getStartPosition() { return start; }
   public synchronized void setStartPosition(int pos) { start = pos; }
   public synchronized int getNumRows() { return rows.size(); }

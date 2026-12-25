@@ -611,6 +611,7 @@ def complete_entries():
         'assets/game/lib/arm64-v8a/libovrplatformloader.so': (a64, deflated),
         'assets/game/lib/arm64-v8a/libvrapi.so': (a64, deflated),
         'assets/game/lib/arm64-v8a/libventure_gles.so': (a64, deflated),
+        'assets/game/lib/arm64-v8a/libhzos.meta.so': (a64, deflated),
         'assets/game/lib/arm64-v8a/libvrintegrationloader.so': (a64, deflated),
         'assets/game/platform_alias.so': (a64, deflated),
         'assets/game/meta/com.oculus.os.dex': (b'dex\n035', deflated),
@@ -851,6 +852,14 @@ class ManifestPermissions(unittest.TestCase):
                             ROOT / 'tests/android/SignInOriginTest.java'], check=True)
             subprocess.run(['java', '-cp', work, 'org.venture_emu.venture.SignInOriginTest'], check=True)
 
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'JDK required')
+    def test_expansion_space_includes_temporary_copies_and_skips_current_files(self):
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(['javac', '-d', work,
+                            ROOT / 'src/android_app/java/org/venture_emu/venture/ExpansionCopy.java',
+                            ROOT / 'tests/android/ExpansionCopyTest.java'], check=True)
+            subprocess.run(['java', '-ea', '-cp', work, 'org.venture_emu.venture.ExpansionCopyTest', work], check=True)
+
     def test_report_service_trust_is_scoped_to_dpaste(self):
         app = self.root.find('application')
         self.assertEqual(app.get(ANDROID + 'networkSecurityConfig'), '@xml/network_security_config')
@@ -929,6 +938,10 @@ class ManifestPermissions(unittest.TestCase):
         install = play.index('"install", "(')
         self.assertLess(install, play.index('copy_to_obb(package, files)'))
         self.assertIn('text(env, package)', play[install:play.index('copy_to_obb(package, files)')])
+        # A failed copy or launch must leave the first permission prompt pending.
+        launch = play.index('check(call("launch"')
+        self.assertLess(play.index('copy_to_obb(package, files)'), launch)
+        self.assertLess(launch, play.index('paths::atomic_write(permissions_file(data, package), *pending_permissions)'))
 
 
 if __name__ == '__main__':

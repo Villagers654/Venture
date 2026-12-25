@@ -39,7 +39,12 @@ public class SQLiteCursor extends AbstractWindowedCursor {
   }
   private void fillWindow() {
     clearOrCreateWindow(getDatabase().getPath());
-    count = query.fillWindow(mWindow);
+    var rows = query.readRows();
+    int size = rows.size();
+    int width = rows.isEmpty() ? columns.length : rows.get(0).length;
+    if (mWindow.getClass() == CursorWindow.class) setWindowRows(rows, width);
+    else SQLiteQuery.copyRows(mWindow, rows, width);
+    count = size;
   }
   /** Case-sensitive, unlike AbstractCursor, as in AOSP. */
   @Override public int getColumnIndex(String columnName) {

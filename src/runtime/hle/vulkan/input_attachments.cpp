@@ -37,6 +37,7 @@
 #include "common/environment.h"
 #include "common/log.h"
 #include "common/paths.h"
+#include "gfx/multiview_resolve.h"
 #include "internal.h"
 
 namespace venture::vulkan {
@@ -70,13 +71,7 @@ void choose_sampled_input_reads(VkPhysicalDevice physical, VkDevice device, cons
                                 const std::filesystem::path& cache_directory) try {
   // Without the multiview feature no render pass has views, and the shaders
   // could not declare ViewIndex.
-  bool multiview = false;
-  for (auto* p = static_cast<const VkBaseInStructure*>(info.pNext); p; p = p->pNext) {
-    if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES)
-      multiview |= reinterpret_cast<const VkPhysicalDeviceMultiviewFeatures*>(p)->multiview != VK_FALSE;
-    if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
-      multiview |= reinterpret_cast<const VkPhysicalDeviceVulkan11Features*>(p)->multiview != VK_FALSE;
-  }
+  const bool multiview = gfx::multiview_resolve::enabled(info);
   if (const auto forced = sampled_input_override()) {
     if (*forced && !multiview) {
       log::warn("vulkan", "Subpass inputs stay input attachments: the device has no multiview feature to read them by view");

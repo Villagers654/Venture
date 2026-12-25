@@ -6,7 +6,7 @@ public final class Network {
   Network(int type) { this.type = type; }
 
   public java.net.URLConnection openConnection(java.net.URL url) throws java.io.IOException {
-    return url.openConnection();
+    return com.venture.runtime.AndroidConnections.openConnection(url);
   }
 
   // AOSP Network.getNetworkHandle: (netId << 32) | 0xfacade; netIds start at 100.

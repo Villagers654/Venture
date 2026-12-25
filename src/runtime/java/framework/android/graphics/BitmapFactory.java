@@ -20,16 +20,38 @@ public final class BitmapFactory {
   public static Bitmap decodeStream(java.io.InputStream in) {
     return decodeStream(in, null, null);
   }
+  // loadThumbnail probes dimensions before reopening the stream for the sampled decode.
+  // Close our ImageIO wrapper, leaving the caller's stream open.
+  private static void readBounds(java.io.InputStream in, Options options) throws java.io.IOException {
+    options.outWidth = options.outHeight = -1;
+    try (var input = javax.imageio.ImageIO.createImageInputStream(in)) {
+      if (input == null) return;
+      var readers = javax.imageio.ImageIO.getImageReaders(input);
+      if (!readers.hasNext()) return;
+      var reader = readers.next();
+      try {
+        reader.setInput(input, true, true);
+        int width = reader.getWidth(0);
+        int height = reader.getHeight(0);
+        options.outWidth = width;
+        options.outHeight = height;
+      } finally {
+        reader.dispose();
+      }
+    }
+  }
   public static Bitmap decodeStream(java.io.InputStream in, Rect padding, Options options) {
     try {
+      if (options != null && options.inJustDecodeBounds) {
+        readBounds(in, options);
+        return null;
+      }
       var image = javax.imageio.ImageIO.read(in);
       if (image == null)
         return null;
       if (options != null) {
         options.outWidth = image.getWidth();
         options.outHeight = image.getHeight();
-        if (options.inJustDecodeBounds)
-          return null;
         if (options.inSampleSize > 1) {
           var scaled =
               new java.awt.image.BufferedImage(Math.max(1, image.getWidth() / options.inSampleSize),

@@ -33,10 +33,16 @@ public class TextView extends android.view.View {
       android.util.Log.w("TextView", "Text editing is available; themed Java view rendering is unavailable");
   }
   public void setText(CharSequence value) {
-    var filtered = new android.text.SpannableStringBuilder();
-    filtered.setFilters(filters);
-    filtered.append(value == null ? "" : value);
-    var replacement = java.util.Objects.requireNonNull(editableFactory.newEditable(filtered));
+    // The built-in factory can copy a plain String directly into its final
+    // buffer. Keep the intermediate editable for filters and custom factories.
+    CharSequence source = value == null ? "" : value;
+    if (!(source instanceof String) || filters.length != 0 || editableFactory != android.text.Editable.Factory.getInstance()) {
+      var filtered = new android.text.SpannableStringBuilder();
+      filtered.setFilters(filters);
+      filtered.append(source);
+      source = filtered;
+    }
+    var replacement = java.util.Objects.requireNonNull(editableFactory.newEditable(source));
     replacement.setFilters(filters);
     int before = text.length(), after = replacement.length();
     for (var watcher : watchers) watcher.beforeTextChanged(text, 0, before, after);
@@ -237,7 +243,7 @@ public class TextView extends android.view.View {
   public void setCompoundDrawablesWithIntrinsicBounds(android.graphics.drawable.Drawable left,
       android.graphics.drawable.Drawable top, android.graphics.drawable.Drawable right,
       android.graphics.drawable.Drawable bottom) {}
-  public int getLineCount() { return text.length() == 0 ? 0 : text.toString().split("\n", -1).length; }
+  public int getLineCount() { return android.text.SpannableStringBuilder.ventureLineCount(text); }
   public int length() { return text.length(); }
   public interface OnEditorActionListener {
     boolean onEditorAction(TextView view, int actionId, android.view.KeyEvent event);

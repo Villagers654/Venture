@@ -195,6 +195,28 @@ if(NOT TARGET zlibstatic)
 endif()
 
 if(VENTURE_BUILD_RUNTIME)
+  # Use the native zng_ API for bulk package reads. Keep the guest libz and
+  # other dependencies on the existing zlib target and ABI.
+  block()
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTING OFF)
+    set(ZLIB_ALIASES OFF)
+    set(ZLIB_COMPAT OFF)
+    set(WITH_GZFILEOP OFF)
+    set(WITH_NATIVE_INSTRUCTIONS OFF)
+    set(WITH_RUNTIME_CPU_DETECTION ON)
+    # zlib-ng's cross-build fallback is case-sensitive and treats ARM64
+    # as x86 when the toolchain supplies no explicit target triple.
+    if(CMAKE_CROSSCOMPILING AND NOT CMAKE_C_COMPILER_TARGET AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|AARCH64)$")
+      set(CMAKE_SYSTEM_PROCESSOR aarch64)
+    endif()
+    FetchContent_Declare(venture_zlib_ng
+      URL https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.3.3.tar.gz
+      URL_HASH SHA256=f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1
+      SYSTEM EXCLUDE_FROM_ALL)
+    FetchContent_MakeAvailable(venture_zlib_ng)
+  endblock()
+
   # Dynarmic consumes Boost headers only. Keep their source immutable too.
   FetchContent_Declare(boost_headers
     URL https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.gz
@@ -283,12 +305,15 @@ endif()
 # SQLite for the runtime's android.database.sqlite bridge. Windows uses the
 # system winsqlite3.dll; Linux ships its own libsqlite3.so.0 beside the runtime
 # (loaded before any system copy), so no distribution package is required.
-if(VENTURE_BUILD_RUNTIME AND NOT WIN32)
+# The Windows file adapter uses just the public VFS declarations in sqlite3.h.
+if(VENTURE_BUILD_RUNTIME)
   FetchContent_Declare(sqlite
     URL https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip # 3.53.4
     URL_HASH SHA256=1e71ddf93849c6a6ecf58b827c0692073d2dd7ee40196158068f7b29f422e87d
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
   FetchContent_MakeAvailable(sqlite)
+endif()
+if(VENTURE_BUILD_RUNTIME AND NOT WIN32)
   add_library(venture_sqlite3 SHARED "${sqlite_SOURCE_DIR}/sqlite3.c")
   target_compile_definitions(venture_sqlite3 PRIVATE SQLITE_THREADSAFE=1
     SQLITE_ENABLE_FTS4 SQLITE_ENABLE_FTS5 SQLITE_ENABLE_JSON1 SQLITE_ENABLE_RTREE

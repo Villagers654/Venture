@@ -91,8 +91,7 @@ public class Canvas {
   // A Graphics2D for one drawing call, or null without a bitmap.
   private Graphics2D graphics(Paint paint) {
     if (bitmap == null) return null;
-    if (bitmap.isRecycled()) throw new RuntimeException("Canvas: trying to use a recycled bitmap");
-    Graphics2D g = bitmap.image.createGraphics();
+    Graphics2D g = bitmap.pixels().createGraphics();
     if (clip != null) g.setClip(clip);
     g.transform(matrix);
     if (paint != null) {
@@ -227,7 +226,7 @@ public class Canvas {
       try {
         target.transform(at);
         target.clipRect(sx, sy, sw, sh);
-        target.drawImage(source.image, 0, 0, null);
+        target.drawImage(source.pixels(), 0, 0, null);
       } finally {
         target.dispose();
       }
@@ -248,7 +247,7 @@ public class Canvas {
     Graphics2D g = graphics(paint);
     if (g == null) return;
     try {
-      g.drawImage(bitmap.image, m.transform(), null);
+      g.drawImage(bitmap.pixels(), m.transform(), null);
     } finally {
       g.dispose();
     }

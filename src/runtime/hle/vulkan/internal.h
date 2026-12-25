@@ -195,6 +195,7 @@ bool device_density_maps_enabled(VkDevice device);
 bool emulated_density_maps(VkPhysicalDevice physical);
 inline constexpr VkExtent2D emulated_density_texel_min{8, 8}, emulated_density_texel_max{32, 32};
 std::uint32_t device_api_version(VkDevice device);
+PFN_vkGetBufferDeviceAddress texture_buffer_address(VkDevice device);
 VkInstance device_instance(VkDevice device);
 bool command_supports_compute(VkCommandBuffer command);
 // The queue flags of the family of the command buffer's pool (0: unknown).
@@ -489,6 +490,7 @@ void release_texture_device(VkDevice device);
 // Start the decoder on a worker at device setup. First use shares its result;
 // device release joins it before destroying any Vulkan objects.
 void prepare_texture_device(VkDevice device);
+std::optional<bool> texture_push_override();
 VkPipeline wait_texture_pipeline(VkDevice device);
 // A reset, free or re-recording of `command`: Venture's objects recorded into it
 // (descriptor pools, scratch, sources) are released once the device's queues

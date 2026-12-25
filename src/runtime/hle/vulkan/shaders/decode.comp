@@ -3,6 +3,10 @@
 #include "astc_decompressor.glsl"
 
 layout(local_size_x=64) in;
+#ifdef TEXTURE_ADDRESS
+#define ASTC_INPUT
+#include "texture_address.glsl"
+#else
 layout(set=0, binding=0, std430) readonly buffer Source { uint words[]; } src;
 #ifdef IMAGE_OUTPUT
 #ifdef IMAGE_VOLUME
@@ -19,20 +23,21 @@ layout(set=0, binding=2, std430) readonly buffer Activation { uint enabled; } ac
 #else
 layout(set=0, binding=1, std430) writeonly buffer Destination { uint words[]; } dst;
 #endif
+// DecodePush in texture.cpp. The BC7 encoder reads the same width and height.
 layout(push_constant) uniform Params {
-    uint format;
-    uint blockWidth;
-    uint blockHeight;
     uint width;
     uint height;
+    uint format;
     uint rowBlocks;
     uint sourceWord;
+    uint footprint;
     // Buffer output: bit 31 selects FP16; image output: array layer or depth slice.
     uint outputModeOrLayer;
 } p;
+#endif
 
 void main() {
-    uvec2 size = uvec2(p.blockWidth, p.blockHeight);
+    uvec2 size = uvec2(p.footprint & 255u, p.footprint >> 8u);
     uvec2 block = gl_WorkGroupID.xy;
     bool hdr = p.format >= 1000066000u;
     bool srgb = !hdr && (p.format & 1u) == 0u;
@@ -41,8 +46,13 @@ void main() {
     if (enabled)
 #endif
     {
-        uint base = p.sourceWord + 4u * (block.y * p.rowBlocks + block.x);
+        uint i = block.y * p.rowBlocks + block.x;
+#ifdef TEXTURE_ADDRESS
+        uvec4 bits = src.blocks[i].wzyx;
+#else
+        uint base = p.sourceWord + 4u * i;
         uvec4 bits = uvec4(src.words[base+3u], src.words[base+2u], src.words[base+1u], src.words[base]);
+#endif
         astcDecoderInitialize(bits, size, hdr);
         prepareAstcBlock(srgb);
     }

@@ -1,46 +1,79 @@
 package android.graphics;
 public final class Bitmap implements android.os.Parcelable {
   public enum Config { ALPHA_8, RGB_565, ARGB_4444, ARGB_8888, RGBA_F16, HARDWARE }
-  final java.awt.image.BufferedImage image;
+  // Width, height and density remain queryable after recycle. Only a call
+  // already using the image should keep its backing pixels alive.
+  private final int width, height;
   private final boolean mutable;
-  private boolean recycled;
+  private final int stride, origin, opaque;
+  private volatile java.awt.image.BufferedImage image;
   public Bitmap(java.awt.image.BufferedImage i) {
     this(i, true);
   }
   private Bitmap(java.awt.image.BufferedImage i, boolean mutable) {
-    image = java.util.Objects.requireNonNull(i);
+    width = i.getWidth();
+    height = i.getHeight();
     this.mutable = mutable;
+    // Standard straight ARGB and RGB pixels are already in Android color
+    // order. Remember the layout, not the data buffer, so recycle releases it.
+    var raster = i.getRaster();
+    int type = i.getType();
+    if (i.getClass() == java.awt.image.BufferedImage.class
+        && (type == java.awt.image.BufferedImage.TYPE_INT_ARGB || type == java.awt.image.BufferedImage.TYPE_INT_RGB)
+        && raster.getSampleModel() instanceof java.awt.image.SinglePixelPackedSampleModel packed
+        && raster.getDataBuffer() instanceof java.awt.image.DataBufferInt) {
+      stride = packed.getScanlineStride();
+      origin = packed.getOffset(-raster.getSampleModelTranslateX(), -raster.getSampleModelTranslateY());
+      opaque = type == java.awt.image.BufferedImage.TYPE_INT_RGB ? 0xff000000 : 0;
+    } else {
+      stride = origin = opaque = 0;
+    }
+    image = i;
   }
   public int getWidth() {
-    return image.getWidth();
+    return width;
   }
   public int getHeight() {
-    return image.getHeight();
+    return height;
   }
   public boolean isRecycled() {
-    return recycled;
+    return image == null;
   }
   public boolean isMutable() {
     return mutable;
   }
-  public void recycle() {
-    recycled = true;
-    image.flush();
+  public synchronized void recycle() {
+    var previous = image;
+    if (previous == null) return;
+    image = null;
+    previous.flush();
+  }
+  // Take one strong reference per operation, including drawing on a Canvas.
+  java.awt.image.BufferedImage pixels() {
+    var current = image;
+    if (current == null) throw new IllegalStateException("Bitmap recycled");
+    return current;
+  }
+  private boolean packed(java.awt.image.BufferedImage image, int x, int y) {
+    return stride != 0 && (x | y) >= 0 && x < width && y < height && !image.isAlphaPremultiplied();
   }
   public int getPixel(int x, int y) {
-    if (recycled)
-      throw new IllegalStateException("Bitmap recycled");
+    var image = pixels();
+    if (packed(image, x, y))
+      return image.getRaster().getDataBuffer().getElem(origin + y * stride + x) | opaque;
     return image.getRGB(x, y);
   }
   public void setPixel(int x, int y, int color) {
-    if (recycled)
-      throw new IllegalStateException("Bitmap recycled");
+    var image = pixels();
     if (!mutable)
       throw new IllegalStateException("Bitmap immutable");
-    image.setRGB(x, y, color);
+    if (packed(image, x, y))
+      image.getRaster().getDataBuffer().setElem(origin + y * stride + x, color & ~opaque);
+    else
+      image.setRGB(x, y, color);
   }
   public void setPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
-    if (recycled) throw new IllegalStateException("Bitmap recycled");
+    var image = pixels();
     if (!mutable) throw new IllegalStateException("Bitmap immutable");
     image.setRGB(x, y, width, height, pixels, offset, stride);
   }
@@ -58,21 +91,23 @@ public final class Bitmap implements android.os.Parcelable {
     if (offset < 0 || (long) offset + width > colors.length || lastRow < 0
         || lastRow + width > colors.length)
       throw new ArrayIndexOutOfBoundsException("Bitmap colors exceed array");
-    Bitmap bitmap = createBitmap(width, height, config);
-    bitmap.image.setRGB(0, 0, width, height, colors, offset, stride);
-    return new Bitmap(bitmap.image, false);
+    var image = newImage(width, height, config);
+    image.setRGB(0, 0, width, height, colors, offset, stride);
+    return new Bitmap(image, false);
   }
   public static Bitmap createBitmap(int width, int height, Config config) {
+    return new Bitmap(newImage(width, height, config));
+  }
+  private static java.awt.image.BufferedImage newImage(int width, int height, Config config) {
     if (config != Config.ARGB_8888)
       throw new UnsupportedOperationException("Bitmap config " + config);
-    return new Bitmap(new java.awt.image.BufferedImage(
-        width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB));
+    return new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
   }
   public enum CompressFormat { JPEG, PNG, WEBP, WEBP_LOSSY, WEBP_LOSSLESS }
   // Host image writers: PNG and JPEG (quality applied). Java has no WebP writer,
   // so WebP requests write PNG rather than nothing.
   public boolean compress(CompressFormat format, int quality, java.io.OutputStream stream) {
-    if (recycled) throw new IllegalStateException("Can't compress a recycled bitmap");
+    var image = pixels();
     if (quality < 0 || quality > 100) throw new IllegalArgumentException("quality must be 0..100");
     java.util.Objects.requireNonNull(stream);
     try {
@@ -101,12 +136,14 @@ public final class Bitmap implements android.os.Parcelable {
   public int getDensity() { return density; }
   public static Bitmap createScaledBitmap(Bitmap src, int width, int height, boolean filter) {
     if (width <= 0 || height <= 0) throw new IllegalArgumentException("width and height must be > 0");
+    var original = src.image;
+    if (original == null) throw new IllegalArgumentException("Cannot scale a recycled bitmap");
     var scaled = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
     var g = scaled.createGraphics();
     try {
       g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, filter
           ? java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR : java.awt.RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-      g.drawImage(src.image, 0, 0, width, height, null);
+      g.drawImage(original, 0, 0, width, height, null);
     } finally {
       g.dispose();
     }
@@ -116,7 +153,7 @@ public final class Bitmap implements android.os.Parcelable {
   }
   // ARGB_8888 pixels in Android's memory order: R, G, B, A bytes, premultiplied.
   public void copyPixelsFromBuffer(java.nio.Buffer src) {
-    if (recycled) throw new IllegalStateException("Bitmap recycled");
+    var image = pixels();
     if (!mutable) throw new IllegalStateException("Bitmap is immutable");
     int w = getWidth(), h = getHeight();
     if (!(src instanceof java.nio.ByteBuffer bytes)) throw new RuntimeException("unsupported Buffer subclass");
@@ -136,7 +173,7 @@ public final class Bitmap implements android.os.Parcelable {
     }
   }
   public void copyPixelsToBuffer(java.nio.Buffer dst) {
-    if (recycled) throw new IllegalStateException("Bitmap recycled");
+    var image = pixels();
     int w = getWidth(), h = getHeight();
     if (!(dst instanceof java.nio.ByteBuffer bytes)) throw new RuntimeException("unsupported Buffer subclass");
     if (bytes.remaining() < w * h * 4) throw new RuntimeException("Buffer not large enough for pixels");
@@ -154,7 +191,7 @@ public final class Bitmap implements android.os.Parcelable {
   // in-process Parcel carries the size, mutability, density and ARGB pixels.
   public int describeContents() { return 0; }
   public void writeToParcel(android.os.Parcel out, int flags) {
-    if (recycled) throw new IllegalStateException("Can't parcel a recycled bitmap");
+    var image = pixels();
     int w = getWidth(), h = getHeight();
     int[] pixels = image.getRGB(0, 0, w, h, null, 0, w);
     var bytes = java.nio.ByteBuffer.allocate(pixels.length * 4);

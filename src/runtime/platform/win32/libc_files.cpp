@@ -264,7 +264,7 @@ int change_mode(HANDLE h, std::uint32_t mode) {
   info.FileAttributes = attrs ? attrs : FILE_ATTRIBUTE_NORMAL;
   return SetFileInformationByHandle(h, FileBasicInfo, &info, sizeof(info)) ? 0 : error();
 }
-class DiskFile final : public File {
+class DiskFile final : public DirectorySource {
  public:
   bool readiness_notifications() const override { return true; }
   DiskFile(HANDLE h, std::filesystem::path p, bool directory, bool readonly)
@@ -335,9 +335,9 @@ class DiskFile final : public File {
   }
   std::int64_t pread(void* p, std::uint64_t n, std::int64_t off) override { return positioned(false, p, n, off); }
   std::int64_t pwrite(const void* p, std::uint64_t n, std::int64_t off) override { return positioned(true, const_cast<void*>(p), n, off); }
-  std::int64_t seek(std::int64_t off, int whence) override {
+  std::int64_t seek_locked(std::int64_t off, int whence) override {
     if (whence < 0 || whence > 2) return -err::einval;
-    std::lock_guard lock(mutex);
+    if (directory_) return DirectorySource::seek_locked(off, whence);
     LARGE_INTEGER distance, position; distance.QuadPart = off;
     return SetFilePointerEx(handle_, distance, &position, whence) ? position.QuadPart : error();
   }
@@ -387,28 +387,17 @@ class DiskFile final : public File {
     auto position = seek(0, 1);
     return position < 0 ? position : std::max<std::int64_t>(0, s.size - position);
   }
-  int entries(std::vector<Dirent>& out) override {
+  int enumerate(Listing& out) override {
     if (!directory_) return -err::enotdir;
-    for (auto name : {".", ".."}) {
-      Dirent d{};
-      d.type = 4;
-      d.reclen = sizeof(d);
-      std::strcpy(d.name, name);
-      out.push_back(d);
-    }
+    for (auto name : {".", ".."}) out.add(0, 4, name);
     std::error_code ec;
     for (auto& entry : std::filesystem::directory_iterator(
              std::filesystem::path{native(host_path_)}, ec)) {
-      Dirent d{};
       const auto n = paths::guest_name(paths::utf8(entry.path().filename()));
       if (n.size() > 255) continue;
-      std::memcpy(d.name, n.data(), n.size());
       Stat s;
       if (host::stat(entry.path(), &s, false)) continue;
-      d.ino = s.ino;
-      d.type = (s.mode & 0170000) == 0040000 ? 4 : 8;
-      d.reclen = sizeof(d);
-      out.push_back(d);
+      out.add(s.ino, (s.mode & 0170000) == 0040000 ? 4 : 8, n);
     }
     return ec ? -err::eio : 0;
   }

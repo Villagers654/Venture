@@ -126,7 +126,7 @@ class Device final : public File {
   std::string data_;
   std::int64_t offset_ = 0;
 };
-class VirtualDirectory final : public File {
+class VirtualDirectory final : public DirectorySource {
  public:
   std::int64_t read(void*, std::uint64_t) override { return -err::eisdir; }
   int stat(Stat* out) override {
@@ -134,18 +134,13 @@ class VirtualDirectory final : public File {
     out->mode = 0040555;
     return 0;
   }
-  int entries(std::vector<Dirent>& out) override {
-    return proc_directory(path, &out) ? 0 : -err::enoent;
+  int enumerate(Listing& out) override {
+    if (out.full) return proc_directory(path, out.full) ? 0 : -err::enoent;
+    std::vector<Dirent> list;
+    if (!proc_directory(path, &list)) return -err::enoent;
+    for (const auto& entry : list) out.add(entry.ino, entry.type, entry.name);
+    return 0;
   }
-  std::int64_t seek(std::int64_t off, int whence) override {
-    std::lock_guard lock(mutex);
-    auto next = whence == 0 ? off : whence == 1 ? position_ + off : -1;
-    if (next < 0) return -err::einval;
-    return position_ = next;
-  }
-
- private:
-  std::int64_t position_ = 0;
 };
 }  // namespace
 // The CPUs the process may use, as the guest's CPU count: a game sizes its worker

@@ -433,56 +433,32 @@ public final class ApkCache {
         Map<String, Object> phases = new LinkedHashMap<>();
         long started = System.nanoTime();
         try {
-            List<Path> jars = new ArrayList<>();
+            // One ordered archive avoids deflating every class twice on multidex.
+            Path app = work.resolve("app.jar");
             List<String> command = new ArrayList<>(List.of(javaTool("java"), "-Xmx2g", "-cp",
                 String.join(File.pathSeparator, tools.toString(), deps.resolve("asm/asm.jar").toString(), deps.resolve("dex2jar/lib") + File.separator + "*"),
-                "com.venture.dex.Convert"));
+                "com.venture.dex.Convert", "--output", app.toString()));
             for (int i = 0; i < names.size(); ++i) {
                 Path dex = work.resolve(names.get(i));
                 Files.write(dex, dexes.get(i));
                 command.add(dex.toString());
-                command.add(work.resolve(withSuffix(names.get(i), ".jar")).toString());
                 command.add(work.resolve(names.get(i) + ".errors.tsv").toString());
             }
             dexes.clear();  // the files are the converter's input; free the heap copy
             // All files have explicit absolute names. Win32's process working
             // directory cannot be this deep, even with a device-prefixed path.
             int code = run(command, work.resolve("conversion.log"), false);
-            for (String name : names) {
-                Path jar = work.resolve(withSuffix(name, ".jar"));
-                if (code != 0 || !Files.exists(jar)) failures.add(map("stage", "converter", "dex", name, "exit", code));
-                else jars.add(jar);
-            }
             phases.put("convert", seconds(started));
             phases.putAll(javaPhases(work.resolve("conversion.log")));
             started = System.nanoTime();
-            Path app = work.resolve("app.jar");
-            if (jars.size() == 1) {
-                move(jars.get(0), app);
-            } else if (!jars.isEmpty()) {
-                try (ZipOutputStream out = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(app)))) {
-                    Set<String> seen = new HashSet<>();
-                    for (Path jar : jars) {
-                        try (ZipFile in = new ZipFile(jar.toFile())) {
-                            for (var entries = in.entries(); entries.hasMoreElements(); ) {
-                                ZipEntry entry = entries.nextElement();
-                                String name = entry.getName();
-                                if (!name.endsWith(".class")) continue;
-                                if (!seen.add(name)) throw new IllegalArgumentException("duplicate converted class " + name);
-                                byte[] bytes;
-                                try (var stream = in.getInputStream(entry)) { bytes = stream.readAllBytes(); }
-                                ZipEntry merged = new ZipEntry(name);
-                                merged.setTime(0);  // as Convert's entries: content-only bytes
-                                out.putNextEntry(merged);
-                                out.write(bytes);
-                                out.closeEntry();
-                            }
-                        }
-                    }
-                }
-                for (Path jar : jars) Files.delete(jar);
+            if (code == 0 && Files.isRegularFile(app)) {
+                report.put("jar_sha256", fileHash(app));
+            } else {
+                // A process can fail even after closing the archive. This is
+                // a fresh work directory, separate from the published cache.
+                Files.deleteIfExists(app);
+                for (String name : names) failures.add(map("stage", "converter", "dex", name, "exit", code));
             }
-            if (!jars.isEmpty()) report.put("jar_sha256", fileHash(app));
             for (Path archive : glob(work, "*error*.zip")) failures.add(map("stage", "converter", "error_archive", archive.getFileName().toString()));
             for (Path methodErrors : glob(work, "*.errors.tsv"))
                 for (String line : splitlines(readText(methodErrors))) failures.add(map("stage", "converter-method", "detail", line));
@@ -713,11 +689,6 @@ public final class ApkCache {
     static String sortName(Path path) {
         String name = path.getFileName().toString();
         return WINDOWS ? name.toLowerCase(Locale.ROOT) : name;
-    }
-
-    static String withSuffix(String name, String suffix) {
-        int dot = name.lastIndexOf('.');
-        return (dot > 0 ? name.substring(0, dot) : name) + suffix;
     }
 
     static List<String> hashes(List<Path> paths) throws IOException {

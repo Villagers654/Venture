@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/environment.h"
+#include "gfx/multiview_resolve.h"
 #include "hle/vulkan/internal.h"
 #include "vulkan_test_support.h"
 
@@ -196,6 +197,23 @@ TEST_CASE("Subpass inputs are read as sampled images where the probe shows anoth
   CHECK(venture::vulkan::sampled_input_type(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
   venture::vulkan::set_sampled_input_reads(false);
   CHECK(venture::vulkan::sampled_input_type(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+}
+TEST_CASE("Multiview probes require the feature on this logical device") {
+  using venture::gfx::multiview_resolve::enabled;
+  VkDeviceCreateInfo create{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  CHECK_FALSE(enabled(create));
+  VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+  create.pNext = &features;
+  VkPhysicalDeviceMultiviewFeatures views{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
+  features.pNext = &views;
+  CHECK_FALSE(enabled(create));
+  views.multiview = VK_TRUE;
+  CHECK(enabled(create));
+  VkPhysicalDeviceVulkan11Features core{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+  features.pNext = &core;
+  CHECK_FALSE(enabled(create));
+  core.multiview = VK_TRUE;
+  CHECK(enabled(create));
 }
 TEST_CASE("Multiview subpass input probe results are kept per driver") {
   using Probe = venture::vulkan::SubpassInputProbe;

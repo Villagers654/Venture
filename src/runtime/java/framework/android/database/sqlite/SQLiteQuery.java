@@ -7,14 +7,16 @@ import java.util.ArrayList;
 public final class SQLiteQuery extends SQLiteProgram {
   SQLiteQuery(SQLiteDatabase db, String query) { super(db, query, null); }
 
-  /** Fills {@code window} with every result row and returns the row count. */
-  int fillWindow(CursorWindow window) {
+  ArrayList<Object[]> readRows() {
     var rows = new ArrayList<Object[]>();
     getDatabase().query(getSql(), getBindArgs(), rows);
+    return rows;
+  }
+
+  // Caller-supplied subclasses can override allocation and individual field writes.
+  static void copyRows(CursorWindow window, ArrayList<Object[]> rows, int columns) {
     window.clear();
     window.setStartPosition(0);
-    int columns = getColumnNames().length;
-    if (!rows.isEmpty()) columns = rows.get(0).length;
     window.setNumColumns(columns);
     for (int row = 0; row < rows.size(); ++row) {
       window.allocRow();
@@ -28,7 +30,6 @@ public final class SQLiteQuery extends SQLiteProgram {
         else window.putBlob((byte[]) value, row, column);
       }
     }
-    return rows.size();
   }
   @Override public String toString() { return "SQLiteQuery: " + getSql(); }
 }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <format>
+#include <fstream>
 
 namespace venture::launcher::headset {
 namespace nh = android::native_host;
@@ -105,6 +106,8 @@ std::string describe_game(const GameFacts& game, const nh::HostProfile& host) {
   out += std::format("APK: API {} to {}, native code: {}\n", apk.min_sdk, apk.target_sdk,
                      slices.empty() ? std::string("none") : join(slices));
   const auto plan = nh::plan(apk, host);
+  if (plan.pico_scene && game.spatial_permission)
+    out += std::format("PICO spatial data permission granted: {}\n", yes(*game.spatial_permission));
   switch (plan.execution) {
     case nh::Execution::native:
       out += plan.abi.empty() ? "Runs: natively (no native code)\n" : std::format("Runs: natively, {}\n", plan.abi);
@@ -119,9 +122,58 @@ std::string describe_game(const GameFacts& game, const nh::HostProfile& host) {
     out += std::format("Quest layer: answers {}{}\n", join(plan.layer_extensions),
                        plan.lower_api_version ? "; runs the game's OpenXR 1.1 on the runtime's 1.0" : "");
   if (plan.meta_java) out += "Meta's Java classes: added where the game lacks them\n";
+  if (plan.horizon_audio_fallback) out += "Horizon spatial audio: unavailable on PICO (SDK fallback)\n";
   if (!plan.add_categories.empty()) out += std::format("Launch categories added: {}\n", join(plan.add_categories));
   for (const auto& [key, value] : plan.set_metadata) out += std::format("Meta-data set: {}={}\n", key, value);
   for (const auto& blocker : plan.blockers) out += std::format("Blocked: {}\n", blocker);
   return out;
+}
+
+std::string describe_activity(const std::filesystem::path& obb) {
+  namespace fs = std::filesystem;
+  // Each Play replaces the settings even when all assets are already current.
+  // An earlier session's log could otherwise mask a failure before OpenXR.
+  auto modified = [](const fs::path& file) -> std::optional<fs::file_time_type> {
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(file, ec))) return {};
+    auto time = fs::last_write_time(file, ec);
+    if (ec) return {};
+    return time;
+  };
+  const auto start = modified(obb / "venture-settings.json");
+  if (!start) return {};
+  const auto folder = obb / "venture";
+  std::vector<std::string> events;
+  if (modified(folder / "platform.log") >= start) events.emplace_back("Platform log");
+  if (modified(folder / "vrapi.log") >= start) events.emplace_back("VrApi log");
+  const auto xr = folder / "questlayer.log";
+  if (modified(xr) >= start) {
+    events.emplace_back("OpenXR layer log");
+    // Keep other games' logs private. Only the selected game contributes
+    // raw logs to the report. Never include a game's text in these markers.
+    std::ifstream file(xr, std::ios::binary);
+    std::string prefix(32768, '\0');
+    file.read(prefix.data(), std::streamsize(prefix.size()));
+    prefix.resize(std::size_t(file.gcount()));
+    for (const char* marker : {"instance creation failed", "session created",
+                               "projection frame accepted", "passthrough frame accepted",
+                               "shim: clipped a projection rectangle", "shim: clipped an overlay rectangle",
+                               "shim: kept PICO's default Vulkan sampler", "shim: kept PICO's default passthrough style",
+                               "shim: using PICO's Android Surface queue", "shim: derived hand outputs from PICO joints",
+                               "shim: using PICO hand interaction",
+                               "shim: protected the Android game looper at OpenXR startup",
+                               "scene: room layout available", "scene: no usable entities", "scene: no complete room layout",
+                               "scene: spatial data permission denied", "scene: query failed"})
+      if (prefix.find(std::string("] ") + marker) != std::string::npos) events.emplace_back(marker);
+    for (const char* call : {"xrCreateSession", "xrCreateSwapchain", "xrCreateSwapchainAndroidSurfaceKHR",
+                             "xrCreateHandTrackerEXT", "xrLocateHandJointsEXT", "xrGetHandMeshFB", "xrCreatePassthroughFB",
+                             "xrCreatePassthroughLayerFB", "xrPassthroughLayerSetStyleFB", "xrUpdateSwapchainFB",
+                             "xrEndFrame"})
+      if (prefix.find(std::string("] ") + call + " returned ") != std::string::npos)
+        events.emplace_back(std::string(call) + " failed");
+    if (prefix.find("] xrEndFrame returned XR_ERROR_SWAPCHAIN_RECT_INVALID") != std::string::npos)
+      events.emplace_back("XR_ERROR_SWAPCHAIN_RECT_INVALID");
+  }
+  return "Game records since last setup: " + join(events) + "\n";
 }
 }  // namespace venture::launcher::headset

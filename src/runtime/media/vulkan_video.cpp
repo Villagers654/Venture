@@ -8,6 +8,7 @@
 #ifdef VENTURE_VAAPI
 #include "media/vaapi.h"
 #endif
+#include "gfx/mapped_readback.h"
 #include "gfx/shared_image_export.h"
 #include "common/environment.h"
 #include "common/log.h"
@@ -142,6 +143,7 @@ struct MappedBuffer {
   void* mapped = nullptr;
   VkDeviceSize size = 0;
   bool coherent = false;
+  bool host_cached = false;
 
   MappedBuffer() = default;
   MappedBuffer(const MappedBuffer&) = delete;
@@ -166,7 +168,9 @@ struct MappedBuffer {
     auto type = c.memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | required,
                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     if (type == UINT32_MAX) return false;
-    coherent = c.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const auto flags = c.memory.memoryTypes[type].propertyFlags;
+    coherent = flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    host_cached = flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, type};
     if (c.vkAllocateMemory(c.device, &allocate, nullptr, &memory) != VK_SUCCESS) return false;
     if (c.vkBindBufferMemory(c.device, buffer, memory, 0) != VK_SUCCESS) return false;
@@ -1339,7 +1343,7 @@ bool Converter::Impl::convert(AVFrame* f, int width, int height, std::shared_ptr
       *packed = {readback, static_cast<const std::byte*>(readback->mapped)};
     } else {
       rgba->resize(std::size_t(bytes));
-      std::memcpy(rgba->data(), readback->mapped, rgba->size());
+      gfx::copy_mapped_readback(rgba->data(), readback->mapped, rgba->size(), readback->host_cached);
     }
     return true;
   }

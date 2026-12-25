@@ -21,15 +21,29 @@ public final class ExpansionFiles extends ContentProvider {
 
     static String copy(Context context, String pkg, String[] paths, String subdir) {
         Uri target = Uri.parse("content://" + context.getPackageName() + ".expansions");
+        // A later batch can contain the largest file. Check the entire
+        // catalog before the first batch replaces any files.
+        if (paths.length > 64) {
+            String error = batches(context, target, pkg, paths, subdir, true);
+            if (error != null) return error;
+        }
+        return batches(context, target, pkg, paths, subdir, false);
+    }
+
+    private static String batches(Context context, Uri target, String pkg, String[] paths, String subdir,
+                                  boolean measure) {
+        long growth = 0;
         // Send filenames only, in small batches even for large catalogs.
         for (int first = 0; first < paths.length; first += 64) {
             Bundle args = new Bundle();
             args.putString("directory", subdir);
+            if (measure) args.putLong("growth", growth);
             args.putStringArray("files", Arrays.copyOfRange(paths, first, Math.min(first + 64, paths.length)));
             Bundle result = context.getContentResolver().call(target, "copy", pkg, args);
             if (result == null || !result.containsKey("error")) return RETRY;
             String error = result.getString("error");
             if (error != null) return error;
+            if (measure) growth = result.getLong("growth");
         }
         return null;
     }
@@ -48,8 +62,20 @@ public final class ExpansionFiles extends ContentProvider {
         if (files == null || files.length > 64 || !subdir.matches("[A-Za-z0-9_-]*"))
             throw new IllegalArgumentException("Invalid expansion files");
         File root = Installer.obbFolder(context, pkg);
+        File folder = subdir.isEmpty() ? root : new File(root, subdir);
         Bundle result = new Bundle();
-        result.putString("error", Installer.copyFiles(subdir.isEmpty() ? root : new File(root, subdir), files));
+        if (args.containsKey("growth")) {
+            String error = Installer.prepareFolder(folder);
+            if (error != null) {
+                result.putString("error", error);
+                return result;
+            }
+            ExpansionCopy plan = new ExpansionCopy(folder, files, args.getLong("growth"));
+            result.putLong("growth", plan.growth);
+            result.putString("error", Installer.checkSpace(folder, plan));
+        } else {
+            result.putString("error", Installer.copyFiles(folder, files));
+        }
         return result;
     }
 

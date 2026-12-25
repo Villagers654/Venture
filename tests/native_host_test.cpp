@@ -798,7 +798,7 @@ namespace {
 // A minimal ELF64 shared object: its dynamic symbol table defines `defined`,
 // imports `imported`, and DT_SONAME is `so`.
 std::vector<std::uint8_t> elf64(const std::vector<std::string>& defined, const std::string& imported,
-                                const std::string& so) {
+                                const std::string& so, const std::vector<std::string>& needed = {}) {
   std::string strings(1, '\0');
   auto add = [&](const std::string& s) {
     const auto at = std::uint32_t(strings.size());
@@ -819,10 +819,16 @@ std::vector<std::uint8_t> elf64(const std::vector<std::string>& defined, const s
   for (const auto& name : defined) symbol(name, true);
   symbol(imported, false);
   const auto soname_at = add(so);
-  std::vector<std::uint8_t> dynamic(32, 0);  // DT_SONAME, then DT_NULL
-  const std::uint64_t tag = 14, value = soname_at;
-  std::memcpy(dynamic.data(), &tag, 8);
-  std::memcpy(dynamic.data() + 8, &value, 8);
+  std::vector<std::uint8_t> dynamic;
+  auto entry = [&](std::uint64_t tag, std::uint64_t value) {
+    const auto at = dynamic.size();
+    dynamic.resize(at + 16);
+    std::memcpy(dynamic.data() + at, &tag, 8);
+    std::memcpy(dynamic.data() + at + 8, &value, 8);
+  };
+  entry(14, soname_at);  // DT_SONAME
+  for (const auto& name : needed) entry(1, add(name));  // DT_NEEDED
+  entry(0, 0);  // DT_NULL
   std::vector<std::uint8_t> out(64, 0);
   auto put = [&](std::size_t at, std::uint64_t v, int size) { std::memcpy(out.data() + at, &v, std::size_t(size)); };
   const auto dynsym_off = out.size();
@@ -867,6 +873,50 @@ TEST_CASE("a library's exports and soname are read from its ELF") {
   std::vector<std::uint8_t> garbage(80, 0x7f);
   CHECK(android::elf::exports(garbage).empty());
   CHECK(android::elf::soname(garbage).empty());
+  CHECK_FALSE(android::elf::needs(garbage, "libc.so"));
+}
+
+TEST_CASE("only an ARM64 Spatial SDK that links Horizon audio on PICO gets the unavailable service") {
+  const std::string audio(nh::kHorizonAudio);
+  const std::string sdk = "libMetaSpatialSDKSpatialAudio.so";
+  const auto library = elf64({}, "HzSpatialAudioStreamObject_create", sdk, {"liblog.so", audio, "libc.so"});
+  CHECK(android::elf::needs(library, audio));
+  CHECK_FALSE(android::elf::needs(library, sdk));  // DT_SONAME
+  CHECK_FALSE(android::elf::needs(library, "libhzos.meta"));
+  CHECK_FALSE(android::elf::needs(elf64({}, audio, sdk), audio));
+
+  const auto path = fs::temp_directory_path() /
+      ("venture-audio-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".apk");
+  mz_zip_archive z{};
+  REQUIRE(mz_zip_writer_init_file(&z, paths::utf8(path).c_str(), 0));
+  const auto manifest = compile(quest_manifest());
+  REQUIRE(mz_zip_writer_add_mem(&z, "AndroidManifest.xml", manifest.data(), manifest.size(), MZ_DEFAULT_COMPRESSION));
+  REQUIRE(mz_zip_writer_add_mem(&z, ("lib/arm64-v8a/" + sdk).c_str(), library.data(), library.size(), MZ_DEFAULT_COMPRESSION));
+  REQUIRE(mz_zip_writer_finalize_archive(&z));
+  REQUIRE(mz_zip_writer_end(&z));
+  auto apk = nh::profile(path);
+  std::error_code ec;
+  fs::remove(path, ec);
+  REQUIRE(apk.needs_horizon_audio);
+  CHECK_FALSE(nh::plan(apk, other_host()).horizon_audio_fallback);
+  auto pico = other_host();
+  nh::complete_launch_markers(pico, "PICO", "", "");
+  CHECK(nh::plan(apk, pico).horizon_audio_fallback);
+  pico.launch_categories.clear();
+  pico.xr_extensions.emplace("XR_BD_controller_interaction", 2);
+  CHECK(nh::plan(apk, pico).horizon_audio_fallback);
+  pico.vrapi = true;
+  CHECK_FALSE(nh::plan(apk, pico).horizon_audio_fallback);
+  pico.vrapi = false;
+  apk.slices["arm64-v8a"].push_back(audio);
+  CHECK_FALSE(nh::plan(apk, pico).horizon_audio_fallback);
+  apk.slices["arm64-v8a"].pop_back();
+  apk.slices["armeabi-v7a"] = {sdk};
+  pico.abis = {"armeabi-v7a"};
+  CHECK_FALSE(nh::plan(apk, pico).horizon_audio_fallback);
+  pico.abis = {"arm64-v8a"};
+  apk.needs_horizon_audio = false;
+  CHECK_FALSE(nh::plan(apk, pico).horizon_audio_fallback);
 }
 
 TEST_CASE("a renamed copy of the platform loader becomes an alias of Venture's one instance") {
@@ -918,6 +968,47 @@ TEST_CASE("a Quest game's Meta XR permissions become the ones the headset define
   for (const auto& name : aura) CHECK(std::ranges::find(names, name) != names.end());
 }
 
+TEST_CASE("PICO hand geometry depends on the game's required feature and the runtime's actual joints") {
+  auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
+  constexpr auto aim = "XR_FB_hand_tracking_aim", mesh = "XR_FB_hand_tracking_mesh";
+  auto host = other_host();
+  apk.permissions.emplace_back("com.oculus.permission.HAND_TRACKING");
+  host.xr_extensions.emplace("XR_BD_controller_interaction", 2);
+  CHECK_FALSE(has(nh::plan(apk, host).layer_extensions, aim));
+  apk.required_features.emplace_back("oculus.software.handtracking");
+  const auto tracked = nh::plan(apk, host);
+  CHECK(has(tracked.layer_extensions, aim));
+  CHECK(has(tracked.layer_extensions, mesh));
+  CHECK(has(tracked.layer_extensions, "XR_FB_hand_tracking_capsules"));
+  CHECK(tracked.xr_permissions.empty());
+  host.xr_extensions.emplace(mesh, 3);
+  CHECK_FALSE(has(nh::plan(apk, host).layer_extensions, mesh));
+  CHECK(has(nh::plan(apk, host).layer_extensions, aim));
+  host.xr_extensions.erase("XR_BD_controller_interaction");
+  CHECK_FALSE(has(nh::plan(apk, host).layer_extensions, aim));
+  host.xr_extensions.emplace("XR_BD_controller_interaction", 2);
+  host.xr_extensions.erase("XR_EXT_hand_tracking");
+  CHECK_FALSE(has(nh::plan(apk, host).layer_extensions, aim));
+}
+
+TEST_CASE("PICO Surface queue hints require a native KHR provider and Venture's layer") {
+  const auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
+  constexpr auto hints = "XR_FB_android_surface_swapchain_create";
+  auto host = other_host();
+  host.xr_extensions.emplace("XR_KHR_android_surface_swapchain", 4);
+  CHECK_FALSE(has(nh::plan(apk, host).layer_extensions, hints));
+  host.xr_extensions.emplace("XR_BD_controller_interaction", 2);
+  CHECK(has(nh::plan(apk, host).layer_extensions, hints));
+  host.vrapi = true;
+  CHECK_FALSE(has(nh::plan(apk, host).layer_extensions, hints));
+  host.vrapi = false;
+  host.xr_extensions.emplace(hints, 1);
+  CHECK_FALSE(has(nh::plan(apk, host).layer_extensions, hints));
+  host.xr_extensions.erase(hints);
+  host.xr_extensions.erase("XR_KHR_android_surface_swapchain");
+  CHECK_FALSE(has(nh::plan(apk, host).layer_extensions, hints));
+}
+
 TEST_CASE("PICO's room provider and spatial permission are offered only to scene apps") {
   auto apk = nh::profile(android::parse_manifest(compile(quest_manifest())), quest_entries());
   nh::HostProfile host{.abis = {"arm64-v8a", "armeabi-v7a"}, .android_api = 34, .xr_api_minor = 1,
@@ -939,6 +1030,14 @@ TEST_CASE("PICO's room provider and spatial permission are offered only to scene
   apk.permissions.emplace_back("com.oculus.permission.USE_SCENE");
   const auto scene = nh::plan(apk, host);
   REQUIRE(scene.pico_scene);
+  namespace check = venture::launcher::headset;
+  check::GameFacts game{.apk = apk, .installed_version = 7, .signed_by_venture = true, .adapted_current = true};
+  CHECK(check::describe_game(game, host).find("spatial data permission") == std::string::npos);
+  game.spatial_permission = false;
+  CHECK(check::describe_game(game, host).find("PICO spatial data permission granted: no") != std::string::npos);
+  game.spatial_permission = true;
+  CHECK(check::describe_game(game, host).find("PICO spatial data permission granted: yes") != std::string::npos);
+  CHECK(check::describe_game(game, other_host()).find("spatial data permission") == std::string::npos);
   CHECK(scene.xr_permissions == std::vector<std::string>{permission});
   CHECK(has(scene.layer_extensions, "XR_FB_scene"));
   CHECK(has(scene.layer_extensions, "XR_FB_scene_capture"));
@@ -1162,6 +1261,66 @@ std::vector<std::uint8_t> dex_with_parents(const std::vector<std::pair<std::stri
 fs::path temp_file(const std::string& suffix) {
   return fs::temp_directory_path() /
          ("venture-native-host-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + suffix);
+}
+
+TEST_CASE("headset activity includes only current, bounded, non-identifying game events") {
+  using venture::launcher::headset::describe_activity;
+  const auto obb = temp_file("-obb");
+  const auto folder = obb / "venture";
+  fs::create_directories(folder);
+  const auto settings = obb / "venture-settings.json";
+  const auto layer = folder / "questlayer.log";
+  std::ofstream(layer) << "[00:00:00.001] projection frame accepted\n";
+  CHECK(describe_activity(obb).empty());
+  std::ofstream(settings) << "{}";
+  const auto start = fs::last_write_time(settings);
+  fs::last_write_time(layer, start - std::chrono::seconds(5));
+  CHECK(describe_activity(obb) == "Game records since last setup: none\n");
+  std::ofstream(folder / "platform.log") << "private\n";
+  CHECK(describe_activity(obb) == "Game records since last setup: Platform log\n");
+  std::ofstream(layer) << "questlayer for arm64-v8a, process 1234\n"
+                      << "[00:00:00.001] session created\n"
+                      << "[00:00:00.002] scene: room layout available\n"
+                      << "[00:00:00.003] xrEndFrame returned XR_ERROR_SWAPCHAIN_RECT_INVALID\n"
+                      << "[00:00:00.004] projection frame accepted\n"
+                      << "[00:00:00.005] xrCreatePassthroughFB returned private\n"
+                      << "[00:00:00.005] shim: kept PICO's default passthrough style\n"
+                      << "[00:00:00.005] shim: kept PICO's default Vulkan sampler\n"
+                      << "[00:00:00.005] shim: clipped an overlay rectangle to its swapchain\n"
+                      << "[00:00:00.005] shim: using PICO's Android Surface queue\n"
+                      << "[00:00:00.005] shim: derived hand outputs from PICO joints\n"
+                      << "[00:00:00.005] shim: using PICO hand interaction\n"
+                      << "[00:00:00.005] shim: protected the Android game looper at OpenXR startup\n"
+                      << "[00:00:00.005] xrCreateHandTrackerEXT returned private\n"
+                      << "[00:00:00.005] xrLocateHandJointsEXT returned private\n"
+                      << "[00:00:00.005] xrGetHandMeshFB returned private\n"
+                      << "[00:00:00.005] xrCreateSwapchainAndroidSurfaceKHR returned private\n"
+                      << "[00:00:00.005] xrPassthroughLayerSetStyleFB returned private\n"
+                      << "[00:00:00.005] xrUpdateSwapchainFB returned private\n"
+                      << std::string(32768, 'x') << "\n[00:00:00.006] passthrough frame accepted\n";
+  const auto text = describe_activity(obb);
+  CHECK(text.find("session created") != std::string::npos);
+  CHECK(text.find("room layout available") != std::string::npos);
+  CHECK(text.find("XR_ERROR_SWAPCHAIN_RECT_INVALID") != std::string::npos);
+  CHECK(text.find("projection frame accepted") != std::string::npos);
+  CHECK(text.find("xrCreatePassthroughFB failed") != std::string::npos);
+  CHECK(text.find("kept PICO's default passthrough style") != std::string::npos);
+  CHECK(text.find("kept PICO's default Vulkan sampler") != std::string::npos);
+  CHECK(text.find("clipped an overlay rectangle") != std::string::npos);
+  CHECK(text.find("using PICO's Android Surface queue") != std::string::npos);
+  CHECK(text.find("derived hand outputs from PICO joints") != std::string::npos);
+  CHECK(text.find("using PICO hand interaction") != std::string::npos);
+  CHECK(text.find("protected the Android game looper at OpenXR startup") != std::string::npos);
+  CHECK(text.find("xrCreateHandTrackerEXT failed") != std::string::npos);
+  CHECK(text.find("xrLocateHandJointsEXT failed") != std::string::npos);
+  CHECK(text.find("xrGetHandMeshFB failed") != std::string::npos);
+  CHECK(text.find("xrCreateSwapchainAndroidSurfaceKHR failed") != std::string::npos);
+  CHECK(text.find("xrPassthroughLayerSetStyleFB failed") != std::string::npos);
+  CHECK(text.find("xrUpdateSwapchainFB failed") != std::string::npos);
+  CHECK(text.find("private") == std::string::npos);
+  CHECK(text.find("1234") == std::string::npos);
+  CHECK(text.find("passthrough frame accepted") == std::string::npos);
+  fs::remove_all(obb);
 }
 
 struct Member {

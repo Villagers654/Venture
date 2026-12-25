@@ -129,6 +129,13 @@ public final class Rewrite {
                                     pendingStreams.merge(cls, -1, Integer::sum);
                                     rewrite(cls + ".<init> virtual filesystem read");
                                     super.visitMethodInsn(opcode, readStream(cls), method, descriptor, false);
+                                } else if (opcode == Opcodes.INVOKEVIRTUAL && cls.equals("java/net/URL")
+                                        && ((method.equals("openConnection") && (descriptor.equals("()Ljava/net/URLConnection;")
+                                            || descriptor.equals("(Ljava/net/Proxy;)Ljava/net/URLConnection;")))
+                                            || (method.equals("openStream") && descriptor.equals("()Ljava/io/InputStream;")))) {
+                                    rewrite("java/net/URL." + method + " Android response compression");
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/AndroidConnections", method,
+                                        "(Ljava/net/URL;" + descriptor.substring(1), false);
                                 } else if (opcode == Opcodes.INVOKEVIRTUAL && cls.equals("java/io/File") && method.equals("exists") && descriptor.equals("()Z")) {
                                     // Only virtual calls: super.exists() (invokespecial) in a File subclass
                                     // must stay non-virtual, or GuestFiles.exists would recurse into it.

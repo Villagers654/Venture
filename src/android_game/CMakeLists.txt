@@ -67,6 +67,15 @@ target_link_options(venture_gles PRIVATE -Wl,-z,global -Wl,--no-undefined -Wl,--
   -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/gles/exports.map)
 set_property(TARGET venture_gles APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gles/exports.map)
 
+# ARM64 Meta Spatial SDK on PICO. Only added to a game with the matching DT_NEEDED.
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+  add_library(venture_horizon_audio SHARED audio/unavailable.c)
+  set_target_properties(venture_horizon_audio PROPERTIES OUTPUT_NAME hzos.meta)
+  target_link_options(venture_horizon_audio PRIVATE -Wl,--no-undefined
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/audio/exports.map)
+  set_property(TARGET venture_horizon_audio APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/audio/exports.map)
+endif()
+
 # libvrapi.so: the VrApi core (src/runtime/hle/vrapi, shared with the PC
 # runtime) on the headset's OpenXR runtime, reached through the Khronos Android
 # loader linked in. The game renders with its own GLES context into the
@@ -123,8 +132,10 @@ if(VENTURE_TEST_XR_FALLBACKS)
     include(${PROJECT_SOURCE_DIR}/tests/android/fixed_pose.cmake)
   endif()
 endif()
-target_include_directories(venture_vrapi PRIVATE ${PROJECT_SOURCE_DIR}/src ${rt})
-target_link_libraries(venture_vrapi PRIVATE venture_common openxr_loader OpenXR::headers GLESv3 EGL log ${CMAKE_DL_LIBS})
+target_include_directories(venture_vrapi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+# Keep <android/looper.h> on the NDK's include path.
+target_compile_options(venture_vrapi PRIVATE -iquote ${rt})
+target_link_libraries(venture_vrapi PRIVATE venture_common openxr_loader OpenXR::headers GLESv3 EGL android log ${CMAKE_DL_LIBS})
 include(${CMAKE_CURRENT_SOURCE_DIR}/vrapi/LegacyAbi.cmake)
 target_link_options(venture_vrapi PRIVATE -Wl,--no-undefined -Wl,--error-limit=0
   -Wl,--version-script=${venture_vrapi_map})

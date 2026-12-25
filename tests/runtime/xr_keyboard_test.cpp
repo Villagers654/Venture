@@ -11,6 +11,7 @@
 #include "xr/system_keyboard.h"
 #include "xr_images_fixture.h"
 #include <doctest/doctest.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -157,6 +158,28 @@ TEST_CASE("Keyboard pixels go into RGBA and BGRA swapchains, linearized for UNOR
   CHECK((out[0] == 0x80 && out[3] == 0x80));
   kb::convert(&clear, 1, VK_FORMAT_B8G8R8A8_UNORM, out);
   CHECK((out[0] == 0 && out[3] == 0));
+}
+
+TEST_CASE("Linear panel uploads preserve every alpha and channel combination") {
+  for (int a = 0; a < 256; ++a) {
+    const auto expected = [a](int value) {
+      if (!a) return value;
+      const auto straight = std::min(255, (value * 255 + a / 2) / a);
+      const float c = float(straight) / 255.f;
+      const float light = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+      return int(std::lround(light * float(a)));
+    };
+    for (int v = 0; v < 256; ++v) {
+      const int g = 255 - v, b = v ^ 0x55;
+      const std::uint32_t pixel = (std::uint32_t(a) << 24) | (v << 16) | (g << 8) | b;
+      std::uint8_t rgba[4], bgra[4];
+      kb::convert(&pixel, 1, VK_FORMAT_R8G8B8A8_UNORM, rgba);
+      kb::convert(&pixel, 1, VK_FORMAT_B8G8R8A8_UNORM, bgra);
+      if (rgba[0] != expected(v) || rgba[1] != expected(g) || rgba[2] != expected(b) || rgba[3] != a ||
+          bgra[0] != rgba[2] || bgra[1] != rgba[1] || bgra[2] != rgba[0] || bgra[3] != a)
+        FAIL("Incorrect conversion at alpha ", a, " and channel ", v);
+    }
+  }
 }
 
 TEST_CASE("The keyboard's layers fit under the host's layer limit without dropping a projection") {

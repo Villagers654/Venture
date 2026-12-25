@@ -393,7 +393,77 @@ public final class FrameworkTest {
     full.clear(); full.put(0, "reset");
     check(full.size() == 1 && full.valueAt(0).equals("reset"), "SparseArray clear drops pending deletions");
   }
+  static void editableLineCounts(android.content.Context context) {
+    var editor = new android.widget.EditText(context);
+    check(editor.getLineCount() == 0, "empty editor has no lines");
+    editor.setText("plain");
+    var previous = editor.getText();
+    editor.setText((CharSequence) null);
+    previous.append('\n');
+    check(editor.length() == 0 && editor.getLineCount() == 0, "null replaces the previous editable with an empty one");
+    editor.setText("a\r\n雪\u2028🙂\n\n");
+    check(editor.getLineCount() == 4 && editor.getLineCount() == 4, "only LF separates lines, including trailing blanks");
+    var text = editor.getText();
+    text.replace(1, 3, "x");
+    check(editor.getLineCount() == 3, "direct replacement removes a break");
+    text.insert(0, "\n");
+    text.delete(text.length() - 2, text.length());
+    check(editor.getLineCount() == 2, "insert and delete update the same editable");
+    text.clear();
+    check(editor.getLineCount() == 0, "clear resets the count");
+    editor.append("a");
+    check(editor.getLineCount() == 1, "append after clear");
+    editor.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(3)});
+    editor.append("\nb\n");
+    check(editor.getLineCount() == 2, "only the filtered replacement contributes breaks");
+
+    var observed = new ArrayList<Integer>();
+    var watched = new android.widget.EditText(context);
+    watched.setText("hello");
+    watched.addTextChangedListener(new android.text.TextWatcher() {
+      public void beforeTextChanged(CharSequence s, int start, int count, int after) { observed.add(watched.getLineCount()); }
+      public void onTextChanged(CharSequence s, int start, int before, int count) { observed.add(watched.getLineCount()); }
+      public void afterTextChanged(android.text.Editable e) {
+        if (e.length() == 6) e.append('\n');
+      }
+    });
+    watched.append("\n");
+    check(observed.equals(List.of(1, 2, 2, 3)) && watched.getLineCount() == 3, "nested edits update before callbacks");
+
+    var spans = new android.text.SpannableStringBuilder("abc");
+    spans.setSpan("left", 0, 1, 18);
+    spans.setSpan(Integer.valueOf(7), 1, 2, 18);
+    spans.setSpan("right", 1, 3, 18);
+    var names = spans.getSpans(1, 1, String.class);
+    check(Arrays.equals(names, new String[]{"left", "right"}), "typed spans preserve touching endpoints and insertion order");
+    spans.removeSpan(names[0]);
+    check(names[0].equals("left") && Arrays.equals(spans.getSpans(0, 3, Object.class), new Object[]{7, "right"}),
+        "span results are independent snapshots");
+
+    var display = new StringBuilder("one");
+    var queriedWatchers = new ArrayList<Class<?>>();
+    editor.setFilters(new android.text.InputFilter[0]);
+    editor.setEditableFactory(new android.text.Editable.Factory() {
+      public android.text.Editable newEditable(CharSequence source) {
+        check(source instanceof android.text.Editable, "custom factory receives an intermediate editable");
+        return new android.text.SpannableStringBuilder(source) {
+          @Override public String toString() { return display.toString(); }
+          @Override public <T> T[] getSpans(int start, int end, Class<T> type) {
+            queriedWatchers.add(type);
+            return super.getSpans(start, end, type);
+          }
+        };
+      }
+    });
+    editor.setText("plain");
+    editor.append("!");
+    check(queriedWatchers.contains(android.text.TextWatcher.class), "custom buffer supplies its own watcher query");
+    check(editor.getLineCount() == 1, "custom editable controls displayed text");
+    display.append("\ntwo");
+    check(editor.getLineCount() == 2, "custom editable can change without replace");
+  }
   private static void censusWidgets(android.content.Context context) {
+    editableLineCounts(context);
     var box = new android.widget.CheckBox(context);
     var changes = new ArrayList<Boolean>();
     box.setOnCheckedChangeListener((button, checked) -> {
@@ -1554,6 +1624,21 @@ public final class FrameworkTest {
         && cursor.getPosition() == 2 && !cursor.move(-5) && cursor.isBeforeFirst(), "cursor positions clamp");
     cursor.close();
     check(cursor.isClosed() && !cursor.hasWindow(), "closing a cursor releases its window");
+  }
+  // YouTube VR loads a listener implementation during Application.onCreate,
+  // before any view needs to draw an animation.
+  private static void viewAnimationListener() throws Exception {
+    class AppListener implements android.view.animation.Animation.AnimationListener {
+      public void onAnimationStart(android.view.animation.Animation animation) {}
+      public void onAnimationEnd(android.view.animation.Animation animation) {}
+      public void onAnimationRepeat(android.view.animation.Animation animation) {}
+    }
+    Class<?> listener = Class.forName("android.view.animation.Animation$AnimationListener");
+    check(listener.isInstance(new AppListener()), "app can load a view animation listener");
+    for (String name : java.util.List.of("onAnimationStart", "onAnimationEnd", "onAnimationRepeat")) {
+      check(listener.getMethod(name, android.view.animation.Animation.class).getReturnType() == void.class,
+          "view animation listener signature: " + name);
+    }
   }
   // GameAnalytics (Puzzling Places) samples FPS with an infinitely repeating
   // ValueAnimator started on the main Looper and ends it from the GA thread's posts.
@@ -4728,6 +4813,7 @@ public final class FrameworkTest {
         "binding the application points TMPDIR and java.io.tmpdir at the cache directory");
     System.setProperty("java.io.tmpdir", jvmTmpdir);
     censusWidgets(obbContext);
+    viewAnimationListener();
     valueAnimators();
     sharedElementTransitions();
     cursors();

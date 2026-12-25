@@ -73,19 +73,35 @@ std::vector<std::string> exports(std::span<const std::uint8_t> library) {
   return out;
 }
 
-std::string soname(std::span<const std::uint8_t> library) {
+namespace {
+constexpr std::uint64_t kNeeded = 1, kSoname = 14;
+std::string dynamic_name(std::span<const std::uint8_t> library, std::uint64_t wanted, std::string_view match = {}) {
   Reader r{library};
   if (!header(r)) return {};
   const auto all = sections(r);
   for (const auto &s : all) {
-    if (s.type != kDynamic || s.link >= all.size()) continue;
+    if (s.type != kDynamic || s.link >= all.size() || !r.ok(s.offset, s.size)) continue;
+    const auto &names = all[s.link];
+    if (!r.ok(names.offset, names.size)) continue;
     const auto step = r.wide ? 16u : 8u;
     for (std::uint64_t at = s.offset; at + step <= s.offset + s.size; at += step) {
       const auto tag = r.word(at);
       if (tag == 0) break;
-      if (tag == 14) return r.string(all[s.link].offset, all[s.link].size, r.word(at + step / 2));  // DT_SONAME
+      if (tag != wanted) continue;
+      const auto index = r.word(at + step / 2);
+      if (wanted == kSoname) return r.string(names.offset, names.size, index);
+      if (index >= names.size || match.size() >= names.size - index) continue;
+      const auto *name = reinterpret_cast<const char *>(library.data() + names.offset + index);
+      if (name[match.size()] == '\0' && std::string_view(name, match.size()) == match) return std::string(match);
     }
   }
   return {};
+}
+}  // namespace
+
+std::string soname(std::span<const std::uint8_t> library) { return dynamic_name(library, kSoname); }
+
+bool needs(std::span<const std::uint8_t> library, std::string_view name) {
+  return !name.empty() && !dynamic_name(library, kNeeded, name).empty();
 }
 }  // namespace venture::android::elf

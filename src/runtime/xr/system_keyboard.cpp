@@ -651,29 +651,42 @@ int key_at(const std::vector<Rect> &keys, float x, float y) {
   }
   return -1;
 }
-void convert(const std::uint32_t *argb, std::size_t count, std::int64_t format, std::uint8_t *out) {
-  const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
-  const bool linear = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM;
-  static const auto to_linear = [] {
+namespace {
+// Only 256 alpha values and 256 premultiplied channel values can occur.
+// Keep the exact unpremultiply, sRGB conversion and rounding off the frame loop.
+struct LinearChannels {
+  std::uint8_t values[256][256];
+  LinearChannels() {
     std::array<float, 256> table{};
     for (int i = 0; i < 256; ++i) {
       const float c = float(i) / 255.f;
       table[std::size_t(i)] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
     }
-    return table;
-  }();
+    for (int v = 0; v < 256; ++v) values[0][v] = std::uint8_t(v);
+    for (int a = 1; a < 256; ++a) {
+      for (int v = 0; v < 256; ++v) {
+        const auto straight = std::min(255, (v * 255 + a / 2) / a);
+        values[a][v] = std::uint8_t(std::lround(table[std::size_t(straight)] * float(a)));
+      }
+    }
+  }
+};
+}  // namespace
+void convert(const std::uint32_t *argb, std::size_t count, std::int64_t format, std::uint8_t *out) {
+  const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+  const LinearChannels *channels = nullptr;
+  if (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM) {
+    static const LinearChannels linear;
+    channels = &linear;
+  }
   for (std::size_t i = 0; i < count; ++i) {
     const auto p = argb[i];
     std::uint8_t a = std::uint8_t(p >> 24), r = std::uint8_t(p >> 16), g = std::uint8_t(p >> 8), b = std::uint8_t(p);
-    if (linear && a) {
-      // Premultiplied sRGB to premultiplied linear, through the straight colour.
-      auto channel = [&](std::uint8_t v) {
-        const auto straight = std::min(255, (int(v) * 255 + a / 2) / a);
-        return std::uint8_t(std::lround(to_linear[std::size_t(straight)] * float(a)));
-      };
-      r = channel(r);
-      g = channel(g);
-      b = channel(b);
+    if (channels) {
+      const auto *row = channels->values[a];
+      r = row[r];
+      g = row[g];
+      b = row[b];
     }
     auto *o = out + i * 4;
     o[0] = bgra ? b : r;

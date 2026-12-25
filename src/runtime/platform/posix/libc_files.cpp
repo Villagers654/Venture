@@ -32,7 +32,7 @@ void times(const Timespec* in, struct timespec* out) {
   for (int i = 0; i < 2; ++i)
     out[i] = in ? timespec{in[i].sec, in[i].nsec} : timespec{0, UTIME_NOW};
 }
-class DiskFile final : public File {
+class DiskFile final : public DirectorySource {
  public:
   bool readiness_notifications() const override { return true; }
   explicit DiskFile(int fd, std::filesystem::path path, bool readonly)
@@ -66,8 +66,7 @@ class DiskFile final : public File {
     auto r = ::pwrite(fd_, p, n, off);
     return r < 0 ? native_error() : r;
   }
-  std::int64_t seek(std::int64_t off, int whence) override {
-    std::lock_guard lock(mutex);
+  std::int64_t seek_locked(std::int64_t off, int whence) override {
     auto r = ::lseek(fd_, off, whence);
     return r < 0 ? native_error() : r;
   }
@@ -94,18 +93,11 @@ class DiskFile final : public File {
     auto pos = seek(0, 1);
     return pos < 0 ? pos : std::max<std::int64_t>(0, s.size - pos);
   }
-  int entries(std::vector<Dirent>& out) override {
+  int enumerate(Listing& out) override {
     auto* dir = ::opendir(host_path_.c_str());
     if (!dir) return native_error();
     errno = 0;
-    while (auto* e = ::readdir(dir)) {
-      Dirent d{};
-      d.ino = e->d_ino;
-      d.type = e->d_type;
-      d.reclen = sizeof(d);
-      std::strncpy(d.name, e->d_name, 255);
-      out.push_back(d);
-    }
+    while (auto* e = ::readdir(dir)) out.add(e->d_ino, e->d_type, e->d_name);
     int r = errno ? native_error() : 0;
     ::closedir(dir);
     return r;

@@ -1,5 +1,4 @@
 #include "xr/panel_window.h"
-#include "android/panel_pixels.h"
 #include "common/first_frame_progress.h"
 #include "common/log.h"
 #include "common/startup_progress.h"
@@ -102,9 +101,7 @@ struct Shared {
   std::condition_variable events_ready, pick_done;
   std::shared_ptr<Pick> pick;
   std::deque<Event> events;
-  std::vector<std::uint8_t> pixels;  // RGBA, premultiplied, row 0 at the top
-  int width = 0, height = 0;
-  std::uint64_t generation = 0;
+  PanelFrames frames;
   std::string title = "Venture";
   // closed: the person closed the window (the app is ending); no_window: it
   // could not open, and the panel goes on in the headset only.
@@ -163,8 +160,10 @@ bool Window::open() {
   {
     std::lock_guard lock(s_.mutex);
     title = s_.title;
-    width = s_.width;
-    height = s_.height;
+    auto frame = s_.frames.latest();
+    if (!frame) return false;
+    width = frame->width;
+    height = frame->height;
   }
   // 80% of the panel's size, at most: a 1600x1000 panel opens at 1280x800.
   window_ = SDL_CreateWindow(title.c_str(), width * 4 / 5, height * 4 / 5, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
@@ -186,21 +185,20 @@ bool Window::open() {
 
 void Window::draw(bool fresh) {
   if (fresh) {
-    std::lock_guard lock(s_.mutex);
-    if (s_.generation == drawn_ && texture_) {
-      fresh = false;
-    } else {
-      if (!texture_ || width_ != s_.width || height_ != s_.height) {
+    // Keep the snapshot alive across the upload without blocking Java
+    // presentation or input while SDL is talking to the renderer.
+    if (auto frame = latest_frame(texture_ ? drawn_ : 0)) {
+      if (!texture_ || width_ != frame->width || height_ != frame->height) {
         if (texture_) SDL_DestroyTexture(texture_);
-        width_ = s_.width;
-        height_ = s_.height;
-        texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, width_, height_);
+        width_ = frame->width;
+        height_ = frame->height;
+        texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width_, height_);
         if (!texture_) return;
         SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE);
         SDL_SetRenderLogicalPresentation(renderer_, width_, height_, SDL_LOGICAL_PRESENTATION_LETTERBOX);
       }
-      SDL_UpdateTexture(texture_, nullptr, s_.pixels.data(), width_ * 4);
-      drawn_ = s_.generation;
+      if (!SDL_UpdateTexture(texture_, nullptr, frame->argb.data(), width_ * 4)) return;
+      drawn_ = frame->generation;
     }
   }
   if (!texture_) return;
@@ -341,18 +339,18 @@ void JNICALL java_present(JNIEnv* env, jclass, jint width, jint height, jobject 
   if (width <= 0 || height <= 0 || width > 8192 || height > 8192 || !buffer) return;
   const auto size = std::size_t(width) * std::size_t(height) * 4;
   auto* data = static_cast<const std::uint8_t*>(env->GetDirectBufferAddress(buffer));
-  if (!data || std::size_t(env->GetDirectBufferCapacity(buffer)) < size) return;
+  if (!data || env->GetDirectBufferCapacity(buffer) < static_cast<jlong>(size)) return;
   auto& s = shared();
   bool start = false;
   Uint32 wake;
   {
     std::lock_guard lock(s.mutex);
     if (s.closed) return;
-    s.pixels.resize(size);
-    android::copy_panel_rgba(s.pixels.data(), data, width, height, width * 4);
-    s.width = width;
-    s.height = height;
-    ++s.generation;
+    try {
+      s.frames.publish(data, width, height);
+    } catch (const std::bad_alloc&) {
+      return;
+    }
     start = !s.started;
     s.started = true;
     wake = s.wake;
@@ -480,20 +478,18 @@ void register_natives(JNIEnv* env) {
 }
 } // namespace
 
-std::uint64_t copy_frame(std::uint64_t seen, std::vector<std::uint8_t>& out, int& width, int& height) {
+std::shared_ptr<const PanelFrame> latest_frame(std::uint64_t seen) {
   auto& s = shared();
   std::lock_guard lock(s.mutex);
-  if (!s.started || s.generation == seen) return 0;
-  out = s.pixels;
-  width = s.width;
-  height = s.height;
-  return s.generation;
+  return s.frames.latest(seen);
 }
 
 std::array<int, 2> frame_size() {
   auto& s = shared();
   std::lock_guard lock(s.mutex);
-  return {s.width, s.height};
+  auto frame = s.frames.latest();
+  if (!frame) return {};
+  return {frame->width, frame->height};
 }
 
 void post_events(const std::vector<std::array<std::int32_t, 6>>& events) {

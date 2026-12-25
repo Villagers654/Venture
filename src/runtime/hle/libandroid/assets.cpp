@@ -7,6 +7,7 @@
 #include "core/address_space.h"
 #include <algorithm>
 #include <climits>
+#include <cstring>
 
 namespace venture::android {
 GuestAddr package_asset_manager() {
@@ -26,6 +27,25 @@ struct Asset {
   std::mutex mutex;
   std::unique_ptr<AssetStream> stream;
   GuestAddr buffer = 0;
+  // Once getBuffer has read and validated the entry, use its immutable bytes
+  // for all reads. Keep the stream for length and file descriptor metadata.
+  std::int64_t buffer_position = 0;
+  std::int64_t read(void* out, std::uint64_t count) {
+    if (!buffer) return stream->read(out, count);
+    if (!out && count) return -err::fault;
+    count = std::min(count, stream->length() - buffer_position);
+    if (count) std::memmove(out, g2h(buffer + buffer_position), count);
+    buffer_position += static_cast<std::int64_t>(count);
+    return static_cast<std::int64_t>(count);
+  }
+  std::int64_t seek(std::int64_t offset, int whence) {
+    if (!buffer) return stream->seek(offset, whence);
+    const auto size = static_cast<std::int64_t>(stream->length());
+    const auto base = whence == 0 ? 0 : whence == 1 ? buffer_position : whence == 2 ? size : -1;
+    if (base < 0 || offset < -base || offset > size - base) return -err::invalid;
+    buffer_position = base + offset;
+    return buffer_position;
+  }
 };
 struct Directory {
   std::vector<std::string> names;
@@ -35,16 +55,34 @@ struct Directory {
 Handles<Asset> assets{"AAsset"};
 Handles<Directory> directories{"AAssetDir"};
 GuestAddr from_java(void*, _jobject* object) { return asset_manager_from_java(object); }
-std::string asset_path(const char* name) {
-  if (!name || *name == '/') return {};
-  std::string_view path(name);
-  if (path == ".." || path.starts_with("../") || path.ends_with("/..") || path.find("/../") != path.npos)
-    return {};
-  return "assets/" + std::string(path);
-}
+// Lookup consumes the prefixed path immediately. Keep common names on the
+// stack without imposing a limit on the length of ZIP entry names.
+struct AssetPath {
+  char storage[256];
+  std::string longer;
+
+  std::string_view resolve(const char* name) & {
+    if (!name || *name == '/') return {};
+    std::string_view path(name);
+    if (path == ".." || path.starts_with("../") || path.ends_with("/..") || path.find("/../") != path.npos)
+      return {};
+    constexpr std::string_view prefix = "assets/";
+    if (path.size() <= sizeof(storage) - prefix.size()) {
+      std::memcpy(storage, prefix.data(), prefix.size());
+      std::memcpy(storage + prefix.size(), path.data(), path.size());
+      return {storage, prefix.size() + path.size()};
+    }
+    longer.reserve(prefix.size() + path.size());
+    longer.assign(prefix);
+    longer.append(path);
+    return longer;
+  }
+};
 Asset* open(GuestAddr manager, const char* name, int mode) {
   if (!manager || manager != package_asset_manager() || mode < 0 || mode > 3) return nullptr;
-  auto stream = PackageAssets::get().open(asset_path(name));
+  // Asset::mutex serializes the stream's cursor with getBuffer and buffered reads.
+  AssetPath path;
+  auto stream = PackageAssets::get().open_caller_locked(path.resolve(name));
   if (!stream) return nullptr;
   try {
     return assets.create(std::move(stream));
@@ -59,14 +97,13 @@ Directory* open_dir(GuestAddr manager, const char* name) {
   // a name that matches no "assets/<name>/" entry (absolute paths, "..", a
   // missing directory) still yields an empty, non-NULL AAssetDir. Wwise's
   // Android I/O treats non-NULL as "the base path exists".
-  auto prefix = asset_path(name);
-  while (prefix.ends_with('/')) prefix.pop_back();
+  AssetPath path;
+  auto prefix = path.resolve(name);
+  while (prefix.ends_with('/')) prefix.remove_suffix(1);
   auto* d = directories.create();
   if (prefix.empty()) return d;
-  for (const auto& child : PackageAssets::get().list(prefix)) {
-    // AAssetDir enumerates files only (asset_manager.h), not subdirectories.
-    if (PackageAssets::get().find(prefix + '/' + child)) d->names.push_back(child);
-  }
+  // AAssetDir enumerates files only (asset_manager.h).
+  d->names = PackageAssets::get().list_files(prefix);
   return d;
 }
 void close_dir(Directory* d) { directories.erase(d); }
@@ -87,14 +124,14 @@ int read(Asset* ptr, void* out, std::uint64_t count) {
   auto a = assets.get(ptr);
   if (!a) return fail(err::invalid);
   std::lock_guard lock(a->mutex);
-  auto result = a->stream->read(out, std::min<std::uint64_t>(count, INT_MAX));
+  auto result = a->read(out, std::min<std::uint64_t>(count, INT_MAX));
   return result < 0 ? fail(static_cast<int>(-result)) : static_cast<int>(result);
 }
 std::int64_t seek(Asset* ptr, std::int64_t off, int whence) {
   auto a = assets.get(ptr);
   if (!a) return fail(err::invalid);
   std::lock_guard lock(a->mutex);
-  auto n = a->stream->seek(off, whence);
+  auto n = a->seek(off, whence);
   return n < 0 ? fail(static_cast<int>(-n)) : n;
 }
 std::int64_t length(Asset* ptr) {
@@ -105,7 +142,7 @@ std::int64_t remaining(Asset* ptr) {
   auto a = assets.get(ptr);
   if (!a) return 0;
   std::lock_guard lock(a->mutex);
-  auto pos = a->stream->seek(0, 1);
+  auto pos = a->seek(0, 1);
   return pos < 0 ? 0 : static_cast<std::int64_t>(a->stream->length()) - pos;
 }
 const void* buffer(Asset* ptr) {
@@ -123,12 +160,13 @@ const void* buffer(Asset* ptr) {
   auto pos = a->stream->seek(0, 1);
   bool ok = pos >= 0 && a->stream->seek(0, 0) == 0;
   if (ok) ok = a->stream->read(g2h(memory), size) == static_cast<std::int64_t>(size);
-  if (pos >= 0) ok = a->stream->seek(pos, 0) == pos && ok;
   if (!ok) {
+    if (pos >= 0) a->stream->seek(pos, 0);
     AddressSpace::get().free(memory);
     fail(err::io);
     return nullptr;
   }
+  a->buffer_position = pos;
   a->buffer = memory;
   return g2h(memory);
 }

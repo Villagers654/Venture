@@ -23,6 +23,7 @@
 #include "hle/openxr/state.h"
 #include "hle/openxr/controller_layer.h"
 #include "xr/presentation.h"
+#include "xr/subimage_rect.h"
 #include "hle/openxr/passthrough.h"
 #include "hle/openxr/sphere_layers.h"
 #include "hle/openxr/layer_layout.h"
@@ -279,27 +280,13 @@ class PresentationLayers {
       return false;
     }
     sub.swapchain = presented_handle(it->second);
-    // Unreal's Meta OpenXR plugin can round a view's crop a pixel or two past
-    // the swapchain's right or bottom edge. Quest's compositor accepts that;
-    // desktop runtimes reject the whole frame (XR_ERROR_SWAPCHAIN_RECT_INVALID),
-    // so the overshoot is clipped. Unity's OVRPlugin with a swapchain narrower
-    // than its eye (Hell Horde: 480 wide, rects 512 wide and the right eye's at
-    // x=-32) overshoots the left edge too: the rect is clipped to the image on
-    // every side. A rect with nothing inside the image stays as submitted for
-    // the host to reject.
-    if (auto& r = sub.imageRect; r.extent.width > 0 && r.extent.height > 0) {
-      const std::int64_t image_w = it->second.info.width, image_h = it->second.info.height;
-      const auto x0 = std::max<std::int64_t>(r.offset.x, 0), y0 = std::max<std::int64_t>(r.offset.y, 0);
-      const auto x1 = std::min<std::int64_t>(std::int64_t(r.offset.x) + r.extent.width, image_w);
-      const auto y1 = std::min<std::int64_t>(std::int64_t(r.offset.y) + r.extent.height, image_h);
-      if (x1 > x0 && y1 > y0 && (x0 != r.offset.x || y0 != r.offset.y || x1 - x0 != r.extent.width ||
-                                 y1 - y0 != r.extent.height)) {
-        if (!std::exchange(it->second.rect_clipped, true))
-          log::warn("xr", "Clipping a layer rect {}x{}+{}+{} to its {}x{} swapchain", r.extent.width,
-                    r.extent.height, r.offset.x, r.offset.y, image_w, image_h);
-        r.offset = {std::int32_t(x0), std::int32_t(y0)};
-        r.extent = {std::int32_t(x1 - x0), std::int32_t(y1 - y0)};
-      }
+    const auto& image = it->second.info;
+    if (auto clipped = venture::xr::clipped_subimage(sub.imageRect, image.width, image.height)) {
+      const auto& r = sub.imageRect;
+      if (!std::exchange(it->second.rect_clipped, true))
+        log::warn("xr", "Clipping a layer rect {}x{}+{}+{} to its {}x{} swapchain", r.extent.width,
+                  r.extent.height, r.offset.x, r.offset.y, image.width, image.height);
+      sub.imageRect = *clipped;
     }
     // A zero-copy image is the game's own: no flip and no scaling.
     if (it->second.present_direct) return true;

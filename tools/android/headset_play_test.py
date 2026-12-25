@@ -187,7 +187,7 @@ def game_checks(abi: str, package: str, log: str) -> list[str]:
     if not any(f"done {abi}" in line for line in game):
         problems.append(f"{abi}: the game did not finish its calls; its log:\n" + "\n".join(game))
     for needed in ("platform: loaded, ovr_PlatformInitializeAndroid found", "platform: ovr_PlatformInitializeAndroid returned",
-                   "vrapi: loaded, version", "vrapi: vrapi_Initialize returned"):
+                   "vrapi: loaded, version", "vrapi: startup event preserved", "vrapi: vrapi_Initialize returned"):
         if not any(needed in line for line in game):
             problems.append(f"{abi}: no '{needed}' in the game's log")
     # From Android 11 on the shell may not list the OBB folder; the debug
@@ -636,6 +636,7 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
                 f"Runs: natively, {abi}", "Replaced: libvrapi.so with Venture's VrApi",
                 "Replaced: libopenxr_loader.so with the Khronos loader",
                 "signed by Venture: yes, adapted by this Venture: yes", "=== platform.log", "=== vrapi.log",
+                "Game records since last setup: Platform log, VrApi log",
                 "Venture's Platform loader is attached", f"vrapi for {abi}"]
     if os.environ.get("VENTURE_HEADSET_PICO") == "1":
         expected.extend(["com.picovr.intent.category.VR", "Meta-data set: pvr.app.type=vr"])

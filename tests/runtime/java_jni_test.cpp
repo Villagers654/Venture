@@ -1,13 +1,16 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
+#include <future>
 #include <map>
 #include <filesystem>
 #include <fstream>
 #include "core/elf.h"
 #include "core/linker.h"
 #include "core/process.h"
+#include "core/thread_api.h"
 #include "core/thread_runtime.h"
 #include <thread>
 
@@ -887,6 +890,40 @@ TEST_CASE("HotSpot JNI tables, all invocation families and native trampolines") 
     CHECK(attached);
     CHECK(detached);
     CHECK(affine);
+  }
+  {
+    // Short-lived JNI workers can leave without an explicit detach. Check
+    // each worker's own registration, since other VM threads can come and go.
+    auto live = [](std::int32_t tid) {
+      return std::ranges::any_of(threads::list(), [tid](const auto& entry) { return entry.first == tid; });
+    };
+    struct Worker {
+      std::int32_t tid;
+      GuestAddr wrapper;
+      bool registered;
+      bool reused;
+    };
+    for (int i = 0; i < 16; ++i) {
+      CAPTURE(i);
+      std::packaged_task<Worker()> enter([&] {
+        host_env();
+        auto& adopted = GuestThread::adopt_current();
+        auto wrapper = guest_env(adopted);
+        auto& again = GuestThread::adopt_current();
+        return Worker{adopted.tid(), wrapper, live(adopted.tid()),
+                      &again == &adopted && guest_env(again) == wrapper};
+      });
+      auto result = enter.get_future();
+      std::thread(std::move(enter)).join();
+      auto worker = result.get();
+      CAPTURE(worker.tid);
+      REQUIRE(worker.registered);
+      CHECK(worker.wrapper != 0);
+      CHECK(worker.wrapper != guest);
+      CHECK(worker.reused);
+      CHECK_FALSE(live(worker.tid));
+    }
+    CHECK(guest_env(thread) == guest);
   }
   {
     // The real Bait/Gorilla libgame pattern: exports but no JNI_OnLoad.

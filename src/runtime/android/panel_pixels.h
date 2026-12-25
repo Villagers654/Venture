@@ -2,8 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace venture::android {
+// A packed ARGB word and a little-endian RGBA pixel differ only in R and B.
+inline std::uint32_t swap_red_blue(std::uint32_t p) {
+  return (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+}
+
 // Desktop Layoutlib's RenderSessionImpl reads the ImageReader plane as
 // TYPE_INT_ARGB_PRE. Those native words (also used by its Skia bitmaps)
 // are BGRA bytes on little-endian hosts. Keep the premultiplication when
@@ -13,11 +19,12 @@ inline void copy_panel_rgba(std::uint8_t* dst, const std::uint8_t* src, std::siz
   for (std::size_t y = 0; y < height; ++y) {
     const auto* row = src + y * stride;
     for (std::size_t x = 0; x < width; ++x) {
-      dst[0] = row[4 * x + 2];
-      dst[1] = row[4 * x + 1];
-      dst[2] = row[4 * x];
-      dst[3] = row[4 * x + 3];
-      dst += 4;
+      // The source may be a byte buffer with an unaligned row stride.
+      std::uint32_t word;
+      std::memcpy(&word, row + 4 * x, sizeof(word));
+      word = swap_red_blue(word);
+      std::memcpy(dst, &word, sizeof(word));
+      dst += sizeof(word);
     }
   }
 }

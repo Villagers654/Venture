@@ -1,4 +1,5 @@
 #include "xr/capture.h"
+#include "gfx/mapped_readback.h"
 #include <zlib.h>
 #include <array>
 #include <algorithm>
@@ -59,6 +60,7 @@ struct PendingCapture {
   VkFence fence{};
   void* mapped{};
   bool submitted = false;
+  bool host_cached = false;
   bool encode_srgb = false;
   template<class F> F fn(const char* name) const { return reinterpret_cast<F>(get(graphics.instance, name)); }
   VkFormat format{};
@@ -113,6 +115,7 @@ PendingCapturePtr submit_eye(const XrGraphicsBindingVulkanKHR& g, PFN_vkGetInsta
     auto type = find_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     if (type == properties.memoryTypeCount) type = find_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     if (type == properties.memoryTypeCount) throw std::runtime_error("No host-visible eye readback memory");
+    r.host_cached = properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, type};
     check(r.fn<PFN_vkAllocateMemory>("vkAllocateMemory")(g.device, &ai, nullptr, &r.memory), "capture memory");
     check(r.fn<PFN_vkBindBufferMemory>("vkBindBufferMemory")(g.device, r.buffer, r.memory, 0), "capture bind");
@@ -193,7 +196,7 @@ bool finish_eye(PendingCapture& r, std::vector<unsigned char>& pixels, std::stri
     VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, r.memory, 0, VK_WHOLE_SIZE};
     check(r.fn<PFN_vkInvalidateMappedMemoryRanges>("vkInvalidateMappedMemoryRanges")(device, 1, &range), "capture invalidate");
     pixels.resize(r.width * r.height * 4ull);
-    std::memcpy(pixels.data(), r.mapped, pixels.size());
+    gfx::copy_mapped_readback(pixels.data(), r.mapped, pixels.size(), r.host_cached);
     if (r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB)
       for (std::size_t i = 0; i < pixels.size(); i += 4) std::swap(pixels[i], pixels[i + 2]);
     if (r.encode_srgb) encode_srgb_rgba8(pixels.data(), pixels.size());

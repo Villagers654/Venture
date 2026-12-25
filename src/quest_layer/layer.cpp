@@ -1,30 +1,44 @@
+#ifdef __ANDROID__
+#include <jni.h>
+#include <unistd.h>
+#define XR_USE_PLATFORM_ANDROID
+#include "common/android/xr_startup.h"
+#endif
 #include "quest_layer/layer.h"
 
 #include "quest_layer/anchors.h"
 #include "quest_layer/frame_timing.h"
+#include "quest_layer/hand_actions.h"
+#include "quest_layer/hands.h"
 #include "quest_layer/haptics.h"
 #include "quest_layer/stereo_images.h"
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
 #include "quest_layer/android_overlay.h"
 #endif
+#include "common/android/pico_hands.h"
 #include "common/android/pico_scene.h"
+#include "common/android/pico_surface.h"
 #include "common/controls.h"
 #include "runtime/core/device_identity.h"
 #include "runtime/xr/display_size.h"
 #include "runtime/xr/layer_resolution.h"
 #include "runtime/xr/performance_metrics.h"
+#include "runtime/xr/subimage_rect.h"
 #if __has_include(<vulkan/vulkan.h>)
 #include "runtime/xr/sampler_types.h"
 #endif
+#include "quest_layer/surface.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <set>
 #include <string>
@@ -68,11 +82,18 @@ struct Instance {
   std::mutex metric_mutex;
   std::vector<XrPath> metric_paths;  // Interned by this instance's runtime.
   PFN_xrDestroySwapchain destroy_chain = nullptr;
+  CreateSurface create_surface = nullptr;
   PFN_xrUpdateSwapchainFB update_chain = nullptr;
   PFN_xrGetSwapchainStateFB read_chain = nullptr;
+  bool pico_runtime = false;
+  bool pico_sampler = false;
+  PFN_xrCreatePassthroughLayerFB create_passthrough_layer = nullptr;
+  PFN_xrDestroyPassthroughLayerFB destroy_passthrough_layer = nullptr;
+  PFN_xrPassthroughLayerSetStyleFB set_style = nullptr;
   bool runtime_space_warp = false;
   std::atomic<bool> stereo_target_created{false};
   anchors::Runtime spatial{};
+  hands::Runtime hand_tracking{};
   PFN_xrPollEvent poll = nullptr;
   std::atomic<std::int64_t> display_period{0};   // from xrWaitFrame, for the emulated refresh rate
   std::atomic<std::uint32_t> refresh_fallbacks{0};
@@ -98,7 +119,17 @@ struct Instance {
 
 std::mutex mutex;
 std::unordered_map<XrInstance, std::unique_ptr<Instance>> instances;
-std::unordered_map<XrSession, Instance*> sessions;
+// The graphics binding belongs to a session. An instance may be reused
+// for another session with a different API and image origin.
+struct PicoViews {
+  bool vulkan = false;
+  bool mutable_stereo_fov = false;
+};
+struct Session {
+  Instance* instance;
+  PicoViews views;
+};
+std::unordered_map<XrSession, Session> sessions;
 std::set<XrSession> collecting_metrics;  // protected by mutex, cleared in forget_session
 // Where the compositor lacks foveation, keep profile state for the game
 // and render ordinary full-resolution images. A native sampler update
@@ -109,15 +140,26 @@ struct Profile {
 struct Chain {
   Instance* instance;
   XrSession session;
-  std::uint32_t width, height;
+  std::uint32_t width, height, mip_count;
+  PicoViews views;
   XrFoveationProfileFB profile = XR_NULL_HANDLE;
 #ifdef XR_USE_GRAPHICS_API_VULKAN
   xr::SamplerOpenGLES gles{};
   XrSwapchainStateSamplerVulkanFB vulkan = xr::default_sampler();
+  enum class Sampler { untouched, retained, native } sampler = Sampler::untouched;
 #endif
 };
+struct PassthroughLayer {
+  Instance* instance;
+  XrSession session;
+  bool plain = true;
+};
+std::unordered_map<XrPassthroughLayerFB, PassthroughLayer> passthrough_layers;
 std::unordered_map<XrFoveationProfileFB, std::unique_ptr<Profile>> profiles;
 std::unordered_map<XrSwapchain, Chain> chains;
+// Swapchain dimensions are immutable. A destroyed handle can be reused by
+// the runtime, including after a whole session is destroyed implicitly.
+std::atomic<std::uint64_t> extent_generation{};
 
 // Unity's main thread can recenter while the render thread is finishing
 // a frame on the old origin. As on the desktop path, retain that actual
@@ -129,8 +171,10 @@ struct Reference {
 };
 std::unordered_map<XrSpace, Reference> references;
 
-void forget_session(XrSession session) {
+void forget_session(XrSession session, const Instance& instance) {
   anchors::finish(session);
+  hands::forget(session);
+  if (instance.hand_tracking.actions) instance.hand_tracking.actions->forget(session);
   collecting_metrics.erase(session);
   std::erase_if(references, [&](const auto& entry) {
     if (entry.second.session != session) return false;
@@ -138,7 +182,9 @@ void forget_session(XrSession session) {
     return true;
   });
   std::erase_if(profiles, [&](const auto& entry) { return entry.second->session == session; });
-  std::erase_if(chains, [&](const auto& entry) { return entry.second.session == session; });
+  std::erase_if(passthrough_layers, [&](const auto& entry) { return entry.second.session == session; });
+  if (std::erase_if(chains, [&](const auto& entry) { return entry.second.session == session; }))
+    extent_generation.fetch_add(1, std::memory_order_release);
 }
 
 Instance* newest = nullptr;
@@ -161,7 +207,7 @@ Instance* find_instance(XrInstance handle) {
 Instance* find_session(XrSession handle) {
   std::lock_guard lock(mutex);
   const auto found = sessions.find(handle);
-  return found == sessions.end() ? nullptr : found->second;
+  return found == sessions.end() ? nullptr : found->second.instance;
 }
 
 template <typename T>
@@ -241,9 +287,9 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_instance(XrInstance handle) {
     owned = std::move(found->second);
     instances.erase(found);
     std::erase_if(sessions, [&](const auto& entry) {
-      if (entry.second != owned.get()) return false;
+      if (entry.second.instance != owned.get()) return false;
       anchors::stop(entry.first);
-      forget_session(entry.first);
+      forget_session(entry.first, *owned);
       return true;
     });
     if (newest == owned.get()) {
@@ -287,6 +333,23 @@ xr::LayerBudget layer_budget(const Instance& instance, XrSystemId system) {
   return budget;
 }
 
+PicoViews pico_views(const Instance& instance, const XrSessionCreateInfo& info) {
+  PicoViews views;
+  bool gles = false;
+  for (auto* item = static_cast<const XrBaseInStructure*>(info.next); item; item = item->next) {
+    if (item->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) views.vulkan = true;
+    if (item->type == XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR) gles = true;
+  }
+  if (!views.vulkan && !gles) return {};
+  const auto get = resolve<PFN_xrGetViewConfigurationProperties>(
+      instance.next, instance.handle, "xrGetViewConfigurationProperties");
+  XrViewConfigurationProperties properties{XR_TYPE_VIEW_CONFIGURATION_PROPERTIES};
+  views.mutable_stereo_fov = get &&
+      XR_SUCCEEDED(get(instance.handle, info.systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, &properties)) &&
+      properties.fovMutable == XR_TRUE;
+  return views;
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSessionCreateInfo* info, XrSession* session) {
   auto* instance = find_instance(handle);
   if (!instance) return XR_ERROR_HANDLE_INVALID;
@@ -296,6 +359,8 @@ XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSession
 #endif
   if (XR_SUCCEEDED(result)) {
     // An instance has one session at a time; its frame timing starts here.
+    records::write("session created");
+    const auto views = instance->pico_runtime && info ? pico_views(*instance, *info) : PicoViews{};
     if (instance->spatial.active()) anchors::start(*session, instance->spatial);
     instance->stereo_target_created.store(false, std::memory_order_relaxed);
     if (info && instance->emulates("XR_META_recommended_layer_resolution")) {
@@ -306,7 +371,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSession
     std::unique_ptr<FrameTiming> previous;
     {
       std::lock_guard lock(mutex);
-      sessions[*session] = instance;
+      sessions[*session] = {instance, views};
       previous = std::move(instance->timing);
       instance->timing = std::move(timing);
       instance->timing_session = *session;
@@ -336,7 +401,7 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_session(XrSession session) {
     instance->haptics.forget(session);
     std::unique_ptr<FrameTiming> timing;  // its final summary, outside the lock
     std::lock_guard lock(mutex);
-    forget_session(session);
+    forget_session(session, *instance);
     sessions.erase(session);
     if (hot_session.load(std::memory_order_relaxed) == session) hot_session.store(XR_NULL_HANDLE);
     if (instance->timing_session == session) {
@@ -410,11 +475,165 @@ void collect_spaces(Instance& instance, XrSession session, const XrFrameEndInfo&
   for (auto space : finished) instance.destroy_space(space);
 }
 
+// The desktop bridge clips partially overlapping eye rectangles before the
+// compositor sees them. On a headset the OpenXR layer is the only such hop.
+// Keep the game's original pointers on the common path. Copies live only
+// through the downstream call, with space for a stereo frame on the stack.
+class FrameCrops {
+  std::byte buffer[1536];
+  std::pmr::monotonic_buffer_resource scratch{buffer, sizeof(buffer)};
+  XrFrameEndInfo frame;
+
+  template <typename T>
+  T* copy(const T* source, std::size_t count = 1) {
+    auto* target = static_cast<T*>(scratch.allocate(count * sizeof(T), alignof(T)));
+    std::memcpy(target, source, count * sizeof(T));
+    return target;
+  }
+
+  static bool clip(XrSession session, XrSwapchainSubImage& image, PicoViews* views = nullptr) {
+    if (!image.swapchain) return false;
+    // Keep xrEndFrame off the global lock once the eye, motion and depth
+    // images are known. Cache values only, never runtime or map pointers.
+    struct Extent {
+      XrSwapchain handle;
+      std::uint32_t width, height;
+      PicoViews views;
+    };
+    struct Cache {
+      XrSession session;
+      std::uint64_t generation;
+      std::array<Extent, 8> entries;
+      std::size_t next;
+    };
+    static thread_local Cache cache{};
+    const auto generation = extent_generation.load(std::memory_order_acquire);
+    if (generation != cache.generation || cache.session != session) cache = {session, generation, {}, 0};
+    auto found = std::ranges::find(cache.entries, image.swapchain, &Extent::handle);
+    if (found == cache.entries.end()) {
+      std::lock_guard lock(mutex);
+      const auto it = chains.find(image.swapchain);
+      if (it == chains.end() || it->second.session != session) return false;
+      found = cache.entries.begin() + cache.next;
+      *found = {image.swapchain, it->second.width, it->second.height, it->second.views};
+      cache.next = (cache.next + 1) % cache.entries.size();
+    }
+    const auto rect = xr::clipped_subimage(image.imageRect, found->width, found->height);
+    if (!rect) return false;
+    if (views) *views = found->views;
+    image.imageRect = *rect;
+    return true;
+  }
+
+  // Keep the depth and motion images in their own swapchains' coordinates.
+  // Preserve an unknown tail verbatim, including its position in the chain.
+  const void* attachments(XrSession session, const void* source, unsigned left = 2) {
+    if (!source || !left) return source;
+    const auto type = static_cast<const XrBaseInStructure*>(source)->type;
+    if (type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) {
+      auto depth = *static_cast<const XrCompositionLayerDepthInfoKHR*>(source);
+      const auto next = attachments(session, depth.next, left - 1);
+      if (!clip(session, depth.subImage) && next == depth.next) return source;
+      depth.next = next;
+      return copy(&depth);
+    }
+    if (type == XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB) {
+      auto warp = *static_cast<const XrCompositionLayerSpaceWarpInfoFB*>(source);
+      const auto next = attachments(session, warp.next, left - 1);
+      const bool motion = clip(session, warp.motionVectorSubImage);
+      if (!clip(session, warp.depthSubImage) && !motion && next == warp.next) return source;
+      warp.next = next;
+      return copy(&warp);
+    }
+    return source;
+  }
+
+  // Any one invalid menu or video layer can cause the compositor to
+  // reject the entire frame. Preserve its shape, order and extension list.
+  template <class T>
+  const XrCompositionLayerBaseHeader* overlay(XrSession session, const XrCompositionLayerBaseHeader* base) {
+    const auto* layer = reinterpret_cast<const T*>(base);
+    auto image = layer->subImage;
+    if (!clip(session, image)) return base;
+    auto* result = copy(layer);
+    result->subImage = image;
+    return reinterpret_cast<const XrCompositionLayerBaseHeader*>(result);
+  }
+
+  static bool flipped(const XrCompositionLayerProjection& projection) {
+    for (auto* item = static_cast<const XrBaseInStructure*>(projection.next); item; item = item->next)
+      if (item->type == XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB)
+        return reinterpret_cast<const XrCompositionLayerImageLayoutFB*>(item)->flags &
+               XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
+    return false;
+  }
+
+ public:
+  bool projection_submitted = false, passthrough_submitted = false;
+
+  const XrFrameEndInfo* apply(XrSession session, const XrFrameEndInfo* info) {
+    if (!info || !info->layers || info->type != XR_TYPE_FRAME_END_INFO) return info;
+    const XrCompositionLayerBaseHeader** layers = nullptr;
+    for (std::uint32_t i = 0; i < info->layerCount; ++i) {
+      const auto* base = info->layers[i];
+      if (!base) continue;
+      if (base->type == XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB) passthrough_submitted = true;
+      if (base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+        const XrCompositionLayerBaseHeader* result = base;
+        switch (base->type) {
+          case XR_TYPE_COMPOSITION_LAYER_QUAD: result = overlay<XrCompositionLayerQuad>(session, base); break;
+          case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR: result = overlay<XrCompositionLayerCylinderKHR>(session, base); break;
+          case XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR: result = overlay<XrCompositionLayerEquirectKHR>(session, base); break;
+          case XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR: result = overlay<XrCompositionLayerEquirect2KHR>(session, base); break;
+          default: continue;
+        }
+        if (result != base) {
+          if (!layers) layers = copy(info->layers, info->layerCount);
+          layers[i] = result;
+          VENTURE_QUEST_RECORD_ONCE("shim: clipped an overlay rectangle to its swapchain");
+        }
+        continue;
+      }
+      projection_submitted = true;
+      const auto* projection = reinterpret_cast<const XrCompositionLayerProjection*>(base);
+      if (!projection->views || projection->viewCount > 2) continue;
+      XrCompositionLayerProjectionView* views = nullptr;
+      for (std::uint32_t j = 0; j < projection->viewCount; ++j) {
+        const auto& view = projection->views[j];
+        if (view.type != XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW) continue;
+        auto image = view.subImage;
+        const auto next = attachments(session, view.next);
+        PicoViews binding;
+        const bool cropped = clip(session, image, &binding);
+        if (!cropped && next == view.next) continue;
+        if (!views) views = copy(projection->views, projection->viewCount);
+        views[j].subImage = image;
+        views[j].next = next;
+        if (cropped && binding.mutable_stereo_fov && projection->viewCount == 2)
+          views[j].fov = xr::clipped_fov(view.fov, view.subImage.imageRect, image.imageRect,
+                                        binding.vulkan != flipped(*projection));
+      }
+      if (!views) continue;
+      if (!layers) layers = copy(info->layers, info->layerCount);
+      auto* adjusted = copy(projection);
+      adjusted->views = views;
+      layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(adjusted);
+      VENTURE_QUEST_RECORD_ONCE("shim: clipped a projection rectangle to its swapchain");
+    }
+    if (!layers) return info;
+    frame = *info;
+    frame.layers = layers;
+    return &frame;
+  }
+};
+
 XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo* info) {
   auto* instance = frame_instance(session);
   if (!instance) return XR_ERROR_HANDLE_INVALID;
   if (instance->retired_spaces.load(std::memory_order_relaxed) && info && (!info->layerCount || info->layers))
     collect_spaces(*instance, session, *info);
+  FrameCrops crops;
+  info = crops.apply(session, info);
 #ifdef __ANDROID__
   if (instance->stats && session == instance->timing_session)
     info = instance->stats->append(info, display_rate(*instance));
@@ -426,8 +645,11 @@ XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo
     VENTURE_QUEST_RECORD_ONCE("Test xrEndFrame failure=" + std::to_string(result));
   }
 #endif
-  if (XR_SUCCEEDED(result))
+  if (XR_SUCCEEDED(result)) {
+    if (crops.projection_submitted) VENTURE_QUEST_RECORD_ONCE("projection frame accepted");
+    if (crops.passthrough_submitted) VENTURE_QUEST_RECORD_ONCE("passthrough frame accepted");
     if (auto* timing = instance->timing.get()) timing->ended();
+  }
   return result;
 }
 
@@ -641,7 +863,7 @@ XRAPI_ATTR XrResult XRAPI_CALL set_metrics(XrSession session, const XrPerformanc
   std::lock_guard lock(mutex);
   const auto it = sessions.find(session);
   if (it == sessions.end()) return XR_ERROR_HANDLE_INVALID;
-  if (!it->second->emulates("XR_META_performance_metrics")) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (!it->second.instance->emulates("XR_META_performance_metrics")) return XR_ERROR_FUNCTION_UNSUPPORTED;
   if (!state || state->type != XR_TYPE_PERFORMANCE_METRICS_STATE_META ||
       (state->enabled != XR_FALSE && state->enabled != XR_TRUE)) return XR_ERROR_VALIDATION_FAILURE;
   if (state->enabled) collecting_metrics.insert(session);
@@ -654,7 +876,7 @@ XRAPI_ATTR XrResult XRAPI_CALL get_metrics(XrSession session, XrPerformanceMetri
   std::lock_guard lock(mutex);
   const auto it = sessions.find(session);
   if (it == sessions.end()) return XR_ERROR_HANDLE_INVALID;
-  if (!it->second->emulates("XR_META_performance_metrics")) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (!it->second.instance->emulates("XR_META_performance_metrics")) return XR_ERROR_FUNCTION_UNSUPPORTED;
   if (!state || state->type != XR_TYPE_PERFORMANCE_METRICS_STATE_META) return XR_ERROR_VALIDATION_FAILURE;
   state->enabled = collecting_metrics.contains(session) ? XR_TRUE : XR_FALSE;
   return XR_SUCCESS;
@@ -709,12 +931,31 @@ XRAPI_ATTR XrResult XRAPI_CALL instance_properties(XrInstance handle, XrInstance
   return result;
 }
 
+XRAPI_ATTR XrResult XRAPI_CALL create_hand_tracker(XrSession session, const XrHandTrackerCreateInfoEXT* info,
+                                                   XrHandTrackerEXT* tracker) {
+  const auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  return hands::create(instance->hand_tracking, session, info, tracker);
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL attach_action_sets(XrSession session, const XrSessionActionSetsAttachInfo* info) {
+  const auto* instance = find_session(session);
+  if (!instance || !instance->hand_tracking.actions) return XR_ERROR_HANDLE_INVALID;
+  return instance->hand_tracking.actions->attach(session, info);
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL sync_actions(XrSession session, const XrActionsSyncInfo* info) {
+  const auto* instance = find_session(session);
+  if (!instance || !instance->hand_tracking.actions) return XR_ERROR_HANDLE_INVALID;
+  return instance->hand_tracking.actions->sync(session, info);
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL create_profile(XrSession session, const XrFoveationProfileCreateInfoFB* info,
                                                XrFoveationProfileFB* out) {
   std::lock_guard lock(mutex);
   auto found = sessions.find(session);
   if (found == sessions.end()) return XR_ERROR_HANDLE_INVALID;
-  auto& instance = *found->second;
+  auto& instance = *found->second.instance;
   if (!instance.emulates("XR_FB_foveation")) return XR_ERROR_FUNCTION_UNSUPPORTED;
   if (!info || !out || info->type != XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB) return XR_ERROR_VALIDATION_FAILURE;
   *out = XR_NULL_HANDLE;
@@ -751,6 +992,7 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_swapchain(XrSwapchain swapchain) {
   if (found == chains.end()) return XR_ERROR_HANDLE_INVALID;
   auto destroy = found->second.instance->destroy_chain;
   auto chain = chains.extract(found);
+  extent_generation.fetch_add(1, std::memory_order_release);
   lock.unlock();
   const auto result = destroy(swapchain);
   if (XR_FAILED(result)) {
@@ -759,6 +1001,20 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_swapchain(XrSwapchain swapchain) {
   }
   return result;
 }
+
+// On PICO, OVRPlugin setting the default Vulkan sampler can turn every
+// channel black (Vulkan IDENTITY and GL_ZERO both have value zero). Leave
+// the initial sampler alone. Once a game changes it, even a reset has to
+// go to the runtime. Do not discard custom filtering or channel mappings.
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+bool default_vulkan_sampling(const XrSwapchainStateSamplerVulkanFB& s, std::uint32_t mip_count) {
+  return xr::valid_sampler(s) && s.minFilter == VK_FILTER_LINEAR && s.magFilter == VK_FILTER_LINEAR &&
+         (mip_count == 1 || s.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST) && s.maxAnisotropy == 1 &&
+         s.wrapModeS == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && s.wrapModeT == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE &&
+         s.swizzleRed == VK_COMPONENT_SWIZZLE_IDENTITY && s.swizzleGreen == VK_COMPONENT_SWIZZLE_IDENTITY &&
+         s.swizzleBlue == VK_COMPONENT_SWIZZLE_IDENTITY && s.swizzleAlpha == VK_COMPONENT_SWIZZLE_IDENTITY;
+}
+#endif
 
 XRAPI_ATTR XrResult XRAPI_CALL update_swapchain(XrSwapchain swapchain, const XrSwapchainStateBaseHeaderFB* state) {
   std::unique_lock lock(mutex);
@@ -772,6 +1028,24 @@ XRAPI_ATTR XrResult XRAPI_CALL update_swapchain(XrSwapchain swapchain, const XrS
     // enabled. Retain the requested settings on a compositor that chooses
     // its own filtering. Forward native sampler updates unmodified.
 #ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (chain.instance->pico_sampler && chain.views.vulkan &&
+        state->type == XR_TYPE_SWAPCHAIN_STATE_SAMPLER_VULKAN_FB) {
+      const auto& sampler = *reinterpret_cast<const XrSwapchainStateSamplerVulkanFB*>(state);
+      if (chain.sampler != Chain::Sampler::native && default_vulkan_sampling(sampler, chain.mip_count)) {
+        chain.vulkan = sampler;
+        chain.sampler = Chain::Sampler::retained;
+        VENTURE_QUEST_RECORD_ONCE("shim: kept PICO's default Vulkan sampler");
+        return XR_SUCCESS;
+      }
+      const auto update = chain.instance->update_chain;
+      lock.unlock();
+      const auto result = update(swapchain, state);
+      if (XR_SUCCEEDED(result)) {
+        lock.lock();
+        if (auto it = chains.find(swapchain); it != chains.end()) it->second.sampler = Chain::Sampler::native;
+      }
+      return result;
+    }
     if (!chain.instance->update_chain && !state->next) {
       if (state->type == XR_TYPE_SWAPCHAIN_STATE_SAMPLER_OPENGL_ES_FB) {
         const auto& sampler = *reinterpret_cast<const xr::SamplerOpenGLES*>(state);
@@ -811,6 +1085,11 @@ XRAPI_ATTR XrResult XRAPI_CALL read_swapchain(XrSwapchain swapchain, XrSwapchain
   if (state->type != XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB ||
       !chain.instance->emulates("XR_FB_foveation")) {
 #ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (!state->next && state->type == XR_TYPE_SWAPCHAIN_STATE_SAMPLER_VULKAN_FB &&
+        chain.sampler == Chain::Sampler::retained) {
+      *reinterpret_cast<XrSwapchainStateSamplerVulkanFB*>(state) = chain.vulkan;
+      return XR_SUCCESS;
+    }
     if (!chain.instance->read_chain && !state->next) {
       if (state->type == XR_TYPE_SWAPCHAIN_STATE_SAMPLER_OPENGL_ES_FB) {
         *reinterpret_cast<xr::SamplerOpenGLES*>(state) = chain.gles;
@@ -830,6 +1109,72 @@ XRAPI_ATTR XrResult XRAPI_CALL read_swapchain(XrSwapchain swapchain, XrSwapchain
   output.flags = 0;
   output.profile = chain.profile;
   return XR_SUCCESS;
+}
+
+// PICO can present passthrough but reject even a neutral style. Track the
+// actual layer: a failed reset after an accepted effect is not a no-op.
+bool plain_passthrough(const XrPassthroughStyleFB* style) {
+  if (!style || style->type != XR_TYPE_PASSTHROUGH_STYLE_FB ||
+      style->textureOpacityFactor != 1 || style->edgeColor.a != 0) return false;
+  if (!style->next) return true;
+  const auto* next = static_cast<const XrBaseInStructure*>(style->next);
+  if (next->next || next->type != XR_TYPE_PASSTHROUGH_BRIGHTNESS_CONTRAST_SATURATION_FB) return false;
+  const auto* color = static_cast<const XrPassthroughBrightnessContrastSaturationFB*>(style->next);
+  return color->brightness == 0 && color->contrast == 1 && color->saturation == 1;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL create_passthrough_layer(XrSession session, const XrPassthroughLayerCreateInfoFB* info,
+                                                        XrPassthroughLayerFB* out) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  if (!instance->create_passthrough_layer) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  const auto result = instance->create_passthrough_layer(session, info, out);
+  if (XR_SUCCEEDED(result) && out) {
+    std::lock_guard lock(mutex);
+    passthrough_layers[*out] = {instance, session};
+  }
+  return result;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL destroy_passthrough_layer(XrPassthroughLayerFB layer) {
+  std::unique_lock lock(mutex);
+  auto entry = passthrough_layers.extract(layer);
+  if (!entry) return XR_ERROR_HANDLE_INVALID;
+  lock.unlock();
+  const auto result = entry.mapped().instance->destroy_passthrough_layer(layer);
+  if (XR_FAILED(result)) {
+    lock.lock();
+    passthrough_layers.insert(std::move(entry));
+  }
+  return result;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL set_passthrough_style(XrPassthroughLayerFB layer, const XrPassthroughStyleFB* style) {
+  std::unique_lock lock(mutex);
+  const auto found = passthrough_layers.find(layer);
+  if (found == passthrough_layers.end()) return XR_ERROR_HANDLE_INVALID;
+  const auto previous = found->second;
+  lock.unlock();
+  const auto result = previous.instance->set_style(layer, style);
+  if (XR_FAILED(result) && result != XR_ERROR_FEATURE_UNSUPPORTED) return result;
+  const bool plain = plain_passthrough(style);
+  if (XR_SUCCEEDED(result) && plain != previous.plain) {
+    lock.lock();
+    if (auto it = passthrough_layers.find(layer); it != passthrough_layers.end()) it->second.plain = plain;
+  }
+  if (result == XR_ERROR_FEATURE_UNSUPPORTED && plain && previous.plain) {
+    VENTURE_QUEST_RECORD_ONCE("shim: kept PICO's default passthrough style");
+    return XR_SUCCESS;
+  }
+  return result;
+}
+
+void remember_chain(XrSession session, XrSwapchain handle, const XrSwapchainCreateInfo& info) {
+  std::lock_guard lock(mutex);
+  const auto found = sessions.find(session);
+  if (found == sessions.end()) return;
+  const auto& owner = found->second;
+  chains[handle] = {owner.instance, session, info.width, info.height, info.mipCount, owner.views};
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL create_swapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain* out) {
@@ -855,15 +1200,37 @@ XRAPI_ATTR XrResult XRAPI_CALL create_swapchain(XrSession session, const XrSwapc
   if (XR_SUCCEEDED(result) && info->width && info->height && info->arraySize == 2 && info->faceCount == 1 &&
       (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT))
     instance->stereo_target_created.store(true, std::memory_order_relaxed);
-  if (XR_SUCCEEDED(result) && instance->destroy_chain && out) {
-    std::lock_guard lock(mutex);
-    chains[*out] = {instance, session, plain.width, plain.height};
-  }
+  if (XR_SUCCEEDED(result) && instance->destroy_chain && out) remember_chain(session, *out, plain);
 #ifdef VENTURE_TEST_XR_FALLBACKS
   records::write("Test xrCreateSwapchain size=" + std::to_string(plain.width) + "x" + std::to_string(plain.height) +
                  " layers=" + std::to_string(plain.arraySize) + " format=" + std::to_string(plain.format) +
                  " result=" + std::to_string(result));
 #endif
+  return result;
+}
+
+// Android video surfaces are swapchains too. They have their own creation
+// command, but share xrDestroySwapchain with the projection targets.
+XRAPI_ATTR XrResult XRAPI_CALL create_surface(XrSession session, const XrSwapchainCreateInfo* info,
+                                             XrSwapchain* out, SurfaceHandle* surface) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  if (!instance->create_surface) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  // The Spatial SDK requests Meta's queue hints on top of the KHR Surface.
+  // PICO owns the BufferQueue and chooses its pacing. Remove only the hint
+  // we answer. Preserve the rest of the chain and the native result.
+  XrSwapchainCreateInfo copy{};
+  if (instance->emulates(pico_surface::extension) && info && info->next &&
+      static_cast<const XrBaseInStructure*>(info->next)->type == XR_TYPE_ANDROID_SURFACE_SWAPCHAIN_CREATE_INFO_FB) {
+    const auto& hints = *static_cast<const SurfaceHints*>(info->next);
+    if (hints.createFlags & ~queue_flags) return XR_ERROR_VALIDATION_FAILURE;
+    copy = *info;
+    copy.next = hints.next;
+    info = &copy;
+    VENTURE_QUEST_RECORD_ONCE("shim: using PICO's Android Surface queue");
+  }
+  const auto result = instance->create_surface(session, info, out, surface);
+  if (XR_SUCCEEDED(result) && info && out && instance->destroy_chain) remember_chain(session, *out, *info);
   return result;
 }
 
@@ -892,7 +1259,7 @@ XRAPI_ATTR XrResult XRAPI_CALL recommended_resolution(XrSession session,
   std::lock_guard lock(mutex);
   const auto it = sessions.find(session);
   if (it == sessions.end()) return XR_ERROR_HANDLE_INVALID;
-  const auto& instance = *it->second;
+  const auto& instance = *it->second.instance;
   if (!instance.emulates("XR_META_recommended_layer_resolution")) return XR_ERROR_FUNCTION_UNSUPPORTED;
   if (!info || info->type != XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_GET_INFO_META ||
       !out || out->type != XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_META || !info->layer)
@@ -1171,6 +1538,16 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   if (name == "xrSuggestInteractionProfileBindings") return fn(&suggest_simple);
   if (name == "xrGetInstanceProcAddr") return fn(&get_instance_proc_addr);
   if (name == "xrGetInstanceProperties") return fn(&instance_properties);
+  if (instance.hand_tracking.active()) {
+    if (instance.hand_tracking.actions) {
+      if (name == "xrAttachSessionActionSets") return fn(&attach_action_sets);
+      if (name == "xrSyncActions") return fn(&sync_actions);
+    }
+    if (name == "xrCreateHandTrackerEXT") return fn(&create_hand_tracker);
+    if (name == "xrDestroyHandTrackerEXT") return fn(&hands::destroy);
+    if (name == "xrLocateHandJointsEXT") return fn(&hands::locate);
+    if (instance.hand_tracking.mesh && name == "xrGetHandMeshFB") return fn(&hands::mesh);
+  }
   if (name == "xrGetSystemProperties") return fn(&system_properties);
   if (name == "xrGetDeviceSampleRateFB" && instance.haptics.pcm) return fn(&sample_rate);
   if (name == "xrApplyHapticFeedback" && instance.haptics.vibrate) return fn(&apply_haptics);
@@ -1182,10 +1559,16 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   if (name == "xrDestroyInstance") return fn(&destroy_instance);
   if (name == "xrCreateSession") return fn(&create_session);
   if (name == "xrCreateSwapchain") return fn(&create_swapchain);
+  if (instance.create_surface && name == "xrCreateSwapchainAndroidSurfaceKHR") return fn(&create_surface);
   if (instance.destroy_chain && name == "xrDestroySwapchain") return fn(&destroy_swapchain);
+  if (instance.create_passthrough_layer && instance.destroy_passthrough_layer && instance.set_style) {
+    if (name == "xrCreatePassthroughLayerFB") return fn(&create_passthrough_layer);
+    if (name == "xrDestroyPassthroughLayerFB") return fn(&destroy_passthrough_layer);
+    if (name == "xrPassthroughLayerSetStyleFB") return fn(&set_passthrough_style);
+  }
   if (name == "xrGetRecommendedLayerResolutionMETA" && instance.emulates("XR_META_recommended_layer_resolution"))
     return fn(&recommended_resolution);
-  if (instance.destroy_chain && (instance.emulates("XR_FB_foveation") ||
+  if (instance.destroy_chain && (instance.pico_sampler || instance.emulates("XR_FB_foveation") ||
                                  instance.emulates("XR_FB_swapchain_update_state"))) {
     if (name == "xrUpdateSwapchainFB") return fn(&update_swapchain);
     if (name == "xrGetSwapchainStateFB") return fn(&read_swapchain);
@@ -1256,6 +1639,29 @@ XRAPI_ATTR XrResult XRAPI_CALL get_instance_proc_addr(XrInstance handle, const c
   if (XR_SUCCEEDED(result)) *function = records::checked(name, *function);
   return result;
 }
+
+#ifdef __ANDROID__
+// The application owns the input chain. Restrict the worker to a native
+// game thread with a single, shareable Android activity. A UI thread may
+// itself be needed by the runtime during startup.
+JavaVM* game_looper_vm(const XrInstanceCreateInfo& info) {
+  if (gettid() == getpid() || !android::xr_startup::pico_looper()) return nullptr;
+  const auto* item = static_cast<const XrBaseInStructure*>(info.next);
+  if (!item || item->type != XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR || item->next) return nullptr;
+  const auto& app = *reinterpret_cast<const XrInstanceCreateInfoAndroidKHR*>(item);
+  auto* vm = static_cast<JavaVM*>(app.applicationVM);
+  auto activity = static_cast<jobject>(app.applicationActivity);
+  if (!vm || !activity) return nullptr;
+  JNIEnv* env = nullptr;
+  const auto status = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+  if (status == JNI_EDETACHED) {
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr;
+  } else if (status != JNI_OK) return nullptr;
+  const bool global = !env->ExceptionCheck() && env->GetObjectRefType(activity) == JNIGlobalRefType;
+  if (status == JNI_EDETACHED) vm->DetachCurrentThread();
+  return global ? vm : nullptr;
+}
+#endif
 
 XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateInfo* info,
                                                         const XrApiLayerCreateInfo* layer_info, XrInstance* handle) {
@@ -1329,8 +1735,17 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   bool needs_scene = false;
 #endif
   std::vector<const char*> names;
+  const auto has = [&](const char* ext) { return available.contains(ext); };
+  const bool hand_joints = requested_extension(pico_hands::provider) && pico_hands::supported(has);
   for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
     const std::string_view name = info->enabledExtensionNames[i];
+    if ((name == pico_surface::extension && requested_extension(pico_surface::provider) &&
+         pico_surface::supported(has)) ||
+        (hand_joints && !available.contains(name) &&
+         std::ranges::any_of(pico_hands::extensions, [&](auto e) { return name == e.name; }))) {
+      state->emulated.emplace(name);
+      continue;
+    }
 #ifdef VENTURE_TEST_XR_FALLBACKS
     if (!name.starts_with("XR_KHR_") && name != "XR_EXT_local_floor" &&
         !(name == "XR_EXT_hand_tracking" && available.contains(name) && std::getenv("VENTURE_MOCK_TRACKED_HANDS")) &&
@@ -1357,6 +1772,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   });
   state->runtime_refresh = available.contains("XR_FB_display_refresh_rate") &&
       std::ranges::any_of(names, [](const char* name) { return std::string_view(name) == "XR_FB_display_refresh_rate"; });
+  bool use_hand_actions = false;
 #if !defined(VENTURE_TEST_XR_FALLBACKS) || defined(VENTURE_TEST_FIXED_POSE)
   auto enable = [&](const char* extension) {
     if (!available.contains(extension)) return false;
@@ -1365,6 +1781,10 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     return true;
   };
 #ifndef VENTURE_TEST_XR_FALLBACKS
+  // Suggesting a profile replaces any prior bindings for it. Leave games
+  // that already use EXT hand interaction fully in charge of that profile.
+  use_hand_actions = state->emulates(pico_hands::aim) && !requested_extension("XR_EXT_hand_interaction") &&
+                     enable("XR_EXT_hand_interaction");
   if (needs_scene)
     for (const auto* extension : pico_scene::required) enable(extension);
   if (state->emulates(pico_scene::mesh)) enable(pico_scene::mesh_provider);
@@ -1382,7 +1802,25 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   XrInstanceCreateInfo forwarded = *info;
   forwarded.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   forwarded.enabledExtensionNames = names.data();
-  auto result = link->nextCreateApiLayerInstance(&forwarded, &next_info, handle);
+#ifdef __ANDROID__
+  auto* vm = !link->next && available.contains("XR_BD_controller_interaction") &&
+                     requested_extension("XR_KHR_android_create_instance")
+                 ? game_looper_vm(*info) : nullptr;
+#endif
+  const auto create = [&]() -> XrResult {
+#ifdef __ANDROID__
+    if (vm) {
+      records::write("shim: protected the Android game looper at OpenXR startup");
+      XrResult result = XR_ERROR_INITIALIZATION_FAILED;
+      const bool completed = android::xr_startup::on_fresh_thread(vm, [&] {
+        result = link->nextCreateApiLayerInstance(&forwarded, &next_info, handle);
+      });
+      return completed ? result : XR_ERROR_INITIALIZATION_FAILED;
+    }
+#endif
+    return link->nextCreateApiLayerInstance(&forwarded, &next_info, handle);
+  };
+  auto result = create();
 
   const auto requested = info->applicationInfo.apiVersion;
   if (result == XR_ERROR_API_VERSION_UNSUPPORTED && XR_VERSION_MAJOR(requested) == 1 && XR_VERSION_MINOR(requested) == 1) {
@@ -1399,7 +1837,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     }
     forwarded.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
     forwarded.enabledExtensionNames = names.data();
-    result = link->nextCreateApiLayerInstance(&forwarded, &next_info, handle);
+    result = create();
   }
   if (XR_FAILED(result)) {
     std::vector<std::string_view> lacking;
@@ -1412,19 +1850,43 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
 
   state->handle = *handle;
   const auto next = state->next;
+  XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
+  const auto get_properties = resolve<PFN_xrGetInstanceProperties>(next, *handle, "xrGetInstanceProperties");
+  const bool have_properties = get_properties && XR_SUCCEEDED(get_properties(*handle, &properties));
+  const std::string_view runtime_name = have_properties ? properties.runtimeName : "";
+  state->pico_runtime = runtime_name.starts_with("Pico ") || runtime_name.starts_with("PICO ");
+  if (state->pico_runtime && requested_extension("XR_FB_passthrough")) {
+    state->create_passthrough_layer = resolve<PFN_xrCreatePassthroughLayerFB>(next, *handle, "xrCreatePassthroughLayerFB");
+    state->destroy_passthrough_layer = resolve<PFN_xrDestroyPassthroughLayerFB>(next, *handle, "xrDestroyPassthroughLayerFB");
+    state->set_style = resolve<PFN_xrPassthroughLayerSetStyleFB>(next, *handle, "xrPassthroughLayerSetStyleFB");
+  }
+  auto& hand = state->hand_tracking;
+  hand.aim = state->emulates(pico_hands::aim);
+  hand.mesh = state->emulates(pico_hands::mesh);
+  hand.capsules = state->emulates(pico_hands::capsules);
+  if (hand.active()) {
+    hand.create = resolve<PFN_xrCreateHandTrackerEXT>(next, *handle, "xrCreateHandTrackerEXT");
+    hand.destroy = resolve<PFN_xrDestroyHandTrackerEXT>(next, *handle, "xrDestroyHandTrackerEXT");
+    hand.locate = resolve<PFN_xrLocateHandJointsEXT>(next, *handle, "xrLocateHandJointsEXT");
+  }
   state->haptics.pcm = state->emulates("XR_FB_haptic_pcm");
   state->haptics.envelope = state->emulates("XR_FB_haptic_amplitude_envelope");
   if (state->haptics.pcm || state->haptics.envelope) {
     state->haptics.vibrate = resolve<PFN_xrApplyHapticFeedback>(next, *handle, "xrApplyHapticFeedback");
     state->haptics.cancel = resolve<PFN_xrStopHapticFeedback>(next, *handle, "xrStopHapticFeedback");
   }
-  if (state->emulates("XR_FB_foveation") || state->emulates("XR_FB_swapchain_update_state") ||
-      state->emulates("XR_META_recommended_layer_resolution")) {
-    state->destroy_chain = resolve<PFN_xrDestroySwapchain>(next, *handle, "xrDestroySwapchain");
-    if (!state->emulates("XR_FB_swapchain_update_state") && requested_extension("XR_FB_swapchain_update_state")) {
-      state->update_chain = resolve<PFN_xrUpdateSwapchainFB>(next, *handle, "xrUpdateSwapchainFB");
-      state->read_chain = resolve<PFN_xrGetSwapchainStateFB>(next, *handle, "xrGetSwapchainStateFB");
-    }
+  // Eye crops need the actual allocation size even when the game enables
+  // no resolution or foveation extensions.
+  state->destroy_chain = resolve<PFN_xrDestroySwapchain>(next, *handle, "xrDestroySwapchain");
+  if (requested_extension(pico_surface::provider))
+    state->create_surface = resolve<CreateSurface>(next, *handle, "xrCreateSwapchainAndroidSurfaceKHR");
+  const bool pico_vulkan = state->pico_runtime && available.contains("XR_FB_swapchain_update_state_vulkan") &&
+      (requested_extension("XR_KHR_vulkan_enable") || requested_extension("XR_KHR_vulkan_enable2"));
+  if ((pico_vulkan || state->emulates("XR_FB_foveation")) && !state->emulates("XR_FB_swapchain_update_state") &&
+      requested_extension("XR_FB_swapchain_update_state")) {
+    state->update_chain = resolve<PFN_xrUpdateSwapchainFB>(next, *handle, "xrUpdateSwapchainFB");
+    state->read_chain = resolve<PFN_xrGetSwapchainStateFB>(next, *handle, "xrGetSwapchainStateFB");
+    state->pico_sampler = pico_vulkan && state->update_chain && state->read_chain;
   }
   state->destroy_space = resolve<PFN_xrDestroySpace>(next, *handle, "xrDestroySpace");
   state->destroy_instance = resolve<PFN_xrDestroyInstance>(next, *handle, "xrDestroyInstance");
@@ -1465,6 +1927,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     state->runtime_refresh = state->enumerate_refresh_rates && state->request_refresh_rate;
   }
   if (!state->destroy_instance || !state->create_session || !state->destroy_session || !state->wait_frame ||
+      (hand.active() && (!hand.create || !hand.destroy || !hand.locate)) ||
       !state->end_frame || ((state->spatial.entities || state->spatial.reads_scene() ||
                              state->spatial.mesh) && !state->destroy_space) ||
       (!state->poll && (state->spatial.entities || state->spatial.query || state->spatial.storage ||
@@ -1475,11 +1938,10 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     records::write("instance creation failed: the runtime lacks a core function the layer calls");
     return XR_ERROR_INITIALIZATION_FAILED;
   }
+  if (use_hand_actions) hand.actions = hands::Actions::prepare(*handle, next);
   {
     std::string line = "created";
-    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
-    const auto get_properties = resolve<PFN_xrGetInstanceProperties>(next, *handle, "xrGetInstanceProperties");
-    if (get_properties && XR_SUCCEEDED(get_properties(*handle, &properties)))
+    if (have_properties)
       line += std::string(" on ") + properties.runtimeName + " " + version_text(properties.runtimeVersion);
     if (state->lowered)
       line += std::string("; at OpenXR 1.0, the runtime's version: the layer answers xrLocateSpaces and LOCAL_FLOOR") +

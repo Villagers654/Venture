@@ -189,6 +189,8 @@ struct Command {
 struct Instance {
   bool host_properties2 = false;
   bool host_external_memory = false;
+  bool host_device_groups = false;
+  bool private_texture_properties2 = false;
   bool guest_callbacks = false;
   std::set<std::string, std::less<>> extensions;
   std::uint32_t version = VK_API_VERSION_1_0;
@@ -200,6 +202,7 @@ struct Instance {
 };
 struct Device {
   bool density_maps = false;
+  PFN_vkGetBufferDeviceAddress texture_buffer_address{};
   bool fault_enabled = false, fault_reported = false;
   // Vertex bindings a guest graphics command buffer starts with bound to VK_NULL_HANDLE.
   std::uint32_t null_vertex_bindings = 0;
@@ -1203,7 +1206,8 @@ VkResult create_instance_impl(const VkInstanceCreateInfo* info, const VkAllocati
   };
   // A Vulkan 1.0 game can still export the desktop mirror on a modern GPU.
   // Request the promoted dependencies by their KHR names on the host only.
-  const bool legacy_mirror = (!info->pApplicationInfo || info->pApplicationInfo->apiVersion < VK_API_VERSION_1_1) &&
+  const bool legacy = !info->pApplicationInfo || info->pApplicationInfo->apiVersion < VK_API_VERSION_1_1;
+  const bool legacy_mirror = legacy &&
       venture::xr::mirror_mode() != venture::xr::MirrorMode::off &&
       supports(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME) &&
       supports(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
@@ -1213,17 +1217,36 @@ VkResult create_instance_impl(const VkInstanceCreateInfo* info, const VkAllocati
   if (host_properties2) enable(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
   if (legacy_mirror) enable(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
   address_log_instance_extensions(names, available);
+  // VK_KHR_buffer_device_address needs the device group extensions on
+  // Vulkan 1.0. Keep these host-only additions independent of diagnostics.
+  const auto original_count = names.size();
+  bool legacy_groups = legacy && !texture_push_override().has_value() &&
+      supports(VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME) &&
+      supports(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+  bool private_properties2 = false;
+  if (legacy_groups) {
+    enable(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+    private_properties2 = names.size() != original_count;
+    enable(VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME);
+  }
   copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   copy.ppEnabledExtensionNames = names.data();
   auto f = reinterpret_cast<PFN_vkCreateInstance>(observed_host_proc(Scope::global, 0, "vkCreateInstance"));
   if (!f) return VK_ERROR_INITIALIZATION_FAILED;
   auto r = f(&copy, alloc, out);
+  if (r == VK_ERROR_EXTENSION_NOT_PRESENT && names.size() != original_count) {
+    legacy_groups = false;
+    copy.enabledExtensionCount = static_cast<std::uint32_t>(original_count);
+    r = f(&copy, alloc, out);
+  }
   if (r == VK_SUCCESS) {
     address_log_attach(*out);
     adopt_instance(*out, *info, alloc != nullptr);
     std::lock_guard lock(state_lock);
     instances.at(*out).host_properties2 = host_properties2;
     instances.at(*out).host_external_memory = legacy_mirror;
+    instances.at(*out).host_device_groups = legacy_groups;
+    instances.at(*out).private_texture_properties2 = legacy_groups && private_properties2;
     if (host_properties2) invalidate_layer_procedures();
   }
   return r;
@@ -1425,6 +1448,61 @@ bool rates_read_next_layer(VkPhysicalDevice physical, VkDevice device, const VkD
 } catch (...) {
   return false;
 }
+// Enable addresses for Venture's private texture buffers on the host copy
+// only. A device can already have the feature in either of two structures.
+struct TextureAddressRequest {
+  VkPhysicalDeviceBufferDeviceAddressFeatures features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+  VkBool32* existing{};
+  const char* proc{};
+  bool added_feature{}, added_extension{}, added_group{};
+
+  void enable(VkPhysicalDevice physical, std::uint32_t version, PFN_vkGetPhysicalDeviceFeatures2 query,
+              bool has_khr, VkDeviceCreateInfo& info, std::vector<const char*>& names) {
+    if (!query || texture_push_override().has_value()) return;
+    if (std::ranges::find(names, std::string_view(VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) != names.end()) return;
+    auto* head = const_cast<VkBaseOutStructure*>(static_cast<const VkBaseOutStructure*>(info.pNext));
+    for (auto* p = head; p; p = p->pNext) {
+      if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT) return;
+      // Multiple physical devices also require bufferDeviceAddressMultiDevice.
+      if (p->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO &&
+          reinterpret_cast<const VkDeviceGroupDeviceCreateInfo*>(p)->physicalDeviceCount > 1) return;
+      if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+        existing = &reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(p)->bufferDeviceAddress;
+      if (p->sType == features.sType)
+        existing = &reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeatures*>(p)->bufferDeviceAddress;
+    }
+    VkPhysicalDeviceProperties properties{};
+    host<PFN_vkGetPhysicalDeviceProperties>(physical, "vkGetPhysicalDeviceProperties")(physical, &properties);
+    const auto api = std::min(properties.apiVersion, version);
+    if (properties.apiVersion < VK_API_VERSION_1_1 || (api < VK_API_VERSION_1_2 && !has_khr)) return;
+    VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features};
+    query(physical, &supported);
+    if (!features.bufferDeviceAddress) return;
+    added_feature = !existing || !*existing;
+    if (existing) {
+      *existing = VK_TRUE;
+    } else {
+      features.bufferDeviceAddressCaptureReplay = features.bufferDeviceAddressMultiDevice = VK_FALSE;
+      features.pNext = const_cast<void*>(info.pNext);
+      info.pNext = &features;
+    }
+    proc = api >= VK_API_VERSION_1_2 ? "vkGetBufferDeviceAddress" : "vkGetBufferDeviceAddressKHR";
+    constexpr std::string_view extension = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+    constexpr std::string_view group = VK_KHR_DEVICE_GROUP_EXTENSION_NAME;
+    added_group = api < VK_API_VERSION_1_1 && std::ranges::find(names, group) == names.end();
+    if (added_group) names.push_back(group.data());
+    added_extension = api < VK_API_VERSION_1_2 && std::ranges::find(names, extension) == names.end();
+    if (added_extension) names.push_back(extension.data());
+  }
+
+  void remove(VkDeviceCreateInfo& info, std::vector<const char*>& names) {
+    if (existing) *existing = VK_FALSE;
+    else info.pNext = features.pNext;
+    if (added_extension) std::erase(names, std::string_view(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME));
+    if (added_group) std::erase(names, std::string_view(VK_KHR_DEVICE_GROUP_EXTENSION_NAME));
+    proc = nullptr;
+  }
+};
 VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                             const VkAllocationCallbacks* alloc, VkDevice* out, bool xr) {
   if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1686,7 +1764,7 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
         bool(requested_robust2 && requested_robust2->nullDescriptor));
   VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
   PFN_vkGetPhysicalDeviceFeatures2 query_features{};
-  bool legacy_external_memory = false;
+  bool legacy_external_memory = false, legacy_groups = false;
   std::uint32_t instance_version{};
   VkInstance host_instance{};
   {
@@ -1695,6 +1773,7 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
     host_instance = pi != physicals.end() ? pi->second : gfx::gpu_device().instance;
     auto ii = instances.find(host_instance);
     legacy_external_memory = ii != instances.end() && ii->second.host_external_memory;
+    legacy_groups = ii != instances.end() && ii->second.host_device_groups;
     instance_version = ii != instances.end() ? ii->second.version : gfx::gpu_device().api_version;
     const bool core = ii != instances.end() ? ii->second.version >= VK_API_VERSION_1_1
                                            : gfx::gpu_device().api_version >= VK_API_VERSION_1_1;
@@ -1888,7 +1967,7 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       names.push_back(name);
       marker_names.push_back(name);
     }
-  // HDR, ETC2/EAC and direct image decodes can push descriptors. The KHR
+  // ETC2/EAC and direct image decodes can push descriptors. The KHR
   // extension requires core 1.1 or KHR_get_physical_device_properties2.
   const bool texture_push = query_features && std::ranges::any_of(host_extensions, [](const auto& e) {
     return std::string_view(e.extensionName) == VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
@@ -1913,6 +1992,13 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
         if (unique_names.insert(name).second) names.push_back(name);
     if (unique_names.insert(gfx::shared_image_extension).second) names.push_back(gfx::shared_image_extension);
   }
+  TextureAddressRequest addresses;
+  const bool can_address = can_enable(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) &&
+      (instance_version >= VK_API_VERSION_1_1 || (legacy_groups && can_enable(VK_KHR_DEVICE_GROUP_EXTENSION_NAME)));
+  auto address_query = query_features;
+  if (!address_query && can_address && legacy_groups)
+    address_query = host<PFN_vkGetPhysicalDeviceFeatures2>(physical, "vkGetPhysicalDeviceFeatures2KHR");
+  addresses.enable(physical, instance_version, address_query, can_address, copy, names);
   copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   copy.ppEnabledExtensionNames = names.data();
   const bool trace = venture::environment::getenv("VENTURE_TRACE_VULKAN") != nullptr;
@@ -1958,6 +2044,14 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
     gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
     r = f(physical, &foveated.info, alloc, out);
   }
+  if ((r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT) && addresses.added_feature) {
+    log::warn("vulkan", "vkCreateDevice returned {} with texture buffer addresses; retrying with descriptors", int(r));
+    addresses.remove(copy, names);
+    copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
+    copy.ppEnabledExtensionNames = names.data();
+    gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
+    r = f(physical, &foveated.info, alloc, out);
+  }
   if (trace) log::info("vulkan-device", "Host vkCreateDevice returned {}", int(r));
   if (r != VK_SUCCESS) {
     guest_device_create_failure.store(int(r), std::memory_order_relaxed);
@@ -1970,10 +2064,13 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
   if (r == VK_SUCCESS) {
     try {
       adopt_device(physical, *out, *info, alloc != nullptr, shared_queues);
+      const auto texture_address = addresses.proc
+          ? reinterpret_cast<PFN_vkGetBufferDeviceAddress>(raw_device_proc(*out, addresses.proc)) : nullptr;
       choose_sampled_input_reads(physical, *out, *info, gpu_probe_cache_directory());
       {
         std::lock_guard lock(state_lock);
         devices[*out].null_vertex_bindings = null_vertex_bindings;
+        devices[*out].texture_buffer_address = texture_address;
         gfx::note_shared_image_device(*out, shared_images);
       }
       install_queue_facades(*out, *info, shared_queues);
@@ -2038,8 +2135,7 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
                                     foveated.host_copy,
                                     foveated.added && !foveated.density && rates_read_next_layer(physical, *out, *info),
                                     foveated.density);
-    gfx::multiview_resolve::register_device(*out, physical, loader(), device_instance(*out), gdpa,
-                                            std::span(info->pQueueCreateInfos, info->queueCreateInfoCount));
+    gfx::multiview_resolve::register_device(*out, physical, loader(), device_instance(*out), gdpa, *info);
     invalidate_layer_procedures();
     if (trace) log::info("vulkan-device", "Guest device queue configured");
     prepare_texture_device(*out);
@@ -3049,8 +3145,17 @@ GuestAddr instance_proc(VkInstance instance, const char* name) {
     auto it = instances.find(instance);
     if (it == instances.end() || !it->second.extensions.contains("VK_KHR_android_surface"))
       return missing("Android surface extension not enabled");
-  } else if (!override_proc(name) && (!loader() || !loader()(instance, name)))
-    return missing("host resolver");
+  } else if (!override_proc(name)) {
+    // A Vulkan 1.0 guest can use proc availability to choose between the
+    // legacy and KHR queries. Keep its original view of the host resolver.
+    if (c->extensions == VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) {
+      std::lock_guard lock(state_lock);
+      auto it = instances.find(instance);
+      if (it != instances.end() && it->second.private_texture_properties2)
+        return missing("host-only texture extension");
+    }
+    if (!loader() || !loader()(instance, name)) return missing("host resolver");
+  }
   return thunk(*c);
 }
 GuestAddr device_proc(VkDevice device, const char* name) {
@@ -3297,6 +3402,11 @@ std::uint32_t device_api_version(VkDevice device) {
   auto it = devices.find(device);
   if (it == devices.end()) throw std::runtime_error("untracked Vulkan device");
   return it->second.version;
+}
+PFN_vkGetBufferDeviceAddress texture_buffer_address(VkDevice device) {
+  std::lock_guard lock(state_lock);
+  auto it = devices.find(device);
+  return it == devices.end() ? nullptr : it->second.texture_buffer_address;
 }
 bool device_null_descriptor(VkDevice device) {
   std::lock_guard lock(state_lock);

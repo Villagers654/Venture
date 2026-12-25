@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.venture;
 
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.os.Bundle;
 import android.view.Choreographer;
@@ -45,13 +46,32 @@ public class VentureActivity extends SDLActivity {
         scrollRate = rate;
     }
 
+    // SDL 3.2.28 registers this listener at creation. A clipboard callback
+    // after video shutdown can reach SDL_SendClipboardUpdate without a
+    // driver. Suspend the listener for the same interval as the launcher.
+    private ClipboardManager.OnPrimaryClipChangedListener pausedClipboard;
+
     @Override public void onResume() {
         super.onResume();
+        if (pausedClipboard != null) {
+            ClipboardManager manager = getSystemService(ClipboardManager.class);
+            if (manager != null && pausedClipboard == (Object) mClipboardHandler)
+                manager.addPrimaryClipChangedListener(pausedClipboard);
+            pausedClipboard = null;
+        }
         DownloadService.onVisible();
     }
 
     @Override public void onPause() {
         setScrollRate(0);
+        Object handler = mClipboardHandler;
+        if (handler instanceof ClipboardManager.OnPrimaryClipChangedListener) {
+            ClipboardManager manager = getSystemService(ClipboardManager.class);
+            if (manager != null) {
+                pausedClipboard = (ClipboardManager.OnPrimaryClipChangedListener) handler;
+                manager.removePrimaryClipChangedListener(pausedClipboard);
+            }
+        }
         super.onPause();
     }
 

@@ -195,6 +195,36 @@ static bool native_astc(VkPhysicalDevice physical) {
   return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
 }
 
+// The standalone decoder accepts caller-owned buffers and uses descriptors.
+// Also run the same block data through the private upload shader and check
+// the native image, since a guest read of a compressed image reads its shadow.
+static void check_astc_upload(test::VulkanDevice& gpu, vulkan::TextureFormat format, std::uint32_t width,
+                              std::uint32_t height, const test::VulkanBuffer& source,
+                              const test::VulkanBuffer& decoded) {
+  if (!vulkan::texture_buffer_address(gpu.device) ||
+      format.decoded != vulkan::texture_format(format.compressed).decoded) return;
+  EmulatedTextures force(0);
+  test::VulkanImage image(gpu, format.compressed, width, height);
+  test::VulkanBuffer output(gpu, decoded.size);
+  const auto read = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
+      vulkan::raw_device_proc(gpu.device, "vkCmdCopyImageToBuffer"));
+  REQUIRE(read);
+  VkBufferImageCopy copy{};
+  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copy.imageExtent = {width, height, 1};
+  gpu.begin();
+  image.transition();
+  test::vk_call("vkCmdCopyBufferToImage", gpu.command, source.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1u, &copy);
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  read(gpu.command, image.image, VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &copy);
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+  CHECK(std::memcmp(output.mapped, decoded.mapped, decoded.size) == 0);
+}
+
 TEST_CASE("Vulkan GPU ASTC decode is bit-exact to astcenc for all LDR footprints and sRGB") {
   test::VulkanDevice gpu;
   constexpr std::uint32_t width = 31, height = 23;
@@ -255,6 +285,7 @@ TEST_CASE("Vulkan GPU ASTC decode is bit-exact to astcenc for all LDR footprints
     CAPTURE(actual[first]);
     CHECK(mismatches == 0);
     REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+    check_astc_upload(gpu, format, width, height, source, dest);
   }
 }
 
@@ -286,6 +317,7 @@ static std::size_t astc_mismatches(test::VulkanDevice& gpu, vulkan::TextureForma
               VK_ACCESS_HOST_READ_BIT);
   gpu.submit();
   REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+  check_astc_upload(gpu, format, width, height, source, dest);
   const auto* actual = static_cast<const std::uint8_t*>(dest.mapped);
   auto nan = [](const std::uint8_t* p) {
     const auto v = std::uint16_t(p[0] | (p[1] << 8));
@@ -592,6 +624,49 @@ TEST_CASE("ETC2 RGBA8 decodes partial edge blocks with a padded source and nonze
     for (unsigned x = 0; x < width; ++x)
       expected[4 * (y * width + x) + 3] = std::uint8_t(y / 4 * pitch + x / 4);
   REQUIRE(std::memcmp(output.mapped, expected.data(), expected.size()) == 0);
+}
+
+TEST_CASE("ETC2 uses column-major selectors for both subblock orientations") {
+  test::VulkanDevice gpu;
+  // The two adjacent blocks have the same colors and selectors. The first
+  // splits left/right and the second splits top/bottom. Each half sees all
+  // four selectors, including transparent black in RGB8A1 non-opaque mode.
+  for (bool punch : {false, true}) {
+    const auto format =
+        vulkan::texture_format(punch ? VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK);
+    test::VulkanBuffer source(gpu, 16), output(gpu, 8 * 4 * 4);
+    constexpr std::uint8_t individual[]{0x2b, 0x4d, 0x6f};
+    constexpr std::uint8_t differential[]{0x21, 0x42, 0x63};
+    for (unsigned flip = 0; flip < 2; ++flip) {
+      auto* block = static_cast<std::uint8_t*>(source.mapped) + 8 * flip;
+      std::memcpy(block, punch ? differential : individual, 3);
+      block[3] = std::uint8_t(4 + flip);  // modifier tables 0 and 1
+      block[4] = block[5] = 0x3c;
+      block[6] = block[7] = 0xaa;
+    }
+    gpu.begin();
+    auto resources = vulkan::record_decode(gpu.device, gpu.command, source.buffer, source.size,
+                                            output.buffer, output.size, {format, 8, 4, 2, 0});
+    gpu.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                VK_ACCESS_HOST_READ_BIT);
+    gpu.submit();
+    constexpr int bases[2][2][3] = {{{34, 68, 102}, {187, 221, 255}}, {{33, 66, 99}, {41, 82, 123}}};
+    constexpr int deltas[2][4] = {{2, 8, -2, -8}, {5, 17, -5, -17}};
+    for (unsigned y = 0; y < 4; ++y)
+      for (unsigned x = 0; x < 8; ++x) {
+        CAPTURE(punch);
+        CAPTURE(x);
+        CAPTURE(y);
+        const auto* pixel = static_cast<const std::uint8_t*>(output.mapped) + 4 * (8 * y + x);
+        const unsigned selector = (2 * x + y) % 4;
+        const bool second = x < 4 ? x >= 2 : y >= 2;
+        const bool transparent = punch && selector == 2;
+        const int delta = punch && selector == 0 ? 0 : deltas[second][selector];
+        for (unsigned c = 0; c < 3; ++c)
+          CHECK(pixel[c] == (transparent ? 0 : std::clamp(bases[punch][second][c] + delta, 0, 255)));
+        CHECK(pixel[3] == (transparent ? 0 : 255));
+      }
+  }
 }
 
 TEST_CASE("Vulkan ETC2 EAC GPU decoder covers alpha signed and sRGB formats") {
@@ -1434,6 +1509,13 @@ struct HostHooks {
   static inline bool refuse_large_pools = false;
   static inline unsigned refused_pools{};
   static inline bool hide_push_descriptors = false;
+  static inline bool hide_addresses = false;
+  static inline bool misalign_address = false;
+  static inline PFN_vkGetBufferDeviceAddress get_address{};
+  static inline bool refuse_groups = false, refused_groups = false;
+  static inline bool refuse_addresses = false, refused_addresses = false;
+  static inline PFN_vkCreateInstance create_instance{};
+  static inline PFN_vkCreateDevice create_device{};
   static inline PFN_vkGetPhysicalDeviceMemoryProperties memory_properties{};
   static inline PFN_vkGetBufferMemoryRequirements buffer_requirements{};
   static inline PFN_vkAllocateMemory allocate_memory{};
@@ -1530,7 +1612,7 @@ struct HostHooks {
   static VkResult VKAPI_CALL on_create_pool(VkDevice d, const VkDescriptorPoolCreateInfo* info,
                                             const VkAllocationCallbacks* a, VkDescriptorPool* out) {
     if (refuse_large_pools && info->maxSets > 1 && info->poolSizeCount == 1 &&
-        info->pPoolSizes[0].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+        info->pPoolSizes[0].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
       ++refused_pools;
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
@@ -1563,10 +1645,17 @@ struct HostHooks {
     saved = reinterpret_cast<F>(real);
     return reinterpret_cast<PFN_vkVoidFunction>(handler);
   }
+  static VkDeviceAddress VKAPI_CALL on_address(VkDevice d, const VkBufferDeviceAddressInfo* info) {
+    return get_address(d, info) | 1;
+  }
   static PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice d, const char* name) {
     auto real = gdpa(d, name);
     std::string_view n = name;
     if (!real) return real;
+    if (n == "vkGetBufferDeviceAddress" || n == "vkGetBufferDeviceAddressKHR") {
+      if (hide_addresses) return nullptr;
+      if (misalign_address) return hook(real, get_address, on_address);
+    }
     if (n == "vkCmdPushDescriptorSetKHR") return hide_push_descriptors ? nullptr : hook(real, push_set, on_push_set);
     if (n == "vkDestroyImage") return hook(real, destroy_image, on_destroy_image);
     if (n == "vkBindImageMemory") return hook(real, bind_image, on_bind_image);
@@ -1580,8 +1669,33 @@ struct HostHooks {
     if (n == "vkQueueWaitIdle") return hook(real, wait_idle, on_idle);
     return real;
   }
+  static VkResult VKAPI_CALL on_create_instance(const VkInstanceCreateInfo* info,
+                                                const VkAllocationCallbacks* a, VkInstance* out) {
+    for (unsigned i = 0; i < info->enabledExtensionCount; ++i) {
+      if (std::string_view(info->ppEnabledExtensionNames[i]) == VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME) {
+        refused_groups = true;
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+      }
+    }
+    return create_instance(info, a, out);
+  }
+  static VkResult VKAPI_CALL on_create_device(VkPhysicalDevice d, const VkDeviceCreateInfo* info,
+                                              const VkAllocationCallbacks* a, VkDevice* out) {
+    for (auto* p = static_cast<const VkBaseInStructure*>(info->pNext); p; p = p->pNext) {
+      if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES &&
+          reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(p)->bufferDeviceAddress) {
+        refused_addresses = true;
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+    }
+    return create_device(d, info, a, out);
+  }
   static PFN_vkVoidFunction VKAPI_CALL instance_proc(VkInstance i, const char* name) {
     auto real = gipa(i, name);
+    if (real && refuse_groups && std::string_view(name) == "vkCreateInstance")
+      return hook(real, create_instance, on_create_instance);
+    if (real && refuse_addresses && std::string_view(name) == "vkCreateDevice")
+      return hook(real, create_device, on_create_device);
     if (real && std::string_view(name) == "vkGetDeviceProcAddr") return hook(real, gdpa, device_proc);
     if (real && std::string_view(name) == "vkGetPhysicalDeviceMemoryProperties")
       return hook(real, memory_properties, on_memory_properties);
@@ -1594,7 +1708,9 @@ struct HostHooks {
   }
   ~HostHooks() {
     gfx::gpu_device().get_instance_proc_addr = gipa;
-    hide_push_descriptors = false;
+    hide_push_descriptors = hide_addresses = misalign_address = false;
+    refuse_groups = refused_groups = false;
+    refuse_addresses = refused_addresses = false;
     watched_uploads = VK_NULL_HANDLE;
     pushed_sources.clear();
     refuse_large_pools = false;
@@ -2349,13 +2465,214 @@ TEST_CASE("Vulkan paired texture passes keep each mip's input, RGBA scratch and 
     REQUIRE(std::abs(blue[i] - (i % 4 >= 2 ? 255 : 0)) <= 1);
 }
 
-TEST_CASE("Vulkan texture uploads switch between a tightly sized ASTC 6x6 mip and an HDR cube") {
+TEST_CASE("Vulkan private texture extensions preserve a 1.0 guest's query commands") {
+  HostHooks hooks;
+  auto queries = [](bool refuse) {
+    HostHooks::refuse_groups = refuse;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    info.pApplicationInfo = &app;
+    VkInstance instance{};
+    REQUIRE(test::vk_call("vkCreateInstance", &info, nullptr, &instance) == VK_SUCCESS);
+    const std::array visible{
+        test::vk_call("vkGetInstanceProcAddr", instance, "vkGetPhysicalDeviceMemoryProperties2KHR") != 0,
+        test::vk_call("vkGetInstanceProcAddr", instance, "vkGetPhysicalDeviceSparseImageFormatProperties2KHR") != 0};
+    test::vk_call("vkDestroyInstance", instance, nullptr);
+    return visible;
+  };
+  const auto previous = queries(true);
+  CHECK(queries(false) == previous);
+}
+
+TEST_CASE("Vulkan starts a fresh recording with a full HDR cube, ETC2 uploads and a second ASTC chain") {
   HostHooks hooks;
   bool bc7 = true;
+  std::uint32_t api = VK_API_VERSION_1_2;
+  SUBCASE("BC7") {}
+  SUBCASE("Uncompressed") { bc7 = false; }
+  SUBCASE("Vulkan 1.1") { api = VK_API_VERSION_1_1; }
+  SUBCASE("Vulkan 1.0") {
+    api = VK_API_VERSION_1_0;
+    SUBCASE("Extension dependencies") {}
+    SUBCASE("Instance extension refused") { HostHooks::refuse_groups = true; }
+    SUBCASE("Device extension feature refused") { HostHooks::refuse_addresses = true; }
+  }
+  SUBCASE("Driver refuses optional feature") { HostHooks::refuse_addresses = true; }
+  SUBCASE("Descriptor fallback") { HostHooks::hide_addresses = true; }
+  SUBCASE("Unaligned addresses") { HostHooks::misalign_address = true; }
+  EmulatedTextures force(bc7);
+  test::VulkanDevice gpu(false, false, false, false, api);
+  VkPhysicalDeviceFeatures features{};
+  test::vk_call("vkGetPhysicalDeviceFeatures", gpu.physical, &features);
+  if (bc7 && !features.textureCompressionBC) return;
+
+  // Check the choice independently, so always using descriptors cannot pass.
+  VkPhysicalDeviceProperties properties{};
+  test::vk_call("vkGetPhysicalDeviceProperties", gpu.physical, &properties);
+  bool supported = std::min(api, properties.apiVersion) >= VK_API_VERSION_1_2;
+  if (!supported && properties.apiVersion >= VK_API_VERSION_1_1) {
+    std::uint32_t count{};
+    test::vk_call("vkEnumerateDeviceExtensionProperties", gpu.physical, nullptr, &count, nullptr);
+    std::vector<VkExtensionProperties> extensions(count);
+    test::vk_call("vkEnumerateDeviceExtensionProperties", gpu.physical, nullptr, &count, extensions.data());
+    const auto has = [&](std::string_view name) {
+      return std::ranges::any_of(extensions, [&](const auto& e) { return e.extensionName == name; });
+    };
+    supported = has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) &&
+        (api >= VK_API_VERSION_1_1 || has(VK_KHR_DEVICE_GROUP_EXTENSION_NAME));
+  }
+  VkPhysicalDeviceBufferDeviceAddressFeatures bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+  VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &bda};
+  if (api >= VK_API_VERSION_1_1) {
+    if (supported) test::vk_call("vkGetPhysicalDeviceFeatures2", gpu.physical, &query);
+  } else {
+    // Use the host aliases here. The test guest requested neither instance extension.
+    CHECK(test::vk_call("vkGetDeviceProcAddr", gpu.device, "vkCmdSetDeviceMaskKHR") == 0);
+    const auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2KHR>(
+        HostHooks::gipa(gpu.instance, "vkGetPhysicalDeviceFeatures2KHR"));
+    if (supported && get && HostHooks::gipa(gpu.instance, "vkEnumeratePhysicalDeviceGroupsKHR"))
+      get(gpu.physical, &query);
+    if (HostHooks::refused_groups) CHECK_FALSE(bda.bufferDeviceAddress);
+  }
+  const bool requested = bda.bufferDeviceAddress && !std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS");
+  CHECK(HostHooks::refused_addresses == (requested && HostHooks::refuse_addresses));
+  const bool direct = requested && !HostHooks::hide_addresses && !HostHooks::refuse_addresses;
+  CHECK((vulkan::texture_buffer_address(gpu.device) != nullptr) == direct);
+  // A private host extension must not leak into the game's procedure table.
+  CHECK(test::vk_call("vkGetDeviceProcAddr", gpu.device, "vkGetBufferDeviceAddressKHR") == 0);
+
+  // Before any guest compute state: six faces at each of eight levels,
+  // a change of codec with scratch growth, then sRGB mips down to 1x1.
+  // Every subresource has a distinct color. The shadow is layer-major.
+  constexpr auto hdr = VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK;
+  constexpr auto etc = VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK;
+  constexpr auto ldr = VK_FORMAT_ASTC_8x8_SRGB_BLOCK;
+  struct Shape { VkFormat format; unsigned width, height, levels, layers; };
+  constexpr Shape shapes[] = {{hdr, 128, 128, 8, 6}, {etc, 128, 128, 1, 1}, {etc, 32, 32, 1, 1},
+                              {etc, 128, 128, 1, 1}, {etc, 32, 32, 1, 1}, {etc, 32, 32, 1, 1},
+                              {etc, 2048, 128, 1, 1}, {ldr, 128, 128, 8, 1}};
+  constexpr unsigned hdr_count = shapes[0].levels * shapes[0].layers;
+  std::vector<std::unique_ptr<test::VulkanImage>> images;
+  std::vector<std::uint8_t> data(16);
+  std::vector<std::array<std::uint8_t, 8>> colors;
+  std::vector<std::vector<VkBufferImageCopy>> uploads, reads;
+  for (auto [format, width, height, levels, layers] : shapes) {
+    images.push_back(std::make_unique<test::VulkanImage>(gpu, format, width, height, levels, layers,
+        layers == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0));
+    auto& writes = uploads.emplace_back();
+    auto& samples = reads.emplace_back();
+    const auto f = vulkan::texture_format(format);
+    for (unsigned level = 0; level < levels; ++level) {
+      const auto w = std::max(1u, width >> level), h = std::max(1u, height >> level);
+      auto& copy = writes.emplace_back();
+      copy.bufferOffset = data.size();
+      copy.imageExtent = {w, h, 1};
+      copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, layers};
+      for (unsigned layer = 0; layer < layers; ++layer) {
+        auto& read = samples.emplace_back();
+        read.bufferOffset = colors.size() * 128;
+        read.imageExtent = {std::min(w, 4u), std::min(h, 4u), 1};
+        read.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
+        const auto tag = std::uint8_t(2 * colors.size() + 1);
+        std::uint8_t block[16]{0xfc, 0xff, 255, 255, 255, 255, 255, 255, tag, 0x38, 0, 0x40, 0, 0x48, 0, 0x3c};
+        auto& color = colors.emplace_back();
+        if (format == hdr) {
+          std::memcpy(color.data(), block + 8, 8);
+        } else if (format == etc) {
+          std::memset(block, 0, sizeof(block));
+          block[0] = tag;
+          block[8] = 0x11; block[9] = 0x33; block[10] = 0x55;
+          color = {19, 53, 87, tag};
+        } else {
+          block[1] = 0xfd;
+          color = {tag, 31, 191, 255};
+          for (unsigned c = 0; c < 4; ++c) block[8 + 2 * c] = block[9 + 2 * c] = color[c];
+        }
+        const auto count = ((w + f.width - 1) / f.width) * ((h + f.height - 1) / f.height);
+        for (unsigned b = 0; b < count; ++b) data.insert(data.end(), std::begin(block), std::end(block));
+      }
+    }
+  }
+  test::VulkanBuffer input(gpu, data.size()), result(gpu, colors.size() * 128);
+  std::memcpy(input.mapped, data.data(), data.size());
+  const auto before = recorded_texture_passes();
+  const auto sets = HostHooks::sets_allocated;
+  HostHooks::watched_uploads = gpu.command;
+  gpu.begin();
+  for (unsigned i = 0; i < images.size(); ++i) {
+    images[i]->transition();
+    test::vk_call("vkCmdCopyBufferToImage", gpu.command, input.buffer, images[i]->image,
+                  VK_IMAGE_LAYOUT_GENERAL, unsigned(uploads[i].size()), uploads[i].data());
+  }
+  gpu.submit();
+  const auto after = recorded_texture_passes();
+  CHECK(after.decodes - before.decodes == colors.size());
+  CHECK(after.encodes - before.encodes == (bc7 ? colors.size() - hdr_count : 0));
+  if (direct && HostHooks::misalign_address) {
+    CHECK(HostHooks::sets_allocated > sets);
+  } else if (direct) {
+    CHECK(HostHooks::sets_allocated == sets);
+    CHECK(HostHooks::pushed_sources.empty());
+  }
+  REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
+  gpu.begin();
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  const auto read = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
+      vulkan::raw_device_proc(gpu.device, "vkCmdCopyImageToBuffer"));
+  REQUIRE(read);
+  for (unsigned i = 0; i < images.size(); ++i)
+    read(gpu.command, images[i]->image, VK_IMAGE_LAYOUT_GENERAL, result.buffer,
+         unsigned(reads[i].size()), reads[i].data());
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  for (unsigned i = 0; i < colors.size(); ++i) {
+    CAPTURE(i);
+    const auto* raw = static_cast<const std::uint8_t*>(result.mapped) + 128 * i;
+    if (bc7 && i >= hdr_count) {
+      const auto decoded = decode_bc7_mode6(raw);
+      CHECK(std::memcmp(decoded.data(), colors[i].data(), 4) == 0);
+    } else {
+      CHECK(std::memcmp(raw, colors[i].data(), i < hdr_count ? 8 : 4) == 0);
+    }
+  }
+}
+
+TEST_CASE("Vulkan texture uploads switch between LDR and HDR ASTC with one decoder") {
+  HostHooks hooks;
+  // Start before any guest compute bindings. Upload mip zero with the
+  // original buffer sizes, including any trailing mips and cube faces.
+  struct Upload {
+    VkFormat format;
+    unsigned width, height, levels, layers;
+    VkDeviceSize bytes;
+  };
+  Upload ldr{VK_FORMAT_ASTC_6x6_UNORM_BLOCK, 256, 128, 1, 1, 15136};
+  Upload fp16{VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK, 128, 128, 8, 6, 63072};
+  bool bc7 = true;
+  bool hdr_first = false;
   SUBCASE("RGBA8") { bc7 = false; }
   SUBCASE("BC7") {}
+  SUBCASE("256x256 sRGB mip chain") {
+    ldr = {VK_FORMAT_ASTC_6x6_SRGB_BLOCK, 256, 256, 9, 1, 40096};
+    SUBCASE("RGBA8") { bc7 = false; }
+    SUBCASE("BC7") {}
+  }
+  SUBCASE("Batman 8x8 sRGB mip chain and 6x6 HDR cube") {
+    ldr = {VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 128, 128, 8, 1, 5504};
+    hdr_first = true;
+    SUBCASE("RGBA8") { bc7 = false; }
+    SUBCASE("BC7") {}
+  }
+  SUBCASE("H3VR2 4x4 HDR between 6x6 LDR uploads") {
+    fp16 = {VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, 128, 128, 1, 1, 16384};
+    SUBCASE("RGBA8") { bc7 = false; }
+    SUBCASE("BC7") {}
+  }
   SUBCASE("Only single-set pools fit") {
-    HostHooks::hide_push_descriptors = HostHooks::refuse_large_pools = true;
+    HostHooks::hide_addresses = HostHooks::hide_push_descriptors = HostHooks::refuse_large_pools = true;
     bc7 = false;
   }
   EmulatedTextures force(bc7 ? 1 : 0);
@@ -2366,49 +2683,60 @@ TEST_CASE("Vulkan texture uploads switch between a tightly sized ASTC 6x6 mip an
     MESSAGE("host has no BC textures");
     return;
   }
-  // H3VR2's first reported pass: exactly 43x22 blocks, no trailing mips.
-  constexpr unsigned width = 256, height = 128;
-  test::VulkanImage texture(gpu, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, width, height);
-  // The other reported pass starts a six-face, eight-mip, 63,072-byte HDR cube.
-  constexpr unsigned side = 128;
-  test::VulkanImage hdr(gpu, VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK, side, side, 8, 6, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
-  test::VulkanBuffer upload(gpu, 15136), result(gpu, width * height * 4);
-  test::VulkanBuffer face(gpu, 22 * 22 * 16), hdr_result(gpu, side * side * 8);
+  const unsigned width = ldr.width, height = ldr.height;
+  test::VulkanImage texture(gpu, ldr.format, width, height, ldr.levels, ldr.layers);
+  test::VulkanImage hdr(gpu, fp16.format, fp16.width, fp16.height, fp16.levels, fp16.layers,
+                        fp16.layers == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0);
+  test::VulkanBuffer upload(gpu, ldr.bytes), result(gpu, width * height * 4);
+  const auto hdr_block = vulkan::texture_format(fp16.format);
+  const auto face_bytes = ((fp16.width + hdr_block.width - 1) / hdr_block.width) *
+                          ((fp16.height + hdr_block.height - 1) / hdr_block.height) * hdr_block.block_bytes;
+  test::VulkanBuffer face(gpu, face_bytes), hdr_result(gpu, fp16.width * fp16.height * 8);
   const std::uint8_t solid[16]{0xfc, 0xff, 255, 255, 255, 255, 255, 255, 0, 0x40, 0, 0x38, 0, 0x48, 0, 0x3c};
-  for (unsigned i = 0; i < 22 * 22; ++i)
-    std::memcpy(static_cast<std::uint8_t*>(face.mapped) + 16 * i, solid, sizeof(solid));
+  for (unsigned i = 0; i < face_bytes; i += sizeof(solid))
+    std::memcpy(static_cast<std::uint8_t*>(face.mapped) + i, solid, sizeof(solid));
   // Two adjacent blocks of the same color keep the BC7 blocks solid,
   // including at the right and bottom edges. All components are odd.
-  auto red = [](unsigned x, unsigned y) { return std::uint8_t(1 + 2 * (x / 12 + 22 * (y / 12))); };
-  for (unsigned i = 0; i < 43 * 22; ++i) {
-    const auto r = red((i % 43) * 6, (i / 43) * 6);
+  const auto block_size = vulkan::texture_format(ldr.format).width;
+  const auto cols = (width + block_size - 1) / block_size;
+  const auto rows = (height + block_size - 1) / block_size;
+  auto red = [tile = block_size * 2](unsigned x, unsigned y) {
+    return std::uint8_t(1 + 2 * (x / tile + 22 * (y / tile)));
+  };
+  for (unsigned i = 0; i < cols * rows; ++i) {
+    const auto r = red((i % cols) * block_size, (i / cols) * block_size);
     const std::uint8_t block[16]{0xfc, 0xfd, 255, 255, 255, 255, 255, 255, r, r, 31, 31, 191, 191, 255, 255};
     std::memcpy(static_cast<std::uint8_t*>(upload.mapped) + 16 * i, block, sizeof(block));
   }
   const bool can_push = vulkan::raw_device_proc(gpu.device, "vkCmdPushDescriptorSetKHR") != nullptr;
   const auto* setting = std::getenv("VENTURE_TEXTURE_PUSH_DESCRIPTORS");
-  const bool push_hdr = can_push && (!setting || std::strcmp(setting, "0") != 0);
-  const bool push_ldr = push_hdr && setting != nullptr;
+  const bool push = can_push && setting && std::strcmp(setting, "0") != 0;
   const auto before = recorded_texture_passes();
   gpu.begin();
   texture.transition();
   hdr.transition();
   HostHooks::watched_uploads = gpu.command;
+  const auto pools = HostHooks::pools_created;
   std::vector<VkDeviceSize> expected_pushes;
-  for (auto* image : {&texture, &hdr, &texture}) {
-    const bool is_hdr = image == &hdr;
+  unsigned expected_encodes{};
+  for (bool is_hdr : {hdr_first, !hdr_first, hdr_first}) {
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = is_hdr ? VkExtent3D{side, side, 1} : VkExtent3D{width, height, 1};
-    test::vk_call("vkCmdCopyBufferToImage", gpu.command, is_hdr ? face.buffer : upload.buffer, image->image,
+    const auto& shape = is_hdr ? fp16 : ldr;
+    copy.imageExtent = {shape.width, shape.height, 1};
+    test::vk_call("vkCmdCopyBufferToImage", gpu.command, is_hdr ? face.buffer : upload.buffer,
+                  is_hdr ? hdr.image : texture.image,
                   VK_IMAGE_LAYOUT_GENERAL, 1u, &copy);
-    if (is_hdr ? push_hdr : push_ldr) expected_pushes.push_back(is_hdr ? 63072 : 15136);
+    if (push) expected_pushes.push_back(shape.bytes);
+    if (bc7 && !is_hdr) ++expected_encodes;
   }
+  const bool addresses = vulkan::texture_buffer_address(gpu.device) != nullptr;
+  if (!HostHooks::refuse_large_pools) CHECK(HostHooks::pools_created - pools == (push || addresses ? 0 : 1));
   gpu.submit();
   CHECK(HostHooks::pushed_sources == expected_pushes);
   const auto after = recorded_texture_passes();
   CHECK(after.decodes - before.decodes == 3);
-  CHECK(after.encodes - before.encodes == 2 * unsigned(bc7)); // HDR must never inherit the encoder.
+  CHECK(after.encodes - before.encodes == expected_encodes); // HDR must never inherit the encoder.
   if (HostHooks::refuse_large_pools) CHECK(HostHooks::refused_pools > 0);
   REQUIRE(test::vk_call("vkResetCommandBuffer", gpu.command, 0u) == VK_SUCCESS);
   gpu.begin();
@@ -2420,14 +2748,14 @@ TEST_CASE("Vulkan texture uploads switch between a tightly sized ASTC 6x6 mip an
   const auto read_back = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
       vulkan::raw_device_proc(gpu.device, "vkCmdCopyImageToBuffer"));
   read_back(gpu.command, texture.image, VK_IMAGE_LAYOUT_GENERAL, result.buffer, 1, &read);
-  read.imageExtent = {side, side, 1};
+  read.imageExtent = {fp16.width, fp16.height, 1};
   read_back(gpu.command, hdr.image, VK_IMAGE_LAYOUT_GENERAL, hdr_result.buffer, 1, &read);
   gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
               VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
   gpu.submit();
   const auto* hdr_bytes = static_cast<const std::uint8_t*>(hdr_result.mapped);
   unsigned hdr_mismatches = 0;
-  for (unsigned i = 0; i < side * side; ++i)
+  for (unsigned i = 0; i < fp16.width * fp16.height; ++i)
     hdr_mismatches += std::memcmp(hdr_bytes + 8 * i, solid + 8, 8) != 0;
   CHECK(hdr_mismatches == 0);
   const auto* bytes = static_cast<const std::uint8_t*>(result.mapped);
@@ -2454,10 +2782,13 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
   bool bc7 = true;
   SUBCASE("MonkRot launch uploads without BC7 (#235)") { bc7 = false; }
   SUBCASE("RUMBLE launch uploads with BC7") { bc7 = true; }
-  SUBCASE("Driver without push descriptors") { HostHooks::hide_push_descriptors = true; }
+  SUBCASE("Driver without addresses or push descriptors") {
+    HostHooks::hide_addresses = HostHooks::hide_push_descriptors = true;
+  }
   EmulatedTextures force(bc7 ? 1 : 0);
   test::VulkanDevice gpu;
   const auto push_descriptors = vulkan::raw_device_proc(gpu.device, "vkCmdPushDescriptorSetKHR");
+  const bool addresses = vulkan::texture_buffer_address(gpu.device) != nullptr;
   if (HostHooks::hide_push_descriptors) CHECK_FALSE(push_descriptors);
   VkPhysicalDeviceFeatures features{};
   test::vk_call("vkGetPhysicalDeviceFeatures", gpu.physical, &features);
@@ -2536,6 +2867,7 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
     const auto levels = 1 + std::uint32_t(std::log2(std::max(size.width, size.height)));
     shapes.push_back({formats[i % std::size(formats)], size.width, size.height, levels});
   }
+  shapes.push_back({VK_FORMAT_ASTC_6x6_SRGB_BLOCK, 256, 256, 9});
   shapes.push_back({VK_FORMAT_ASTC_6x6_UNORM_BLOCK, 256, 128, 9});
   std::vector<std::unique_ptr<test::VulkanImage>> images;
   std::vector<std::vector<VkBufferImageCopy>> copies;
@@ -2605,9 +2937,9 @@ TEST_CASE("Vulkan texture decodes and BC7 encodes inside a guest command buffer 
       uploaded += copies[i].size();
       const bool etc2 = shapes[i].format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK ||
                         shapes[i].format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK;
-      if (push_descriptors && (push_setting ? std::strcmp(push_setting, "0") != 0 : etc2)) {
+      if (!addresses && push_descriptors && (push_setting ? std::strcmp(push_setting, "0") != 0 : etc2)) {
         pushed_mips += copies[i].size();
-      } else {
+      } else if (!addresses) {
         if (!round) ++pooled_images;
         ++pooled_uploads;
       }

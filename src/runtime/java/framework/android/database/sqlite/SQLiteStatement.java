@@ -23,7 +23,7 @@ public final class SQLiteStatement extends SQLiteProgram {
     return value != null ? value.toString() : null;
   }
   private Object simpleQuery() {
-    var rows = new java.util.ArrayList<Object[]>();
+    var rows = new SQLiteNative.FirstCell();
     getDatabase().query(getSql(), getBindArgs(), rows);
     if (rows.isEmpty()) throw new SQLiteDoneException();
     Object[] row = rows.get(0);

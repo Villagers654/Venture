@@ -74,6 +74,7 @@ VkResult allocator_for(VkDevice device, std::shared_ptr<Allocator>& out) {
   info.device = device;
   info.preferredLargeHeapBlockSize = 32 * 1024 * 1024;
   info.vulkanApiVersion = std::min(device_api_version(device), VK_API_VERSION_1_1);
+  if (texture_buffer_address(device)) info.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
   info.pVulkanFunctions = &functions;
   VmaDeviceMemoryCallbacks callbacks{block_allocated, block_freed, nullptr};
   info.pDeviceMemoryCallbacks = &callbacks;

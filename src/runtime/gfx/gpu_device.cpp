@@ -742,8 +742,7 @@ VkResult create_device(VkPhysicalDevice physical,
                                vk<PFN_vkGetDeviceProcAddr>(gpu.instance, "vkGetDeviceProcAddr"), foveated.added,
                                foveated.density, foveated.host_copy, false, foveated.density);
     multiview_resolve::register_device(*out, physical, loader(), gpu.instance,
-                                       vk<PFN_vkGetDeviceProcAddr>(gpu.instance, "vkGetDeviceProcAddr"),
-                                       std::span(ci.pQueueCreateInfos, ci.queueCreateInfoCount));
+                                       vk<PFN_vkGetDeviceProcAddr>(gpu.instance, "vkGetDeviceProcAddr"), ci);
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceFeatures features{};
     vk<PFN_vkGetPhysicalDeviceProperties>(gpu.instance, "vkGetPhysicalDeviceProperties")(physical, &properties);

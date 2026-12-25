@@ -25,8 +25,24 @@ final class SQLiteNative {
   static native Object[] prepare(long db, String sql);
   /** Runs a statement that returns no rows; the result is per RESULT_*. */
   static native long execute(long db, String sql, Object[] args, int result);
-  /** Appends each result row (Long, Double, String, byte[] or null values). */
-  static native void query(long db, String sql, Object[] args, List<Object[]> rows);
+  // Pass scalar requests through the same database locking and connection selection as cursors.
+  static final class FirstCell extends java.util.ArrayList<Object[]> {
+    FirstCell() { super(1); }
+  }
+  static void query(long db, String sql, Object[] args, List<Object[]> rows) {
+    queryRows(db, sql, args, rows, rows instanceof FirstCell);
+  }
+  private static native void queryRows(long db, String sql, Object[] args, List<Object[]> rows, boolean firstCell);
+
+  // Called from JNI for a run of all-integer rows. SQLite may change storage
+  // classes at any row, even within a single result column.
+  private static void addIntegerRows(List<Object[]> rows, long[] values, int count, int columns) {
+    for (int i = 0; i < count;) {
+      Object[] row = new Object[columns];
+      for (int j = 0; j < columns; ++j) row[j] = values[i++];
+      rows.add(row);
+    }
+  }
 
   /** AOSP throw_sqlite3_exception: the exception class follows the primary result code. */
   static SQLiteException exception(int code, String message, String detail) {

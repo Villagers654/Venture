@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
+#include <unordered_map>
 
 namespace venture::import {
 namespace {
@@ -23,15 +25,21 @@ void read_file(const fs::path &path, const SourceFile &file, std::uint64_t offse
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("Could not read " + file.name + " from the import folder.");
   in.seekg(std::streamoff(offset));
-  std::vector<std::uint8_t> buffer(1 << 20);
+  // Size small reads to the file plus one byte so the final read still
+  // sees EOF. Keep the existing 1 MiB chunks for large files.
+  constexpr std::size_t max_block = 1 << 20;
+  const auto capacity = file.size < max_block ? static_cast<std::size_t>(file.size) + 1 : max_block;
+  // The sink only sees the bytes counted by gcount(), all supplied by read().
+  auto buffer = std::make_unique_for_overwrite<std::uint8_t[]>(capacity);
   std::uint64_t total = offset;
   while (in) {
     if (stop.stop_requested()) throw std::runtime_error("Transfer paused.");
-    in.read(reinterpret_cast<char *>(buffer.data()), std::streamsize(buffer.size()));
+    in.read(reinterpret_cast<char *>(buffer.get()), std::streamsize(capacity));
     const auto n = std::size_t(in.gcount());
     if (!n) break;
     total += n;
-    sink({buffer.data(), n});
+    if (total > file.size) break;  // A formerly small file may have grown.
+    sink({buffer.get(), n});
   }
   if (in.bad() || total != file.size)
     throw std::runtime_error(file.name + " changed or could not be read while importing.");
@@ -394,17 +402,44 @@ std::unique_ptr<Source> reopen(std::string_view spec, std::string_view package, 
 
 Plan plan(const meta::Plan &catalog, const Source &source) {
   Plan out{catalog, {}};
-  std::set<std::string> catalog_names, used;
-  for (auto &f : catalog.files) catalog_names.insert(lower(f.name));
-  auto local = [&](const meta::File &f) -> const SourceFile * {
-    if (f.kind == "apk") return &source.apk;
-    for (auto &d : source.data)
-      if (lower(d.name) == lower(f.name) && d.size == f.size) return &d;
-    return nullptr;
-  };
-  for (auto &f : out.plan.files) {
-    const auto *from = local(f);
-    if (from) used.insert(lower(from->name));
+  // A catalog can describe just the APK in a folder with thousands of
+  // extras. Only index names it claims, including the picked APK's name.
+  using Sizes = std::map<std::uint64_t, const SourceFile *>;
+  std::unordered_map<std::string, Sizes> claimed;
+  std::vector<const Sizes *> requested;
+  if (!source.data.empty()) {
+    claimed.reserve(catalog.files.size());
+    requested.reserve(catalog.files.size());
+  }
+  std::size_t required = 0;
+  for (const auto &f : catalog.files) {
+    if (f.base()) ++required;
+    if (source.data.empty()) continue;
+    // Keep a link per catalog entry so its name only needs folding once.
+    // References into an unordered_map survive rehashing.
+    requested.push_back(&claimed[lower(f.name)]);
+    if (f.kind == "apk") claimed.try_emplace(lower(source.apk.name));
+  }
+  std::vector<const SourceFile *> extras;
+  for (const auto &d : source.data) {
+    auto it = claimed.find(lower(d.name));
+    if (it == claimed.end())
+      extras.push_back(&d);
+    else
+      it->second.try_emplace(d.size, &d);  // First source at this size wins.
+  }
+  // Most optional catalog entries may be absent. Allow space for the
+  // required steps and local files, bounded by the full plan size.
+  out.steps.reserve(std::min(required + source.data.size(), catalog.files.size() + extras.size()));
+  for (std::size_t i = 0; i < out.plan.files.size(); ++i) {
+    auto &f = out.plan.files[i];
+    const SourceFile *from = nullptr;
+    if (f.kind == "apk") {
+      from = &source.apk;
+    } else if (!requested.empty()) {
+      const auto &sizes = *requested[i];
+      if (auto it = sizes.find(f.size); it != sizes.end()) from = it->second;
+    }
     // The source's APK, possibly a modified build, is the one installed.
     if (f.kind == "apk" && f.size != from->size) {
       f.size = from->size;
@@ -414,12 +449,14 @@ Plan plan(const meta::Plan &catalog, const Source &source) {
     // add-ons) only when the source brings them.
     if (f.base() || (from && f.kind != "apk")) out.steps.push_back({f, from});
   }
-  for (auto &d : source.data) {
-    if (used.contains(lower(d.name)) || catalog_names.contains(lower(d.name))) continue;
-    meta::File extra{{}, d.name, {}, "asset", d.size};
+  // A size mismatch still claims the name. Append only unlisted files,
+  // in source order, after all catalog steps.
+  out.plan.files.reserve(catalog.files.size() + extras.size());
+  for (const auto *d : extras) {
+    meta::File extra{{}, d->name, {}, "asset", d->size};
     extra.required = false;
     out.plan.files.push_back(extra);
-    out.steps.push_back({extra, &d});
+    out.steps.push_back({extra, d});
   }
   return out;
 }
@@ -432,14 +469,23 @@ Plan local_plan(const Source &source, std::string app_id) {
   p.version_code = std::to_string(source.manifest.version_code);
   p.version = source.manifest.version_name.empty() ? p.version_code : source.manifest.version_name;
   p.local = true;
+  p.files.reserve(source.data.size() + 1);
+  out.steps.reserve(source.data.size() + 1);
   p.files.push_back({{}, p.package + ".apk", {}, "apk", source.apk.size});
-  for (auto &d : source.data)
-    if (lower(d.name) != lower(p.files.front().name))
-      p.files.push_back({{}, d.name, {}, meta::expansion_name(d.name, p.package) ? "obb" : "asset", d.size});
   out.steps.push_back({p.files.front(), &source.apk});
+  const auto apk_name = lower(p.files.front().name);
+  // Unlike a catalog match, a local step uses exact spelling. Preserve
+  // source order if a provider supplies more than one file with that name.
+  std::unordered_map<std::string_view, std::vector<const SourceFile *>> matches;
+  matches.reserve(source.data.size());
+  for (const auto &d : source.data) {
+    if (lower(d.name) == apk_name) continue;
+    matches[d.name].push_back(&d);
+    p.files.push_back({{}, d.name, {}, meta::expansion_name(d.name, p.package) ? "obb" : "asset", d.size});
+  }
   for (std::size_t i = 1; i < p.files.size(); ++i)
-    for (auto &d : source.data)
-      if (d.name == p.files[i].name) out.steps.push_back({p.files[i], &d});
+    for (const auto *from : matches.at(p.files[i].name))
+      out.steps.push_back({p.files[i], from});
   return out;
 }
 

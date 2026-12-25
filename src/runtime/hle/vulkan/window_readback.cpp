@@ -1,6 +1,7 @@
 #include "window_readback.h"
 #include "internal.h"
 #include "android/native_window.h"
+#include "gfx/mapped_readback.h"
 #include "gfx/shared_image.h"
 #include <cstring>
 #include <limits>
@@ -405,12 +406,13 @@ VkResult publish_window_image(VkDevice device, VkQueue queue, std::uint32_t fami
   if (result != VK_SUCCESS) return result;
   result = readback.vk<PFN_vkMapMemory>("vkMapMemory")(device, readback.memory, 0, VK_WHOLE_SIZE, 0, &readback.mapped);
   if (result != VK_SUCCESS) return result;
-  if (!(properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+  const auto flags = properties.memoryTypes[type].propertyFlags;
+  if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
     VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, readback.memory, 0, VK_WHOLE_SIZE};
     result = readback.vk<PFN_vkInvalidateMappedMemoryRanges>("vkInvalidateMappedMemoryRanges")(device, 1, &range);
     if (result != VK_SUCCESS) return result;
   }
-  std::memcpy(rgba.data(), readback.mapped, size);
+  gfx::copy_mapped_readback(rgba.data(), readback.mapped, size, flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
   if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB)
     for (std::size_t i = 0; i < size; i += 4) std::swap(rgba[i], rgba[i+2]);
   return android::publish_window_rgba(window, std::move(rgba), std::int32_t(extent.width), std::int32_t(extent.height),

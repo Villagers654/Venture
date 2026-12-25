@@ -1,17 +1,21 @@
 #include "android/errors.h"
+#include "android/asset_inflater.h"
 #include "android/path.h"
 #include "android/package_assets.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <map>
+#include <memory_resource>
 #include <mutex>
-#include <set>
+#include <new>
 #include <shared_mutex>
+#include <span>
 #include <unordered_map>
 #include <zlib.h>
 
@@ -32,66 +36,218 @@ std::uint64_t u64(const unsigned char* p) { return u32(p) | (std::uint64_t(u32(p
 bool range(std::uint64_t off, std::uint64_t size, std::uint64_t end) {
   return off <= end && size <= end - off;
 }
-bool read_at(std::ifstream& file, std::uint64_t offset, void* out, std::uint64_t count) {
-  if (offset > INT64_MAX || count > INT64_MAX) return false;
-  file.clear();
-  file.seekg(static_cast<std::streamoff>(offset));
-  if (count) file.read(static_cast<char*>(out), static_cast<std::streamsize>(count));
-  return bool(file);
-}
+constexpr std::size_t local_header_size = 30;
+struct ZipCatalog;
 struct Record {
-  AssetEntry entry;
-  std::string path;
+  // One stable string backs both index keys. The unqualified archive
+  // path is the last name_length bytes, even when the file is in an OBB.
+  std::string_view key;
+  std::string_view name() const { return key.substr(key.size() - name_length); }
+  std::uint64_t size = 0;
+  const ZipCatalog* catalog = nullptr;
   std::uint64_t packed = 0;
-  std::uint64_t offset = 0;
-  std::uint16_t method = 0;
+  std::uint64_t local = 0;
+  mutable std::atomic<std::uint64_t> payload{0};
   std::uint32_t crc = 0;
+  std::uint16_t method = 0, name_length = 0;
+  bool encrypted = false;
+};
+struct ArchiveFile {
+  explicit ArchiveFile(const std::string& name) : path(name), mapped(host_path(path)) {}
+  std::string path;
+  // The index and its open streams share a read-only view of this mount.
+  // Pages are fetched on demand, even for large expansion files.
+  MappedFile mapped;
+  std::uint64_t central_offset = 0;
+};
+struct ZipCatalog {
+  // Own the names even on buffered mounts. The index shares immutable
+  // catalogs, while open streams only need to retain their own file.
+  std::shared_ptr<const ArchiveFile> file;
+  std::pmr::monotonic_buffer_resource names;
+  std::vector<Record> records;
+  bool qualified = false;
+};
+// Unmappable archives keep independent buffered positions per stream.
+class ArchiveReader {
+ public:
+  explicit ArchiveReader(const ArchiveFile& archive) : mapped_(archive.mapped) {
+    if (!mapped_.data())
+      file_ = std::make_unique<std::ifstream>(host_path(archive.path), std::ios::binary | std::ios::ate);
+  }
+  bool valid() const { return !file_ || file_->good(); }
+  std::uint64_t size() const {
+    if (!file_) return mapped_.size();
+    auto end = file_->tellg();
+    return end < 0 ? 0 : static_cast<std::uint64_t>(end);
+  }
+  bool read_at(std::uint64_t offset, void* out, std::uint64_t count) {
+    if (!file_) {
+      if (!range(offset, count, mapped_.size())) return false;
+      if (count) std::memcpy(out, mapped_.data() + offset, static_cast<std::size_t>(count));
+      return true;
+    }
+    if (offset > INT64_MAX || count > INT64_MAX) return false;
+    auto& file = *file_;
+    if (!file || cursor_ != offset) {
+      auto skip = offset > cursor_ ? static_cast<std::streamsize>(offset - cursor_) : 0;
+      if (file && skip && skip <= file.rdbuf()->in_avail()) {
+        file.ignore(skip);
+      } else {
+        file.clear();
+        file.seekg(static_cast<std::streamoff>(offset));
+      }
+    }
+    if (count) file.read(static_cast<char*>(out), static_cast<std::streamsize>(count));
+    cursor_ = file ? offset + count : UINT64_MAX;
+    return bool(file);
+  }
+
+ private:
+  const MappedFile& mapped_;
+  std::unique_ptr<std::ifstream> file_;
+  std::uint64_t cursor_ = UINT64_MAX;
 };
 struct Index {
-  std::unordered_map<std::string, std::shared_ptr<const Record>> entries;
-  std::map<std::string, std::set<std::string>, std::less<>> directories;
-  std::vector<std::shared_ptr<const Record>> extraction;
+  // Catalogs own all records and names, including keys in the directory
+  // index. A late OBB can reuse them without copying their contents.
+  std::vector<std::shared_ptr<const ZipCatalog>> archives;
+  // Store keys in archive order. One-based links let lookups follow a
+  // bucket without allocating a map node for every member. Zero ends a chain.
+  struct Entry {
+    std::string_view name;
+    const Record* record;
+    std::size_t next;
+  };
+  std::vector<Entry> entries;
+  std::vector<std::size_t> heads;
+  Index() = default;
+  Index(const Index& other)
+      : archives(other.archives), entries(other.entries), heads(other.heads), extraction(other.extraction) {}
+  void reserve(std::size_t size) {
+    if (size <= heads.size()) return;
+    entries.reserve(size);
+    heads.assign(std::bit_ceil(size), 0);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      auto& head = heads[bucket(entries[i].name)];
+      entries[i].next = head;
+      head = i + 1;
+    }
+  }
+  std::size_t bucket(std::string_view name) const {
+    return std::hash<std::string_view>{}(name) & (heads.size() - 1);
+  }
+  const Entry* find(std::string_view name, std::size_t head) const {
+    for (auto i = head; i; i = entries[i - 1].next)
+      if (entries[i - 1].name == name) return &entries[i - 1];
+    return nullptr;
+  }
+  // Each immediate child records whether it also names a file. Directory
+  // enumeration can then use only the central directory, even for AAssetDir.
+  using Children = std::vector<std::pair<std::string_view, bool>>;
+  struct Directory {
+    mutable std::once_flag sorted;
+    mutable Children children;
+  };
+  using Directories = std::unordered_map<std::string_view, Directory>;
+  Directories directories;
+  std::vector<const Record*> extraction;
   std::string extraction_manifest;
 };
 std::shared_mutex index_mutex;
 std::shared_ptr<const Index> current_index = std::make_shared<Index>();
 
-void add_directory_links(Index& index, const std::string& name) {
-  std::size_t start = 0;
-  while (start < name.size()) {
-    auto slash = name.find('/', start);
-    auto end = slash == std::string::npos ? name.size() : slash;
-    std::string dir = start ? name.substr(0, start - 1) : "";
-    index.directories[dir].insert(name.substr(start, end - start));
-    if (slash == std::string::npos) break;
-    start = slash + 1;
-  }
+std::shared_ptr<const Record> lookup(std::string_view name) {
+  std::shared_lock lock(index_mutex);
+  const auto& heads = current_index->heads;
+  if (heads.empty() || name.ends_with('/')) return {};
+  auto head = heads[current_index->bucket(name)];
+  auto* entry = current_index->find(name, head);
+  return entry ? std::shared_ptr<const Record>(current_index, entry->record) : nullptr;
 }
-void insert(Index& index, const std::string& name, std::shared_ptr<const Record> record) {
-  if (!index.entries.emplace(name, record).second) return;
-  add_directory_links(index, name);
+void insert(Index& index, std::string_view name, const Record* record) {
+  auto& head = index.heads[index.bucket(name)];
+  if (index.find(name, head)) return;
+  index.entries.push_back({name, record, head});
+  head = index.entries.size();
+  if (name.back() == '/') return;
   constexpr std::string_view prefix = "assets/bin/Data/Managed/";
   if (name.starts_with(prefix)) {
-    auto relative = std::string_view(name).substr(prefix.size());
+    auto relative = name.substr(prefix.size());
     if (relative.starts_with("Metadata/") || relative.starts_with("Resources/"))
-      index.extraction.push_back(std::move(record));
+      index.extraction.push_back(record);
   }
 }
+void sort_directory(Index::Children& children) {
+  // A name can refer to both a file and a directory. Keep the file flag
+  // when coalescing. Many archives are already in strictly increasing order.
+  if (std::adjacent_find(children.begin(), children.end(), [](const auto& a, const auto& b) {
+        return a.first >= b.first;
+      }) == children.end())
+    return;
+  auto precedes = [](const auto& a, const auto& b) {
+    return a.first == b.first ? a.second > b.second : a.first < b.first;
+  };
+  std::sort(children.begin(), children.end(), precedes);
+  auto end = std::unique(children.begin(), children.end(),
+                         [](const auto& a, const auto& b) { return a.first == b.first; });
+  children.erase(end, children.end());
+}
 void finish_inventory(Index& index) {
+  // Adjacent entries usually share a parent. Only a new directory needs
+  // links to its ancestors, which already know about the other siblings.
+  std::string_view previous;
+  Index::Directory* siblings = nullptr;
+  for (const auto& entry : index.entries) {
+    auto name = entry.name;
+    bool file = name.back() != '/';
+    if (!file) name.remove_suffix(1);
+    while (!name.empty()) {
+      auto slash = name.rfind('/');
+      auto parent = slash == name.npos ? std::string_view{} : name.substr(0, slash);
+      auto child = name.substr(slash == name.npos ? 0 : slash + 1);
+      bool added = false;
+      if (!siblings || parent != previous) {
+        auto [it, fresh] = index.directories.try_emplace(parent);
+        previous = parent;
+        siblings = &it->second;
+        added = fresh;
+      }
+      siblings->children.emplace_back(child, file);
+      if (slash == 0) siblings->children.emplace_back(std::string_view{}, false);
+      if (!added) break;
+      name = parent;
+      file = false;
+    }
+  }
   std::sort(index.extraction.begin(), index.extraction.end(), [](const auto& a, const auto& b) {
-    return a->entry.name < b->entry.name;
+    return a->name() < b->name();
   });
   index.extraction_manifest = "venture-il2cpp-extraction-v1\n";
   for (const auto& record : index.extraction)
-    index.extraction_manifest += record->entry.name + " " + std::to_string(record->entry.size) + " " +
+    index.extraction_manifest += std::string(record->name()) + " " + std::to_string(record->size) + " " +
                                  std::to_string(record->crc) + "\n";
 }
-bool index_zip(Index& result, const std::string& path, bool obb) {
-  std::ifstream file(host_path(path), std::ios::binary | std::ios::ate);
-  if (!file || file.tellg() < 22) return false;
-  auto file_size = static_cast<std::uint64_t>(file.tellg());
-  std::vector<unsigned char> tail(static_cast<std::size_t>(std::min<std::uint64_t>(file_size, 65557)));
-  if (!read_at(file, file_size - tail.size(), tail.data(), tail.size())) return false;
+// Validate one archive before adding any of its names. A rejected OBB may
+// contain valid records before the bad one. Staging those records avoids
+// copying the APK and every earlier expansion just to be able to roll back.
+using ZipRecords = std::shared_ptr<const ZipCatalog>;
+bool read_zip(ZipRecords& records, const std::string& path, std::string_view prefix = {}) {
+  records.reset();
+  auto archive = std::make_shared<ArchiveFile>(path);
+  ArchiveReader file(*archive);
+  auto file_size = file.size();
+  if (file_size < 22) return false;
+  const auto tail_size = static_cast<std::size_t>(std::min<std::uint64_t>(file_size, 65557));
+  std::vector<unsigned char> tail_copy;
+  std::span<const unsigned char> tail;
+  if (archive->mapped.data()) {
+    tail = {archive->mapped.data() + (file_size - tail_size), tail_size};
+  } else {
+    tail_copy.resize(tail_size);
+    if (!file.read_at(file_size - tail_size, tail_copy.data(), tail_size)) return false;
+    tail = tail_copy;
+  }
   std::size_t end = tail.size() - 22;
   while (u32(tail.data() + end) != 0x06054b50 || end + 22 + u16(tail.data() + end + 20) != tail.size()) {
     if (!end) return false;
@@ -104,12 +260,12 @@ bool index_zip(Index& result, const std::string& path, bool obb) {
   if (count == 0xffff || bytes == 0xffffffff || offset == 0xffffffff) {
     std::array<unsigned char, 20> locator{};
     std::array<unsigned char, 56> zip64{};
-    if (end_offset < 20 || !read_at(file, end_offset - 20, locator.data(), locator.size()) ||
+    if (end_offset < 20 || !file.read_at(end_offset - 20, locator.data(), locator.size()) ||
         u32(locator.data()) != 0x07064b50 || u32(locator.data() + 4) || u32(locator.data() + 16) != 1)
       return false;
     auto zip64_offset = u64(locator.data() + 8);
     if (!range(zip64_offset, 56, end_offset - 20) ||
-        !read_at(file, zip64_offset, zip64.data(), zip64.size()) || u32(zip64.data()) != 0x06064b50 ||
+        !file.read_at(zip64_offset, zip64.data(), zip64.size()) || u32(zip64.data()) != 0x06064b50 ||
         u64(zip64.data() + 4) < 44 || u32(zip64.data() + 16) || u32(zip64.data() + 20) ||
         u64(zip64.data() + 24) != u64(zip64.data() + 32))
       return false;
@@ -120,29 +276,42 @@ bool index_zip(Index& result, const std::string& path, bool obb) {
   } else if (u16(eocd + 8) != count)
     return false;
   if (!range(offset, bytes, end_offset) || count > bytes / 46 || bytes > SIZE_MAX) return false;
-  std::vector<unsigned char> central(static_cast<std::size_t>(bytes));
-  if (!read_at(file, offset, central.data(), bytes)) return false;
-  std::string prefix = paths::utf8(host_path(path).filename());
-  prefix += '/';
+  archive->central_offset = offset;
+  auto catalog = std::make_shared<ZipCatalog>();
+  catalog->file = archive;
+  catalog->qualified = !prefix.empty();
+  std::vector<unsigned char> copy;
+  const unsigned char* central = archive->mapped.data();
+  if (central) {
+    central += offset;
+  } else {
+    copy.resize(static_cast<std::size_t>(bytes));
+    if (!file.read_at(offset, copy.data(), bytes)) return false;
+    central = copy.data();
+  }
+  catalog->records = std::vector<Record>(static_cast<std::size_t>(count));
   std::size_t pos = 0;
   for (std::uint64_t i = 0; i < count; ++i) {
     if (!range(pos, 46, bytes)) return false;
-    auto* p = central.data() + pos;
+    auto* p = central + pos;
     if (u32(p) != 0x02014b50) return false;
     auto name_len = u16(p + 28), extra_len = u16(p + 30), comment_len = u16(p + 32);
     auto size = std::uint64_t(46) + name_len + extra_len + comment_len;
     if (!range(pos, size, bytes)) return false;
-    auto record = std::make_shared<Record>();
-    record->entry.name.assign(reinterpret_cast<char*>(p + 46), name_len);
-    if (record->entry.name.find('\0') != std::string::npos) return false;
+    auto* record = &catalog->records[i];
+    record->name_length = name_len;
+    auto* key = static_cast<char*>(catalog->names.allocate(prefix.size() + name_len, 1));
+    if (!prefix.empty()) std::memcpy(key, prefix.data(), prefix.size());
+    std::memcpy(key + prefix.size(), p + 46, name_len);
+    record->key = std::string_view(key, prefix.size() + name_len);
+    if (record->name().find('\0') != std::string_view::npos) return false;
     record->method = u16(p + 10);
     record->crc = u32(p + 16);
     record->packed = u32(p + 20);
-    record->entry.size = u32(p + 24);
-    record->entry.compressed = record->method != 0;
-    record->path = path;
+    record->size = u32(p + 24);
+    record->catalog = catalog.get();
     std::uint64_t local = u32(p + 42), disk = u16(p + 34);
-    bool needs64 = record->packed == 0xffffffff || record->entry.size == 0xffffffff || local == 0xffffffff ||
+    bool needs64 = record->packed == 0xffffffff || record->size == 0xffffffff || local == 0xffffffff ||
                    disk == 0xffff;
     bool has64 = false;
     std::size_t ex = 46 + name_len, ex_end = ex + extra_len;
@@ -160,58 +329,143 @@ bool index_zip(Index& result, const std::string& path, bool obb) {
           cursor += width;
           return true;
         };
-        if (!take(record->entry.size, 0xffffffff, 8) || !take(record->packed, 0xffffffff, 8) ||
+        if (!take(record->size, 0xffffffff, 8) || !take(record->packed, 0xffffffff, 8) ||
             !take(local, 0xffffffff, 8) || !take(disk, 0xffff, 4))
           return false;
         has64 = true;
       }
       ex += len;
     }
-    if ((needs64 && !has64) || disk || record->entry.size > INT64_MAX) return false;
-    std::array<unsigned char, 30> header{};
-    if (!range(local, 30, offset) || !read_at(file, local, header.data(), header.size()) ||
-        u32(header.data()) != 0x04034b50 || u16(header.data() + 8) != record->method)
+    if ((needs64 && !has64) || disk || record->size > INT64_MAX) return false;
+    // Check the minimum extent now. The local name and extra lengths can
+    // differ from the central lengths, so resolve them on first access.
+    if (!range(local, local_header_size, offset) || !range(local + local_header_size, record->packed, offset))
       return false;
-    record->offset = local + 30 + u16(header.data() + 26) + u16(header.data() + 28);
-    if (!range(record->offset, record->packed, offset)) return false;
-    record->entry.data_offset = record->entry.compressed ? 0 : record->offset;
-    if (u16(p + 8) & (1 | 64)) record->method = 0xffff;  // encrypted: fail on open
-    if (record->method == 0 && record->packed != record->entry.size) return false;
-    if (!record->entry.name.empty() && record->entry.name.back() != '/') {
-      insert(result, record->entry.name, record);
-      if (obb) insert(result, prefix + record->entry.name, record);
-    } else if (!record->entry.name.empty()) {
-      auto directory = record->entry.name.substr(0, record->entry.name.size() - 1);
-      add_directory_links(result, directory);
-      if (obb) add_directory_links(result, prefix + directory);
-    }
+    record->local = local;
+    record->encrypted = (u16(p + 8) & (1 | 64)) != 0;
+    if (!record->encrypted && record->method == 0 && record->packed != record->size) return false;
     pos += static_cast<std::size_t>(size);
   }
+  records = std::move(catalog);
   return true;
 }
 
-class ZipStream final : public AssetStream {
- public:
-  explicit ZipStream(std::shared_ptr<const Record> record)
-      : record_(std::move(record)), file_(host_path(record_->path), std::ios::binary) {}
-  ~ZipStream() override {
-    if (inflating_) inflateEnd(&z_);
+void add_archive(Index& result, const ZipRecords& records) {
+  const auto count = records->records.size();
+  result.reserve(result.entries.size() + (records->qualified ? 2 * count : count));
+  auto old_size = result.entries.size();
+  for (const auto& item : records->records) {
+    if (!item.name_length) continue;
+    insert(result, item.name(), &item);
+    if (records->qualified) insert(result, item.key, &item);
   }
-  bool valid() const { return bool(file_); }
-  std::uint64_t length() const override { return record_->entry.size; }
+  if (result.entries.size() != old_size) result.archives.push_back(records);
+}
+
+// A payload always follows a local header, so zero means unresolved. Racing
+// readers have separate file positions and share only the checked scalar.
+std::uint64_t resolve_payload(const Record& record, ArchiveReader& file) {
+  std::array<unsigned char, local_header_size> header{};
+  if (!file.read_at(record.local, header.data(), header.size()) ||
+      u32(header.data()) != 0x04034b50 || u16(header.data() + 8) != record.method)
+    return 0;
+  auto offset = record.local + header.size() + u16(header.data() + 26) + u16(header.data() + 28);
+  if (!range(offset, record.packed, record.catalog->file->central_offset)) return 0;
+  record.payload.store(offset, std::memory_order_relaxed);
+  return offset;
+}
+
+// Repeated backward seeks on a compressed asset otherwise inflate the same
+// bytes from the beginning every time. Retain only the prefix actually read.
+// The optional cache is bounded across concurrent streams and old mounts.
+constexpr std::uint64_t replay_limit = 64ull << 20;
+constexpr std::uint64_t replay_budget = 2 * replay_limit;
+std::atomic<std::uint64_t> replay_reserved{0};
+
+using detail::AssetInflater;
+struct ProbeInflater final : AssetInflater {
+  z_stream stream{};
+  ~ProbeInflater() override {
+    if (stream.state) inflateEnd(&stream);
+  }
+  Step decode(std::span<std::uint8_t> output) override {
+    stream.next_in = const_cast<Bytef*>(input.data());
+    stream.avail_in = static_cast<std::uint32_t>(input.size());
+    stream.next_out = output.data();
+    stream.avail_out = static_cast<std::uint32_t>(output.size());
+    const int status = inflate(&stream, Z_NO_FLUSH);
+    input = input.last(stream.avail_in);
+    const auto count = static_cast<std::uint32_t>(output.size()) - stream.avail_out;
+    if (count) crc = static_cast<std::uint32_t>(crc32(crc, output.data(), count));
+    return {status == Z_OK ? Status::progress : status == Z_STREAM_END ? Status::end : Status::error, count};
+  }
+};
+
+std::unique_ptr<AssetInflater> begin_inflate(bool bulk) {
+  if (bulk) {
+    if (auto decoder = detail::bulk_asset_inflater()) return decoder;
+  }
+  std::unique_ptr<ProbeInflater> decoder(new (std::nothrow) ProbeInflater);
+  if (!decoder || inflateInit2(&decoder->stream, -MAX_WBITS) != Z_OK) return {};
+  return decoder;
+}
+class ZipStream : public AssetStream {
+ public:
+  explicit ZipStream(const Record& record)
+      : archive_(record.catalog->file), file_(*archive_), size_(record.size), packed_(record.packed),
+        expected_crc_(record.crc), compressed_(record.method != 0),
+        name_(compressed_ ? record.name() : std::string_view{}) {
+    if (!file_.valid()) return;
+    offset_ = record.payload.load(std::memory_order_relaxed);
+    if (!offset_) offset_ = resolve_payload(record, file_);
+    if (compressed_ && !archive_->mapped.data())
+      input_ = std::make_unique_for_overwrite<InputBuffer>();
+  }
+  ~ZipStream() override {
+    if (replay_) replay_reserved.fetch_sub(length(), std::memory_order_relaxed);
+  }
+  bool valid() const { return offset_ != 0; }
+  std::uint64_t length() const final { return size_; }
   bool file_range(std::string* path, std::uint64_t* offset) const override {
-    if (record_->method || !path || !offset) return false;
-    *path = record_->path;
-    *offset = record_->offset;
+    if (compressed_ || !path || !offset) return false;
+    *path = archive_->path;
+    *offset = offset_;
     return true;
   }
   std::int64_t read(void* out, std::uint64_t size) override {
-    std::lock_guard lock(mutex_);
     if (!out && size) return -err::fault;
-    return read_locked(out, std::min(size, length() - position_));
+    if (failed_) return -err::io;
+    size = std::min(size, length() - position_);
+    if (!size) return 0;
+    if (!compressed_) {
+      if (!file_.read_at(offset_ + position_, out, size)) return -err::io;
+    } else if (replay_) {
+      if (!advance(position_ + size)) return -err::io;
+      std::memcpy(out, replay_.get() + position_, static_cast<std::size_t>(size));
+    } else {
+      auto n = read_deflated(static_cast<unsigned char*>(out), size);
+      if (n < 0) return n;
+    }
+    position_ += size;
+    return static_cast<std::int64_t>(size);
+  }
+  std::int64_t read_window(void* out, std::uint64_t requested, std::uint64_t capacity) override {
+    if (requested >= capacity || !requested) return ZipStream::read(out, std::min(requested, capacity));
+    if (!compressed_) {
+      const auto n = ZipStream::read(out, capacity);
+      if (n >= 0) return n;
+      // A buffered file can be shorter than it was at mount.
+      return ZipStream::read(out, requested);
+    }
+    // Request only what the caller needs. Return any extra bytes that
+    // native read-ahead or a previous seek has already decoded successfully.
+    const auto n = ZipStream::read(out, requested);
+    if (n <= 0 || position_ == inflated_) return n;
+    const auto extra = std::min(capacity - requested, inflated_ - position_);
+    const auto more = ZipStream::read(static_cast<unsigned char*>(out) + n, extra);
+    return more < 0 ? more : n + more;
   }
   std::int64_t seek(std::int64_t offset, int whence) override {
-    std::lock_guard lock(mutex_);
     std::int64_t base = whence == 0   ? 0
                         : whence == 1 ? static_cast<std::int64_t>(position_)
                         : whence == 2 ? static_cast<std::int64_t>(length())
@@ -219,91 +473,193 @@ class ZipStream final : public AssetStream {
     if (base < 0 || offset < -base || offset > static_cast<std::int64_t>(length()) - base)
       return -err::invalid;
     auto target = static_cast<std::uint64_t>(base + offset);
-    if (!record_->method) {
+    if (!compressed_) {
       position_ = target;
       return static_cast<std::int64_t>(target);
     }
     if (failed_) return -err::io;
-    if (target < position_) reset();
-    std::array<unsigned char, 65536> discard{};
-    while (position_ < target) {
-      auto n = read_locked(discard.data(), std::min<std::uint64_t>(target - position_, discard.size()));
-      if (n <= 0) return -err::io;
-    }
+    if (target == position_) return static_cast<std::int64_t>(target);
+    if (target < inflated_ - buffered_ && !replay_) rewind_to_start(target);
+    if (!advance(target)) return -err::io;
+    position_ = target;
     return static_cast<std::int64_t>(target);
   }
 
  private:
-  void reset() {
-    if (inflating_) inflateEnd(&z_);
-    z_ = {};
-    inflating_ = false;
-    position_ = packed_position_ = 0;
-    crc_ = 0;
+  // Don't inflate ahead for a header probe or bulk transfer. A sequence
+  // of small reads can share one zlib call and one CRC update per window.
+  static constexpr std::size_t window_size = 16384;
+  std::uint64_t window_bytes(std::uint64_t need) const {
+    if (!read_ahead_ || !inflated_ || need >= 256 || need >= length() - inflated_) return 0;
+    // The last byte and its checksum belong to the final read.
+    return std::min<std::uint64_t>(window_size, length() - inflated_ - 1);
   }
-  std::int64_t read_locked(void* out, std::uint64_t size) {
-    if (failed_) return -err::io;
-    if (!size) return 0;
-    if (!record_->method) {
-      if (!read_at(file_, record_->offset + position_, out, size)) return -err::io;
-      position_ += size;
-      return static_cast<std::int64_t>(size);
+  std::int64_t read_deflated(unsigned char* out, std::uint64_t size) {
+    auto cached = std::min(size, inflated_ - position_);
+    if (cached) {
+      auto offset = position_ - (inflated_ - buffered_);
+      std::memcpy(out, window_.get() + offset, static_cast<std::size_t>(cached));
+      if (cached == size) return static_cast<std::int64_t>(size);
     }
-    if (!inflating_) {
-      if (inflateInit2(&z_, -MAX_WBITS) != Z_OK) return -err::no_memory;
-      inflating_ = true;
-    }
-    std::uint64_t produced = 0;
-    while (produced < size) {
-      if (!z_.avail_in && packed_position_ < record_->packed) {
-        auto n = std::min<std::uint64_t>(input_.size(), record_->packed - packed_position_);
-        if (!read_at(file_, record_->offset + packed_position_, input_.data(), n)) break;
-        packed_position_ += n;
-        z_.next_in = input_.data();
-        z_.avail_in = static_cast<uInt>(n);
+    auto need = size - cached;
+    buffered_ = 0;
+    if (auto count = window_bytes(need)) {
+      if (!window_) window_.reset(new (std::nothrow) unsigned char[window_size]);
+      if (window_) {
+        auto start = inflated_;
+        if (inflate_bytes(window_.get(), count, true) > 0) {
+          buffered_ = count;
+          std::memcpy(out + cached, window_.get(), static_cast<std::size_t>(need));
+          return static_cast<std::int64_t>(size);
+        }
+        // A damaged later block must not break an earlier valid read.
+        read_ahead_ = false;
+        restart();
+        if (!advance(start)) return -err::io;
       }
-      auto chunk = static_cast<uInt>(std::min<std::uint64_t>(size - produced, 1u << 30));
-      z_.next_out = static_cast<Bytef*>(out) + produced;
-      z_.avail_out = chunk;
-      auto before = z_.avail_in;
-      int status = inflate(&z_, Z_NO_FLUSH);
-      auto n = chunk - z_.avail_out;
-      crc_ = static_cast<std::uint32_t>(crc32(crc_, static_cast<Bytef*>(out) + produced, n));
+    }
+    return inflate_bytes(out + cached, need);
+  }
+  void rewind_to_start(std::uint64_t target) {
+    // Don't allocate for a single rewind to read the whole file (getBuffer).
+    if (length() <= replay_limit && (target || repeated_) && repeated_ + position_ >= length() / 4) {
+      auto used = replay_reserved.fetch_add(length(), std::memory_order_relaxed);
+      if (used <= replay_budget - length())
+        replay_.reset(new (std::nothrow) unsigned char[static_cast<std::size_t>(length())]);
+      if (!replay_) replay_reserved.fetch_sub(length(), std::memory_order_relaxed);
+    }
+    repeated_ = std::min(length(), repeated_ + position_);
+    restart();
+  }
+  void restart() {
+    decoder_.reset();
+    inflated_ = packed_position_ = buffered_ = 0;
+  }
+  bool advance(std::uint64_t target) {
+    if (target <= inflated_) return true;
+    buffered_ = 0;
+    if (replay_) {
+      // After a rewind, the retained prefix doubles as the read window.
+      if (auto count = window_bytes(target - inflated_)) {
+        if (inflate_bytes(replay_.get() + inflated_, count, true) > 0) return true;
+        read_ahead_ = false;
+        restart();
+      }
+      return inflate_bytes(replay_.get() + inflated_, target - inflated_) > 0;
+    }
+    std::array<unsigned char, 65536> discard;
+    while (inflated_ < target) {
+      auto size = std::min<std::uint64_t>(target - inflated_, discard.size());
+      if (inflate_bytes(discard.data(), size) <= 0) return false;
+    }
+    return true;
+  }
+  std::int64_t inflate_bytes(void* out, std::uint64_t size, bool speculative = false) {
+    // A small initial probe may turn into a stream. Replay just that prefix
+    // once to get the faster inflater, rebuilding its checksum from byte zero.
+    constexpr std::size_t probe_limit = 1024;
+    if (size >= 16384 && inflated_ && inflated_ < probe_limit && packed_ < size_) {
+      if (auto bulk = detail::bulk_asset_inflater()) {
+        const auto prefix = inflated_;
+        restart();
+        decoder_ = std::move(bulk);
+        std::array<unsigned char, probe_limit> discard;
+        const auto n = inflate_chunk(discard.data(), prefix, speculative);
+        if (n < 0) return n;
+      }
+    }
+    if (!decoder_) decoder_ = begin_inflate(size >= probe_limit || packed_ >= size_);
+    if (!decoder_) {
+      // A rewind may already have dropped the bytes at the old cursor.
+      // Never let a subsequent read mistake that gap for buffered data.
+      failed_ = true;
+      return -err::no_memory;
+    }
+    return inflate_chunk(out, size, speculative);
+  }
+  std::int64_t inflate_chunk(void* out, std::uint64_t size, bool speculative) {
+    auto& in = decoder_->input;
+    std::uint64_t produced = 0;
+    for (;;) {
+      if (in.empty() && packed_position_ < packed_) {
+        const auto limit = input_ ? sizeof(InputBuffer) : (1u << 30);
+        const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(limit, packed_ - packed_position_));
+        if (input_) {
+          if (!file_.read_at(offset_ + packed_position_, input_->data(), n)) break;
+          in = {input_->data(), n};
+        } else {
+          // resolve_payload checked the complete packed range.
+          in = {archive_->mapped.data() + offset_ + packed_position_, n};
+        }
+        packed_position_ += n;
+      }
+      // The end marker can straddle an input refill. Continue through the
+      // normal refill path but never write past the declared output size.
+      const bool finishing = inflated_ == length();
+      std::uint8_t extra;
+      const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(size - produced, 1u << 30));
+      const auto before = in.size();
+      const auto output = finishing ? std::span(&extra, 1)
+                                    : std::span(static_cast<std::uint8_t*>(out) + produced, chunk);
+      const auto [status, n] = decoder_->decode(output);
+      if (finishing && n) break;
       produced += n;
-      position_ += n;
-      if (status == Z_STREAM_END) {
-        if (position_ != length() || crc_ != record_->crc ||
-            packed_position_ - z_.avail_in != record_->packed)
+      inflated_ += n;
+      if (status == AssetInflater::Status::end) {
+        if (inflated_ != length() || decoder_->crc != expected_crc_ || packed_position_ - in.size() != packed_)
           break;
+        decoder_.reset();
         return static_cast<std::int64_t>(produced);
       }
-      if (status != Z_OK || (!n && before == z_.avail_in)) break;
-      if (produced == size && position_ != length()) return static_cast<std::int64_t>(produced);
-      if (position_ == length()) {
-        // Consume the end marker even when the caller's buffer ended exactly
-        // at the uncompressed size. No extra decompressed byte is permitted.
-        unsigned char extra;
-        z_.next_out = &extra;
-        z_.avail_out = 1;
-        auto status_end = inflate(&z_, Z_FINISH);
-        if (status_end == Z_STREAM_END && z_.avail_out == 1 && crc_ == record_->crc &&
-            packed_position_ - z_.avail_in == record_->packed)
-          return static_cast<std::int64_t>(produced);
-        break;
-      }
+      if (status != AssetInflater::Status::progress || (!n && before == in.size())) break;
+      if (produced == size && inflated_ != length()) return static_cast<std::int64_t>(produced);
     }
+    if (speculative) return -err::io;
     failed_ = true;
-    log::error("assets", "Invalid or truncated deflated entry: {}", record_->entry.name);
+    log::error("assets", "Invalid or truncated deflated entry: {}", name_);
     return -err::io;
   }
-  std::shared_ptr<const Record> record_;
-  std::ifstream file_;
+  // A surviving stream keeps its mapped file, never the entire old index.
+  std::shared_ptr<const ArchiveFile> archive_;
+  ArchiveReader file_;
+  std::uint64_t size_, packed_;
+  std::uint32_t expected_crc_;
+  bool compressed_;
+  std::string name_;
+  std::uint64_t offset_ = 0;
+  std::uint64_t position_ = 0, inflated_ = 0, packed_position_ = 0;
+  std::uint64_t repeated_ = 0;
+  std::unique_ptr<unsigned char[]> replay_;
+  std::unique_ptr<unsigned char[]> window_;
+  std::uint64_t buffered_ = 0;
+  std::unique_ptr<AssetInflater> decoder_;
+  // Stored assets never inflate and need no scratch buffer.
+  using InputBuffer = std::array<unsigned char, 65536>;
+  std::unique_ptr<InputBuffer> input_;
+  bool read_ahead_ = true;
+  bool failed_ = false;
+};
+
+// AAsset already holds one lock around cursor operations and the transition
+// to a materialized buffer. Other callers get a self-synchronizing stream.
+class SharedZipStream final : public ZipStream {
+ public:
+  using ZipStream::ZipStream;
+  std::int64_t read(void* out, std::uint64_t size) override {
+    std::lock_guard lock(mutex_);
+    return ZipStream::read(out, size);
+  }
+  std::int64_t read_window(void* out, std::uint64_t requested, std::uint64_t capacity) override {
+    std::lock_guard lock(mutex_);
+    return ZipStream::read_window(out, requested, capacity);
+  }
+  std::int64_t seek(std::int64_t offset, int whence) override {
+    std::lock_guard lock(mutex_);
+    return ZipStream::seek(offset, whence);
+  }
+
+ private:
   std::mutex mutex_;
-  std::uint64_t position_ = 0, packed_position_ = 0;
-  z_stream z_{};
-  std::array<unsigned char, 65536> input_{};
-  std::uint32_t crc_ = 0;
-  bool inflating_ = false, failed_ = false;
 };
 }  // namespace
 
@@ -360,14 +716,14 @@ bool PackageAssets::prepare_unity_extraction(const std::filesystem::path& extern
     // or title-specific paths participate in this check.
     manifest = current_index->extraction_manifest;
     for (const auto& record : current_index->extraction) {
-      const auto& name = record->entry.name;
-      auto relative = std::string_view(name).substr(prefix.size());
+      const auto name = record->name();
+      auto relative = name.substr(prefix.size());
       if (!relative.starts_with("Metadata/") && !relative.starts_with("Resources/")) continue;
       auto child = host_path(relative);
       if (child.is_absolute()) return false;
       for (const auto& component : child)
         if (component == "..") return false;
-      copies.push_back({name, external_files / "il2cpp" / child, record->entry.size, false});
+      copies.push_back({std::string(name), external_files / "il2cpp" / child, record->size, false});
     }
   }
   if (copies.empty()) return true;
@@ -414,33 +770,35 @@ PackageAssets& PackageAssets::get() {
 bool PackageAssets::open_apk(const std::string& path) {
   try {
     auto next = std::make_shared<Index>();
-    if (!index_zip(*next, path, false)) {
+    ZipRecords records;
+    if (!read_zip(records, path)) {
       log::error("assets", "APK ZIP index rejected: {}", path);
       return false;
     }
+    add_archive(*next, records);
     std::vector<std::filesystem::path> obbs;
     std::error_code ec;
-    for (auto& item : std::filesystem::directory_iterator(
-             host_path(path).has_parent_path() ? host_path(path).parent_path() : std::filesystem::path("."),
-             ec)) {
-      auto name = paths::utf8(item.path().filename());
-      if (item.path().extension() == ".obb" && (name.starts_with("main.") || name.starts_with("patch.")))
-        obbs.push_back(item.path());
+    auto parent = host_path(path).parent_path();
+    if (parent.empty()) parent = ".";
+    for (const auto& item : std::filesystem::directory_iterator(parent, ec)) {
+      if (item.path().extension() != ".obb") continue;
+      const auto name = paths::utf8(item.path().filename());
+      if (name.starts_with("main.") || name.starts_with("patch.")) obbs.push_back(item.path());
     }
     std::sort(obbs.begin(), obbs.end());
     for (auto& obb : obbs) {
-      auto with_obb = std::make_shared<Index>(*next);
-      if (!index_zip(*with_obb, paths::utf8(obb), true)) {
+      if (!read_zip(records, paths::utf8(obb), paths::utf8(obb.filename()) + '/')) {
         log::warn("assets", "OBB is not a supported ZIP: {}", paths::utf8(obb.filename()));
         // UE4 expansion files may use other formats; the VFS still exposes the
         // original file. Never report those files as mounted ZIP assets.
       } else {
-        next = std::move(with_obb);
+        add_archive(*next, records);
       }
     }
     finish_inventory(*next);
+    std::shared_ptr<const Index> published = std::move(next);
     std::unique_lock lock(index_mutex);
-    current_index = std::move(next);
+    current_index.swap(published);  // Release the previous index outside the lock.
     return true;
   } catch (const std::exception& e) {
     log::error("assets", "ZIP index failed: {}", e.what());
@@ -449,14 +807,18 @@ bool PackageAssets::open_apk(const std::string& path) {
 }
 bool PackageAssets::open_obb(const std::string& path) {
   try {
+    std::shared_ptr<const Index> published;
     std::unique_lock lock(index_mutex);
-    auto next = std::make_shared<Index>(*current_index);
-    if (!index_zip(*next, path, true)) {
+    ZipRecords records;
+    if (!read_zip(records, path, paths::utf8(host_path(path).filename()) + '/')) {
       log::error("assets", "OBB ZIP index rejected: {}", path);
       return false;
     }
+    auto next = std::make_shared<Index>(*current_index);
+    add_archive(*next, records);
     finish_inventory(*next);
-    current_index = std::move(next);
+    published = std::move(next);
+    current_index.swap(published);
     return true;
   } catch (const std::exception& e) {
     log::error("assets", "OBB index failed: {}", e.what());
@@ -464,32 +826,63 @@ bool PackageAssets::open_obb(const std::string& path) {
   }
 }
 std::optional<AssetEntry> PackageAssets::find(std::string_view name) const {
-  std::shared_lock lock(index_mutex);
-  auto it = current_index->entries.find(std::string(name));
-  if (it == current_index->entries.end()) return {};
-  return it->second->entry;
+  auto record = lookup(name);
+  if (!record) return {};
+  auto offset = record->payload.load(std::memory_order_relaxed);
+  if (!offset) {
+    ArchiveReader file(*record->catalog->file);
+    if (!file.valid()) return {};
+    offset = resolve_payload(*record, file);
+    if (!offset) return {};
+  }
+  return AssetEntry{std::string(record->name()), record->size, record->method != 0,
+                    record->method ? 0 : offset};
 }
-std::vector<std::string> PackageAssets::list(std::string_view dir) const {
+namespace {
+std::vector<std::string> list_children(std::string_view dir, bool files_only) {
   while (dir.ends_with('/')) dir.remove_suffix(1);
-  std::shared_lock lock(index_mutex);
-  auto it = current_index->directories.find(dir);
-  if (it == current_index->directories.end()) return {};
-  return {it->second.begin(), it->second.end()};
-}
-std::unique_ptr<AssetStream> PackageAssets::open(std::string_view name) const {
-  std::shared_ptr<const Record> record;
+  std::shared_ptr<const Index> index;
   {
     std::shared_lock lock(index_mutex);
-    auto it = current_index->entries.find(std::string(name));
-    if (it == current_index->entries.end()) return {};
-    record = it->second;
+    index = current_index;
   }
-  if (record->method != 0 && record->method != 8) {
+  auto it = index->directories.find(dir);
+  if (it == index->directories.end()) return {};
+  auto& group = it->second;
+  // Only sort directories an app actually lists. Other readers hold the
+  // same snapshot through a remount and wait for this directory alone.
+  std::call_once(group.sorted, [&] { sort_directory(group.children); });
+  std::vector<std::string> result;
+  result.reserve(group.children.size());
+  for (const auto& [name, file] : group.children)
+    if (!files_only || file) result.emplace_back(name);
+  return result;
+}
+}  // namespace
+std::vector<std::string> PackageAssets::list(std::string_view dir) const {
+  return list_children(dir, false);
+}
+std::vector<std::string> PackageAssets::list_files(std::string_view dir) const {
+  return list_children(dir, true);
+}
+namespace {
+template <class Stream>
+std::unique_ptr<AssetStream> open_zip_stream(std::string_view name) {
+  auto record = lookup(name);
+  if (!record) return {};
+  if (record->encrypted || (record->method != 0 && record->method != 8)) {
     log::error("assets", "Unsupported ZIP compression/encryption for {}", name);
     return {};
   }
-  auto stream = std::make_unique<ZipStream>(std::move(record));
+  auto stream = std::make_unique<Stream>(*record);
   if (!stream->valid()) return {};
   return stream;
+}
+}  // namespace
+std::unique_ptr<AssetStream> PackageAssets::open(std::string_view name) const {
+  return open_zip_stream<SharedZipStream>(name);
+}
+std::unique_ptr<AssetStream> PackageAssets::open_caller_locked(std::string_view name) const {
+  return open_zip_stream<ZipStream>(name);
 }
 }  // namespace venture::android

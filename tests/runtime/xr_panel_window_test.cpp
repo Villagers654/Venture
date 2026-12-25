@@ -8,6 +8,34 @@
 
 namespace panel = venture::xr::panel;
 
+TEST_CASE("2D panel snapshots keep Layoutlib pixels until both consumers release them") {
+  panel::PanelFrames frames;
+  CHECK_FALSE(frames.latest());
+  std::uint8_t first[]{0x33, 0x22, 0x11, 0x80, 0x66, 0x55, 0x44, 0xff};
+  frames.publish(first, 2, 1);
+  auto window = frames.latest();
+  auto headset = frames.latest();
+  REQUIRE(window);
+  REQUIRE(window == headset);
+  CHECK(window->width == 2);
+  CHECK(window->height == 1);
+  CHECK_FALSE(frames.latest(window->generation));
+  const auto* pixels = window->argb.data();
+  window.reset();
+  first[0] = 0;
+  frames.publish(first, 1, 2);
+  auto resized = frames.latest(headset->generation);
+  REQUIRE(resized);
+  CHECK(resized->width == 1);
+  CHECK(resized->height == 2);
+  CHECK(resized->generation == headset->generation + 1);
+  CHECK(resized->argb == std::vector<std::uint32_t>{0x80112200u, 0xff445566u});
+  CHECK(headset->argb == std::vector<std::uint32_t>{0x80112233u, 0xff445566u});
+  headset.reset();
+  frames.publish(first, 2, 1);
+  CHECK(frames.latest()->argb.data() == pixels);
+}
+
 TEST_CASE("2D panel window maps PC keys to Android keycodes") {
   CHECK(panel::android_keycode('a') == 29);           // KEYCODE_A
   CHECK(panel::android_keycode('z') == 54);           // KEYCODE_Z
