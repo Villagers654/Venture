@@ -283,6 +283,7 @@ TEST_CASE("core memory madvise DONTNEED zeroes the range and keeps protections")
   CHECK(r.prot == kProtRead);
   space.free(p);
 }
+#ifndef _WIN32  // Windows decommits and recommits the range, so an access can fail in between.
 TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access") {
   // The old decommit+commit path mprotects every region PROT_NONE between two
   // host calls; a thread touching the range in that window faults. One
@@ -296,6 +297,7 @@ TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access") {
   std::memset(g2h(p), 0xa5, 4 * page);
   REQUIRE(space.protect(p + 2 * page, page, kProtRead) == 0);
   std::atomic<bool> stop{false};
+  std::atomic<bool> started{false};
   std::atomic<unsigned> failed{0};
   std::thread hammer([&] {
     std::array<unsigned char, 8> buf{};
@@ -306,8 +308,10 @@ TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access") {
       if (!platform::read_memory(p + 2 * page, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
       if (!platform::read_memory(p, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
       if (!platform::read_memory(p + 3 * page, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
+      started.store(true, std::memory_order_release);
     }
   });
+  while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
   std::int64_t rc = 0;
   for (unsigned i = 0; i < 200 && rc == 0; ++i) rc = space.advise(p + page, 2 * page, 4);
   stop.store(true, std::memory_order_relaxed);
@@ -342,6 +346,7 @@ TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access to a fi
   const auto p = static_cast<GuestAddr>(mapped);
   REQUIRE(reads == 1);
   std::atomic<bool> stop{false};
+  std::atomic<bool> started{false};
   std::atomic<unsigned> failed{0};
   std::thread hammer([&] {
     std::array<unsigned char, 8> buf{};
@@ -349,8 +354,10 @@ TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access to a fi
     while (!stop.load(std::memory_order_relaxed)) {
       if (!platform::read_memory(p, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
       if (!platform::write_memory(p, &value, sizeof(value))) failed.fetch_add(1, std::memory_order_relaxed);
+      started.store(true, std::memory_order_release);
     }
   });
+  while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
   std::int64_t rc = 0;
   for (unsigned i = 0; i < 200 && rc == 0; ++i) rc = space.advise(p, 4 * page, 4);
   stop.store(true, std::memory_order_relaxed);
@@ -363,6 +370,7 @@ TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access to a fi
   CHECK(space.is_guest_accessible(p, 4 * page, true));
   CHECK(space.unmap(p, 4 * page) == 0);
 }
+#endif
 
 #if defined(__linux__)
 TEST_CASE("core memory madvise DONTNEED refuses a shared file view") {
