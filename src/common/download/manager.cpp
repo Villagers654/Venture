@@ -854,7 +854,9 @@ void Manager::run(std::stop_token shutdown) {
             pause_for(wait, stop);
             if (stop.stop_requested()) throw;
             try {
-              transfer(store.download_url(f), target, f.size, stop, progress);
+              with_network_retry(stop, [&] {
+                transfer(store.download_url(f), target, f.size, stop, progress);
+              }, pause_for);
               done = true;
               break;
             } catch (const http::NetworkInterrupted &) {

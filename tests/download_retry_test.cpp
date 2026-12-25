@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "common/download/network_retry.h"
+#include "http_loopback.h"
 #include <doctest/doctest.h>
+#include <string>
 
 using venture::download::with_network_retry;
 using venture::http::NetworkInterrupted;
@@ -36,4 +38,28 @@ TEST_CASE("Downloads resume after DNS loss and back off without retrying permane
     CHECK(attempts == 1);
     CHECK(waits.empty());
   }
+}
+
+TEST_CASE("a lost connection is told apart from a server that ends its answer early") {
+  std::uint16_t port = 0;
+  const auto failure = [&]() -> std::string {
+    try {
+      venture::http::get_loopback(port, "/file", {});
+    } catch (const NetworkInterrupted &) {
+      return "network";
+    } catch (const std::runtime_error &) {
+      return "other";
+    }
+    return "none";
+  };
+  {
+    venture::test::Server server;
+    port = server.port;
+    server.push_cut("part", 10, true);
+    CHECK(failure() == "network");
+    server.push_cut("part", 10, false);
+    CHECK(failure() == "other");
+  }
+  // Nothing listens on the port anymore.
+  CHECK(failure() == "network");
 }

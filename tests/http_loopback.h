@@ -67,7 +67,12 @@ public:
   }
   void push(std::string body, int status = 200) {
     std::lock_guard lock(mutex_);
-    responses_.emplace_back(status, std::move(body));
+    responses_.push_back({status, std::move(body)});
+  }
+  // Declares `missing` bytes more than it sends, then closes the connection or resets it.
+  void push_cut(std::string body, std::size_t missing, bool reset) {
+    std::lock_guard lock(mutex_);
+    responses_.push_back({200, std::move(body), missing, reset});
   }
   std::vector<std::string> requests() {
     std::lock_guard lock(mutex_);
@@ -76,6 +81,12 @@ public:
   std::uint16_t port = 0;
 
 private:
+  struct Response {
+    int status;
+    std::string body;
+    std::size_t missing = 0;
+    bool reset = false;
+  };
   void serve(std::stop_token stop) {
     while (!stop.stop_requested()) {
       fd_set set;
@@ -112,7 +123,7 @@ private:
         if (request.size() >= end + 4 + length)
           break;
       }
-      std::pair<int, std::string> response{500, "{}"};
+      Response response{500, "{}"};
       {
         std::lock_guard lock(mutex_);
         requests_.push_back(request);
@@ -122,10 +133,10 @@ private:
         }
       }
       auto bytes =
-          "HTTP/1.1 " + std::to_string(response.first) +
+          "HTTP/1.1 " + std::to_string(response.status) +
           " Test\r\nContent-Type: application/json\r\nContent-Length: " +
-          std::to_string(response.second.size()) +
-          "\r\nConnection: close\r\n\r\n" + response.second;
+          std::to_string(response.body.size() + response.missing) +
+          "\r\nConnection: close\r\n\r\n" + response.body;
       std::size_t sent = 0;
       while (sent < bytes.size()) {
         auto n = send(client, bytes.data() + sent,
@@ -134,12 +145,16 @@ private:
           break;
         sent += n;
       }
+      if (response.reset) {
+        const linger at_once{1, 0};
+        setsockopt(client, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char *>(&at_once), sizeof(at_once));
+      }
       close_socket(client);
     }
   }
   Socket socket_ = invalid;
   std::mutex mutex_;
-  std::deque<std::pair<int, std::string>> responses_;
+  std::deque<Response> responses_;
   std::vector<std::string> requests_;
   std::jthread worker_;
 };

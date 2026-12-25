@@ -238,20 +238,31 @@ android::Request android_request(std::string_view url, const Fields &extra_heade
   return request;
 }
 #else
+// The connection could not be made or broke off, and may be back in a moment. Anything else is not the
+// user's network: a server that ends its answer too early but in good order (CURLE_PARTIAL_FILE,
+// CURLE_GOT_NOTHING), a failed TLS handshake, a refused write.
+bool connection_lost(CURLcode code) {
+  return code == CURLE_COULDNT_RESOLVE_PROXY || code == CURLE_COULDNT_RESOLVE_HOST ||
+         code == CURLE_COULDNT_CONNECT || code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR;
+}
 void check(CURLcode code, std::stop_token stop) {
   if (stop.stop_requested())
     throw std::runtime_error("Transfer paused. Resume when ready.");
   if (code == CURLE_OPERATION_TIMEDOUT)
-    throw std::runtime_error(
+    throw NetworkInterrupted(
         "Connection timed out. Check your connection and retry.");
   // A connection that works but cannot be verified is not the user's network.
   if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE)
     throw std::runtime_error(std::format(
         "The secure connection could not be verified ({}). This system's certificate store may be out of date.",
         curl_easy_strerror(code)));
-  if (code != CURLE_OK)
-    throw std::runtime_error(std::format(
-        "Network transfer failed ({}). Check your connection and retry.", curl_easy_strerror(code)));
+  if (code == CURLE_OK)
+    return;
+  const auto message = std::format(
+      "Network transfer failed ({}). Check your connection and retry.", curl_easy_strerror(code));
+  if (connection_lost(code))
+    throw NetworkInterrupted(message);
+  throw std::runtime_error(message);
 }
 #endif
 std::string redirect(std::string_view from, const Response &r,
@@ -909,7 +920,17 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     curl_easy_getinfo(h.get(), CURLINFO_RESPONSE_CODE, &r.status);
     if (!sink.error.empty())
       throw std::runtime_error(sink.error);
-    check(code, stop);
+    try {
+      check(code, stop);
+    } catch (const NetworkInterrupted &e) {
+      // A server that takes the request for the rest of an APK but sends none of it may have lost that
+      // rest, however the connection then ends. The download manager confirms it and rebuilds the APK.
+      curl_off_t asked = 0;
+      curl_easy_getinfo(h.get(), CURLINFO_PRETRANSFER_TIME_T, &asked);
+      if (asked && offset && !sink.opened && (!r.status || r.status == 206) && dest.extension() == ".apk")
+        throw std::runtime_error(e.what());
+      throw;
+    }
 #endif
     if (redirected(r.status)) {
       url = redirect(url, r, allowed);
