@@ -13,6 +13,8 @@ GuestAddr reserve(GuestAddr address, std::uint64_t size, bool exact);
 void release(GuestAddr address, std::uint64_t size);
 bool commit(GuestAddr address, std::uint64_t size, std::uint32_t prot);
 bool decommit(GuestAddr address, std::uint64_t size);
+// Drops the pages of a committed private anonymous range; the next access reads zeros and keeps `prot`.
+bool discard(GuestAddr address, std::uint64_t size, std::uint32_t prot);
 bool protect(GuestAddr address, std::uint64_t size, std::uint32_t prot);
 // Overcommit: the range's pages take `prot` but are committed on first touch,
 // as Linux backs an anonymous mapping, for a mapping the host's commit limit

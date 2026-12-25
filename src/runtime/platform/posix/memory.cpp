@@ -354,6 +354,9 @@ void forget_lazy(GuestAddr, std::uint64_t) {}
 bool decommit(GuestAddr address, std::uint64_t size) {
   return mprotect(g2h(address), size, PROT_NONE) == 0 && madvise(g2h(address), size, MADV_DONTNEED) == 0;
 }
+bool discard(GuestAddr address, std::uint64_t size, std::uint32_t) {
+  return madvise(g2h(address), size, MADV_DONTNEED) == 0;
+}
 bool protect(GuestAddr address, std::uint64_t size, std::uint32_t prot) { return mprotect(g2h(address), size, protection(prot)) == 0; }
 int map_shared_file(int fd, std::uint64_t offset, std::uint64_t size, std::uint32_t prot, FileMapping& out, GuestAddr at) {
   auto* view = mmap(at ? g2h(at) : nullptr, size, protection(prot), MAP_SHARED | (at ? MAP_FIXED : 0), fd,

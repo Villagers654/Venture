@@ -522,7 +522,7 @@ std::int64_t AddressSpace::advise(GuestAddr p, std::uint64_t size, int advice) {
     auto& r = it->second;
     if (r.prot & kProtExec) cpu_backend().invalidate(r.start, r.size, InvalidationCause::advise);
     if (heap_region(r)) continue;  // mimalloc owns these pages' commit
-    if (!platform::decommit(r.start, r.size) || (r.prot && !platform::commit(r.start, r.size, r.prot))) return -err::kENOMEM;
+    if (!platform::discard(r.start, r.size, r.prot)) return -err::kENOMEM;
   }
   return 0;
 }
