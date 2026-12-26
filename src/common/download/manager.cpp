@@ -806,6 +806,7 @@ void Manager::run(std::stop_token shutdown) {
         }
         auto transfer =
             services_.transfer ? services_.transfer : http::download;
+        const auto pause_for = services_.pause ? services_.pause : download::pause_for;
         const auto progress = [&](uint64_t done, uint64_t) {
                    auto now = std::chrono::steady_clock::now();
                    if (first) {
@@ -827,11 +828,15 @@ void Manager::run(std::stop_token shutdown) {
                    }
                  };
         const auto target = dir / paths::from_utf8(f.name);
-        try {
+        unsigned waits = 0; // for the network, in all tries of this file together
+        const auto fetch = [&] {
           with_network_retry(stop, [&] {
             first = true;
             transfer(store.download_url(f), target, f.size, stop, progress);
-          }, pause_for);
+          }, pause_for, waits);
+        };
+        try {
+          fetch();
         } catch (const http::NetworkInterrupted &) {
           throw; // A network outage says nothing about the integrity of the APK.
         } catch (const std::exception &failure) {
@@ -854,7 +859,7 @@ void Manager::run(std::stop_token shutdown) {
             pause_for(wait, stop);
             if (stop.stop_requested()) throw;
             try {
-              transfer(store.download_url(f), target, f.size, stop, progress);
+              fetch();
               done = true;
               break;
             } catch (const http::NetworkInterrupted &) {
