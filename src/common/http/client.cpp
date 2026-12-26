@@ -1,6 +1,7 @@
 #include "common/http/client.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <curl/curl.h>
 #include <format>
@@ -238,14 +239,7 @@ android::Request android_request(std::string_view url, const Fields &extra_heade
   return request;
 }
 #else
-// The connection could not be made or broke off, and may be back in a moment. Anything else is not the
-// user's network: a server that ends its answer too early but in good order (CURLE_PARTIAL_FILE,
-// CURLE_GOT_NOTHING), a failed TLS handshake, a refused write.
-bool connection_lost(CURLcode code) {
-  return code == CURLE_COULDNT_RESOLVE_PROXY || code == CURLE_COULDNT_RESOLVE_HOST ||
-         code == CURLE_COULDNT_CONNECT || code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR;
-}
-void check(CURLcode code, std::stop_token stop) {
+void check(CURL *h, CURLcode code, std::stop_token stop) {
   if (stop.stop_requested())
     throw std::runtime_error("Transfer paused. Resume when ready.");
   if (code == CURLE_OPERATION_TIMEDOUT)
@@ -260,7 +254,9 @@ void check(CURLcode code, std::stop_token stop) {
     return;
   const auto message = std::format(
       "Network transfer failed ({}). Check your connection and retry.", curl_easy_strerror(code));
-  if (connection_lost(code))
+  long os_error = 0;
+  curl_easy_getinfo(h, CURLINFO_OS_ERRNO, &os_error);
+  if (connection_lost(code, os_error))
     throw NetworkInterrupted(message);
   throw std::runtime_error(message);
 }
@@ -405,7 +401,7 @@ Response memory(std::string_view url, std::string *body, size_t limit,
   }
 #endif
   curl_easy_getinfo(h.get(), CURLINFO_RESPONSE_CODE, &r.status);
-  check(code, stop);
+  check(h.get(), code, stop);
   return r;
 }
 #endif
@@ -752,9 +748,26 @@ RangeDecision check_range(long status, uint64_t offset, uint64_t expected,
     throw std::runtime_error("Inconsistent resume range. Retry the transfer.");
   return {offset, expected ? expected : total};
 }
+bool connection_lost(int code, long os_error) {
+#ifdef _WIN32
+  const bool broke_off = os_error == WSAECONNRESET || os_error == WSAECONNABORTED;
+#else
+  const bool broke_off = os_error == ECONNRESET || os_error == ECONNABORTED;
+#endif
+  return code == CURLE_COULDNT_RESOLVE_PROXY || code == CURLE_COULDNT_RESOLVE_HOST ||
+         code == CURLE_COULDNT_CONNECT || code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR ||
+         (code == CURLE_SSL_CONNECT_ERROR && broke_off);
+}
+bool rest_withheld(int code, long status, bool connected) {
+  return status == 206 || (code == CURLE_OPERATION_TIMEDOUT && !status && connected);
+}
 namespace {
 void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::stop_token stop,
                 const Progress &progress, bool (*allowed)(std::string_view), const char *outside);
+bool loopback(std::string_view url) {
+  const auto u = parse_url(url);
+  return u.scheme == "http" && u.host == "127.0.0.1";
+}
 }
 void download(std::string url, const fs::path &dest, uint64_t expected,
               std::stop_token stop, const Progress &progress) {
@@ -769,6 +782,11 @@ void download_release(std::string url, const fs::path &dest, uint64_t expected,
 void download_mod(std::string url, const fs::path &dest, std::stop_token stop) {
   fetch_file(std::move(url), dest, 0, stop, [](uint64_t, uint64_t) {}, allowed_mod_download,
              "The mod's download address is not a secure (https) link.");
+}
+void download_loopback(uint16_t port, std::string_view path, const fs::path &dest, uint64_t expected,
+                       std::stop_token stop, const Progress &progress) {
+  fetch_file("http://127.0.0.1:" + std::to_string(port) + std::string(path), dest, expected, stop, progress,
+             loopback, "Invalid loopback test URL.");
 }
 std::string get_release_text(std::string url, std::stop_token stop) {
   for (int i = 0; i < 8; ++i) {
@@ -908,6 +926,10 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     }
 #else
     auto h = handle(url, &stop);
+    if (allowed == loopback) {
+      curl_easy_setopt(h.get(), CURLOPT_PROTOCOLS_STR, "http");
+      curl_easy_setopt(h.get(), CURLOPT_NOPROXY, "*");
+    }
     if (offset)
       curl_easy_setopt(h.get(), CURLOPT_RANGE,
                        (std::to_string(offset) + '-').c_str());
@@ -921,13 +943,14 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     if (!sink.error.empty())
       throw std::runtime_error(sink.error);
     try {
-      check(code, stop);
+      check(h.get(), code, stop);
     } catch (const NetworkInterrupted &e) {
-      // A server that takes the request for the rest of an APK but sends none of it may have lost that
-      // rest, however the connection then ends. The download manager confirms it and rebuilds the APK.
-      curl_off_t asked = 0;
-      curl_easy_getinfo(h.get(), CURLINFO_PRETRANSFER_TIME_T, &asked);
-      if (asked && offset && !sink.opened && (!r.status || r.status == 206) && dest.extension() == ".apk")
+      // A server that sends none of the rest of an APK may have lost that rest. The download manager
+      // confirms it and rebuilds the APK. The time tells that the connection was up, TLS included, not
+      // that the request got through.
+      curl_off_t connected = 0;
+      curl_easy_getinfo(h.get(), CURLINFO_PRETRANSFER_TIME_T, &connected);
+      if (offset && !sink.opened && rest_withheld(code, r.status, connected) && dest.extension() == ".apk")
         throw std::runtime_error(e.what());
       throw;
     }

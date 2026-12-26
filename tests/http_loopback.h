@@ -74,6 +74,11 @@ public:
     std::lock_guard lock(mutex_);
     responses_.push_back({200, std::move(body), missing, reset});
   }
+  // Sends `bytes` as they are, headers included; with `reset`, then resets the connection.
+  void push_raw(std::string bytes, bool reset = false) {
+    std::lock_guard lock(mutex_);
+    responses_.push_back({0, std::move(bytes), 0, reset});
+  }
   std::vector<std::string> requests() {
     std::lock_guard lock(mutex_);
     return requests_;
@@ -132,7 +137,7 @@ private:
           responses_.pop_front();
         }
       }
-      auto bytes =
+      auto bytes = !response.status ? response.body :
           "HTTP/1.1 " + std::to_string(response.status) +
           " Test\r\nContent-Type: application/json\r\nContent-Length: " +
           std::to_string(response.body.size() + response.missing) +
@@ -146,6 +151,9 @@ private:
         sent += n;
       }
       if (response.reset) {
+        // A reset overtakes what the client has not read yet.
+        if (sent)
+          std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const linger at_once{1, 0};
         setsockopt(client, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char *>(&at_once), sizeof(at_once));
       }

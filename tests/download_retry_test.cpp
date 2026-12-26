@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "common/download/network_retry.h"
 #include "http_loopback.h"
+#include <cerrno>
+#include <curl/curl.h>
 #include <doctest/doctest.h>
 #include <string>
 
@@ -74,4 +76,56 @@ TEST_CASE("a lost connection is told apart from a server that ends its answer ea
   }
   // Nothing listens on the port anymore.
   CHECK(failure() == "network");
+}
+
+TEST_CASE("a resume that breaks before any answer is the network's, also for an APK") {
+  namespace fs = venture::fs;
+  venture::test::Server server;
+  const auto root = fs::temp_directory_path() /
+                    ("venture-resume-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(root);
+  const auto resume = [&](const std::string &name) -> std::string {
+    venture::paths::atomic_write(root / (name + ".part"), "ba");
+    try {
+      venture::http::download_loopback(server.port, "/file", root / name, 4, {}, [](uint64_t, uint64_t) {});
+    } catch (const NetworkInterrupted &) {
+      return "network";
+    } catch (const std::runtime_error &) {
+      return "other";
+    }
+    return venture::paths::read(root / name);
+  };
+  const std::string rest = "HTTP/1.1 206 Test\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\n"
+                           "Content-Range: bytes 2-3/4\r\nConnection: close\r\n\r\n";
+  for (const std::string name : {"game.apk", "main.obb"}) {
+    INFO(name);
+    server.push_raw({}, true);
+    REQUIRE(resume(name) == "network");
+    CHECK(server.requests().back().find("Range: bytes=2-") != std::string::npos);
+    // The server answers and sends nothing: Meta may have lost the rest of an APK.
+    server.push_raw(rest, true);
+    CHECK(resume(name) == (name == "game.apk" ? "other" : "network"));
+    server.push_raw(rest + "se");
+    CHECK(resume(name) == "base");
+    fs::remove(root / name);
+  }
+  fs::remove_all(root);
+  // The connection was up each time, also when curl could not send the request.
+  for (int code : {CURLE_SEND_ERROR, CURLE_RECV_ERROR}) {
+    CHECK(venture::http::connection_lost(code, 0));
+    CHECK_FALSE(venture::http::rest_withheld(code, 0, true));
+  }
+  // A TLS handshake that was reset, one that failed, and one that failed after another address of the host
+  // could not be reached.
+#ifdef _WIN32
+  const long reset = WSAECONNRESET, unreachable = WSAENETUNREACH;
+#else
+  const long reset = ECONNRESET, unreachable = ENETUNREACH;
+#endif
+  CHECK(venture::http::connection_lost(CURLE_SSL_CONNECT_ERROR, reset));
+  CHECK_FALSE(venture::http::connection_lost(CURLE_SSL_CONNECT_ERROR, 0));
+  CHECK_FALSE(venture::http::connection_lost(CURLE_SSL_CONNECT_ERROR, unreachable));
+  // Silence counts only once the connection is up.
+  CHECK(venture::http::rest_withheld(CURLE_OPERATION_TIMEDOUT, 0, true));
+  CHECK_FALSE(venture::http::rest_withheld(CURLE_OPERATION_TIMEDOUT, 0, false));
 }

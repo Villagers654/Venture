@@ -765,6 +765,32 @@ struct ResumedApk {
 };
 } // namespace
 
+TEST_CASE("a connection reset before any answer does not start the salvage of an APK") {
+  test::Server server;
+  ResumedApk apk;
+  const auto transfer = [&](const fs::path &to, uint64_t size, std::stop_token stop, const http::Progress &progress) {
+    http::download_loopback(server.port, "/apk", to, size, stop, progress);
+  };
+  SUBCASE("the connection comes back") {
+    for (int i = 0; i < 3; ++i) server.push_raw({}, true);
+    server.push_raw("HTTP/1.1 206 Test\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\n"
+                    "Content-Range: bytes 2-3/4\r\nConnection: close\r\n\r\nse");
+    apk.run(transfer);
+    CHECK(apk.job.state == download::State::complete);
+    CHECK(paths::read(apk.dir / "com.example.dlc.apk") == "base");
+    CHECK(apk.pauses.size() == 3);
+  }
+  SUBCASE("it does not come back") {
+    for (int i = 0; i < 20; ++i) server.push_raw({}, true);
+    apk.run(transfer);
+    CHECK(apk.job.state == download::State::failed);
+    CHECK(apk.job.error.starts_with("Network transfer failed"));
+    CHECK(apk.pauses.size() == 12);
+    CHECK(paths::read(apk.dir / "com.example.dlc.apk.part") == "ba");
+  }
+  CHECK(apk.build_lists == 0);
+}
+
 TEST_CASE("the tries that confirm a truncated APK share the first one's waits for the network") {
   ResumedApk apk;
   int transfers = 0;
