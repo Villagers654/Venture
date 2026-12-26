@@ -50,6 +50,12 @@ file(GLOB_RECURSE venture_app_res CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/
 set(venture_sdl_java ${SDL3_SOURCE_DIR}/android-project/app/src/main/java)
 file(GLOB_RECURSE venture_sdl_java_files CONFIGURE_DEPENDS ${venture_sdl_java}/*.java)
 
+# This configuration never produces a package with the release application ID.
+if(VENTURE_ANDROID_HOST_CHECK)
+  add_subdirectory(host_check)
+  return()
+endif()
+
 # The 32-bit game libraries (armeabi-v7a): ARM32-only games run natively on
 # CPUs that still execute AArch32 (docs/design/native-headsets.md, 5.5), with
 # these in place of Meta's 32-bit ones, as on a Quest that ran them. The same

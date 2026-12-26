@@ -36,6 +36,10 @@ option(VENTURE_BUILD_ANGLE_SMOKE "Build the native ANGLE Vulkan callback/render 
 # Android only: just the libraries installed games get (src/android_game), for
 # the APK's 32-bit (armeabi-v7a) sub-build.
 option(VENTURE_ANDROID_GAME_LIBRARIES "Build only the Android game libraries" OFF)
+option(VENTURE_ANDROID_HOST_CHECK "Build the offline, side-by-side Android host diagnostic" OFF)
+if(VENTURE_ANDROID_HOST_CHECK AND (NOT ANDROID OR NOT VENTURE_BUILD_LAUNCHER OR VENTURE_ANDROID_GAME_LIBRARIES))
+  message(FATAL_ERROR "The host diagnostic requires the Android launcher preset and its own build directory.")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

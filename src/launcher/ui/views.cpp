@@ -20,6 +20,9 @@
 #include "common/search.h"
 #include "common/paths.h"
 #include <SDL3/SDL.h>
+#ifdef VENTURE_ANDROID_HOST_CHECK
+#include "common/platform/android/jni.h"
+#endif
 
 #include <algorithm>
 #include <functional>
@@ -41,6 +44,22 @@ namespace venture::launcher {
 using namespace ui;
 using namespace i18n::markers;
 namespace {
+
+#ifdef VENTURE_ANDROID_HOST_CHECK
+constexpr bool host_check = true;
+
+void orbit_action(const char* name) {
+  auto* env = android::env();
+  android::LocalFrame frame(env);
+  auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  if (!activity) throw std::runtime_error("The diagnostic activity is unavailable.");
+  auto method = env->GetMethodID(env->GetObjectClass(activity), name, "()V");
+  if (method) env->CallVoidMethod(activity, method);
+  if (auto error = android::take_exception(env); !error.empty()) throw std::runtime_error(error);
+}
+#else
+constexpr bool host_check = false;
+#endif
 
 std::string bytes(uint64_t n) {
   // i18n: File sizes; {0} is the number.
@@ -302,7 +321,7 @@ constexpr const char* kDiscord = "https://discord.gg/Ey9hHszvwa";
 // Donations, also linked from the README and the website.
 constexpr const char* kDonate = "https://ko-fi.com/Villagers654";
 // Ko-fi's coral, for the heart under the pointer.
-constexpr ImU32 kDonateHeart = IM_COL32(255, 94, 91, 255);
+[[maybe_unused]] constexpr ImU32 kDonateHeart = IM_COL32(255, 94, 91, 255);
 
 // A modal dialog in the house style; returns true while open. Every dialog is
 // an optional icon, a title, a short message, optional rows or a progress bar
@@ -986,6 +1005,7 @@ void App::draw_sidebar(const std::vector<download::Job>& jobs) {
                      {tr("Settings"), icons::settings, 2}};
   const float icon_offset = s(21);  // fixed center x so icons stay dead-still while collapsing
   for (const auto& item : nav) {
+    if (host_check && item.page != 0) continue;
     if (item.page == 5 && !shows(Feature::controls)) continue;
     ImGui::PushID(item.page);
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1053,6 +1073,13 @@ void App::draw_sidebar(const std::vector<download::Job>& jobs) {
     ImGui::PopID();
   }
 
+#ifdef VENTURE_ANDROID_HOST_CHECK
+  if (!collapsed) {
+    ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), win_h - s(66)));
+    text(fonts().semibold, kBody, color::text, "Host Check");
+    text(fonts().regular, kSmall, color::text2, "Offline diagnostic");
+  }
+#else
   // Keep Donate and the account pinned when an update appears.
   const float block_h = s(56), row_h = s(40);
   const float rows_h = update_ ? 2 * row_h : row_h;
@@ -1159,6 +1186,7 @@ void App::draw_sidebar(const std::vector<download::Job>& jobs) {
       }
     }
   }
+#endif
   // Crisp vertical hairline dividing the sidebar from the content canvas.
   vline(dl, win_pos.x + sidebar_width_ - std::max(1.f, std::round(s(1))), win_pos.y, win_pos.y + win_h, color::stroke);
   ImGui::PopStyleVar();
@@ -1237,7 +1265,7 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
   const float pad_x = ImGui::GetStyle().WindowPadding.x;
   const float stable_content_w = std::max(s(200), ImGui::GetWindowWidth() - pad_x * 2);
   const float stable_grid_w = std::max(s(200), stable_content_w - ImGui::GetStyle().ScrollbarSize);
-  if (!all.empty() || !search_.empty() || hidden_count) {
+  if (!host_check && (!all.empty() || !search_.empty() || hidden_count)) {
     // At the end of the filter chips' row, aligned dead-flush with the rightmost
     // card edge (using explicit current-frame width to prevent resize lag).
     // i18n: Library sort orders, after "Sort by: ".
@@ -1294,7 +1322,10 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
     if (tile && tile->newer && !tile->pinned && (!tile->hidden || settings_.show_hidden)) --updates_count;
   }
   if (!updates_count) updates_only_ = false;
-  if (!all.empty() || hidden_count) {
+  if (host_check) {
+    text(fonts().regular, kBody, color::text2, "Select Orbit Check to test a hosted launch. No sign-in is needed.");
+    gap(12);
+  } else if (!all.empty() || hidden_count) {
     // i18n: Library filter chips; {0} is how many games each shows.
     std::string all_label = trf("All  {0}", grid.listed) + "##all";
     std::string installed_label = trf("Installed  {0}", grid.installed) + "##installed";
@@ -1402,6 +1433,9 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
     else if (hidden_count)
       // i18n: Library empty state when the player hid every game; "Show hidden" is the filter chip.
       empty_state(icons::hide, tr("All your games are hidden"), tr("Select Show hidden to see them."));
+    else if (host_check)
+      empty_state(icons::library, scanning_ ? "Preparing Orbit Check" : "Orbit Check could not load",
+                  scanning_ ? "" : "Reopen Venture Host Check to restore the included sample.");
     else if (!session_)
       empty_state(icons::library, tr("No games yet"), tr("Sign in, or import a game."));
     else
@@ -1412,7 +1446,7 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
       ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - bw) * 0.5f + ImGui::GetCursorPosX());
       if (button(tr("Refresh library"), 0, Tone::primary, {bw, s(44)})) refresh();
     }
-    if (!session_ && !refreshing_ && search_.empty()) {
+    if (!host_check && !session_ && !refreshing_ && search_.empty()) {
       gap(22);
       float bw = s(200);
       ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - bw) * 0.5f + ImGui::GetCursorPosX());
@@ -1501,9 +1535,9 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
       smoke_hovered_ = g.id;
     hovered |= smoke_hovered_ == g.id;
     static bool smoke_card_menu = options_.smoke_view.starts_with("library-menu");
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) ||
+    if (!host_check && (ImGui::IsItemClicked(ImGuiMouseButton_Right) ||
         (smoke_card_menu && (is_hidden || options_.smoke_view != "library-menu-hidden") &&
-         std::exchange(smoke_card_menu, false))) {
+         std::exchange(smoke_card_menu, false)))) {
       ImGui::OpenPopup("card-menu");
       // At the pointer; a smoke run's has no position, so the card's middle.
       card_menu_at_ = ImGui::IsMousePosValid() && ImGui::IsItemClicked(ImGuiMouseButton_Right)
@@ -1546,7 +1580,7 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
     }
     // Top-left, across from the cloud badge: a hidden entry's mark, and on hover
     // the button that hides the entry, or on a hidden one brings it back.
-    if (is_hidden || t > 0.01f) {
+    if (!host_check && (is_hidden || t > 0.01f)) {
       ImVec2 c{a0.x + s(22), a0.y + s(22)};
       float cr = s(14);
       ImVec2 m = ImGui::GetIO().MousePos;
@@ -1850,10 +1884,14 @@ void App::draw_game_page(const std::vector<download::Job>& jobs) {
   const float full = stable_full, avail = std::min(full, s(1360));
   const float pad = std::floor((full - avail) * 0.5f);
   if (pad > 0) ImGui::Indent(pad);
-  bool stacked = avail < s(900);
+  bool stacked = avail < s(host_check ? 650 : 900);
   float card_w = stacked ? avail : std::clamp(avail * 0.38f, s(340), s(440));
   float media_w = stacked ? avail : avail - card_w - s(24);
   float media_h = std::round(media_w * 9 / 16);
+  if (host_check && stacked) {
+    media_h = std::min(media_h, s(132));
+    media_w = std::round(media_h * 16 / 9);
+  }
   ImVec2 mp = ImGui::GetCursorScreenPos();
   soft_shadow(dl, mp, {mp.x + media_w, mp.y + media_h}, s(14), s(26), 0.72f);
   ImGui::SetCursorScreenPos(mp);
@@ -1872,6 +1910,19 @@ void App::draw_game_page(const std::vector<download::Job>& jobs) {
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
     text(fonts().semibold, kTitle + 2, color::text, g.name);
     ImGui::PopTextWrapPos();
+#ifdef VENTURE_ANDROID_HOST_CHECK
+    gap(8);
+    text(fonts().regular, kBody, color::text2,
+         "Look for a ringed planet in both eyes. The test returns here automatically.");
+    gap(16);
+    if (button(tr("Play"), icons::play, Tone::primary, {inner, s(46)}))
+      action([&] { request_play(g); });
+    if (button("Last result", 0, Tone::secondary, {inner, s(40)}))
+      action([] { orbit_action("showResults"); });
+    end_card();
+    if (pad > 0) ImGui::Unindent(pad);
+    return;
+#endif
     if (!g.publisher.empty()) text(fonts().regular, kBody, color::text2, g.publisher, false);
     gap(10);
     // State badges and the installed build.
@@ -5417,11 +5468,15 @@ void App::draw_uninstall() {
 }
 
 void App::request_play(const meta::Game& g) {
+#ifdef VENTURE_ANDROID_HOST_CHECK
+  if (g.id == "org.venture_emu.orbit") orbit_action("playOrbit");
+#else
   if (const auto size = android_2d_download(g.id)) {
     android_2d_ask_ = Android2dAsk{g.id, play_key(g.id), g.name, *size};
     return;
   }
   play(g);
+#endif
 }
 
 void App::draw_android_2d() {

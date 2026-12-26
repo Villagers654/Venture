@@ -106,6 +106,7 @@ def main() -> None:
     parser.add_argument("--android-jar", required=True, type=Path)
     parser.add_argument("--java-home", required=True, type=Path)
     parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--resource-package", help="Java package for R when the diagnostic uses a distinct app ID")
     parser.add_argument("--res", required=True, type=Path)
     parser.add_argument("--icon-svg", type=Path, help="flat SVG drawn as drawable/ic_launcher")
     parser.add_argument("--java", action="append", default=[], type=Path)
@@ -212,6 +213,7 @@ def main() -> None:
     run([exe(tools, "aapt2"), "link", "-o", linked, "-I", args.android_jar, "--manifest", args.manifest,
          "--java", work / "gen", "--min-sdk-version", args.min_sdk, "--target-sdk-version", args.target_sdk,
          "--version-code", str(version_code(args.version)), "--version-name", args.version,
+         *(["--custom-package", args.resource_package] if args.resource_package else []),
          "-A", work / "assets", "--auto-add-overlay", flat])
 
     # The app's classes and R.
