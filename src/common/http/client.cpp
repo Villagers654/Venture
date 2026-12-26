@@ -657,6 +657,8 @@ std::string refusal(long status, bool meta) {
   if (status == 404)
     return "Meta won't send this game to this account (HTTP 404), as with apps that came with the headset. "
            "Get it from the Meta Horizon Store on this account, or download it with an account that owns it.";
+  if (status == 429)
+    return "The file server is limiting requests (HTTP 429). Wait a while, then resume.";
   return "File server refused the transfer (HTTP " + std::to_string(status) +
          "). Sign in again, then resume.";
 }
@@ -744,6 +746,10 @@ RangeDecision check_range(long status, uint64_t offset, uint64_t expected,
 namespace {
 void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::stop_token stop,
                 const Progress &progress, bool (*allowed)(std::string_view), const char *outside);
+bool loopback(std::string_view url) {
+  const auto u = parse_url(url);
+  return u.scheme == "http" && u.host == "127.0.0.1";
+}
 }
 void download(std::string url, const fs::path &dest, uint64_t expected,
               std::stop_token stop, const Progress &progress) {
@@ -758,6 +764,11 @@ void download_release(std::string url, const fs::path &dest, uint64_t expected,
 void download_mod(std::string url, const fs::path &dest, std::stop_token stop) {
   fetch_file(std::move(url), dest, 0, stop, [](uint64_t, uint64_t) {}, allowed_mod_download,
              "The mod's download address is not a secure (https) link.");
+}
+void download_loopback(uint16_t port, std::string_view path, const fs::path &dest, uint64_t expected,
+                       std::stop_token stop, const Progress &progress) {
+  fetch_file("http://127.0.0.1:" + std::to_string(port) + std::string(path), dest, expected, stop, progress,
+             loopback, "Invalid loopback test URL.");
 }
 std::string get_release_text(std::string url, std::stop_token stop) {
   for (int i = 0; i < 8; ++i) {
@@ -775,6 +786,11 @@ std::string get_release_text(std::string url, std::stop_token stop) {
   throw std::runtime_error("Too many redirects. Try again later.");
 }
 namespace {
+[[noreturn]] void refuse(long status, bool meta) {
+  if (status == 401 || status == 429)
+    throw Refused(refusal(status, meta));
+  throw std::runtime_error(refusal(status, meta));
+}
 void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::stop_token stop,
                 const Progress &progress, bool (*allowed)(std::string_view), const char *outside) {
   fs::create_directories(dest.parent_path());
@@ -815,6 +831,7 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
       std::string error;
       const Progress *progress;
       bool meta;
+      bool refused = false;
     } sink{&r, part, {}, offset, expected, 0, 0, false, {}, &progress, allowed == allowed_delivery};
     auto write = +[](char *b, size_t s, size_t c, void *p) -> size_t {
           auto &out = *static_cast<Sink *>(p);
@@ -825,12 +842,12 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
             if (!out.opened) {
               auto &hdr = out.response->headers;
               if (out.response->status != 200 && out.response->status != 206)
-                throw std::runtime_error(refusal(out.response->status, out.meta));
+                refuse(out.response->status, out.meta);
               auto type = lower(hdr["content-type"]);
               if (type.find("text/html") != type.npos ||
                   type.find("application/json") != type.npos)
-                throw std::runtime_error("File server returned an error page. "
-                                         "Sign in again, then resume.");
+                throw Refused("File server returned an error page. "
+                              "Sign in again, then resume.");
               auto d = check_range(out.response->status, out.offset,
                                    out.expected, hdr["content-range"],
                                    number(Json(hdr["content-length"])));
@@ -853,6 +870,7 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
             return n;
           } catch (const std::exception &e) {
             out.error = e.what();
+            out.refused = dynamic_cast<const Refused *>(&e);
             return 0;
           }
         };
@@ -870,6 +888,8 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     sink.out.close();
     if (result.status)
       r.status = result.status;
+    if (sink.refused)
+      throw Refused(sink.error);
     if (!sink.error.empty())
       throw std::runtime_error(sink.error);
     // Android may report a broken download as an unexpected end of stream.
@@ -897,6 +917,10 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     }
 #else
     auto h = handle(url, &stop);
+    if (allowed == loopback) {
+      curl_easy_setopt(h.get(), CURLOPT_PROTOCOLS_STR, "http");
+      curl_easy_setopt(h.get(), CURLOPT_NOPROXY, "*");
+    }
     if (offset)
       curl_easy_setopt(h.get(), CURLOPT_RANGE,
                        (std::to_string(offset) + '-').c_str());
@@ -907,6 +931,8 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     auto code = curl_easy_perform(h.get());
     sink.out.close();
     curl_easy_getinfo(h.get(), CURLINFO_RESPONSE_CODE, &r.status);
+    if (sink.refused)
+      throw Refused(sink.error);
     if (!sink.error.empty())
       throw std::runtime_error(sink.error);
     check(code, stop);
@@ -917,7 +943,7 @@ void fetch_file(std::string url, const fs::path &dest, uint64_t expected, std::s
     }
     // A refusal with an empty body never reaches the write callback's check.
     if (r.status != 200 && r.status != 206)
-      throw std::runtime_error(refusal(r.status, sink.meta));
+      refuse(r.status, sink.meta);
     if (!sink.opened || !sink.done || (sink.total && sink.done != sink.total) ||
         sink.out.fail())
       throw std::runtime_error(

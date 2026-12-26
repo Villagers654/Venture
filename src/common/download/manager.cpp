@@ -806,6 +806,7 @@ void Manager::run(std::stop_token shutdown) {
         }
         auto transfer =
             services_.transfer ? services_.transfer : http::download;
+        const auto pause_for = services_.pause ? services_.pause : download::pause_for;
         const auto progress = [&](uint64_t done, uint64_t) {
                    auto now = std::chrono::steady_clock::now();
                    if (first) {
@@ -849,25 +850,40 @@ void Manager::run(std::stop_token shutdown) {
           const auto original = f.size;
           if (stop.stop_requested() || f.kind != "apk" || !stopped_at || stopped_at >= f.size)
             throw;
+          const auto range = services_.range ? services_.range : http::delivery_range;
+          // A refusal or a lost connection on the way. One try alone doesn't confirm anything after that.
+          std::exception_ptr doubt;
           bool done = false;
-          for (auto wait : {std::chrono::milliseconds(3000), std::chrono::milliseconds(10000)}) {
-            pause_for(wait, stop);
+          for (const bool last : {false, true}) {
+            pause_for(std::chrono::seconds(last ? 10 : 3), stop);
             if (stop.stop_requested()) throw;
+            // The last try counts only while the server still sends what did arrive. If it doesn't, that is
+            // the error (too many requests, an expired session), and not a missing rest of the file.
+            if (last && !doubt)
+              try {
+                const auto again = std::min<uint64_t>(stopped_at, 64 * 1024);
+                range(store.download_url(f), stopped_at - again, again, stop);
+              } catch (const http::NetworkInterrupted &) {
+                doubt = std::current_exception();
+              }
             try {
               transfer(store.download_url(f), target, f.size, stop, progress);
               done = true;
               break;
             } catch (const http::NetworkInterrupted &) {
               throw;
+            } catch (const http::Refused &) {
+              if (stop.stop_requested() || last) throw;
+              doubt = std::current_exception();
             } catch (const std::exception &) {
               if (stop.stop_requested() || part_size() != stopped_at) throw;
             }
           }
+          if (doubt && !done) std::rethrow_exception(doubt);
           if (!done) {
             const auto mb = std::format("{:.1f}", double(stopped_at) / 1e6);
             log::warn("downloads", "Meta's file server stops {} of {} at byte {} of {} every time: {}", f.name,
                       e->job.app_id, stopped_at, f.size, failure.what());
-            const auto range = services_.range ? services_.range : http::delivery_range;
             const auto signer = other_build_signer(store, plan, dir, range, stop);
             if (signer.empty())
               throw std::runtime_error(std::format(
