@@ -46,6 +46,8 @@ public:
         open_source;
     // Bytes of a delivery file by a range request (http::delivery_range).
     std::function<std::string(std::string, uint64_t, uint64_t, std::stop_token)> range;
+    // Waits between two tries; the default sleeps until the time is over or the job stops.
+    std::function<void(std::chrono::milliseconds, std::stop_token)> pause;
   };
   // Hidden direct-launch supervisors service on-demand assets without reading
   // or rewriting the visible launcher's persistent install queue.

@@ -767,38 +767,74 @@ TEST_CASE("ownership comes from the app's own listing when Meta cannot list the 
 }
 
 // Some Gear VR era APKs end early on Meta's storage: every request past that point fails. A server
-// that refuses the part it sent before as well (HTTP 429) is a different matter.
+// that refuses the transfer itself (HTTP 401, 429) or can't be reached is a different matter.
 TEST_CASE("an APK resume the file server refuses is not taken for one whose end Meta lost") {
-  for (const bool limited : {true, false}) {
+  const std::string cut = "File is incomplete.", offline = "Network transfer failed.", lost = "missing on Meta's side",
+                    page = "File server returned an error page. Sign in again, then resume.";
+  // The connection breaks first. Then the answers to the two resumes, and to the request between them for
+  // the part that did arrive: 206 sends what was asked for, 200 is a page, 0 means no connection.
+  struct Case {
+    int second, again, last;
+    std::string error;
+    int asked_again;
+  };
+  test::Server server;
+  for (const auto &[second, again, last, error, asked_again] : std::vector<Case>{
+           {500, 206, 500, lost, 1},
+           {416, 206, 416, lost, 1},
+           {403, 206, 403, lost, 1},
+           {500, 429, 500, http::refusal(429), 1},
+           {500, 401, 500, http::refusal(401), 1},
+           {403, 403, 403, http::refusal(403), 1},
+           {500, 0, 500, offline, 1},
+           {500, 0, 206, "", 1},
+           {500, 206, 429, http::refusal(429), 1},
+           {500, 206, 401, http::refusal(401), 1},
+           {500, 206, 200, page, 1},
+           {429, 206, 500, http::refusal(429), 0},
+           {429, 206, 206, "", 0},
+       }) {
+    INFO(second, " ", again, " ", last);
     Directory directory;
     const auto dir = paths::game_dir(directory.root, "com.example.dlc", "12");
     paths::atomic_write(dir / "com.example.dlc.apk.part", "ba");
-    std::atomic<int> build_lists{0}, transfers{0};
-    auto counted = [&, full = queries()](std::string_view url, const http::Fields &fields) {
+    std::atomic<int> build_lists{0}, transfers{0}, ranges{0};
+    download::Manager::Services services;
+    services.query = [&, full = queries()](std::string_view url, const http::Fields &fields) {
       for (auto &[key, value] : fields)
         if (key == "doc_id" && value == "2885322071572384") ++build_lists;
       return full(url, fields);
     };
-    download::Manager::Services services;
-    services.query = counted;
-    services.transfer = [&](std::string, const fs::path &, uint64_t, std::stop_token, const http::Progress &) {
-      // The connection breaks first; the answer to the resumes is what the user has to know.
-      throw std::runtime_error(transfers++ ? http::refusal(limited ? 429 : 500) : "Network transfer failed.");
+    services.transfer = [&](std::string, const fs::path &to, uint64_t size, std::stop_token stop,
+                            const http::Progress &progress) {
+      if (to.extension() == ".apk") {
+        if (!transfers++) throw std::runtime_error(cut);
+        const int status = transfers == 2 ? second : last;
+        if (status != 206) {
+          // A refusal comes with a body or without one.
+          server.push(transfers == 2 || status == 200 ? "{}" : "", status);
+          return http::download_loopback(server.port, "/apk", to, size, stop, progress);
+        }
+      }
+      paths::atomic_write(to, std::string(size, 'x'));
     };
     services.range = [&](std::string, uint64_t offset, uint64_t length, std::stop_token) {
-      if (limited) throw std::runtime_error(http::refusal(429));
-      return std::string("base").substr(offset, length);
+      ++ranges;
+      if (!again) throw http::NetworkInterrupted(offline);
+      if (again != 206) throw std::runtime_error(http::refusal(again));
+      return std::string("ba").substr(offset, length);
     };
+    services.pause = [](auto...) {};
     download::Manager manager(directory.root / "state", [] {}, services);
     manager.set_account("0123456789ab");
     manager.enqueue("123456", "Game", directory.root, "fixture");
     wait_job(manager);
-    REQUIRE(manager.snapshot()[0].state == download::State::failed);
-    const auto error = manager.snapshot()[0].error;
-    INFO(error);
-    CHECK((error == http::refusal(429)) == limited);
-    CHECK((error.find("missing on Meta's side") != std::string::npos) == !limited);
-    CHECK(build_lists == (limited ? 0 : 1));
-    CHECK(paths::read(dir / "com.example.dlc.apk.part") == "ba");
+    const auto job = manager.snapshot()[0];
+    INFO(job.error);
+    CHECK(job.state == (error.empty() ? download::State::complete : download::State::failed));
+    CHECK((error == lost ? job.error.find(lost) != std::string::npos : job.error == error));
+    CHECK(build_lists == (error == lost ? 1 : 0));
+    CHECK(ranges == asked_again);
+    CHECK((error.empty() || paths::read(dir / "com.example.dlc.apk.part") == "ba"));
   }
 }
