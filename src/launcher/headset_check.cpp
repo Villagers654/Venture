@@ -144,6 +144,15 @@ std::string describe_activity(const std::filesystem::path& obb) {
   if (!start) return {};
   const auto folder = obb / "venture";
   std::vector<std::string> events;
+  const auto launch = folder / "launch.log";
+  if (modified(launch) >= start) {
+    std::ifstream file(launch, std::ios::binary);
+    std::string prefix(4096, '\0');
+    file.read(prefix.data(), std::streamsize(prefix.size()));
+    prefix.resize(std::size_t(file.gcount()));
+    for (const char* marker : {"resources mounted", "activity created", "activity resumed", "activity destroyed"})
+      if (prefix.contains(marker)) events.emplace_back(marker);
+  }
   if (modified(folder / "platform.log") >= start) events.emplace_back("Platform log");
   if (modified(folder / "vrapi.log") >= start) events.emplace_back("VrApi log");
   const auto xr = folder / "questlayer.log";

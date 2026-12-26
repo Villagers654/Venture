@@ -139,6 +139,11 @@ std::uint32_t stored_alignment(const std::string& name) {
 }
 
 bool kept_from_game(const std::string& name, const ApkEdit& edit) {
+  if (edit.player) {
+    constexpr std::string_view prefix = "lib/arm64-v8a/";
+    if (!name.starts_with(prefix) || !name.ends_with(".so") ||
+        name.find_first_of("/\\", prefix.size()) != std::string::npos) return false;
+  }
   return !is_signature(name) && !edit.bytes.contains(name) && !edit.files.contains(name);
 }
 

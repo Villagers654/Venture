@@ -46,8 +46,8 @@ std::vector<std::uint8_t> named_alias(std::span<const std::uint8_t> stub, std::s
   return out;
 }
 
-ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs::path& venture_apk,
-                   const fs::path& work) {
+static ApkEdit assemble(const fs::path& game, const native_host::Plan& plan, const fs::path& venture_apk,
+                        const fs::path& work, const std::string& player, std::string_view sha256) {
   if (!plan.blockers.empty()) fail(plan.blockers.front());
   if ((!plan.replace.empty() || plan.quest_layer) && plan.abi != kArm64 && plan.abi != kArm32)
     fail("Venture's libraries for headsets are built for arm64-v8a and armeabi-v7a; this game installs " +
@@ -78,6 +78,9 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
                     quest_layer = a64 ? "assets/quest_layer/libventure_quest_layer.so" : ours + "libventure_quest_layer.so";
 
   ApkEdit edit;
+  edit.player = !player.empty();
+  if (edit.player && (!a64 || plan.execution != native_host::Execution::native))
+    fail("This game has no compatible ARM64 libraries.");
   if (plan.horizon_audio_fallback && a64) {
     const std::string audio(native_host::kHorizonAudio);
     if (!source.find(lib + audio)) edit.files[lib + audio] = file(ours + audio);
@@ -170,7 +173,7 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
   // runtime before calling vrapi_Initialize. Point only the complete C string
   // in this ABI's Unity player at the installed provider. Leave unrelated
   // Android component names, embedded text and all offsets alone.
-  if (plan.supplies_vrapi()) {
+  if (!edit.player && plan.supplies_vrapi()) {
     if (const auto* entry = source.find(lib + "libunity.so")) {
       constexpr std::string_view old = "com.oculus.systemactivities";
       constexpr auto provider = native_host::kVenturePackage;
@@ -193,7 +196,7 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
   std::vector<std::string> names;
   std::set<std::string> defined;
   for (const auto& entry : source.entries()) {
-    names.push_back(entry.name);
+    if (!edit.player) names.push_back(entry.name);
     if (dex::is_entry(entry.name))
       for (auto& c : dex::classes(source.read(entry, kDexLimit))) defined.insert(std::move(c));
   }
@@ -202,6 +205,7 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
     names.push_back(name);
     edit.bytes[name] = std::move(data);
   };
+  if (edit.player) add_dex(bytes("assets/player/classes.dex"));
   if (plan.platform_broker || plan.supplies_xr_loader()) add_dex(bytes(assets + "classes.dex"));
   if (plan.meta_java)
     for (const auto& entry : venture.entries()) {
@@ -214,7 +218,29 @@ ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs
 
   const auto* manifest = source.find("AndroidManifest.xml");
   if (!manifest) fail("The game's APK has no manifest.");
-  edit.bytes["AndroidManifest.xml"] = native_host::adapt_manifest(source.read(*manifest), plan);
+  if (edit.player) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    if (sha256.size() != 64 || sha256.find_first_not_of(hex) != sha256.npos)
+      fail("The game APK has no valid SHA-256.");
+    auto& pin = edit.bytes["assets/venture-play.sha256"];
+    for (std::size_t i = 0; i < sha256.size(); i += 2)
+      pin.push_back(std::uint8_t(hex.find(sha256[i]) * 16 + hex.find(sha256[i + 1])));
+    edit.bytes["AndroidManifest.xml"] = native_host::player_manifest(
+        bytes("assets/player/AndroidManifest.xml"), source.read(*manifest), plan, player, read_apk(game));
+  } else {
+    edit.bytes["AndroidManifest.xml"] = native_host::adapt_manifest(source.read(*manifest), plan);
+  }
   return edit;
+}
+
+ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs::path& venture_apk,
+                   const fs::path& work) {
+  return assemble(game, plan, venture_apk, work, {}, {});
+}
+
+ApkEdit prepare_player(const fs::path& game, const native_host::Plan& plan, const fs::path& venture_apk,
+                       const fs::path& work, const std::string& package, std::string_view sha256) {
+  if (package.empty()) fail("Missing Venture Play package.");
+  return assemble(game, plan, venture_apk, work, package, sha256);
 }
 }  // namespace venture::android

@@ -20,6 +20,13 @@ struct HeadsetGame {
   bool operator==(const HeadsetGame&) const = default;
 };
 
+// A player has a separate Android identity. Only the launcher records the
+// signed game's store identity. Never accept a package name from a caller.
+inline constexpr std::string_view kPlayerPrefix = "org.venture_emu.play.";
+std::string player_package(std::string_view game_package);
+void register_player(const std::filesystem::path& data, const HeadsetGame& game);
+std::optional<HeadsetGame> find_player(const std::filesystem::path& data, std::string_view caller);
+
 // <data dir>/headset/games.json
 std::filesystem::path headset_games_file(const std::filesystem::path& data);
 // Missing or unreadable: no games. Entries without a package are skipped.

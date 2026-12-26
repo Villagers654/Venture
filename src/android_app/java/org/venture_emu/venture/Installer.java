@@ -62,6 +62,14 @@ final class Installer {
     // How long an install waits for the user to confirm it.
     private static final long CONFIRM_MINUTES = 30;
 
+    static String verifyOriginal(String source, String packageName, long version) {
+        return Player.verify(source, packageName, version);
+    }
+
+    static String preparePlayer(String player, String source) {
+        return Player.prepare(player, source);
+    }
+
     /** Signs `unsigned` into `signed` with the game key, keeping its alignment. */
     static String sign(String unsigned, String signed, int minSdk) {
         try {

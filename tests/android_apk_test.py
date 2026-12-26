@@ -608,6 +608,8 @@ def complete_entries():
         'assets/quest_layer/libventure_quest_layer.so': (b'\x7fELF', deflated),
         'assets/quest_layer/venture_quest_layer.json': (b'{}', deflated),
         'assets/game/classes.dex': (b'dex\n035', deflated),
+        'assets/player/AndroidManifest.xml': (b'manifest', deflated),
+        'assets/player/classes.dex': (b'dex\n035', deflated),
         'assets/game/lib/arm64-v8a/libovrplatformloader.so': (a64, deflated),
         'assets/game/lib/arm64-v8a/libvrapi.so': (a64, deflated),
         'assets/game/lib/arm64-v8a/libventure_gles.so': (a64, deflated),
@@ -664,6 +666,14 @@ class CheckApk(unittest.TestCase):
         del entries['classes.dex']
         write_apk(self.apk, entries)
         self.assertIn('missing classes.dex', check_apk.check(self.apk))
+
+    def test_missing_player_bootstrap(self):
+        for name in ('assets/player/AndroidManifest.xml', 'assets/player/classes.dex'):
+            with self.subTest(name=name):
+                entries = complete_entries()
+                del entries[name]
+                write_apk(self.apk, entries)
+                self.assertIn(f'missing {name}', check_apk.check(self.apk))
 
     def test_missing_gles_library(self):
         for abi in ('arm64-v8a', 'armeabi-v7a'):
@@ -805,6 +815,7 @@ class ManifestPermissions(unittest.TestCase):
 
     # Install-time permissions (normal, signature or app-op): no runtime dialog.
     NORMAL = {
+        'org.venture_emu.venture.permission.PLAY',
         'android.permission.INTERNET',
         'android.permission.WAKE_LOCK',
         'android.permission.FOREGROUND_SERVICE',
@@ -884,6 +895,26 @@ class ManifestPermissions(unittest.TestCase):
         self.assertEqual(layout.get(ANDROID + 'defaultWidth'), '1024dp')
         self.assertEqual(layout.get(ANDROID + 'defaultHeight'), '640dp')
 
+    def test_player_components_require_ventures_signature_and_have_no_launcher_icon(self):
+        permission = 'org.venture_emu.venture.permission.PLAY'
+        self.assertIn(permission, self.permissions())
+        self.assertEqual([(p.get(ANDROID + 'name'), p.get(ANDROID + 'protectionLevel'))
+                          for p in self.root.findall('permission')], [(permission, 'signature')])
+        player = ET.parse(ROOT / 'src/android_app/player/AndroidManifest.xml').getroot()
+        self.assertIsNone(player.get(ANDROID + 'sharedUserId'))
+        self.assertNotEqual(self.root.get('package'), player.get('package'))
+        self.assertEqual([p.get(ANDROID + 'name') for p in player.findall('uses-permission')],
+                         ['android.permission.INTERNET'])
+        app = player.find('application')
+        self.assertEqual(app.get(ANDROID + 'allowBackup'), 'false')
+        self.assertNotEqual(app.get(ANDROID + 'debuggable'), 'true')
+        self.assertNotIn('android.intent.category.LAUNCHER',
+                         [c.get(ANDROID + 'name') for c in app.iter('category')])
+        exported = [(c.tag, c.get(ANDROID + 'process'), c.get(ANDROID + 'permission'))
+                    for c in app if c.get(ANDROID + 'exported') == 'true']
+        self.assertCountEqual(exported, [('activity', ':game', permission), ('provider', ':stage', permission)])
+        self.assertEqual(app.find('activity').get(ANDROID + 'process'), ':game')
+
     def test_only_known_permissions(self):
         declared = self.permissions()
         self.assertFalse(set(declared) & self.NEVER)
@@ -934,7 +965,9 @@ class ManifestPermissions(unittest.TestCase):
         # the install permission (headset_play.cpp).
         play = (ROOT / 'src/launcher/platform/android/headset_play.cpp').read_text(encoding='utf-8')
         play = play[play.index('void play('):]
-        self.assertIn('auto package = plan.package;', play)
+        self.assertIn('auto target = plan;', play)
+        self.assertIn('target.package = android::player_package(plan.package);', play)
+        self.assertIn('auto package = target.package;', play)
         install = play.index('"install", "(')
         self.assertLess(install, play.index('copy_to_obb(package, files)'))
         self.assertIn('text(env, package)', play[install:play.index('copy_to_obb(package, files)')])

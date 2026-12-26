@@ -33,6 +33,8 @@ REQUIRED = {
     "assets/quest_layer/venture_quest_layer.json": None,
     # What the app adds to the games it installs (Platform loader and its classes, VrApi).
     "assets/game/classes.dex": None,
+    "assets/player/AndroidManifest.xml": None,
+    "assets/player/classes.dex": None,
     "assets/game/lib/arm64-v8a/libovrplatformloader.so": None,
     "assets/game/lib/arm64-v8a/libvrapi.so": None,
     "assets/game/lib/arm64-v8a/libventure_gles.so": None,

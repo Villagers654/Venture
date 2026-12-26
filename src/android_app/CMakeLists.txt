@@ -11,6 +11,7 @@ file(GLOB_RECURSE venture_app_java CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}
 # Venture's Platform glue, the shared HTTPS helper and the Meta OS classes a
 # Quest supplies that other headsets lack (the plain ones of the PC framework).
 file(GLOB_RECURSE venture_game_java CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/game/*.java)
+file(GLOB_RECURSE venture_player_java CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/player/*.java)
 set(venture_framework ${PROJECT_SOURCE_DIR}/src/runtime/java/framework)
 set(venture_game_meta_java
   ${venture_framework}/com/oculus/os/AnalyticsEvent.java
@@ -132,6 +133,8 @@ add_custom_command(OUTPUT ${venture_apk}
     --java ${CMAKE_CURRENT_SOURCE_DIR}/shared
     --java ${venture_sdl_java}
     --jar-classes ${VENTURE_ANDROID_BUILD_TOOLS}/lib/apksigner.jar=com/android/apksig/
+    --player-manifest ${CMAKE_CURRENT_SOURCE_DIR}/player/AndroidManifest.xml
+    --asset-dex player/classes.dex=${CMAKE_CURRENT_SOURCE_DIR}/player
     --asset-dex game/classes.dex=${CMAKE_CURRENT_SOURCE_DIR}/game,${CMAKE_CURRENT_SOURCE_DIR}/shared
     ${venture_game_meta_sourcepath}
     ${venture_game_meta_dex} ${venture_audit_assets}
@@ -151,13 +154,14 @@ add_custom_command(OUTPUT ${venture_apk}
     --asset quest_layer/venture_quest_layer.json=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/venture_quest_layer.json
     --min-sdk ${VENTURE_ANDROID_API}
     --target-sdk ${VENTURE_ANDROID_TARGET_SDK}
-    --version ${PROJECT_VERSION}
+    --version ${PROJECT_VERSION} --version-name ${PROJECT_VERSION}-pico-play.1
     --work ${CMAKE_CURRENT_BINARY_DIR}/apk-work
     --out ${venture_apk}
   DEPENDS venture venture_quest_layer venture_platform_loader venture_vrapi venture_vrintegration venture_openxr_loader
     venture_gles venture_horizon_audio
     ${venture_audit_target} ${venture_audit_java}
     venture_platform_alias venture_game_libraries_a32 ${venture_a32_outputs} ${CMAKE_CURRENT_SOURCE_DIR}/AndroidManifest.xml
+    ${venture_player_java} ${CMAKE_CURRENT_SOURCE_DIR}/player/AndroidManifest.xml
     ${venture_app_java} ${venture_app_res} ${venture_sdl_java_files} ${venture_game_java} ${venture_game_meta_java}
     ${PROJECT_SOURCE_DIR}/tools/android/build_apk.py ${PROJECT_SOURCE_DIR}/src/launcher/assets/venture.svg
   COMMENT "Packaging the Venture APK"

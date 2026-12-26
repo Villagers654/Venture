@@ -19,6 +19,10 @@ inline constexpr std::string_view kGameAssets = "assets/game/";
 // an asset is missing.
 ApkEdit adapt_game(const fs::path& game, const native_host::Plan& plan, const fs::path& venture_apk,
                    const fs::path& work);
+// Build a Venture-owned player for this title. The original APK is supplied
+// separately after Android installs this host, pinned by its SHA-256.
+ApkEdit prepare_player(const fs::path& game, const native_host::Plan& plan, const fs::path& venture_apk,
+                       const fs::path& work, const std::string& package, std::string_view sha256);
 // The next free classesN.dex name in an APK with these entries.
 std::string next_dex_name(std::span<const std::string> entries);
 // A copy of the alias library whose DT_SONAME is `soname`: the stub's own soname

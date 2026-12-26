@@ -8,6 +8,8 @@
 #include "common/android/elf.h"
 #include "android_game/gles/no_error.h"
 #include "common/android/game_adapter.h"
+#include "common/android/headset_games.h"
+#include "common/digest.h"
 #include "common/android/manifest.h"
 #include "common/android/native_host.h"
 #include "common/json.h"
@@ -1278,6 +1280,15 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
   CHECK(describe_activity(obb) == "Game records since last setup: none\n");
   std::ofstream(folder / "platform.log") << "private\n";
   CHECK(describe_activity(obb) == "Game records since last setup: Platform log\n");
+  const auto steps = folder / "launch.log";
+  std::ofstream(steps) << "resources mounted\nprivate\nactivity created\nactivity resumed\n"
+                       << std::string(4096, 'x') << "activity destroyed";
+  CHECK(describe_activity(obb).contains("activity created"));
+  CHECK(describe_activity(obb).contains("activity resumed"));
+  CHECK_FALSE(describe_activity(obb).contains("private"));
+  CHECK_FALSE(describe_activity(obb).contains("activity destroyed"));
+  fs::last_write_time(steps, start - std::chrono::seconds(5));
+  CHECK_FALSE(describe_activity(obb).contains("activity resumed"));
   std::ofstream(layer) << "questlayer for arm64-v8a, process 1234\n"
                       << "[00:00:00.001] session created\n"
                       << "[00:00:00.002] scene: room layout available\n"
@@ -1456,6 +1467,114 @@ TEST_CASE("an adapted APK keeps the game's entries, drops its signature and alig
   fs::remove(game, ec);
   fs::remove(out, ec);
   fs::remove(library, ec);
+}
+
+TEST_CASE("the hosted path is chosen for PICO hardware with Android resources support") {
+  auto host = other_host();
+  host.launch_categories.emplace_back("com.picovr.intent.category.VR");
+  CHECK_FALSE(nh::use_player(host));
+  nh::complete_launch_markers(host, "PICO", "", "PICO 4 Ultra");
+  CHECK(nh::use_player(host));
+  host.android_api = 29;
+  CHECK_FALSE(nh::use_player(host));
+  host.android_api = 30;
+  host.vrapi = true;
+  CHECK_FALSE(nh::use_player(host));
+  host.vrapi = false;
+  host.platform_service = true;
+  CHECK_FALSE(nh::use_player(host));
+  host.platform_service = false;
+  host.abis = {"armeabi-v7a"};
+  CHECK_FALSE(nh::use_player(host));
+}
+
+TEST_CASE("only the registered Android player can request the original title from the broker") {
+  const auto data = temp_file("-registration");
+  android::HeadsetGame a{"com.example.one", "1234", "987", 9, "v9", "first"};
+  android::HeadsetGame b{"com.example.two", "5678", "765", 7, "v7", "second"};
+  android::record_headset_game(data, a);
+  const auto player = android::player_package(a.package);
+  REQUIRE_FALSE(android::find_player(data, player));
+  a.account = "another";
+  android::register_player(data, a);
+  android::register_player(data, b);
+  REQUIRE(android::find_player(data, player) == a);
+  CHECK(android::find_player(data, android::player_package(b.package)) == b);
+  CHECK(android::find_headset_game(data, a.package)->account == "first");
+  CHECK_FALSE(android::find_headset_game(data, player));
+  CHECK_FALSE(android::find_player(data, a.package));
+  CHECK_FALSE(android::find_player(data, player + "/.."));
+  CHECK_THROWS(android::player_package(player));
+  android::save_headset_games(data / "players" / player, {b});
+  CHECK_FALSE(android::find_player(data, player));
+  android::save_headset_games(data / "players" / player, {a, b});
+  CHECK_FALSE(android::find_player(data, player));
+  fs::remove_all(data);
+}
+
+TEST_CASE("the player runs the original Android game from its signed file and keeps private components private") {
+  const auto root = temp_file("-player");
+  fs::create_directories(root);
+  const auto launcher = root / "venture.apk", game = root / "game.apk", out = root / "player.apk";
+  auto shell = quest_manifest(30);
+  shell.attrs[0].value = "org.venture_emu.play.template";
+  shell.children[1].children = {{"activity", {text("name", kName, "org.venture_emu.play.Entry")},
+                               {filter({kMain}, {kImmersive})}}};
+  const auto bootstrap = dex_file({"Lorg/venture_emu/play/PlayerFactory;"});
+  write_zip(launcher, {{"assets/player/AndroidManifest.xml", compile(shell)},
+                       {"assets/player/classes.dex", bootstrap},
+                       {"assets/game/classes.dex", dex_file({"Lorg/venture_emu/game/PlatformInit;"})},
+                       {"assets/game/lib/arm64-v8a/libopenxr_loader.so", bytes_of("loader")},
+                       {"assets/game/lib/arm64-v8a/libventure_gles.so", bytes_of("gles")},
+                       {"assets/quest_layer/libventure_quest_layer.so", bytes_of("core")},
+                       {"assets/quest_layer/venture_quest_layer.json", bytes_of("{}")}});
+  auto guest = quest_manifest();
+  guest.attrs.push_back(text("versionName", 0x0101021c, "1.2.7"));
+  guest.children[1].attrs.push_back(text("name", kName, ".MyGame"));
+  guest.children.push_back({"uses-permission", {text("name", kName, "android.permission.RECORD_AUDIO")}});
+  guest.children.push_back({"uses-permission", {text("name", kName, "android.permission.REQUEST_INSTALL_PACKAGES")}});
+  write_zip(game, {{"AndroidManifest.xml", compile(guest)}, {"classes.dex", dex_file({"Lcom/example/Main;"})},
+                   {"lib/arm64-v8a/libopenxr_loader.so", bytes_of("old")},
+                   {"lib/arm64-v8a/libmain.so", bytes_of("main")},
+                   {"lib/armeabi-v7a/libmain.so", bytes_of("32")},
+                   {"lib/arm64-v8a/nested/libignored.so", bytes_of("no")},
+                   {"assets/game-files", bytes_of("game assets")}});
+  {
+    std::ifstream original(game, std::ios::binary);
+    const auto sha = digest::sha256(original);
+    const auto player = android::player_package("com.example.questgame");
+    auto plan = nh::plan(nh::profile(game), other_host());
+    REQUIRE(plan.blockers.empty());
+    auto edit = android::prepare_player(game, plan, launcher, root / "lib", player, sha);
+    REQUIRE(edit.player);
+    CHECK_THROWS(android::prepare_player(game, plan, launcher, root / "lib", player, "bad"));
+    android::rewrite_apk(game, edit, out);
+    std::ifstream after(game, std::ios::binary);
+    CHECK(digest::sha256(after) == sha);
+    const auto installed = android::read_apk(out);
+    CHECK(installed.package == player);
+    CHECK(installed.version_code == 7);
+    CHECK(installed.version_name == "1.2.7");
+    CHECK(installed.min_sdk == 30);
+    CHECK(installed.target_sdk == 32);
+    CHECK(has(installed.permissions, "android.permission.RECORD_AUDIO"));
+    CHECK_FALSE(has(installed.permissions, "android.permission.REQUEST_INSTALL_PACKAGES"));
+    REQUIRE_FALSE(installed.launch_filters.empty());
+    CHECK(installed.launch_filters.front().activity == "com.unity3d.player.UnityPlayerActivity");
+    android::Archive host(out);
+    CHECK_FALSE(host.find("assets/game-files"));
+    CHECK_FALSE(host.find("lib/armeabi-v7a/libmain.so"));
+    CHECK_FALSE(host.find("lib/arm64-v8a/nested/libignored.so"));
+    REQUIRE(host.find("lib/arm64-v8a/libmain.so"));
+    REQUIRE(host.find("lib/arm64-v8a/libopenxr_loader.so"));
+    CHECK(host.read(*host.find("lib/arm64-v8a/libmain.so")) == bytes_of("main"));
+    CHECK(host.read(*host.find("lib/arm64-v8a/libopenxr_loader.so")) == bytes_of("loader"));
+    REQUIRE(host.find("classes.dex"));
+    CHECK(host.read(*host.find("classes.dex")) == bootstrap);
+    REQUIRE(host.find("assets/venture-play.sha256"));
+    CHECK(host.read(*host.find("assets/venture-play.sha256")).size() == 32);
+  }
+  fs::remove_all(root);
 }
 
 TEST_CASE("a PICO game's packaged OpenXR manifest grants only the scene commands in its plan") {

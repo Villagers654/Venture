@@ -70,6 +70,7 @@ struct HostProfile {
   // the vendors complete_launch_markers knows), where they ran before Venture
   // presented another headset to them (presents_headset).
   bool own_identity = false;
+  bool pico = false;  // confirmed by the device, not by another app's intent filters
   // Manifest markers the device's shell needs to start an app in VR: intent
   // categories on the launch activity, and <application> meta-data.
   std::vector<std::string> launch_categories;
@@ -196,6 +197,14 @@ Plan plan(const ApkProfile& apk, const HostProfile& host);
 // runtime package independently of the networked Platform API. Throws when
 // the manifest has no activity to launch.
 std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, const Plan& plan);
+
+// The Android 11+ player has its own application ID and private storage.
+// Its only exported components require the launcher's signature permission.
+bool use_player(const HostProfile& host);
+std::vector<std::uint8_t> player_manifest(std::span<const std::uint8_t> shell,
+                                          std::span<const std::uint8_t> original,
+                                          Plan plan, const std::string& player,
+                                          const Manifest& title);
 
 // Names the adapted game and the Venture app share.
 inline constexpr std::string_view kVenturePackage = "org.venture_emu.venture";

@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package org.venture_emu.play;
+
+import android.content.Context;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.util.Log;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+
+/**
+ * Runs under the player's UID. A single read-only descriptor from the
+ * launcher is the whole transfer. Its digest must match the one pinned
+ * inside this signed player. Never load code from shared storage or an OBB.
+ */
+public final class Stage extends StartupProvider {
+    private static final String LAUNCHER = "org.venture_emu.venture";
+    @Override public boolean onCreate() { return true; }
+
+    @SuppressWarnings("deprecation")
+    @Override public synchronized Bundle call(String method, String arg, Bundle extras) {
+        Context context = getContext();
+        if (context == null || !"prepare".equals(method) || extras == null || !LAUNCHER.equals(getCallingPackage()))
+            throw new SecurityException("Only Venture can prepare a game");
+        try {
+            if (context.getPackageManager().getPackageUid(LAUNCHER, 0) != Binder.getCallingUid())
+                throw new SecurityException("Only Venture can prepare a game");
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            throw new SecurityException("Venture is unavailable", e);
+        }
+        Bundle result = new Bundle();
+        try (ParcelFileDescriptor source = extras.getParcelable("apk")) {
+            if (source == null || source.getStatSize() <= 0) throw new IOException("Missing game file");
+            prepare(context, source);
+            result.putBoolean("ready", true);
+        } catch (Exception e) {
+            Log.e(PlayerFactory.TAG, "Game preparation failed", e);
+            result.putString("error", e.getMessage());
+        }
+        return result;
+    }
+
+    private static void prepare(Context context, ParcelFileDescriptor file) throws Exception {
+        byte[] pinned = new byte[32];
+        try (java.io.DataInputStream expected = new java.io.DataInputStream(
+                context.getAssets().open("venture-play.sha256"))) {
+            expected.readFully(pinned);
+            if (expected.read() != -1) throw new IOException("Invalid game digest");
+        }
+        File target = PlayerFactory.source(context.getApplicationInfo());
+        File folder = target.getParentFile();
+        if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("Could not create game storage");
+        byte[] buffer = new byte[1024 * 1024];
+        if (target.isFile() && !target.canWrite() && target.length() == file.getStatSize()) {
+            try (InputStream existing = new FileInputStream(target)) {
+                if (MessageDigest.isEqual(pinned, transfer(existing, null, buffer))) {
+                    Log.i(PlayerFactory.TAG, "Reused verified game APK");
+                    return;
+                }
+            }
+        }
+        long space = folder.getUsableSpace();
+        if (space > 0 && file.getStatSize() > space)
+            throw new IOException("Free up space for the game APK and try again.");
+        File pending = File.createTempFile("game-", ".part", folder);
+        try {
+            try (FileOutputStream out = new FileOutputStream(pending);
+                 InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(file)) {
+                // Android 14 requires the file to be read-only before writing
+                // code through the already opened descriptor.
+                if (!pending.setReadOnly()) throw new IOException("Could not protect the game APK");
+                if (!MessageDigest.isEqual(pinned, transfer(in, out, buffer)))
+                    throw new SecurityException("Game files changed. Reopen Venture and verify the download.");
+            }
+            Files.move(pending.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+            Log.i(PlayerFactory.TAG, "Saved verified game APK");
+        } finally {
+            pending.delete();
+        }
+    }
+
+    private static byte[] transfer(InputStream in, FileOutputStream out, byte[] buffer) throws Exception {
+        MessageDigest hash = MessageDigest.getInstance("SHA-256");
+        for (int n; (n = in.read(buffer)) >= 0; ) {
+            hash.update(buffer, 0, n);
+            if (out != null) out.write(buffer, 0, n);
+        }
+        return hash.digest();
+    }
+}

@@ -534,17 +534,23 @@ def verify_game_signature(build_dir: Path, package: str) -> None:
         subprocess.run([str(java), "-jar", str(verifier), "verify", str(installed)], check=True)
 
 
-def cold_platform_check(abi: str, package: str) -> list[str]:
-    """Start the emulator fixture as a headset library would, without an open launcher."""
+def cold_platform_check(abi: str, package: str, installed: str) -> list[str]:
+    """Open the fixture again with both processes stopped. Only Venture can launch a player."""
     print(f"headset_play_test: {abi}: cold Platform service")
-    shell(f"am force-stop {package}")
+    shell(f"am force-stop {installed}")
     shell(f"am force-stop {VENTURE}")
-    logcat = launch_log()
-    shell(f"am start -n {package}/.Play")
+    if installed == package:
+        logcat = launch_log()
+        shell(f"am start -n {package}/.Play")
+    else:
+        logcat = run_venture(["--smoke-headset", f"{FILES}/runtime.json", "--smoke-play",
+                              "--smoke-select", package, "--smoke-seconds", "600"])
     wait_for("the cold game start", lambda: re.search(rf"done {abi}|Fatal signal|FATAL EXCEPTION", logcat()), 120)
     log = logcat()
     if f"done {abi}" not in log or f"serving {package} (app " not in log:
         return [f"{abi}: cold Platform service did not identify the game"]
+    if installed != package and "verified private APK ready, player reused" not in log:
+        return [f"{abi}: the second Play did not reuse the signed game"]
     # The emulator test imports its own local game without signing in.
     if f"{package} platform identity error -20001" not in log:
         return [f"{abi}: the cold broker did not report the signed-out account"]
@@ -570,6 +576,11 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
     package = f"org.venture_emu.testgame.{SUFFIX[abi]}"
     remote = f"{FILES}/{apk.name}"
     problems: list[str] = []
+    installed = package
+    if (os.environ.get("VENTURE_HEADSET_PICO") == "1" and abi == "arm64-v8a"
+            and int(shell("getprop ro.build.version.sdk")) >= 30):
+        installed = "org.venture_emu.play.g" + hashlib.sha256(package.encode()).hexdigest()[:32]
+        shell(f"pm uninstall {installed}", check=False)
     shell(f"pm uninstall {package}", check=False)
     shell(f"rm -rf /sdcard/Android/obb/{package}", check=False)
     adb("push", str(apk), remote)
@@ -610,7 +621,12 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
             problems.append(f"{abi}: installed although the device cannot run it")
         return problems
 
-    problems += game_checks(abi, package, log)
+    problems += game_checks(abi, installed, log)
+    if installed != package:
+        if "verified private APK ready, player installed" not in log:
+            problems.append(f"{abi}: the first Play did not verify and stage the publisher APK")
+        if shell(f"pm path {package}", check=False).strip():
+            problems.append(f"{abi}: Play installed the game under its original ID")
     # The fixture calls the Platform SDK synchronously in NativeActivity.onCreate.
     # Even a signed-out import must reach the app's broker and pass its caller
     # and signer checks. A failed identity lookup still returns from the SDK.
@@ -620,8 +636,8 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
         problems.append(f"{abi}: the game's OpenXR loader did not discover the Quest layer at startup")
     if any("not installed" in problem for problem in problems):
         return problems
-    verify_game_signature(build_dir, package)
-    problems += cold_platform_check(abi, package)
+    verify_game_signature(build_dir, installed)
+    problems += cold_platform_check(abi, package, installed)
 
     # The debug report's headset check, with the game's Venture logs.
     print(f"headset_play_test: {abi}: debug report")
@@ -636,8 +652,10 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
                 f"Runs: natively, {abi}", "Replaced: libvrapi.so with Venture's VrApi",
                 "Replaced: libopenxr_loader.so with the Khronos loader",
                 "signed by Venture: yes, adapted by this Venture: yes", "=== platform.log", "=== vrapi.log",
-                "Game records since last setup: Platform log, VrApi log",
+                "Game records since last setup:", "Platform log, VrApi log",
                 "Venture's Platform loader is attached", f"vrapi for {abi}"]
+    if installed != package:
+        expected.extend(["Hosted APK: verified during setup", "resources mounted", "activity created"])
     if os.environ.get("VENTURE_HEADSET_PICO") == "1":
         expected.extend(["com.picovr.intent.category.VR", "Meta-data set: pvr.app.type=vr"])
     for needed in expected:

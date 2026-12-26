@@ -47,6 +47,11 @@ public final class PlatformService extends Service {
         PackageManager packages = getPackageManager();
         String[] names = packages.getPackagesForUid(uid);
         if (names == null) return REFUSED;
+        // A hosted title never shares its UID. Do not attribute requests
+        // carrying multiple packages to a player's game or account.
+        if (names.length > 1)
+            for (String name : names)
+                if (name.startsWith("org.venture_emu.play.")) return REFUSED;
         long identity = Binder.clearCallingIdentity();
         try {
             for (String name : names) {

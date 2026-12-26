@@ -4,6 +4,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "common/digest.h"
 #include "common/json.h"
 #include "common/log.h"
 #include "common/paths.h"
@@ -57,5 +58,25 @@ void record_headset_game(const std::filesystem::path& data, const HeadsetGame& g
   games.push_back(game);
   std::ranges::sort(games, {}, &HeadsetGame::package);
   save_headset_games(data, games);
+}
+
+std::string player_package(std::string_view game_package) {
+  if (!paths::safe_package(game_package) || game_package.starts_with(kPlayerPrefix))
+    throw std::runtime_error("Invalid game package for Venture Play.");
+  const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(game_package.data()), game_package.size());
+  return std::string(kPlayerPrefix) + "g" + digest::sha256(bytes).substr(0, 32);
+}
+
+void register_player(const std::filesystem::path& data, const HeadsetGame& game) {
+  save_headset_games(data / "players" / player_package(game.package), {game});
+}
+
+std::optional<HeadsetGame> find_player(const std::filesystem::path& data, std::string_view caller) {
+  if (!caller.starts_with(kPlayerPrefix) || !paths::safe_package(caller)) return std::nullopt;
+  auto entries = load_headset_games(data / "players" / paths::from_utf8(caller));
+  if (entries.size() != 1 || !paths::safe_package(entries[0].package) ||
+      entries[0].package.starts_with(kPlayerPrefix) || player_package(entries[0].package) != caller)
+    return std::nullopt;
+  return std::move(entries[0]);
 }
 }  // namespace venture::android

@@ -28,7 +28,7 @@ struct Served {
 std::mutex g_mutex;
 std::map<std::string, Served, std::less<>> g_served;
 
-Json answer(const android::HeadsetGame& game, const Json& request) {
+Json answer(const android::HeadsetGame& game, const Json& request, const std::string& installed) {
   if (str(request, "op") == "identity")
     return Json{{"error", 0},
                 {"appId", game.app_id},
@@ -40,13 +40,13 @@ Json answer(const android::HeadsetGame& game, const Json& request) {
   // Asset file downloads go to the launcher's download manager, which keeps
   // the game's files; credentials never reach the game.
   if (str(request, "op").starts_with("asset.")) {
-    if (auto reply = launcher::headset::asset_request(game.package, request)) return *reply;
+    if (auto reply = launcher::headset::asset_request(installed, request)) return *reply;
     return Json{{"ok", false}};
   }
   std::shared_ptr<ovrplatform::CredentialBroker> broker;
   {
     std::lock_guard lock(g_mutex);
-    auto& served = g_served[game.package];
+    auto& served = g_served[installed];
     if (!served.broker || !(served.game == game)) {
       // A reinstall for another account or version starts over.
       served.game = game;
@@ -95,14 +95,21 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_venture_1emu_venture_Native_platfo
       const auto registered = android::load_headset_games(paths::data_dir() / "headset-tests" / name);
       if (registered.size() != 1 || registered.front().package + ".venturetest" != name) return nullptr;
       const auto query = parse_json(android::utf8(env, request));
-      auto reply = answer(registered.front(), query);
+      auto reply = answer(registered.front(), query, name);
       if (str(query, "op") == "identity") reply["installedPackage"] = name;
       return android::java_string(env, reply.dump());
     }
 #endif
-    const auto game = android::find_headset_game(paths::data_dir(), name);
+    // The caller is Android's verified package, never an ID supplied in
+    // a Parcel. A player can serve only its own registered store title.
+    const bool player = name.starts_with(android::kPlayerPrefix);
+    const auto game = player ? android::find_player(paths::data_dir(), name)
+                             : android::find_headset_game(paths::data_dir(), name);
     if (!game) return nullptr;
-    return android::java_string(env, answer(*game, parse_json(android::utf8(env, request))).dump());
+    const auto query = parse_json(android::utf8(env, request));
+    auto result = answer(*game, query, name);
+    if (player && str(query, "op") == "identity") result["installedPackage"] = name;
+    return android::java_string(env, result.dump());
   } catch (const std::exception& e) {
     log::warn("platform", "the Platform request of {} failed: {}", name, e.what());
     return android::java_string(

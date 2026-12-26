@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     Installed locally by Play. Each title gets its own UID and private
+     storage, including a byte-for-byte copy of the publisher's signed APK.
+     Only the launcher can supply it or start the immersive activity. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.venture_emu.play.template"
+    android:versionCode="1"
+    android:versionName="1.0"
+    android:installLocation="internalOnly">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="org.venture_emu.venture" />
+    </queries>
+    <application android:label="Venture"
+        android:allowBackup="false"
+        android:appComponentFactory="org.venture_emu.play.PlayerFactory"
+        android:extractNativeLibs="true"
+        android:hardwareAccelerated="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <provider android:name="org.venture_emu.play.Stage"
+            android:authorities="org.venture_emu.play.template.stage"
+            android:permission="org.venture_emu.venture.permission.PLAY"
+            android:exported="true" android:process=":stage" />
+        <provider android:name="org.venture_emu.play.GameResources"
+            android:authorities="org.venture_emu.play.template.resources"
+            android:exported="false" android:process=":game" android:initOrder="2000" />
+        <activity android:name="org.venture_emu.play.Entry"
+            android:exported="true"
+            android:permission="org.venture_emu.venture.permission.PLAY"
+            android:process=":game"
+            android:launchMode="singleTask"
+            android:screenOrientation="landscape"
+            android:resizeableActivity="false"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|colorMode|fontScale">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="com.picovr.intent.category.VR" />
+                <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
