@@ -1,119 +1,80 @@
-# A version tag (v1.2.3, or v1.2.3-rc1 for a pre-release) builds every download from source and attaches
-# them to a draft GitHub Release; the release text is reviewed before it is published.
-# The website (Villagers654/venture-site) picks up published releases.
-#
-# A stable tag builds on its own push. Pre-release and diagnostic tags are built from their release branch instead
-# (gh workflow run release.yml --ref release/0.3.0 -f tag=v0.3.0-alpha.19): a run's caches belong to its ref, a tag's
-# are seen by no other tag, and a cold build (ANGLE, toolchains, every object) takes over an hour where a warm one
-# takes minutes. CI tests every platform on each push of the release branch before a tag, so release builds
-# only build and package, and finish sooner.
+# This annotated release tag can only package the PICO Android pre-release.
 name: Release
-
+run-name: Package Venture for the PICO game launch test
 on:
-  push:
-    tags: ["v*", "!v*-*"]
-  # On a branch with a tag, or on a tag ("Use workflow from" > Tags) to rebuild that release's downloads.
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to build (empty when run on the tag itself)
+        description: Diagnostic release tag
         type: string
-        default: ""
+        required: true
+        default: vdiag-pico-play-1
       signing-policy:
-        description: SignPath policy for the Windows downloads (test-signing for a trial run, unsigned for none)
+        description: Unused Windows signing policy
         type: choice
         options: [release-signing, test-signing, unsigned]
         default: release-signing
-
 permissions:
   contents: read
-  actions: read  # earlier runs' artifacts (.github/actions/earlier-result)
-
+  actions: read
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag }}
 
 jobs:
-  windows:
-    if: github.repository == 'Villagers654/Venture'
-    uses: ./.github/workflows/windows.yml
-    with:
-      ref: ${{ inputs.tag }}
-      test: false
-      package: true
-      signing-policy: ${{ inputs.signing-policy != 'unsigned' && (inputs.signing-policy || 'release-signing') || '' }}
-    secrets:
-      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-  linux:
-    if: github.repository == 'Villagers654/Venture'
-    uses: ./.github/workflows/linux.yml
-    with:
-      ref: ${{ inputs.tag }}
-      test: false
-      package: true
-  linux-arm64:
-    # The Steam Frame and other arm64 Linux devices (docs/design/native-headsets.md).
-    if: github.repository == 'Villagers654/Venture'
-    uses: ./.github/workflows/linux-arm64.yml
-    with:
-      ref: ${{ inputs.tag }}
-      test: false
-      package: true
   android:
-    if: github.repository == 'Villagers654/Venture'
+    if: >-
+      github.repository == 'Villagers654/Venture' &&
+      github.ref == 'refs/tags/vdiag-pico-play-1-package' &&
+      inputs.tag == 'vdiag-pico-play-1'
     uses: ./.github/workflows/android.yml
     with:
-      ref: ${{ inputs.tag }}
+      ref: "fdd650ba3cbca5e1cfd7206f11a6cf003f6f31c3"
       release: true
     secrets:
       VENTURE_APK_KEYSTORE_BASE64: ${{ secrets.VENTURE_APK_KEYSTORE_BASE64 }}
       VENTURE_APK_KEYSTORE_PASS: ${{ secrets.VENTURE_APK_KEYSTORE_PASS }}
 
-  publish:
-    needs: [windows, linux, linux-arm64, android]
+  attach:
+    needs: android
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
+      actions: read
     steps:
-      - name: Tag only
-        run: '[[ "$TAG" == v* ]] && git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" >/dev/null || { echo "Run this on a v* tag or pass one"; exit 1; }'
       - uses: actions/download-artifact@v4
         with:
-          # Only release packages belong here. SignPath inputs contain unsigned binaries.
-          pattern: '{windows,linux,linux-arm64,venture-android-arm64}'
-          path: assets
-          merge-multiple: true
-      # The arm64 Flatpak stays a build artifact of the run but is not released:
-      # it is broken on the Steam Frame, its target, where the arm64 AppImage works.
-      - name: Leave out the arm64 Flatpak
-        run: rm -fv assets/*-linux-aarch64*.flatpak
-      - name: Checksums
+          name: venture-android-arm64
+          path: apk
+      - name: Verify the Android update identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(apk/*.apk)
+          test "${#files[@]}" -eq 1
+          test "${files[0]}" = apk/venture-0.3.3-android-arm64.apk
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$tools/aapt2" dump badging "${files[0]}" >badging
+          grep -F "package: name='org.venture_emu.venture' versionCode='3003' versionName='0.3.3-pico-play.1'" badging
+          grep -F "launchable-activity: name='org.venture_emu.venture.VentureActivity'" badging
+          "$tools/apksigner" verify --print-certs "${files[0]}" >signers
+          test "$(sed -n 's/^.* certificate SHA-256 digest: //p' signers)" = 0a67ea8f7854f0b3a6cfdaf231d953cf67bbf5750ed333be443e8aec864c06ea
+          mkdir assets
+          mv "${files[0]}" assets/venture-0.3.3-pico-play-arm64.apk
+          cd assets
+          sha256sum venture-0.3.3-pico-play-arm64.apk > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Attach only to the PICO draft
         working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          rm -f SHA256SUMS
-          sha256sum -- * > SHA256SUMS
-          cat SHA256SUMS
-      - name: Draft release
-        run: |
-          version="${TAG#v}"
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" assets/* --clobber -R "$GITHUB_REPOSITORY"
-          else
-            notes="$RUNNER_TEMP/venture-notes.md"
-            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq '.body' > "$notes"
-            printf '\n[Code signing policy](https://venture-emu.org/code-signing/)\n' >> "$notes"
-            flags=(--draft --verify-tag --notes-file "$notes" --title "Venture ${version}")
-            [[ "$version" == *-* ]] && flags+=(--prerelease)
-            gh release create "$TAG" assets/* "${flags[@]}" -R "$GITHUB_REPOSITORY"
-          fi
-
-  # Last: drop superseded caches so the next run's toolchain and compiler caches are not evicted.
-  cache-cleanup:
-    needs: [publish]
-    if: always() && github.repository == 'Villagers654/Venture'
-    permissions:
-      actions: write
-      pull-requests: read
-    uses: ./.github/workflows/cache-cleanup.yml
+          set -euo pipefail
+          repo=Villagers654/Venture
+          tag=vdiag-pico-play-1
+          test "$(gh api "repos/$repo/commits/$tag" --jq .sha)" = fdd650ba3cbca5e1cfd7206f11a6cf003f6f31c3
+          gh api "repos/$repo/releases/498046300" |
+            jq -e '.tag_name=="vdiag-pico-play-1" and .draft and .prerelease and .assets==[]' > /dev/null
+          gh release upload "$tag" --repo "$repo" venture-0.3.3-pico-play-arm64.apk SHA256SUMS
+          gh api "repos/$repo/releases/498046300" |
+            jq -e '.draft and .prerelease and (.assets | length == 2) and all(.assets[]; .state=="uploaded")'
