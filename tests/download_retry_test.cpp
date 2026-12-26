@@ -32,6 +32,18 @@ TEST_CASE("Downloads resume after DNS loss and back off without retrying permane
     CHECK(attempts == 13);
     CHECK(waits.back() == 30);
   }
+  SUBCASE("calls that share their waits share the limit") {
+    unsigned waited = 0;
+    auto read = [&] {
+      if (++attempts != 6) throw NetworkInterrupted("offline");
+    };
+    with_network_retry(cancel.get_token(), read, wait, waited);
+    CHECK(waits == std::vector<int>{2, 4, 8, 16, 30});
+    CHECK_THROWS_AS(with_network_retry(cancel.get_token(), read, wait, waited), NetworkInterrupted);
+    CHECK(waits.size() == 12);
+    CHECK_THROWS_AS(with_network_retry(cancel.get_token(), read, wait, waited), NetworkInterrupted);
+    CHECK(waits.size() == 12);
+  }
   SUBCASE("no retry on TLS, disk or ownership errors") {
     auto read = [&] { ++attempts; throw std::runtime_error("denied"); };
     CHECK_THROWS_AS(with_network_retry(cancel.get_token(), read, wait), std::runtime_error);
