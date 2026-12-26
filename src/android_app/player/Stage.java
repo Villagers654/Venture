@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.play;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.os.Binder;
 import android.os.Bundle;
@@ -28,7 +30,7 @@ public final class Stage extends StartupProvider {
     @SuppressWarnings("deprecation")
     @Override public synchronized Bundle call(String method, String arg, Bundle extras) {
         Context context = getContext();
-        if (context == null || !"prepare".equals(method) || extras == null || !LAUNCHER.equals(getCallingPackage()))
+        if (context == null || !LAUNCHER.equals(getCallingPackage()))
             throw new SecurityException("Only Venture can prepare a game");
         try {
             if (context.getPackageManager().getPackageUid(LAUNCHER, 0) != Binder.getCallingUid())
@@ -36,6 +38,8 @@ public final class Stage extends StartupProvider {
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {
             throw new SecurityException("Venture is unavailable", e);
         }
+        if ("lastExit".equals(method)) return lastExit(context);
+        if (!"prepare".equals(method) || extras == null) throw new IllegalArgumentException("Invalid request");
         Bundle result = new Bundle();
         try (ParcelFileDescriptor source = extras.getParcelable("apk")) {
             if (source == null || source.getStatSize() <= 0) throw new IOException("Missing game file");
@@ -44,6 +48,34 @@ public final class Stage extends StartupProvider {
         } catch (Exception e) {
             Log.e(PlayerFactory.TAG, "Game preparation failed", e);
             result.putString("error", e.getMessage());
+        }
+        return result;
+    }
+
+    // Only the player UID can read its own process history. Send back two
+    // integers, never the OS description, process trace or game-provided text.
+    private static Bundle lastExit(Context context) {
+        Bundle result = new Bundle();
+        long caller = Binder.clearCallingIdentity();
+        try {
+            File obb = context.getObbDir();
+            long start = obb == null ? 0 : new File(obb, "venture-settings.json").lastModified();
+            ActivityManager manager = context.getSystemService(ActivityManager.class);
+            if (start <= 0 || manager == null) return result;
+            String game = context.getPackageName() + ":game";
+            // Most recent first. Exclude the staging worker and any exit
+            // that happened before Play refreshed the launch settings.
+            for (ApplicationExitInfo exit : manager.getHistoricalProcessExitReasons(null, 0, 16)) {
+                if (exit.getTimestamp() < start) break;
+                if (!game.equals(exit.getProcessName())) continue;
+                result.putInt("reason", exit.getReason());
+                result.putInt("status", exit.getStatus());
+                break;
+            }
+        } catch (RuntimeException ignored) {
+            // Some headset builds do not expose process history.
+        } finally {
+            Binder.restoreCallingIdentity(caller);
         }
         return result;
     }

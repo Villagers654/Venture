@@ -31,8 +31,8 @@ public final class GameResources extends StartupProvider implements Application.
             throw new IllegalStateException("Cannot open the game's resources", e);
         }
         mount(app.getResources());
-        // Theme references belong to the original resource table. Android
-        // cannot resolve them in the installed package before the mount.
+        // Restore the actual game themes once the original APK is mounted,
+        // including for games without a standard application resource table.
         PackageInfo game = app.getPackageManager().getPackageArchiveInfo(
                 source.getPath(), PackageManager.GET_ACTIVITIES);
         if (game != null) {

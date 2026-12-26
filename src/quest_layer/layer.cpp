@@ -1736,11 +1736,15 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
 #endif
   std::vector<const char*> names;
   const auto has = [&](const char* ext) { return available.contains(ext); };
+  const bool pico_graphics = has("XR_BD_controller_interaction");
+  const auto listed = [&](std::string_view extension) {
+    return std::ranges::any_of(names, [&](const char* name) { return name == extension; });
+  };
+  bool repeated = false;
   const bool hand_joints = requested_extension(pico_hands::provider) && pico_hands::supported(has);
   for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
     const std::string_view name = info->enabledExtensionNames[i];
-    if ((name == pico_surface::extension && requested_extension(pico_surface::provider) &&
-         pico_surface::supported(has)) ||
+    if ((name == pico_surface::extension && pico_surface::supported(has)) ||
         (hand_joints && !available.contains(name) &&
          std::ranges::any_of(pico_hands::extensions, [&](auto e) { return name == e.name; }))) {
       state->emulated.emplace(name);
@@ -1762,24 +1766,38 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     }
 #endif
     if (!available.contains(name) && emulated_extension(name)) state->emulated.emplace(name);
+    else if (pico_graphics && listed(name)) repeated = true;
     else names.push_back(info->enabledExtensionNames[i]);
   }
-  state->runtime_space_warp = std::ranges::any_of(names, [](const char* name) {
-    return std::string_view(name) == "XR_FB_space_warp";
-  });
-  state->runtime_foveation = std::ranges::any_of(names, [](const char* name) {
-    return std::string_view(name) == "XR_FB_foveation";
-  });
-  state->runtime_refresh = available.contains("XR_FB_display_refresh_rate") &&
-      std::ranges::any_of(names, [](const char* name) { return std::string_view(name) == "XR_FB_display_refresh_rate"; });
-  bool use_hand_actions = false;
-#if !defined(VENTURE_TEST_XR_FALLBACKS) || defined(VENTURE_TEST_FIXED_POSE)
+  if (repeated) records::write("shim: removed duplicate PICO instance extensions");
+  state->runtime_space_warp = listed("XR_FB_space_warp");
+  state->runtime_refresh = has("XR_FB_display_refresh_rate") && listed("XR_FB_display_refresh_rate");
   auto enable = [&](const char* extension) {
     if (!available.contains(extension)) return false;
-    if (std::ranges::none_of(names, [&](const char* name) { return std::string_view(name) == extension; }))
-      names.push_back(extension);
+    if (!listed(extension)) names.push_back(extension);
     return true;
   };
+  // Engine plug-ins can omit required graphics extensions. Follow xr.xml
+  // only for the graphics features being used and advertised by PICO.
+  if (pico_graphics) {
+    const auto original_count = names.size();
+    if (listed("XR_META_foveation_eye_tracked")) enable("XR_FB_foveation_configuration");
+    if (listed("XR_FB_foveation_configuration") || listed("XR_FB_foveation_vulkan"))
+      enable("XR_FB_foveation");
+    if (listed("XR_FB_foveation") || listed("XR_FB_swapchain_update_state_vulkan") ||
+        listed("XR_FB_swapchain_update_state_opengl_es") || listed("XR_FB_swapchain_update_state_android_surface"))
+      enable("XR_FB_swapchain_update_state");
+    // The Vulkan sampler extension explicitly requires the first Vulkan
+    // extension even for an engine using enable2 for its own device.
+    if (listed("XR_FB_swapchain_update_state_vulkan")) enable("XR_KHR_vulkan_enable");
+    if (listed("XR_FB_swapchain_update_state_opengl_es")) enable("XR_KHR_opengl_es_enable");
+    if (listed("XR_FB_swapchain_update_state_android_surface") || listed(pico_surface::extension) ||
+        state->emulates(pico_surface::extension))
+      enable(pico_surface::provider);
+    if (names.size() != original_count) records::write("shim: enabled PICO swapchain dependencies");
+  }
+  bool use_hand_actions = false;
+#if !defined(VENTURE_TEST_XR_FALLBACKS) || defined(VENTURE_TEST_FIXED_POSE)
 #ifndef VENTURE_TEST_XR_FALLBACKS
   // Suggesting a profile replaces any prior bindings for it. Leave games
   // that already use EXT hand interaction fully in charge of that profile.
@@ -1796,6 +1814,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   }
   if (state->display.rate > 0) state->runtime_refresh = enable("XR_FB_display_refresh_rate");
 #endif
+  state->runtime_foveation = listed("XR_FB_foveation");
 
   XrApiLayerCreateInfo next_info = *layer_info;
   next_info.nextInfo = link->next;
@@ -1828,11 +1847,8 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     // Its XR_EXT_local_floor serves LOCAL_FLOOR where it has one.
     state->lowered = true;
     forwarded.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-    const bool floor_listed = std::ranges::any_of(names, [](const char* name) {
-      return std::string_view(name) == XR_EXT_LOCAL_FLOOR_EXTENSION_NAME;
-    });
     if (available.contains(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME)) {
-      if (!floor_listed) names.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
+      if (!listed(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME)) names.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
       state->runtime_local_floor = true;
     }
     forwarded.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
@@ -1878,12 +1894,12 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   // Eye crops need the actual allocation size even when the game enables
   // no resolution or foveation extensions.
   state->destroy_chain = resolve<PFN_xrDestroySwapchain>(next, *handle, "xrDestroySwapchain");
-  if (requested_extension(pico_surface::provider))
+  if (listed(pico_surface::provider))
     state->create_surface = resolve<CreateSurface>(next, *handle, "xrCreateSwapchainAndroidSurfaceKHR");
   const bool pico_vulkan = state->pico_runtime && available.contains("XR_FB_swapchain_update_state_vulkan") &&
       (requested_extension("XR_KHR_vulkan_enable") || requested_extension("XR_KHR_vulkan_enable2"));
   if ((pico_vulkan || state->emulates("XR_FB_foveation")) && !state->emulates("XR_FB_swapchain_update_state") &&
-      requested_extension("XR_FB_swapchain_update_state")) {
+      listed("XR_FB_swapchain_update_state")) {
     state->update_chain = resolve<PFN_xrUpdateSwapchainFB>(next, *handle, "xrUpdateSwapchainFB");
     state->read_chain = resolve<PFN_xrGetSwapchainStateFB>(next, *handle, "xrGetSwapchainStateFB");
     state->pico_sampler = pico_vulkan && state->update_chain && state->read_chain;

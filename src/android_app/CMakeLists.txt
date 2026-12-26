@@ -154,7 +154,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --asset quest_layer/venture_quest_layer.json=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/venture_quest_layer.json
     --min-sdk ${VENTURE_ANDROID_API}
     --target-sdk ${VENTURE_ANDROID_TARGET_SDK}
-    --version ${PROJECT_VERSION} --version-name ${PROJECT_VERSION}-pico-play.1
+    --version ${PROJECT_VERSION} --version-name ${PROJECT_VERSION}-pico-play.2
     --work ${CMAKE_CURRENT_BINARY_DIR}/apk-work
     --out ${venture_apk}
   DEPENDS venture venture_quest_layer venture_platform_loader venture_vrapi venture_vrintegration venture_openxr_loader
@@ -169,12 +169,16 @@ add_custom_command(OUTPUT ${venture_apk}
 add_custom_target(venture_apk ALL DEPENDS ${venture_apk})
 
 # The test games of tools/android/headset_play_test.py: a Quest-style
-# NativeActivity for each ABI, which Venture imports, adapts and installs on
-# the emulator. Not part of the default build.
+# NativeActivity for each ABI, plus a PICO game with a Java splash screen
+# that launches the same native code. Not part of the default build.
 set(venture_test_game_dir ${CMAKE_BINARY_DIR}/test_game)
 file(MAKE_DIRECTORY ${venture_test_game_dir}/res)
 set(venture_test_game_apks)
-foreach(abi arm64-v8a armeabi-v7a)
+foreach(fixture arm64-v8a armeabi-v7a hosted)
+  set(abi ${fixture})
+  if(fixture STREQUAL "hosted")
+    set(abi arm64-v8a)
+  endif()
   if(abi STREQUAL "arm64-v8a")
     set(suffix a64)
     # Exercise a legacy manifest on the emulator. The adapted game's
@@ -193,24 +197,32 @@ foreach(abi arm64-v8a armeabi-v7a)
     set(depends venture_game_libraries_a32 ${venture_a32_test_game})
   endif()
   set(SUFFIX ${suffix})
-  configure_file(${PROJECT_SOURCE_DIR}/tests/android/test_game/AndroidManifest.xml
-    ${venture_test_game_dir}/${abi}/AndroidManifest.xml @ONLY)
-  set(apk ${venture_test_game_dir}/testgame-${abi}.apk)
+  set(source ${PROJECT_SOURCE_DIR}/tests/android/test_game)
+  set(res ${venture_test_game_dir}/res)
+  set(java)
+  if(fixture STREQUAL "hosted")
+    set(source ${source}/hosted)
+    set(res ${source}/res)
+    set(java --java ${source}/Splash.java)
+    list(APPEND depends ${source}/Splash.java ${res}/values/startup.xml)
+  endif()
+  configure_file(${source}/AndroidManifest.xml ${venture_test_game_dir}/${fixture}/AndroidManifest.xml @ONLY)
+  set(apk ${venture_test_game_dir}/testgame-${fixture}.apk)
   add_custom_command(OUTPUT ${apk}
     COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/tools/android/build_apk.py
       --build-tools ${VENTURE_ANDROID_BUILD_TOOLS}
       --android-jar ${VENTURE_ANDROID_JAR}
       --java-home ${VENTURE_ANDROID_JAVA_HOME}
-      --manifest ${venture_test_game_dir}/${abi}/AndroidManifest.xml
-      --res ${venture_test_game_dir}/res
+      --manifest ${venture_test_game_dir}/${fixture}/AndroidManifest.xml
+      --res ${res} ${java}
       --abi ${abi} ${libs}
       --strip ${CMAKE_STRIP}
       --min-sdk ${TEST_GAME_MIN_SDK} --target-sdk 32 --version 1.0
-      --work ${venture_test_game_dir}/${abi}/work
+      --work ${venture_test_game_dir}/${fixture}/work
       --out ${apk}
-    DEPENDS ${depends} ${PROJECT_SOURCE_DIR}/tests/android/test_game/AndroidManifest.xml
+    DEPENDS ${depends} ${source}/AndroidManifest.xml
       ${PROJECT_SOURCE_DIR}/tools/android/build_apk.py
-    COMMENT "Packaging the ${abi} test game"
+    COMMENT "Packaging the ${fixture} test game"
     VERBATIM)
   list(APPEND venture_test_game_apks ${apk})
 endforeach()

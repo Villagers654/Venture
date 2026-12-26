@@ -7,6 +7,7 @@
 #include "common/digest.h"
 #include "common/json.h"
 #include "common/log.h"
+#include "common/meta/store.h"
 #include "common/paths.h"
 
 namespace venture::android {
@@ -65,6 +66,22 @@ std::string player_package(std::string_view game_package) {
     throw std::runtime_error("Invalid game package for Venture Play.");
   const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(game_package.data()), game_package.size());
   return std::string(kPlayerPrefix) + "g" + digest::sha256(bytes).substr(0, 32);
+}
+
+ExpansionNames player_expansions(const meta::Plan& plan) {
+  ExpansionNames names;
+  const auto player = player_package(plan.package);
+  for (const auto& f : plan.files) {
+    if (f.kind != "obb" || !meta::expansion_name(f.name, plan.package)) continue;
+    // The expansion version can be older than the APK. Keep the prefix
+    // from the store filename, including its exact version.
+    const auto prefix = f.name.substr(0, f.name.size() - plan.package.size() - 4);
+    names.emplace(f.name, prefix + player + ".obb");
+  }
+  for (const auto& [_, target] : names)
+    if (std::ranges::find(plan.files, target, &meta::File::name) != plan.files.end())
+      throw std::runtime_error("An expansion filename conflicts with another file in this game.");
+  return names;
 }
 
 void register_player(const std::filesystem::path& data, const HeadsetGame& game) {

@@ -4,11 +4,15 @@
 // these packages, for the account each was installed for.
 #pragma once
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace venture::meta {
+struct Plan;
+}
 namespace venture::android {
 struct HeadsetGame {
   std::string package;
@@ -24,6 +28,10 @@ struct HeadsetGame {
 // signed game's store identity. Never accept a package name from a caller.
 inline constexpr std::string_view kPlayerPrefix = "org.venture_emu.play.";
 std::string player_package(std::string_view game_package);
+// Only Android expansion files follow the installed package name. Store
+// assets keep the names the game's Platform calls request.
+using ExpansionNames = std::map<std::string, std::string>;
+ExpansionNames player_expansions(const meta::Plan& plan);
 void register_player(const std::filesystem::path& data, const HeadsetGame& game);
 std::optional<HeadsetGame> find_player(const std::filesystem::path& data, std::string_view caller);
 

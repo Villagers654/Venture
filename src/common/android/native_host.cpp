@@ -278,8 +278,11 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
   // where Android allows a system library only when the manifest declares it:
   // the one the manifest for the game's ABI names (a 32-bit game on a device
   // with both gets the 32-bit runtime's).
+  // The player has its own manifest. A declaration that already existed in
+  // the game does not give the player access to that runtime.
   if (const auto library = host.xr_system_libraries.find(out.abi);
-      xr && library != host.xr_system_libraries.end() && !contains(apk.native_libraries, library->second))
+      xr && library != host.xr_system_libraries.end() &&
+      ((use_player(host) && out.abi == kArm64) || !contains(apk.native_libraries, library->second)))
     out.native_libraries.push_back(library->second);
 
   // Meta's libraries stand in for services a Meta headset provides; replace
@@ -649,7 +652,7 @@ bool use_player(const HostProfile& host) {
 std::vector<std::uint8_t> player_manifest(std::span<const std::uint8_t> shell,
                                           std::span<const std::uint8_t> original,
                                           Plan plan, const std::string& player,
-                                          const Manifest& title) {
+                                          const Manifest& title, bool has_resources) {
   constexpr std::uint32_t kLabel = 0x01010001, kVersion = 0x0101021b, kVersionMajor = 0x01010576;
   auto doc = axml::parse(shell);
   auto& root = doc.root;
@@ -681,7 +684,8 @@ std::vector<std::uint8_t> player_manifest(std::span<const std::uint8_t> shell,
   auto& activity = child(app, "activity");
   const auto main = attribute_text(*launch.activity, kNameId, "name");
   if (main.empty()) throw std::runtime_error("The game's launch activity has no name.");
-  activity.set(kNameId, "name", class_name(main, package));
+  const auto entry_class = class_name(main, package);
+  activity.set(kNameId, "name", entry_class);
   const auto custom = attribute_text(input, kNameId, "name");
   if (!custom.empty()) app.set(kNameId, "name", class_name(custom, package));
   const auto& label = title.label;
@@ -691,23 +695,64 @@ std::vector<std::uint8_t> player_manifest(std::span<const std::uint8_t> shell,
     const bool staging = attribute_text(node, kNameId, "name") == "org.venture_emu.play.Stage";
     node.set(kAuthoritiesId, "authorities", player + (staging ? ".stage" : ".resources"));
   }
-  // NativeActivity, Unity and Unreal read startup values from the system's
-  // ActivityInfo. Resource references belong to the game, not the player.
-  auto literals = [](const axml::Node& from, axml::Node& to) {
+  // PackageManager resolves android:value and keeps android:resource as
+  // an ID. Neither can be supplied later by an in-process ResourcesLoader.
+  auto startup = [has_resources](const axml::Node& from, axml::Node& to) {
+    constexpr std::uint32_t kTheme = 0x01010000, kResource = 0x01010025;
+    // Android can read these styles before the game's first callback.
+    if (const auto* theme = from.attribute(kTheme, "theme");
+        theme && theme->type == axml::kReference && has_resources)
+      to.set_value(kTheme, "theme", theme->type, theme->data);
     for (const auto& meta : from.children) {
       if (meta.name != "meta-data") continue;
-      const auto* value = meta.attribute(kValueId, "value");
-      if (!value || value->type == axml::kReference) continue;
       const auto key = attribute_text(meta, kNameId, "name");
       if (key.empty()) continue;
       auto item = named("meta-data", key);
-      if (value->type == axml::kString) item.set(kValueId, "value", axml::text(*value));
-      else item.set_value(kValueId, "value", value->type, value->data);
+      if (const auto* resource = meta.attribute(kResource, "resource"); resource && resource->type == axml::kReference) {
+        if (!has_resources) continue;
+        item.set_value(kResource, "resource", resource->type, resource->data);
+      } else {
+        const auto* value = meta.attribute(kValueId, "value");
+        if (!value || (value->type == axml::kReference && !has_resources)) continue;
+        if (value->type == axml::kString) item.set(kValueId, "value", axml::text(*value));
+        else item.set_value(kValueId, "value", value->type, value->data);
+      }
+      // The player starts the real activity. A selected alias can override
+      // its target's native library or entry point for this particular launch.
+      if (from.name == "activity-alias")
+        std::erase_if(to.children, [&](const axml::Node& old) {
+          return old.name == "meta-data" && attribute_text(old, kNameId, "name") == key;
+        });
       to.children.push_back(std::move(item));
     }
   };
-  literals(*launch.activity, activity);
-  literals(input, app);
+  startup(*launch.activity, activity);
+  if (launch.alias) startup(*launch.alias, activity);
+  startup(input, app);
+
+  // A splash activity can start the engine with an explicit Intent and
+  // immediately finish. Android must know about that second activity. Keep
+  // every internal handoff in :game with no external entry or intent filters.
+  std::set<std::string> declared{entry_class};
+  for (const auto& component : input.children) {
+    if (component.text || component.name != "activity") continue;
+    const auto name = attribute_text(component, kNameId, "name");
+    if (name.empty()) continue;
+    const auto target = class_name(name, package);
+    if (!declared.insert(target).second) continue;
+    auto next = named("activity", target);
+    next.set(kProcessId, "process", ":game");
+    next.set_value(kExportedId, "exported", axml::kBoolean, 0);
+    for (const auto& [id, key] : {std::pair{kEnabledId, "enabled"}, {0x0101001du, "launchMode"},
+                                 {0x0101001eu, "screenOrientation"}, {0x0101001fu, "configChanges"},
+                                 {0x0101022du, "noHistory"}, {0x010102d3u, "hardwareAccelerated"}}) {
+      const auto* value = component.attribute(id, key);
+      if (value && value->type != axml::kString && (value->type != axml::kReference || has_resources))
+        next.set_value(id, key, value->type, value->data);
+    }
+    startup(component, next);
+    app.children.push_back(std::move(next));
+  }
 
   // Do not inherit arbitrary components, shared UIDs, permissions, backup
   // settings or exported providers. Keep game permission decisions in Android.

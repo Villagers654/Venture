@@ -871,6 +871,14 @@ class ManifestPermissions(unittest.TestCase):
                             ROOT / 'tests/android/ExpansionCopyTest.java'], check=True)
             subprocess.run(['java', '-ea', '-cp', work, 'org.venture_emu.venture.ExpansionCopyTest', work], check=True)
 
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'JDK required')
+    def test_player_exit_history_is_scoped_to_each_launch(self):
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(['javac', '-d', work,
+                            ROOT / 'src/android_app/java/org/venture_emu/venture/PlayerExits.java',
+                            ROOT / 'tests/android/PlayerExitsTest.java'], check=True)
+            subprocess.run(['java', '-ea', '-cp', work, 'org.venture_emu.venture.PlayerExitsTest'], check=True, timeout=20)
+
     def test_report_service_trust_is_scoped_to_dpaste(self):
         app = self.root.find('application')
         self.assertEqual(app.get(ANDROID + 'networkSecurityConfig'), '@xml/network_security_config')
@@ -969,11 +977,13 @@ class ManifestPermissions(unittest.TestCase):
         self.assertIn('target.package = android::player_package(plan.package);', play)
         self.assertIn('auto package = target.package;', play)
         install = play.index('"install", "(')
-        self.assertLess(install, play.index('copy_to_obb(package, files)'))
-        self.assertIn('text(env, package)', play[install:play.index('copy_to_obb(package, files)')])
+        self.assertIn('player ? android::player_expansions(plan)', play)
+        expansions = play.index('copy_expansions(package, files, {}, expansion_names)')
+        self.assertLess(install, expansions)
+        self.assertIn('text(env, package)', play[install:expansions])
         # A failed copy or launch must leave the first permission prompt pending.
         launch = play.index('check(call("launch"')
-        self.assertLess(play.index('copy_to_obb(package, files)'), launch)
+        self.assertLess(expansions, launch)
         self.assertLess(launch, play.index('paths::atomic_write(permissions_file(data, package), *pending_permissions)'))
 
 

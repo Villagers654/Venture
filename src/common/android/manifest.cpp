@@ -434,6 +434,46 @@ int locale_rank(const Candidate &c) {
 }
 }  // namespace
 
+std::vector<std::uint8_t> player_resources(const Archive &apk, std::string_view player) {
+  const auto *entry = apk.find("resources.arsc");
+  if (!entry || entry->size > kTableLimit) return {};
+  // ResTable_package has a fixed UTF-16 name immediately after the ID.
+  // Resources.getIdentifier(..., context.getPackageName()) uses that name.
+  if (player.size() >= 128 || !paths::safe_package(player))
+    throw std::runtime_error("Invalid player resource package name.");
+  auto bytes = apk.read(*entry, kTableLimit);
+  try {
+    const Table table(bytes);
+    for (const auto package : table.packages) {
+      constexpr std::size_t offset = 12, length = 128 * 2;
+      if (table.r.u16(package + 2) < offset + length || table.r.u32(package + 8) != 0x7f) continue;
+      // AssetManager groups packages by ID and accepts only the first name
+      // in each group. Mounting the original APK with the same 0x7f ID does
+      // not restore lookups by its name. For a conventional app table, give
+      // that name a dynamic package (ID 0). Android assigns its lookup IDs.
+      // Both packages share the string pool, resource files and original
+      // compiled references. Only the package chunk needs another copy.
+      const auto size = table.r.u32(package + 4);
+      if (table.r.u16(2) >= 12 && table.r.u32(4) == bytes.size() && table.r.u32(8) == 1 &&
+          table.packages.size() == 1 && table.r.u16(package + offset) && size <= kTableLimit - bytes.size()) {
+        const auto alias = bytes.size();
+        bytes.resize(alias + size);
+        std::copy_n(bytes.data() + package, size, bytes.data() + alias);
+        std::fill_n(bytes.data() + alias + 8, 4, std::uint8_t{});
+        bytes[8] = 2;  // packageCount
+        for (unsigned i = 0; i < 4; ++i) bytes[4 + i] = std::uint8_t(bytes.size() >> (8 * i));
+      }
+      auto *name = bytes.data() + package + offset;
+      std::fill_n(name, length, std::uint8_t{});
+      for (std::size_t i = 0; i < player.size(); ++i) name[2 * i] = std::uint8_t(player[i]);
+      return bytes;
+    }
+  } catch (const std::runtime_error &) {
+    // Leave tables Venture cannot interpret to Android's original APK loader.
+  }
+  return {};
+}
+
 std::string resource_string(std::span<const std::uint8_t> arsc, std::uint32_t id) {
   const Table table(arsc);
   auto value = resolve(table, id, [](const Candidate &a, const Candidate &b) { return locale_rank(a) > locale_rank(b); });

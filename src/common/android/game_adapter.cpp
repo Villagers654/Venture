@@ -79,6 +79,7 @@ static ApkEdit assemble(const fs::path& game, const native_host::Plan& plan, con
 
   ApkEdit edit;
   edit.player = !player.empty();
+  edit.unity_streaming_assets = edit.player && source.find(lib + "libunity.so");
   if (edit.player && (!a64 || plan.execution != native_host::Execution::native))
     fail("This game has no compatible ARM64 libraries.");
   if (plan.horizon_audio_fallback && a64) {
@@ -225,8 +226,22 @@ static ApkEdit assemble(const fs::path& game, const native_host::Plan& plan, con
     auto& pin = edit.bytes["assets/venture-play.sha256"];
     for (std::size_t i = 0; i < sha256.size(); i += 2)
       pin.push_back(std::uint8_t(hex.find(sha256[i]) * 16 + hex.find(sha256[i + 1])));
+    // Android attaches the game's Application before it starts providers.
+    // Resource IDs and PackageManager metadata must already work at attachment.
+    const auto xml = source.read(*manifest);
+    auto title = parse_manifest(xml);
+    auto resources = player_resources(source, player);
+    const bool has_resources = !resources.empty();
+    if (has_resources && title.label.empty() && title.label_id) {
+      try {
+        title.label = resource_string(resources, title.label_id);
+      } catch (const std::exception&) {
+        // The player label falls back to the title's package.
+      }
+    }
+    if (has_resources) edit.bytes["resources.arsc"] = std::move(resources);
     edit.bytes["AndroidManifest.xml"] = native_host::player_manifest(
-        bytes("assets/player/AndroidManifest.xml"), source.read(*manifest), plan, player, read_apk(game));
+        bytes("assets/player/AndroidManifest.xml"), xml, plan, player, title, has_resources);
   } else {
     edit.bytes["AndroidManifest.xml"] = native_host::adapt_manifest(source.read(*manifest), plan);
   }

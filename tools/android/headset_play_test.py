@@ -48,6 +48,7 @@ then --smoke-play. First, the arm64 test leaves the independently signed
 fixture installed and checks that Play refuses to replace it. For the fresh
 install it taps Install in the system's confirmation, then checks:
 - the game is installed for the expected ABI;
+- its own native process reads main and patch expansions by Android's installed name;
 - Android build-tools verify the signature on the installed test APK;
 - Venture identifies the game during synchronous SDK startup, both from
   Play and with the launcher process stopped, and the OpenXR loader
@@ -549,6 +550,8 @@ def cold_platform_check(abi: str, package: str, installed: str) -> list[str]:
     log = logcat()
     if f"done {abi}" not in log or f"serving {package} (app " not in log:
         return [f"{abi}: cold Platform service did not identify the game"]
+    if "expansions: main=1 patch=1" not in log:
+        return [f"{abi}: the second Play lost an expansion"]
     if installed != package and "verified private APK ready, player reused" not in log:
         return [f"{abi}: the second Play did not reuse the signed game"]
     # The emulator test imports its own local game without signing in.
@@ -574,17 +577,28 @@ def check_install_conflict(package: str, apk: Path) -> None:
 
 def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
     package = f"org.venture_emu.testgame.{SUFFIX[abi]}"
-    remote = f"{FILES}/{apk.name}"
     problems: list[str] = []
     installed = package
     if (os.environ.get("VENTURE_HEADSET_PICO") == "1" and abi == "arm64-v8a"
             and int(shell("getprop ro.build.version.sdk")) >= 30):
+        # A hosted game must get through application startup and then
+        # hand off from its Java splash screen to the private NativeActivity.
+        package = "org.venture_emu.testgame.splash"
+        apk = apk.with_name("testgame-hosted.apk")
+        if not apk.is_file():
+            sys.exit(f"headset_play_test: {apk} is missing: build venture_test_game_apks")
         installed = "org.venture_emu.play.g" + hashlib.sha256(package.encode()).hexdigest()[:32]
         shell(f"pm uninstall {installed}", check=False)
+    remote = f"{FILES}/{apk.name}"
     shell(f"pm uninstall {package}", check=False)
     shell(f"rm -rf /sdcard/Android/obb/{package}", check=False)
     adb("push", str(apk), remote)
     shell(f"chmod 644 {remote}")
+    # Use only our emulator fixture's source files. The game itself computes
+    # the destination from the OBB folder Android gives its NativeActivity.
+    for kind in ("main", "patch"):
+        expansion = f"{FILES}/{kind}.1.{package}.obb"
+        shell(f"printf %s {kind} > {expansion} && chmod 644 {expansion}")
 
     print(f"headset_play_test: {abi}: importing")
     logcat = run_venture(["--smoke-import", remote, "--smoke-import-start"])
@@ -622,7 +636,11 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
         return problems
 
     problems += game_checks(abi, installed, log)
+    if "expansions: main=1 patch=1" not in log:
+        problems.append(f"{abi}: the game could not read its main and patch expansions")
     if installed != package:
+        if "startup resources and metadata loaded" not in log:
+            problems.append(f"{abi}: the splash screen did not resolve startup resources and metadata")
         if "verified private APK ready, player installed" not in log:
             problems.append(f"{abi}: the first Play did not verify and stage the publisher APK")
         if shell(f"pm path {package}", check=False).strip():
@@ -652,7 +670,7 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
                 f"Runs: natively, {abi}", "Replaced: libvrapi.so with Venture's VrApi",
                 "Replaced: libopenxr_loader.so with the Khronos loader",
                 "signed by Venture: yes, adapted by this Venture: yes", "=== platform.log", "=== vrapi.log",
-                "Game records since last setup:", "Platform log, VrApi log",
+                "Game records since last setup:", "Platform log, VrApi log", "OpenXR loader initialized",
                 "Venture's Platform loader is attached", f"vrapi for {abi}"]
     if installed != package:
         expected.extend(["Hosted APK: verified during setup", "resources mounted", "activity created"])

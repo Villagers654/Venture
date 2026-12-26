@@ -14,6 +14,10 @@
 #include "common/library/mods.h"
 #include "common/steam_library.h"
 #include "common/json.h"
+#ifdef __ANDROID__
+#include "common/android/manifest.h"
+#include "common/platform/android/jni.h"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -1516,8 +1520,23 @@ fs::path write_debug_report(const DebugReport &request) {
   auto now = std::chrono::system_clock::now();
   std::string out = "Venture debug report\n";
   out += std::format("Created: {}\n", local_time(now, "%Y-%m-%d %H:%M:%S %z"));
-  out += std::format("Venture: {} ({} build)\n", request.version,
-                     update::prerelease(request.version) ? "experimental" : "stable");
+  // A manual Android diagnostic can carry a different versionName from
+  // the core. Identify it in reports without changing the updater's version.
+  auto version = request.version;
+#ifdef __ANDROID__
+  try {
+    if (android::ready()) {
+      const auto apk = android::read_apk(android::app().apk);
+      if (!apk.version_name.empty()) version = apk.version_name;
+    }
+  } catch (const std::exception &) {
+    // A package update can replace the APK while the report is being made.
+  }
+#endif
+  if (version != request.version)
+    out += std::format("Venture: {} (Android APK, core {})\n", version, request.version);
+  else
+    out += std::format("Venture: {} ({} build)\n", version, update::prerelease(version) ? "experimental" : "stable");
   try {
     const auto settings = library::Settings::load(request.data);
     out += std::format("Update channel: {}{}\n", settings.experimental_updates ? "experimental" : "stable",

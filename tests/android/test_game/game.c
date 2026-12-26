@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -99,9 +100,26 @@ static void check_loader(ANativeActivity* activity) {
   say("openxr: layer before=%d init=%d after=%d", early, result, has_quest_layer(enumerate));
 }
 
+// Engines resolve Android expansions by the package name on the device.
+// Check from the game's UID, including on emulators where adb cannot list it.
+static int expansion(const char* folder, const char* kind) {
+  const char* slash = folder ? strrchr(folder, '/') : NULL;
+  if (!slash || !slash[1]) return 0;
+  char path[1024];
+  int count = snprintf(path, sizeof(path), "%s/%s.1.%s.obb", folder, kind, slash + 1);
+  if (count < 0 || (size_t)count >= sizeof(path)) return 0;
+  FILE* file = fopen(path, "rb");
+  if (!file) return 0;
+  char data[16] = {0};
+  size_t size = fread(data, 1, sizeof(data), file);
+  fclose(file);
+  return size == strlen(kind) && !memcmp(data, kind, size);
+}
+
 static void run(ANativeActivity* activity) {
   JNIEnv* env = activity->env;
   say("start %s", GAME_ABI);
+  say("expansions: main=%d patch=%d", expansion(activity->obbPath, "main"), expansion(activity->obbPath, "patch"));
 
   void* platform = dlopen("libovrplatformloader.so", RTLD_NOW);
   if (!platform) {

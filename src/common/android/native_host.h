@@ -204,7 +204,7 @@ bool use_player(const HostProfile& host);
 std::vector<std::uint8_t> player_manifest(std::span<const std::uint8_t> shell,
                                           std::span<const std::uint8_t> original,
                                           Plan plan, const std::string& player,
-                                          const Manifest& title);
+                                          const Manifest& title, bool has_resources);
 
 // Names the adapted game and the Venture app share.
 inline constexpr std::string_view kVenturePackage = "org.venture_emu.venture";

@@ -128,6 +128,15 @@ auto native_extensions() {
                                   "XR_FB_composition_layer_image_layout", "XR_KHR_composition_layer_cylinder",
                                   "XR_KHR_composition_layer_equirect", "XR_KHR_composition_layer_equirect2"};
   if (host.surface || host.hands) names.push_back("XR_BD_controller_interaction");
+  if (host.partial_graphics) {
+    names.push_back("XR_FB_foveation");
+    names.push_back("XR_FB_foveation_configuration");
+    names.push_back("XR_FB_foveation_vulkan");
+    names.push_back("XR_META_foveation_eye_tracked");
+    names.push_back("XR_KHR_vulkan_enable2");
+    names.push_back("XR_FB_swapchain_update_state_opengl_es");
+    names.push_back("XR_FB_swapchain_update_state_android_surface");
+  }
   if (host.hands) {
     names.push_back("XR_EXT_hand_tracking");
     if (host.native_aim) names.push_back("XR_FB_hand_tracking_aim");
@@ -159,8 +168,9 @@ XrResult XRAPI_CALL create_instance(const XrInstanceCreateInfo* info, const XrAp
   for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
     const auto* name = info->enabledExtensionNames[i];
     if (!native.contains(name)) return XR_ERROR_EXTENSION_NOT_PRESENT;
-    CHECK(requested.insert(name).second);
+    if (!requested.insert(name).second) return XR_ERROR_VALIDATION_FAILURE;
   }
+  if (host.partial_graphics && requested != native) return XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED;
   CHECK(requested == native);
   *out = instance;
   return XR_SUCCESS;
@@ -569,6 +579,20 @@ std::function<PFN_xrVoidFunction(const char*)> start_layer(XrInstance& xr) {
       "XR_FB_swapchain_update_state_vulkan", "XR_KHR_opengl_es_enable", "XR_FB_composition_layer_image_layout",
       "XR_KHR_composition_layer_cylinder", "XR_KHR_composition_layer_equirect", "XR_KHR_composition_layer_equirect2"};
   if (host.surface || host.hands) names.push_back("XR_BD_controller_interaction");
+  if (host.partial_graphics) {
+    // Two plug-ins request overlapping graphics extensions and each
+    // assumes the other one will enable the base extensions.
+    std::erase_if(names, [](std::string_view name) {
+      return name == "XR_KHR_vulkan_enable" || name == "XR_KHR_opengl_es_enable" ||
+             name == "XR_FB_swapchain_update_state";
+    });
+    names.push_back("XR_KHR_vulkan_enable2");
+    names.push_back("XR_META_foveation_eye_tracked");
+    names.push_back("XR_FB_foveation_vulkan");
+    names.push_back("XR_FB_swapchain_update_state_vulkan");
+    names.push_back("XR_FB_swapchain_update_state_opengl_es");
+    names.push_back("XR_FB_swapchain_update_state_android_surface");
+  }
   if (host.hands) {
     names.push_back("XR_EXT_hand_tracking");
     names.push_back("XR_FB_hand_tracking_mesh");
@@ -577,7 +601,7 @@ std::function<PFN_xrVoidFunction(const char*)> start_layer(XrInstance& xr) {
     if (host.game_interaction) names.push_back("XR_EXT_hand_interaction");
   }
   if (host.surface) {
-    names.push_back("XR_KHR_android_surface_swapchain");
+    if (!host.partial_graphics) names.push_back("XR_KHR_android_surface_swapchain");
     names.push_back("XR_FB_android_surface_swapchain_create");
   }
   XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};

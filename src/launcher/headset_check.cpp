@@ -155,6 +155,15 @@ std::string describe_activity(const std::filesystem::path& obb) {
   }
   if (modified(folder / "platform.log") >= start) events.emplace_back("Platform log");
   if (modified(folder / "vrapi.log") >= start) events.emplace_back("VrApi log");
+  const auto loader = folder / "openxr-loader.log";
+  if (modified(loader) >= start) {
+    std::ifstream file(loader, std::ios::binary);
+    char status[32];
+    file.read(status, sizeof status);
+    const std::string_view result(status, std::size_t(file.gcount()));
+    for (const char* marker : {"initialized", "no application", "initialization failed", "link failed"})
+      if (result == marker) events.emplace_back(std::string("OpenXR loader ") + marker);
+  }
   const auto xr = folder / "questlayer.log";
   if (modified(xr) >= start) {
     events.emplace_back("OpenXR layer log");
@@ -164,12 +173,31 @@ std::string describe_activity(const std::filesystem::path& obb) {
     std::string prefix(32768, '\0');
     file.read(prefix.data(), std::streamsize(prefix.size()));
     prefix.resize(std::size_t(file.gcount()));
-    for (const char* marker : {"instance creation failed", "session created",
+    if (prefix.contains("] instance creation failed")) {
+      events.emplace_back("instance creation failed");
+      // Games can probe several configurations. Keep the actual OpenXR
+      // results without copying extension lists or free text from the log.
+      for (const auto* code : {"XR_ERROR_VALIDATION_FAILURE", "XR_ERROR_RUNTIME_FAILURE",
+                               "XR_ERROR_OUT_OF_MEMORY", "XR_ERROR_API_VERSION_UNSUPPORTED",
+                               "XR_ERROR_INITIALIZATION_FAILED", "XR_ERROR_FUNCTION_UNSUPPORTED",
+                               "XR_ERROR_EXTENSION_NOT_PRESENT", "XR_ERROR_LIMIT_REACHED",
+                               "XR_ERROR_API_LAYER_NOT_PRESENT", "XR_ERROR_PERMISSION_INSUFFICIENT",
+                               "XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED", "XR_ERROR_RUNTIME_UNAVAILABLE",
+                               "XR_ERROR_NAME_INVALID"})
+        if (prefix.contains(std::string("] instance creation failed: ") + code + ";"))
+          events.emplace_back(code);
+      if (prefix.contains("] instance creation failed: the runtime lacks a core function"))
+        events.emplace_back("missing core function");
+    }
+    if (prefix.contains("] created on ") || prefix.contains("] created;"))
+      events.emplace_back("instance created");
+    for (const char* marker : {"session created",
                                "projection frame accepted", "passthrough frame accepted",
                                "shim: clipped a projection rectangle", "shim: clipped an overlay rectangle",
                                "shim: kept PICO's default Vulkan sampler", "shim: kept PICO's default passthrough style",
                                "shim: using PICO's Android Surface queue", "shim: derived hand outputs from PICO joints",
                                "shim: using PICO hand interaction",
+                               "shim: removed duplicate PICO instance extensions", "shim: enabled PICO swapchain dependencies",
                                "shim: protected the Android game looper at OpenXR startup",
                                "scene: room layout available", "scene: no usable entities", "scene: no complete room layout",
                                "scene: spatial data permission denied", "scene: query failed"})

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace venture::android {
@@ -49,6 +50,10 @@ bool launches_2d(const Manifest &m);
 // their views in the engine's packages, if at all.
 bool uses_android_views(const fs::path &apk, std::string_view package);
 Manifest read_apk(std::span<const std::uint8_t> apk);  // an APK in memory
+// Give a player's copy of the app resource table its installed namespace.
+// Keep compiled IDs intact and the original name available for string lookups.
+class Archive;
+std::vector<std::uint8_t> player_resources(const Archive &apk, std::string_view player);
 // resources.arsc lookups as Android resolves them for an en-US device. Both
 // follow references and return an empty string for missing or odd entries.
 std::string resource_string(std::span<const std::uint8_t> arsc, std::uint32_t id);

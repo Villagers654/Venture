@@ -66,6 +66,10 @@ final class Installer {
         return Player.verify(source, packageName, version);
     }
 
+    static String playerExit(String player, boolean selected) {
+        return Player.exits.reason(player, selected ? Player.exitCheck(player) : null);
+    }
+
     static String preparePlayer(String player, String source) {
         return Player.prepare(player, source);
     }
@@ -276,7 +280,7 @@ final class Installer {
      * Copies the game's expansion and asset files (and their catalog, plan.json)
      * into Android/obb/<package>, where the game reads them, replacing older copies.
      */
-    static String copyObbs(String packageName, String[] files, String subdir) {
+    static String copyObbs(String packageName, String[] files, String subdir, String[] targets) {
         if (!GameKey.signs(Native.appContext.getPackageManager(), packageName)) return UNVERIFIED_GAME;
         String access = obbAccess();
         if (access != null) return access;
@@ -287,8 +291,8 @@ final class Installer {
         // storage groups of an already running process. Only in that case
         // use Venture's private worker, started after the user's grant.
         if (Build.VERSION.SDK_INT >= 30 && ((!folder.isDirectory() && !folder.mkdirs()) || !folder.canWrite()))
-            return ExpansionFiles.copy(Native.appContext, packageName, files, subdir);
-        return copyFiles(folder, files);
+            return ExpansionFiles.copy(Native.appContext, packageName, files, subdir, targets);
+        return copyFiles(folder, files, targets);
     }
 
     static String prepareFolder(File folder) {
@@ -308,17 +312,20 @@ final class Installer {
         }
     }
 
-    static String copyFiles(File folder, String[] files) {
+    static String copyFiles(File folder, String[] files, String[] targets) {
         String error = prepareFolder(folder);
         if (error != null) return error;
-        ExpansionCopy plan = new ExpansionCopy(folder, files, 0);
+        ExpansionCopy plan = new ExpansionCopy(folder, files, targets, 0);
         if (plan.pending.isEmpty()) return null;
         String shortage = checkSpace(folder, plan);
         if (shortage != null) return shortage;
         byte[] buffer = new byte[1 << 20];
-        for (File source : plan.pending) {
-            File target = new File(folder, source.getName());
-            File partial = new File(folder, source.getName() + ".part");
+        for (ExpansionCopy.Entry file : plan.pending) {
+            File source = file.source, target = file.target, partial = file.partial;
+            if (file.previous != null) {
+                if (!file.previous.renameTo(target)) return "Could not place " + target + ".";
+                continue;
+            }
             try (InputStream in = new FileInputStream(source); OutputStream out = new FileOutputStream(partial)) {
                 for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
             } catch (IOException e) {
@@ -326,7 +333,7 @@ final class Installer {
                 // Another download can consume space after the initial check.
                 if (e.getCause() instanceof android.system.ErrnoException
                         && ((android.system.ErrnoException) e.getCause()).errno == android.system.OsConstants.ENOSPC) {
-                    shortage = checkSpace(folder, new ExpansionCopy(folder, files, 0));
+                    shortage = checkSpace(folder, new ExpansionCopy(folder, files, targets, 0));
                     return shortage != null ? shortage : "The headset ran out of space while copying expansion files. "
                             + "Free space and press Play again.";
                 }
@@ -393,6 +400,8 @@ final class Installer {
             } else {
                 Device.start(intent);
             }
+            if (packageName.startsWith("org.venture_emu.play."))
+                Player.exits.launched(packageName, Player.exitCheck(packageName));
             return null;
         } catch (Exception e) {
             return "Could not start the game: " + e.getMessage();

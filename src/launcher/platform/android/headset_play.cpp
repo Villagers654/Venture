@@ -296,7 +296,7 @@ std::string stamp(const meta::Plan& plan, const std::vector<nh::LayerProvider>* 
   const auto* apk = first(plan, "apk");
   auto out = plan.binary_id + " " + std::string(kAdaptation) + " " + (apk ? apk->sha256 : "") +
              (g_runtime_file.empty() ? "" : " smoke");
-  if (plan.package.starts_with(android::kPlayerPrefix)) out += " player-1";
+  if (plan.package.starts_with(android::kPlayerPrefix)) out += " player-4";
   if (layers) {
     out += " layers";
     for (const auto& provider : *layers) out += " " + provider.key();
@@ -370,19 +370,33 @@ Installed installed(const meta::Plan& plan, const fs::path& data, const std::vec
 }
 
 // Copies the files that exist into Android/obb/<package> (Installer.copyObbs).
-void copy_to_obb(const std::string& package, const std::vector<fs::path>& files,
-                 const std::string& subdir = {}) {
-  std::vector<std::string> present;
+void copy_expansions(const std::string& package, const std::vector<fs::path>& files,
+                     const std::string& subdir, const android::ExpansionNames& names) {
+  std::vector<const fs::path*> present;
   for (const auto& path : files)
-    if (std::error_code ec; fs::is_regular_file(path, ec)) present.push_back(paths::utf8(path));
+    if (std::error_code ec; fs::is_regular_file(path, ec)) present.push_back(&path);
   if (present.empty()) return;
   JNIEnv* env = jni::env();
-  jni::LocalFrame frame(env, int(present.size()) + 8);
-  auto array = env->NewObjectArray(jsize(present.size()), env->FindClass("java/lang/String"), nullptr);
-  for (std::size_t i = 0; i < present.size(); ++i)
-    env->SetObjectArrayElement(array, jsize(i), text(env, present[i]));
-  check(call("copyObbs", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-             text(env, package), array, text(env, subdir)));
+  jni::LocalFrame frame(env);
+  const auto strings = env->FindClass("java/lang/String");
+  auto array = env->NewObjectArray(jsize(present.size()), strings, nullptr);
+  auto targets = names.empty() ? nullptr : env->NewObjectArray(jsize(present.size()), strings, nullptr);
+  check(jni::take_exception(env));
+  for (std::size_t i = 0; i < present.size(); ++i) {
+    jni::LocalFrame file(env);  // Thousands of assets need only two temporary strings at a time.
+    env->SetObjectArrayElement(array, jsize(i), java_path(env, *present[i]));
+    if (!targets) continue;
+    const auto name = paths::utf8(present[i]->filename());
+    if (auto it = names.find(name); it != names.end())
+      env->SetObjectArrayElement(targets, jsize(i), text(env, it->second));
+  }
+  check(call("copyObbs", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;",
+             text(env, package), array, text(env, subdir), targets));
+}
+
+void copy_to_obb(const std::string& package, const std::vector<fs::path>& files,
+                 const std::string& subdir = {}) {
+  copy_expansions(package, files, subdir, {});
 }
 
 struct AssetRoute {
@@ -477,6 +491,7 @@ void play(const library::Install& install, const std::string& account, const fs:
     target.package = android::player_package(plan.package);
     log::info("headset", "PICO hosted launch for {} using {}", plan.package, target.package);
   }
+  const auto expansion_names = player ? android::player_expansions(plan) : android::ExpansionNames{};
   const auto previous = installed(target, data, enabled);
   // A different signer (or a lost Keystore key) cannot update an existing
   // install. Stop before preparing any files for this package.
@@ -706,7 +721,7 @@ void play(const library::Install& install, const std::string& account, const fs:
   files.push_back(install.directory / "plan.json");
   files.push_back(config);
   status("Copying the game's expansion files\xE2\x80\xA6");
-  copy_to_obb(package, files);
+  copy_expansions(package, files, {}, expansion_names);
   register_game();
   reset_platform_session(package);
   // Asset downloads the game asks for while it runs.
@@ -796,6 +811,14 @@ Check check(const std::vector<library::Install>& installs,
       if (game.adapted_current && paths::safe_name(target.package)) {
         const auto obb = game_obb(target.package);
         if (obb.is_absolute()) out.text += describe_activity(obb);
+        // Other games can contribute only a cached exit from this run.
+        if (target.package != game.package) {
+          JNIEnv* env = jni::env();
+          jni::LocalFrame frame(env);
+          const auto reason = call("playerExit", "(Ljava/lang/String;Z)Ljava/lang/String;",
+                                   text(env, target.package), jboolean(package == game.package));
+          if (!reason.empty()) out.text += "Android game exit: " + reason + "\n";
+        }
       }
     }
     if (installs.empty()) out.text += "\nNo games installed in Venture.\n";

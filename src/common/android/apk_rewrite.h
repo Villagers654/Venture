@@ -18,9 +18,11 @@ struct ApkEdit {
   // Entries written in, by name, replacing any the game has.
   std::map<std::string, std::vector<std::uint8_t>> bytes;  // small ones (manifest, dex)
   std::map<std::string, fs::path> files;                   // large ones (libraries)
-  // The player package contains Venture's own dex and manifest. Android
-  // installs its ARM64 native dependencies. The guest APK stays intact.
+  // The player carries Venture's dex and manifest, ARM64 dependencies and
+  // startup resources and Unity data read directly from the package ZIP.
+  // The signed game APK stays intact and supplies the game's code and assets.
   bool player = false;
+  bool unity_streaming_assets = false;  // Application.streamingAssetsPath opens arbitrary assets by ZIP path
 };
 // Entries copied from the game: everything but its v1 signature
 // (META-INF/MANIFEST.MF, *.SF, *.RSA, *.DSA, *.EC) and what `edit` replaces.

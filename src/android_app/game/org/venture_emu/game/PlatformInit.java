@@ -17,8 +17,11 @@ import android.os.Bundle;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.Locale;
 import android.content.res.Configuration;
@@ -67,7 +70,7 @@ public class PlatformInit extends ContentProvider {
         if (context == null) return false;
         File obb = context.getObbDir();
         applyGameSettings(context, obb);
-        if (xr == Xr.OPENXR) loadOpenXr(context.getApplicationContext());
+        if (xr == Xr.OPENXR) recordLoader(obb, loadOpenXr(context.getApplicationContext()));
         if (!platform) return true;
         try {
             System.loadLibrary("ovrplatformloader");
@@ -85,14 +88,32 @@ public class PlatformInit extends ContentProvider {
     // Older engines can enumerate layers before calling xrInitializeLoaderKHR.
     // Give the Khronos loader the app's AssetManager in time to discover
     // them. Engines may still initialize it with their own Android activity.
-    private static void loadOpenXr(Context application) {
-        if (application == null) return;
+    private static String loadOpenXr(Context application) {
+        if (application == null) return "no application";
         try {
             System.loadLibrary("openxr_loader");
             int result = nativeInitLoader(application);
-            if (result < 0) android.util.Log.w("Venture", "[xr] Loader initialization returned " + result);
+            if (result >= 0) return "initialized";
+            android.util.Log.w("Venture", "[xr] Loader initialization returned " + result);
+            return "initialization failed";
         } catch (UnsatisfiedLinkError e) {
             android.util.Log.w("Venture", "[xr] Could not initialize the OpenXR loader at startup", e);
+            return "link failed";
+        }
+    }
+
+    // The engine may exit before it tries xrCreateInstance, when there is
+    // no layer log. Save only this process's fixed startup result.
+    private static void recordLoader(File obb, String result) {
+        if (obb == null) return;
+        try {
+            File folder = new File(obb, "venture");
+            if (!folder.isDirectory() && !folder.mkdirs()) return;
+            try (FileOutputStream out = new FileOutputStream(new File(folder, "openxr-loader.log"))) {
+                out.write(result.getBytes(StandardCharsets.US_ASCII));
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Optional diagnostics cannot prevent launch.
         }
     }
 

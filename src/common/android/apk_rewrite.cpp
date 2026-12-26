@@ -125,6 +125,26 @@ class Writer {
 // reproducible.
 constexpr std::uint16_t kTime = 0, kDate = (2008 - 1980) << 9 | 1 << 5 | 1;
 
+// ResourcesLoader covers AssetManager, not direct reads of the installed
+// APK. Unity streaming assets can live anywhere under !/assets/, and Unreal
+// can package its entire expansion as main.obb.png. Leave loader manifests
+// to the approved OpenXR layer list and baseline profiles to the player.
+bool player_data(std::string_view name, const ApkEdit& edit) {
+  if (name.starts_with("assets/")) {
+    if (name.starts_with("assets/openxr/") || name.starts_with("assets/dexopt/")) return false;
+    if (!edit.unity_streaming_assets && !name.starts_with("assets/bin/Data/") &&
+        !name.starts_with("assets/aa/") && name != "assets/main.obb.png") return false;
+  } else if (!name.starts_with("res/") || !edit.bytes.contains("resources.arsc")) return false;
+  if (name.contains('\\')) return false;
+  for (;;) {
+    const auto slash = name.find('/');
+    const auto part = name.substr(0, slash);
+    if (part.empty() || part == "." || part == "..") return false;
+    if (slash == name.npos) return true;
+    name.remove_prefix(slash + 1);
+  }
+}
+
 bool is_signature(const std::string& name) {
   if (!name.starts_with("META-INF/") || name.find('/', 9) != std::string::npos) return false;
   auto upper = name;
@@ -141,8 +161,9 @@ std::uint32_t stored_alignment(const std::string& name) {
 bool kept_from_game(const std::string& name, const ApkEdit& edit) {
   if (edit.player) {
     constexpr std::string_view prefix = "lib/arm64-v8a/";
-    if (!name.starts_with(prefix) || !name.ends_with(".so") ||
-        name.find_first_of("/\\", prefix.size()) != std::string::npos) return false;
+    const bool native = name.starts_with(prefix) && name.ends_with(".so") &&
+                        name.find_first_of("/\\", prefix.size()) == std::string::npos;
+    if (!native && !player_data(name, edit)) return false;
   }
   return !is_signature(name) && !edit.bytes.contains(name) && !edit.files.contains(name);
 }
@@ -185,6 +206,7 @@ void rewrite_apk(const fs::path& source, const ApkEdit& edit, const fs::path& ou
     w.header(e);
     in.seekg(std::streamoff(data));
     for (auto left = e.compressed; left;) {
+      if (stop.stop_requested()) fail("stopped");
       const auto n = std::size_t(std::min<std::uint64_t>(left, buffer.size()));
       if (!in.read(buffer.data(), std::streamsize(n))) fail("short entry: " + name);
       w.write(buffer.data(), n);
@@ -201,7 +223,8 @@ void rewrite_apk(const fs::path& source, const ApkEdit& edit, const fs::path& ou
     e.date = kDate;
     e.size = bytes.size();
     e.crc = std::uint32_t(mz_crc32(MZ_CRC32_INIT, bytes.data(), bytes.size()));
-    if (stored_alignment(name) > 4 || dex::is_entry(name)) {
+    // Apps targeting Android 11+ require an uncompressed, aligned resource table.
+    if (stored_alignment(name) > 4 || dex::is_entry(name) || name == "resources.arsc") {
       e.compressed = e.size;
       w.header(e);
       w.write(bytes.data(), bytes.size());

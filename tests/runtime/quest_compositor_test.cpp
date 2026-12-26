@@ -39,10 +39,24 @@ TEST_CASE("OpenXR subimage intersections cannot wrap or turn a missing image int
   CHECK(narrow.angleUp == original.angleUp);
 }
 
+TEST_CASE("PICO receives each graphics prerequisite once when engine plug-ins omit dependencies") {
+  host = {};
+  host.surface = host.partial_graphics = true;
+  host.native_hints = true;
+  XrInstance xr{};
+  const auto proc = start_layer(xr);
+  XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};
+  XrSession game{};
+  REQUIRE(reinterpret_cast<PFN_xrCreateSession>(proc("xrCreateSession"))(xr, &info, &game) == XR_SUCCESS);
+  CHECK(reinterpret_cast<PFN_xrDestroySession>(proc("xrDestroySession"))(game) == XR_SUCCESS);
+  CHECK(reinterpret_cast<PFN_xrDestroyInstance>(proc("xrDestroyInstance"))(xr) == XR_SUCCESS);
+}
+
 TEST_CASE("Spatial SDK video uses the native Android Surface and preserves runtime errors") {
   host = {};
   host.surface = true;
   SUBCASE("PICO handles the KHR Surface and the layer consumes only the queue hints") {}
+  SUBCASE("the plug-in omitted the KHR Surface and sampler prerequisites") { host.partial_graphics = true; }
   SUBCASE("a runtime that implements Meta's extension receives the entire chain") { host.native_hints = true; }
   XrInstance xr{};
   const auto proc = start_layer(xr);

@@ -60,6 +60,7 @@ public class VentureActivity extends SDLActivity {
             pausedClipboard = null;
         }
         DownloadService.onVisible();
+        Player.exits.onVisible();
     }
 
     @Override public void onPause() {

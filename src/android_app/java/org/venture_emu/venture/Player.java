@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.venture;
 
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -10,6 +11,8 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import com.android.apksig.ApkVerifier;
 import java.io.File;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
 
 /** Launcher side of a Play install. No game classes are ever loaded here. */
 final class Player {
@@ -35,14 +38,63 @@ final class Player {
         }
     }
 
-    static String prepare(String player, String source) {
-        Context context = Native.appContext;
+    private static String stage(Context context, String player) {
         PackageManager pm = context.getPackageManager();
         String authority = player + ".stage";
+        ProviderInfo target = pm.resolveContentProvider(authority, 0);
+        return target != null && player.equals(target.packageName)
+                && "org.venture_emu.play.Stage".equals(target.name) && GameKey.signs(pm, player)
+                ? authority : null;
+    }
+
+    // The description of an exit can contain arbitrary app data. Report
+    // only known reason labels and Android's exit code or signal number.
+    static String describeExit(int reason, int status) {
+        switch (reason) {
+            case ApplicationExitInfo.REASON_EXIT_SELF: return "game exited with code " + status;
+            case ApplicationExitInfo.REASON_SIGNALED: return "terminated by signal " + status;
+            case ApplicationExitInfo.REASON_LOW_MEMORY: return "low memory";
+            case ApplicationExitInfo.REASON_CRASH: return "Java crash";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE: return "native crash";
+            case ApplicationExitInfo.REASON_ANR: return "application not responding";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "initialization failed";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "permission changed";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "excessive resource usage";
+            case ApplicationExitInfo.REASON_USER_REQUESTED: return "user requested stop";
+            case ApplicationExitInfo.REASON_USER_STOPPED: return "Android user stopped";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED: return "dependency exited";
+            case ApplicationExitInfo.REASON_FREEZER: return "Android process freezer";
+            case ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE: return "package state changed";
+            case ApplicationExitInfo.REASON_PACKAGE_UPDATED: return "package updated";
+            case ApplicationExitInfo.REASON_OTHER: return "other system reason";
+            case ApplicationExitInfo.REASON_UNKNOWN: return "unknown reason";
+            default: return null;
+        }
+    }
+
+    static final PlayerExits exits = new PlayerExits();
+
+    static FutureTask<String> exitCheck(final String player) {
+        return new FutureTask<>(new Callable<String>() {
+            @Override public String call() {
+                try {
+                    Context context = Native.appContext;
+                    String authority = stage(context, player);
+                    if (authority == null) return null;
+                    Bundle exit = context.getContentResolver().call(authority, "lastExit", null, null);
+                    return exit == null ? null : describeExit(exit.getInt("reason", -1), exit.getInt("status"));
+                } catch (RuntimeException unavailable) {
+                    return null;
+                }
+            }
+        });
+    }
+
+    static String prepare(String player, String source) {
+        Context context = Native.appContext;
         try {
-            ProviderInfo target = pm.resolveContentProvider(authority, 0);
-            if (target == null || !player.equals(target.packageName) ||
-                    !"org.venture_emu.play.Stage".equals(target.name) || !GameKey.signs(pm, player))
+            String authority = stage(context, player);
+            if (authority == null)
                 return "Venture could not verify the game installation. Press Play to try again.";
             try (ParcelFileDescriptor fd = ParcelFileDescriptor.open(new File(source),
                     ParcelFileDescriptor.MODE_READ_ONLY)) {
