@@ -272,7 +272,7 @@ jobs:
       - name: Check the layout
         run: |
           layout=dist/Venture-linux-arm64
-          for f in venture venture-runtime venture-framework.jar venture-java-bridge.jar libEGL.so libGLESv2.so \
+          for f in venture venture-cli venture-runtime venture-framework.jar venture-java-bridge.jar libEGL.so libGLESv2.so \
             libavcodec.so.62 libsqlite3.so.0 java/jdk/bin/java java/agent/venture-jvmti-agent.so release-files.json; do
             [ -f "$layout/$f" ] || { echo "Missing from the arm64 layout: $f"; exit 1; }
           done

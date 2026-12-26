@@ -473,7 +473,7 @@ def package(build, output, angle, strip, readobj):
     windows = system == "Windows"
     host_windows = os.name == "nt"
     suffix = ".exe" if windows else ""
-    names = ["venture" + suffix, "venture-runtime" + suffix, "venture-framework.jar",
+    names = ["venture" + suffix, "venture-cli" + suffix, "venture-runtime" + suffix, "venture-framework.jar",
              "venture-java-bridge.jar"]
     if windows:
         names += ["libEGL.dll", "libGLESv2.dll", "eye-scale-titles.json", "steam-portraits.json"]
@@ -581,7 +581,7 @@ def package(build, output, angle, strip, readobj):
         if windows:
             remap_pe_source_names(path)
     natives = [path for path in sorted(output.rglob("*")) if not path.is_relative_to(output / "layoutlib")
-               and path.is_file() and (path.suffix in (".dll", ".exe") or (not windows and (".so" in path.name or path.name in ("venture", "venture-runtime", "java"))))]
+               and path.is_file() and (path.suffix in (".dll", ".exe") or (not windows and (".so" in path.name or path.name in ("venture", "venture-cli", "venture-runtime", "java"))))]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         list(pool.map(strip_one, natives))
     copy(ROOT / "LICENSE", output / "LICENSE")
