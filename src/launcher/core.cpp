@@ -397,7 +397,7 @@ void Core::reload_accounts() {
 // authenticate_application + /me the runtime does at launch) and keep them in
 // the vault.
 void Core::backfill_identity() {
-  if (options_.offline || options_.launch_requested)
+  if (options_.offline || options_.launch_requested || (options_.cli && !library_answered_))
     return;
   for (const auto &a : accounts_) {
     if (!a.signed_in || a.needs_reauth || !a.display_name.empty() ||
@@ -513,7 +513,7 @@ void Core::refresh_accounts() {
 // which bring most of this, so it fills only what they left out.
 void Core::fill_metadata() {
   if (options_.offline || options_.launch_requested || metadata_busy_ ||
-      refreshing_ || !library_pending_.empty())
+      refreshing_ || !library_pending_.empty() || (options_.cli && !library_answered_))
     return;
   // An owner's token reads the listing from Meta's graph like a game page
   // does; games no signed-in account owns fall back to the public store page.
@@ -1170,8 +1170,10 @@ void Core::refresh() {
           save_library();
           log::info("library", "Refreshed {} Quest titles; complete={}",
                     snapshot.games.size(), snapshot.complete);
-          refresh_accounts();
+          library_answered_ = true;
+          // Before the other accounts' libraries, the last thing a command waits for.
           backfill_identity();
+          refresh_accounts();
           fill_metadata();
         });
       };

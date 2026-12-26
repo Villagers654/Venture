@@ -146,6 +146,10 @@ protected:
   void fill_metadata();
   std::set<std::string> metadata_tried_;
   bool metadata_busy_ = false;
+  // Meta has answered a library refresh. Until then the command line leaves
+  // backfill_identity and fill_metadata out: a command that needs nothing from
+  // Meta would wait behind their requests.
+  bool library_answered_ = false;
   // Store links (launcher/store_link.h): the Meta listing of a local import
   // keyed by its package. store_id_of gives the listing a library id names:
   // the app id itself, an import's link, or empty without a listing.
