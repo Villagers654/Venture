@@ -10,6 +10,12 @@ namespace venture::http {
 struct NetworkInterrupted : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+// The file server refuses the transfer itself, whatever part of the file it asks for: too many requests
+// (HTTP 429), an expired session (401), or a page instead of the file. HTTP 403 is not among them,
+// because it can also be the answer to a part the server doesn't have.
+struct Refused : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 using Fields = std::vector<std::pair<std::string, std::string>>;
 struct Response {
   long status = 0;
@@ -94,4 +100,7 @@ std::string get_release_text(std::string url, std::stop_token stop = {});
 // credentials in the URL. No account data is sent.
 bool allowed_mod_download(std::string_view url);
 void download_mod(std::string url, const fs::path &destination, std::stop_token stop);
+// download() from a server on the loopback address, for tests.
+void download_loopback(uint16_t port, std::string_view path, const fs::path &destination, uint64_t expected,
+                       std::stop_token stop, const Progress &progress);
 } // namespace venture::http
