@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "../http_loopback.h"
+#include "common/android/headset_games.h"
 #include "common/download/asset_files.h"
 #include "common/meta/accounts.h"
 #include "common/process.h"
@@ -181,6 +182,47 @@ TEST_CASE(
   CHECK(string_field(
             query(s, "StatusByName", std::string("optional.bundle")).model,
             "DownloadStatus") == "installed");
+}
+TEST_CASE("AssetFile resolves hosted expansions without changing store identity or ownership") {
+  Fixture f;
+  const auto player = venture::android::player_package(f.app.package);
+  const auto store = "overflow1.11." + f.app.package + ".obb";
+  const auto local = "overflow1.11." + player + ".obb";
+  const auto paid = "patch.12." + player + ".obb";
+  f.plan.files[3].name = "patch.12." + f.app.package + ".obb";
+  f.plan.files.push_back({"666666", store, {}, "asset", 4, false});
+  f.install = f.root / "Android" / "obb" / player;
+  venture::paths::atomic_write(f.install / "plan.json", f.plan.json().dump());
+  venture::paths::atomic_write(f.install / paid, "paid");
+  venture::paths::atomic_write(f.install / "required.bundle", "abc");
+  const auto root = "/sdcard/Android/obb/" + player;
+  venture::Json last;
+  auto s = std::make_shared<AssetService>(
+      f.app, f.install, root, AssetOwnershipReader{}, [&](const venture::Json& request) {
+        last = request;
+        return venture::Json{{"ok", true}, {"success", true}};
+      });
+  const auto missing = query(s, "StatusByName", store);
+  REQUIRE_FALSE(missing.error);
+  CHECK(string_field(missing.model, "DownloadStatus") == "available");
+  CHECK(string_field(missing.model, "Filepath") == root + "/" + local);
+  CHECK(last.at("op") == "asset.status");
+  CHECK(last.at("name") == store);
+  venture::paths::atomic_write(f.install / local, "data");
+  for (const auto& result : {query(s, "StatusByName", store), query(s, "StatusByName", local),
+                             query(s, "StatusById", std::uint64_t{666666})}) {
+    REQUIRE_FALSE(result.error);
+    CHECK(string_field(result.model, "DownloadStatus") == "installed");
+    CHECK(string_field(result.model, "Filepath") == root + "/" + local);
+  }
+  CHECK(string_field(query(s, "StatusByName", std::string("required.bundle")).model,
+                     "Filepath") == root + "/required.bundle");
+  CHECK(query(s, "StatusByName", paid).error.code == ErrorCode::not_entitled);
+  CHECK(query(s, "DeleteByName", paid).error.code == ErrorCode::not_entitled);
+  CHECK_FALSE(query(s, "DeleteByName", local).error);
+  CHECK(last.at("op") == "asset.delete");
+  CHECK(last.at("id") == "666666");
+  CHECK(last.at("name") == store);
 }
 TEST_CASE("AssetFile C API aliases models lifetime and language selection") {
   Fixture f;

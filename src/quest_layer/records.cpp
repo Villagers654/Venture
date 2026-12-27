@@ -13,6 +13,7 @@
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #endif
 #include "quest_layer/records.h"
+#include "quest_layer/startup_calls.h"
 
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_reflection.h>
@@ -125,15 +126,27 @@ std::map<std::pair<std::size_t, XrResult>, std::uint64_t> errors;  // under chec
 
 void failed(std::size_t index, XrResult result);
 
+#define VENTURE_NAME(name, extension) "xr" #name,
+constexpr std::string_view names[]{VENTURE_FUNCTIONS(VENTURE_NAME)};
+#undef VENTURE_NAME
+constexpr bool startup(std::size_t index) {
+  for (auto call : kStartupCalls)
+    if (call == names[index]) return true;
+  return false;
+}
+
 template <typename F, std::size_t I>
 struct Wrap;
 template <typename... A, std::size_t I>
 struct Wrap<XrResult(XRAPI_PTR*)(A...), I> {
   static XRAPI_ATTR XrResult XRAPI_CALL call(A... args) {
     const auto target = reinterpret_cast<XrResult(XRAPI_PTR*)(A...)>(targets[I].load(std::memory_order_acquire));
+    if constexpr (startup(I)) VENTURE_QUEST_RECORD_ONCE(std::string(names[I]) + " entered");
     const XrResult result = target(args...);
     if (XR_FAILED(result)) [[unlikely]]
       failed(I, result);
+    else if constexpr (startup(I))
+      VENTURE_QUEST_RECORD_ONCE(std::string(names[I]) + " completed");
     return result;
   }
 };

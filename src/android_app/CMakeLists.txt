@@ -130,6 +130,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --res ${CMAKE_CURRENT_SOURCE_DIR}/res
     --icon-svg ${PROJECT_SOURCE_DIR}/src/launcher/assets/venture.svg
     --java ${CMAKE_CURRENT_SOURCE_DIR}/java
+    --java ${CMAKE_CURRENT_SOURCE_DIR}/player/NativeExit.java
     --java ${CMAKE_CURRENT_SOURCE_DIR}/shared
     --java ${venture_sdl_java}
     --jar-classes ${VENTURE_ANDROID_BUILD_TOOLS}/lib/apksigner.jar=com/android/apksig/
@@ -154,7 +155,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --asset quest_layer/venture_quest_layer.json=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/venture_quest_layer.json
     --min-sdk ${VENTURE_ANDROID_API}
     --target-sdk ${VENTURE_ANDROID_TARGET_SDK}
-    --version ${PROJECT_VERSION} --version-name ${PROJECT_VERSION}-pico-play.2
+    --version ${PROJECT_VERSION} --version-name ${PROJECT_VERSION}-pico-play.3
     --work ${CMAKE_CURRENT_BINARY_DIR}/apk-work
     --out ${venture_apk}
   DEPENDS venture venture_quest_layer venture_platform_loader venture_vrapi venture_vrintegration venture_openxr_loader

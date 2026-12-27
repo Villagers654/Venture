@@ -28,8 +28,8 @@ struct HeadsetGame {
 // signed game's store identity. Never accept a package name from a caller.
 inline constexpr std::string_view kPlayerPrefix = "org.venture_emu.play.";
 std::string player_package(std::string_view game_package);
-// Only Android expansion files follow the installed package name. Store
-// assets keep the names the game's Platform calls request.
+// Catalog name to installed filename. The store can list expansions as
+// assets. Keep its original names for requests and map only physical paths.
 using ExpansionNames = std::map<std::string, std::string>;
 ExpansionNames player_expansions(const meta::Plan& plan);
 void register_player(const std::filesystem::path& data, const HeadsetGame& game);

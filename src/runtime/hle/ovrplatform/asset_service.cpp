@@ -5,6 +5,7 @@
 #include <charconv>
 #include <condition_variable>
 
+#include "common/android/headset_games.h"
 #include "common/download/asset_files.h"
 #include "common/download/unity_bundle.h"
 #include "common/log.h"
@@ -88,10 +89,17 @@ AssetService::AssetService(AppIdentity app, std::filesystem::path install,
       guest_root_(std::move(guest_root)),
       ownership_(std::move(ownership)),
       channel_(std::move(channel)) {
+  const auto plan = catalog();
+  // Only a hosted title runs from the matching player's OBB directory.
+  // Its catalog, ownership queries and launcher RPCs retain the store names.
+  const auto package = paths::utf8(install_.filename());
+  if (obb_view_.empty() && package.starts_with(android::kPlayerPrefix) &&
+      package == android::player_package(plan.package))
+    disk_names_ = android::player_expansions(plan);
   // A bundle cut short before it reached this PC fails only when the game
   // loads it, so name it up front for the log and debug report.
-  for (const auto& f : catalog().files) {
-    const auto file = install_ / paths::from_utf8(f.name);
+  for (const auto& f : plan.files) {
+    const auto file = install_ / paths::from_utf8(disk_name(f));
     std::error_code ec;
     if (!paths::within(install_, file) || !std::filesystem::is_regular_file(file, ec)) continue;
     const auto size = std::filesystem::file_size(file, ec);
@@ -151,8 +159,12 @@ std::vector<meta::File> AssetService::allowed(std::stop_token stop) const {
                         [&](const auto& f) { return installed(f); });
   return p.files;
 }
+const std::string& AssetService::disk_name(const meta::File& f) const {
+  const auto it = disk_names_.find(f.name);
+  return it == disk_names_.end() ? f.name : it->second;
+}
 bool AssetService::installed(const meta::File& f) const {
-  auto p = install_ / paths::from_utf8(f.name);
+  auto p = install_ / paths::from_utf8(disk_name(f));
   return paths::within(install_, p) && std::filesystem::is_regular_file(p) &&
          std::filesystem::file_size(p) == f.size;
 }
@@ -160,7 +172,7 @@ std::string AssetService::filepath(const meta::File& f) const {
   // Publish (or remove) the view before returning the path to either SDK.
   // Downloads replace source files, so existing aliases must be reconciled.
   if (!obb_view_.empty()) publish_obb_file(install_ / paths::from_utf8(f.name), obb_view_);
-  return guest_root_ + '/' + f.name;
+  return guest_root_ + '/' + disk_name(f);
 }
 Json AssetService::command(std::string_view action, const meta::File& f,
                            std::stop_token stop) const {
@@ -191,7 +203,7 @@ Model AssetService::details(const meta::File& f, std::stop_token stop) const {
            // The path is where the file is or will be, whatever its status:
            // games build their mount paths from it before downloading (Pinball
            // FX's tables crashed on an empty path at "Downloading 0%").
-           {"Filepath", status == "installed" ? filepath(f) : guest_root_ + '/' + f.name},
+           {"Filepath", status == "installed" ? filepath(f) : guest_root_ + '/' + disk_name(f)},
            // Without Meta's full catalog an asset's add-on is unknown; the game
            // still checks the account's real purchases before offering paid content.
            {"IapStatus", std::string(gated(f) || reduced_ ? "entitled" : "free")},
@@ -334,8 +346,11 @@ Result AssetService::request(std::string_view op, const RequestArgs& args,
                   found == files.end() ? std::string("none in the asset list") : found->name);
       } else if (op.ends_with("ByName")) {
         if (auto name = std::get_if<std::string>(&args.values[0]);
-            name && paths::safe_name(*name))
+            name && paths::safe_name(*name)) {
           found = std::ranges::find(files, *name, &meta::File::name);
+          if (found == files.end() && !disk_names_.empty())
+            found = std::ranges::find_if(files, [&](const auto& f) { return disk_name(f) == *name; });
+        }
       } else if (auto value = std::get_if<std::uint64_t>(&args.values[0]);
                  value && *value) {
         found =

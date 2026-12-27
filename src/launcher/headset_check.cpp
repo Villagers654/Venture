@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "launcher/headset_check.h"
+#include "quest_layer/startup_calls.h"
 
 #include <algorithm>
 #include <format>
@@ -199,10 +200,21 @@ std::string describe_activity(const std::filesystem::path& obb) {
                                "shim: using PICO hand interaction",
                                "shim: removed duplicate PICO instance extensions", "shim: enabled PICO swapchain dependencies",
                                "shim: protected the Android game looper at OpenXR startup",
+                               "shim: disabled eye-tracked foveation on PICO 4 Ultra",
+                               "shim: skipped PICO 4 Ultra eye foveation query",
                                "scene: room layout available", "scene: no usable entities", "scene: no complete room layout",
                                "scene: spatial data permission denied", "scene: query failed"})
       if (prefix.find(std::string("] ") + marker) != std::string::npos) events.emplace_back(marker);
-    for (const char* call : {"xrCreateSession", "xrCreateSwapchain", "xrCreateSwapchainAndroidSurfaceKHR",
+    for (auto call : quest_layer::kStartupCalls) {
+      const auto tag = std::string("] ") + std::string(call);
+      const bool failed = prefix.contains(tag + " returned ");
+      if (failed) events.emplace_back(std::string(call) + " failed");
+      if (prefix.contains(tag + " completed"))
+        events.emplace_back(std::string(call) + " completed");
+      else if (!failed && prefix.contains(tag + " entered"))
+        events.emplace_back(std::string(call) + " entered");
+    }
+    for (const char* call : {"xrCreateSwapchain", "xrCreateSwapchainAndroidSurfaceKHR",
                              "xrCreateHandTrackerEXT", "xrLocateHandJointsEXT", "xrGetHandMeshFB", "xrCreatePassthroughFB",
                              "xrCreatePassthroughLayerFB", "xrPassthroughLayerSetStyleFB", "xrUpdateSwapchainFB",
                              "xrEndFrame"})

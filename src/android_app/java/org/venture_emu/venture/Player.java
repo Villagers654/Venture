@@ -10,6 +10,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import com.android.apksig.ApkVerifier;
+import org.venture_emu.play.NativeExit;
 import java.io.File;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
@@ -82,7 +83,12 @@ final class Player {
                     String authority = stage(context, player);
                     if (authority == null) return null;
                     Bundle exit = context.getContentResolver().call(authority, "lastExit", null, null);
-                    return exit == null ? null : describeExit(exit.getInt("reason", -1), exit.getInt("status"));
+                    if (exit == null) return null;
+                    int reason = exit.getInt("reason", -1);
+                    String label = describeExit(reason, exit.getInt("status"));
+                    if (reason == ApplicationExitInfo.REASON_CRASH_NATIVE)
+                        label += NativeExit.describe(exit.getIntArray("native"));
+                    return label;
                 } catch (RuntimeException unavailable) {
                     return null;
                 }

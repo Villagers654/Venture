@@ -864,10 +864,19 @@ class ManifestPermissions(unittest.TestCase):
             subprocess.run(['java', '-cp', work, 'org.venture_emu.venture.SignInOriginTest'], check=True)
 
     @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'JDK required')
+    def test_native_exit_reports_only_the_crashing_threads_known_libraries(self):
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(['javac', '-d', work, ROOT / 'src/android_app/player/NativeExit.java',
+                            ROOT / 'tests/android/NativeExitTest.java'], check=True)
+            subprocess.run(['java', '-ea', '-cp', work, 'org.venture_emu.play.NativeExitTest'],
+                           check=True, timeout=20)
+
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'JDK required')
     def test_expansion_space_includes_temporary_copies_and_skips_current_files(self):
         with tempfile.TemporaryDirectory() as work:
             subprocess.run(['javac', '-d', work,
                             ROOT / 'src/android_app/java/org/venture_emu/venture/ExpansionCopy.java',
+                            ROOT / 'src/android_app/java/org/venture_emu/venture/PlayerSpace.java',
                             ROOT / 'tests/android/ExpansionCopyTest.java'], check=True)
             subprocess.run(['java', '-ea', '-cp', work, 'org.venture_emu.venture.ExpansionCopyTest', work], check=True)
 

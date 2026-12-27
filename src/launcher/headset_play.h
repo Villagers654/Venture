@@ -33,8 +33,8 @@ void reset_platform_session(const std::string& package);
 
 // Installs `install` on the headset if this version is not installed yet (or
 // Venture's adaptation changed), then starts it. Records it for the Platform
-// broker with `account`, and serves its asset downloads with `assets` (see
-// serve_assets; empty: none). `status` gets a short sentence for each step.
+// broker with `account`, and serves its asset downloads with `assets` when
+// supplied. `status` gets a short sentence for each step.
 // Throws with a sentence for the user when the game cannot run or the install
 // fails.
 void play(const library::Install& install, const std::string& account, const std::filesystem::path& data,
@@ -48,7 +48,6 @@ void play(const library::Install& install, const std::string& account, const std
 // with finished downloads copied to the game's OBB folder and deleted ones
 // removed there. nullopt when Venture has not started that game since it
 // opened (the game then reports downloads as unavailable).
-void serve_assets(std::string package, std::filesystem::path install, std::function<Json(const Json&)> handler);
 std::optional<Json> asset_request(std::string_view package, const Json& request);
 
 // The headset check for the debug report (headset_check.h): this headset's

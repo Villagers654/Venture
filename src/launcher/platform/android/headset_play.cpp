@@ -296,7 +296,7 @@ std::string stamp(const meta::Plan& plan, const std::vector<nh::LayerProvider>* 
   const auto* apk = first(plan, "apk");
   auto out = plan.binary_id + " " + std::string(kAdaptation) + " " + (apk ? apk->sha256 : "") +
              (g_runtime_file.empty() ? "" : " smoke");
-  if (plan.package.starts_with(android::kPlayerPrefix)) out += " player-4";
+  if (plan.package.starts_with(android::kPlayerPrefix)) out += " player-5";
   if (layers) {
     out += " layers";
     for (const auto& provider : *layers) out += " " + provider.key();
@@ -369,6 +369,29 @@ Installed installed(const meta::Plan& plan, const fs::path& data, const std::vec
   return out;
 }
 
+// Measure the same files copy_expansions will use, including locally
+// available optional assets. Do not create a new player or touch another
+// package's OBB directory just to find out the game will not fit.
+void check_player_space(const fs::path& apk, const std::vector<fs::path>& files,
+                        const fs::path& signed_player = {}, bool second_copy = false) {
+  std::uintmax_t expansions = 0, installed = 0, temporary = 0;
+  for (const auto& file : files)
+    if (std::error_code ec; fs::is_regular_file(file, ec)) expansions += fs::file_size(file);
+  if (!signed_player.empty()) {
+    installed = fs::file_size(signed_player);
+    // The player manifest requests extracted ARM64 libraries.
+    android::Archive archive(signed_player);
+    for (const auto& entry : archive.entries())
+      if (entry.name.starts_with("lib/arm64-v8a/") && entry.name.ends_with(".so")) installed += entry.size;
+    // The work folder, including any private input snapshot, is released
+    // after the Android install and before the player's private staging.
+    for (const auto& entry : fs::recursive_directory_iterator(signed_player.parent_path()))
+      if (entry.is_regular_file()) temporary += entry.file_size();
+  }
+  check(call("checkPlayerSpace", "(JJJJZ)Ljava/lang/String;", jlong(fs::file_size(apk)),
+             jlong(expansions), jlong(installed), jlong(temporary), jboolean(second_copy)));
+}
+
 // Copies the files that exist into Android/obb/<package> (Installer.copyObbs).
 void copy_expansions(const std::string& package, const std::vector<fs::path>& files,
                      const std::string& subdir, const android::ExpansionNames& names) {
@@ -402,15 +425,16 @@ void copy_to_obb(const std::string& package, const std::vector<fs::path>& files,
 struct AssetRoute {
   fs::path install;
   std::function<Json(const Json&)> handler;
+  android::ExpansionNames expansions;
 };
 std::mutex g_routes_mutex;
 std::map<std::string, AssetRoute, std::less<>> g_routes;
-}  // namespace
-
-void serve_assets(std::string package, fs::path install, std::function<Json(const Json&)> handler) {
+void serve_assets(std::string package, fs::path install, std::function<Json(const Json&)> handler,
+                  const android::ExpansionNames& expansions) {
   std::lock_guard lock(g_routes_mutex);
-  g_routes[std::move(package)] = {std::move(install), std::move(handler)};
+  g_routes[std::move(package)] = {std::move(install), std::move(handler), expansions};
 }
+}  // namespace
 
 std::optional<Json> asset_request(std::string_view package, const Json& request) {
   AssetRoute route;
@@ -426,12 +450,14 @@ std::optional<Json> asset_request(std::string_view package, const Json& request)
   try {
     if (op == "asset.status" && field(reply, "ok") == true && field(reply, "state").is_number_integer() &&
         reply["state"].get<int>() == static_cast<int>(download::State::complete))
-      copy_to_obb(std::string(package), {route.install / "plan.json", route.install / paths::from_utf8(name)});
+      copy_expansions(std::string(package), {route.install / paths::from_utf8(name), route.install / "plan.json"},
+                      {}, route.expansions);
     else if (op == "asset.delete" && field(reply, "success") == true) {
       JNIEnv* env = jni::env();
       jni::LocalFrame frame(env);
+      const auto mapped = route.expansions.find(name);
       check(call("removeObb", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", text(env, package),
-                 text(env, name)));
+                 text(env, mapped == route.expansions.end() ? name : mapped->second)));
       copy_to_obb(std::string(package), {route.install / "plan.json"});
     }
   } catch (const std::exception& e) {
@@ -484,10 +510,12 @@ void play(const library::Install& install, const std::string& account, const fs:
              check_plan.supplies_xr_loader();
   }
   const auto enabled = now.enabled_layers();
+  bool second_copy = false;
   if (player) {
     const auto existing = installed(plan, data, enabled);
     if (const auto reason = install_conflict(existing.version, existing.ours); !reason.empty())
       throw std::runtime_error(std::string(reason));
+    second_copy = existing.version >= 0;
     target.package = android::player_package(plan.package);
     log::info("headset", "PICO hosted launch for {} using {}", plan.package, target.package);
   }
@@ -545,6 +573,12 @@ void play(const library::Install& install, const std::string& account, const fs:
   // Use the same signed-out slot as the desktop broker. Do not change an
   // existing game's account when the user cancels an update.
   auto package = target.package;
+  std::vector<fs::path> files;
+  for (const auto& f : plan.files)
+    if (f.kind == "obb" || f.kind == "asset") files.push_back(install.directory / paths::from_utf8(f.name));
+  // Publish the catalog and launch settings only after their assets.
+  files.push_back(install.directory / "plan.json");
+  files.push_back(config);
   const auto register_game = [&] {
     if (player) {
       android::register_player(data, {plan.package, plan.app_id, plan.binary_id, version, plan.version,
@@ -597,6 +631,8 @@ void play(const library::Install& install, const std::string& account, const fs:
     } cleanup{work};
     auto source = apk;
     android::ApkEdit edit;
+    const bool new_player = player && previous.version < 0;
+    if (new_player) check_player_space(apk, files);
     if (player) {
       status("Verifying the game\xE2\x80\xA6");
       jni::LocalFrame frame(env);
@@ -644,6 +680,10 @@ void play(const library::Install& install, const std::string& account, const fs:
                  java_path(env, signed_apk), jint(player ? 30 : profile.min_sdk)));
     }
     fs::remove(unsigned_apk, ec);
+    if (new_player) {
+      check_player_space(apk, files, signed_apk, second_copy);
+      if (stop.stop_requested()) throw std::runtime_error("Cancelled.");
+    }
 #ifdef VENTURE_TEST_FIXED_POSE
     if (!g_runtime_file.empty()) {
       if (field(test_profile, "startupFrames") == true)
@@ -714,18 +754,12 @@ void play(const library::Install& install, const std::string& account, const fs:
   // Venture may write that folder once the user allowed it to install apps,
   // which the install asks for; Android 10 asks for storage access here
   // (Installer.obbAccess).
-  std::vector<fs::path> files;
-  for (const auto& f : plan.files)
-    if (f.kind == "obb" || f.kind == "asset") files.push_back(install.directory / paths::from_utf8(f.name));
-  // Publish the catalog and launch settings only after their assets.
-  files.push_back(install.directory / "plan.json");
-  files.push_back(config);
   status("Copying the game's expansion files\xE2\x80\xA6");
   copy_expansions(package, files, {}, expansion_names);
   register_game();
   reset_platform_session(package);
   // Asset downloads the game asks for while it runs.
-  if (assets) serve_assets(package, install.directory, std::move(assets));
+  if (assets) serve_assets(package, install.directory, std::move(assets), expansion_names);
 
 #ifdef VENTURE_TEST_FIXED_POSE
   if (!installer_test.empty())

@@ -1329,6 +1329,11 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
                       << "[00:00:00.000] instance creation failed: XR_ERROR_INITIALIZATION_FAILED_PRIVATE; extensions the runtime lacks: private\n"
                       << "[00:00:00.000] created on private; answered here: private\n"
                       << "[00:00:00.001] session created\n"
+                      << "[00:00:00.001] xrGetSystem entered\n"
+                      << "[00:00:00.001] xrGetSystem completed\n"
+                      << "[00:00:00.001] xrGetVulkanGraphicsRequirements2KHR returned private\n"
+                      << "[00:00:00.001] xrCreateVulkanDeviceKHR entered\n"
+                      << "[00:00:00.001] xrPrivateName entered\n"
                       << "[00:00:00.002] scene: room layout available\n"
                       << "[00:00:00.003] xrEndFrame returned XR_ERROR_SWAPCHAIN_RECT_INVALID\n"
                       << "[00:00:00.004] projection frame accepted\n"
@@ -1342,6 +1347,8 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
                       << "[00:00:00.005] shim: removed duplicate PICO instance extensions\n"
                       << "[00:00:00.005] shim: enabled PICO swapchain dependencies\n"
                       << "[00:00:00.005] shim: protected the Android game looper at OpenXR startup\n"
+                      << "[00:00:00.005] shim: disabled eye-tracked foveation on PICO 4 Ultra\n"
+                      << "[00:00:00.005] shim: skipped PICO 4 Ultra eye foveation query\n"
                       << "[00:00:00.005] xrCreateHandTrackerEXT returned private\n"
                       << "[00:00:00.005] xrLocateHandJointsEXT returned private\n"
                       << "[00:00:00.005] xrGetHandMeshFB returned private\n"
@@ -1353,6 +1360,13 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
   CHECK(text.contains("instance creation failed, XR_ERROR_EXTENSION_NOT_PRESENT, instance created, session created"));
   CHECK_FALSE(text.contains("XR_ERROR_INITIALIZATION_FAILED"));
   CHECK(text.find("session created") != std::string::npos);
+  CHECK(text.contains("xrGetSystem completed"));
+  CHECK_FALSE(text.contains("xrGetSystem entered"));
+  CHECK(text.contains("xrGetVulkanGraphicsRequirements2KHR failed"));
+  CHECK(text.contains("xrCreateVulkanDeviceKHR entered"));
+  CHECK(text.contains("disabled eye-tracked foveation on PICO 4 Ultra"));
+  CHECK(text.contains("skipped PICO 4 Ultra eye foveation query"));
+  CHECK_FALSE(text.contains("xrPrivateName"));
   CHECK(text.find("room layout available") != std::string::npos);
   CHECK(text.find("XR_ERROR_SWAPCHAIN_RECT_INVALID") != std::string::npos);
   CHECK(text.find("projection frame accepted") != std::string::npos);
@@ -1570,24 +1584,39 @@ TEST_CASE("only the registered Android player can request the original title fro
   fs::remove_all(data);
 }
 
-TEST_CASE("the PICO player names only Android expansions for its installed package") {
+TEST_CASE("the PICO player uses its installed package for expansion assets too") {
   meta::Plan plan;
   plan.package = "com.example.VR";
   plan.version_code = "102";
   plan.files = {{{}, "main.81.com.example.VR.obb", {}, "obb"},
-                {{}, "patch.102.com.example.VR.obb", {}, "obb"},
+                {{}, "patch.102.com.example.VR.obb", {}, "asset"},
                 {{}, "main.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow1.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow2.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow10.87.com.example.VR.obb", {}, "obb"},
+                {{}, "main.com.example.VR.obb", {}, "asset"},
+                {{}, "patch.com.example.VR.obb", {}, "asset"},
                 {{}, "main.81.com.other.VR.obb", {}, "obb"},
+                {{}, "overflow.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflowx.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow1.x.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow1.102.com.other.VR.obb", {}, "asset"},
+                {{}, "overflow1.102.com.example.VR.obb.zip", {}, "asset"},
+                {{}, "overflow1.102.com.example.VR.obb.bak", {}, "asset"},
                 {{}, "main.81.com.example.VR.obb.bak", {}, "obb"},
                 {{}, "main..com.example.VR.obb", {}, "obb"},
                 {{}, "patch.x.com.example.VR.obb", {}, "obb"},
                 {{}, "scene.bundle", {}, "asset"}};
   const auto player = android::player_package(plan.package);
   const auto names = android::player_expansions(plan);
-  REQUIRE(names.size() == 2);
+  REQUIRE(names.size() == 8);
   CHECK(names.at("main.81.com.example.VR.obb") == "main.81." + player + ".obb");
   CHECK(names.at("patch.102.com.example.VR.obb") == "patch.102." + player + ".obb");
+  for (const std::string prefix : {"main.102.", "overflow1.102.", "overflow2.102.", "overflow10.87.", "main.", "patch."})
+    CHECK(names.at(prefix + plan.package + ".obb") == prefix + player + ".obb");
   CHECK(plan.files.front().name == "main.81.com.example.VR.obb");
+  CHECK(plan.files[1].name == "patch.102.com.example.VR.obb");
+  CHECK(plan.files[1].kind == "asset");
   plan.files.push_back({{}, "main.81." + player + ".obb", {}, "asset"});
   CHECK_THROWS(android::player_expansions(plan));
 }

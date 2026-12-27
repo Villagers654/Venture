@@ -15,6 +15,25 @@ public final class ExpansionCopyTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // A first Play alongside an old install. All files are already
+        // downloaded but a new player cannot share the old app's OBB folder.
+        long gib = 1L << 30;
+        PlayerSpace early = new PlayerSpace(gib, 35 * gib, 0, 0);
+        assert early.check(6 * gib, 6 * gib, true).contains("30720 MiB");
+        assert early.check(-1, 36 * gib, true) == null;
+        assert early.check(36 * gib, -1, true) == null;
+        assert early.check(-1, -1, true) == null;
+        PlayerSpace signed = new PlayerSpace(gib, 35 * gib, 2 * gib, 3 * gib);
+        assert signed.additional == 38 * gib;
+        // The generated files are already on disk. They are released
+        // after installation and before copying the 36 GiB of game data.
+        assert signed.check(35 * gib, 35 * gib, true) == null;
+        assert signed.check(35 * gib - 1, 35 * gib, true).contains("1 MiB");
+        assert signed.check(2 * gib, 35 * gib, false) == null;
+        assert signed.check(2 * gib - 1, 35 * gib, false).contains("internal");
+        assert signed.check(2 * gib, 35 * gib - 1, false).contains("expansion");
+        assert new PlayerSpace(gib, 0, 2 * gib, 3 * gib).check(gib, gib, true).contains("1024 MiB");
+
         File source = new File(args[0], "library"), target = new File(args[0], "obb");
         if (!source.mkdir() || !target.mkdir()) throw new IOException("test folders");
         String existing = make(source, "main.obb", 1024);

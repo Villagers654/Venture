@@ -328,6 +328,9 @@ TEST_CASE("a Quest OpenXR 1.1 game runs on this headset's runtime through the la
   REQUIRE(xrGetSystem(instance, &system_info, &system) == XR_SUCCESS);
   XrSystemProperties basic{XR_TYPE_SYSTEM_PROPERTIES};
   REQUIRE(xrGetSystemProperties(instance, system, &basic) == XR_SUCCESS);
+  CHECK(recorded("xrGetSystem entered"));
+  CHECK(recorded("xrGetSystem completed"));
+  CHECK(recorded("xrGetSystemProperties completed"));
   CHECK(basic.vendorId == 0x2833);
   CHECK(std::string_view(basic.systemName) == "Oculus Quest 3");
   CHECK(basic.graphicsProperties.maxLayerCount > 0);

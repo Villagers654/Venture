@@ -52,6 +52,23 @@ constexpr Extension kEmulated[] = {
 #include "quest_layer/extensions.inc"
 };
 
+// The PICO 4 Ultra runtime advertises eye-tracked foveation even on
+// hardware without eye tracking. Querying it can crash the first system
+// lookup (godotengine/godot#115744). Match the physical model, independent
+// of the Quest identity the game selected. Leave eye-capable models alone.
+bool pico_4_ultra() {
+#ifdef __ANDROID__
+  char value[PROP_VALUE_MAX]{};
+  __system_property_get("ro.product.model", value);
+#else
+  const char* value = std::getenv("VENTURE_MOCK_ANDROID_MODEL");
+  if (!value) return false;
+#endif
+  const std::string_view model(value);
+  return model == "A92U0" || model == "A9210" || model == "PICO 4 Ultra";
+}
+constexpr auto kEyeFoveation = XR_META_FOVEATION_EYE_TRACKED_EXTENSION_NAME;
+
 // XR_KHR_android_thread_settings is declared under XR_USE_PLATFORM_ANDROID;
 // the layer answers it on every platform, so its one function is spelled out.
 using PFN_setAndroidThread = XrResult(XRAPI_PTR*)(XrSession, std::int32_t, std::uint32_t);
@@ -950,6 +967,37 @@ XRAPI_ATTR XrResult XRAPI_CALL sync_actions(XrSession session, const XrActionsSy
   return instance->hand_tracking.actions->sync(session, info);
 }
 
+XRAPI_ATTR XrResult XRAPI_CALL eye_foveation_state(XrSession session, XrFoveationEyeTrackedStateMETA* out) {
+  const auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  if (!instance->emulates(kEyeFoveation)) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (!out || out->type != XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META) return XR_ERROR_VALIDATION_FAILURE;
+  return XR_ERROR_FEATURE_UNSUPPORTED;
+}
+
+// A plug-in may still attach the optional eye mode to its FB level.
+// Pass the same native profile and settings without that mode. Do not
+// edit the application's const input chain or take ownership of the handle.
+XRAPI_ATTR XrResult XRAPI_CALL fixed_profile(XrSession session, const XrFoveationProfileCreateInfoFB* info,
+                                            XrFoveationProfileFB* out) {
+  const auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto create = resolve<PFN_xrCreateFoveationProfileFB>(instance->next, instance->handle,
+                                                              "xrCreateFoveationProfileFB");
+  if (!create) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  const auto* level = info ? static_cast<const XrBaseInStructure*>(info->next) : nullptr;
+  if (instance->emulates(kEyeFoveation) && level && level->type == XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB &&
+      level->next && level->next->type == XR_TYPE_FOVEATION_EYE_TRACKED_PROFILE_CREATE_INFO_META) {
+    auto fixed = *reinterpret_cast<const XrFoveationLevelProfileCreateInfoFB*>(level);
+    // FB declares its input next as void*, META declares it const void*.
+    fixed.next = const_cast<XrBaseInStructure*>(level->next->next);
+    auto profile = *info;
+    profile.next = &fixed;
+    return create(session, &profile, out);
+  }
+  return create(session, info, out);
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL create_profile(XrSession session, const XrFoveationProfileCreateInfoFB* info,
                                                XrFoveationProfileFB* out) {
   std::lock_guard lock(mutex);
@@ -1460,7 +1508,27 @@ XRAPI_ATTR XrResult XRAPI_CALL system_properties(XrInstance handle, XrSystemId s
   if (!instance) return XR_ERROR_HANDLE_INVALID;
   const auto get = resolve<PFN_xrGetSystemProperties>(instance->next, handle, "xrGetSystemProperties");
   if (!get) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  // The problematic output can appear anywhere in the application's
+  // chain. Unlink only that structure during the call and restore it
+  // even when the runtime fails. Other outputs still belong to the host.
+  XrBaseOutStructure* previous = nullptr;
+  XrBaseOutStructure* eye = nullptr;
+  if (instance->emulates(kEyeFoveation)) {
+    for (auto* p = reinterpret_cast<XrBaseOutStructure*>(out); p && p->next; p = p->next) {
+      if (p->next->type != XR_TYPE_SYSTEM_FOVEATION_EYE_TRACKED_PROPERTIES_META) continue;
+      if (eye) return XR_ERROR_VALIDATION_FAILURE;
+      previous = p;
+      eye = p->next;
+    }
+    if (eye) previous->next = eye->next;
+  }
   const auto result = get(handle, system, out);
+  if (eye) {
+    previous->next = eye;
+    if (XR_SUCCEEDED(result))
+      reinterpret_cast<XrSystemFoveationEyeTrackedPropertiesMETA*>(eye)->supportsFoveationEyeTracked = XR_FALSE;
+    VENTURE_QUEST_RECORD_ONCE(std::string("shim: skipped PICO 4 Ultra eye foveation query"));
+  }
   if (XR_SUCCEEDED(result) && out) {
     // Older engines identify the selected headset by system name, even
     // without XR_META_headset_id. Leave real display limits and tracking intact.
@@ -1549,6 +1617,8 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
     if (instance.hand_tracking.mesh && name == "xrGetHandMeshFB") return fn(&hands::mesh);
   }
   if (name == "xrGetSystemProperties") return fn(&system_properties);
+  if (name == "xrGetFoveationEyeTrackedStateMETA" && instance.emulates(kEyeFoveation))
+    return fn(&eye_foveation_state);
   if (name == "xrGetDeviceSampleRateFB" && instance.haptics.pcm) return fn(&sample_rate);
   if (name == "xrApplyHapticFeedback" && instance.haptics.vibrate) return fn(&apply_haptics);
   if (name == "xrStopHapticFeedback" && instance.haptics.cancel) return fn(&stop_haptics);
@@ -1577,6 +1647,8 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
     if (name == "xrCreateFoveationProfileFB") return fn(&create_profile);
     if (name == "xrDestroyFoveationProfileFB") return fn(&destroy_profile);
   }
+  if (name == "xrCreateFoveationProfileFB" && instance.emulates(kEyeFoveation) && instance.runtime_foveation)
+    return fn(&fixed_profile);
   if (name == "xrDestroySession") return fn(&destroy_session);
   const bool emulated_refresh = instance.emulates("XR_FB_display_refresh_rate");
   // Every session's frame timing (frame_timing.h), and the display rate an
@@ -1795,6 +1867,13 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
         state->emulates(pico_surface::extension))
       enable(pico_surface::provider);
     if (names.size() != original_count) records::write("shim: enabled PICO swapchain dependencies");
+    // Keep the native FB foveation and Vulkan dependencies above. The
+    // game sees the optional eye-tracked mode as unsupported on this system.
+    if (listed(kEyeFoveation) && has(kEyeFoveation) && pico_4_ultra()) {
+      std::erase_if(names, [](std::string_view name) { return name == kEyeFoveation; });
+      state->emulated.emplace(kEyeFoveation);
+      records::write("shim: disabled eye-tracked foveation on PICO 4 Ultra");
+    }
   }
   bool use_hand_actions = false;
 #if !defined(VENTURE_TEST_XR_FALLBACKS) || defined(VENTURE_TEST_FIXED_POSE)

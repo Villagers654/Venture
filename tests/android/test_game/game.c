@@ -120,6 +120,8 @@ static void run(ANativeActivity* activity) {
   JNIEnv* env = activity->env;
   say("start %s", GAME_ABI);
   say("expansions: main=%d patch=%d", expansion(activity->obbPath, "main"), expansion(activity->obbPath, "patch"));
+  say("expansion assets: overflow1=%d overflow2=%d", expansion(activity->obbPath, "overflow1"),
+      expansion(activity->obbPath, "overflow2"));
 
   void* platform = dlopen("libovrplatformloader.so", RTLD_NOW);
   if (!platform) {

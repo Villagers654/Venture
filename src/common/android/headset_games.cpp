@@ -71,12 +71,22 @@ std::string player_package(std::string_view game_package) {
 ExpansionNames player_expansions(const meta::Plan& plan) {
   ExpansionNames names;
   const auto player = player_package(plan.package);
+  const auto suffix = "." + plan.package + ".obb";
+  const auto digits = [](std::string_view n) {
+    return !n.empty() && n.find_first_not_of("0123456789") == std::string_view::npos;
+  };
   for (const auto& f : plan.files) {
-    if (f.kind != "obb" || !meta::expansion_name(f.name, plan.package)) continue;
-    // The expansion version can be older than the APK. Keep the prefix
-    // from the store filename, including its exact version.
-    const auto prefix = f.name.substr(0, f.name.size() - plan.package.size() - 4);
-    names.emplace(f.name, prefix + player + ".obb");
+    if ((f.kind != "obb" && f.kind != "asset") || !f.name.ends_with(suffix)) continue;
+    // Unreal can distribute the patch and overflow1, overflow2, ... as
+    // required Meta assets. Some catalogs omit the version entirely.
+    // Preserve any expansion version, which can predate the installed APK.
+    const auto prefix = std::string_view(f.name).substr(0, f.name.size() - suffix.size());
+    const auto dot = prefix.find('.');
+    if (dot != prefix.npos && !digits(prefix.substr(dot + 1))) continue;
+    const auto kind = prefix.substr(0, dot);
+    if (kind != "main" && kind != "patch" &&
+        !(kind.starts_with("overflow") && digits(kind.substr(8)))) continue;
+    names.emplace(f.name, std::string(prefix) + "." + player + ".obb");
   }
   for (const auto& [_, target] : names)
     if (std::ranges::find(plan.files, target, &meta::File::name) != plan.files.end())

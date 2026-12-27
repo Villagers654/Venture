@@ -48,7 +48,7 @@ then --smoke-play. First, the arm64 test leaves the independently signed
 fixture installed and checks that Play refuses to replace it. For the fresh
 install it taps Install in the system's confirmation, then checks:
 - the game is installed for the expected ABI;
-- its own native process reads main and patch expansions by Android's installed name;
+- its own native process reads main, patch and overflow expansions by Android's installed name;
 - Android build-tools verify the signature on the installed test APK;
 - Venture identifies the game during synchronous SDK startup, both from
   Play and with the launcher process stopped, and the OpenXR loader
@@ -552,6 +552,8 @@ def cold_platform_check(abi: str, package: str, installed: str) -> list[str]:
         return [f"{abi}: cold Platform service did not identify the game"]
     if "expansions: main=1 patch=1" not in log:
         return [f"{abi}: the second Play lost an expansion"]
+    if "expansion assets: overflow1=1 overflow2=1" not in log:
+        return [f"{abi}: the second Play lost an overflow file"]
     if installed != package and "verified private APK ready, player reused" not in log:
         return [f"{abi}: the second Play did not reuse the signed game"]
     # The emulator test imports its own local game without signing in.
@@ -596,7 +598,7 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
     shell(f"chmod 644 {remote}")
     # Use only our emulator fixture's source files. The game itself computes
     # the destination from the OBB folder Android gives its NativeActivity.
-    for kind in ("main", "patch"):
+    for kind in ("main", "patch", "overflow1", "overflow2"):
         expansion = f"{FILES}/{kind}.1.{package}.obb"
         shell(f"printf %s {kind} > {expansion} && chmod 644 {expansion}")
 
@@ -638,6 +640,8 @@ def play(abi: str, apk: Path, a32: bool, build_dir: Path) -> list[str]:
     problems += game_checks(abi, installed, log)
     if "expansions: main=1 patch=1" not in log:
         problems.append(f"{abi}: the game could not read its main and patch expansions")
+    if "expansion assets: overflow1=1 overflow2=1" not in log:
+        problems.append(f"{abi}: the game could not read its overflow files from the asset catalog")
     if installed != package:
         if "startup resources and metadata loaded" not in log:
             problems.append(f"{abi}: the splash screen did not resolve startup resources and metadata")

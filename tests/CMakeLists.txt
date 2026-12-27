@@ -1261,6 +1261,7 @@ if(TARGET venture_quest_layer AND TARGET venture_mock_openxr_runtime)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/quest-layer-pico-input.json"
     [=[{"profile":"/interaction_profiles/bytedance/pico4_controller","events":[]}]=])
   set_property(TEST quest_layer_pico APPEND PROPERTY ENVIRONMENT
+    "VENTURE_MOCK_ANDROID_MODEL=A92U0"
     "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-pico-input.json")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/quest-layer-generic-input.json"
     [=[{"profile":"/interaction_profiles/khr/generic_controller","events":[]}]=])

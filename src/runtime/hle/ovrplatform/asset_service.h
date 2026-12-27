@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -37,6 +38,7 @@ class AssetService : public std::enable_shared_from_this<AssetService> {
  private:
   meta::Plan catalog() const;
   std::vector<meta::File> allowed(std::stop_token) const;
+  const std::string& disk_name(const meta::File&) const;
   bool installed(const meta::File&) const;
   std::string filepath(const meta::File&) const;
   Model details(const meta::File&, std::stop_token) const;
@@ -48,6 +50,7 @@ class AssetService : public std::enable_shared_from_this<AssetService> {
   AppIdentity app_;
   std::filesystem::path install_, language_state_;
   std::filesystem::path obb_view_;
+  std::map<std::string, std::string> disk_names_;
   std::string guest_root_, language_;
   AssetOwnershipReader ownership_;
   AssetLauncherCall channel_;

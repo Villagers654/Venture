@@ -52,7 +52,7 @@ public final class Stage extends StartupProvider {
         return result;
     }
 
-    // Only the player UID can read its own process history. Send back two
+    // Only the player UID can read its own process history. Send back
     // integers, never the OS description, process trace or game-provided text.
     private static Bundle lastExit(Context context) {
         Bundle result = new Bundle();
@@ -70,6 +70,15 @@ public final class Stage extends StartupProvider {
                 if (!game.equals(exit.getProcessName())) continue;
                 result.putInt("reason", exit.getReason());
                 result.putInt("status", exit.getStatus());
+                if (android.os.Build.VERSION.SDK_INT >= 31 &&
+                        exit.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                    try (InputStream stream = exit.getTraceInputStream()) {
+                        int[] trace = NativeExit.read(stream, exit.getPid());
+                        if (trace != null) result.putIntArray("native", trace);
+                    } catch (IOException | RuntimeException ignored) {
+                        // Retain the exit reason if this optional trace expired.
+                    }
+                }
                 break;
             }
         } catch (RuntimeException ignored) {

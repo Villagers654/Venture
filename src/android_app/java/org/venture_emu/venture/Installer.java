@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.venture;
 
+import android.app.Activity;
 import android.app.ActivityOptions;
+import android.app.AlertDialog;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
@@ -20,6 +23,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.StatFs;
 import android.provider.Settings;
+import android.text.format.Formatter;
 
 import com.android.apksig.ApkSigner;
 
@@ -72,6 +76,56 @@ final class Installer {
 
     static String preparePlayer(String player, String source) {
         return Player.prepare(player, source);
+    }
+
+    private static long available(File folder) {
+        try {
+            if (folder != null) return new StatFs(folder.getAbsolutePath()).getAvailableBytes();
+        } catch (IllegalArgumentException | SecurityException ignored) {
+        }
+        return -1;
+    }
+
+    static String checkPlayerSpace(long apk, long expansions, long installed, long temporary, boolean secondCopy) {
+        Context context = Native.appContext;
+        PlayerSpace space = new PlayerSpace(apk, expansions, installed, temporary);
+        String error = space.check(available(context.getFilesDir()), available(context.getObbDir()),
+                Environment.isExternalStorageEmulated());
+        if (error != null || !secondCopy) return error;
+        // Only ask when the original Venture install exists and the new
+        // player would create a second app. Updates never need this prompt.
+        Context current = Device.context();
+        if (!(current instanceof Activity)) return "Return to Venture and press Play again.";
+        final Activity activity = (Activity) current;
+        final CountDownLatch done = new CountDownLatch(1);
+        final boolean[] accepted = {false};
+        final String size = Formatter.formatFileSize(context, space.additional);
+        activity.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    done.countDown();
+                    return;
+                }
+                new AlertDialog.Builder(activity)
+                        .setTitle(R.string.player_copy_title)
+                        .setMessage(activity.getString(R.string.player_copy_detail, size))
+                        .setPositiveButton(R.string.player_copy_install, new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface dialog, int which) {
+                                accepted[0] = true;
+                            }
+                        })
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                            @Override public void onDismiss(DialogInterface dialog) { done.countDown(); }
+                        }).show();
+            }
+        });
+        try {
+            if (done.await(CONFIRM_MINUTES, TimeUnit.MINUTES) && accepted[0]) return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return "Cancelled.";
     }
 
     /** Signs `unsigned` into `signed` with the game key, keeping its alignment. */
@@ -305,11 +359,8 @@ final class Installer {
     static String checkSpace(File folder, ExpansionCopy plan) {
         // Query this game's directory. A scoped storage grant need not cover
         // its parent, and File.getUsableSpace also returns zero on errors.
-        try {
-            return plan.checkSpace(new StatFs(folder.getAbsolutePath()).getAvailableBytes());
-        } catch (IllegalArgumentException | SecurityException ignored) {
-            return null;  // Unknown free space. Let the copy report any error.
-        }
+        long free = available(folder);
+        return free < 0 ? null : plan.checkSpace(free);
     }
 
     static String copyFiles(File folder, String[] files, String[] targets) {
