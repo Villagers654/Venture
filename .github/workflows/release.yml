@@ -1,119 +1,213 @@
-# A version tag (v1.2.3, or v1.2.3-rc1 for a pre-release) builds every download from source and attaches
-# them to a draft GitHub Release; the release text is reviewed before it is published.
-# The website (Villagers654/venture-site) picks up published releases.
-#
-# A stable tag builds on its own push. Pre-release and diagnostic tags are built from their release branch instead
-# (gh workflow run release.yml --ref release/0.3.0 -f tag=v0.3.0-alpha.19): a run's caches belong to its ref, a tag's
-# are seen by no other tag, and a cold build (ANGLE, toolchains, every object) takes over an hour where a warm one
-# takes minutes. CI tests every platform on each push of the release branch before a tag, so release builds
-# only build and package, and finish sooner.
+# This annotated package tag builds only the Windows Radeon preview.
 name: Release
-
+run-name: Package Venture for the Radeon Texture Layout Preview
 on:
-  push:
-    tags: ["v*", "!v*-*"]
-  # On a branch with a tag, or on a tag ("Use workflow from" > Tags) to rebuild that release's downloads.
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to build (empty when run on the tag itself)
+        description: Diagnostic release tag
         type: string
-        default: ""
+        required: true
+        default: vdiag-texture-layout-preview
       signing-policy:
-        description: SignPath policy for the Windows downloads (test-signing for a trial run, unsigned for none)
+        description: Unsigned test runtime only
         type: choice
-        options: [release-signing, test-signing, unsigned]
-        default: release-signing
-
+        options: [unsigned]
+        default: unsigned
 permissions:
   contents: read
-  actions: read  # earlier runs' artifacts (.github/actions/earlier-result)
-
+  actions: read
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag }}
 
 jobs:
   windows:
-    if: github.repository == 'Villagers654/Venture'
+    if: >-
+      github.repository == 'Villagers654/Venture' &&
+      github.ref == 'refs/tags/vdiag-texture-layout-preview-package' &&
+      inputs.tag == 'vdiag-texture-layout-preview' &&
+      inputs.signing-policy == 'unsigned'
     uses: ./.github/workflows/windows.yml
     with:
-      ref: ${{ inputs.tag }}
-      test: false
+      ref: '50f0962977669915ed5614f5e3daa2fe45cc7f2f'
+      test: true
       package: true
-      signing-policy: ${{ inputs.signing-policy != 'unsigned' && (inputs.signing-policy || 'release-signing') || '' }}
-    secrets:
-      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-  linux:
-    if: github.repository == 'Villagers654/Venture'
-    uses: ./.github/workflows/linux.yml
-    with:
-      ref: ${{ inputs.tag }}
-      test: false
-      package: true
-  linux-arm64:
-    # The Steam Frame and other arm64 Linux devices (docs/design/native-headsets.md).
-    if: github.repository == 'Villagers654/Venture'
-    uses: ./.github/workflows/linux-arm64.yml
-    with:
-      ref: ${{ inputs.tag }}
-      test: false
-      package: true
-  android:
-    if: github.repository == 'Villagers654/Venture'
-    uses: ./.github/workflows/android.yml
-    with:
-      ref: ${{ inputs.tag }}
-      release: true
-    secrets:
-      VENTURE_APK_KEYSTORE_BASE64: ${{ secrets.VENTURE_APK_KEYSTORE_BASE64 }}
-      VENTURE_APK_KEYSTORE_PASS: ${{ secrets.VENTURE_APK_KEYSTORE_PASS }}
+      signing-policy: ''
 
-  publish:
-    needs: [windows, linux, linux-arm64, android]
+  preview:
+    needs: windows
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
+    timeout-minutes: 15
     steps:
-      - name: Tag only
-        run: '[[ "$TAG" == v* ]] && git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" >/dev/null || { echo "Run this on a v* tag or pass one"; exit 1; }'
+      - uses: actions/checkout@v5
+        with:
+          ref: '50f0962977669915ed5614f5e3daa2fe45cc7f2f'
+          fetch-depth: 2
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          # Only release packages belong here. SignPath inputs contain unsigned binaries.
-          pattern: '{windows,linux,linux-arm64,venture-android-arm64}'
-          path: assets
-          merge-multiple: true
-      # The arm64 Flatpak stays a build artifact of the run but is not released:
-      # it is broken on the Steam Frame, its target, where the arm64 AppImage works.
-      - name: Leave out the arm64 Flatpak
-        run: rm -fv assets/*-linux-aarch64*.flatpak
-      - name: Checksums
-        working-directory: assets
+          name: windows
+          path: windows
+      - name: Verify the base ZIP, matching FFmpeg sources and source diff
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          rm -f SHA256SUMS
-          sha256sum -- * > SHA256SUMS
-          cat SHA256SUMS
-      - name: Draft release
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = a4e25159633ed466bdfef8b2218de3b8b3d494e0
+          mkdir base assets source
+          gh release download v0.3.4 --repo Villagers654/Venture --dir base \
+            --pattern Venture-windows64.zip --pattern 'Venture-source-ffmpeg-8.1.4.tar.xz*'
+          git diff --full-index HEAD^ HEAD > source/preview.patch
+          sha256sum --check <<'SUMS'
+          5e145666e6a222fc91f2f6d8c35c7e48390c0e3d3730f53f3f41353449d40850  base/Venture-windows64.zip
+          8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  base/Venture-source-ffmpeg-8.1.4.tar.xz
+          d794de75a9c52410b1c4bcebcd71ce1605e1745abcd210c3ffeb346f4ddce819  base/Venture-source-ffmpeg-8.1.4.tar.xz.asc
+          92ec8b15583431e8935fa2999ee3108b3db74fa1346f932b73c741862f2a8d67  source/preview.patch
+          SUMS
+          cp base/Venture-source-ffmpeg-8.1.4.tar.xz{,.asc} assets/
+      - name: Include instructions for reproducing the source from v0.3.4
         run: |
-          version="${TAG#v}"
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" assets/* --clobber -R "$GITHUB_REPOSITORY"
-          else
-            notes="$RUNNER_TEMP/venture-notes.md"
-            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq '.body' > "$notes"
-            printf '\n[Code signing policy](https://venture-emu.org/code-signing/)\n' >> "$notes"
-            flags=(--draft --verify-tag --notes-file "$notes" --title "Venture ${version}")
-            [[ "$version" == *-* ]] && flags+=(--prerelease)
-            gh release create "$TAG" assets/* "${flags[@]}" -R "$GITHUB_REPOSITORY"
-          fi
+          cat >source/prepare.py <<'PY'
+          #!/usr/bin/env python3
+          """Prepare the corresponding 0.3.4 source for Venture Texture Layout Preview.
 
-  # Last: drop superseded caches so the next run's toolchain and compiler caches are not evicted.
-  cache-cleanup:
-    needs: [publish]
-    if: always() && github.repository == 'Villagers654/Venture'
+          Use Git and Python 3.12+ outside a Git working tree.
+          Download https://codeload.github.com/Villagers654/Venture/tar.gz/refs/tags/v0.3.4
+          and run "python prepare.py v0.3.4.tar.gz work" for a new work folder.
+          Build venture-runtime in the resulting tree as for a Windows release.
+          The only changed release executable is venture-runtime.exe. This package
+          uses the upstream runtime with preview.patch and omits release-files.json.
+          The rest of Venture comes from the original Windows package at
+          https://github.com/Villagers654/Venture/releases/download/v0.3.4/Venture-windows64.zip
+
+          """
+
+          from argparse import ArgumentParser
+          from hashlib import sha256
+          from pathlib import Path
+          import os
+          import subprocess
+          import tarfile
+
+
+          SOURCE = "7efb5b83843acb77564918b691aa95df25125ad9d7b50d0c78813a2bfd833e3a"
+          WINDOWS = "5e145666e6a222fc91f2f6d8c35c7e48390c0e3d3730f53f3f41353449d40850"
+
+
+          def main():
+              parser = ArgumentParser(description=__doc__)
+              parser.add_argument("archive", type=Path)
+              parser.add_argument("work", type=Path)
+              args = parser.parse_args()
+              if sha256(args.archive.read_bytes()).hexdigest() != SOURCE:
+                  parser.error("The archive does not match the original v0.3.4 source.")
+              output = args.work.resolve()
+              output.mkdir(parents=True)
+              with tarfile.open(args.archive, "r:gz") as source:
+                  source.extractall(output, filter="data")
+              tree = output / "Venture-0.3.4"
+              patch = Path(__file__).resolve().with_name("preview.patch")
+              apply = ["git", "apply", "--no-index", "--whitespace=error", str(patch)]
+              env = os.environ.copy()
+              env["GIT_CEILING_DIRECTORIES"] = str(output)
+              for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"):
+                  env.pop(name, None)
+              subprocess.run(apply, cwd=tree, check=True, env=env)
+              if "TEXTURE_GROUP_32" not in (tree / "src/runtime/hle/vulkan/CMakeLists.txt").read_text(encoding="utf-8"):
+                  raise SystemExit("Missing texture workgroup variants.")
+              if "AMD texture pipeline layout" not in (tree / "src/runtime/hle/vulkan/vulkan.cpp").read_text(encoding="utf-8"):
+                  raise SystemExit("Missing the AMD texture pipeline layout key.")
+              if "options.amd_layout ? &specialization" not in (tree / "src/runtime/hle/vulkan/texture.cpp").read_text(encoding="utf-8"):
+                  raise SystemExit("Missing specialization data.")
+              if "--reserve-spec-id 31" not in (tree / "src/runtime/hle/vulkan/CMakeLists.txt").read_text(encoding="utf-8"):
+                  raise SystemExit("Missing the reserved specialization ID guard.")
+              print("Prepared", tree)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          echo 'a7a99ef611e62b4dfda8483cf063176a4c722533b670be17fb387b798a5db3c5  source/prepare.py' | sha256sum -c -
+      - name: Replace only the runtime in the original Windows payload
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+          import json
+          import struct
+
+          output = Path("assets/VentureTextureLayoutPreview-0.3.4-Win64.zip")
+          root = "VentureTextureLayoutPreview/"
+          runtime = "Venture/venture-runtime.exe"
+          manifest = "Venture/release-files.json"
+          with ZipFile("windows/Venture-windows64.zip") as build:
+              exe = build.read(runtime)
+              meta = json.loads(build.read(manifest))["metadata"]["venture-runtime.exe"]
+              assert meta["sha256"] == sha256(exe).hexdigest() and meta["bytes"] == len(exe)
+              pe, = struct.unpack_from("<I", exe, 60)
+              assert exe[:2] == b"MZ" and exe[pe:pe+6] == b"PE\0\0\x64\x86"
+              assert b"AMD texture pipeline layout" in exe
+              print("Preview runtime SHA-256", meta["sha256"])
+
+          with ZipFile("base/Venture-windows64.zip") as stock:
+              files = {name: stock.read(name) for name in stock.namelist() if name != manifest}
+              assert len(files) == 289 and files[runtime] != exe
+              assert b"AMD texture pipeline layout" not in files[runtime]
+              files[runtime] = exe
+              for name in ("source/preview.patch", "source/prepare.py"):
+                  files[name] = Path(name).read_bytes()
+              with ZipFile(output, "w") as preview:
+                  for name in sorted(files):
+                      info = ZipInfo(root + name, (2026, 12, 28, 0, 0, 0))
+                      info.create_system = 0
+                      info.external_attr = 32
+                      preview.writestr(info, files[name], compress_type=ZIP_DEFLATED, compresslevel=8)
+              with ZipFile(output) as preview:
+                  assert preview.testzip() is None
+                  assert preview.namelist() == [root + name for name in sorted(files)]
+                  assert all(preview.read(root + name) == data for name, data in files.items())
+                  same = [n for n in stock.namelist() if n not in (runtime, manifest)]
+                  assert len(same) == 288 and all(files[n] == stock.read(n) for n in same)
+          PY
+          cd assets
+          sha256sum -- Venture* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radeon-preview
+          path: assets/*
+          if-no-files-found: error
+          compression-level: 0
+
+  attach:
+    needs: preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
-      actions: write
-      pull-requests: read
-    uses: ./.github/workflows/cache-cleanup.yml
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: radeon-preview
+          path: assets
+      - name: Attach only to the Radeon preview draft
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=Villagers654/Venture
+          tag=vdiag-texture-layout-preview
+          rev=50f0962977669915ed5614f5e3daa2fe45cc7f2f
+          draft=repos/$repo/releases/501321029
+          test "$(gh api "repos/$repo/commits/$tag" --jq .sha)" = "$rev"
+          gh api "$draft" | jq -e --arg tag "$tag" --arg rev "$rev" \
+            '.tag_name==$tag and .target_commitish==$rev and .draft and .prerelease and .assets==[]'
+          sha256sum --check SHA256SUMS
+          gh release upload "$tag" --repo "$repo" VentureTextureLayoutPreview-0.3.4-Win64.zip \
+            Venture-source-ffmpeg-8.1.4.tar.xz{,.asc} SHA256SUMS
+          gh api "$draft" | jq -e '.draft and .prerelease and (.assets | length == 4) and all(.assets[]; .state=="uploaded")'
