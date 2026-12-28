@@ -835,9 +835,9 @@ struct Interaction {
   float hover;
   float press;
 };
-Interaction interact(const char* id, ImVec2 size, bool enabled = true) {
+Interaction interact(const char* id, ImVec2 size, bool enabled = true, ImGuiButtonFlags flags = 0) {
   ImGui::BeginDisabled(!enabled);
-  bool clicked = ImGui::InvisibleButton(id, size);
+  bool clicked = ImGui::InvisibleButton(id, size, flags);
   ImGui::EndDisabled();
   bool hovered = enabled && ImGui::IsItemHovered();
   bool held = enabled && ImGui::IsItemActive();
@@ -1338,6 +1338,30 @@ float dropdown_width(const char* prefix, const char* const* items, int count) {
   return widest + dropdown_padding();
 }
 
+// A submenu and a dropdown differ only in the direction of their chevron.
+static void choice_field(ImVec2 p, ImVec2 size, std::string_view shown, const Interaction& in,
+                         char32_t chevron, float open_t = 0) {
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float inset = s(0.75f) * in.press;
+  ImVec2 dp{p.x + inset, p.y + inset * 0.7f}, dq{p.x + size.x - inset, p.y + size.y - inset * 0.7f};
+  const float r = (dq.y - dp.y) * 0.5f;
+  dl->AddRectFilled(dp, dq, field_bg(std::max(in.hover, open_t)), r);
+  if (open_t > 0.01f)
+    dl->AddRect(dp, dq, color::alpha(color::selected, 0.55f * open_t), r, 0, s(1.5f));
+  dropdown_label(p, size, shown, color::text);
+  if (*icon(chevron))
+    draw_glyph(dl, chevron, kLabel, {p.x + size.x - s(20), p.y + size.y * 0.5f},
+               color::mix(color::text2, color::text, std::max(in.hover, open_t)));
+}
+
+bool submenu_button(const char* id, std::string_view value, ImVec2 size, ImVec2 row, ImVec2 row_size) {
+  const auto p = ImGui::GetCursorScreenPos();
+  ImGui::SetCursorScreenPos(row);
+  const auto in = interact(id, row_size, true, ImGuiButtonFlags_EnableNav);
+  choice_field(p, size, value, in, icons::chevron_right);
+  return in.clicked;
+}
+
 bool dropdown(const char* id, const char* prefix, const char* const* items, int count, int* current, float width,
               const bool* dim, const DropdownOption* option, bool center_rows) {
   ImGui::PushID(id);
@@ -1348,17 +1372,7 @@ bool dropdown(const char* id, const char* prefix, const char* const* items, int 
   auto in = interact("##dropdown", size);
   bool open = ImGui::IsPopupOpen("##menu");
   float open_t = anim(ImGui::GetID("open"), open ? 1.f : 0.f, 20);
-  ImDrawList* dl = ImGui::GetWindowDrawList();
-  const float inset = s(0.75f) * in.press;
-  ImVec2 dp{p.x + inset, p.y + inset * 0.7f}, dq{p.x + size.x - inset, p.y + size.y - inset * 0.7f};
-  const float r = (dq.y - dp.y) * 0.5f;
-  dl->AddRectFilled(dp, dq, field_bg(std::max(in.hover, open_t)), r);
-  if (open_t > 0.01f)
-    dl->AddRect(dp, dq, color::alpha(color::selected, 0.55f * open_t), r, 0, s(1.5f));
-  dropdown_label(p, size, shown, color::text);
-  if (*icon(icons::chevron_down))
-    draw_glyph(dl, open ? icons::chevron_up : icons::chevron_down, kLabel, {p.x + size.x - s(20), p.y + size.y * 0.5f},
-               color::mix(color::text2, color::text, std::max(in.hover, open_t)));
+  choice_field(p, size, shown, in, open ? icons::chevron_up : icons::chevron_down, open_t);
   if (in.clicked) ImGui::OpenPopup("##menu");
   bool changed = false;
   const float option_h = s(56), divider_h = s(11);

@@ -11,6 +11,7 @@
 #include "xr/display_override.h"
 #include "xr/desktop_mirror.h"
 #include "xr/panel_window.h"
+#include "common/environment.h"
 #include "common/first_frame_progress.h"
 #include "common/log.h"
 #include "core/engine_policy.h"
@@ -2054,7 +2055,9 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
     // runtime reports its actual timing is not a GPU budget.
     const auto period = known ? std::max(session().cap.period_ns, timing.period.load()) : 0;
     const auto sample = gpu_frames::completed_sample();
-    adaptive.observe(*info, period, sample);
+    static const auto tuning = DynamicResolution::parse(environment::getenv("VENTURE_XR_ADAPTIVE_MINIMUM"),
+                                                       environment::getenv("VENTURE_XR_ADAPTIVE_RESPONSE"));
+    adaptive.observe(*info, period, sample, tuning);
     if (adaptive.percent() != previous)
       log::info("xr", "Recommended eye viewport {}% (GPU {:.2f} ms, budget {:.2f} ms)",
                 adaptive.percent(), sample.gpu_ns / 1e6, period / 1e6);

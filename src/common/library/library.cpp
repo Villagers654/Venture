@@ -1203,6 +1203,10 @@ std::vector<std::pair<std::string, std::string>> launch_environment(const Settin
   environment.push_back({"VENTURE_MICROPHONE", microphone_environment(display)});
   // Games that multiply the eye size they are told render at the resolution above.
   environment.push_back({"VENTURE_EYE_SCALE", eye_scale_environment(display)});
+  environment.push_back({"VENTURE_XR_ADAPTIVE_RESOLUTION", display.dynamic_resolution == "off" ? "0" : "1"});
+  const auto tuning = display.dynamic_resolution == "custom" ? display.dynamic_custom : DynamicResolution{};
+  environment.push_back({"VENTURE_XR_ADAPTIVE_MINIMUM", std::to_string(tuning.minimum)});
+  environment.push_back({"VENTURE_XR_ADAPTIVE_RESPONSE", tuning.speed()});
   // Anisotropic filtering of the game's textures: 16x unless the player chose otherwise.
   environment.push_back({"VENTURE_ANISOTROPY", anisotropy_environment(display)});
   environment.push_back({"VENTURE_FOVEATION", foveation_environment(display)});

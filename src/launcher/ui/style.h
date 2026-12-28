@@ -223,6 +223,8 @@ bool dropdown(const char* id, const char* prefix, const char* const* items, int 
               bool center_rows = false);
 // The width that fits the widest of `items` (with `prefix`), its padding and chevron.
 float dropdown_width(const char* prefix, const char* const* items, int count);
+// Draw the current value at the cursor, with the entire settings row as the hit area.
+bool submenu_button(const char* id, std::string_view value, ImVec2 size, ImVec2 row, ImVec2 row_size);
 void dropdown_label(ImVec2 p, ImVec2 size, std::string_view label, ImU32 tint);
 // Install and import share the same centered location picker.
 inline bool location_dropdown(const char* id, const char* const* items, int count, int* current, float width) {

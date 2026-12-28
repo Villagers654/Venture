@@ -248,7 +248,8 @@ template<class Info>
 std::vector<profile::PipelineFeedback> create_traced(const Device& d, profile::PipelineSource source,
     VkResult (VKAPI_PTR* fn)(VkDevice, VkPipelineCache, std::uint32_t, const Info*, const VkAllocationCallbacks*, VkPipeline*),
     VkDevice handle, VkPipelineCache cache, std::uint32_t count, const Info* infos,
-    const VkAllocationCallbacks* allocator, VkPipeline* out, VkResult& result) {
+    const VkAllocationCallbacks* allocator, VkPipeline* out, VkResult& result,
+    GraphicsLibraries::Dependency* library = nullptr) {
   // Prepend to a shallow copy. The caller owns the entire original chain and
   // its feedback outputs; neither is rewritten, detached, or duplicated.
   std::vector<Info> copies;
@@ -283,14 +284,14 @@ std::vector<profile::PipelineFeedback> create_traced(const Device& d, profile::P
   {
     profile::Activity activity(profile::pipeline_create);
     start = monotonic_ns();
-    bool linked = false;
     if constexpr (std::is_same_v<Info, VkGraphicsPipelineCreateInfo>) {
-      if (d.libraries && source == profile::PipelineSource::async && count == 1 && infos && out && !allocator)
-        linked = d.libraries->link(cache, *infos, *out);
+      if (library && d.libraries && count == 1 && infos && out && !allocator)
+        *library = d.libraries->link(cache, *infos, *out);
     }
     // No application feedback is accepted by the async path. Leave our
     // synthetic feedback invalid on links and measure the entire operation.
-    result = linked ? VK_SUCCESS : fn(handle, cache, count, copies.empty() ? infos : copies.data(), allocator, out);
+    result = library && *library ? VK_SUCCESS
+                                 : fn(handle, cache, count, copies.empty() ? infos : copies.data(), allocator, out);
     duration = static_cast<std::uint64_t>(monotonic_ns() - start);
   }
   if (use.owns_lock()) use.unlock();
@@ -603,6 +604,7 @@ struct Proxy {
   std::atomic<VkPipeline> real{VK_NULL_HANDLE};
   bool destroy_requested = false;  // under Async::mutex
   std::unique_ptr<Job> job;        // until it runs
+  GraphicsLibraries::Dependency library;  // until the real pipeline is destroyed
   Proxy* next_free = nullptr;
 };
 // Proxy handles point into one array, so recognizing one is a range check.
@@ -710,7 +712,8 @@ void predict(Async& a, const Job& source) noexcept {
   } catch (...) {}
 }
 
-VkResult compile(const Job& job, VkPipeline& pipeline, profile::PipelineSource source) {
+VkResult compile(const Job& job, VkPipeline& pipeline, profile::PipelineSource source,
+                 GraphicsLibraries::Dependency* library = nullptr) {
   const auto& d = *job.device;
   VkResult result{};
   if (job.graphics) {
@@ -718,7 +721,7 @@ VkResult compile(const Job& job, VkPipeline& pipeline, profile::PipelineSource s
     foveation::PipelineStorage foveated;
     foveation::patch_pipelines(d.handle, {&info, 1}, foveated);
     create_traced(d, source, d.graphics, d.handle, VK_NULL_HANDLE, 1, &info, nullptr,
-                  &pipeline, result);
+                  &pipeline, result, library);
   } else {
     create_traced(d, source, d.compute, d.handle, VK_NULL_HANDLE, 1, &job.compute->info,
                   nullptr, &pipeline, result);
@@ -763,13 +766,14 @@ void run(Proxy& p, const char* trace_kind, const char* via = nullptr) {
     job = std::move(p.job);
   }
   VkPipeline pipeline = VK_NULL_HANDLE;
+  GraphicsLibraries::Dependency library;
   VkResult result = VK_ERROR_INITIALIZATION_FAILED;
   const auto start = monotonic_ns();
   try {
     // Never wait on a prediction. If it hasn't finished, request the
     // original pipeline now and discard any late speculative result.
     if (job->recipe) try { pipeline = job->device->persistent->history->take(*job->recipe); } catch (...) {}
-    result = pipeline ? VK_SUCCESS : compile(*job, pipeline, profile::PipelineSource::async);
+    result = pipeline ? VK_SUCCESS : compile(*job, pipeline, profile::PipelineSource::async, &library);
   } catch (...) {
     result = VK_ERROR_OUT_OF_HOST_MEMORY;
   }
@@ -790,7 +794,10 @@ void run(Proxy& p, const char* trace_kind, const char* via = nullptr) {
   bool destroy_now = false;
   {
     std::lock_guard lock(a.mutex);
-    if (pipeline && !p.destroy_requested) predict(a, *job);
+    if (pipeline && !p.destroy_requested) {
+      p.library = std::move(library);
+      predict(a, *job);
+    }
     p.real.store(pipeline, std::memory_order_relaxed);
     p.state.store(pipeline ? done : failed, std::memory_order_release);
     destroys = release_refs(a, job->device->handle, job->refs());
@@ -800,6 +807,7 @@ void run(Proxy& p, const char* trace_kind, const char* via = nullptr) {
   p.state.notify_all();
   if (destroy_now && pipeline && job->device->destroy_pipeline)
     job->device->destroy_pipeline(job->device->handle, pipeline, nullptr);
+  library.reset();  // A cancelled link must release its library before device drain.
   for (auto& f : destroys) f();
   // Last: until here this thread still calls the device's destroy entry points.
   std::lock_guard lock(a.mutex);
@@ -1090,6 +1098,7 @@ void VKAPI_CALL destroy_pipeline(VkDevice handle, VkPipeline pipeline, const VkA
   auto& a = async_state();
   auto& p = proxy(pipeline);
   VkPipeline real = VK_NULL_HANDLE;
+  GraphicsLibraries::Dependency library;
   {
     std::lock_guard lock(a.mutex);
     switch (p.state.load(std::memory_order_acquire)) {
@@ -1118,6 +1127,9 @@ void VKAPI_CALL destroy_pipeline(VkDevice handle, VkPipeline pipeline, const VkA
         return;
       case done:
         real = p.real.load(std::memory_order_relaxed);
+        // The slot can be reused as soon as we unlock. Keep the library alive
+        // until the driver has destroyed this particular pipeline outside the lock.
+        library = std::move(p.library);
         release_proxy(a, p);
         break;
       default:

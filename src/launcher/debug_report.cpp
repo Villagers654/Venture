@@ -371,6 +371,8 @@ void settings_section(std::string &out, const fs::path &data, const std::string 
       if (!game->pc_audio.empty()) lines += std::format("  PC audio: {}\n", game->pc_audio);
       if (!game->match_resolution.empty())
         lines += std::format("  match game resolution: {}\n", game->match_resolution);
+      if (!game->dynamic_resolution.empty())
+        lines += std::format("  dynamic resolution: {}\n", game->dynamic_resolution);
       if (!game->anisotropy.empty()) lines += std::format("  anisotropic filtering: {}\n", game->anisotropy);
       if (!game->foveation.empty()) lines += std::format("  foveated rendering: {}\n", game->foveation);
       if (!game->overlay.empty()) lines += std::format("  performance overlay: {}\n", game->overlay);
@@ -417,6 +419,12 @@ void settings_section(std::string &out, const fs::path &data, const std::string 
   out += std::format("  match game resolution: {} ({})\n", library::eye_scale_environment(display),
                      source(game && !game->match_resolution.empty(),
                             s.display.match_resolution == global.match_resolution));
+  out += std::format("  dynamic resolution: {} ({})\n", display.dynamic_resolution,
+                     source(game && !game->dynamic_resolution.empty(),
+                            s.display.dynamic_resolution == global.dynamic_resolution));
+  if (display.dynamic_resolution == "custom")
+    out += std::format("  minimum per dimension: {}%, response: {}\n",
+                       display.dynamic_custom.minimum, display.dynamic_custom.speed());
   out += std::format("  anisotropic filtering: {} ({})\n", library::anisotropy_environment(display),
                      source(game && !game->anisotropy.empty(), s.display.anisotropy == global.anisotropy));
   out += std::format("  foveated rendering: {} ({})\n", library::foveation_environment(display),

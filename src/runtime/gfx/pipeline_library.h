@@ -29,13 +29,18 @@ struct LibraryRequest {
 };
 
 class GraphicsLibraries {
+  struct Entry;
+
  public:
+  using Dependency = std::shared_ptr<const Entry>;
+
   GraphicsLibraries(VkDevice device, PFN_vkCreateGraphicsPipelines create, PFN_vkDestroyPipeline destroy)
       : device_(device), create_(create), destroy_(destroy) {}
 
-  // Called only on copied, asynchronous jobs. False leaves the normal
-  // full-pipeline call to the caller, including after driver rejection.
-  bool link(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& info, VkPipeline& out) noexcept;
+  // A linked pipeline keeps its library in use (Vulkan, Pipeline Libraries).
+  // Hold the returned reference through vkDestroyPipeline. An empty result
+  // means the caller must create the full pipeline.
+  [[nodiscard]] Dependency link(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& info, VkPipeline& out) noexcept;
   // After all jobs referencing this object have completed, before the
   // driver can recycle its handle. May evict extra entries on handle alias.
   void forget(std::uintptr_t object);
@@ -44,7 +49,6 @@ class GraphicsLibraries {
   Stats stats() const { return {built_.load(), reused_.load(), linked_.load(), rejected_.load()}; }
 
  private:
-  struct Entry;
   VkDevice device_;
   PFN_vkCreateGraphicsPipelines create_;
   PFN_vkDestroyPipeline destroy_;

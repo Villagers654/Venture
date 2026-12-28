@@ -1027,6 +1027,68 @@ TEST_CASE("the sidebar starts expanded") {
   paths::atomic_write(d.root / "settings.json", "{}");
   CHECK_FALSE(library::Settings::load(d.root).sidebar_collapsed);
 }
+TEST_CASE("dynamic resolution follows the global setting unless a game overrides it") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  auto adaptive = [&](const std::string& id) {
+    for (const auto& [key, value] : library::launch_environment(settings, id))
+      if (key == "VENTURE_XR_ADAPTIVE_RESOLUTION") return value;
+    return std::string{};
+  };
+  CHECK(adaptive("1") == "1");
+  auto game = library::game_display_defaults();
+  CHECK(game.dynamic_resolution.empty());
+  game.dynamic_resolution = "off";
+  settings.game_display["1"] = game;
+  settings.save(d.root);
+  settings = library::Settings::load(d.root);
+  CHECK(adaptive("1") == "0");
+  CHECK(adaptive("2") == "1");
+
+  settings.display.dynamic_resolution = "off";
+  settings.game_display.at("1").dynamic_resolution = "auto";
+  settings.save(d.root);
+  settings = library::Settings::load(d.root);
+  CHECK(adaptive("1") == "1");
+  CHECK(adaptive("2") == "0");
+
+  auto json = paths::read_json(d.root / "settings.json");
+  json["gameDisplay"]["1"]["dynamicResolution"] = "unknown";
+  paths::atomic_write(d.root / "settings.json", json.dump());
+  settings = library::Settings::load(d.root);
+  CHECK(!settings.game_display.contains("1"));
+  CHECK(adaptive("1") == "0");
+}
+TEST_CASE("custom dynamic resolution saves and inherits both parameters as a unit") {
+  Directory d;
+  auto settings = library::Settings::defaults(d.root);
+  auto tuning = [&](const std::string& id) {
+    std::map<std::string, std::string> env;
+    for (const auto& [key, value] : library::launch_environment(settings, id)) env[key] = value;
+    CHECK(env["VENTURE_XR_ADAPTIVE_RESOLUTION"] == "1");
+    return DynamicResolution::parse(env.at("VENTURE_XR_ADAPTIVE_MINIMUM").c_str(),
+                                    env.at("VENTURE_XR_ADAPTIVE_RESPONSE").c_str());
+  };
+  settings.display.dynamic_resolution = "custom";
+  settings.display.dynamic_custom = DynamicResolution::parse("65", "fast");
+  auto game = library::game_display_defaults();
+  game.dynamic_resolution = "custom";
+  game.dynamic_custom = DynamicResolution::parse("95", "slow");
+  settings.game_display["1"] = game;
+  settings.save(d.root);
+  settings = library::Settings::load(d.root);
+  CHECK(tuning("1") == game.dynamic_custom);
+  CHECK(tuning("2") == DynamicResolution::parse("65", "fast"));
+  settings.game_display.at("1").dynamic_resolution = "auto";
+  CHECK(tuning("1") == DynamicResolution{});
+  settings.game_display.at("1") = library::game_display_defaults();
+  CHECK(tuning("1") == tuning("2"));
+  auto invalid = library::display_from_json({{"dynamicResolution", "custom"}, {"dynamicMinimum", 67},
+                                             {"dynamicResponse", "invalid"}}, false);
+  CHECK(invalid.dynamic_custom == DynamicResolution{});
+  CHECK(DynamicResolution::parse("50x", "invalid") == DynamicResolution{});
+}
+
 TEST_CASE("foveation strength is kept for fixed and dynamic apart, globally or per game") {
   Directory d;
   auto settings = library::Settings::defaults(d.root);

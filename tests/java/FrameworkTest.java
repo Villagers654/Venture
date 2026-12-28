@@ -2023,7 +2023,10 @@ public final class FrameworkTest {
           "AudioSystem reports the primary output's rate and period");
       // Meta XR Audio's EPS (Batman 1.0) opens its output at the device's last listed
       // rate and refused 192000: whatever the host endpoint runs at, the guest sees Quest's.
-      var speakerRates = new android.media.AudioDeviceInfo(1, false, "speaker").getSampleRates();
+      var outputs = new android.media.AudioManager().getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS);
+      check(outputs.length == 1 && outputs[0].getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+          && outputs[0].isSink() && !outputs[0].isSource(), "voice chat can identify the headset speaker");
+      var speakerRates = outputs[0].getSampleRates();
       var inputs = new android.media.AudioManager().getDevices(android.media.AudioManager.GET_DEVICES_INPUTS);
       check(inputs.length == 1 && inputs[0].getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC
           && inputs[0].isSource() && !inputs[0].isSink(), "voice chat can identify the headset microphone");

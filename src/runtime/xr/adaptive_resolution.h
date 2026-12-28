@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "common/dynamic_resolution.h"
 #include "core/gpu_frames.h"
 #include <openxr/openxr.h>
 #include <algorithm>
@@ -51,7 +52,8 @@ class AdaptiveResolution {
 
   // Called once for each validated frame before guest layers are replaced
   // with host copies. Pipelined games can have two display times outstanding.
-  void observe(const XrFrameEndInfo& frame, std::int64_t period, gpu_frames::Sample sample) {
+  void observe(const XrFrameEndInfo& frame, std::int64_t period, gpu_frames::Sample sample,
+               DynamicResolution tuning = {}) {
     if (!tracking() || frame.displayTime <= submitted_) return;
     submitted_ = frame.displayTime;
     if (period < 1'000'000 || period > 1'000'000'000 || period_ != period) {
@@ -83,25 +85,26 @@ class AdaptiveResolution {
       return;
     }
     // Use a full window to reject loading spikes and CPU-side misses.
-    // Only step down if at least 18 of 24 GPU samples exceed the budget.
+    // Require 75% over budget at every speed. Normal uses 18 of 24 samples.
+    const unsigned count = tuning.samples == 12 || tuning.samples == 48 ? tuning.samples : 24;
     samples_[window_++] = sample.gpu_ns;
-    if (window_ < samples_.size()) return;
+    if (window_ < count) return;
     window_ = 0;
-    std::ranges::sort(samples_);
-    const auto median = samples_[12];
-    if (samples_[6] > period) {
+    std::ranges::sort(std::span(samples_).first(count));
+    const auto median = samples_[count / 2];
+    if (samples_[count / 4] > period) {
       cool_ = 0;
       // Work independent of pixel count can remain GPU-bound. Restore
       // clarity if two cuts bought less than 3% or the floor didn't help.
-      if (scale_ == 80 || (scale_ <= 90 && before_ && double(median) > double(before_) * .97))
+      if (scale_ <= tuning.minimum || (scale_ <= 90 && before_ && double(median) > double(before_) * .97))
         return stop();
       if (scale_ == 100) before_ = median;
-      scale_ -= 5;
+      scale_ -= DynamicResolution::step;
       settle_ = 6;
-    } else if (scale_ < 100 && samples_[20] < period * 4 / 5) {
+    } else if (scale_ < 100 && samples_[count * 5 / 6] < period * 4 / 5) {
       // Recover more slowly. Leave room for the cost of the next step.
       if (++cool_ == 3) {
-        scale_ += 5;
+        scale_ += DynamicResolution::step;
         settle_ = 6;
         cool_ = 0;
       }
@@ -114,7 +117,7 @@ class AdaptiveResolution {
   std::array<XrSwapchain, 2> eyes_{};
   XrExtent2Di native_{};
   XrTime submitted_{};
-  std::array<std::int64_t, 24> samples_{};
+  std::array<std::int64_t, 48> samples_{};
   int scale_ = 100;
   unsigned next_{}, window_{}, settle_{}, cool_{}, idle_{}, mismatch_{}, missing_{};
   std::int64_t before_{}, period_{};

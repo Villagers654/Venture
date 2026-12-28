@@ -289,6 +289,25 @@ void setting_row(std::string_view title_text, std::string_view /*description*/, 
   g_row_end = ImGui::GetCursorPosY();
 }
 
+// A secondary field with a variable width (for example the color picker).
+template <class Control>
+void detail_row(std::string_view title, std::string_view, float width, float height, Control control) {
+  const float space = ImGui::GetContentRegionAvail().x - width - s(14);
+  const auto label = ellipsize(fonts().regular, kSmall, title, std::max(0.f, space));
+  setting_row("", "", width, height, [&] {
+    const auto p = ImGui::GetCursorScreenPos();
+    draw_text(ImGui::GetWindowDrawList(), fonts().regular, kSmall,
+              {p.x - s(14) - measure(fonts().regular, kSmall, label).x, text_y(fonts().regular, kSmall, p.y, height)},
+              color::text2, label);
+    control();
+  });
+}
+
+struct SettingField {
+  std::string_view caption;
+  std::function<void()> draw;
+};
+
 // Store descriptions, parsed once per text.
 void description(std::string_view raw, float width) {
   static std::unordered_map<std::string, std::vector<Block>> parsed;
@@ -3240,12 +3259,30 @@ void App::draw_downloads(const std::vector<download::Job>& jobs) {
 }
 
 // ---------------------------------------------------------------------------
+enum class DisplayPage { overview, resolution, dynamic, foveation, rate, mirror };
+
+// The current ImGui ID scope keeps navigation separate for each game.
+static DisplayPage display_page(std::string_view view) {
+  using enum DisplayPage;
+  DisplayPage initial = overview;
+  if (view == "display-menu" || view == "game-settings-menu") initial = resolution;
+  if (view.ends_with("-dynamic-resolution")) initial = dynamic;
+  if (view.starts_with("display-foveation")) initial = foveation;
+  if (view == "display-rates") initial = rate;
+  if (view.starts_with("display-mirror")) initial = mirror;
+  return DisplayPage(ImGui::GetStateStorage()->GetInt(ImGui::GetID("display-page"), int(initial)));
+}
+
 // Changes apply as they are made; text fields save when editing ends.
 void App::draw_settings() {
   page_title(tr("Settings"));
   title_gap();
   // Settings use the page's full width.
   float w = ImGui::GetContentRegionAvail().x;
+  if (shows(Feature::display) && display_page(options_.smoke_view) != DisplayPage::overview) {
+    draw_display_card(settings_.display, false, w);
+    return;
+  }
   const float field_w = std::min(s(380), w * 0.48f);
   auto input = [&](const char* id, std::string* value, const char* hint, LocationUse use) {
     return [=, this] {
@@ -3325,8 +3362,7 @@ void App::draw_settings() {
                   if (toggle("steam", &settings_.add_games_to_steam)) action([&] { save_settings(); });
                 });
     if (settings_.add_games_to_steam) {
-      divider();
-      setting_row(tr("Add new games to Steam"), "On by default. Each game's menu can add or remove it later.", s(44),
+      detail_row(tr("Add new games to Steam"), "On by default. Each game's menu can add or remove it later.", s(44),
                   s(24), [&] {
                     if (toggle("steam-new", &settings_.steam_add_new)) action([&] { save_settings(); });
                   });
@@ -3398,11 +3434,7 @@ void App::draw_settings() {
   // --smoke-view display* scrolls the Display card into view for screenshots.
   if (shows(Feature::display)) {
     if (options_.smoke_view.starts_with("display")) ImGui::SetScrollHereY(0.0f);
-    heading(tr("Display"));
-    begin_card("display", w, {22, 2});
-    draw_display_rows(settings_.display, false, "global");
-    ImGui::Dummy({0, 0});  // the last row keeps its bottom padding
-    end_card();
+    draw_display_card(settings_.display, false, w);
     gap(20);
   }
 
@@ -3533,7 +3565,6 @@ void App::draw_settings() {
         action([] { open_url("https://github.com/Villagers654/Venture/wiki/Mixed-Reality"); });
     });
     if (settings_.passthrough && settings_.color_key) {
-      divider();
       // The common defaults of keying tools, magenta first (rare in games).
       // i18n: Key colors for passthrough by color key.
       const char* names[] = {tr("Magenta"), tr("Green"), tr("Blue"), tr("Black"), tr("Custom")};
@@ -3549,7 +3580,7 @@ void App::draw_settings() {
       const bool custom = preset == 4;
       const float sw = s(38), hw = s(120), gapw = s(10);
       const float cw = sw + gapw + (custom ? hw + gapw : 0) + dw;
-      setting_row(tr("Key color"), "", cw, s(38), [&] {
+      detail_row(tr("Key color"), "", cw, s(38), [&] {
         const auto rgb = environment::parse_color_key(settings_.key_color).value_or(std::array<std::uint8_t, 3>{255, 0, 255});
         const ImVec2 at = ImGui::GetCursorScreenPos();
         auto* draw = ImGui::GetWindowDrawList();
@@ -3633,14 +3664,13 @@ void App::draw_settings() {
     });
   }
   if (shows(Feature::texture_compression) && settings_.texture_compression == 1) {
-    divider();
     static const char* shares[] = {"25%", "50%", "75%", "90%"};
     static constexpr int percents[] = {25, 50, 75, 90};
     int choice = int(std::ranges::find(percents, settings_.texture_compression_threshold) - std::begin(percents));
     if (choice == 4) choice = 1;
     float dw = s(180);
     // i18n: Settings row: GPU memory in use before new textures are compressed.
-    setting_row(tr("Compression threshold"),
+    detail_row(tr("Compression threshold"),
                 "GPU memory in use before new textures are compressed. Lower leaves room for larger games.", dw,
                 s(38), [&] {
       if (dropdown("texture-threshold", "", shares, 4, &choice, dw))
@@ -3931,8 +3961,52 @@ const library::HostDisplay* App::host_display() {
 
 static void restart_note();
 
-void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const char* id) {
-  ImGui::PushID(id);
+void App::draw_display_card(library::DisplaySettings& d, bool per_game, float width) {
+  using enum DisplayPage;
+  const char* titles[] = {tr("Display"), tr("Resolution per eye"), tr("Dynamic resolution"),
+                          tr("Foveated rendering"), tr("Frame rate"), tr("Desktop mirror")};
+  const float top = ImGui::GetCursorPosY();
+  const auto key = ImGui::GetID("display-page");
+  auto* storage = ImGui::GetStateStorage();
+  const auto page = display_page(options_.smoke_view);
+  const auto scroll_key = ImGui::GetID("display-return-scroll");
+  if (page != overview) {
+    // ImGui can dismiss the dropdown in NewFrame, before this handler runs.
+    // Let that Escape press close only the dropdown.
+    const auto popup_key = ImGui::GetID("display-popup-frame");
+    const bool popup = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+    if (popup) storage->SetInt(popup_key, ImGui::GetFrameCount());
+    const bool back = storage->GetInt(popup_key, -2) < ImGui::GetFrameCount() - 1 &&
+                      ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+    // Align the back button with the heading as on the Library detail page.
+    const auto header = ImGui::GetCursorPos();
+    const float bw = button_width(tr("Display"), icons::chevron_left) - s(16);
+    const float label_base = baseline(fonts().semibold, kBody, text_y(fonts().semibold, kBody, 0, s(34)));
+    const float title_base = baseline(fonts().semibold, kHeading, 0);
+    ImGui::SetCursorPos({header.x - s(12), header.y + std::round(title_base - label_base)});
+    if (button(tr("Display"), icons::chevron_left, Tone::ghost, {bw, s(34)}) || back)
+      storage->SetInt(key, int(overview));
+    ImGui::SetCursorPos({header.x + bw, header.y});
+  }
+  heading(titles[int(page)]);
+  begin_card(per_game ? "game-display" : "display", width, {22, 2});
+  auto link = [&](DisplayPage target, std::string_view value) {
+    const auto row = ImGui::GetCursorScreenPos();
+    const ImVec2 bounds{ImGui::GetContentRegionAvail().x, s(kControlH + 2 * kSettingPad)};
+    const ImVec2 size{s(kControlW), s(kControlH)};
+    setting_row(titles[int(target)], "", size.x, size.y, [&] {
+      if (submenu_button(titles[int(target)], value, size, row, bounds)) storage->SetInt(key, int(target));
+    });
+  };
+  auto fields = [&](std::initializer_list<SettingField> rows) {
+    bool first = true;
+    for (const auto& row : rows) {
+      if (row.caption.empty()) continue;
+      if (!first) divider();
+      setting_row(row.caption, "", s(kControlW), s(kControlH), row.draw);
+      first = false;
+    }
+  };
   const float dw = s(kControlW);
   const auto* host = host_display();
   // A game's dropdowns lead with "Use global setting" (an empty choice).
@@ -3964,137 +4038,193 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
   // --smoke-view display-menu / game-settings-menu / display-rates opens a list once.
   static bool smoke_menu = options_.smoke_view == "display-menu" || options_.smoke_view == "game-settings-menu";
   static bool smoke_rates = options_.smoke_view == "display-rates";
-  setting_row(tr("Resolution per eye"), "", dw, s(38), [&] {
-    if (std::exchange(smoke_menu, false)) {
-      ImGui::PushID("resolution");
-      ImGui::OpenPopup("##menu");
-      ImGui::PopID();
-    }
-    int choice = index(res_ids, d.resolution);
-    if (dropdown("resolution", "", res_items.data(), int(res_items.size()), &choice, dw)) {
-      d.resolution = res_ids[choice];
-      if (std::ranges::find(library::resolution_percents, d.percent) == std::end(library::resolution_percents))
-        d.percent = library::DisplaySettings{}.percent;
-      // A new custom size starts at the runtime's size, or Quest 3's.
-      if (d.resolution == "custom" && !d.width) {
-        d.width = host ? host->width : library::headset_presets[0].width;
-        d.height = host ? host->height : library::headset_presets[0].height;
-      }
-      changed = true;
-    }
-  });
-  if (d.resolution == "percent") {
-    divider();
-    std::vector<std::string> names;
-    for (int p : library::resolution_percents) names.push_back(std::format("{}%", p));
-    const auto items = pointers(names);
-    int choice = int(std::ranges::find(library::resolution_percents, d.percent) - std::begin(library::resolution_percents));
-    if (choice >= int(items.size())) choice = 0;
-    // The size this gives on the runtime of the last game launch, in gray left of the percent.
-    std::string result;
-    if (host) {
-      const auto [w, h] = library::percent_size(*host, library::resolution_percents[choice]);
-      result = std::format("{} x {}", w, h);
-    }
-    const float rw = result.empty() ? 0 : measure(fonts().regular, kSmall + 1, result).x + s(16);
-    setting_row(tr("Percent of runtime size"), "", dw + rw, s(38), [&] {
-      const ImVec2 p = ImGui::GetCursorScreenPos();
-      if (!result.empty())
-        draw_text(ImGui::GetWindowDrawList(), fonts().regular, kSmall + 1,
-                  {std::round(p.x), p.y + text_y(fonts().regular, kSmall + 1, 0, s(38))}, color::text3, result);
-      ImGui::SetCursorScreenPos({p.x + rw, p.y});
-      if (dropdown("percent", "", items.data(), int(items.size()), &choice, dw)) {
-        d.percent = library::resolution_percents[choice];
-        changed = true;
-      }
-    });
-  }
-  if (d.resolution == "custom") {
-    divider();
-    const float fw = (dw - s(28)) * 0.5f;
-    setting_row(tr("Size per eye"), "", dw, s(38), [&] {
-      changed |= number_field("##width", &d.width, library::min_custom_side, library::max_custom_side, fw);
-      ImGui::SameLine(0, 0);
-      ImVec2 p = ImGui::GetCursorScreenPos();
-      const ImVec2 xs = measure(fonts().regular, kBody, "x");
-      draw_text(ImGui::GetWindowDrawList(), fonts().regular, kBody,
-                {std::round(p.x + (s(28) - xs.x) * 0.5f), text_y(fonts().regular, kBody, p.y, s(38))},
-                color::text2, "x");
-      ImGui::Dummy({s(28), s(38)});
-      ImGui::SameLine(0, 0);
-      changed |= number_field("##height", &d.height, library::min_custom_side, library::max_custom_side, fw);
-    });
-  }
-  divider();
-  // Games that multiply the eye size they are told (most Unity and Unreal
-  // titles do on a Quest) are asked for less, so they render at the
-  // resolution above. --smoke-view display-match opens its list once.
-  static bool smoke_match = options_.smoke_view == "display-match";
-  // i18n: Settings row: make games render at the resolution above although they scale it up themselves.
-  setting_row(tr("Match game resolution"), "", dw, s(38), [&] {
-    if (std::exchange(smoke_match, false)) {
-      ImGui::PushID("match-resolution");
-      ImGui::OpenPopup("##menu");
-      ImGui::PopID();
-    }
-    std::vector<std::string> ids{"auto", "off"};
-    // i18n: Choices for "Match game resolution".
-    std::vector<std::string> names{tr("Automatic"), tr("Off")};
-    if (per_game) {
-      ids.insert(ids.begin(), "");
-      names.insert(names.begin(), tr("Use global setting"));
-    }
-    const auto items = pointers(names);
-    int choice = index(ids, d.match_resolution);
-    if (dropdown("match-resolution", "", items.data(), int(items.size()), &choice, dw)) {
-      d.match_resolution = ids[choice];
-      changed = true;
-    }
-  }, [&] {
-    // i18n: Tooltip of "Match game resolution".
-    icon_button("match-resolution-help", icons::info,
-                tr("Many Quest games render larger than asked. Automatic learns by how much and asks for less, "
-                   "saving GPU time."),
-                kHelpIcon);
-  });
-  divider();
-  if (shows(Feature::graphics_interception)) {
-    // Sharper textures at a distance (runtime gfx/anisotropy.h), 16x by default.
-    // --smoke-view display-anisotropy opens its list once.
-    static bool smoke_anisotropy = options_.smoke_view == "display-anisotropy";
-    // i18n: Settings row: texture filtering that keeps textures sharp at a distance.
-    setting_row(tr("Anisotropic filtering"), "", dw, s(38), [&] {
-      if (std::exchange(smoke_anisotropy, false)) {
-        ImGui::PushID("anisotropy");
+  if (page == resolution) {
+    setting_row(tr("Resolution per eye"), "", dw, s(38), [&] {
+      if (std::exchange(smoke_menu, false)) {
+        ImGui::PushID("resolution");
         ImGui::OpenPopup("##menu");
         ImGui::PopID();
       }
-      std::vector<std::string> ids{"off", "2", "4", "8", "16"};
-      // i18n: Choice for "Anisotropic filtering": the game's own filtering.
-      std::vector<std::string> names{tr("Off"), "2x", "4x", "8x", "16x"};
+      int choice = index(res_ids, d.resolution);
+      if (dropdown("resolution", "", res_items.data(), int(res_items.size()), &choice, dw)) {
+        d.resolution = res_ids[choice];
+        if (std::ranges::find(library::resolution_percents, d.percent) == std::end(library::resolution_percents))
+          d.percent = library::DisplaySettings{}.percent;
+        // A new custom size starts at the runtime's size, or Quest 3's.
+        if (d.resolution == "custom" && !d.width) {
+          d.width = host ? host->width : library::headset_presets[0].width;
+          d.height = host ? host->height : library::headset_presets[0].height;
+        }
+        changed = true;
+      }
+    });
+    if (d.resolution == "percent") {
+      std::vector<std::string> names;
+      for (int p : library::resolution_percents) names.push_back(std::format("{}%", p));
+      const auto items = pointers(names);
+      int choice = int(std::ranges::find(library::resolution_percents, d.percent) - std::begin(library::resolution_percents));
+      if (choice >= int(items.size())) choice = 0;
+      // The size this gives on the runtime of the last game launch, in gray left of the percent.
+      std::string result;
+      if (host) {
+        const auto [w, h] = library::percent_size(*host, library::resolution_percents[choice]);
+        result = std::format("{} x {}", w, h);
+      }
+      const float rw = result.empty() ? 0 : measure(fonts().regular, kSmall + 1, result).x + s(16);
+      divider();
+      setting_row(tr("Percent of runtime size"), "", dw + rw, s(38), [&] {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        if (!result.empty())
+          draw_text(ImGui::GetWindowDrawList(), fonts().regular, kSmall + 1,
+                    {std::round(p.x), p.y + text_y(fonts().regular, kSmall + 1, 0, s(38))}, color::text3, result);
+        ImGui::SetCursorScreenPos({p.x + rw, p.y});
+        if (dropdown("percent", "", items.data(), int(items.size()), &choice, dw)) {
+          d.percent = library::resolution_percents[choice];
+          changed = true;
+        }
+      });
+    }
+    if (d.resolution == "custom") {
+      const float fw = (dw - s(28)) * 0.5f;
+      divider();
+      setting_row(tr("Size per eye"), "", dw, s(38), [&] {
+        changed |= number_field("##width", &d.width, library::min_custom_side, library::max_custom_side, fw);
+        ImGui::SameLine(0, 0);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        const ImVec2 xs = measure(fonts().regular, kBody, "x");
+        draw_text(ImGui::GetWindowDrawList(), fonts().regular, kBody,
+                  {std::round(p.x + (s(28) - xs.x) * 0.5f), text_y(fonts().regular, kBody, p.y, s(38))},
+                  color::text2, "x");
+        ImGui::Dummy({s(28), s(38)});
+        ImGui::SameLine(0, 0);
+        changed |= number_field("##height", &d.height, library::min_custom_side, library::max_custom_side, fw);
+      });
+    }
+  }
+  if (page == overview) {
+    link(resolution, res_names[index(res_ids, d.resolution)]);
+    divider();
+    // Games that multiply the eye size they are told (most Unity and Unreal
+    // titles do on a Quest) are asked for less, so they render at the
+    // resolution above. --smoke-view display-match opens its list once.
+    static bool smoke_match = options_.smoke_view == "display-match";
+    // i18n: Settings row: make games render at the resolution above although they scale it up themselves.
+    setting_row(tr("Match game resolution"), "", dw, s(38), [&] {
+      if (std::exchange(smoke_match, false)) {
+        ImGui::PushID("match-resolution");
+        ImGui::OpenPopup("##menu");
+        ImGui::PopID();
+      }
+      std::vector<std::string> ids{"auto", "off"};
+      // i18n: Choices for "Match game resolution".
+      std::vector<std::string> names{tr("Automatic"), tr("Off")};
       if (per_game) {
         ids.insert(ids.begin(), "");
         names.insert(names.begin(), tr("Use global setting"));
       }
       const auto items = pointers(names);
-      int choice = index(ids, d.anisotropy);
-      if (dropdown("anisotropy", "", items.data(), int(items.size()), &choice, dw)) {
-        d.anisotropy = ids[choice];
+      int choice = index(ids, d.match_resolution);
+      if (dropdown("match-resolution", "", items.data(), int(items.size()), &choice, dw)) {
+        d.match_resolution = ids[choice];
         changed = true;
       }
+    }, [&] {
+      // i18n: Tooltip of "Match game resolution".
+      icon_button("match-resolution-help", icons::info,
+                  tr("Many Quest games render larger than asked. Automatic learns by how much and asks for less, "
+                     "saving GPU time."),
+                  kHelpIcon);
     });
     divider();
+  }
+  if (shows(Feature::graphics_interception)) {
+    static bool smoke_dynamic = options_.smoke_view == "display-dynamic-resolution" ||
+                                options_.smoke_view == "game-settings-dynamic-resolution";
+    const bool custom_dynamic = d.dynamic_resolution == "custom";
+    if (page == overview || page == dynamic) {
+      std::vector<std::string> ids{"auto", "custom", "off"};
+      std::vector<std::string> names{tr("Automatic"), tr("Custom"), tr("Off")};
+      if (per_game) {
+        ids.insert(ids.begin(), "");
+        names.insert(names.begin(), tr("Use global setting"));
+      }
+      if (page == overview) link(dynamic, names[index(ids, d.dynamic_resolution)]);
+      if (page == dynamic) fields({
+          {tr("Mode"), [&] {
+            if (std::exchange(smoke_dynamic, false)) {
+              ImGui::PushID("dynamic-resolution");
+              ImGui::OpenPopup("##menu");
+              ImGui::PopID();
+            }
+            const auto items = pointers(names);
+            int choice = index(ids, d.dynamic_resolution);
+            if (dropdown("dynamic-resolution", "", items.data(), int(items.size()), &choice, dw)) {
+              if (d.dynamic_resolution.empty() && ids[choice] == "custom" && settings_.display.dynamic_resolution == "custom")
+                d.dynamic_custom = settings_.display.dynamic_custom;
+              d.dynamic_resolution = ids[choice];
+              if (d.dynamic_resolution.empty()) d.dynamic_custom = {};
+              changed = true;
+            }
+          }},
+          {custom_dynamic ? tr("Minimum scale") : "", [&] {
+            auto& tuning = d.dynamic_custom;
+            std::vector<std::string> names;
+            for (int p = DynamicResolution::lowest; p <= DynamicResolution::highest; p += DynamicResolution::step)
+              names.push_back(std::format("{}%", p));
+            const auto items = pointers(names);
+            int choice = (tuning.minimum - DynamicResolution::lowest) / DynamicResolution::step;
+            if (dropdown("dynamic-minimum", "", items.data(), int(items.size()), &choice, dw)) {
+              tuning.minimum = DynamicResolution::lowest + choice * DynamicResolution::step;
+              changed = true;
+            }
+          }},
+          {custom_dynamic ? tr("Response speed") : "", [&] {
+            auto& tuning = d.dynamic_custom;
+            static const std::vector<std::string> ids{"slow", "normal", "fast"};
+            const char* names[]{tr("Slow"), tr("Normal"), tr("Fast")};
+            int choice = index(ids, tuning.speed());
+            if (dropdown("dynamic-response", "", names, int(ids.size()), &choice, dw)) {
+              tuning.set_speed(ids[choice]);
+              changed = true;
+            }
+          }},
+      });
+    }
+    if (page == overview) {
+      divider();
+      // Sharper textures at a distance (runtime gfx/anisotropy.h), 16x by default.
+      // --smoke-view display-anisotropy opens its list once.
+      static bool smoke_anisotropy = options_.smoke_view == "display-anisotropy";
+      // i18n: Settings row: texture filtering that keeps textures sharp at a distance.
+      setting_row(tr("Anisotropic filtering"), "", dw, s(38), [&] {
+        if (std::exchange(smoke_anisotropy, false)) {
+          ImGui::PushID("anisotropy");
+          ImGui::OpenPopup("##menu");
+          ImGui::PopID();
+        }
+        std::vector<std::string> ids{"off", "2", "4", "8", "16"};
+        // i18n: Choice for "Anisotropic filtering": the game's own filtering.
+        std::vector<std::string> names{tr("Off"), "2x", "4x", "8x", "16x"};
+        if (per_game) {
+          ids.insert(ids.begin(), "");
+          names.insert(names.begin(), tr("Use global setting"));
+        }
+        const auto items = pointers(names);
+        int choice = index(ids, d.anisotropy);
+        if (dropdown("anisotropy", "", items.data(), int(items.size()), &choice, dw)) {
+          d.anisotropy = ids[choice];
+          changed = true;
+        }
+      });
+      divider();
+    }
     // Foveated rendering (runtime gfx/foveation.h): Dynamic follows the gaze on
     // a headset with eye tracking and is off otherwise; Fixed centres on the
     // lens. --smoke-view display-foveation opens its list once.
     static bool smoke_foveation = options_.smoke_view == "display-foveation";
     // i18n: Settings row: render the edges of the view at lower resolution.
-    setting_row(tr("Foveated rendering"), "", dw, s(38), [&] {
-      if (std::exchange(smoke_foveation, false)) {
-        ImGui::PushID("foveation");
-        ImGui::OpenPopup("##menu");
-        ImGui::PopID();
-      }
+    const std::string& fov_mode = per_game && d.foveation.empty() ? settings_.display.foveation : d.foveation;
+    if (page == overview || page == foveation) {
       std::vector<std::string> ids{"dynamic", "fixed", "off"};
       // i18n: Choices for "Foveated rendering".
       std::vector<std::string> names{tr("Dynamic"), tr("Fixed"), tr("Off")};
@@ -4102,74 +4232,71 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
         ids.insert(ids.begin(), "");
         names.insert(names.begin(), tr("Use global setting"));
       }
-      const auto items = pointers(names);
-      int choice = index(ids, d.foveation);
-      if (dropdown("foveation", "", items.data(), int(items.size()), &choice, dw)) {
-        d.foveation = ids[choice];
-        changed = true;
-      }
-    });
-    divider();
-    // How strongly the chosen mode foveates (runtime VENTURE_FOVEATION_FIXED_LEVEL
-    // and _DYNAMIC_LEVEL): Fixed and Dynamic keep their own strength, so the row
-    // edits the one the mode in effect uses (a game following the global mode
-    // edits that mode's). --smoke-view display-foveation-strength opens its list once.
-    const std::string& fov_mode = per_game && d.foveation.empty() ? settings_.display.foveation : d.foveation;
-    if (fov_mode != "off") {
-      std::string& level = fov_mode == "fixed" ? d.foveation_fixed_level : d.foveation_dynamic_level;
-      static bool smoke_strength = options_.smoke_view == "display-foveation-strength";
-      // i18n: Settings row under "Foveated rendering": how much resolution the edges of the view lose.
-      setting_row(tr("Foveation strength"), "", dw, s(38), [&] {
-        if (std::exchange(smoke_strength, false)) {
-          ImGui::PushID("foveation-level");
+      if (page == overview) link(foveation, names[index(ids, d.foveation)]);
+      if (page == foveation) fields({
+          {tr("Mode"), [&] {
+            if (std::exchange(smoke_foveation, false)) {
+              ImGui::PushID("foveation");
+              ImGui::OpenPopup("##menu");
+              ImGui::PopID();
+            }
+            const auto items = pointers(names);
+            int choice = index(ids, d.foveation);
+            if (dropdown("foveation", "", items.data(), int(items.size()), &choice, dw)) {
+              d.foveation = ids[choice];
+              changed = true;
+            }
+          }},
+          {fov_mode != "off" ? tr("Strength") : "", [&] {
+            std::string& level = fov_mode == "fixed" ? d.foveation_fixed_level : d.foveation_dynamic_level;
+            static bool smoke_strength = options_.smoke_view == "display-foveation-strength";
+            if (std::exchange(smoke_strength, false)) {
+              ImGui::PushID("foveation-level");
+              ImGui::OpenPopup("##menu");
+              ImGui::PopID();
+            }
+            std::vector<std::string> ids{"low", "medium", "high"};
+            // i18n: Choices for "Foveation strength".
+            std::vector<std::string> names{tr("Low"), tr("Medium"), tr("High")};
+            if (per_game) {
+              ids.insert(ids.begin(), "");
+              names.insert(names.begin(), tr("Use global setting"));
+            }
+            const auto items = pointers(names);
+            int choice = index(ids, level);
+            if (dropdown("foveation-level", "", items.data(), int(items.size()), &choice, dw)) {
+              level = ids[choice];
+              changed = true;
+            }
+          }},
+      });
+    }
+    if (page == overview) divider();
+  }
+  if (page == overview) link(rate, hz_names[index(hz_ids, d.rate)]);
+  if (page == rate) fields({
+      {tr("Mode"), [&] {
+        if (std::exchange(smoke_rates, false)) {
+          ImGui::PushID("rate");
           ImGui::OpenPopup("##menu");
           ImGui::PopID();
         }
-        std::vector<std::string> ids{"low", "medium", "high"};
-        // i18n: Choices for "Foveation strength".
-        std::vector<std::string> names{tr("Low"), tr("Medium"), tr("High")};
-        if (per_game) {
-          ids.insert(ids.begin(), "");
-          names.insert(names.begin(), tr("Use global setting"));
-        }
-        const auto items = pointers(names);
-        int choice = index(ids, level);
-        if (dropdown("foveation-level", "", items.data(), int(items.size()), &choice, dw)) {
-          level = ids[choice];
+        int choice = index(hz_ids, d.rate);
+        if (dropdown("rate", "", hz_items.data(), int(hz_items.size()), &choice, dw, dim.get())) {
+          d.rate = hz_ids[choice];
           changed = true;
         }
-      });
-      divider();
-    }
-  }
-  setting_row(tr("Frame rate"), "", dw, s(38), [&] {
-    if (std::exchange(smoke_rates, false)) {
-      ImGui::PushID("rate");
-      ImGui::OpenPopup("##menu");
-      ImGui::PopID();
-    }
-    int choice = index(hz_ids, d.rate);
-    if (dropdown("rate", "", hz_items.data(), int(hz_items.size()), &choice, dw, dim.get())) {
-      d.rate = hz_ids[choice];
-      changed = true;
-    }
+      }},
+      {d.rate == "custom" ? tr("Custom frame rate") : "", [&] {
+        changed |= number_field("##custom-rate", &d.custom_rate, library::min_custom_rate, library::max_custom_rate, dw, "Hz");
+      }},
   });
-  if (d.rate == "custom") {
-    divider();
-    setting_row(tr("Custom frame rate"), "", dw, s(38), [&] {
-      changed |= number_field("##custom-rate", &d.custom_rate, library::min_custom_rate, library::max_custom_rate, dw, "Hz");
-    });
-  }
   if (shows(Feature::desktop_mirror)) {
-    divider();
+    if (page == overview) divider();
     // --smoke-view display-mirror opens the mirror list once.
     static bool smoke_mirror = options_.smoke_view == "display-mirror";
-    setting_row(tr("Desktop mirror"), "", dw, s(38), [&] {
-      if (std::exchange(smoke_mirror, false)) {
-        ImGui::PushID("mirror");
-        ImGui::OpenPopup("##menu");
-        ImGui::PopID();
-      }
+    const bool mirror_on = library::mirror_environment(per_game && d.mirror.empty() ? settings_.display : d) != "off";
+    if (page == overview || page == mirror) {
       // i18n: Choices for "Desktop mirror": the eye's picture cropped to the window, or the whole eye.
       std::vector<std::string> ids{"cropped", "full", "off"}, names{tr("Cropped"), tr("Whole eye"), tr("Off")};
       if (per_game) {
@@ -4180,149 +4307,154 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
         ids.insert(ids.begin(), "auto");
         names.insert(names.begin(), tr("Automatic"));
       }
-      const auto items = pointers(names);
-      int choice = index(ids, d.mirror);
-      if (dropdown("mirror", "", items.data(), int(items.size()), &choice, dw)) {
-        d.mirror = ids[choice];
-        changed = true;
-      }
-    });
-    // The eye row, while the mirror (this game's, or the global one it follows) is on.
-    // --smoke-view display-mirror-eye opens its list once.
-    static bool smoke_eye = options_.smoke_view == "display-mirror-eye";
-    if (library::mirror_environment(per_game && d.mirror.empty() ? settings_.display : d) != "off") {
+      if (page == overview) link(mirror, names[index(ids, d.mirror)]);
+      if (page == mirror) fields({
+          {tr("Mode"), [&] {
+            if (std::exchange(smoke_mirror, false)) {
+              ImGui::PushID("mirror");
+              ImGui::OpenPopup("##menu");
+              ImGui::PopID();
+            }
+            const auto items = pointers(names);
+            int choice = index(ids, d.mirror);
+            if (dropdown("mirror", "", items.data(), int(items.size()), &choice, dw)) {
+              d.mirror = ids[choice];
+              changed = true;
+            }
+          }},
+          {mirror_on ? tr("Eye") : "", [&] {
+            static bool smoke_eye = options_.smoke_view == "display-mirror-eye";
+            if (std::exchange(smoke_eye, false)) {
+              ImGui::PushID("mirror-eye");
+              ImGui::OpenPopup("##menu");
+              ImGui::PopID();
+            }
+            // i18n: Choices for "Mirror eye".
+            std::vector<std::string> ids{"left", "right"}, names{trc("eye", "Left"), trc("eye", "Right")};
+            if (per_game) {
+              ids.insert(ids.begin(), "");
+              names.insert(names.begin(), tr("Use global setting"));
+            }
+            const auto items = pointers(names);
+            int choice = index(ids, d.mirror_eye);
+            if (dropdown("mirror-eye", "", items.data(), int(items.size()), &choice, dw)) {
+              d.mirror_eye = ids[choice];
+              changed = true;
+            }
+          }},
+          {mirror_on ? tr("Fullscreen") : "", [&] {
+            // i18n: Choices for "Mirror fullscreen".
+            std::vector<std::string> ids{"off", "on"}, names{tr("Off (F11 switches)"), tr("On (F11 switches)")};
+            if (per_game) {
+              ids.insert(ids.begin(), "");
+              names.insert(names.begin(), tr("Use global setting"));
+            }
+            const auto items = pointers(names);
+            int choice = index(ids, d.mirror_fullscreen);
+            if (dropdown("mirror-fullscreen", "", items.data(), int(items.size()), &choice, dw)) {
+              d.mirror_fullscreen = ids[choice];
+              changed = true;
+            }
+          }},
+      });
+    }
+  }
+  if (page == overview) {
+    if (shows(Feature::audio_mirror)) {
       divider();
-      setting_row(tr("Mirror eye"), "", dw, s(38), [&] {
-        if (std::exchange(smoke_eye, false)) {
-          ImGui::PushID("mirror-eye");
+      // The game's sound also on the PC's own output, beside the headset (off by
+      // default). --smoke-view display-pc-audio opens its list once.
+      static bool smoke_pc_audio = options_.smoke_view == "display-pc-audio";
+      // i18n: Settings row: also play the game's sound on the PC's speakers or headphones.
+      setting_row(tr("Audio on PC too"), "", dw, s(38), [&] {
+        if (std::exchange(smoke_pc_audio, false)) {
+          ImGui::PushID("pc-audio");
           ImGui::OpenPopup("##menu");
           ImGui::PopID();
         }
-        // i18n: Choices for "Mirror eye".
-        std::vector<std::string> ids{"left", "right"}, names{trc("eye", "Left"), trc("eye", "Right")};
+        std::vector<std::string> ids{"off", "on"};
+        // i18n: Choices for "Audio on PC too".
+        std::vector<std::string> names{tr("Off"), tr("On")};
         if (per_game) {
           ids.insert(ids.begin(), "");
           names.insert(names.begin(), tr("Use global setting"));
         }
         const auto items = pointers(names);
-        int choice = index(ids, d.mirror_eye);
-        if (dropdown("mirror-eye", "", items.data(), int(items.size()), &choice, dw)) {
-          d.mirror_eye = ids[choice];
+        int choice = index(ids, d.pc_audio);
+        if (dropdown("pc-audio", "", items.data(), int(items.size()), &choice, dw)) {
+          d.pc_audio = ids[choice];
           changed = true;
         }
       });
+    }
+    if (shows(Feature::microphone_routing) && !per_game) {
       divider();
-      // i18n: Settings row: the desktop mirror opens fullscreen (F11 switches while playing).
-      setting_row(tr("Mirror fullscreen"), "", dw, s(38), [&] {
-        // i18n: Choices for "Mirror fullscreen".
-        std::vector<std::string> ids{"off", "on"}, names{tr("Off (F11 switches)"), tr("On (F11 switches)")};
+      // The input device games record from: the system default unless chosen
+      // (VENTURE_MICROPHONE). Recording devices are listed through SDL, whose
+      // names match the runtime's audio backend; a chosen device that is gone
+      // stays listed so the choice is visible.
+      static std::vector<std::string> inputs;
+      static double listed_at = -10;
+      if (ImGui::GetTime() - listed_at > 2) {
+        listed_at = ImGui::GetTime();
+        inputs.clear();
+        if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+          int count = 0;
+          if (SDL_AudioDeviceID* devices = SDL_GetAudioRecordingDevices(&count)) {
+            for (int i = 0; i < count; ++i)
+              if (const char* name = SDL_GetAudioDeviceName(devices[i]); name && *name) inputs.emplace_back(name);
+            SDL_free(devices);
+          }
+        }
+      }
+      // i18n: Settings row: the microphone games use.
+      setting_row(tr("Microphone"), "", dw, s(38), [&] {
+        // i18n: Choices for "Microphone": the PC's default input, and the headset's own microphone.
+        std::vector<std::string> ids{"default", "headset"}, names{tr("System default"), tr("Headset")};
+        for (const auto& name : inputs)
+          if (name != "default" && name != "headset") {
+            ids.push_back(name);
+            names.push_back(name);
+          }
+        if (std::find(ids.begin(), ids.end(), d.microphone) == ids.end()) {
+          ids.push_back(d.microphone);
+          names.push_back(d.microphone);
+        }
+        const auto items = pointers(names);
+        int choice = index(ids, d.microphone);
+        if (dropdown("microphone", "", items.data(), int(items.size()), &choice, dw)) {
+          d.microphone = ids[choice];
+          changed = true;
+        }
+      });
+    }
+    if (shows(Feature::performance_overlay)) {
+      divider();
+      // The in-headset performance overlay (src/runtime/xr/stats_overlay.h), off by
+      // default. --smoke-view display-overlay opens its list once.
+      static bool smoke_overlay = options_.smoke_view == "display-overlay";
+      // i18n: Settings row: show the frame rate, frame times and the game's CPU, GPU and memory use in the headset while playing.
+      setting_row(tr("Performance overlay"), "", dw, s(38), [&] {
+        if (std::exchange(smoke_overlay, false)) {
+          ImGui::PushID("overlay");
+          ImGui::OpenPopup("##menu");
+          ImGui::PopID();
+        }
+        std::vector<std::string> ids{"off", "on"};
+        // i18n: Choices for "Performance overlay".
+        std::vector<std::string> names{tr("Off"), tr("On")};
         if (per_game) {
           ids.insert(ids.begin(), "");
           names.insert(names.begin(), tr("Use global setting"));
         }
         const auto items = pointers(names);
-        int choice = index(ids, d.mirror_fullscreen);
-        if (dropdown("mirror-fullscreen", "", items.data(), int(items.size()), &choice, dw)) {
-          d.mirror_fullscreen = ids[choice];
+        int choice = index(ids, d.overlay);
+        if (dropdown("overlay", "", items.data(), int(items.size()), &choice, dw)) {
+          d.overlay = ids[choice];
           changed = true;
         }
       });
     }
-  }
-  if (shows(Feature::audio_mirror)) {
-    divider();
-    // The game's sound also on the PC's own output, beside the headset (off by
-    // default). --smoke-view display-pc-audio opens its list once.
-    static bool smoke_pc_audio = options_.smoke_view == "display-pc-audio";
-    // i18n: Settings row: also play the game's sound on the PC's speakers or headphones.
-    setting_row(tr("Audio on PC too"), "", dw, s(38), [&] {
-      if (std::exchange(smoke_pc_audio, false)) {
-        ImGui::PushID("pc-audio");
-        ImGui::OpenPopup("##menu");
-        ImGui::PopID();
-      }
-      std::vector<std::string> ids{"off", "on"};
-      // i18n: Choices for "Audio on PC too".
-      std::vector<std::string> names{tr("Off"), tr("On")};
-      if (per_game) {
-        ids.insert(ids.begin(), "");
-        names.insert(names.begin(), tr("Use global setting"));
-      }
-      const auto items = pointers(names);
-      int choice = index(ids, d.pc_audio);
-      if (dropdown("pc-audio", "", items.data(), int(items.size()), &choice, dw)) {
-        d.pc_audio = ids[choice];
-        changed = true;
-      }
-    });
-  }
-  if (shows(Feature::microphone_routing) && !per_game) {
-    divider();
-    // The input device games record from: the system default unless chosen
-    // (VENTURE_MICROPHONE). Recording devices are listed through SDL, whose
-    // names match the runtime's audio backend; a chosen device that is gone
-    // stays listed so the choice is visible.
-    static std::vector<std::string> inputs;
-    static double listed_at = -10;
-    if (ImGui::GetTime() - listed_at > 2) {
-      listed_at = ImGui::GetTime();
-      inputs.clear();
-      if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-        int count = 0;
-        if (SDL_AudioDeviceID* devices = SDL_GetAudioRecordingDevices(&count)) {
-          for (int i = 0; i < count; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(devices[i]); name && *name) inputs.emplace_back(name);
-          SDL_free(devices);
-        }
-      }
-    }
-    // i18n: Settings row: the microphone games use.
-    setting_row(tr("Microphone"), "", dw, s(38), [&] {
-      // i18n: Choices for "Microphone": the PC's default input, and the headset's own microphone.
-      std::vector<std::string> ids{"default", "headset"}, names{tr("System default"), tr("Headset")};
-      for (const auto& name : inputs)
-        if (name != "default" && name != "headset") {
-          ids.push_back(name);
-          names.push_back(name);
-        }
-      if (std::find(ids.begin(), ids.end(), d.microphone) == ids.end()) {
-        ids.push_back(d.microphone);
-        names.push_back(d.microphone);
-      }
-      const auto items = pointers(names);
-      int choice = index(ids, d.microphone);
-      if (dropdown("microphone", "", items.data(), int(items.size()), &choice, dw)) {
-        d.microphone = ids[choice];
-        changed = true;
-      }
-    });
-  }
-  if (shows(Feature::performance_overlay)) {
-    divider();
-    // The in-headset performance overlay (src/runtime/xr/stats_overlay.h), off by
-    // default. --smoke-view display-overlay opens its list once.
-    static bool smoke_overlay = options_.smoke_view == "display-overlay";
-    // i18n: Settings row: show the frame rate, frame times and the game's CPU, GPU and memory use in the headset while playing.
-    setting_row(tr("Performance overlay"), "", dw, s(38), [&] {
-      if (std::exchange(smoke_overlay, false)) {
-        ImGui::PushID("overlay");
-        ImGui::OpenPopup("##menu");
-        ImGui::PopID();
-      }
-      std::vector<std::string> ids{"off", "on"};
-      // i18n: Choices for "Performance overlay".
-      std::vector<std::string> names{tr("Off"), tr("On")};
-      if (per_game) {
-        ids.insert(ids.begin(), "");
-        names.insert(names.begin(), tr("Use global setting"));
-      }
-      const auto items = pointers(names);
-      int choice = index(ids, d.overlay);
-      if (dropdown("overlay", "", items.data(), int(items.size()), &choice, dw)) {
-        d.overlay = ids[choice];
-        changed = true;
-      }
-    });
   }
   // A game that is running keeps the settings it started with; after a change
   // the card says so until no game runs. --smoke-view display-restart shows it.
@@ -4331,7 +4463,18 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
   if (changed && playing) display_restart_note_ = true;
   if (!playing) display_restart_note_ = false;
   if (display_restart_note_ || options_.smoke_view == "display-restart") restart_note();
-  ImGui::PopID();
+  ImGui::Dummy({0, 0});
+  end_card();
+  if (page == overview) {
+    if (display_page(options_.smoke_view) != overview) {
+      storage->SetFloat(scroll_key, ImGui::GetScrollY());
+      ImGui::SetScrollY(per_game ? std::min(ImGui::GetScrollY(), std::max(0.f, top - s(16))) : 0.f);
+    } else if (const float saved = storage->GetFloat(scroll_key, -1.f); saved >= 0.f) {
+      // Wait for the full list to be laid out before restoring its scroll range.
+      ImGui::SetScrollY(saved);
+      storage->SetFloat(scroll_key, -1.f);
+    }
+  }
   if (changed) action([this] { save_settings(); });
 }
 
@@ -4346,11 +4489,11 @@ void App::draw_game_settings(const meta::Game& g, float width) {
   // A game without its own entry shows "Use global setting"; an entry back at
   // that is dropped when settings are saved.
   auto it = settings_.game_display.try_emplace(g.id, library::game_display_defaults()).first;
-  heading(tr("Display"));
-  begin_card("game-display", width, {22, 2});
-  draw_display_rows(it->second, true, "game");
-  ImGui::Dummy({0, 0});  // the last row keeps its bottom padding
-  end_card();
+  ImGui::PushID(g.id.c_str());
+  const bool submenu = display_page(options_.smoke_view) != DisplayPage::overview;
+  draw_display_card(it->second, true, width);
+  ImGui::PopID();
+  if (submenu) return;
   gap(20);
   if (shows(Feature::texture_compression)) {
     heading(tr("Runtime"));
@@ -4523,12 +4666,11 @@ void App::draw_game_runtime_rows(const std::string& id) {
   });
   bool changed = choice != previous;
   if (!changed && choice && std::string_view(ids[choice - 1]) == "auto") {
-    divider();
     static constexpr int percents[] = {0, 25, 50, 75, 90};
     const char* shares[] = {tr("Use global setting"), "25%", "50%", "75%", "90%"};
     int selected = int(std::ranges::find(percents, threshold) - std::begin(percents));
     if (selected == int(std::size(percents))) selected = 0;
-    setting_row(tr("Compression threshold"), "", dw, s(38), [&] {
+    detail_row(tr("Compression threshold"), "", dw, s(38), [&] {
       if (dropdown("texture-threshold", "", shares, int(std::size(shares)), &selected, dw)) {
         threshold = percents[selected];
         changed = true;

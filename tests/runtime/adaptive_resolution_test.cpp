@@ -25,6 +25,7 @@ struct Scene {
   XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
   std::array<XrSwapchain, 2> eyes{handle<XrSwapchain>(101), handle<XrSwapchain>(102)};
   xr::AdaptiveResolution controller;
+  DynamicResolution tuning;
   std::uint64_t index{};
 
   Scene() {
@@ -48,7 +49,7 @@ struct Scene {
     end.displayTime += period;
     auto recommended = size(end.displayTime);
     present(ignore ? native : recommended);
-    controller.observe(end, display, {index, gpu});
+    controller.observe(end, display, {index, gpu}, tuning);
   }
   void repeat(unsigned count, std::int64_t gpu) {
     while (count--) step(gpu);
@@ -80,6 +81,37 @@ TEST_CASE("Adaptive viewports bring a synthetic GPU-limited scene under the 90 H
   CHECK(lowest == (adaptive ? 85 : 100));
   CHECK(app.controller.percent() == 100);
   CHECK_FALSE(app.controller.stopped());
+}
+
+TEST_CASE("Custom response speed changes the sample window for both reductions and recovery") {
+  for (const auto& [speed, samples] : {std::pair{"fast", 12}, {"normal", 24}, {"slow", 48}}) {
+    Scene app;
+    app.tuning = DynamicResolution::parse("90", speed);
+    app.repeat(samples, 14'000'000);  // First frame establishes the display period.
+    CHECK(app.controller.percent() == 100);
+    app.step(14'000'000);
+    CHECK(app.controller.percent() == 95);
+    app.repeat(6 + 3 * samples - 1, 5'000'000);
+    CHECK(app.controller.percent() == 95);
+    app.step(5'000'000);
+    CHECK(app.controller.percent() == 100);
+  }
+}
+
+TEST_CASE("Custom minimum limits each dimension and retains the ineffective scaling fallback") {
+  for (const auto* minimum : {"50", "65", "95"}) {
+    Scene app;
+    app.tuning = DynamicResolution::parse(minimum, "fast");
+    int lowest = 100;
+    for (int i = 0; i < 240; ++i) {
+      const auto scale = app.controller.percent();
+      app.step(12'000'000 + 1000 * scale * scale);
+      lowest = std::min(lowest, app.controller.percent());
+    }
+    CHECK(lowest == std::atoi(minimum));
+    CHECK(app.controller.stopped());
+    CHECK(app.controller.percent() == 100);
+  }
 }
 
 TEST_CASE("Adaptive viewports reject timing gaps, isolated hitches and CPU stalls") {

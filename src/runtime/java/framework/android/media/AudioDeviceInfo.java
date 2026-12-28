@@ -21,9 +21,9 @@ public final class AudioDeviceInfo {
   public boolean isSource() { return input; }
   public boolean isSink() { return !input; }
   public CharSequence getProductName() { return name; }
-  // Games select the logical headset mic by type before opening a stream.
-  // Its backing PC endpoint may be USB, wireless or a streaming device.
-  public int getType() { return input ? TYPE_BUILTIN_MIC : TYPE_UNKNOWN; }
+  // Voice SDKs such as Vivox identify the headset routes by type.
+  // The backing PC endpoint may be USB, wireless or a streaming device.
+  public int getType() { return input ? TYPE_BUILTIN_MIC : TYPE_BUILTIN_SPEAKER; }
   public String getAddress() { return ""; }
   public int[] getChannelCounts() { return new int[]{1, 2}; }
   public int[] getChannelMasks() { return input ? new int[]{16, 12} : new int[]{4, 12}; }

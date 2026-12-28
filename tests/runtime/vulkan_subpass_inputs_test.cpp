@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/environment.h"
@@ -244,6 +246,7 @@ struct Variants {
   PFN_vkCreateGraphicsPipelines create;
   PFN_vkDestroyPipeline destroy;
   venture::gfx::GraphicsLibraries libraries;
+  std::array<venture::gfx::GraphicsLibraries::Dependency, 2> drawn;
   std::chrono::nanoseconds full{}, linked{};
   explicit Variants(VkDevice d)
       : create(reinterpret_cast<PFN_vkCreateGraphicsPipelines>(venture::vulkan::raw_device_proc(d, "vkCreateGraphicsPipelines"))),
@@ -265,13 +268,19 @@ VkResult VKAPI_CALL compile_variants(VkDevice d, VkPipelineCache cache, std::uin
     for (const bool link : {bool(mask & 1), !bool(mask & 1)}) {
       VkPipeline pipeline{};
       const auto start = std::chrono::steady_clock::now();
-      const bool done = link ? variants->libraries.link(cache, copy, pipeline)
-                             : variants->create(d, cache, 1, &copy, nullptr, &pipeline) == VK_SUCCESS;
+      venture::gfx::GraphicsLibraries::Dependency library;
+      if (link) library = variants->libraries.link(cache, copy, pipeline);
+      else if (variants->create(d, cache, 1, &copy, nullptr, &pipeline) != VK_SUCCESS)
+        return VK_ERROR_INITIALIZATION_FAILED;
       (link ? variants->linked : variants->full) +=
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
-      if (!done) return VK_ERROR_INITIALIZATION_FAILED;
-      if (link && mask == 15) *out = pipeline;
-      else variants->destroy(d, pipeline, nullptr);
+      if (link && !library) return VK_ERROR_INITIALIZATION_FAILED;
+      if (link && mask == 15) {
+        *out = pipeline;
+        variants->drawn.at(info->subpass) = std::move(library);
+        // Retire the cache key before the probe binds the executable.
+        variants->libraries.forget(reinterpret_cast<std::uintptr_t>(info->pStages[1].module));
+      } else variants->destroy(d, pipeline, nullptr);
     }
   }
   return VK_SUCCESS;

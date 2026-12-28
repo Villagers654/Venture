@@ -36,6 +36,7 @@ DisplaySettings game_display_defaults() {
   d.pc_audio.clear();
   d.microphone.clear();
   d.match_resolution.clear();
+  d.dynamic_resolution.clear();
   d.anisotropy.clear();
   d.foveation.clear();
   d.foveation_fixed_level.clear();
@@ -63,6 +64,13 @@ DisplaySettings display_from_json(const Json &j, bool per_game) {
   if (const auto pc = str(j, "pcAudio"); pc == "on" || pc == "off") d.pc_audio = pc;
   if (const auto mic = str(j, "microphone"); !per_game && !mic.empty()) d.microphone = mic;
   if (const auto m = str(j, "matchResolution"); m == "auto" || m == "off") d.match_resolution = m;
+  if (const auto m = str(j, "dynamicResolution"); m == "auto" || m == "off" || m == "custom")
+    d.dynamic_resolution = m;
+  if (!d.dynamic_resolution.empty()) {
+    if (auto p = number(j, "dynamicMinimum"); p <= 100 && DynamicResolution::valid_minimum(int(p)))
+      d.dynamic_custom.minimum = int(p);
+    d.dynamic_custom.set_speed(str(j, "dynamicResponse"));
+  }
   if (const auto a = str(j, "anisotropy"); valid_anisotropy(a)) d.anisotropy = a;
   // Settings written before anisotropyChosen stored 16x whether or not the
   // player chose it.
@@ -100,9 +108,14 @@ DisplaySettings display_from_json(const Json &j, bool per_game) {
 Json display_to_json(const DisplaySettings &d) {
   Json j{{"resolution", d.resolution}, {"percent", d.percent}, {"frameRate", d.rate}, {"customFrameRate", d.custom_rate},
          {"mirror", d.mirror}, {"mirrorEye", d.mirror_eye}, {"mirrorFullscreen", d.mirror_fullscreen}, {"pcAudio", d.pc_audio},
-         {"matchResolution", d.match_resolution}, {"anisotropy", d.anisotropy}, {"foveation", d.foveation},
+         {"matchResolution", d.match_resolution}, {"dynamicResolution", d.dynamic_resolution},
+         {"anisotropy", d.anisotropy}, {"foveation", d.foveation},
          {"foveationFixedLevel", d.foveation_fixed_level}, {"foveationDynamicLevel", d.foveation_dynamic_level},
          {"overlay", d.overlay}, {"mirrorChosen", true}, {"anisotropyChosen", true}};
+  if (!d.dynamic_resolution.empty()) {
+    j["dynamicMinimum"] = d.dynamic_custom.minimum;
+    j["dynamicResponse"] = d.dynamic_custom.speed();
+  }
   if (!d.microphone.empty()) j["microphone"] = d.microphone;
   // Only a game's own choice; the global settings keep none here.
   if (!d.texture_compression.empty()) j["textureCompression"] = d.texture_compression;
@@ -138,6 +151,10 @@ DisplaySettings effective_display(const DisplaySettings &global, const DisplaySe
   if (!game->mirror_fullscreen.empty()) d.mirror_fullscreen = game->mirror_fullscreen;
   if (!game->pc_audio.empty()) d.pc_audio = game->pc_audio;
   if (!game->match_resolution.empty()) d.match_resolution = game->match_resolution;
+  if (!game->dynamic_resolution.empty()) {
+    d.dynamic_resolution = game->dynamic_resolution;
+    d.dynamic_custom = game->dynamic_custom;
+  }
   if (!game->anisotropy.empty()) d.anisotropy = game->anisotropy;
   if (!game->foveation.empty()) d.foveation = game->foveation;
   if (!game->foveation_fixed_level.empty()) d.foveation_fixed_level = game->foveation_fixed_level;

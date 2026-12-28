@@ -11,6 +11,7 @@
 // (src/runtime/xr/stats_overlay.h) and VENTURE_TEXTURE_COMPRESSION(_THRESHOLD)
 // (src/runtime/hle/vulkan/texture.cpp).
 #pragma once
+#include "common/dynamic_resolution.h"
 #include "common/json.h"
 #include "common/paths.h"
 #include <map>
@@ -93,6 +94,9 @@ struct DisplaySettings {
   // is told for less, so it renders at the resolution above; "off" tells every
   // game that resolution. "" follows the global setting.
   std::string match_resolution = "auto";
+  // OpenXR layer resolution recommendations on PC. Empty inherits the global choice.
+  std::string dynamic_resolution = "auto";
+  DynamicResolution dynamic_custom;
   // Anisotropic filtering of the game's textures (runtime gfx/anisotropy.h):
   // "off" (the game's own) or a level "2", "4", "8" or "16" (the default on a
   // PC; a standalone headset defaults to "off", automatic_anisotropy); ""
