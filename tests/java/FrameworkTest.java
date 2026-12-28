@@ -3448,6 +3448,23 @@ public final class FrameworkTest {
       libcore.io.Memory.pokeLong(memory, 3, 0L, little);
       check(false, "reject memory access past array end");
     } catch (IndexOutOfBoundsException expected) {}
+    // Protobuf in Tink (EOS, Unreal Engine games) requires the raw-address overloads once the class exists.
+    var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+    unsafeField.setAccessible(true);
+    var unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+    long address = unsafe.allocateMemory(8);
+    try {
+      libcore.io.Memory.pokeLong(address, 0x0123456789abcdefL, true);
+      check(libcore.io.Memory.peekLong(address, false) == 0xefcdab8967452301L, "raw long swap");
+      libcore.io.Memory.pokeInt(address, 0x10203040, false);
+      check(libcore.io.Memory.peekInt(address, true) == 0x40302010, "raw int swap");
+      libcore.io.Memory.pokeByteArray(address, new byte[]{1, 2, 3, 4}, 1, 3);
+      byte[] raw = new byte[4];
+      libcore.io.Memory.peekByteArray(address, raw, 0, 3);
+      check(java.util.Arrays.equals(raw, new byte[]{2, 3, 4, 0}), "raw byte array copy");
+    } finally {
+      unsafe.freeMemory(address);
+    }
     questTlsClient();
     legacyApacheHttp();
     jsonStreams();
