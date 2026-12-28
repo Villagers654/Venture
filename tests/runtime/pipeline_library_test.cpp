@@ -17,6 +17,7 @@ struct Fake {
   static inline std::atomic<bool> refuse_build{}, refuse_link{};
   static inline std::atomic<unsigned> libraries{}, links{}, full{}, destroyed{}, bad{};
   static inline std::atomic<std::uintptr_t> next{1};
+  static inline std::atomic<VkPipeline> last_library{}, last_destroyed{};
   static void VKAPI_CALL features(VkPhysicalDevice, VkPhysicalDeviceFeatures2* out) {
     static_cast<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT*>(out->pNext)->graphicsPipelineLibrary = VK_TRUE;
   }
@@ -38,9 +39,13 @@ struct Fake {
           !info->pDynamicState || info->pDynamicState->dynamicStateCount != 1) ++bad;
     } else ++full;
     *out = reinterpret_cast<VkPipeline>(next++);
+    if (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) last_library = *out;
     return VK_SUCCESS;
   }
-  static void VKAPI_CALL destroy(VkDevice, VkPipeline, const VkAllocationCallbacks*) { ++destroyed; }
+  static void VKAPI_CALL destroy(VkDevice, VkPipeline pipeline, const VkAllocationCallbacks*) {
+    last_destroyed = pipeline;
+    ++destroyed;
+  }
   static void VKAPI_CALL retire(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
   static PFN_vkVoidFunction VKAPI_CALL get(VkDevice, const char* name) {
     if (!std::strcmp(name, "vkCreateGraphicsPipelines")) return reinterpret_cast<PFN_vkVoidFunction>(create);
@@ -169,7 +174,25 @@ TEST_CASE("Concurrent variants reuse shader libraries, retain specialization and
   CHECK(Fake::full.load() == 3);
   CHECK(Fake::links.load() == 36);
   retire(d, p.stages[0].module, nullptr);
+  REQUIRE(Fake::destroyed.load() == 44);
+
+  // A game can release the shader modules before the first bind. Neither
+  // input retirement nor the first variant's destruction may free the library.
+  Pipeline shared;
+  VkPipeline variants[2]{};
+  for (auto& variant : variants) {
+    ++shared.color.colorWriteMask;
+    REQUIRE(create(d, {}, 1, &shared.info, nullptr, &variant) == VK_SUCCESS);
+  }
+  gfx::await_pipelines(variants);
+  REQUIRE(Fake::libraries.load() == 6);
+  retire(d, shared.stages[0].module, nullptr);
   CHECK(Fake::destroyed.load() == 44);
+  destroy(d, variants[0], nullptr);
+  CHECK(Fake::destroyed.load() == 45);
+  destroy(d, variants[1], nullptr);
+  CHECK(Fake::destroyed.load() == 47);
+  CHECK(Fake::last_destroyed.load() == Fake::last_library.load());
 }
 
 namespace {
@@ -191,6 +214,24 @@ struct LibraryDriver {
   }
 };
 }  // namespace
+
+TEST_CASE("Recycling inputs cannot replace a live pipeline's shader library") {
+  gfx::GraphicsLibraries registry({}, LibraryDriver::create, LibraryDriver::destroy);
+  Pipeline p;
+  VkPipeline out{};
+  auto first = registry.link({}, p.info, out);
+  REQUIRE(first);
+  registry.forget(reinterpret_cast<std::uintptr_t>(p.info.renderPass));
+  auto second = registry.link({}, p.info, out);
+  REQUIRE(second);
+  CHECK(first != second);
+  registry.clear();
+  CHECK(LibraryDriver::live == 2);
+  second.reset();
+  CHECK(LibraryDriver::live == 1);
+  first.reset();
+  CHECK(LibraryDriver::live == 0);
+}
 
 TEST_CASE("Shader library input reuse and cross-type handle aliases") {
   gfx::GraphicsLibraries registry({}, LibraryDriver::create, LibraryDriver::destroy);
@@ -331,7 +372,7 @@ TEST_CASE("Shader library retirement benchmark" * doctest::skip()) {
       VkPipeline out{};
       const auto link = [&](unsigned index) {
         p.stages[0].module = reinterpret_cast<VkShaderModule>(std::uintptr_t(65536 + index));
-        return registry.link({}, p.info, out);
+        return bool(registry.link({}, p.info, out));
       };
       auto measure = [&](const char* name, unsigned n, auto work) {
         const auto start = std::chrono::steady_clock::now();

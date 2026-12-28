@@ -196,16 +196,17 @@ void GraphicsLibraries::Group::add(Libraries::iterator it) {
   for (auto handle : it->second->inputs) mask(handle) |= bit;
 }
 
-bool GraphicsLibraries::link(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& info, VkPipeline& out) noexcept {
+GraphicsLibraries::Dependency GraphicsLibraries::link(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& info,
+                                                      VkPipeline& out) noexcept {
   try {
     Parts parts;
-    if (!create_ || !destroy_ || !parts.split(info)) return false;
+    if (!create_ || !destroy_ || !parts.split(info)) return {};
     std::shared_ptr<Entry> entry;
     {
       std::lock_guard lock(mutex_);
       if (const auto it = shaders_.find(parts.key); it != shaders_.end()) entry = it->second;
       else {
-        if (shaders_.size() >= limit) return false;
+        if (shaders_.size() >= limit) return {};
         // Walk small registries directly. Before saving any iterators,
         // reserve the full bound so future insertions cannot rehash.
         if (groups_.empty() && shaders_.size() == 16) {
@@ -236,26 +237,26 @@ bool GraphicsLibraries::link(VkPipelineCache cache, const VkGraphicsPipelineCrea
         ++built_;
       } else ++rejected_;
     });
-    if (!entry->pipeline) return false;
+    if (!entry->pipeline) return {};
     if (!owner) ++reused_;
     VkPipelineLibraryCreateInfoKHR libraries{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, nullptr, 1, &entry->pipeline};
     parts.remaining.pNext = &libraries;
     VkPipeline pipeline{};
     if (create_(device_, cache, 1, &parts.link, nullptr, &pipeline) != VK_SUCCESS || !pipeline) {
       ++rejected_;
-      return false;
+      return {};
     }
     ++linked_;
     out = pipeline;
-    return true;
+    return entry;
   } catch (...) {
-    return false;
+    return {};
   }
 }
 
 void GraphicsLibraries::forget(std::uintptr_t object) {
-  // Drop the last reference outside the registry lock. A concurrent link
-  // keeps its own reference until the driver has finished reading the library.
+  // Remove stale keys immediately, but release cache references outside the
+  // registry lock. In-flight links and live pipelines own independent references.
   std::shared_ptr<Entry> retired;
   {
     std::unique_lock lock(mutex_);
