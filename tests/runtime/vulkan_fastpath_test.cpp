@@ -58,7 +58,8 @@ constexpr unsigned kHostFpControlMask = ~0u;
 
 struct Resolver {
   PFN_vkGetInstanceProcAddr original;
-  PFN_vkGetDeviceProcAddr gdpa{};
+  // The texture worker and the test can request device procedures concurrently.
+  std::atomic<PFN_vkGetDeviceProcAddr> gdpa{};
   PFN_vkCmdSetDeviceMask mask{};
   PFN_vkCmdPipelineBarrier barrier{};
   PFN_vkCmdSetViewport viewport{};
@@ -156,7 +157,7 @@ struct Resolver {
   }
   static PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice device, const char* name) {
     auto& self = *active;
-    auto function = self.gdpa(device, name);
+    auto function = self.gdpa.load()(device, name);
     if (self.retiring && std::strcmp(name, "vkFreeCommandBuffers") == 0) {
       self.free_commands = reinterpret_cast<PFN_vkFreeCommandBuffers>(function);
       return reinterpret_cast<PFN_vkVoidFunction>(free_buffers);
@@ -210,6 +211,9 @@ struct Resolver {
 TEST_CASE("Vulkan fixed-name device commands respect loader changes and dispatch invalidation") {
   using namespace venture;
   test::VulkanDevice guest, other;
+  // Finish asynchronous procedure lookups before swapping the global loader.
+  REQUIRE(vulkan::wait_texture_pipeline(guest.device));
+  REQUIRE(vulkan::wait_texture_pipeline(other.device));
   const auto resolve = [](VkDevice device) {
     return vulkan::FixedDeviceProcedure::get<"vkCmdPipelineBarrier">(device);
   };
@@ -314,6 +318,9 @@ TEST_CASE("Vulkan retires command ownership before the host can reuse a handle")
     REQUIRE(test::vk_call("vkEndCommandBuffer", command) == VK_SUCCESS);
   }
   CHECK(vulkan::bound_command_count() == before + 2 * per_buffer);
+  // The resolver lives for only part of the device lifetime. Its callbacks
+  // must not be installed or removed while the texture worker is resolving.
+  REQUIRE(vulkan::wait_texture_pipeline(gpu.device));
   Resolver resolver;
   resolver.expected_records = before + per_buffer;
   resolver.retiring = commands[0];
