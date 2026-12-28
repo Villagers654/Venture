@@ -17,22 +17,15 @@ jobs:
       - uses: actions/github-script@v7
         with:
           script: |
-            // Venture #253. Require both the execution chain and this exact host.
-            // Match a whole line so Markdown quotes and inline discussions survive.
-            const host = /^(?:\(\s*["']sfcsc\{0\}\.\{1\}bs["']\s*-f\s*["']an["']\s*,\s*["']s["']\s*\)|["']?(?:https?:\/\/)?sfcscan\.sbs\/?["']?)$/i;
-            const command = /^(?:iex|Invoke-Expression)\s*\(\s*(?:irm|Invoke-RestMethod)\s+(\S.*)\)\s*;?$/i;
+            // Match both operations anywhere, including pipelines and separate
+            // statements. Quoted examples and warnings can also be removed.
             function matches(body) {
-              const lines = body.split(/\r?\n/).map(line => line.trim())
-                .filter(line => line && !/^```(?:powershell|pwsh|ps1)?$/i.test(line));
-              const match = command.exec(lines.pop() || '');
-              if (!match || !host.test(match[1].trimEnd())) return false;
-              if (!lines.length) return true;
-
-              // Keep reports and warnings even when they reproduce the code block.
-              const intro = lines.join(' ');
-              if (/\b(?:not|never|don['’]?t|avoid|warning|malicious|malware|scam|unsafe|suspicious|dangerous)\b/i.test(intro)) return false;
-              // Require an imperative, not "someone told me to paste this".
-              return /(?:^|[.!:]\s+)(?:open powershell(?: \([^)]*\))? and )?(?:please )?(?:paste|run|execute) (?:this|the following)(?: command)?(?: in powershell)?\s*:?$/i.test(intro);
+              const text = body.normalize('NFKC');
+              const compact = text.replace(/\x60\r?\n|[\x60'"\p{Cf}]/gu, '');
+              const execute = /\b(?:iex|invoke-expression)\b/i;
+              const download = /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring|downloaddata|downloadfile)\b/i;
+              return (execute.test(text) || execute.test(compact)) &&
+                (download.test(text) || download.test(compact));
             }
 
             const { comment } = context.payload;
