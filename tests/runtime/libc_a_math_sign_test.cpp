@@ -5,6 +5,7 @@
 #include "core/linker.h"
 #include "core/process.h"
 #include "core/thread.h"
+#include "cpu/native_a64.h"
 #include "hle/libc/libc_parts.h"
 #include "platform/thread_priority.h"
 #include <algorithm>
@@ -251,6 +252,17 @@ TEST_CASE("libm floating environment through the guest ABI" * doctest::skip()) {
   constexpr Operation ops[]{
       {"fegetround", rounding}, {"fegetexcept", enabled}, {"fetestexcept", test}, {"feclearexcept", clear},
       {"feraiseexcept", raise}, {"fesetround", set}, {"feenableexcept", enable}, {"fedisableexcept", disable}};
+  // Arm permits exception trap enables to be read-as-zero/write-ignored.
+  // Probe the native CPU without performing any arithmetic while traps are set.
+  unsigned trap_mask = arm ? 0u : 0x9f00u;
+#if VENTURE_NATIVE_A64
+  if (guest_code_runs_natively()) {
+    std::uint64_t saved, observed;
+    asm volatile("mrs %0, fpcr\n\tmsr fpcr, %2\n\tmrs %1, fpcr\n\tmsr fpcr, %0"
+                 : "=&r"(saved), "=&r"(observed) : "r"(std::uint64_t{0x9f00}));
+    trap_mask &= static_cast<unsigned>(observed);
+  }
+#endif
   for (auto [name, op] : ops) {
     CAPTURE(name);
     const auto fn = libm.find_symbol(name);
@@ -269,7 +281,7 @@ TEST_CASE("libm floating environment through the guest ABI" * doctest::skip()) {
         // Include unrelated saturation and ARM32 comparison flags. ARM32
         // does not implement the trap enable bits in its FPSCR.
         unsigned status = (arm ? 0xa8000000u : 0x08000000u) | ((mode * 13) & all);
-        unsigned control = (mode << 22) | (arm ? 0u : ((mode & 1) ? 0x8100u : 0x0600u));
+        unsigned control = (mode << 22) | (trap_mask & ((mode & 1) ? 0x8100u : 0x0600u));
         thread.cpu().set_fpcr(control | (arm ? status : 0));
         if (!arm) thread.cpu().set_fpsr(status);
         *thread.errno_location() = 77;
@@ -288,7 +300,7 @@ TEST_CASE("libm floating environment through the guest ABI" * doctest::skip()) {
         case enable:
         case disable:
           expected = (control >> 8) & all;
-          if (!arm) control = op == enable ? control | (mask << 8) : control & ~(mask << 8);
+          control = op == enable ? control | ((mask << 8) & trap_mask) : control & ~(mask << 8);
           break;
         }
         REQUIRE(run(n, 1) == expected);

@@ -215,15 +215,18 @@ FUNCTION venture_native_resume_call
 3:
   ldr w0, [x19, #VENTURE_NCTX_FPCR]
   msr fpcr, x0
-  // The guest's own flags; a host-FP handler's flags stay out. A guest-FP
-  // handler raised guest flags directly in FPSR, which stays.
-  ldr w0, [x19, #VENTURE_NCTX_KIND]
-  mov w1, #SVC_HLE_CALL_FAST_GUEST_FP
-  cmp w0, w1
-  b.eq 2f
+  // Guest-FP handlers may raise sticky flags directly or record them in
+  // the saved context (MathScope restores the live FP environment).
+  // Ordinary host handlers must never leak their own flags to the guest.
   ldr w0, [x19, #VENTURE_NCTX_FPSR]
-  msr fpsr, x0
+  ldr w1, [x19, #VENTURE_NCTX_KIND]
+  mov w2, #SVC_HLE_CALL_FAST_GUEST_FP
+  cmp w1, w2
+  b.ne 2f
+  mrs x1, fpsr
+  orr w0, w0, w1
 2:
+  msr fpsr, x0
   ldr w0, [x19, #VENTURE_NCTX_FLAGS]
   tbnz w0, #0, 1f
   ldr x0, [x19, #VENTURE_NCTX_TPIDR]

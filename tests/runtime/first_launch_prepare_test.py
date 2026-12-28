@@ -122,6 +122,11 @@ int entry(int x) { int total = 0; for (int i = 0; i < x; ++i) total += middle(i)
         assert not (cache / "existing").exists()
         print("Custom and isolated game caches: PASS", flush=True)
 
+        if args.no_portable_blocks:
+            # Custom and isolated preparations also use the native backend.
+            assert "translated_blocks" not in stamp and not list((cache / "jit-blocks").glob("*.vpc")), stamp
+            return
+
         # Limit the number of explored blocks across workers. A partial
         # preparation must leave successors available on the next run.
         for vpc in (cache / "jit-blocks").glob("*.vpc"):

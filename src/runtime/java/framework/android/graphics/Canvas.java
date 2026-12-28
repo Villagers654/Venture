@@ -1104,11 +1104,12 @@ public class Canvas {
       if (g != null) finish(g);
       return;
     }
-    if (!TextWidths.HOST_FONTS) {
-      finish(g);
-      return;
-    }
     try {
+      if (!TextWidths.HOST_FONTS) {
+        // App-defined measurements still run when glyph rendering is unavailable.
+        if (!paint.usesPlatformText()) paint.measureText(text);
+        return;
+      }
       g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING,
           paint.isAntiAlias() ? RenderingHints.VALUE_TEXT_ANTIALIAS_ON : RenderingHints.VALUE_TEXT_ANTIALIAS_OFF);
       g.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, (paint.getFlags() & Paint.SUBPIXEL_TEXT_FLAG) != 0
