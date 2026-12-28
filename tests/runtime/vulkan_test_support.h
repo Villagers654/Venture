@@ -36,7 +36,8 @@ struct VulkanDevice {
   VkCommandBuffer command{};
   std::uint32_t family = 0;
   explicit VulkanDevice(bool synchronization2 = false, bool window_surface = false, bool timeline_semaphore = false,
-                        bool maintenance4 = false, std::uint32_t api_version = 0, bool multiview = false) {
+                        bool maintenance4 = false, std::uint32_t api_version = 0, bool multiview = false,
+                        std::vector<const char*> device_extensions = {}) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = api_version ? api_version :
         (synchronization2 || maintenance4 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2);
@@ -86,7 +87,6 @@ struct VulkanDevice {
     }
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
-    std::vector<const char*> device_extensions;
     if (window_surface) device_extensions.push_back("VK_KHR_swapchain");
     if (timeline_semaphore && app.apiVersion < VK_API_VERSION_1_2)
       device_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);

@@ -208,7 +208,7 @@ struct Instance {
 struct Device {
   bool density_maps = false;
   PFN_vkGetBufferDeviceAddress texture_buffer_address{};
-  bool texture_groups_32 = false;
+  TexturePipelineOptions texture_options;
   bool fault_enabled = false, fault_reported = false;
   // Vertex bindings a guest graphics command buffer starts with bound to VK_NULL_HANDLE.
   std::uint32_t null_vertex_bindings = 0;
@@ -1590,22 +1590,39 @@ struct TextureAddressRequest {
     proc = nullptr;
   }
 };
-// With 32 invocations per group, LLPC for Navi 48 can keep the ASTC block
-// in one wave32 and use fewer scalar registers for BC7 and ETC2. Other GPU
-// families can use more vector registers. No subgroup feature is enabled,
-// and correct output does not depend on the driver's choice of wave size.
-bool prefer_small_texture_groups(VkPhysicalDevice physical, const VkPhysicalDeviceProperties& properties) {
-  if (properties.vendorID != 0x1002 || properties.deviceID != 0x7550 || properties.apiVersion < VK_API_VERSION_1_3)
-    return false;
+TexturePipelineOptions choose_texture_pipeline_options(VkPhysicalDevice physical,
+                                                       const VkPhysicalDeviceProperties& properties,
+                                                       const VkDeviceCreateInfo& host_info) {
+  if (properties.vendorID != 0x1002 || properties.apiVersion < VK_API_VERSION_1_3) return {};
   auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
       raw_physical_proc(physical, "vkGetPhysicalDeviceProperties2"));
-  if (!query) return false;
+  if (!query) return {};
   VkPhysicalDeviceSubgroupSizeControlProperties sizes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
   VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &sizes};
   VkPhysicalDeviceProperties2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
   query(physical, &info);
-  return driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && sizes.minSubgroupSize == 32 &&
-         (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+  if (driver.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && driver.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE) return {};
+
+  // XGL can reuse a compute register map from another device layout,
+  // shifting even the two halves of a texture buffer address. Dynamic
+  // vertex input and graphics libraries share one reserved word. Transform
+  // feedback reserves a separate word in the compact layout.
+  const std::span names(host_info.ppEnabledExtensionNames, host_info.enabledExtensionCount);
+  const auto enabled = [&](std::string_view name) { return std::ranges::find(names, name) != names.end(); };
+  const bool vertex = enabled(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+  const bool library = enabled(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+  const bool xfb = enabled(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+  const std::uint32_t layout = (vertex || library ? 1u : 0u) | (xfb ? 2u : 0u);
+  log::info("facts", "AMD texture pipeline layout {} (dynamic vertex input={}, graphics pipeline library={}, "
+                     "transform feedback={})", layout, vertex, library, xfb);
+
+  // With 32 invocations per group, LLPC for Navi 48 can keep the ASTC block
+  // in one wave32 and use fewer scalar registers for BC7 and ETC2. Other GPU
+  // families can use more vector registers. No subgroup feature is enabled,
+  // and correct output does not depend on the driver's choice of wave size.
+  const bool small = properties.deviceID == 0x7550 && driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY &&
+      sizes.minSubgroupSize == 32 && (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+  return {small, layout};
 }
 VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                             const VkAllocationCallbacks* alloc, VkDevice* out, bool xr) {
@@ -2233,13 +2250,16 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       log::info("vulkan-fault", "Host device fault diagnostics enabled={}", fault_enabled);
     VkPhysicalDeviceProperties properties{};
     host<PFN_vkGetPhysicalDeviceProperties>(physical, "vkGetPhysicalDeviceProperties")(physical, &properties);
-    const bool groups_32 = instance_version >= VK_API_VERSION_1_1 && prefer_small_texture_groups(physical, properties);
+    // Use the successful host request, including optional libraries and any retries.
+    const auto texture_options = instance_version >= VK_API_VERSION_1_1
+        ? choose_texture_pipeline_options(physical, properties, libraries ? library_request.info : foveated.info)
+        : TexturePipelineOptions{};
     std::uint32_t version;
     {
       std::lock_guard lock(state_lock);
       auto& record = devices.at(*out);
       version = record.version;
-      record.texture_groups_32 = groups_32;
+      record.texture_options = texture_options;
     }
     const bool feedback = unique_names.contains(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME) ||
         (properties.apiVersion >= VK_API_VERSION_1_3 && version >= VK_API_VERSION_1_3);
@@ -3569,10 +3589,10 @@ PFN_vkGetBufferDeviceAddress texture_buffer_address(VkDevice device) {
   auto it = devices.find(device);
   return it == devices.end() ? nullptr : it->second.texture_buffer_address;
 }
-bool texture_groups_32(VkDevice device) {
+TexturePipelineOptions texture_pipeline_options(VkDevice device) {
   std::lock_guard lock(state_lock);
   auto it = devices.find(device);
-  return it != devices.end() && it->second.texture_groups_32;
+  return it != devices.end() ? it->second.texture_options : TexturePipelineOptions{};
 }
 bool device_null_descriptor(VkDevice device) {
   std::lock_guard lock(state_lock);

@@ -196,7 +196,12 @@ bool emulated_density_maps(VkPhysicalDevice physical);
 inline constexpr VkExtent2D emulated_density_texel_min{8, 8}, emulated_density_texel_max{32, 32};
 std::uint32_t device_api_version(VkDevice device);
 PFN_vkGetBufferDeviceAddress texture_buffer_address(VkDevice device);
-bool texture_groups_32(VkDevice device);
+struct TexturePipelineOptions {
+  bool small_groups = false;
+  // An empty value keeps the driver's original cache key. Zero is the XGL base layout.
+  std::optional<std::uint32_t> amd_layout;
+};
+TexturePipelineOptions texture_pipeline_options(VkDevice device);
 VkInstance device_instance(VkDevice device);
 bool command_supports_compute(VkCommandBuffer command);
 // The queue flags of the family of the command buffer's pool (0: unknown).

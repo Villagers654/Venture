@@ -1196,7 +1196,8 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned mode, Textur
   li.pPushConstantRanges = &range;
   checked(vk<PFN_vkCreatePipelineLayout>(device, "vkCreatePipelineLayout")(device, &li, nullptr,
                                                                            &created->layout));
-  created->small_groups = texture_groups_32(device);
+  const auto options = texture_pipeline_options(device);
+  created->small_groups = options.small_groups;
   const auto code = texture_shader(mode, addresses, created->small_groups);
   VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   si.codeSize = code.size_bytes();
@@ -1205,13 +1206,19 @@ std::shared_ptr<Pipeline> create_pipeline(VkDevice device, unsigned mode, Textur
   checked(vk<PFN_vkCreateShaderModule>(device, "vkCreateShaderModule")(device, &si, nullptr, &shader));
   VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
   ci.layout = created->layout;
+  // ID 31 is unused by our texture shaders. Vulkan ignores it, but XGL keys
+  // both application and driver caches on specialization data. Tag even
+  // layout zero so no layout can pick up an old untagged entry.
+  const std::uint32_t layout = options.amd_layout.value_or(0);
+  constexpr VkSpecializationMapEntry entry{31, 0, sizeof(layout)};
+  const VkSpecializationInfo specialization{1, &entry, sizeof(layout), &layout};
   ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
               nullptr,
               0,
               VK_SHADER_STAGE_COMPUTE_BIT,
               shader,
               "main",
-              nullptr};
+              options.amd_layout ? &specialization : nullptr};
   auto result = gfx::create_decode_pipeline(
       device, VK_NULL_HANDLE, 1, &ci, nullptr, &created->pipeline);
   vk<PFN_vkDestroyShaderModule>(device, "vkDestroyShaderModule")(device, shader, nullptr);
@@ -4814,7 +4821,7 @@ void release_texture_device(VkDevice device) {
   release_texture_allocator(device);
 }
 void prepare_texture_device(VkDevice device) {
-  if (texture_groups_32(device))
+  if (texture_pipeline_options(device).small_groups)
     log::info("facts", "Texture buffer workgroups: 32 threads per ASTC block, 8x4 blocks for ETC2/EAC and BC7");
   // The debug report may be generated after the launcher settings changed.
   const int mode = compression_mode();

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -1606,7 +1608,11 @@ struct HostHooks {
   static inline VkDriverId driver = VK_DRIVER_ID_AMD_PROPRIETARY;
   static inline std::uint32_t min_subgroup = 32;
   static inline VkShaderStageFlags subgroup_stages = VK_SHADER_STAGE_COMPUTE_BIT;
-  static inline PFN_vkGetDeviceProcAddr gdpa{};
+  static inline bool watch_layout = false, allow_libraries = false;
+  static inline VkPipeline observed_pipeline{};
+  static inline std::optional<std::uint32_t> layout_tag;
+  // The prewarm worker and the test can resolve procedures concurrently.
+  static inline std::atomic<PFN_vkGetDeviceProcAddr> gdpa{};
   static inline PFN_vkDestroyImage destroy_image{};
   static inline PFN_vkBindImageMemory bind_image{};
   static inline VkImage watched_image{};
@@ -1791,10 +1797,27 @@ struct HostHooks {
     source_offsets.push_back(offset);
     return VK_SUCCESS;
   }
+  static VkResult VKAPI_CALL on_compute(VkDevice d, VkPipelineCache cache, std::uint32_t count,
+                                        const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* a,
+                                        VkPipeline* out) {
+    auto create = reinterpret_cast<PFN_vkCreateComputePipelines>(gdpa.load()(d, "vkCreateComputePipelines"));
+    auto r = create(d, cache, count, infos, a, out);
+    if (r != VK_SUCCESS || count != 1) return r;
+    const auto* spec = infos->stage.pSpecializationInfo;
+    if (spec) {
+      const auto* entry = spec->pMapEntries;
+      if (spec->mapEntryCount != 1 || entry->constantID != 31 || entry->offset != 0 ||
+          entry->size != sizeof(std::uint32_t) || spec->dataSize != entry->size) return r;
+      std::memcpy(&layout_tag.emplace(), spec->pData, entry->size);
+    }
+    observed_pipeline = *out;
+    return r;
+  }
   static PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice d, const char* name) {
-    auto real = gdpa(d, name);
+    auto real = gdpa.load()(d, name);
     std::string_view n = name;
     if (!real) return real;
+    if (watch_layout && n == "vkCreateComputePipelines") return reinterpret_cast<PFN_vkVoidFunction>(on_compute);
     if (n == "vkGetBufferDeviceAddress" || n == "vkGetBufferDeviceAddressKHR") {
       if (hide_addresses) return nullptr;
       if (misalign_address || pack_buffers) return hook(real, get_address, on_address);
@@ -1827,6 +1850,22 @@ struct HostHooks {
   }
   static VkResult VKAPI_CALL on_create_device(VkPhysicalDevice d, const VkDeviceCreateInfo* info,
                                               const VkAllocationCallbacks* a, VkDevice* out) {
+    if (watch_layout) {
+      // Reject an optional library request so the retry uses just the guest's
+      // extensions. Simulate support for these names even on a host without them.
+      const auto* first = static_cast<const VkBaseInStructure*>(info->pNext);
+      if (first && first->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+      auto copy = *info;
+      std::vector<const char*> names;
+      for (std::string_view name : std::span(info->ppEnabledExtensionNames, info->enabledExtensionCount))
+        if (name != VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME && name != VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME &&
+            name != VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME && name != VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+          names.push_back(name.data());
+      copy.ppEnabledExtensionNames = names.data();
+      copy.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
+      return create_device(d, &copy, a, out);
+    }
     for (auto* p = static_cast<const VkBaseInStructure*>(info->pNext); p; p = p->pNext) {
       if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES &&
           reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(p)->bufferDeviceAddress) {
@@ -1863,9 +1902,12 @@ struct HostHooks {
       return hook(real, properties2, on_properties2);
     if (real && refuse_groups && std::string_view(name) == "vkCreateInstance")
       return hook(real, create_instance, on_create_instance);
-    if (real && refuse_addresses && std::string_view(name) == "vkCreateDevice")
+    if (real && (refuse_addresses || (watch_layout && !allow_libraries)) && std::string_view(name) == "vkCreateDevice")
       return hook(real, create_device, on_create_device);
-    if (real && std::string_view(name) == "vkGetDeviceProcAddr") return hook(real, gdpa, device_proc);
+    if (real && std::string_view(name) == "vkGetDeviceProcAddr") {
+      gdpa.store(reinterpret_cast<PFN_vkGetDeviceProcAddr>(real));
+      return reinterpret_cast<PFN_vkVoidFunction>(device_proc);
+    }
     if (real && std::string_view(name) == "vkGetPhysicalDeviceMemoryProperties")
       return hook(real, memory_properties, on_memory_properties);
     return real;
@@ -1878,6 +1920,9 @@ struct HostHooks {
   ~HostHooks() {
     gfx::gpu_device().get_instance_proc_addr = gipa;
     simulate_navi48 = false;
+    watch_layout = allow_libraries = false;
+    observed_pipeline = VK_NULL_HANDLE;
+    layout_tag.reset();
     device_id = 0x7550;
     driver = VK_DRIVER_ID_AMD_PROPRIETARY;
     min_subgroup = 32;
@@ -2602,6 +2647,62 @@ PassCensus recorded_texture_passes() {
   return counts;
 }
 }  // namespace
+TEST_CASE("Vulkan tags private AMD texture pipelines by the enabled host layout") {
+  HostHooks hooks;
+  HostHooks::watch_layout = HostHooks::simulate_navi48 = true;
+  std::vector<const char*> names;
+  std::optional<std::uint32_t> expected = 0;
+  SUBCASE("Base layout also excludes untagged cache entries") {}
+  SUBCASE("Optional host libraries count if the device accepted them") {
+    HostHooks::allow_libraries = true;
+  }
+  SUBCASE("A pipeline library dependency alone does not shift inputs") {
+    names = {VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME};
+  }
+  SUBCASE("Dynamic vertex input on the descriptor path") {
+    HostHooks::hide_addresses = true;
+    names = {VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME};
+    expected = 1;
+  }
+  SUBCASE("Graphics pipeline library on AMDVLK with the original workgroups") {
+    HostHooks::driver = VK_DRIVER_ID_AMD_OPEN_SOURCE;
+    names = {VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME};
+    expected = 1;
+  }
+  SUBCASE("Both extensions reserve one word") {
+    names = {VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+             VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME};
+    expected = 1;
+  }
+  SUBCASE("Transform feedback reserves a separate word") {
+    names = {VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME};
+    expected = 2;
+  }
+  SUBCASE("Transform feedback with dynamic vertex input") {
+    names = {VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME};
+    expected = 3;
+  }
+  SUBCASE("Other AMD devices with the original workgroups also need a key") {
+    HostHooks::device_id = 0x744c;
+    names = {VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME};
+    expected = 1;
+  }
+  SUBCASE("RADV keeps its original key") {
+    HostHooks::driver = VK_DRIVER_ID_MESA_RADV;
+    names = {VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME};
+    expected.reset();
+  }
+  test::VulkanDevice gpu(false, false, false, false, VK_API_VERSION_1_1, false, names);
+  if (HostHooks::allow_libraries && gfx::pipeline_libraries_enabled(gpu.device)) expected = 1;
+  VkPhysicalDeviceProperties props{};
+  test::vk_call("vkGetPhysicalDeviceProperties", gpu.physical, &props);
+  if (props.apiVersion < VK_API_VERSION_1_3) expected.reset();
+  const auto pipeline = vulkan::wait_texture_pipeline(gpu.device);
+  REQUIRE(pipeline != VK_NULL_HANDLE);
+  REQUIRE(HostHooks::observed_pipeline == pipeline);
+  CHECK(HostHooks::layout_tag == expected);
+}
+
 TEST_CASE("Vulkan selects 32-thread texture workgroups per device and covers all 64 ASTC weights") {
   HostHooks hooks;
   HostHooks::simulate_navi48 = true;
@@ -2617,7 +2718,7 @@ TEST_CASE("Vulkan selects 32-thread texture workgroups per device and covers all
   VkPhysicalDeviceProperties props{};
   test::vk_call("vkGetPhysicalDeviceProperties", gpu.physical, &props);
   enabled = enabled && props.apiVersion >= VK_API_VERSION_1_3;
-  REQUIRE(vulkan::texture_groups_32(gpu.device) == enabled);
+  REQUIRE(vulkan::texture_pipeline_options(gpu.device).small_groups == enabled);
   if (!enabled) return;
   // Mode 0x544 has an 8x8 grid of one-bit weights and one partition.
   // Distinct upper/lower halves expose missing or repeated second trips.
@@ -2730,7 +2831,7 @@ TEST_CASE("Vulkan partial texture updates match whole ASTC decodes at interior a
     const auto full_groups = HostHooks::groups;
     REQUIRE(HostHooks::texels == full);
     const bool bc7 = full_groups > cols * rows;
-    const unsigned tile_height = vulkan::texture_groups_32(gpu.device) ? 16 : 32;
+    const unsigned tile_height = vulkan::texture_pipeline_options(gpu.device).small_groups ? 16 : 32;
     CHECK(full_groups == cols * rows + (bc7 ? 5 * ((height + tile_height - 1) / tile_height) : 0));
     if (!compression) CHECK_FALSE(bc7);
     gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,

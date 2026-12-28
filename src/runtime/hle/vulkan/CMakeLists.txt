@@ -106,12 +106,13 @@ else()
 endif()
 function(texture_shader name shader)
   cmake_parse_arguments(SHADER "" "" "DEFINES;INCLUDES" ${ARGN})
+  # Keep the AMD cache key in texture.cpp inert for every private texture shader.
   add_custom_command(OUTPUT ${vk_generated}/${name}.inc
     COMMAND $<TARGET_FILE:glslang-standalone> -V --target-env vulkan1.0 ${SHADER_DEFINES}
       -I${CMAKE_CURRENT_SOURCE_DIR}/shaders ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}
       -o ${vk_generated}/${name}.spv
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
-      ${vk_generated}/${name}.spv ${vk_generated}/${name}.inc
+      ${vk_generated}/${name}.spv ${vk_generated}/${name}.inc --reserve-spec-id 31
     DEPENDS glslang-standalone shaders/${shader} ${SHADER_INCLUDES} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_spirv.py
     VERBATIM)
   target_sources(venture_vulkan PRIVATE ${vk_generated}/${name}.inc)
@@ -121,7 +122,7 @@ function(texture_buffer_shaders name shader)
   texture_shader(${name} ${shader} INCLUDES ${ARGN})
   texture_shader(${name}_address ${shader} DEFINES -DTEXTURE_ADDRESS
     INCLUDES shaders/texture_address.glsl ${ARGN})
-  # Keep the original modules and their cache keys on other GPUs.
+  # Keep the original workgroup modules available on other GPUs.
   texture_shader(${name}_32 ${shader} DEFINES -DTEXTURE_GROUP_32 INCLUDES ${ARGN})
   texture_shader(${name}_address_32 ${shader} DEFINES -DTEXTURE_GROUP_32 -DTEXTURE_ADDRESS
     INCLUDES shaders/texture_address.glsl ${ARGN})
