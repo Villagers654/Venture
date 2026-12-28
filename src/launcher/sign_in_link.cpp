@@ -3,6 +3,9 @@
 #include "common/log.h"
 #include "common/process.h"
 #include "launcher/sign_in_diag.h"
+#ifdef __ANDROID__
+#include "launcher/platform/android/sign_in.h"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -160,7 +163,9 @@ void set_classes_key_for_tests(std::wstring key) { g_classes = std::move(key); }
 #endif
 
 bool take_over(const fs::path &data) {
+#ifndef __ANDROID__
   (void)receive(data);  // an address from an earlier sign-in
+#endif
   std::error_code ec;
 #ifdef _WIN32
   // Per user, so it needs no administrator, and it shadows the Meta app's own.
@@ -177,8 +182,9 @@ bool take_over(const fs::path &data) {
             done ? "yes" : "no");
   return done;
 #elif defined(__ANDROID__)
-  // The APK's own intent filter hands oculus:// addresses to Venture
-  // (Native.signInLink delivers them here).
+  // Android delivers to the pending request in-process. It may already
+  // have answered before this tick. Only clear the old on-disk inbox.
+  fs::remove(inbox(data), ec);
   return true;
 #else
   // The sandbox has no say over the host's handlers; the package brings its own.
@@ -215,6 +221,7 @@ void restore(const fs::path &data) {
   std::error_code ec;
 #ifdef __ANDROID__
   (void)data;
+  android_sign_in::pending.reset();
   return;  // the manifest's handler stays; take_over() changed nothing
 #endif
 #ifndef _WIN32
@@ -264,6 +271,10 @@ int deliver(const fs::path &data, std::string_view address) {
 }
 
 std::string receive(const fs::path &data) {
+#ifdef __ANDROID__
+  (void)data;
+  return android_sign_in::pending.take();
+#else
   std::error_code ec;
   if (fs::exists(trace_file(data), ec)) {
     std::string lines;
@@ -279,5 +290,6 @@ std::string receive(const fs::path &data) {
   auto address = paths::read(inbox(data), 16 * 1024);
   fs::remove(inbox(data), ec);
   return address;
+#endif
 }
 } // namespace venture::launcher::sign_in_link

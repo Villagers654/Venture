@@ -203,26 +203,28 @@ void register_social_handlers(Session& session) {
   // Meta's standalone push parser (0xdcc30) has no GroupPresence join/leave
   // intent or InvitationsSent source. Do not infer notifications from REST.
 
-  // The invite, roster, rejoin and multiplayer-error panels are Horizon OS
-  // system UI that this device does not have (candidates for a Venture system
-  // dialog). Each completes as on a headset where the user closes the panel
-  // without acting: no invites sent, rejoin not chosen, nothing else.
-  struct Panel {
+  struct LocalReply {
     const char* name;
     Model result;
   };
-  const Panel panels[] = {
+  const LocalReply replies[] = {
+      // Share the desktop's empty local list with native callers. An
+      // unsupported request leaves the game with a null array at startup.
+      {"ovr_User_GetBlockedUsers", {"BlockedUserArray"}},
+      {"ovr_User_GetNextBlockedUserArrayPage", {"BlockedUserArray"}},
+      // The Horizon OS panels complete as if the player closed them
+      // without sending an invite or choosing to rejoin.
       {"ovr_GroupPresence_LaunchInvitePanel", {"InvitePanelResultInfo", {{"InvitesSent", false}}}},
       {"ovr_GroupPresence_LaunchRejoinDialog", {"RejoinDialogResult", {{"RejoinSelected", false}}}},
       {"ovr_GroupPresence_LaunchRosterPanel", {}},
       {"ovr_GroupPresence_LaunchMultiplayerErrorDialog", {}},
   };
-  for (const auto& panel : panels)
-    session.register_handler(panel.name, {[result = panel.result](Provider&, const RequestArgs& args,
+  for (const auto& reply : replies)
+    session.register_handler(reply.name, {[result = reply.result](Provider&, const RequestArgs& args,
                                                                   std::stop_token) -> Result {
                                if (args.error) return {args.error};
                                return {{}, {}, {}, result};
                              },
-                             panel.result.kind});
+                             reply.result.kind});
 }
 }  // namespace venture::ovrplatform

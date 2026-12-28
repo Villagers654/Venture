@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.venture_emu.testgame.splash">
+    <uses-sdk android:minSdkVersion="@TEST_GAME_MIN_SDK@" android:targetSdkVersion="32" />
+    <application android:name=".Splash$Startup" android:label="@string/title">
+        <meta-data android:name="com.samsung.android.vr.application.mode" android:value="vr_only" />
+        <activity android:name=".Splash" android:exported="false" android:theme="@style/SplashTheme">
+            <meta-data android:name="title_id" android:resource="@string/title" />
+            <meta-data android:name="title_value" android:value="@string/title" />
+        </activity>
+        <activity-alias android:name=".Play" android:targetActivity=".Splash" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="com.oculus.intent.category.VR" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity android:name="android.app.NativeActivity" android:exported="false"
+            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode">
+            <meta-data android:name="android.app.lib_name" android:value="testgame" />
+        </activity>
+    </application>
+</manifest>

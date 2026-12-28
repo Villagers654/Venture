@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "launcher/headset_check.h"
+#include "quest_layer/startup_calls.h"
 
 #include <algorithm>
 #include <format>
@@ -143,36 +144,126 @@ std::string describe_activity(const std::filesystem::path& obb) {
   const auto start = modified(obb / "venture-settings.json");
   if (!start) return {};
   const auto folder = obb / "venture";
+  const auto read_prefix = [](const fs::path& path, std::size_t limit) {
+    std::ifstream file(path, std::ios::binary);
+    std::string prefix(limit, '\0');
+    file.read(prefix.data(), std::streamsize(prefix.size()));
+    prefix.resize(std::size_t(file.gcount()));
+    return prefix;
+  };
   std::vector<std::string> events;
-  if (modified(folder / "platform.log") >= start) events.emplace_back("Platform log");
+  const auto launch = folder / "launch.log";
+  if (modified(launch) >= start) {
+    const auto prefix = read_prefix(launch, 4096);
+    for (const char* marker : {"resources mounted", "activity created", "activity resumed", "activity destroyed"})
+      if (prefix.contains(marker)) events.emplace_back(marker);
+  }
+  const auto platform = folder / "platform.log";
+  if (modified(platform) >= start) {
+    events.emplace_back("Platform log");
+    // Only the selected title includes a full Platform log. Flag startup
+    // failures for other titles without copying arguments, IDs or free text.
+    const auto prefix = read_prefix(platform, 16384);
+    if (prefix.contains("[ovrplatform] initialization failed error="))
+      events.emplace_back("Platform initialization failed");
+    for (const char* name : {"ovr_Entitlement_GetIsViewerEntitled", "ovr_User_GetLoggedInUser",
+                             "ovr_CloudStorage2_GetUserDirectoryPath", "ovr_User_GetBlockedUsers"}) {
+      const auto tag = std::string("[ovrplatform] ") + name + " request=";
+      auto lines = std::string_view(prefix);
+      for (auto pos = lines.find(tag); pos != lines.npos; pos = lines.find(tag)) {
+        lines.remove_prefix(pos + tag.size());
+        const auto line = lines.substr(0, lines.find('\n'));
+        if (line.contains(" error=")) {
+          events.emplace_back(std::string(name) + (line.ends_with(" error=-20000") ? " unsupported" : " failed"));
+          break;
+        }
+      }
+    }
+  }
   if (modified(folder / "vrapi.log") >= start) events.emplace_back("VrApi log");
+  const auto loader = folder / "openxr-loader.log";
+  if (modified(loader) >= start) {
+    std::ifstream file(loader, std::ios::binary);
+    char status[32];
+    file.read(status, sizeof status);
+    const std::string_view result(status, std::size_t(file.gcount()));
+    for (const char* marker : {"initialized", "no application", "initialization failed", "link failed"})
+      if (result == marker) events.emplace_back(std::string("OpenXR loader ") + marker);
+  }
   const auto xr = folder / "questlayer.log";
   if (modified(xr) >= start) {
     events.emplace_back("OpenXR layer log");
     // Keep other games' logs private. Only the selected game contributes
     // raw logs to the report. Never include a game's text in these markers.
-    std::ifstream file(xr, std::ios::binary);
-    std::string prefix(32768, '\0');
-    file.read(prefix.data(), std::streamsize(prefix.size()));
-    prefix.resize(std::size_t(file.gcount()));
-    for (const char* marker : {"instance creation failed", "session created",
+    auto prefix = read_prefix(xr, 32768);
+    // OVRPlugin can query the headset and Vulkan extensions in a temporary
+    // instance. Its successful calls say nothing about the second startup.
+    const auto latest = prefix.rfind("] instance: ");
+    if (latest != prefix.npos && prefix.find("] instance destroyed") < latest &&
+        prefix.find("] session created") > latest) {
+      events.emplace_back("earlier instance closed before session");
+      prefix.erase(0, latest);
+    }
+    // Different engines enumerate views and select their Vulkan device in
+    // different orders. Keep the first occurrence of each fixed label in log
+    // order, including a failure followed by a successful retry.
+    struct Step {
+      std::size_t position;
+      std::string label;
+    };
+    std::vector<Step> steps;
+    const auto note = [&](std::string_view marker, std::string_view label) {
+      const auto pos = prefix.find(marker);
+      if (pos == std::string::npos) return false;
+      steps.push_back({pos, std::string(label)});
+      return true;
+    };
+    if (note("] instance creation failed", "instance creation failed")) {
+      // Games can probe several configurations. Keep the actual OpenXR
+      // results without copying extension lists or free text from the log.
+      for (const auto* code : {"XR_ERROR_VALIDATION_FAILURE", "XR_ERROR_RUNTIME_FAILURE",
+                               "XR_ERROR_OUT_OF_MEMORY", "XR_ERROR_API_VERSION_UNSUPPORTED",
+                               "XR_ERROR_INITIALIZATION_FAILED", "XR_ERROR_FUNCTION_UNSUPPORTED",
+                               "XR_ERROR_EXTENSION_NOT_PRESENT", "XR_ERROR_LIMIT_REACHED",
+                               "XR_ERROR_API_LAYER_NOT_PRESENT", "XR_ERROR_PERMISSION_INSUFFICIENT",
+                               "XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED", "XR_ERROR_RUNTIME_UNAVAILABLE",
+                               "XR_ERROR_NAME_INVALID"})
+        note(std::string("] instance creation failed: ") + code + ";", code);
+      note("] instance creation failed: the runtime lacks a core function", "missing core function");
+    }
+    if (!note("] created on ", "instance created")) note("] created;", "instance created");
+    note("] shim: active translated controller /interaction_profiles/bytedance/pico4s_controller", "PICO 4 Ultra controller active");
+    note("] shim: active translated controller /interaction_profiles/bytedance/pico_ultra_controller_bd", "PICO Ultra controller active");
+    note("] shim: active translated controller /interaction_profiles/bytedance/pico4_controller", "PICO 4 controller active");
+    note("] shim: active translated controller /interaction_profiles/bytedance/pico_neo3_controller", "PICO Neo 3 controller active");
+    note("] shim: active translated controller /interaction_profiles/khr/simple_controller", "simple controller active");
+    for (const char* marker : {"session created",
                                "projection frame accepted", "passthrough frame accepted",
                                "shim: clipped a projection rectangle", "shim: clipped an overlay rectangle",
                                "shim: kept PICO's default Vulkan sampler", "shim: kept PICO's default passthrough style",
                                "shim: using PICO's Android Surface queue", "shim: derived hand outputs from PICO joints",
                                "shim: using PICO hand interaction",
+                               "shim: removed duplicate PICO instance extensions", "shim: enabled PICO swapchain dependencies",
                                "shim: protected the Android game looper at OpenXR startup",
+                               "shim: disabled eye-tracked foveation on PICO 4 Ultra",
+                               "shim: skipped PICO 4 Ultra eye foveation query",
+                               "shim: skipped inactive eye foveation query on PICO",
                                "scene: room layout available", "scene: no usable entities", "scene: no complete room layout",
                                "scene: spatial data permission denied", "scene: query failed"})
-      if (prefix.find(std::string("] ") + marker) != std::string::npos) events.emplace_back(marker);
-    for (const char* call : {"xrCreateSession", "xrCreateSwapchain", "xrCreateSwapchainAndroidSurfaceKHR",
+      note(std::string("] ") + marker, marker);
+    for (auto call : quest_layer::kStartupCalls) {
+      const auto tag = std::string("] ") + std::string(call);
+      const bool failed = note(tag + " returned ", std::string(call) + " failed");
+      if (!note(tag + " completed", std::string(call) + " completed") && !failed)
+        note(tag + " entered", std::string(call) + " entered");
+    }
+    for (const char* call : {"xrCreateSwapchainAndroidSurfaceKHR",
                              "xrCreateHandTrackerEXT", "xrLocateHandJointsEXT", "xrGetHandMeshFB", "xrCreatePassthroughFB",
-                             "xrCreatePassthroughLayerFB", "xrPassthroughLayerSetStyleFB", "xrUpdateSwapchainFB",
-                             "xrEndFrame"})
-      if (prefix.find(std::string("] ") + call + " returned ") != std::string::npos)
-        events.emplace_back(std::string(call) + " failed");
-    if (prefix.find("] xrEndFrame returned XR_ERROR_SWAPCHAIN_RECT_INVALID") != std::string::npos)
-      events.emplace_back("XR_ERROR_SWAPCHAIN_RECT_INVALID");
+                             "xrCreatePassthroughLayerFB", "xrPassthroughLayerSetStyleFB", "xrUpdateSwapchainFB"})
+      note(std::string("] ") + call + " returned ", std::string(call) + " failed");
+    note("] xrEndFrame returned XR_ERROR_SWAPCHAIN_RECT_INVALID", "XR_ERROR_SWAPCHAIN_RECT_INVALID");
+    std::ranges::stable_sort(steps, {}, &Step::position);
+    for (auto& step : steps) events.push_back(std::move(step.label));
   }
   return "Game records since last setup: " + join(events) + "\n";
 }

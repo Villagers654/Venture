@@ -101,6 +101,7 @@ template <class H> H token() {
 }
 XrInstance instance{};
 bool input_attachment_usage = false; // XR_KHR_swapchain_usage_input_attachment_bit enabled
+bool pico_controllers = false, ultra_controllers = false;
 XrSession session{};
 XrSessionState session_state = XR_SESSION_STATE_IDLE;
 XrTime session_event_start_ns{};
@@ -1170,12 +1171,17 @@ XrResult m_xrEnumerateInstanceExtensionProperties(const char *, std::uint32_t ca
   for (auto name : {"XR_KHR_binding_modification", "XR_EXT_dpad_binding", "XR_META_touch_controller_plus",
                     "XR_FB_touch_controller_pro", "XR_HTC_vive_cosmos_controller_interaction",
                     "XR_HTC_vive_focus3_controller_interaction", "XR_EXT_hp_mixed_reality_controller",
-                    "XR_BD_controller_interaction", "XR_MNDX_psvr2_interaction",
+                    "XR_BD_controller_interaction", "XR_BD_ultra_controller_interaction", "XR_MNDX_psvr2_interaction",
                     "XR_VALVE_frame_controller_interaction", "XR_KHR_generic_controller"}) {
     // A headset profile supplies its own Touch extensions. Expose only
     // the selected input hardware in the portable Android profiles.
     if (const auto* profile = headset()) {
-      const bool pico = std::string_view(name) == "XR_BD_controller_interaction";
+      const bool ultra = std::string_view(name) == "XR_BD_ultra_controller_interaction";
+      if (ultra) {
+        const auto* path = venture::environment::getenv("VENTURE_MOCK_PICO_PROFILE");
+        if (!path || std::string_view(path) != "/interaction_profiles/bytedance/pico_ultra_controller_bd") continue;
+      }
+      const bool pico = ultra || std::string_view(name) == "XR_BD_controller_interaction";
       if (meta_extension(name) || (pico && profile->name != "pico") || (!pico && portable_headset())) continue;
     }
     if (std::string_view(name) == "XR_EXT_dpad_binding" && venture::environment::getenv("VENTURE_MOCK_NO_DPAD")) continue;
@@ -1280,12 +1286,19 @@ XrResult m_xrCreateInstance(const XrInstanceCreateInfo *info, XrInstance *out) {
   profile_override = pico ? "/interaction_profiles/bytedance/pico4_controller" : "/interaction_profiles/khr/simple_controller";
   __android_log_print(ANDROID_LOG_INFO, "VentureQuestLayer", "Test xr host %s, input %s",
                       pico ? "pico" : "openxr-1.0", profile_override.c_str());
+#else
+  if (const auto* profile = venture::environment::getenv("VENTURE_MOCK_PICO_PROFILE"))
+    profile_override = profile;
 #endif
   headset_refresh_rate = 0;
   input_attachment_usage = false;
-  for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i)
-    if (std::string_view(info->enabledExtensionNames[i]) == "XR_KHR_swapchain_usage_input_attachment_bit")
-      input_attachment_usage = true;
+  pico_controllers = ultra_controllers = false;
+  for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+    const std::string_view name = info->enabledExtensionNames[i];
+    if (name == "XR_KHR_swapchain_usage_input_attachment_bit") input_attachment_usage = true;
+    if (name == "XR_BD_controller_interaction") pico_controllers = true;
+    if (name == "XR_BD_ultra_controller_interaction") ultra_controllers = true;
+  }
   try {
     const auto env = [](const char* name) -> std::string_view {
       const auto* value = venture::environment::getenv(name);
@@ -2541,9 +2554,12 @@ XrResult m_xrSuggestInteractionProfileBindings(XrInstance,
   // A native Touch binding must never satisfy a portable input test.
   if (portable_headset()) {
     const std::string_view proposed = path_names.at(info->interactionProfile);
+    const bool pico = pico_controllers && (proposed == "/interaction_profiles/bytedance/pico4_controller" ||
+                                           proposed == "/interaction_profiles/bytedance/pico4s_controller" ||
+                                           proposed == "/interaction_profiles/bytedance/pico_neo3_controller");
+    const bool ultra = ultra_controllers && proposed == "/interaction_profiles/bytedance/pico_ultra_controller_bd";
     if (proposed != "/interaction_profiles/khr/simple_controller" &&
-        !(headset()->name == "pico" && (proposed == "/interaction_profiles/bytedance/pico4_controller" ||
-                                       proposed == "/interaction_profiles/bytedance/pico_neo3_controller")))
+        !(headset()->name == "pico" && (pico || ultra)))
       return XR_ERROR_PATH_UNSUPPORTED;
   }
   for (std::uint32_t i = 0; i < info->countSuggestedBindings; ++i) {

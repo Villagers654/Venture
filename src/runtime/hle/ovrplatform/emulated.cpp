@@ -417,9 +417,8 @@ std::vector<Entry> entries() {
   add("ovr_Room_LaunchInvitableUserFlow", "", done());
   add("ovr_Cowatching_LaunchInviteDialog", "", done());
 
-  // The player's social graph beyond friends: nothing blocked, linked or met.
-  add("ovr_User_GetBlockedUsers", "BlockedUserArray", empty_list("BlockedUserArray"));
-  add("ovr_User_GetNextBlockedUserArrayPage", "BlockedUserArray", empty_list("BlockedUserArray"));
+  // The remaining social queries use local state. Blocked-user queries
+  // live in the shared social handlers so native headset games get them too.
   add("ovr_User_GetLinkedAccounts", "LinkedAccountArray", empty_list("LinkedAccountArray"));
   add("ovr_User_GetLoggedInUserFriendsAndRooms", "UserAndRoomArray", empty_list("UserAndRoomArray"));
   add("ovr_User_GetLoggedInUserRecentlyMetUsersAndRooms", "UserAndRoomArray", empty_list("UserAndRoomArray"));

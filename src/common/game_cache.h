@@ -21,8 +21,9 @@ fs::path directory(const fs::path &install, const fs::path &folder,
 fs::path account_directory(const fs::path &cache, std::string_view account);
 fs::path artwork(const fs::path &data, const fs::path &folder, const library::Install &install,
                  const fs::path &previous = {});
-// The standalone launcher stages a signed APK and a settings copy for Android.
-fs::path headset_directory(const library::Install &install);
+// For a player reading an external library, stage the verified snapshot and
+// signed APK in the app's private cache, still separated by game and version.
+fs::path headset_directory(const library::Install &install, const fs::path &private_cache = {});
 // Other installations sharing the same disk budget for translated code.
 std::vector<fs::path> other_caches(const fs::path &cache, std::string_view package);
 

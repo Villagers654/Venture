@@ -122,6 +122,7 @@ void complete_launch_markers(HostProfile& host, std::string_view manufacturer,
   };
   if (matches("pico")) {
     host.own_identity = true;
+    host.pico = true;
     category("com.picovr.intent.category.VR");
     category("org.khronos.openxr.intent.category.IMMERSIVE_HMD");
     metadata("pvr.app.type");
@@ -277,8 +278,11 @@ Plan plan(const ApkProfile& apk, const HostProfile& host) {
   // where Android allows a system library only when the manifest declares it:
   // the one the manifest for the game's ABI names (a 32-bit game on a device
   // with both gets the 32-bit runtime's).
+  // The player has its own manifest. A declaration that already existed in
+  // the game does not give the player access to that runtime.
   if (const auto library = host.xr_system_libraries.find(out.abi);
-      xr && library != host.xr_system_libraries.end() && !contains(apk.native_libraries, library->second))
+      xr && library != host.xr_system_libraries.end() &&
+      ((use_player(host) && out.abi == kArm64) || !contains(apk.native_libraries, library->second)))
     out.native_libraries.push_back(library->second);
 
   // Meta's libraries stand in for services a Meta headset provides; replace
@@ -638,5 +642,148 @@ std::vector<std::uint8_t> adapt_manifest(std::span<const std::uint8_t> xml, cons
     entry.set_value(kRequiredId, "required", axml::kBoolean, 0);
   }
   return axml::serialize(document);
+}
+
+bool use_player(const HostProfile& host) {
+  return host.pico && host.android_api >= 30 && !host.platform_service && !host.vrapi &&
+         contains(host.abis, kArm64);
+}
+
+std::vector<std::uint8_t> player_manifest(std::span<const std::uint8_t> shell,
+                                          std::span<const std::uint8_t> original,
+                                          Plan plan, const std::string& player,
+                                          const Manifest& title, bool has_resources) {
+  constexpr std::uint32_t kLabel = 0x01010001, kVersion = 0x0101021b, kVersionMajor = 0x01010576;
+  auto doc = axml::parse(shell);
+  auto& root = doc.root;
+  auto game = axml::parse(original);
+  const auto package = attribute_text(game.root, 0, "package");
+  auto child = [](axml::Node& parent, std::string_view tag) -> axml::Node& {
+    for (auto& entry : parent.children)
+      if (!entry.text && entry.name == tag) return entry;
+    throw std::runtime_error("The player is missing its " + std::string(tag) + ".");
+  };
+  if (attribute_text(root, 0, "package") != "org.venture_emu.play.template" ||
+      !player.starts_with("org.venture_emu.play.g") || package.empty())
+    throw std::runtime_error("Invalid Venture Play package.");
+  root.set(0, "package", player);
+  // Native engines read their version and SDK from PackageManager. Do not
+  // force older games into a newer API contract than the player requires.
+  if (!title.version_name.empty()) root.set(0x0101021c, "versionName", title.version_name);
+  if (title.target_sdk > 0)
+    plan.raise_target_sdk = std::max({30, title.target_sdk, plan.raise_target_sdk});
+  for (auto [id, name] : {std::pair{kVersion, "versionCode"}, std::pair{kVersionMajor, "versionCodeMajor"}}) {
+    if (const auto* value = game.root.attribute(id, name))
+      root.set_value(id, name, axml::kIntDec, value->data);
+  }
+
+  auto& input = child(game.root, "application");
+  auto launch = game_launch(input, package);
+  if (!launch.activity) throw std::runtime_error("This game has no launch activity.");
+  auto& app = child(root, "application");
+  auto& activity = child(app, "activity");
+  const auto main = attribute_text(*launch.activity, kNameId, "name");
+  if (main.empty()) throw std::runtime_error("The game's launch activity has no name.");
+  const auto entry_class = class_name(main, package);
+  activity.set(kNameId, "name", entry_class);
+  const auto custom = attribute_text(input, kNameId, "name");
+  if (!custom.empty()) app.set(kNameId, "name", class_name(custom, package));
+  const auto& label = title.label;
+  app.set(kLabel, "label", "Venture · " + (label.empty() || label.size() > 180 ? package : label));
+  for (auto& node : app.children) {
+    if (node.name != "provider") continue;
+    const bool staging = attribute_text(node, kNameId, "name") == "org.venture_emu.play.Stage";
+    node.set(kAuthoritiesId, "authorities", player + (staging ? ".stage" : ".resources"));
+  }
+  // PackageManager resolves android:value and keeps android:resource as
+  // an ID. Neither can be supplied later by an in-process ResourcesLoader.
+  auto startup = [has_resources](const axml::Node& from, axml::Node& to) {
+    constexpr std::uint32_t kTheme = 0x01010000, kResource = 0x01010025;
+    // Android can read these styles before the game's first callback.
+    if (const auto* theme = from.attribute(kTheme, "theme");
+        theme && theme->type == axml::kReference && has_resources)
+      to.set_value(kTheme, "theme", theme->type, theme->data);
+    for (const auto& meta : from.children) {
+      if (meta.name != "meta-data") continue;
+      const auto key = attribute_text(meta, kNameId, "name");
+      if (key.empty()) continue;
+      auto item = named("meta-data", key);
+      if (const auto* resource = meta.attribute(kResource, "resource"); resource && resource->type == axml::kReference) {
+        if (!has_resources) continue;
+        item.set_value(kResource, "resource", resource->type, resource->data);
+      } else {
+        const auto* value = meta.attribute(kValueId, "value");
+        if (!value || (value->type == axml::kReference && !has_resources)) continue;
+        if (value->type == axml::kString) item.set(kValueId, "value", axml::text(*value));
+        else item.set_value(kValueId, "value", value->type, value->data);
+      }
+      // The player starts the real activity. A selected alias can override
+      // its target's native library or entry point for this particular launch.
+      if (from.name == "activity-alias")
+        std::erase_if(to.children, [&](const axml::Node& old) {
+          return old.name == "meta-data" && attribute_text(old, kNameId, "name") == key;
+        });
+      to.children.push_back(std::move(item));
+    }
+  };
+  startup(*launch.activity, activity);
+  if (launch.alias) startup(*launch.alias, activity);
+  startup(input, app);
+
+  // A splash activity can start the engine with an explicit Intent and
+  // immediately finish. Android must know about that second activity. Keep
+  // every internal handoff in :game with no external entry or intent filters.
+  std::set<std::string> declared{entry_class};
+  for (const auto& component : input.children) {
+    if (component.text || component.name != "activity") continue;
+    const auto name = attribute_text(component, kNameId, "name");
+    if (name.empty()) continue;
+    const auto target = class_name(name, package);
+    if (!declared.insert(target).second) continue;
+    auto next = named("activity", target);
+    next.set(kProcessId, "process", ":game");
+    next.set_value(kExportedId, "exported", axml::kBoolean, 0);
+    for (const auto& [id, key] : {std::pair{kEnabledId, "enabled"}, {0x0101001du, "launchMode"},
+                                 {0x0101001eu, "screenOrientation"}, {0x0101001fu, "configChanges"},
+                                 {0x0101022du, "noHistory"}, {0x010102d3u, "hardwareAccelerated"}}) {
+      const auto* value = component.attribute(id, key);
+      if (value && value->type != axml::kString && (value->type != axml::kReference || has_resources))
+        next.set_value(id, key, value->type, value->data);
+    }
+    startup(component, next);
+    app.children.push_back(std::move(next));
+  }
+
+  // Do not inherit arbitrary components, shared UIDs, permissions, backup
+  // settings or exported providers. Keep game permission decisions in Android.
+  constexpr std::string_view allowed[]{
+      "android.permission.ACCESS_NETWORK_STATE", "android.permission.ACCESS_WIFI_STATE",
+      "android.permission.CHANGE_WIFI_MULTICAST_STATE", "android.permission.VIBRATE",
+      "android.permission.WAKE_LOCK", "android.permission.MODIFY_AUDIO_SETTINGS",
+      "android.permission.RECORD_AUDIO", "android.permission.BLUETOOTH",
+      "android.permission.BLUETOOTH_CONNECT", "com.picovr.permission.HAND_TRACKING",
+      "com.picovr.permission.EYE_TRACKING", pico_scene::permission};
+  std::vector<axml::Node> declarations;
+  for (const auto& entry : game.root.children) {
+    const auto name = attribute_text(entry, kNameId, "name");
+    // The runtime sees the installed player's features. Preserve the game's
+    // VR declarations without requiring a Quest-specific feature on PICO.
+    if (entry.name == "uses-feature" &&
+        (name == "android.hardware.vr.headtracking" || name == "com.oculus.feature.PASSTHROUGH")) {
+      constexpr std::uint32_t kFeatureVersion = 0x01010519;
+      auto feature = named("uses-feature", name);
+      feature.set_value(kRequiredId, "required", axml::kBoolean, 0);
+      if (const auto* version = entry.attribute(kFeatureVersion, "version");
+          version && (version->type == axml::kIntDec || version->type == axml::kIntHex))
+        feature.set_value(kFeatureVersion, "version", version->type, version->data);
+      declarations.push_back(std::move(feature));
+    }
+    if ((entry.name == "uses-permission" && std::ranges::find(allowed, name) != std::end(allowed)) ||
+        (entry.name == "uses-feature" && name == "oculus.software.handtracking"))
+      declarations.push_back(entry);
+  }
+  const auto before_app = std::ranges::find(root.children, "application", &axml::Node::name);
+  root.children.insert(before_app, declarations.begin(), declarations.end());
+  return adapt_manifest(axml::serialize(doc), plan);
 }
 }  // namespace venture::android::native_host

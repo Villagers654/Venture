@@ -39,10 +39,91 @@ TEST_CASE("OpenXR subimage intersections cannot wrap or turn a missing image int
   CHECK(narrow.angleUp == original.angleUp);
 }
 
+TEST_CASE("PICO receives each graphics prerequisite once when engine plug-ins omit dependencies") {
+  host = {};
+  host.surface = host.partial_graphics = true;
+  host.native_hints = true;
+  XrInstance xr{};
+  const auto proc = start_layer(xr);
+  XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};
+  XrSession game{};
+  REQUIRE(reinterpret_cast<PFN_xrCreateSession>(proc("xrCreateSession"))(xr, &info, &game) == XR_SUCCESS);
+  CHECK(reinterpret_cast<PFN_xrDestroySession>(proc("xrDestroySession"))(game) == XR_SUCCESS);
+  CHECK(reinterpret_cast<PFN_xrDestroyInstance>(proc("xrDestroyInstance"))(xr) == XR_SUCCESS);
+}
+
+TEST_CASE("PICO 4 Ultra keeps fixed foveation and skips the unsupported eye tracking query") {
+  host = {};
+  host.surface = host.partial_graphics = host.hands = true;
+  XrInstance xr{};
+  const auto proc = start_layer(xr);
+  auto get = reinterpret_cast<PFN_xrGetSystemProperties>(proc("xrGetSystemProperties"));
+  XrSystemHandTrackingPropertiesEXT hands{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+  XrSystemFoveationEyeTrackedPropertiesMETA eye{XR_TYPE_SYSTEM_FOVEATION_EYE_TRACKED_PROPERTIES_META, &hands};
+  eye.supportsFoveationEyeTracked = host.ultra ? XR_TRUE : XR_FALSE;
+  XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES, &eye};
+  XrSystemColorSpacePropertiesFB color{XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB, &eye};
+  SUBCASE("first output structure") {}
+  SUBCASE("between unrelated outputs") { props.next = &color; }
+  auto* first = props.next;
+  REQUIRE(get(xr, 1, &props) == XR_SUCCESS);
+  CHECK(props.next == first);
+  CHECK(color.next == &eye);
+  CHECK(eye.next == &hands);
+  CHECK(hands.supportsHandTracking == XR_TRUE);
+  CHECK(eye.supportsFoveationEyeTracked == (host.ultra ? XR_FALSE : XR_TRUE));
+  CHECK(host.saw_eye_foveation == !host.ultra);
+  host.system_result = XR_ERROR_SYSTEM_INVALID;
+  CHECK(get(xr, 1, &props) == XR_ERROR_SYSTEM_INVALID);
+  CHECK(props.next == first);
+  CHECK(color.next == &eye);
+  CHECK(eye.next == &hands);
+  XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};
+  XrSession game{};
+  REQUIRE(reinterpret_cast<PFN_xrCreateSession>(proc("xrCreateSession"))(xr, &info, &game) == XR_SUCCESS);
+  auto state = reinterpret_cast<PFN_xrGetFoveationEyeTrackedStateMETA>(proc("xrGetFoveationEyeTrackedStateMETA"));
+  XrFoveationEyeTrackedStateMETA output{XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META};
+  CHECK(state(game, &output) == (host.ultra ? XR_ERROR_FEATURE_UNSUPPORTED : XR_SUCCESS));
+  auto make = reinterpret_cast<PFN_xrCreateFoveationProfileFB>(proc("xrCreateFoveationProfileFB"));
+  XrFoveationEyeTrackedProfileCreateInfoMETA tracking{XR_TYPE_FOVEATION_EYE_TRACKED_PROFILE_CREATE_INFO_META};
+  XrFoveationLevelProfileCreateInfoFB level{XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB, &tracking,
+                                            XR_FOVEATION_LEVEL_HIGH_FB, 0.25f};
+  const XrFoveationProfileCreateInfoFB profile{XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB, &level};
+  XrFoveationProfileFB result{};
+  CHECK(make(game, &profile, &result) == XR_SUCCESS);
+  CHECK(result == reinterpret_cast<XrFoveationProfileFB>(std::uintptr_t{121}));
+  CHECK(level.next == &tracking);
+  CHECK(profile.next == &level);
+  CHECK(reinterpret_cast<PFN_xrDestroySession>(proc("xrDestroySession"))(game) == XR_SUCCESS);
+  CHECK(reinterpret_cast<PFN_xrDestroyInstance>(proc("xrDestroyInstance"))(xr) == XR_SUCCESS);
+}
+
+TEST_CASE("PICO never receives eye-tracked system properties when the game did not enable that extension") {
+  host = {};
+  host.hands = true;
+  host.request_eye_foveation = false;
+  SUBCASE("advertised by the runtime") { host.partial_graphics = true; }
+  SUBCASE("absent from the runtime") {}
+  XrInstance xr{};
+  const auto proc = start_layer(xr);
+  const auto get = reinterpret_cast<PFN_xrGetSystemProperties>(proc("xrGetSystemProperties"));
+  XrSystemHandTrackingPropertiesEXT hands{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+  XrSystemFoveationEyeTrackedPropertiesMETA eye{XR_TYPE_SYSTEM_FOVEATION_EYE_TRACKED_PROPERTIES_META, &hands, XR_TRUE};
+  XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES, &eye};
+  CHECK(get(xr, 1, &props) == XR_SUCCESS);
+  CHECK_FALSE(host.saw_eye_foveation);
+  CHECK(eye.supportsFoveationEyeTracked == XR_FALSE);
+  CHECK(hands.supportsHandTracking == XR_TRUE);
+  CHECK(props.next == &eye);
+  CHECK(eye.next == &hands);
+  CHECK(reinterpret_cast<PFN_xrDestroyInstance>(proc("xrDestroyInstance"))(xr) == XR_SUCCESS);
+}
+
 TEST_CASE("Spatial SDK video uses the native Android Surface and preserves runtime errors") {
   host = {};
   host.surface = true;
   SUBCASE("PICO handles the KHR Surface and the layer consumes only the queue hints") {}
+  SUBCASE("the plug-in omitted the KHR Surface and sampler prerequisites") { host.partial_graphics = true; }
   SUBCASE("a runtime that implements Meta's extension receives the entire chain") { host.native_hints = true; }
   XrInstance xr{};
   const auto proc = start_layer(xr);

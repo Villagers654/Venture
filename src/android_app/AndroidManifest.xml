@@ -13,6 +13,10 @@
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
+    <!-- The launcher alone may start a Venture Play container or stage its APK. -->
+    <permission android:name="org.venture_emu.venture.permission.PLAY"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="org.venture_emu.venture.permission.PLAY" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -107,6 +111,8 @@
 
         <activity android:name=".PicoSignInActivity" android:exported="false"
             android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|uiMode|assetsPaths"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 
         <service android:name=".DownloadService" android:exported="false"

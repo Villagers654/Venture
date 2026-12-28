@@ -210,6 +210,24 @@ TEST_CASE("Controls defaults follow each controller's precedent") {
   }
 }
 
+TEST_CASE("PICO Ultra profiles reuse the Pico 4 layout and the player's mappings") {
+  Config config;
+  config[std::string(kPico4ProfilePath)].rows[0][int(Quest::primary)] = Inputs{"/input/y/click"};
+  const auto saved = decode(encode(config));
+  for (std::string_view path : {"/interaction_profiles/bytedance/pico4s_controller",
+                                "/interaction_profiles/bytedance/pico_ultra_controller_bd"}) {
+    CAPTURE(path);
+    CHECK(&profile(path) == &profile(kPico4ProfilePath));
+    const auto entry = saved.find(layout_path(path));
+    REQUIRE(entry != saved.end());
+    CHECK(bind("/user/hand/left/input/x/click", path, &entry->second) == "/user/hand/left/input/y/click");
+    CHECK(bind("/user/hand/left/input/x/touch", path, &entry->second) == "/user/hand/left/input/y/touch");
+    CHECK(bind("/user/hand/right/input/trigger/value", path) == "/user/hand/right/input/trigger/value");
+    CHECK(bind("/user/hand/right/output/haptic", path) == "/user/hand/right/output/haptic");
+    CHECK_FALSE(bind("/user/hand/left/input/thumbrest/touch", path));
+  }
+}
+
 TEST_CASE("Controls offer only inputs the controller has on that hand") {
   // Pico 4's menu button is on the left only: a right menu button is not a menu choice.
   const auto& pico = profile("/interaction_profiles/bytedance/pico4_controller");

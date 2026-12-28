@@ -291,6 +291,7 @@ TEST_CASE("A Touch-shaped controller's menu is its menu button and both stick cl
   ScopedControls controls("");
   for (const char* profile : {"/interaction_profiles/oculus/touch_controller", "/interaction_profiles/meta/touch_controller_plus",
                               "/interaction_profiles/facebook/touch_controller_pro", "/interaction_profiles/bytedance/pico4_controller",
+                              "/interaction_profiles/bytedance/pico4s_controller", "/interaction_profiles/bytedance/pico_ultra_controller_bd",
                               "/interaction_profiles/htc/vive_focus3_controller", "/interaction_profiles/htc/vive_cosmos_controller"}) {
     CAPTURE(profile);
     VrApiGame game(profile);

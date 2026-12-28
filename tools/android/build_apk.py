@@ -124,6 +124,8 @@ def main() -> None:
     parser.add_argument("--min-sdk", required=True)
     parser.add_argument("--target-sdk", required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--version-name", help="Android display name, leaving the numeric update code unchanged")
+    parser.add_argument("--player-manifest", type=Path, help="compile Venture Play's host manifest as an asset")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--keystore")
     parser.add_argument("--work", type=Path)
@@ -190,6 +192,14 @@ def main() -> None:
     for spec in args.asset:
         dest, _, source = spec.partition("=")
         stripped(Path(source), work / "assets" / dest)
+    if args.player_manifest:
+        player = work / "player.apk"
+        run([exe(tools, "aapt2"), "link", "-o", player, "-I", args.android_jar,
+             "--manifest", args.player_manifest])
+        manifest = work / "assets" / "player" / "AndroidManifest.xml"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(player) as archive:
+            manifest.write_bytes(archive.read("AndroidManifest.xml"))
     # Dex files the app carries as assets (the classes it adds to the games it installs).
     # The sources they may compile against, alone in a tree by package, so
     # nothing else of their folders is read.
@@ -211,7 +221,7 @@ def main() -> None:
     linked = work / "linked.apk"
     run([exe(tools, "aapt2"), "link", "-o", linked, "-I", args.android_jar, "--manifest", args.manifest,
          "--java", work / "gen", "--min-sdk-version", args.min_sdk, "--target-sdk-version", args.target_sdk,
-         "--version-code", str(version_code(args.version)), "--version-name", args.version,
+         "--version-code", str(version_code(args.version)), "--version-name", args.version_name or args.version,
          "-A", work / "assets", "--auto-add-overlay", flat])
 
     # The app's classes and R.

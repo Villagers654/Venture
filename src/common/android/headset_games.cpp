@@ -4,8 +4,10 @@
 #include <fstream>
 #include <sstream>
 
+#include "common/digest.h"
 #include "common/json.h"
 #include "common/log.h"
+#include "common/meta/store.h"
 #include "common/paths.h"
 
 namespace venture::android {
@@ -57,5 +59,51 @@ void record_headset_game(const std::filesystem::path& data, const HeadsetGame& g
   games.push_back(game);
   std::ranges::sort(games, {}, &HeadsetGame::package);
   save_headset_games(data, games);
+}
+
+std::string player_package(std::string_view game_package) {
+  if (!paths::safe_package(game_package) || game_package.starts_with(kPlayerPrefix))
+    throw std::runtime_error("Invalid game package for Venture Play.");
+  const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(game_package.data()), game_package.size());
+  return std::string(kPlayerPrefix) + "g" + digest::sha256(bytes).substr(0, 32);
+}
+
+ExpansionNames player_expansions(const meta::Plan& plan) {
+  ExpansionNames names;
+  const auto player = player_package(plan.package);
+  const auto suffix = "." + plan.package + ".obb";
+  const auto digits = [](std::string_view n) {
+    return !n.empty() && n.find_first_not_of("0123456789") == std::string_view::npos;
+  };
+  for (const auto& f : plan.files) {
+    if ((f.kind != "obb" && f.kind != "asset") || !f.name.ends_with(suffix)) continue;
+    // Unreal can distribute the patch and overflow1, overflow2, ... as
+    // required Meta assets. Some catalogs omit the version entirely.
+    // Preserve any expansion version, which can predate the installed APK.
+    const auto prefix = std::string_view(f.name).substr(0, f.name.size() - suffix.size());
+    const auto dot = prefix.find('.');
+    if (dot != prefix.npos && !digits(prefix.substr(dot + 1))) continue;
+    const auto kind = prefix.substr(0, dot);
+    if (kind != "main" && kind != "patch" &&
+        !(kind.starts_with("overflow") && digits(kind.substr(8)))) continue;
+    names.emplace(f.name, std::string(prefix) + "." + player + ".obb");
+  }
+  for (const auto& [_, target] : names)
+    if (std::ranges::find(plan.files, target, &meta::File::name) != plan.files.end())
+      throw std::runtime_error("An expansion filename conflicts with another file in this game.");
+  return names;
+}
+
+void register_player(const std::filesystem::path& data, const HeadsetGame& game) {
+  save_headset_games(data / "players" / player_package(game.package), {game});
+}
+
+std::optional<HeadsetGame> find_player(const std::filesystem::path& data, std::string_view caller) {
+  if (!caller.starts_with(kPlayerPrefix) || !paths::safe_package(caller)) return std::nullopt;
+  auto entries = load_headset_games(data / "players" / paths::from_utf8(caller));
+  if (entries.size() != 1 || !paths::safe_package(entries[0].package) ||
+      entries[0].package.starts_with(kPlayerPrefix) || player_package(entries[0].package) != caller)
+    return std::nullopt;
+  return std::move(entries[0]);
 }
 }  // namespace venture::android

@@ -48,6 +48,7 @@ inline constexpr std::string_view kHostExtensions[] = {
     "XR_HTC_vive_focus3_controller_interaction",
     "XR_EXT_hp_mixed_reality_controller",
     "XR_BD_controller_interaction",
+    "XR_BD_ultra_controller_interaction",
     "XR_MNDX_psvr2_interaction",
     "XR_VALVE_frame_controller_interaction",
 };

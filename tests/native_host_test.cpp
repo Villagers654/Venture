@@ -8,6 +8,9 @@
 #include "common/android/elf.h"
 #include "android_game/gles/no_error.h"
 #include "common/android/game_adapter.h"
+#include "common/android/headset_games.h"
+#include "common/digest.h"
+#include "common/meta/store.h"
 #include "common/android/manifest.h"
 #include "common/android/native_host.h"
 #include "common/json.h"
@@ -37,7 +40,7 @@ namespace {
 struct Attr {
   std::string name;
   std::uint32_t id = 0;
-  enum Kind { text, integer, boolean } kind = text;
+  enum Kind { text, integer, boolean, reference } kind = text;
   std::string value;
   std::uint32_t number = 0;
 };
@@ -106,6 +109,7 @@ std::vector<std::uint8_t> compile(const Node& root, bool named = true) {
         type = 0x03;
       }
       if (a.kind == Attr::boolean) data = a.number ? 0xffffffffu : 0u;
+      if (a.kind == Attr::reference) type = android::axml::kReference;
       u32(e, 0xffffffff);
       u32(e, name);
       u32(e, raw);
@@ -186,6 +190,16 @@ Node quest_manifest(std::uint32_t min_sdk = 29) {
               {filter({kMain}, {kQuestVr}), filter({"android.intent.action.VIEW"}, {kLauncher})}},
              {"activity-alias", {text("name", kName, ".Launcher")}, {filter({kMain}, {kLauncher})}},
              {"service", {text("name", kName, ".Sync")}, {filter({kMain}, {"x.y.SERVICE"})}}}}}};
+}
+
+Node player_template() {
+  Node shell = quest_manifest(30);
+  shell.attrs[0].value = "org.venture_emu.play.template";
+  shell.children[1].children = {
+      {"provider", {text("name", kName, "org.venture_emu.play.Stage"), text("process", 0x01010011, ":stage")}},
+      {"activity", {text("name", kName, "org.venture_emu.play.Entry"), text("process", 0x01010011, ":game")},
+       {filter({kMain}, {kImmersive})}}};
+  return shell;
 }
 
 std::vector<std::string> quest_entries() {
@@ -755,7 +769,8 @@ TEST_CASE("a NativeActivity launched by alias can find its library and entry poi
   nh::Plan plan;
   plan.add_categories = {"com.picovr.intent.category.VR"};
   for (bool named : {true, false}) {
-    auto bytes = nh::adapt_manifest(compile({"manifest", {text("package", 0, "example.game")}, {app}}, named), plan);
+    const auto original = compile({"manifest", {text("package", 0, "example.game")}, {app}}, named);
+    auto bytes = nh::adapt_manifest(original, plan);
     const auto doc = android::axml::parse(bytes);
     const auto* application = child(doc.root, "application");
     REQUIRE(application);
@@ -770,6 +785,15 @@ TEST_CASE("a NativeActivity launched by alias can find its library and entry poi
     CHECK(value("android.app.func_name") == "start_game");
     CHECK(value("other").empty());
     CHECK(nh::adapt_manifest(bytes, plan) == bytes);
+    const auto hosted = nh::player_manifest(compile(player_template()), original, plan,
+        android::player_package("example.game"), android::parse_manifest(original), false);
+    const auto player = android::axml::parse(hosted);
+    const auto* installed = child(player.root, "application");
+    REQUIRE(installed);
+    play = child(*installed, "activity", "android.app.NativeActivity");
+    REQUIRE(play);
+    CHECK(value("android.app.lib_name") == library);
+    CHECK(value("android.app.func_name") == "start_game");
   }
 }
 
@@ -1278,8 +1302,45 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
   CHECK(describe_activity(obb) == "Game records since last setup: none\n");
   std::ofstream(folder / "platform.log") << "private\n";
   CHECK(describe_activity(obb) == "Game records since last setup: Platform log\n");
+  std::ofstream(folder / "platform.log")
+      << "[ovrplatform] ovr_Entitlement_GetIsViewerEntitled request=1 type=0x186b58b1\n"
+      << "[ovrplatform] ovr_Private request=2 type=0x1234 error=-20000\n"
+      << "[ovrplatform] ovr_User_GetBlockedUsers request=3 type=0x7d201556 error=-20000\n"
+      << "[ovrplatform] ovr_User_GetBlockedUsers request=4 type=0x7d201556 error=-20000\n";
+  CHECK(describe_activity(obb) == "Game records since last setup: Platform log, ovr_User_GetBlockedUsers unsupported\n");
+  std::ofstream(folder / "platform.log") << "[ovrplatform] ovr_User_GetBlockedUsers request=1 type=0x7d201556\n";
+  const auto loader = folder / "openxr-loader.log";
+  for (const char* marker : {"initialized", "no application", "initialization failed", "link failed"}) {
+    std::ofstream(loader) << marker;
+    CHECK(describe_activity(obb) == std::string("Game records since last setup: Platform log, OpenXR loader ") +
+          marker + "\n");
+  }
+  std::ofstream(loader) << "initialized\nprivate";
+  CHECK(describe_activity(obb) == "Game records since last setup: Platform log\n");
+  std::ofstream(loader) << "initialized";
+  fs::last_write_time(loader, start - std::chrono::seconds(5));
+  CHECK_FALSE(describe_activity(obb).contains("OpenXR loader"));
+  const auto steps = folder / "launch.log";
+  std::ofstream(steps) << "resources mounted\nprivate\nactivity created\nactivity resumed\n"
+                       << std::string(4096, 'x') << "activity destroyed";
+  CHECK(describe_activity(obb).contains("activity created"));
+  CHECK(describe_activity(obb).contains("activity resumed"));
+  CHECK_FALSE(describe_activity(obb).contains("private"));
+  CHECK_FALSE(describe_activity(obb).contains("activity destroyed"));
+  fs::last_write_time(steps, start - std::chrono::seconds(5));
+  CHECK_FALSE(describe_activity(obb).contains("activity resumed"));
+  std::ofstream(layer) << "[00:00:00.000] instance creation failed: XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED; private\n";
+  CHECK(describe_activity(obb).contains("instance creation failed, XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED"));
   std::ofstream(layer) << "questlayer for arm64-v8a, process 1234\n"
+                      << "[00:00:00.000] instance creation failed: XR_ERROR_EXTENSION_NOT_PRESENT; extensions the runtime lacks: private\n"
+                      << "[00:00:00.000] instance creation failed: XR_ERROR_INITIALIZATION_FAILED_PRIVATE; extensions the runtime lacks: private\n"
+                      << "[00:00:00.000] created on private; answered here: private\n"
                       << "[00:00:00.001] session created\n"
+                      << "[00:00:00.001] xrGetSystem entered\n"
+                      << "[00:00:00.001] xrGetSystem completed\n"
+                      << "[00:00:00.001] xrGetVulkanGraphicsRequirements2KHR returned private\n"
+                      << "[00:00:00.001] xrCreateVulkanDeviceKHR entered\n"
+                      << "[00:00:00.001] xrPrivateName entered\n"
                       << "[00:00:00.002] scene: room layout available\n"
                       << "[00:00:00.003] xrEndFrame returned XR_ERROR_SWAPCHAIN_RECT_INVALID\n"
                       << "[00:00:00.004] projection frame accepted\n"
@@ -1290,7 +1351,15 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
                       << "[00:00:00.005] shim: using PICO's Android Surface queue\n"
                       << "[00:00:00.005] shim: derived hand outputs from PICO joints\n"
                       << "[00:00:00.005] shim: using PICO hand interaction\n"
+                      << "[00:00:00.005] shim: removed duplicate PICO instance extensions\n"
+                      << "[00:00:00.005] shim: enabled PICO swapchain dependencies\n"
                       << "[00:00:00.005] shim: protected the Android game looper at OpenXR startup\n"
+                      << "[00:00:00.005] shim: disabled eye-tracked foveation on PICO 4 Ultra\n"
+                      << "[00:00:00.005] shim: skipped PICO 4 Ultra eye foveation query\n"
+                      << "[00:00:00.005] shim: skipped inactive eye foveation query on PICO\n"
+                      << "[00:00:00.005] shim: mapped 23 bindings to /interaction_profiles/bytedance/pico4_controller\n"
+                      << "[00:00:00.005] shim: active translated controller /interaction_profiles/bytedance/pico4s_controller\n"
+                      << "[00:00:00.005] shim: active translated controller /private/path\n"
                       << "[00:00:00.005] xrCreateHandTrackerEXT returned private\n"
                       << "[00:00:00.005] xrLocateHandJointsEXT returned private\n"
                       << "[00:00:00.005] xrGetHandMeshFB returned private\n"
@@ -1299,7 +1368,20 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
                       << "[00:00:00.005] xrUpdateSwapchainFB returned private\n"
                       << std::string(32768, 'x') << "\n[00:00:00.006] passthrough frame accepted\n";
   const auto text = describe_activity(obb);
+  CHECK(text.contains("instance creation failed, XR_ERROR_EXTENSION_NOT_PRESENT, instance created, session created"));
+  CHECK_FALSE(text.contains("XR_ERROR_INITIALIZATION_FAILED"));
   CHECK(text.find("session created") != std::string::npos);
+  CHECK(text.contains("xrGetSystem completed"));
+  CHECK_FALSE(text.contains("xrGetSystem entered"));
+  CHECK(text.contains("xrGetVulkanGraphicsRequirements2KHR failed"));
+  CHECK(text.contains("xrCreateVulkanDeviceKHR entered"));
+  CHECK(text.contains("disabled eye-tracked foveation on PICO 4 Ultra"));
+  CHECK(text.contains("skipped PICO 4 Ultra eye foveation query"));
+  CHECK(text.contains("skipped inactive eye foveation query on PICO"));
+  CHECK(text.contains("PICO 4 Ultra controller active"));
+  CHECK_FALSE(text.contains("PICO 4 controller active"));
+  CHECK_FALSE(text.contains("/private/path"));
+  CHECK_FALSE(text.contains("xrPrivateName"));
   CHECK(text.find("room layout available") != std::string::npos);
   CHECK(text.find("XR_ERROR_SWAPCHAIN_RECT_INVALID") != std::string::npos);
   CHECK(text.find("projection frame accepted") != std::string::npos);
@@ -1310,6 +1392,8 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
   CHECK(text.find("using PICO's Android Surface queue") != std::string::npos);
   CHECK(text.find("derived hand outputs from PICO joints") != std::string::npos);
   CHECK(text.find("using PICO hand interaction") != std::string::npos);
+  CHECK(text.contains("removed duplicate PICO instance extensions"));
+  CHECK(text.contains("enabled PICO swapchain dependencies"));
   CHECK(text.find("protected the Android game looper at OpenXR startup") != std::string::npos);
   CHECK(text.find("xrCreateHandTrackerEXT failed") != std::string::npos);
   CHECK(text.find("xrLocateHandJointsEXT failed") != std::string::npos);
@@ -1320,6 +1404,30 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
   CHECK(text.find("private") == std::string::npos);
   CHECK(text.find("1234") == std::string::npos);
   CHECK(text.find("passthrough frame accepted") == std::string::npos);
+  // Unreal selects the Vulkan device before enumerating views here. Preserve
+  // the order even when several events land in the same millisecond.
+  std::ofstream(layer) << "[00:00:00.001] xrGetVulkanGraphicsDeviceKHR completed\n"
+                       << "[00:00:00.001] xrGetVulkanDeviceExtensionsKHR completed\n"
+                       << "[00:00:00.001] xrEnumerateViewConfigurationViews completed\n"
+                       << "[00:00:00.002] xrCreateSwapchain returned private\n"
+                       << "[00:00:00.003] xrCreateSwapchain completed\n"
+                       << "[00:00:00.004] xrBeginSession completed\n"
+                       << "[00:00:00.005] xrWaitFrame completed\n"
+                       << "[00:00:00.006] xrBeginFrame entered\n";
+  CHECK(describe_activity(obb).ends_with(
+      "xrGetVulkanGraphicsDeviceKHR completed, xrGetVulkanDeviceExtensionsKHR completed, "
+      "xrEnumerateViewConfigurationViews completed, xrCreateSwapchain failed, xrCreateSwapchain completed, "
+      "xrBeginSession completed, xrWaitFrame completed, xrBeginFrame entered\n"));
+  std::ofstream(layer) << "[00:00:00.000] instance: private probe\n"
+                       << "[00:00:00.001] created on private\n"
+                       << "[00:00:00.002] xrGetSystem completed\n"
+                       << "[00:00:00.003] xrGetVulkanDeviceExtensionsKHR completed\n"
+                       << "[00:00:00.004] instance destroyed\n"
+                       << "[00:00:00.005] instance: private game\n"
+                       << "[00:00:00.006] created on private\n"
+                       << "[00:00:00.007] xrGetSystem entered\n";
+  CHECK(describe_activity(obb).ends_with(
+      "OpenXR layer log, earlier instance closed before session, instance created, xrGetSystem entered\n"));
   fs::remove_all(obb);
 }
 
@@ -1338,6 +1446,17 @@ void write_zip(const fs::path& file, const std::vector<Member>& members) {
   REQUIRE(mz_zip_writer_end(&z));
 }
 std::vector<std::uint8_t> bytes_of(std::string_view s) { return {s.begin(), s.end()}; }
+
+// A ResTable_header with one ResTable_package. Resource IDs are fixed
+// independently of the UTF-16 package name.
+std::vector<std::uint8_t> resources_for(std::string_view name, std::uint8_t id = 0x7f) {
+  std::vector<std::uint8_t> table{
+      2, 0, 12, 0, 44, 1, 0, 0, 1, 0, 0, 0,  // 12 + 288 bytes
+      0, 2, 32, 1, 32, 1, 0, 0, id, 0, 0, 0};
+  table.resize(300);
+  for (std::size_t i = 0; i < name.size(); ++i) table[24 + i * 2] = std::uint8_t(name[i]);
+  return table;
+}
 }  // namespace
 
 TEST_CASE("the classes a dex file defines are read from its class table") {
@@ -1408,6 +1527,7 @@ TEST_CASE("an adapted APK keeps the game's entries, drops its signature and alig
   CHECK(android::stored_alignment("resources.arsc") == 4);
   android::ApkEdit edit;
   edit.bytes["AndroidManifest.xml"] = bytes_of("adapted");
+  edit.bytes["resources.arsc"] = resources_for("com.example.play");
   edit.bytes["classes2.dex"] = dex_file({"Lorg/venture_emu/game/PlatformInit;"});
   const auto library = temp_file(".so");
   {
@@ -1439,6 +1559,7 @@ TEST_CASE("an adapted APK keeps the game's entries, drops its signature and alig
     CHECK(names == std::set<std::string>{"AndroidManifest.xml", "classes2.dex", "resources.arsc",
                                          "lib/arm64-v8a/libmain.so", "lib/arm64-v8a/libvrapi.so", "assets/big.bin"});
     CHECK(result.read(*result.find("AndroidManifest.xml")) == bytes_of("adapted"));
+    CHECK(result.read(*result.find("resources.arsc")) == resources_for("com.example.play"));
     CHECK(result.read(*result.find("lib/arm64-v8a/libvrapi.so")) == std::vector<std::uint8_t>(5000, 'L'));
     CHECK(result.read(*result.find("lib/arm64-v8a/libmain.so")) == std::vector<std::uint8_t>(3000, 'M'));
     CHECK(result.read(*result.find("assets/big.bin")) == std::vector<std::uint8_t>(20000, 'B'));
@@ -1456,7 +1577,8 @@ TEST_CASE("an adapted APK keeps the game's entries, drops its signature and alig
       mz_zip_archive_file_stat st;
       REQUIRE(mz_zip_reader_file_stat(&z, i, &st));
       // android:useEmbeddedDex requires uncompressed, aligned DEX files.
-      if (std::string_view(st.m_filename) == "classes2.dex") CHECK(st.m_method == 0);
+      if (std::string_view(st.m_filename) == "classes2.dex" || std::string_view(st.m_filename) == "resources.arsc")
+        CHECK(st.m_method == 0);
       if (st.m_method != 0) continue;
       ++stored;
       std::uint8_t header[30];
@@ -1479,11 +1601,316 @@ TEST_CASE("an adapted APK keeps the game's entries, drops its signature and alig
   fs::remove(library, ec);
 }
 
+TEST_CASE("the hosted path is chosen for PICO hardware with Android resources support") {
+  auto host = other_host();
+  host.launch_categories.emplace_back("com.picovr.intent.category.VR");
+  CHECK_FALSE(nh::use_player(host));
+  nh::complete_launch_markers(host, "PICO", "", "PICO 4 Ultra");
+  CHECK(nh::use_player(host));
+  host.android_api = 29;
+  CHECK_FALSE(nh::use_player(host));
+  host.android_api = 30;
+  host.vrapi = true;
+  CHECK_FALSE(nh::use_player(host));
+  host.vrapi = false;
+  host.platform_service = true;
+  CHECK_FALSE(nh::use_player(host));
+  host.platform_service = false;
+  host.abis = {"armeabi-v7a"};
+  CHECK_FALSE(nh::use_player(host));
+}
+
+TEST_CASE("only the registered Android player can request the original title from the broker") {
+  const auto data = temp_file("-registration");
+  android::HeadsetGame a{"com.example.one", "1234", "987", 9, "v9", "first"};
+  android::HeadsetGame b{"com.example.two", "5678", "765", 7, "v7", "second"};
+  android::record_headset_game(data, a);
+  const auto player = android::player_package(a.package);
+  REQUIRE_FALSE(android::find_player(data, player));
+  a.account = "another";
+  android::register_player(data, a);
+  android::register_player(data, b);
+  REQUIRE(android::find_player(data, player) == a);
+  CHECK(android::find_player(data, android::player_package(b.package)) == b);
+  CHECK(android::find_headset_game(data, a.package)->account == "first");
+  CHECK_FALSE(android::find_headset_game(data, player));
+  CHECK_FALSE(android::find_player(data, a.package));
+  CHECK_FALSE(android::find_player(data, player + "/.."));
+  CHECK_THROWS(android::player_package(player));
+  android::save_headset_games(data / "players" / player, {b});
+  CHECK_FALSE(android::find_player(data, player));
+  android::save_headset_games(data / "players" / player, {a, b});
+  CHECK_FALSE(android::find_player(data, player));
+  fs::remove_all(data);
+}
+
+TEST_CASE("the PICO player uses its installed package for expansion assets too") {
+  meta::Plan plan;
+  plan.package = "com.example.VR";
+  plan.version_code = "102";
+  plan.files = {{{}, "main.81.com.example.VR.obb", {}, "obb"},
+                {{}, "patch.102.com.example.VR.obb", {}, "asset"},
+                {{}, "main.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow1.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow2.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow10.87.com.example.VR.obb", {}, "obb"},
+                {{}, "main.com.example.VR.obb", {}, "asset"},
+                {{}, "patch.com.example.VR.obb", {}, "asset"},
+                {{}, "main.81.com.other.VR.obb", {}, "obb"},
+                {{}, "overflow.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflowx.102.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow1.x.com.example.VR.obb", {}, "asset"},
+                {{}, "overflow1.102.com.other.VR.obb", {}, "asset"},
+                {{}, "overflow1.102.com.example.VR.obb.zip", {}, "asset"},
+                {{}, "overflow1.102.com.example.VR.obb.bak", {}, "asset"},
+                {{}, "main.81.com.example.VR.obb.bak", {}, "obb"},
+                {{}, "main..com.example.VR.obb", {}, "obb"},
+                {{}, "patch.x.com.example.VR.obb", {}, "obb"},
+                {{}, "scene.bundle", {}, "asset"}};
+  const auto player = android::player_package(plan.package);
+  const auto names = android::player_expansions(plan);
+  REQUIRE(names.size() == 8);
+  CHECK(names.at("main.81.com.example.VR.obb") == "main.81." + player + ".obb");
+  CHECK(names.at("patch.102.com.example.VR.obb") == "patch.102." + player + ".obb");
+  for (const std::string prefix : {"main.102.", "overflow1.102.", "overflow2.102.", "overflow10.87.", "main.", "patch."})
+    CHECK(names.at(prefix + plan.package + ".obb") == prefix + player + ".obb");
+  CHECK(plan.files.front().name == "main.81.com.example.VR.obb");
+  CHECK(plan.files[1].name == "patch.102.com.example.VR.obb");
+  CHECK(plan.files[1].kind == "asset");
+  plan.files.push_back({{}, "main.81." + player + ".obb", {}, "asset"});
+  CHECK_THROWS(android::player_expansions(plan));
+}
+
+TEST_CASE("the player keeps requested VR features optional without importing permissions or other hardware") {
+  constexpr auto head = "android.hardware.vr.headtracking";
+  constexpr auto passthrough = "com.oculus.feature.PASSTHROUGH";
+  auto guest = quest_manifest();
+  const auto player = android::player_package("com.example.questgame");
+  const auto hosted = [&] {
+    const auto xml = compile(guest);
+    return android::axml::parse(nh::player_manifest(compile(player_template()), xml, {}, player,
+                                                   android::parse_manifest(xml), false));
+  };
+  CHECK_FALSE(child(hosted().root, "uses-feature", head));
+  CHECK_FALSE(child(hosted().root, "uses-feature", passthrough));
+  guest.children.push_back({"uses-feature", {text("name", kName, head), integer("version", 0x01010519, 1)}});
+  guest.children.push_back({"uses-feature", {text("name", kName, passthrough),
+                                             {"required", 0x0101028e, Attr::boolean, {}, 0}}});
+  guest.children.push_back({"uses-feature", {text("name", kName, "android.hardware.camera")}});
+  guest.children.push_back({"uses-permission", {text("name", kName, "android.permission.CAMERA")}});
+  const auto doc = hosted();
+  for (const auto* name : {head, passthrough}) {
+    CAPTURE(std::string_view(name));
+    const auto* feature = child(doc.root, "uses-feature", name);
+    REQUIRE(feature);
+    REQUIRE(feature->attribute(0x0101028e, "required"));
+    CHECK(feature->attribute(0x0101028e, "required")->data == 0);
+  }
+  const auto* version = child(doc.root, "uses-feature", head)->attribute(0x01010519, "version");
+  REQUIRE(version);
+  CHECK(version->data == 1);
+  CHECK_FALSE(child(doc.root, "uses-feature", "android.hardware.camera"));
+  CHECK_FALSE(child(doc.root, "uses-permission", "android.permission.CAMERA"));
+}
+
+TEST_CASE("the player lets a splash activity open its engine without exporting any extra components") {
+  const auto player = android::player_package("com.example.questgame");
+  auto guest = quest_manifest();
+  auto& parts = guest.children[1].children;
+  parts[2].attrs[0].value = ".Splash";
+  parts.push_back({"activity",
+                   {text("name", kName, ".Engine"), text("process", 0x01010011, ":other"),
+                    {"exported", 0x01010010, Attr::boolean, {}, 1}, integer("configChanges", 0x0101001f, 42)},
+                   {filter({kMain}, {kLauncher}),
+                    {"meta-data", {text("name", kName, "android.app.lib_name"), text("value", 0x01010024, "engine")}},
+                    {"meta-data", {text("name", kName, "missing"), {"resource", 0x01010025, Attr::reference, {}, 0x7f010001}}}}});
+  parts.push_back({"activity", {text("name", kName, "Unused"), {"enabled", 0x0101000e, Attr::boolean, {}, 0}}});
+  const auto xml = compile(guest);
+  const auto result = nh::player_manifest(compile(player_template()), xml, {}, player, android::parse_manifest(xml), false);
+  const auto doc = android::axml::parse(result);
+  const auto* app = child(doc.root, "application");
+  REQUIRE(app);
+  REQUIRE(child(*app, "activity", "com.example.questgame.Splash"));
+  CHECK_FALSE(child(*app, "activity-alias"));
+  CHECK_FALSE(child(*app, "service"));
+  const auto* engine = child(*app, "activity", "com.example.questgame.Engine");
+  REQUIRE(engine);
+  CHECK_FALSE(child(*engine, "intent-filter"));
+  CHECK_FALSE(child(*engine, "meta-data", "missing"));
+  REQUIRE(child(*engine, "meta-data", "android.app.lib_name"));
+  REQUIRE(engine->attribute(0x01010010, "exported"));
+  CHECK(engine->attribute(0x01010010, "exported")->data == 0);
+  REQUIRE(engine->attribute(0x01010011, "process"));
+  CHECK(android::axml::text(*engine->attribute(0x01010011, "process")) == ":game");
+  REQUIRE(engine->attribute(0x0101001f, "configChanges"));
+  CHECK(engine->attribute(0x0101001f, "configChanges")->data == 42);
+  const auto* unused = child(*app, "activity", "com.example.questgame.Unused");
+  REQUIRE(unused);
+  REQUIRE(unused->attribute(0x0101000e, "enabled"));
+  CHECK(unused->attribute(0x0101000e, "enabled")->data == 0);
+}
+
+TEST_CASE("Unity can stream arbitrary assets without importing game layers, profiles or the player's digest") {
+  android::ApkEdit edit;
+  edit.player = true;
+  edit.bytes["assets/venture-play.sha256"] = std::vector<std::uint8_t>(32);
+  CHECK_FALSE(android::kept_from_game("assets/maps/first.bundle", edit));
+  edit.unity_streaming_assets = true;
+  CHECK(android::kept_from_game("assets/maps/first.bundle", edit));
+  CHECK(android::kept_from_game("assets/startup.json", edit));
+  CHECK_FALSE(android::kept_from_game("assets/openxr/1/api_layers/implicit.d/another.json", edit));
+  CHECK_FALSE(android::kept_from_game("assets/dexopt/baseline.prof", edit));
+  CHECK_FALSE(android::kept_from_game("assets/venture-play.sha256", edit));
+  CHECK_FALSE(android::kept_from_game("assets//file", edit));
+  CHECK_FALSE(android::kept_from_game("assets/path/../file", edit));
+  CHECK_FALSE(android::kept_from_game("assets/back\\slash", edit));
+  CHECK_FALSE(android::kept_from_game("classes.dex", edit));
+}
+
+TEST_CASE("the player leaves absent, short and non-application resource packages to the original APK") {
+  const auto apk = temp_file(".apk");
+  const auto player = android::player_package("com.example.questgame");
+  write_zip(apk, {{"AndroidManifest.xml", compile(quest_manifest())}});
+  CHECK(android::player_resources(android::Archive(apk), player).empty());
+  write_zip(apk, {{"resources.arsc", bytes_of("unknown")}});
+  CHECK(android::player_resources(android::Archive(apk), player).empty());
+  write_zip(apk, {{"resources.arsc", resources_for("com.example.library", 2)}});
+  CHECK(android::player_resources(android::Archive(apk), player).empty());
+  auto table = resources_for("example");
+  table[14] = 12;
+  table[15] = 0;
+  write_zip(apk, {{"resources.arsc", table}});
+  CHECK(android::player_resources(android::Archive(apk), player).empty());
+  write_zip(apk, {{"resources.arsc", resources_for("com.example.questgame")}});
+  CHECK_THROWS(android::player_resources(android::Archive(apk), "a." + std::string(126, 'a')));
+  CHECK_THROWS(android::player_resources(android::Archive(apk), "a.invalid/path"));
+  fs::remove(apk);
+}
+
+TEST_CASE("the player runs the original Android game from its signed file and keeps private components private") {
+  const auto root = temp_file("-player");
+  fs::create_directories(root);
+  const auto launcher = root / "venture.apk", game = root / "game.apk", out = root / "player.apk";
+  const auto bootstrap = dex_file({"Lorg/venture_emu/play/PlayerFactory;"});
+  write_zip(launcher, {{"assets/player/AndroidManifest.xml", compile(player_template())},
+                       {"assets/player/classes.dex", bootstrap},
+                       {"assets/game/classes.dex", dex_file({"Lorg/venture_emu/game/PlatformInit;"})},
+                       {"assets/game/lib/arm64-v8a/libopenxr_loader.so", bytes_of("loader")},
+                       {"assets/game/lib/arm64-v8a/libventure_gles.so", bytes_of("gles")},
+                       {"assets/quest_layer/libventure_quest_layer.so", bytes_of("core")},
+                       {"assets/quest_layer/venture_quest_layer.json", bytes_of("{}")}});
+  auto guest = quest_manifest();
+  guest.attrs.push_back(text("versionName", 0x0101021c, "1.2.7"));
+  guest.children[1].attrs.push_back(text("name", kName, ".MyGame"));
+  guest.children[1].attrs.push_back({"theme", 0x01010000, Attr::reference, {}, 0x7f050000});
+  guest.children[1].children[2].attrs.push_back({"theme", 0x01010000, Attr::reference, {}, 0x7f050001});
+  guest.children[1].children.push_back({"meta-data", {text("name", kName, "app.title"),
+      {"value", 0x01010024, Attr::reference, {}, 0x7f030001}}});
+  guest.children[1].children[2].children.push_back({"meta-data", {text("name", kName, "level"),
+      {"resource", 0x01010025, Attr::reference, {}, 0x7f010002}}});
+  guest.children.push_back({"uses-permission", {text("name", kName, "android.permission.RECORD_AUDIO")}});
+  guest.children.push_back({"uses-permission", {text("name", kName, "android.permission.REQUEST_INSTALL_PACKAGES")}});
+  write_zip(game, {{"AndroidManifest.xml", compile(guest)}, {"classes.dex", dex_file({"Lcom/example/Main;"})},
+                   {"resources.arsc", resources_for("com.example.questgame")},
+                   {"res/raw/level.bin", bytes_of("level")},
+                   {"res/raw/../ignored", bytes_of("ignored")},
+                   {"lib/arm64-v8a/libopenxr_loader.so", bytes_of("old")},
+                   {"lib/arm64-v8a/libmain.so", bytes_of("main")},
+                   {"lib/armeabi-v7a/libmain.so", bytes_of("32")},
+                   {"lib/arm64-v8a/nested/libignored.so", bytes_of("no")},
+                   {"assets/bin/Data/boot.config", bytes_of("boot data")},
+                   {"assets/bin/Data/Managed/Metadata/global-metadata.dat", bytes_of("metadata")},
+                   {"assets/aa/Android/scene.bundle", bytes_of("level")},
+                   {"assets/main.obb.png", bytes_of("embedded expansion"), true},
+                   {"assets/bin/Data/../unrelated", bytes_of("ignored")},
+                   {"assets/game-files", bytes_of("game assets")}});
+  {
+    std::ifstream original(game, std::ios::binary);
+    const auto sha = digest::sha256(original);
+    const auto player = android::player_package("com.example.questgame");
+    auto plan = nh::plan(nh::profile(game), other_host());
+    REQUIRE(plan.blockers.empty());
+    auto edit = android::prepare_player(game, plan, launcher, root / "lib", player, sha);
+    REQUIRE(edit.player);
+    CHECK_THROWS(android::prepare_player(game, plan, launcher, root / "lib", player, "bad"));
+    android::rewrite_apk(game, edit, out);
+    std::ifstream after(game, std::ios::binary);
+    CHECK(digest::sha256(after) == sha);
+    const auto installed = android::read_apk(out);
+    CHECK(installed.package == player);
+    CHECK(installed.version_code == 7);
+    CHECK(installed.version_name == "1.2.7");
+    CHECK(installed.min_sdk == 30);
+    CHECK(installed.target_sdk == 32);
+    CHECK(has(installed.permissions, "android.permission.RECORD_AUDIO"));
+    CHECK_FALSE(has(installed.permissions, "android.permission.REQUEST_INSTALL_PACKAGES"));
+    REQUIRE_FALSE(installed.launch_filters.empty());
+    CHECK(installed.launch_filters.front().activity == "com.unity3d.player.UnityPlayerActivity");
+    android::Archive host(out);
+    REQUIRE(host.find("resources.arsc"));
+    auto expected = resources_for(player);
+    const auto original_name = resources_for("com.example.questgame", 0);
+    expected.insert(expected.end(), original_name.begin() + 12, original_name.end());
+    expected[4] = 76;  // 12 + two 288-byte packages
+    expected[5] = 2;
+    expected[8] = 2;
+    CHECK(host.read(*host.find("resources.arsc")) == expected);
+    REQUIRE(host.find("res/raw/level.bin"));
+    CHECK(host.read(*host.find("res/raw/level.bin")) == bytes_of("level"));
+    CHECK_FALSE(host.find("res/raw/../ignored"));
+    const auto doc = android::axml::parse(host.read(*host.find("AndroidManifest.xml")));
+    const auto* app = child(doc.root, "application");
+    REQUIRE(app);
+    const auto* title = child(*app, "meta-data", "app.title");
+    REQUIRE(title);
+    REQUIRE(app->attribute(0x01010000, "theme"));
+    CHECK(app->attribute(0x01010000, "theme")->data == 0x7f050000);
+    const auto* value = title->attribute(0x01010024, "value");
+    REQUIRE(value);
+    CHECK(value->type == android::axml::kReference);
+    CHECK(value->data == 0x7f030001);
+    const auto* activity = child(*app, "activity");
+    REQUIRE(activity);
+    const auto* level = child(*activity, "meta-data", "level");
+    REQUIRE(level);
+    REQUIRE(activity->attribute(0x01010000, "theme"));
+    CHECK(activity->attribute(0x01010000, "theme")->data == 0x7f050001);
+    const auto* ref = level->attribute(0x01010025, "resource");
+    REQUIRE(ref);
+    CHECK(ref->type == android::axml::kReference);
+    CHECK(ref->data == 0x7f010002);
+    // Unity can stream its data by opening the installed APK as a ZIP.
+    // The other assets still come from the verified game via ResourcesLoader.
+    android::Archive game_files(game);
+    for (const auto* entry : {"assets/bin/Data/boot.config", "assets/bin/Data/Managed/Metadata/global-metadata.dat",
+                              "assets/aa/Android/scene.bundle", "assets/main.obb.png"}) {
+      REQUIRE(host.find(entry));
+      REQUIRE(game_files.find(entry));
+      CHECK(host.read(*host.find(entry)) == game_files.read(*game_files.find(entry)));
+    }
+    CHECK_FALSE(host.find("assets/bin/Data/../unrelated"));
+    CHECK_FALSE(host.find("assets/game-files"));
+    CHECK_FALSE(host.find("lib/armeabi-v7a/libmain.so"));
+    CHECK_FALSE(host.find("lib/arm64-v8a/nested/libignored.so"));
+    REQUIRE(host.find("lib/arm64-v8a/libmain.so"));
+    REQUIRE(host.find("lib/arm64-v8a/libopenxr_loader.so"));
+    CHECK(host.read(*host.find("lib/arm64-v8a/libmain.so")) == bytes_of("main"));
+    CHECK(host.read(*host.find("lib/arm64-v8a/libopenxr_loader.so")) == bytes_of("loader"));
+    REQUIRE(host.find("classes.dex"));
+    CHECK(host.read(*host.find("classes.dex")) == bootstrap);
+    REQUIRE(host.find("assets/venture-play.sha256"));
+    CHECK(host.read(*host.find("assets/venture-play.sha256")).size() == 32);
+  }
+  fs::remove_all(root);
+}
+
 TEST_CASE("a PICO game's packaged OpenXR manifest grants only the scene commands in its plan") {
   const auto venture_apk = temp_file("-venture.apk"), game = temp_file("-game.apk");
   const auto work = temp_file("-work");
   constexpr auto base = R"({"api_layer":{"instance_extensions":[{"name":"XR_FB_haptic_pcm","extension_version":"1"}]}})";
-  write_zip(venture_apk, {{"assets/game/classes.dex", dex_file({"Lorg/venture_emu/game/PlatformInit;"})},
+  write_zip(venture_apk, {{"assets/player/AndroidManifest.xml", compile(player_template())},
+                          {"assets/player/classes.dex", dex_file({"Lorg/venture_emu/play/PlayerFactory;"})},
+                          {"assets/game/classes.dex", dex_file({"Lorg/venture_emu/game/PlatformInit;"})},
                           {"assets/game/lib/arm64-v8a/libopenxr_loader.so", bytes_of("loader")},
                           {"assets/game/lib/arm64-v8a/libventure_gles.so", bytes_of("gles")},
                           {"assets/quest_layer/libventure_quest_layer.so", bytes_of("core")},
@@ -1515,6 +1942,23 @@ TEST_CASE("a PICO game's packaged OpenXR manifest grants only the scene commands
     }
     CHECK(has(android::parse_manifest(edit.bytes.at("AndroidManifest.xml")).permissions,
               "com.picovr.permission.SPATIAL_DATA") == (mode != 0));
+
+    // The player has its own manifest. Scene access and OpenXR startup
+    // must still follow the title and run in the game's process.
+    std::ifstream source(game, std::ios::binary);
+    const auto hosted = android::prepare_player(game, plan, venture_apk, work / "player",
+                                               android::player_package("com.example.questgame"), digest::sha256(source));
+    CHECK(hosted.bytes.at("assets/openxr/1/api_layers/implicit.d/venture_quest_layer.json") == raw);
+    const auto& installed = hosted.bytes.at("AndroidManifest.xml");
+    CHECK(has(android::parse_manifest(installed).permissions, "com.picovr.permission.SPATIAL_DATA") == (mode != 0));
+    const auto doc = android::axml::parse(installed);
+    const auto* app = child(doc.root, "application");
+    REQUIRE(app);
+    const auto* startup = child(*app, "provider", plan.platform_broker ? nh::kPlatformOpenXrProvider : nh::kOpenXrProvider);
+    REQUIRE(startup);
+    const auto* process = startup->attribute(0x01010011, "process");
+    REQUIRE(process);
+    CHECK(android::axml::text(*process) == ":game");
   }
   std::error_code ec;
   fs::remove(venture_apk, ec);
@@ -1771,6 +2215,20 @@ TEST_CASE("an OpenXR game declares the device's system runtime library so its lo
   CHECK(nh::plan(apk, host).native_libraries.empty());
   host.xr_system_libraries = {{"arm64-v8a", "libopenxr.google.so"}};
   CHECK(nh::plan(apk, host).native_libraries.empty());
+  auto pico = host;
+  pico.pico = true;
+  pico.android_api = 34;
+  pico.xr_system_libraries["arm64-v8a"] = "libopenxr_forwardloader.so";
+  auto declared = apk;
+  declared.native_libraries.push_back("libopenxr_forwardloader.so");
+  const auto player_plan = nh::plan(declared, pico);
+  CHECK(player_plan.native_libraries == std::vector<std::string>{"libopenxr_forwardloader.so"});
+  auto original = quest_manifest();
+  original.children[1].children.push_back({"uses-native-library", {text("name", kName, "libopenxr_forwardloader.so")}});
+  auto xml = compile(original);
+  const auto player = nh::player_manifest(compile(player_template()), xml, player_plan,
+      android::player_package(apk.package), android::parse_manifest(xml), false);
+  CHECK(android::parse_manifest(player).native_libraries == std::vector<std::string>{"libopenxr_forwardloader.so"});
   apk.native_libraries.clear();
   const auto plan = nh::plan(apk, host);
   CHECK(plan.native_libraries == std::vector<std::string>{"libopenxr.google.so"});

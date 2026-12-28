@@ -1,6 +1,7 @@
 #include "launcher/core.h"
 #ifdef __ANDROID__
 #include "launcher/headset_play.h"
+#include "launcher/platform/android/sign_in.h"
 #endif
 #include "launcher/debug_report.h"
 #include "launcher/i18n/i18n.h"
@@ -1291,6 +1292,7 @@ void Core::sign_in() {
     return;
   signing_in_ = true;
   verifying_ = false;
+  auth_url_.clear();
   auth_status_ = i18n::tr("Opening secure Meta sign-in...");
   log::info("auth", "Sign-in started.");
   sign_in_diag::begin(data_);
@@ -1314,19 +1316,32 @@ void Core::sign_in() {
         auth_ = auth;
         auth_url_ = url;
         auth_paste_error_.clear();
-        // Sign-in happens in the user's own browser, which has their saved
-        // passwords and passkeys; Meta's Continue button hands the oculus://
-        // address back through sign_in_link (or the user pastes it). The command
-        // line prints the link and reads the address.
+        // Meta's Continue button hands the address to sign_in_link. The
+        // command line prints the link and reads the address instead.
         auth_manual_ = true;
         if (options_.cli || options_.automation) {
           auth_status_ = i18n::tr("Waiting for the sign-in address.");
           return;
         }
+#ifdef __ANDROID__
+        // Arm before opening the activity. A return can arrive before our
+        // next tick, and cancelling must not keep the challenge alive.
+        android_sign_in::pending.reset([request = std::weak_ptr(auth)](std::string_view url) {
+          auto current = request.lock();
+          return current && current->accepts(url);
+        });
+#endif
         try {
           if (!meta::auth_navigation_allowed(url)) throw std::runtime_error("the address is outside Meta's domains");
           open_url(url);
+#ifdef __ANDROID__
+          // The sign-in button already shows progress. Keep the link
+          // and copy/paste instructions behind the manual option.
+          auth_manual_ = false;
+          auth_status_.clear();
+#else
           auth_status_ = i18n::tr("Meta's sign-in opened in your browser. Sign in there; the steps are below.");
+#endif
         } catch (const std::exception &e) {
           log::warn("auth", "The sign-in link could not open in a browser: {}", e.what());
           auth_status_ = i18n::tr("Open the sign-in link below in a browser.");
@@ -2570,6 +2585,11 @@ void Core::start_steam_again() {
 void Core::complete_sign_in(std::string callback) {
   if (!auth_ || !signing_in_ || verifying_)
     return;
+#ifdef __ANDROID__
+  // Stop concurrent checks before Auth::complete consumes the challenge,
+  // including when the user supplied the address manually.
+  android_sign_in::pending.reset();
+#endif
   verifying_ = true;
   auth_status_ = i18n::tr("Verifying your Quest account...");
   auto auth = auth_;
@@ -2645,6 +2665,9 @@ void Core::complete_sign_in(std::string callback) {
   });
 }
 void Core::cancel_sign_in() {
+#ifdef __ANDROID__
+  android_sign_in::pending.reset();
+#endif
   log::info("auth", "Sign-in cancelled.");
   sign_in_diag::end("cancelled");
   ++epoch_;
@@ -2708,7 +2731,8 @@ void Core::tick() {
   }
   // Only for a window: the command line keeps asking for the address.
   if (!options_.cli && !options_.automation) {
-    const bool wanted = signing_in_ && auth_manual_;
+    // Automatic returns must work while the manual instructions are folded.
+    const bool wanted = signing_in_ && (auth_ || auth_manual_);
     if (wanted && link_handler_ == 0) {
       link_handler_ = -1;
       sign_in_diag::survey(data_, "sign-in");

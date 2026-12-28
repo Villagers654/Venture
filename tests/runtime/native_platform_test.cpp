@@ -6,11 +6,15 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
+#include "../async_wait.h"
 #include "common/android/headset_games.h"
 #include "common/file_ops.h"
 #include "cpu/native_entry.h"
@@ -86,6 +90,61 @@ TEST_CASE("the Android Platform loader serves the PC handlers with the broker's 
   CHECK(call(platform, 0, 77) == 0);
   CHECK(call(platform, kNames.size(), 77) == 0);
   CHECK(configured == 1);
+}
+
+TEST_CASE("Android returns a typed blocked-user list on both Unreal startup requests") {
+  // Exercise the game's native exports, including the message and array
+  // getters. A missing handler used to return -20000 and a null array.
+  constexpr const char* names[] = {
+      "", "ovr_PlatformInitializeAndroid", "ovr_User_GetBlockedUsers", "ovr_PopMessage",
+      "ovr_Message_GetRequestID", "ovr_Message_GetType", "ovr_Message_IsError", "ovr_Message_GetBlockedUserArray",
+      "ovr_BlockedUserArray_GetSize", "ovr_BlockedUserArray_HasNextPage", "ovr_User_GetNextBlockedUserArrayPage",
+      "ovr_FreeMessage"};
+  FakeBroker broker;
+  NativePlatform platform(names, [&] {
+    return NativePlatformConfig{[&](const Json& request) { return broker(request); }, nullptr, {}};
+  });
+  const auto invoke = [&](std::string_view name, std::uint64_t arg = 0) {
+    const auto entry = std::find(std::begin(names), std::end(names), name);
+    REQUIRE(entry != std::end(names));
+    return call(platform, entry - std::begin(names), arg);
+  };
+  const auto receive = [&](std::uint32_t type) {
+    Handle message = 0;
+    REQUIRE(venture::test::wait_until([&] { return (message = invoke("ovr_PopMessage")) != 0; }));
+    CHECK(invoke("ovr_Message_GetType", message) == type);
+    return message;
+  };
+  const auto uninitialized = invoke("ovr_User_GetBlockedUsers");
+  const auto early = receive(0x7d201556u);
+  CHECK(invoke("ovr_Message_GetRequestID", early) == uninitialized);
+  CHECK(invoke("ovr_Message_IsError", early) == 1);
+  CHECK(invoke("ovr_Message_GetBlockedUserArray", early) == 0);
+  invoke("ovr_FreeMessage", early);
+  REQUIRE(static_cast<std::int32_t>(invoke("ovr_PlatformInitializeAndroid", h2g(kAppId))) ==
+          static_cast<std::int32_t>(InitResult::success));
+  // The two requests can finish in either order.
+  std::set<Request> pending{invoke("ovr_User_GetBlockedUsers"), invoke("ovr_User_GetBlockedUsers")};
+  REQUIRE(pending.size() == 2);
+  REQUIRE_FALSE(pending.contains(0));
+  while (!pending.empty()) {
+    const auto message = receive(0x7d201556u);
+    REQUIRE(pending.erase(invoke("ovr_Message_GetRequestID", message)) == 1);
+    CHECK(invoke("ovr_Message_IsError", message) == 0);
+    const auto array = invoke("ovr_Message_GetBlockedUserArray", message);
+    REQUIRE(array != 0);
+    CHECK(invoke("ovr_BlockedUserArray_GetSize", array) == 0);
+    CHECK(invoke("ovr_BlockedUserArray_HasNextPage", array) == 0);
+    if (pending.empty()) {
+      const auto page = invoke("ovr_User_GetNextBlockedUserArrayPage", array);
+      const auto next = receive(0x7c2afdcbu);
+      CHECK(invoke("ovr_Message_GetRequestID", next) == page);
+      CHECK(invoke("ovr_Message_IsError", next) == 0);
+      CHECK(invoke("ovr_Message_GetBlockedUserArray", next) != 0);
+      invoke("ovr_FreeMessage", next);
+    }
+    invoke("ovr_FreeMessage", message);
+  }
 }
 
 TEST_CASE("the Android Horizon client shares the native SDK session and enforces the broker identity") {

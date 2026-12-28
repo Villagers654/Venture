@@ -115,6 +115,7 @@ bool host_dpad() {
 std::atomic<bool> gear_vr_controls{false};
 void set_gear_vr_controls(bool on) { gear_vr_controls = on; }
 std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view profile) {
+  profile = controls::layout_path(profile);
   std::lock_guard lock(controls_mutex);
   auto& c = current();
   std::string_view key = profile;
@@ -257,9 +258,10 @@ XrPosef offset_pose(std::string_view profile, int hand, const XrPosef& pose, boo
 std::vector<std::string> touch_targets() {
   std::vector<std::string> targets{"/interaction_profiles/oculus/touch_controller"};
   const auto& extensions = host_xr().enabled_extensions;
-  for (const auto& p : controls::kProfiles)
-    if ((p.extension.empty() || extensions.contains(std::string(p.extension))) && p.path != targets.front())
-      targets.emplace_back(p.path);
+  controls::for_each_binding_profile([&](std::string_view path, std::string_view extension) {
+    if (path != targets.front() && (extension.empty() || extensions.contains(std::string(extension))))
+      targets.emplace_back(path);
+  });
   // The simple controller last: a runtime picks it only when nothing else fits.
   targets.emplace_back("/interaction_profiles/khr/simple_controller");
   return targets;

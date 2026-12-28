@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.venture;
 
+import android.app.Activity;
 import android.app.ActivityOptions;
+import android.app.AlertDialog;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
@@ -20,6 +23,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.StatFs;
 import android.provider.Settings;
+import android.text.format.Formatter;
 
 import com.android.apksig.ApkSigner;
 
@@ -61,6 +65,68 @@ final class Installer {
     private static final AtomicInteger sessions = new AtomicInteger();
     // How long an install waits for the user to confirm it.
     private static final long CONFIRM_MINUTES = 30;
+
+    static String verifyOriginal(String source, String packageName, long version) {
+        return Player.verify(source, packageName, version);
+    }
+
+    static String playerExit(String player, boolean selected) {
+        return Player.exits.reason(player, selected ? Player.exitCheck(player) : null);
+    }
+
+    static String preparePlayer(String player, String source) {
+        return Player.prepare(player, source);
+    }
+
+    private static long available(File folder) {
+        try {
+            if (folder != null) return new StatFs(folder.getAbsolutePath()).getAvailableBytes();
+        } catch (IllegalArgumentException | SecurityException ignored) {
+        }
+        return -1;
+    }
+
+    static String checkPlayerSpace(long apk, long expansions, long installed, long temporary, boolean secondCopy) {
+        Context context = Native.appContext;
+        PlayerSpace space = new PlayerSpace(apk, expansions, installed, temporary);
+        String error = space.check(available(context.getFilesDir()), available(context.getObbDir()),
+                Environment.isExternalStorageEmulated());
+        if (error != null || !secondCopy) return error;
+        // Only ask when the original Venture install exists and the new
+        // player would create a second app. Updates never need this prompt.
+        Context current = Device.context();
+        if (!(current instanceof Activity)) return "Return to Venture and press Play again.";
+        final Activity activity = (Activity) current;
+        final CountDownLatch done = new CountDownLatch(1);
+        final boolean[] accepted = {false};
+        final String size = Formatter.formatFileSize(context, space.additional);
+        activity.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    done.countDown();
+                    return;
+                }
+                new AlertDialog.Builder(activity)
+                        .setTitle(R.string.player_copy_title)
+                        .setMessage(activity.getString(R.string.player_copy_detail, size))
+                        .setPositiveButton(R.string.player_copy_install, new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface dialog, int which) {
+                                accepted[0] = true;
+                            }
+                        })
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                            @Override public void onDismiss(DialogInterface dialog) { done.countDown(); }
+                        }).show();
+            }
+        });
+        try {
+            if (done.await(CONFIRM_MINUTES, TimeUnit.MINUTES) && accepted[0]) return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return "Cancelled.";
+    }
 
     /** Signs `unsigned` into `signed` with the game key, keeping its alignment. */
     static String sign(String unsigned, String signed, int minSdk) {
@@ -268,7 +334,7 @@ final class Installer {
      * Copies the game's expansion and asset files (and their catalog, plan.json)
      * into Android/obb/<package>, where the game reads them, replacing older copies.
      */
-    static String copyObbs(String packageName, String[] files, String subdir) {
+    static String copyObbs(String packageName, String[] files, String subdir, String[] targets) {
         if (!GameKey.signs(Native.appContext.getPackageManager(), packageName)) return UNVERIFIED_GAME;
         String access = obbAccess();
         if (access != null) return access;
@@ -279,8 +345,8 @@ final class Installer {
         // storage groups of an already running process. Only in that case
         // use Venture's private worker, started after the user's grant.
         if (Build.VERSION.SDK_INT >= 30 && ((!folder.isDirectory() && !folder.mkdirs()) || !folder.canWrite()))
-            return ExpansionFiles.copy(Native.appContext, packageName, files, subdir);
-        return copyFiles(folder, files);
+            return ExpansionFiles.copy(Native.appContext, packageName, files, subdir, targets);
+        return copyFiles(folder, files, targets);
     }
 
     static String prepareFolder(File folder) {
@@ -293,24 +359,24 @@ final class Installer {
     static String checkSpace(File folder, ExpansionCopy plan) {
         // Query this game's directory. A scoped storage grant need not cover
         // its parent, and File.getUsableSpace also returns zero on errors.
-        try {
-            return plan.checkSpace(new StatFs(folder.getAbsolutePath()).getAvailableBytes());
-        } catch (IllegalArgumentException | SecurityException ignored) {
-            return null;  // Unknown free space. Let the copy report any error.
-        }
+        long free = available(folder);
+        return free < 0 ? null : plan.checkSpace(free);
     }
 
-    static String copyFiles(File folder, String[] files) {
+    static String copyFiles(File folder, String[] files, String[] targets) {
         String error = prepareFolder(folder);
         if (error != null) return error;
-        ExpansionCopy plan = new ExpansionCopy(folder, files, 0);
+        ExpansionCopy plan = new ExpansionCopy(folder, files, targets, 0);
         if (plan.pending.isEmpty()) return null;
         String shortage = checkSpace(folder, plan);
         if (shortage != null) return shortage;
         byte[] buffer = new byte[1 << 20];
-        for (File source : plan.pending) {
-            File target = new File(folder, source.getName());
-            File partial = new File(folder, source.getName() + ".part");
+        for (ExpansionCopy.Entry file : plan.pending) {
+            File source = file.source, target = file.target, partial = file.partial;
+            if (file.previous != null) {
+                if (!file.previous.renameTo(target)) return "Could not place " + target + ".";
+                continue;
+            }
             try (InputStream in = new FileInputStream(source); OutputStream out = new FileOutputStream(partial)) {
                 for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
             } catch (IOException e) {
@@ -318,7 +384,7 @@ final class Installer {
                 // Another download can consume space after the initial check.
                 if (e.getCause() instanceof android.system.ErrnoException
                         && ((android.system.ErrnoException) e.getCause()).errno == android.system.OsConstants.ENOSPC) {
-                    shortage = checkSpace(folder, new ExpansionCopy(folder, files, 0));
+                    shortage = checkSpace(folder, new ExpansionCopy(folder, files, targets, 0));
                     return shortage != null ? shortage : "The headset ran out of space while copying expansion files. "
                             + "Free space and press Play again.";
                 }
@@ -385,6 +451,8 @@ final class Installer {
             } else {
                 Device.start(intent);
             }
+            if (packageName.startsWith("org.venture_emu.play."))
+                Player.exits.launched(packageName, Player.exitCheck(packageName));
             return null;
         } catch (Exception e) {
             return "Could not start the game: " + e.getMessage();

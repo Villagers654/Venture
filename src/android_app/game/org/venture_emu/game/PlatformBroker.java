@@ -97,7 +97,15 @@ final class PlatformBroker {
             long version = context.getPackageManager().getPackageInfo(pkg, 0).getLongVersionCode();
             String source = result.getString("package");
             String installed = result.optString("installedPackage", source);
-            if (!pkg.equals(installed) || (!installed.equals(source) && !installed.equals(source + ".venturetest"))
+            boolean hosted = false;
+            if (pkg.startsWith("org.venture_emu.play.")) {
+                File original = new File(context.getNoBackupFilesDir(), "venture-play/base.apk");
+                android.content.pm.PackageInfo archive = context.getPackageManager().getPackageArchiveInfo(
+                        original.getPath(), android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+                hosted = archive != null && archive.signingInfo != null && source.equals(archive.packageName)
+                        && archive.getLongVersionCode() == version;
+            }
+            if (!pkg.equals(installed) || (!installed.equals(source) && !installed.equals(source + ".venturetest") && !hosted)
                     || version != result.getLong("versionCode")) {
                 Log.w("Venture", "Identity probe package or version mismatch");
                 return;

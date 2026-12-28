@@ -102,6 +102,7 @@ std::string_view hand_root(int hand) { return hand ? "/user/hand/right" : "/user
 std::string_view quest_key(Quest q) { return kKeys[int(q)]; }
 
 const Profile* find_profile(std::string_view path) {
+  path = layout_path(path);
   for (const auto& p : kProfiles)
     if (p.path == path) return &p;
   return nullptr;

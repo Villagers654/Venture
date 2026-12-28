@@ -132,7 +132,8 @@ void initialize(HostXr &h, JavaVM *vm, jobject activity) {
     const std::string_view name = e.extensionName;
 #ifdef VENTURE_TEST_XR_FALLBACKS
     if (name != "XR_KHR_android_create_instance" && name != "XR_KHR_convert_timespec_time" &&
-        name != "XR_BD_controller_interaction" && name != "XR_EXT_hand_tracking" &&
+        name != "XR_BD_controller_interaction" && name != "XR_BD_ultra_controller_interaction" &&
+        name != "XR_EXT_hand_tracking" &&
         name != "XR_KHR_opengl_es_enable" && name != "XR_KHR_vulkan_enable" && name != "XR_KHR_vulkan_enable2")
       continue;
 #endif

@@ -125,6 +125,26 @@ TEST_CASE("Standalone headset preparation stages only inside the game's cache") 
   CHECK(fs::is_regular_file(l.install / "plan.json"));
 }
 
+TEST_CASE("External PICO games stage verified copies privately and separately for pinned versions") {
+  Library l;
+  library::Install game;
+  game.directory = l.install;
+  game.plan.package = package;
+  game.plan.version_code = "12";
+  const auto cache = l.data / "private";
+  const auto current = game_cache::headset_directory(game, cache);
+  CHECK(current == cache / ".venture-cache" / package / "12/headset");
+  CHECK(fs::is_directory(current));
+  CHECK_FALSE(fs::exists(l.install / ".venture-cache"));
+  game.plan.pinned = true;
+  game.plan.binary_id = "37";
+  const auto pinned = game_cache::headset_directory(game, cache);
+  CHECK(pinned == cache / ".venture-cache" / package / "12-37/headset");
+  link_directory(pinned / "staging", l.games);
+  CHECK_THROWS(game_cache::headset_directory(game, cache));
+  CHECK(fs::is_regular_file(l.install / "plan.json"));
+}
+
 #ifdef __linux__
 TEST_CASE("A cache on another volume is published before the old copy is retired") {
   Library l;

@@ -52,6 +52,28 @@ constexpr Extension kEmulated[] = {
 #include "quest_layer/extensions.inc"
 };
 
+// The PICO 4 Ultra runtime advertises eye-tracked foveation even on
+// hardware without eye tracking. Querying it can crash the first system
+// lookup (godotengine/godot#115744). Match the physical model, independent
+// of the Quest identity the game selected. Leave eye-capable models alone.
+bool pico_4_ultra() {
+#ifdef __ANDROID__
+  char model[PROP_VALUE_MAX]{}, product[PROP_VALUE_MAX]{};
+  __system_property_get("ro.product.model", model);
+  __system_property_get("ro.product.name", product);
+#else
+  const char* model = std::getenv("VENTURE_MOCK_ANDROID_MODEL");
+  const char* product = std::getenv("VENTURE_MOCK_ANDROID_PRODUCT");
+#endif
+  // Some firmware identifies the 4 Ultra through Build.PRODUCT only.
+  auto matches = [](const char* value) {
+    const std::string_view id(value ? value : "");
+    return id == "A92U0" || id == "A9210" || id == "PICO 4 Ultra" || id == "Pico_A9210" || id == "sparrow";
+  };
+  return matches(model) || matches(product);
+}
+constexpr auto kEyeFoveation = XR_META_FOVEATION_EYE_TRACKED_EXTENSION_NAME;
+
 // XR_KHR_android_thread_settings is declared under XR_USE_PLATFORM_ANDROID;
 // the layer answers it on every platform, so its one function is spelled out.
 using PFN_setAndroidThread = XrResult(XRAPI_PTR*)(XrSession, std::int32_t, std::uint32_t);
@@ -63,7 +85,12 @@ struct Instance {
   bool lowered = false;                          // runtime refused 1.1; created at 1.0
   std::atomic<bool> simple_bindings{false};
   std::mutex profile_mutex;
-  std::unordered_map<XrPath, XrPath> translated_profiles;
+  struct Translation {
+    XrPath guest;
+    std::string host;
+    bool reported = false;
+  };
+  std::unordered_map<XrPath, Translation> translated_profiles;
   std::set<XrPath> native_profiles;
   controls::Config mappings;
   std::string preferred_profile;
@@ -74,7 +101,7 @@ struct Instance {
   bool show_stats = false;
   std::unique_ptr<AndroidOverlay> stats;
 #endif
-  std::vector<const controls::Profile*> host_profiles;
+  std::vector<std::string_view> host_profiles;
   const DeviceIdentity* device = &native_device_identity();
   bool runtime_local_floor = false;              // XR_EXT_local_floor enabled downstream
   bool runtime_refresh = false;                  // the runtime's XR_FB_display_refresh_rate is in use
@@ -86,6 +113,7 @@ struct Instance {
   PFN_xrUpdateSwapchainFB update_chain = nullptr;
   PFN_xrGetSwapchainStateFB read_chain = nullptr;
   bool pico_runtime = false;
+  bool skip_eye_properties = false;
   bool pico_sampler = false;
   PFN_xrCreatePassthroughLayerFB create_passthrough_layer = nullptr;
   PFN_xrDestroyPassthroughLayerFB destroy_passthrough_layer = nullptr;
@@ -950,6 +978,37 @@ XRAPI_ATTR XrResult XRAPI_CALL sync_actions(XrSession session, const XrActionsSy
   return instance->hand_tracking.actions->sync(session, info);
 }
 
+XRAPI_ATTR XrResult XRAPI_CALL eye_foveation_state(XrSession session, XrFoveationEyeTrackedStateMETA* out) {
+  const auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  if (!instance->emulates(kEyeFoveation)) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (!out || out->type != XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META) return XR_ERROR_VALIDATION_FAILURE;
+  return XR_ERROR_FEATURE_UNSUPPORTED;
+}
+
+// A plug-in may still attach the optional eye mode to its FB level.
+// Pass the same native profile and settings without that mode. Do not
+// edit the application's const input chain or take ownership of the handle.
+XRAPI_ATTR XrResult XRAPI_CALL fixed_profile(XrSession session, const XrFoveationProfileCreateInfoFB* info,
+                                            XrFoveationProfileFB* out) {
+  const auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto create = resolve<PFN_xrCreateFoveationProfileFB>(instance->next, instance->handle,
+                                                              "xrCreateFoveationProfileFB");
+  if (!create) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  const auto* level = info ? static_cast<const XrBaseInStructure*>(info->next) : nullptr;
+  if (instance->emulates(kEyeFoveation) && level && level->type == XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB &&
+      level->next && level->next->type == XR_TYPE_FOVEATION_EYE_TRACKED_PROFILE_CREATE_INFO_META) {
+    auto fixed = *reinterpret_cast<const XrFoveationLevelProfileCreateInfoFB*>(level);
+    // FB declares its input next as void*, META declares it const void*.
+    fixed.next = const_cast<XrBaseInStructure*>(level->next->next);
+    auto profile = *info;
+    profile.next = &fixed;
+    return create(session, &profile, out);
+  }
+  return create(session, info, out);
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL create_profile(XrSession session, const XrFoveationProfileCreateInfoFB* info,
                                                XrFoveationProfileFB* out) {
   std::lock_guard lock(mutex);
@@ -1300,8 +1359,14 @@ XRAPI_ATTR XrResult XRAPI_CALL current_profile(XrSession session, XrPath user, X
     std::lock_guard lock(instance->profile_mutex);
     if (auto it = instance->translated_profiles.find(out->interactionProfile);
         it != instance->translated_profiles.end() && !instance->native_profiles.contains(it->first)) {
-      out->interactionProfile = it->second;
-      VENTURE_QUEST_RECORD_ONCE("shim: reported translated controller profile");
+      auto& mapping = it->second;
+      out->interactionProfile = mapping.guest;
+      // Runtimes can accept suggestions for several controller families.
+      // Record which one became active, once per binding in this instance.
+      if (!mapping.reported) {
+        mapping.reported = true;
+        records::write("shim: active translated controller " + mapping.host);
+      }
     }
   }
   return result;
@@ -1316,7 +1381,8 @@ XRAPI_ATTR XrResult XRAPI_CALL suggest_simple(XrInstance handle, const XrInterac
       instance->next, handle, "xrSuggestInteractionProfileBindings");
   if (!path || !suggest) return XR_ERROR_FUNCTION_UNSUPPORTED;
   XrPath simple = XR_NULL_PATH;
-  const auto result = path(handle, "/interaction_profiles/khr/simple_controller", &simple);
+  constexpr auto simple_name = "/interaction_profiles/khr/simple_controller";
+  const auto result = path(handle, simple_name, &simple);
   if (XR_FAILED(result)) return result;
   if (info->interactionProfile == simple) {
     const auto direct = suggest(handle, info);
@@ -1345,15 +1411,17 @@ XRAPI_ATTR XrResult XRAPI_CALL suggest_simple(XrInstance handle, const XrInterac
   auto preferred = [&](XrPath target) {
     const auto it = instance->translated_profiles.find(target);
     return it != instance->translated_profiles.end() && !instance->preferred_profile.empty() &&
-           describe(it->second) == instance->preferred_profile && source != instance->preferred_profile;
+           describe(it->second.guest) == instance->preferred_profile && source != instance->preferred_profile;
   };
 #if !defined(VENTURE_TEST_XR_FALLBACKS) || defined(VENTURE_TEST_FIXED_POSE)
-  auto translate = [&](const controls::Profile& profile, bool same) -> XrResult {
-    if (!info->suggestedBindings || !info->countSuggestedBindings) return XR_ERROR_PATH_UNSUPPORTED;
-    const auto it = instance->mappings.find(profile.path);
-    const auto choice = controls::resolve(profile, it == instance->mappings.end() ? nullptr : &it->second);
+  auto translate = [&](std::string_view target_name, bool same) -> XrResult {
+    const auto* profile = controls::find_profile(target_name);
+    if (!profile || !info->suggestedBindings || !info->countSuggestedBindings) return XR_ERROR_PATH_UNSUPPORTED;
+    const auto it = instance->mappings.find(profile->path);
+    const auto choice = controls::resolve(*profile, it == instance->mappings.end() ? nullptr : &it->second);
     XrPath target{};
-    if (XR_FAILED(path(handle, std::string(profile.path).c_str(), &target))) return XR_ERROR_PATH_UNSUPPORTED;
+    const std::string host(target_name);
+    if (XR_FAILED(path(handle, host.c_str(), &target))) return XR_ERROR_PATH_UNSUPPORTED;
     if (!same) {
       std::lock_guard lock(instance->profile_mutex);
       if (instance->native_profiles.contains(target) || preferred(target)) return XR_SUCCESS;
@@ -1362,9 +1430,9 @@ XRAPI_ATTR XrResult XRAPI_CALL suggest_simple(XrInstance handle, const XrInterac
     for (uint32_t i = 0; i < info->countSuggestedBindings; ++i) {
       const auto& original = info->suggestedBindings[i];
       auto component = describe(original.binding);
-      auto mapped = controls::host_bindings(component, profile, choice, false);
+      auto mapped = controls::host_bindings(component, *profile, choice, false);
       if (same && mapped.empty() &&
-          controls::host_bindings(component, profile, controls::resolve(profile, nullptr), false).empty())
+          controls::host_bindings(component, *profile, controls::resolve(*profile, nullptr), false).empty())
         bindings.push_back(original);
       for (const auto& name : mapped) {
         XrPath id{};
@@ -1378,27 +1446,25 @@ XRAPI_ATTR XrResult XRAPI_CALL suggest_simple(XrInstance handle, const XrInterac
     if (XR_SUCCEEDED(accepted)) {
       std::lock_guard lock(instance->profile_mutex);
       if (same) instance->native_profiles.insert(target);
-      else instance->translated_profiles[target] = info->interactionProfile;
+      else instance->translated_profiles[target] = {info->interactionProfile, host};
     }
     if (XR_SUCCEEDED(accepted))
-      records::write("shim: mapped " + std::to_string(bindings.size()) + " bindings to " + std::string(profile.path));
+      records::write("shim: mapped " + std::to_string(bindings.size()) + " bindings to " + host);
     return accepted;
   };
   const bool emulated_variant =
       (source == controls::kTouchPlusProfilePath && instance->emulates("XR_META_touch_controller_plus")) ||
       (source == controls::kTouchProProfilePath && instance->emulates("XR_FB_touch_controller_pro"));
   if (controls::is_touch(source) && !info->next) {
-    for (const auto* profile : instance->host_profiles)
-      if (XR_SUCCEEDED(translate(*profile, false))) translated = true;
+    for (const auto profile : instance->host_profiles)
+      if (XR_SUCCEEDED(translate(profile, false))) translated = true;
     // A runtime can still accept the base Touch layout when it doesn't
     // support the guest variant. Unmapped variant-only sensors stay unbound.
-    if (emulated_variant)
-      if (const auto* basic = controls::find_profile(controls::kTouchProfilePath); basic && XR_SUCCEEDED(translate(*basic, false)))
-        translated = true;
+    if (emulated_variant && XR_SUCCEEDED(translate(controls::kTouchProfilePath, false))) translated = true;
   }
-  if (!emulated_variant && !info->next && instance->mappings.contains(source))
-    if (const auto* profile = controls::find_profile(source); profile && XR_SUCCEEDED(translate(*profile, true)))
-      return XR_SUCCESS;
+  if (!emulated_variant && !info->next && instance->mappings.contains(controls::layout_path(source)) &&
+      XR_SUCCEEDED(translate(source, true)))
+    return XR_SUCCESS;
   const auto direct = emulated_variant && !info->next ? XR_ERROR_PATH_UNSUPPORTED : suggest(handle, info);
   if (XR_SUCCEEDED(direct)) {
     std::lock_guard lock(instance->profile_mutex);
@@ -1443,7 +1509,7 @@ XRAPI_ATTR XrResult XRAPI_CALL suggest_simple(XrInstance handle, const XrInterac
     instance->simple_bindings = true;
     {
       std::lock_guard lock(instance->profile_mutex);
-      instance->translated_profiles[simple] = info->interactionProfile;
+      instance->translated_profiles[simple] = {info->interactionProfile, simple_name};
     }
     records::write("shim: mapped " + std::to_string(mapped.size()) + " bindings to the simple controller");
   }
@@ -1460,7 +1526,27 @@ XRAPI_ATTR XrResult XRAPI_CALL system_properties(XrInstance handle, XrSystemId s
   if (!instance) return XR_ERROR_HANDLE_INVALID;
   const auto get = resolve<PFN_xrGetSystemProperties>(instance->next, handle, "xrGetSystemProperties");
   if (!get) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  // The problematic output can appear anywhere in the application's
+  // chain. Unlink only that structure during the call and restore it
+  // even when the runtime fails. Other outputs still belong to the host.
+  XrBaseOutStructure* previous = nullptr;
+  XrBaseOutStructure* eye = nullptr;
+  if (instance->skip_eye_properties) {
+    for (auto* p = reinterpret_cast<XrBaseOutStructure*>(out); p && p->next; p = p->next) {
+      if (p->next->type != XR_TYPE_SYSTEM_FOVEATION_EYE_TRACKED_PROPERTIES_META) continue;
+      if (eye) return XR_ERROR_VALIDATION_FAILURE;
+      previous = p;
+      eye = p->next;
+    }
+    if (eye) previous->next = eye->next;
+  }
   const auto result = get(handle, system, out);
+  if (eye) {
+    previous->next = eye;
+    if (XR_SUCCEEDED(result))
+      reinterpret_cast<XrSystemFoveationEyeTrackedPropertiesMETA*>(eye)->supportsFoveationEyeTracked = XR_FALSE;
+    VENTURE_QUEST_RECORD_ONCE(std::string("shim: skipped inactive eye foveation query on PICO"));
+  }
   if (XR_SUCCEEDED(result) && out) {
     // Older engines identify the selected headset by system name, even
     // without XR_META_headset_id. Leave real display limits and tracking intact.
@@ -1549,6 +1635,8 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
     if (instance.hand_tracking.mesh && name == "xrGetHandMeshFB") return fn(&hands::mesh);
   }
   if (name == "xrGetSystemProperties") return fn(&system_properties);
+  if (name == "xrGetFoveationEyeTrackedStateMETA" && instance.emulates(kEyeFoveation))
+    return fn(&eye_foveation_state);
   if (name == "xrGetDeviceSampleRateFB" && instance.haptics.pcm) return fn(&sample_rate);
   if (name == "xrApplyHapticFeedback" && instance.haptics.vibrate) return fn(&apply_haptics);
   if (name == "xrStopHapticFeedback" && instance.haptics.cancel) return fn(&stop_haptics);
@@ -1577,6 +1665,8 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
     if (name == "xrCreateFoveationProfileFB") return fn(&create_profile);
     if (name == "xrDestroyFoveationProfileFB") return fn(&destroy_profile);
   }
+  if (name == "xrCreateFoveationProfileFB" && instance.emulates(kEyeFoveation) && instance.runtime_foveation)
+    return fn(&fixed_profile);
   if (name == "xrDestroySession") return fn(&destroy_session);
   const bool emulated_refresh = instance.emulates("XR_FB_display_refresh_rate");
   // Every session's frame timing (frame_timing.h), and the display rate an
@@ -1736,20 +1826,25 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
 #endif
   std::vector<const char*> names;
   const auto has = [&](const char* ext) { return available.contains(ext); };
+  const bool pico_graphics = has("XR_BD_controller_interaction");
+  const auto listed = [&](std::string_view extension) {
+    return std::ranges::any_of(names, [&](const char* name) { return name == extension; });
+  };
+  bool repeated = false;
   const bool hand_joints = requested_extension(pico_hands::provider) && pico_hands::supported(has);
   for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
     const std::string_view name = info->enabledExtensionNames[i];
-    if ((name == pico_surface::extension && requested_extension(pico_surface::provider) &&
-         pico_surface::supported(has)) ||
+    if ((name == pico_surface::extension && pico_surface::supported(has)) ||
         (hand_joints && !available.contains(name) &&
          std::ranges::any_of(pico_hands::extensions, [&](auto e) { return name == e.name; }))) {
       state->emulated.emplace(name);
       continue;
     }
 #ifdef VENTURE_TEST_XR_FALLBACKS
+    const bool pico_controller = name == "XR_BD_controller_interaction" || name == "XR_BD_ultra_controller_interaction";
     if (!name.starts_with("XR_KHR_") && name != "XR_EXT_local_floor" &&
         !(name == "XR_EXT_hand_tracking" && available.contains(name) && std::getenv("VENTURE_MOCK_TRACKED_HANDS")) &&
-        !(name == "XR_BD_controller_interaction" && available.contains(name)) && !emulated_extension(name)) {
+        !(pico_controller && available.contains(name)) && !emulated_extension(name)) {
       records::write("Test build: refused vendor extension " + std::string(name));
       return XR_ERROR_EXTENSION_NOT_PRESENT;
     }
@@ -1762,24 +1857,45 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     }
 #endif
     if (!available.contains(name) && emulated_extension(name)) state->emulated.emplace(name);
+    else if (pico_graphics && listed(name)) repeated = true;
     else names.push_back(info->enabledExtensionNames[i]);
   }
-  state->runtime_space_warp = std::ranges::any_of(names, [](const char* name) {
-    return std::string_view(name) == "XR_FB_space_warp";
-  });
-  state->runtime_foveation = std::ranges::any_of(names, [](const char* name) {
-    return std::string_view(name) == "XR_FB_foveation";
-  });
-  state->runtime_refresh = available.contains("XR_FB_display_refresh_rate") &&
-      std::ranges::any_of(names, [](const char* name) { return std::string_view(name) == "XR_FB_display_refresh_rate"; });
-  bool use_hand_actions = false;
-#if !defined(VENTURE_TEST_XR_FALLBACKS) || defined(VENTURE_TEST_FIXED_POSE)
+  if (repeated) records::write("shim: removed duplicate PICO instance extensions");
+  state->runtime_space_warp = listed("XR_FB_space_warp");
+  state->runtime_refresh = has("XR_FB_display_refresh_rate") && listed("XR_FB_display_refresh_rate");
   auto enable = [&](const char* extension) {
     if (!available.contains(extension)) return false;
-    if (std::ranges::none_of(names, [&](const char* name) { return std::string_view(name) == extension; }))
-      names.push_back(extension);
+    if (!listed(extension)) names.push_back(extension);
     return true;
   };
+  // Engine plug-ins can omit required graphics extensions. Follow xr.xml
+  // only for the graphics features being used and advertised by PICO.
+  if (pico_graphics) {
+    const auto original_count = names.size();
+    if (listed("XR_META_foveation_eye_tracked")) enable("XR_FB_foveation_configuration");
+    if (listed("XR_FB_foveation_configuration") || listed("XR_FB_foveation_vulkan"))
+      enable("XR_FB_foveation");
+    if (listed("XR_FB_foveation") || listed("XR_FB_swapchain_update_state_vulkan") ||
+        listed("XR_FB_swapchain_update_state_opengl_es") || listed("XR_FB_swapchain_update_state_android_surface"))
+      enable("XR_FB_swapchain_update_state");
+    // The Vulkan sampler extension explicitly requires the first Vulkan
+    // extension even for an engine using enable2 for its own device.
+    if (listed("XR_FB_swapchain_update_state_vulkan")) enable("XR_KHR_vulkan_enable");
+    if (listed("XR_FB_swapchain_update_state_opengl_es")) enable("XR_KHR_opengl_es_enable");
+    if (listed("XR_FB_swapchain_update_state_android_surface") || listed(pico_surface::extension) ||
+        state->emulates(pico_surface::extension))
+      enable(pico_surface::provider);
+    if (names.size() != original_count) records::write("shim: enabled PICO swapchain dependencies");
+    // Keep the native FB foveation and Vulkan dependencies above. The
+    // game sees the optional eye-tracked mode as unsupported on this system.
+    if (listed(kEyeFoveation) && has(kEyeFoveation) && pico_4_ultra()) {
+      std::erase_if(names, [](std::string_view name) { return name == kEyeFoveation; });
+      state->emulated.emplace(kEyeFoveation);
+      records::write("shim: disabled eye-tracked foveation on PICO 4 Ultra");
+    }
+  }
+  bool use_hand_actions = false;
+#if !defined(VENTURE_TEST_XR_FALLBACKS) || defined(VENTURE_TEST_FIXED_POSE)
 #ifndef VENTURE_TEST_XR_FALLBACKS
   // Suggesting a profile replaces any prior bindings for it. Leave games
   // that already use EXT hand interaction fully in charge of that profile.
@@ -1789,13 +1905,13 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     for (const auto* extension : pico_scene::required) enable(extension);
   if (state->emulates(pico_scene::mesh)) enable(pico_scene::mesh_provider);
 #endif
-  for (const auto& profile : controls::kProfiles) {
-    if (controls::is_touch(profile.path)) continue;
-    if (profile.extension.empty() || enable(profile.extension.data()))
-      state->host_profiles.push_back(&profile);
-  }
+  controls::for_each_binding_profile([&](std::string_view path, std::string_view extension) {
+    if (!controls::is_touch(path) && (extension.empty() || enable(extension.data())))
+      state->host_profiles.push_back(path);
+  });
   if (state->display.rate > 0) state->runtime_refresh = enable("XR_FB_display_refresh_rate");
 #endif
+  state->runtime_foveation = listed("XR_FB_foveation");
 
   XrApiLayerCreateInfo next_info = *layer_info;
   next_info.nextInfo = link->next;
@@ -1828,11 +1944,8 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     // Its XR_EXT_local_floor serves LOCAL_FLOOR where it has one.
     state->lowered = true;
     forwarded.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-    const bool floor_listed = std::ranges::any_of(names, [](const char* name) {
-      return std::string_view(name) == XR_EXT_LOCAL_FLOOR_EXTENSION_NAME;
-    });
     if (available.contains(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME)) {
-      if (!floor_listed) names.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
+      if (!listed(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME)) names.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
       state->runtime_local_floor = true;
     }
     forwarded.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
@@ -1855,6 +1968,10 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   const bool have_properties = get_properties && XR_SUCCEEDED(get_properties(*handle, &properties));
   const std::string_view runtime_name = have_properties ? properties.runtimeName : "";
   state->pico_runtime = runtime_name.starts_with("Pico ") || runtime_name.starts_with("PICO ");
+  // Some engines chain the property even when they didn't enable the
+  // extension. PICO can crash on that query (godotengine/godot#125556).
+  // Check what we actually passed down, independently of headset model.
+  state->skip_eye_properties = state->emulates(kEyeFoveation) || (state->pico_runtime && !listed(kEyeFoveation));
   if (state->pico_runtime && requested_extension("XR_FB_passthrough")) {
     state->create_passthrough_layer = resolve<PFN_xrCreatePassthroughLayerFB>(next, *handle, "xrCreatePassthroughLayerFB");
     state->destroy_passthrough_layer = resolve<PFN_xrDestroyPassthroughLayerFB>(next, *handle, "xrDestroyPassthroughLayerFB");
@@ -1878,12 +1995,12 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   // Eye crops need the actual allocation size even when the game enables
   // no resolution or foveation extensions.
   state->destroy_chain = resolve<PFN_xrDestroySwapchain>(next, *handle, "xrDestroySwapchain");
-  if (requested_extension(pico_surface::provider))
+  if (listed(pico_surface::provider))
     state->create_surface = resolve<CreateSurface>(next, *handle, "xrCreateSwapchainAndroidSurfaceKHR");
   const bool pico_vulkan = state->pico_runtime && available.contains("XR_FB_swapchain_update_state_vulkan") &&
       (requested_extension("XR_KHR_vulkan_enable") || requested_extension("XR_KHR_vulkan_enable2"));
   if ((pico_vulkan || state->emulates("XR_FB_foveation")) && !state->emulates("XR_FB_swapchain_update_state") &&
-      requested_extension("XR_FB_swapchain_update_state")) {
+      listed("XR_FB_swapchain_update_state")) {
     state->update_chain = resolve<PFN_xrUpdateSwapchainFB>(next, *handle, "xrUpdateSwapchainFB");
     state->read_chain = resolve<PFN_xrGetSwapchainStateFB>(next, *handle, "xrGetSwapchainStateFB");
     state->pico_sampler = pico_vulkan && state->update_chain && state->read_chain;

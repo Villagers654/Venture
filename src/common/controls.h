@@ -59,6 +59,7 @@ inline constexpr std::array<Emulated, 3> kControllers{{{"touch", "Meta Quest Tou
                                                        {"touch_pro", "Meta Quest Touch Pro"},
                                                        {"touch_plus", "Meta Quest Touch Plus"}}};
 inline constexpr std::string_view kSenseProfilePath = "/interaction_profiles/mndx/pssense_controller_mndx";
+inline constexpr std::string_view kPico4ProfilePath = "/interaction_profiles/bytedance/pico4_controller";
 inline constexpr std::string_view kTouchProfilePath = "/interaction_profiles/oculus/touch_controller";
 inline constexpr std::string_view kTouchPlusProfilePath = "/interaction_profiles/meta/touch_controller_plus";
 inline constexpr std::string_view kTouchProProfilePath = "/interaction_profiles/facebook/touch_controller_pro";
@@ -435,7 +436,7 @@ inline constexpr Profile kProfiles[]{
        {"/input/trackpad/dpad_down", "/input/trackpad/dpad_up", "", "/input/thumbstick", "/input/thumbstick/click",
         "/input/trigger/value", "/input/squeeze/click", ""}}},
      "/input/menu/click", "Left menu button", "trackpad"},
-    {"/interaction_profiles/bytedance/pico4_controller", "Pico 4", "pico 4 ultra", "pico4", "pico_4_controller pico_4_ultra_controller", kPico4Inputs,
+    {kPico4ProfilePath, "Pico 4", "pico 4 ultra", "pico4", "pico_4_controller pico_4_ultra_controller", kPico4Inputs,
      {{detail::face_left, detail::face_right}}, "/input/menu/click", "Left menu button",
      "x y a b trigger thumbstick", "XR_BD_controller_interaction"},
     {"/interaction_profiles/bytedance/pico_neo3_controller", "Pico Neo 3", "pico neo 3 link pro eye", "neo3", "", kPicoNeo3Inputs,
@@ -473,6 +474,27 @@ inline constexpr Profile kProfiles[]{
         "/input/trigger/value", "/input/squeeze/value", ""}}},
      "", "Both stick clicks", "", "XR_KHR_generic_controller"},
 };
+
+// The PICO 4 Ultra (4S in PICO's SDK) and PICO Ultra expose different XR
+// paths. Both use the PICO 4 layout and the player's existing controls.
+// Keep the runtime path for suggestions and active-profile reporting.
+struct ProfileAlias {
+  std::string_view path, layout, extension;
+};
+inline constexpr ProfileAlias kProfileAliases[]{
+    {"/interaction_profiles/bytedance/pico4s_controller", kPico4ProfilePath, "XR_BD_controller_interaction"},
+    {"/interaction_profiles/bytedance/pico_ultra_controller_bd", kPico4ProfilePath, "XR_BD_ultra_controller_interaction"},
+};
+inline constexpr std::string_view layout_path(std::string_view path) {
+  for (const auto& alias : kProfileAliases)
+    if (path == alias.path) return alias.layout;
+  return path;
+}
+template <typename Visit>
+void for_each_binding_profile(Visit visit) {
+  for (const auto& profile : kProfiles) visit(profile.path, profile.extension);
+  for (const auto& alias : kProfileAliases) visit(alias.path, alias.extension);
+}
 
 // ---- The player's choices -------------------------------------------------
 // One controller's choices. An unset row keeps the default; an empty list leaves

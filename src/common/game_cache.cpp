@@ -115,9 +115,9 @@ fs::path account_directory(const fs::path &cache, std::string_view account) {
   return cache / "users" / paths::from_utf8(account);
 }
 
-fs::path headset_directory(const library::Install &install) {
-  const auto dir = directory(install.directory, {}, install.plan.package, install.plan.folder()) / "headset";
-  check_path(install.directory, dir / "staging");
+fs::path headset_directory(const library::Install &install, const fs::path &private_cache) {
+  const auto dir = directory(install.directory, private_cache, install.plan.package, install.plan.folder()) / "headset";
+  check_path(private_cache.empty() ? install.directory : private_cache, dir / "staging");
   fs::create_directories(dir);
   return dir;
 }

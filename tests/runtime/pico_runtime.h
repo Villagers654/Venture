@@ -24,6 +24,9 @@ struct Host {
   XrResult update_result = XR_SUCCESS;
   bool mutable_fov = false;
   bool surface = false, native_hints = false;
+  bool partial_graphics = false;
+  bool ultra = false, request_eye_foveation = true, saw_eye_foveation = false;
+  XrResult system_result = XR_SUCCESS;
   unsigned surface_calls{};
   const void* surface_next{};
   XrResult surface_result = XR_SUCCESS;

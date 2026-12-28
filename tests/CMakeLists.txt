@@ -19,6 +19,7 @@ add_executable(venture_tests
   digest_test.cpp
   search_test.cpp
   auth_test.cpp
+  android_sign_in_test.cpp
   sign_in_link_test.cpp
   debug_report_test.cpp
   download_retry_test.cpp
@@ -83,6 +84,7 @@ if(NOT VENTURE_BUILD_RUNTIME)
   # Without the game runtime (the arm64 Linux CI job, the Steam Frame stand-in):
   # the tests of code that already runs on any host. venture_tests needs the runtime.
   add_executable(venture_shared_tests test_main.cpp shortcut_update_test.cpp digest_test.cpp game_cache_test.cpp native_host_test.cpp
+    android_sign_in_test.cpp
     runtime/engine_choice_test.cpp runtime/guest_entry_test.cpp runtime/native_entry_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/sha256_portable.cpp
     ${PROJECT_SOURCE_DIR}/src/runtime/cpu/engine_choice.cpp
@@ -1808,16 +1810,29 @@ if(TARGET venture_quest_layer AND TARGET venture_mock_openxr_runtime)
     VENTURE_QUEST_LAYER_MANIFEST="${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit/venture_quest_layer.json"
     VENTURE_QUEST_LAYER_IMPLICIT_MANIFEST="${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/venture_quest_layer.json")
   add_dependencies(venture_quest_layer_tests venture_quest_layer venture_mock_openxr_runtime)
-  set(venture_quest_layer_profiles quest pico android-xr frame openxr-1.0)
-  foreach(headset IN LISTS venture_quest_layer_profiles)
-    add_test(NAME quest_layer_${headset} COMMAND venture_quest_layer_tests)
-    set_tests_properties(quest_layer_${headset} PROPERTIES TIMEOUT 120 ENVIRONMENT
-      "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;XR_API_LAYER_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit;VENTURE_MOCK_HEADSET=${headset};VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-${headset}-data;VENTURE_QUEST_LAYER_LOG=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-${headset}-data/questlayer.log")
+  function(venture_quest_layer_test name headset)
+    add_test(NAME quest_layer_${name} COMMAND venture_quest_layer_tests)
+    set_tests_properties(quest_layer_${name} PROPERTIES TIMEOUT 120)
+    set_property(TEST quest_layer_${name} PROPERTY ENVIRONMENT
+      "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json"
+      "XR_API_LAYER_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit"
+      "VENTURE_MOCK_HEADSET=${headset}"
+      "VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-${name}-data"
+      "VENTURE_QUEST_LAYER_LOG=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-${name}-data/questlayer.log"
+      ${ARGN})
+  endfunction()
+  foreach(headset quest android-xr frame openxr-1.0)
+    venture_quest_layer_test(${headset} ${headset})
   endforeach()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/quest-layer-pico-input.json"
-    [=[{"profile":"/interaction_profiles/bytedance/pico4_controller","events":[]}]=])
-  set_property(TEST quest_layer_pico APPEND PROPERTY ENVIRONMENT
-    "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-pico-input.json")
+  # Also exercise a product-only device identifier and the original
+  # controller profile independently of the A92U0 with its 4S profile.
+  venture_quest_layer_test(pico pico "VENTURE_MOCK_ANDROID_MODEL=A92U0"
+    "VENTURE_MOCK_PICO_PROFILE=/interaction_profiles/bytedance/pico4s_controller")
+  venture_quest_layer_test(pico4 pico "VENTURE_MOCK_ANDROID_PRODUCT=sparrow"
+    "VENTURE_MOCK_PICO_PROFILE=/interaction_profiles/bytedance/pico4_controller")
+  # PICO Ultra has its own interaction extension, distinct from 4 Ultra.
+  venture_quest_layer_test(pico_ultra pico
+    "VENTURE_MOCK_PICO_PROFILE=/interaction_profiles/bytedance/pico_ultra_controller_bd")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/quest-layer-generic-input.json"
     [=[{"profile":"/interaction_profiles/khr/generic_controller","events":[]}]=])
   set_property(TEST quest_layer_android-xr APPEND PROPERTY ENVIRONMENT
@@ -1827,7 +1842,7 @@ if(TARGET venture_quest_layer AND TARGET venture_mock_openxr_runtime)
   set_property(TEST quest_layer_openxr-1.0 APPEND PROPERTY ENVIRONMENT
     "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-simple-input.json")
   # A 1.0 runtime without XR_EXT_local_floor: LOCAL_FLOOR comes from STAGE.
-  add_test(NAME quest_layer_openxr-1.0_no_local_floor COMMAND venture_quest_layer_tests)
-  set_tests_properties(quest_layer_openxr-1.0_no_local_floor PROPERTIES TIMEOUT 120 ENVIRONMENT
-    "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-simple-input.json;XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;XR_API_LAYER_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/quest-layer-explicit;VENTURE_MOCK_HEADSET=openxr-1.0;VENTURE_MOCK_NO_EXTENSIONS=XR_EXT_local_floor;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-no-floor-data;VENTURE_QUEST_LAYER_LOG=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-no-floor-data/questlayer.log")
+  venture_quest_layer_test(openxr-1.0_no_local_floor openxr-1.0
+    "VENTURE_MOCK_INPUT=${CMAKE_CURRENT_BINARY_DIR}/quest-layer-simple-input.json"
+    "VENTURE_MOCK_NO_EXTENSIONS=XR_EXT_local_floor")
 endif()

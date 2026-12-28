@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
+import java.net.URISyntaxException;
 
 /**
  * Return Meta's sign-in link to the pending native challenge. PICO uses a
@@ -23,6 +24,10 @@ final class SignIn {
             activity.startActivity(new Intent(activity, PicoSignInActivity.class).setData(view.getData()));
             return true;
         }
+        return openBrowser(activity, view);
+    }
+
+    static boolean openBrowser(Activity activity, Intent view) {
         // AndroidX AuthTabIntent's wire contract. Older browsers fall back
         // to a Custom Tab or ordinary VIEW and the manifest's callback.
         Bundle options = new Bundle();
@@ -39,9 +44,7 @@ final class SignIn {
         if (request != AUTH) return false;
         // Auth Tabs return the URI as result data, without ACTION_VIEW.
         if (result == Activity.RESULT_OK && data != null && data.getData() != null) {
-            String url = data.getDataString();
-            if (url != null && Native.isCallback(url)) {
-                Native.signInLink(url);
+            if (deliver(data.getDataString())) {
                 Log.i("Venture", "Browser returned a sign-in result to Venture");
                 return true;
             }
@@ -53,7 +56,20 @@ final class SignIn {
     /** An oculus:// address the browser handed to Venture. */
     static void deliverIntent(Intent intent) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) return;
-        String url = intent.getDataString();
-        if (url != null && Native.isCallback(url)) Native.signInLink(url);
+        deliver(intent.getDataString());
+    }
+
+    /** Some Android pages wrap a custom scheme in an intent URL. Only read
+     * its data, never launch the intent or follow a supplied fallback URL. */
+    static boolean deliver(String url) {
+        if (url == null) return false;
+        if (url.startsWith("intent://")) {
+            try {
+                url = Intent.parseUri(url, Intent.URI_INTENT_SCHEME).getDataString();
+            } catch (URISyntaxException | RuntimeException invalid) {
+                return false;
+            }
+        }
+        return SignInOrigin.callback(url) && Native.signInLink(url);
     }
 }
