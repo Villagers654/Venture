@@ -1302,6 +1302,13 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
   CHECK(describe_activity(obb) == "Game records since last setup: none\n");
   std::ofstream(folder / "platform.log") << "private\n";
   CHECK(describe_activity(obb) == "Game records since last setup: Platform log\n");
+  std::ofstream(folder / "platform.log")
+      << "[ovrplatform] ovr_Entitlement_GetIsViewerEntitled request=1 type=0x186b58b1\n"
+      << "[ovrplatform] ovr_Private request=2 type=0x1234 error=-20000\n"
+      << "[ovrplatform] ovr_User_GetBlockedUsers request=3 type=0x7d201556 error=-20000\n"
+      << "[ovrplatform] ovr_User_GetBlockedUsers request=4 type=0x7d201556 error=-20000\n";
+  CHECK(describe_activity(obb) == "Game records since last setup: Platform log, ovr_User_GetBlockedUsers unsupported\n");
+  std::ofstream(folder / "platform.log") << "[ovrplatform] ovr_User_GetBlockedUsers request=1 type=0x7d201556\n";
   const auto loader = folder / "openxr-loader.log";
   for (const char* marker : {"initialized", "no application", "initialization failed", "link failed"}) {
     std::ofstream(loader) << marker;
@@ -1389,6 +1396,30 @@ TEST_CASE("headset activity includes only current, bounded, non-identifying game
   CHECK(text.find("private") == std::string::npos);
   CHECK(text.find("1234") == std::string::npos);
   CHECK(text.find("passthrough frame accepted") == std::string::npos);
+  // Unreal selects the Vulkan device before enumerating views here. Preserve
+  // the order even when several events land in the same millisecond.
+  std::ofstream(layer) << "[00:00:00.001] xrGetVulkanGraphicsDeviceKHR completed\n"
+                       << "[00:00:00.001] xrGetVulkanDeviceExtensionsKHR completed\n"
+                       << "[00:00:00.001] xrEnumerateViewConfigurationViews completed\n"
+                       << "[00:00:00.002] xrCreateSwapchain returned private\n"
+                       << "[00:00:00.003] xrCreateSwapchain completed\n"
+                       << "[00:00:00.004] xrBeginSession completed\n"
+                       << "[00:00:00.005] xrWaitFrame completed\n"
+                       << "[00:00:00.006] xrBeginFrame entered\n";
+  CHECK(describe_activity(obb).ends_with(
+      "xrGetVulkanGraphicsDeviceKHR completed, xrGetVulkanDeviceExtensionsKHR completed, "
+      "xrEnumerateViewConfigurationViews completed, xrCreateSwapchain failed, xrCreateSwapchain completed, "
+      "xrBeginSession completed, xrWaitFrame completed, xrBeginFrame entered\n"));
+  std::ofstream(layer) << "[00:00:00.000] instance: private probe\n"
+                       << "[00:00:00.001] created on private\n"
+                       << "[00:00:00.002] xrGetSystem completed\n"
+                       << "[00:00:00.003] xrGetVulkanDeviceExtensionsKHR completed\n"
+                       << "[00:00:00.004] instance destroyed\n"
+                       << "[00:00:00.005] instance: private game\n"
+                       << "[00:00:00.006] created on private\n"
+                       << "[00:00:00.007] xrGetSystem entered\n";
+  CHECK(describe_activity(obb).ends_with(
+      "OpenXR layer log, earlier instance closed before session, instance created, xrGetSystem entered\n"));
   fs::remove_all(obb);
 }
 

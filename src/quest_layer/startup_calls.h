@@ -9,7 +9,12 @@ namespace venture::quest_layer {
 inline constexpr std::string_view kStartupCalls[]{
     "xrGetSystem", "xrGetSystemProperties", "xrEnumerateViewConfigurationViews",
     "xrGetOpenGLESGraphicsRequirementsKHR", "xrGetVulkanGraphicsRequirementsKHR",
-    "xrGetVulkanGraphicsRequirements2KHR", "xrCreateVulkanInstanceKHR",
+    "xrGetVulkanGraphicsRequirements2KHR", "xrGetVulkanInstanceExtensionsKHR",
+    "xrGetVulkanDeviceExtensionsKHR", "xrCreateVulkanInstanceKHR",
     "xrGetVulkanGraphicsDeviceKHR", "xrGetVulkanGraphicsDevice2KHR",
-    "xrCreateVulkanDeviceKHR", "xrCreateSession", "xrBeginSession"};
+    "xrCreateVulkanDeviceKHR", "xrCreateSession", "xrBeginSession", "xrCreateReferenceSpace",
+    "xrAttachSessionActionSets", "xrEnumerateSwapchainFormats", "xrCreateSwapchain",
+    "xrEnumerateSwapchainImages", "xrWaitFrame", "xrBeginFrame", "xrLocateViews",
+    "xrSyncActions", "xrAcquireSwapchainImage", "xrWaitSwapchainImage",
+    "xrReleaseSwapchainImage", "xrEndFrame"};
 }  // namespace venture::quest_layer

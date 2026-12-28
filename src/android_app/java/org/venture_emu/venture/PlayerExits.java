@@ -2,8 +2,11 @@
 package org.venture_emu.venture;
 
 import java.util.HashMap;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** Keep an exit label for each title played during this launcher session. */
 final class PlayerExits {
@@ -12,6 +15,7 @@ final class PlayerExits {
 
     // Replacing the task keeps a late answer from describing a later launch.
     synchronized void launched(String player, FutureTask<String> read) {
+        if (pending != null) pending.cancel(false);  // superseded before onResume
         pending = read;
         exits.put(player, read);
     }
@@ -22,25 +26,46 @@ final class PlayerExits {
         pending = null;
     }
 
-    // A report may start only the selected game's worker. Check it afresh
-    // after a launcher restart or if the OS had no result yet on resume.
+    // Only the selected title may start a worker or wait. Reuse an in-flight
+    // lookup: the player serializes calls, and Android can take several
+    // seconds to finish processing a native crash.
     String reason(String player, FutureTask<String> fallback) {
-        FutureTask<String> cached;
-        synchronized (this) { cached = exits.get(player); }
         try {
-            if (cached != null && cached.isDone()) {
-                String label = cached.get();
-                if (label != null) return label;
+            FutureTask<String> read;
+            synchronized (this) {
+                read = exits.get(player);
+                if (read != null && read.isDone()) {
+                    try {
+                        String label = read.get();
+                        if (label != null) return label;
+                    } catch (CancellationException | ExecutionException ignored) {
+                        // A fresh check can still succeed.
+                    }
+                    read = null;
+                }
+                if (fallback == null) return null;
+                if (read == null) {
+                    read = fallback;
+                    exits.put(player, read);
+                    new Thread(read, "VentureGameExit").start();
+                } else if (read == pending) {
+                    onVisible();
+                }
             }
-            if (fallback == null) return null;
-            new Thread(fallback, "VentureGameExit").start();
-            return fallback.get(2, TimeUnit.SECONDS);
+            String label;
+            try {
+                label = read.get(2, TimeUnit.SECONDS);
+            } catch (TimeoutException delayed) {
+                // Keep the task for the next report, even after a cold start.
+                label = "Android history still pending";
+            }
+            synchronized (this) {
+                return read == exits.get(player) ? label : null;
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-        } catch (Exception ignored) {
+        } catch (CancellationException | ExecutionException ignored) {
             // Process history is optional on some headsets.
-        } finally {
-            if (fallback != null) fallback.cancel(true);
         }
         return null;
     }

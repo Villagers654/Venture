@@ -155,7 +155,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --asset quest_layer/venture_quest_layer.json=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/venture_quest_layer.json
     --min-sdk ${VENTURE_ANDROID_API}
     --target-sdk ${VENTURE_ANDROID_TARGET_SDK}
-    --version ${PROJECT_VERSION} --version-name ${PROJECT_VERSION}-pico-play.3
+    --version ${PROJECT_VERSION} --version-name ${PROJECT_VERSION}-pico-play.4
     --work ${CMAKE_CURRENT_BINARY_DIR}/apk-work
     --out ${venture_apk}
   DEPENDS venture venture_quest_layer venture_platform_loader venture_vrapi venture_vrintegration venture_openxr_loader

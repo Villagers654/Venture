@@ -296,7 +296,7 @@ std::string stamp(const meta::Plan& plan, const std::vector<nh::LayerProvider>* 
   const auto* apk = first(plan, "apk");
   auto out = plan.binary_id + " " + std::string(kAdaptation) + " " + (apk ? apk->sha256 : "") +
              (g_runtime_file.empty() ? "" : " smoke");
-  if (plan.package.starts_with(android::kPlayerPrefix)) out += " player-5";
+  if (plan.package.starts_with(android::kPlayerPrefix)) out += " player-6";
   if (layers) {
     out += " layers";
     for (const auto& provider : *layers) out += " " + provider.key();

@@ -281,6 +281,33 @@ TEST_CASE("a game can require buffered haptics at startup on a core vibration co
   CHECK(xrDestroyInstance(instance) == XR_SUCCESS);
 }
 
+TEST_CASE("OpenXR startup records distinguish a Vulkan probe from the game instance") {
+  if (loader_ignores_test_environment()) return;
+  const char* layer = VENTURE_QUEST_LAYER_NAME;
+  const char* extension = XR_KHR_VULKAN_ENABLE_EXTENSION_NAME;
+  XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+  std::strcpy(create.applicationInfo.applicationName, "Two stage startup");
+  create.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+  create.enabledApiLayerCount = create.enabledExtensionCount = 1;
+  create.enabledApiLayerNames = &layer;
+  create.enabledExtensionNames = &extension;
+  for (int stage = 0; stage < 2; ++stage) {
+    XrInstance instance{};
+    REQUIRE(xrCreateInstance(&create, &instance) == XR_SUCCESS);
+    XrSystemGetInfo info{XR_TYPE_SYSTEM_GET_INFO, nullptr, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
+    XrSystemId system{};
+    REQUIRE(xrGetSystem(instance, &info, &system) == XR_SUCCESS);
+    REQUIRE(xrGetSystem(instance, &info, &system) == XR_SUCCESS);
+    CHECK(xrDestroyInstance(instance) == XR_SUCCESS);
+    const auto log = layer_records();
+    const auto start = log.rfind("] instance: Two stage startup ");
+    REQUIRE(start != log.npos);
+    const auto first = log.find("] xrGetSystem completed", start);
+    REQUIRE(first != log.npos);
+    CHECK(log.find("] xrGetSystem completed", first + 1) == log.npos);
+  }
+}
+
 TEST_CASE("a Quest OpenXR 1.1 game runs on this headset's runtime through the layer") {
   if (loader_ignores_test_environment()) return;
   const auto& headset = profile();
@@ -455,6 +482,10 @@ TEST_CASE("a Quest OpenXR 1.1 game runs on this headset's runtime through the la
   REQUIRE(xrBeginFrame(session, nullptr) == XR_SUCCESS);
   XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO, nullptr, frame.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE};
   REQUIRE(xrEndFrame(session, &end) == XR_SUCCESS);
+  CHECK(recorded("xrWaitFrame entered"));
+  CHECK(recorded("xrWaitFrame completed"));
+  CHECK(recorded("xrBeginFrame completed"));
+  CHECK(recorded("xrEndFrame completed"));
   // A rejected repeat is not an extra submission in the 21-frame report.
   CHECK(xrEndFrame(session, &end) == XR_ERROR_CALL_ORDER_INVALID);
   SUBCASE("an app's local anchors can be saved, queried and erased without a room scan") {

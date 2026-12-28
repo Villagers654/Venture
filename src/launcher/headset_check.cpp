@@ -144,17 +144,42 @@ std::string describe_activity(const std::filesystem::path& obb) {
   const auto start = modified(obb / "venture-settings.json");
   if (!start) return {};
   const auto folder = obb / "venture";
+  const auto read_prefix = [](const fs::path& path, std::size_t limit) {
+    std::ifstream file(path, std::ios::binary);
+    std::string prefix(limit, '\0');
+    file.read(prefix.data(), std::streamsize(prefix.size()));
+    prefix.resize(std::size_t(file.gcount()));
+    return prefix;
+  };
   std::vector<std::string> events;
   const auto launch = folder / "launch.log";
   if (modified(launch) >= start) {
-    std::ifstream file(launch, std::ios::binary);
-    std::string prefix(4096, '\0');
-    file.read(prefix.data(), std::streamsize(prefix.size()));
-    prefix.resize(std::size_t(file.gcount()));
+    const auto prefix = read_prefix(launch, 4096);
     for (const char* marker : {"resources mounted", "activity created", "activity resumed", "activity destroyed"})
       if (prefix.contains(marker)) events.emplace_back(marker);
   }
-  if (modified(folder / "platform.log") >= start) events.emplace_back("Platform log");
+  const auto platform = folder / "platform.log";
+  if (modified(platform) >= start) {
+    events.emplace_back("Platform log");
+    // Only the selected title includes a full Platform log. Flag startup
+    // failures for other titles without copying arguments, IDs or free text.
+    const auto prefix = read_prefix(platform, 16384);
+    if (prefix.contains("[ovrplatform] initialization failed error="))
+      events.emplace_back("Platform initialization failed");
+    for (const char* name : {"ovr_Entitlement_GetIsViewerEntitled", "ovr_User_GetLoggedInUser",
+                             "ovr_CloudStorage2_GetUserDirectoryPath", "ovr_User_GetBlockedUsers"}) {
+      const auto tag = std::string("[ovrplatform] ") + name + " request=";
+      auto lines = std::string_view(prefix);
+      for (auto pos = lines.find(tag); pos != lines.npos; pos = lines.find(tag)) {
+        lines.remove_prefix(pos + tag.size());
+        const auto line = lines.substr(0, lines.find('\n'));
+        if (line.contains(" error=")) {
+          events.emplace_back(std::string(name) + (line.ends_with(" error=-20000") ? " unsupported" : " failed"));
+          break;
+        }
+      }
+    }
+  }
   if (modified(folder / "vrapi.log") >= start) events.emplace_back("VrApi log");
   const auto loader = folder / "openxr-loader.log";
   if (modified(loader) >= start) {
@@ -170,12 +195,30 @@ std::string describe_activity(const std::filesystem::path& obb) {
     events.emplace_back("OpenXR layer log");
     // Keep other games' logs private. Only the selected game contributes
     // raw logs to the report. Never include a game's text in these markers.
-    std::ifstream file(xr, std::ios::binary);
-    std::string prefix(32768, '\0');
-    file.read(prefix.data(), std::streamsize(prefix.size()));
-    prefix.resize(std::size_t(file.gcount()));
-    if (prefix.contains("] instance creation failed")) {
-      events.emplace_back("instance creation failed");
+    auto prefix = read_prefix(xr, 32768);
+    // OVRPlugin can query the headset and Vulkan extensions in a temporary
+    // instance. Its successful calls say nothing about the second startup.
+    const auto latest = prefix.rfind("] instance: ");
+    if (latest != prefix.npos && prefix.find("] instance destroyed") < latest &&
+        prefix.find("] session created") > latest) {
+      events.emplace_back("earlier instance closed before session");
+      prefix.erase(0, latest);
+    }
+    // Different engines enumerate views and select their Vulkan device in
+    // different orders. Keep the first occurrence of each fixed label in log
+    // order, including a failure followed by a successful retry.
+    struct Step {
+      std::size_t position;
+      std::string label;
+    };
+    std::vector<Step> steps;
+    const auto note = [&](std::string_view marker, std::string_view label) {
+      const auto pos = prefix.find(marker);
+      if (pos == std::string::npos) return false;
+      steps.push_back({pos, std::string(label)});
+      return true;
+    };
+    if (note("] instance creation failed", "instance creation failed")) {
       // Games can probe several configurations. Keep the actual OpenXR
       // results without copying extension lists or free text from the log.
       for (const auto* code : {"XR_ERROR_VALIDATION_FAILURE", "XR_ERROR_RUNTIME_FAILURE",
@@ -185,13 +228,10 @@ std::string describe_activity(const std::filesystem::path& obb) {
                                "XR_ERROR_API_LAYER_NOT_PRESENT", "XR_ERROR_PERMISSION_INSUFFICIENT",
                                "XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED", "XR_ERROR_RUNTIME_UNAVAILABLE",
                                "XR_ERROR_NAME_INVALID"})
-        if (prefix.contains(std::string("] instance creation failed: ") + code + ";"))
-          events.emplace_back(code);
-      if (prefix.contains("] instance creation failed: the runtime lacks a core function"))
-        events.emplace_back("missing core function");
+        note(std::string("] instance creation failed: ") + code + ";", code);
+      note("] instance creation failed: the runtime lacks a core function", "missing core function");
     }
-    if (prefix.contains("] created on ") || prefix.contains("] created;"))
-      events.emplace_back("instance created");
+    if (!note("] created on ", "instance created")) note("] created;", "instance created");
     for (const char* marker : {"session created",
                                "projection frame accepted", "passthrough frame accepted",
                                "shim: clipped a projection rectangle", "shim: clipped an overlay rectangle",
@@ -204,24 +244,20 @@ std::string describe_activity(const std::filesystem::path& obb) {
                                "shim: skipped PICO 4 Ultra eye foveation query",
                                "scene: room layout available", "scene: no usable entities", "scene: no complete room layout",
                                "scene: spatial data permission denied", "scene: query failed"})
-      if (prefix.find(std::string("] ") + marker) != std::string::npos) events.emplace_back(marker);
+      note(std::string("] ") + marker, marker);
     for (auto call : quest_layer::kStartupCalls) {
       const auto tag = std::string("] ") + std::string(call);
-      const bool failed = prefix.contains(tag + " returned ");
-      if (failed) events.emplace_back(std::string(call) + " failed");
-      if (prefix.contains(tag + " completed"))
-        events.emplace_back(std::string(call) + " completed");
-      else if (!failed && prefix.contains(tag + " entered"))
-        events.emplace_back(std::string(call) + " entered");
+      const bool failed = note(tag + " returned ", std::string(call) + " failed");
+      if (!note(tag + " completed", std::string(call) + " completed") && !failed)
+        note(tag + " entered", std::string(call) + " entered");
     }
-    for (const char* call : {"xrCreateSwapchain", "xrCreateSwapchainAndroidSurfaceKHR",
+    for (const char* call : {"xrCreateSwapchainAndroidSurfaceKHR",
                              "xrCreateHandTrackerEXT", "xrLocateHandJointsEXT", "xrGetHandMeshFB", "xrCreatePassthroughFB",
-                             "xrCreatePassthroughLayerFB", "xrPassthroughLayerSetStyleFB", "xrUpdateSwapchainFB",
-                             "xrEndFrame"})
-      if (prefix.find(std::string("] ") + call + " returned ") != std::string::npos)
-        events.emplace_back(std::string(call) + " failed");
-    if (prefix.find("] xrEndFrame returned XR_ERROR_SWAPCHAIN_RECT_INVALID") != std::string::npos)
-      events.emplace_back("XR_ERROR_SWAPCHAIN_RECT_INVALID");
+                             "xrCreatePassthroughLayerFB", "xrPassthroughLayerSetStyleFB", "xrUpdateSwapchainFB"})
+      note(std::string("] ") + call + " returned ", std::string(call) + " failed");
+    note("] xrEndFrame returned XR_ERROR_SWAPCHAIN_RECT_INVALID", "XR_ERROR_SWAPCHAIN_RECT_INVALID");
+    std::ranges::stable_sort(steps, {}, &Step::position);
+    for (auto& step : steps) events.push_back(std::move(step.label));
   }
   return "Game records since last setup: " + join(events) + "\n";
 }

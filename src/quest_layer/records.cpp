@@ -135,18 +135,31 @@ constexpr bool startup(std::size_t index) {
   return false;
 }
 
+// A game may first create a short-lived instance to probe Vulkan. Reset
+// these markers when the last instance closes, even if the layer stays loaded.
+struct Progress {
+  std::atomic_flag entered, completed;
+};
+Progress progress[kCount];
+
+void mark(std::atomic_flag& seen, std::size_t index, const char* phase) {
+  // Once the frame loop is running, only a relaxed read on the hot path.
+  if (!seen.test(std::memory_order_relaxed) && !seen.test_and_set(std::memory_order_relaxed))
+    write(std::string(names[index]) + phase);
+}
+
 template <typename F, std::size_t I>
 struct Wrap;
 template <typename... A, std::size_t I>
 struct Wrap<XrResult(XRAPI_PTR*)(A...), I> {
   static XRAPI_ATTR XrResult XRAPI_CALL call(A... args) {
     const auto target = reinterpret_cast<XrResult(XRAPI_PTR*)(A...)>(targets[I].load(std::memory_order_acquire));
-    if constexpr (startup(I)) VENTURE_QUEST_RECORD_ONCE(std::string(names[I]) + " entered");
+    if constexpr (startup(I)) mark(progress[I].entered, I, " entered");
     const XrResult result = target(args...);
     if (XR_FAILED(result)) [[unlikely]]
       failed(I, result);
     else if constexpr (startup(I))
-      VENTURE_QUEST_RECORD_ONCE(std::string(names[I]) + " completed");
+      mark(progress[I].completed, I, " completed");
     return result;
   }
 };
@@ -421,7 +434,13 @@ void summary(bool last) {
     errors.clear();
     // The wrappers keep their targets for a game that still calls them; the
     // next instance may replace them.
-    if (last) all_fresh = true;
+    if (last) {
+      all_fresh = true;
+      for (auto& call : progress) {
+        call.entered.clear(std::memory_order_relaxed);
+        call.completed.clear(std::memory_order_relaxed);
+      }
+    }
   }
   if (!line.empty()) write(line);
 }
