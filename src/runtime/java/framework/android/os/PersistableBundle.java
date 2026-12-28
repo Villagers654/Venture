@@ -1,12 +1,19 @@
 package android.os;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+
 /** API 21 persistable values, using the framework's in-process parcel storage. */
 public final class PersistableBundle extends BaseBundle implements Parcelable, Cloneable {
+  public static final PersistableBundle EMPTY = new PersistableBundle(Bundle.EMPTY);
   private final Bundle values;
   public PersistableBundle() { values = new Bundle(); }
   public PersistableBundle(int capacity) { values = new Bundle(capacity); }
   public PersistableBundle(PersistableBundle other) { values = new Bundle(other.values); }
-  private PersistableBundle(Bundle values) { this.values = new Bundle(values); }
+  private PersistableBundle(Bundle owned) { this.values = owned; }
+  public PersistableBundle deepCopy() { return (PersistableBundle) BundleValues.deepCopy(this); }
+  @Override public String toString() { return "Persistable" + values; }
   public Object get(String key) { return values.get(key); }
   void putValue(String key, Object value) { values.putValue(key, value); }
   public boolean containsKey(String key) { return values.containsKey(key); }
@@ -36,6 +43,10 @@ public final class PersistableBundle extends BaseBundle implements Parcelable, C
   public void putPersistableBundle(String key, PersistableBundle value) { values.putParcelable(key, value); }
   public PersistableBundle getPersistableBundle(String key) {
     return get(key) instanceof PersistableBundle value ? value : null;
+  }
+  public void writeToStream(OutputStream out) throws IOException { PersistableBundleXml.write(this, out); }
+  public static PersistableBundle readFromStream(InputStream in) throws IOException {
+    return PersistableBundleXml.read(in);
   }
   public Object clone() { return new PersistableBundle(this); }
   public int describeContents() { return 0; }

@@ -344,6 +344,19 @@ std::uint64_t fwrite_fn(const void* p, std::uint64_t size, std::uint64_t count, 
   }
   return r / size;
 }
+// The caller holds the stream mutex. Composite operations must not look
+// the same FILE up again in the process-wide registry for each byte.
+int get_byte(Stream& s) {
+  unsigned char c;
+  const auto n = read_bytes(s, &c, 1);
+  if (n < 0) result(n);
+  return n == 1 ? c : -1;
+}
+int push_byte(Stream& s, int c) {
+  s.pushed.push_back(static_cast<unsigned char>(c));
+  s.eof = false;
+  return static_cast<unsigned char>(c);
+}
 int fgetc_fn(GuestFile* p) {
   unsigned char c;
   return fread_fn(&c, 1, 1, p) == 1 ? c : -1;
@@ -357,9 +370,7 @@ int ungetc_fn(int c, GuestFile* p) {
   auto s = stream(p);
   if (!s) return -1;
   std::lock_guard lock(s->mutex);
-  s->pushed.push_back(static_cast<unsigned char>(c));
-  s->eof = false;
-  return static_cast<unsigned char>(c);
+  return push_byte(*s, c);
 }
 char* fgets_fn(char* out, int n, GuestFile* p) {
   if (n <= 0) return nullptr;
@@ -369,10 +380,8 @@ char* fgets_fn(char* out, int n, GuestFile* p) {
   int done = 0;
   // Pushback precedes the file's current offset and may itself end the line.
   while (done < n - 1 && !s->pushed.empty()) {
-    unsigned char c;
-    auto r = read_bytes(*s, &c, 1);
-    if (r < 0) result(r);
-    if (r != 1) { if (done) out[done] = 0; return done ? out : nullptr; }
+    int c = get_byte(*s);
+    if (c < 0) { if (done) out[done] = 0; return done ? out : nullptr; }
     out[done++] = static_cast<char>(c);
     if (c == '\n') { out[done] = 0; return out; }
   }
@@ -392,10 +401,8 @@ char* fgets_fn(char* out, int n, GuestFile* p) {
   }
   // fgetc semantics on the stream already held, without a stream lookup per byte.
   while (done < n - 1) {
-    unsigned char c;
-    auto r = read_bytes(*s, &c, 1);
-    if (r < 0) result(r);
-    if (r != 1) break;
+    int c = get_byte(*s);
+    if (c < 0) break;
     out[done++] = static_cast<char>(c);
     if (c == '\n') break;
   }
@@ -435,22 +442,50 @@ std::int64_t getdelim_fn(char** out, std::uint64_t* capacity, int delimiter, Gue
   if (!s) return -1;
   std::lock_guard lock(s->mutex);
   std::uint64_t count = 0;
+  const auto stop = static_cast<unsigned char>(delimiter);
+  bool bulk = s->readable;
   for (;;) {
     if (!*out || *capacity < count + 2) {
       auto next = std::max<std::uint64_t>(128, count * 2 + 2);
       auto b = static_cast<char*>(reallocate(*out, next));
-      if (!b) return failure(err::enomem);
+      if (!b) {
+        if (count) (*out)[count] = 0;
+        return failure(err::enomem);
+      }
       *out = b;
       *capacity = next;
     }
-    auto c = fgetc_fn(p);
+    // Only files that can stop at the delimiter may read ahead. Drain
+    // pushback first, including a delimiter supplied by ungetc.
+    if (bulk && s->pushed.empty()) {
+      const auto room = *capacity - count - 1;
+      const auto n = s->file->read_line(*out + count, room, stop);
+      if (n == -err::enotsup) {
+        bulk = false;
+      } else if (n < 0) {
+        s->error = true;
+        result(n);
+        (*out)[count] = 0;
+        return count ? static_cast<std::int64_t>(count) : -1;
+      } else {
+        count += n;
+        (*out)[count] = 0;
+        if (n && static_cast<unsigned char>((*out)[count - 1]) == stop) return count;
+        if (static_cast<std::uint64_t>(n) == room) continue;
+        s->eof = true;
+        return count ? static_cast<std::int64_t>(count) : -1;
+      }
+    }
+    int c = get_byte(*s);
     if (c < 0) {
       (*out)[count] = 0;
       return count ? static_cast<std::int64_t>(count) : -1;
     }
-    (*out)[count++] = c;
-    (*out)[count] = 0;
-    if (c == static_cast<unsigned char>(delimiter)) return count;
+    (*out)[count++] = static_cast<char>(c);
+    if (c == stop) {
+      (*out)[count] = 0;
+      return count;
+    }
   }
 }
 std::int64_t getline_fn(char** out, std::uint64_t* cap, GuestFile* p) {
@@ -577,14 +612,15 @@ class MemoryFile final : public File {
     flags = mode;
     if (published) {
       data_ = static_cast<char*>(allocate(1));
+      if (!data_) return;
       capacity_ = 1;
       data_[0] = 0;
       owned_ = true;
-      *published = data_;
-      *length = 0;
+      // Publish only after make_stream has also allocated the FILE.
     } else if (!p) {
-      data_ = static_cast<char*>(allocate(size));
-      if (data_) std::memset(data_, 0, size);
+      data_ = static_cast<char*>(allocate(size ? size : 1));
+      if (!data_) return;
+      std::memset(data_, 0, size);
       owned_ = true;
     }
     if (mode & 01000) {
@@ -597,48 +633,85 @@ class MemoryFile final : public File {
       position_ = used_;
     }
   }
+  bool valid() const { return data_ != nullptr; }
   ~MemoryFile() override {
-    sync();
-    if (owned_ && !published_) deallocate(data_);
+    if (owned_) deallocate(data_);
   }
   std::int64_t read(void* p, std::uint64_t n) override {
-    n = std::min(n, used_ - std::min(position_, used_));
-    if (n) std::memcpy(p, data_ + position_, n);
+    if (position_ >= used_ || !n) return 0;
+    n = std::min(n, used_ - position_);
+    if (n == 1) *static_cast<char*>(p) = data_[position_];
+    else std::memmove(p, data_ + position_, n);
     position_ += n;
     return n;
   }
+  std::int64_t read_line(void* p, std::uint64_t n, unsigned char delimiter) override {
+    if (!n || position_ >= used_) return 0;
+    n = std::min(n, used_ - position_);
+    const auto* start = data_ + position_;
+    if (const auto* end = static_cast<const char*>(std::memchr(start, delimiter, n)))
+      n = end - start + 1;
+    return read(p, n);
+  }
   std::int64_t write(const void* p, std::uint64_t n) override {
+    if (!n) return 0;
     if (flags.load() & 02000) position_ = used_;
     if (n > UINT64_MAX - position_ - 1) return -err::eoverflow;
     if (published_ && position_ + n + 1 > capacity_) {
-      auto b = static_cast<char*>(reallocate(data_, position_ + n + 1));
+      // Grow geometrically for repeated small writes. Fall back to the
+      // requested size if the allocator cannot provide any spare capacity.
+      const auto need = position_ + n + 1;
+      auto next = need;
+      if (capacity_ <= UINT64_MAX - capacity_ / 2)
+        next = std::max<std::uint64_t>({need, 128, capacity_ + capacity_ / 2});
+      auto b = static_cast<char*>(reallocate(data_, next));
+      if (!b && next != need) {
+        next = need;
+        b = static_cast<char*>(reallocate(data_, need));
+      }
       if (!b) return -err::enomem;
       data_ = b;
-      capacity_ = position_ + n + 1;
+      capacity_ = next;
     }
-    if (position_ > capacity_) return -err::enospc;
-    n = std::min(n, capacity_ - position_);
+    if (position_ >= capacity_) return -err::enospc;
+    // Bionic fmemopen reserves the final byte for a terminator, unless
+    // the payload already ends in NUL. A write in the middle of r+ data
+    // must leave the rest of the original buffer intact.
+    if (!published_ && n >= capacity_ - position_) {
+      n = capacity_ - position_;
+      if (static_cast<const char*>(p)[n - 1] != 0) --n;
+      if (!n) return -err::enospc;
+    }
     if (position_ > used_) std::memset(data_ + used_, 0, position_ - used_);
-    std::memcpy(data_ + position_, p, n);
+    std::memmove(data_ + position_, p, n);
     position_ += n;
-    used_ = std::max(used_, position_);
-    return n ? n : -err::enospc;
+    if (position_ >= used_) {
+      used_ = position_;
+      if (!published_ && used_ < capacity_ && data_[used_ - 1] != 0) data_[used_] = 0;
+    }
+    if (published_) sync();
+    return n;
   }
   std::int64_t seek(std::int64_t off, int w) override {
-    if (w < 0 || w > 2) return -err::einval;
+    if (w < 0 || w > 2 || (!published_ && w == 2 && off > 0)) return -err::einval;
     std::uint64_t base = w == 0 ? 0 : w == 1 ? position_ : used_;
     if (off < -static_cast<std::int64_t>(base) || off > INT64_MAX - static_cast<std::int64_t>(base))
       return -err::einval;
     auto n = base + off;
     if (!published_ && n > capacity_) return -err::einval;
     position_ = n;
+    if (published_) *length_ = std::min(used_, position_);
     return n;
   }
   int sync() override {
-    if (capacity_) data_[std::min(used_, capacity_ - 1)] = 0;
-    if (published_) {
+    // Only open_memstream publishes a growing, terminated buffer on sync.
+    // fmemopen can refer to read-only data, including a non-NUL last byte.
+    if (published_ && data_) {
+      data_[used_] = 0;
       *published_ = data_;
-      *length_ = used_;
+      // A backward seek shortens the reported size, not the stored data.
+      *length_ = std::min(used_, position_);
+      owned_ = false;
     }
     return 0;
   }
@@ -652,18 +725,30 @@ class MemoryFile final : public File {
 };
 GuestFile* fmemopen_fn(void* p, std::uint64_t n, const char* mode) {
   int flags = mode_flags(mode);
-  if (flags < 0 || !n) {
+  if (flags < 0) {
     failure(err::einval);
     return nullptr;
   }
-  return make_stream(-1, flags, std::make_shared<MemoryFile>(p, n, flags));
+  auto file = std::make_shared<MemoryFile>(p, n, flags);
+  if (!file->valid()) {
+    failure(err::enomem);
+    return nullptr;
+  }
+  return make_stream(-1, flags, std::move(file));
 }
 GuestFile* open_memstream_fn(char** p, std::uint64_t* n) {
   if (!p || !n) {
     failure(err::einval);
     return nullptr;
   }
-  return make_stream(-1, 2, std::make_shared<MemoryFile>(nullptr, 0, 2, p, n));
+  auto file = std::make_shared<MemoryFile>(nullptr, 0, 1, p, n);
+  if (!file->valid()) {
+    failure(err::enomem);
+    return nullptr;
+  }
+  auto* stream = make_stream(-1, 1, std::move(file));
+  if (stream) fflush_fn(stream);
+  return stream;
 }
 GuestFile* tmpfile_fn() {
   auto root = process_config().guest_data_dir() + "/tmp-";
@@ -704,13 +789,13 @@ int scan(GuestFile* p, const char* fmt, Cursor cursor) {
   std::lock_guard lock(s->mutex);
   int assigned = 0, consumed = 0;
   auto get = [&] {
-    int c = fgetc_fn(p);
+    int c = get_byte(*s);
     if (c >= 0) ++consumed;
     return c;
   };
   auto put = [&](int c) {
     if (c >= 0) {
-      ungetc_fn(c, p);
+      push_byte(*s, c);
       --consumed;
     }
   };
@@ -946,7 +1031,7 @@ std::uint32_t getwc_fn(GuestFile* p) {
   auto s = stream(p);
   if (!s) return UINT32_MAX;
   std::lock_guard lock(s->mutex);
-  int first = fgetc_fn(p);
+  int first = get_byte(*s);
   if (first < 0) return UINT32_MAX;
   if (first < 128) return first;
   unsigned value;
@@ -966,7 +1051,7 @@ std::uint32_t getwc_fn(GuestFile* p) {
     return UINT32_MAX;
   }
   for (int i = 0; i < need; ++i) {
-    int c = fgetc_fn(p);
+    int c = get_byte(*s);
     if (c < 0 || (c & 0xc0) != 0x80) {
       failure(err::eilseq);
       s->error = true;
@@ -1022,7 +1107,7 @@ std::uint32_t ungetwc_fn(std::uint32_t c, GuestFile* p) {
   auto s = stream(p);
   if (!s) return UINT32_MAX;
   std::lock_guard lock(s->mutex);
-  while (n) ungetc_fn(bytes[--n], p);
+  while (n) push_byte(*s, bytes[--n]);
   return c;
 }
 int pclose_fn(GuestFile*) { return failure(err::echild); }

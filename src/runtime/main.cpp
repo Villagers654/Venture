@@ -120,6 +120,7 @@ std::unique_ptr<venture::ovrplatform::Session> register_libraries(const std::fil
 struct Shutdown {
   venture::GuestThread& thread;
   ~Shutdown() {
+    venture::pretranslate::finish();
     venture::shutdown_trace::phase("host-audio-drain");
     venture::java::shutdown_audio_tracks();
     venture::audio::shutdown_libraries();
@@ -291,7 +292,7 @@ std::uint64_t prepare_block_limit() {
   return value ? std::strtoull(value, nullptr, 10) : kPrepareBlocks;
 }
 int prepare_game(const std::filesystem::path& game, const std::string& package, const std::string& account,
-                 std::uint32_t parent_pid) {
+                 std::uint32_t parent_pid, bool refresh) {
   venture::platform::enter_background_process_mode();
   venture::platform::RuntimeStop stop(parent_pid);
   using clock = std::chrono::steady_clock;
@@ -301,6 +302,7 @@ int prepare_game(const std::filesystem::path& game, const std::string& package, 
   auto& config = venture::process_config();
   venture::AddressSpace::get().initialize(config.isa());
   venture::Json stamp{{"runtime", venture::first_launch::runtime_identity(venture::paths::executable())}, {"complete", false}};
+  if (refresh) stamp["refresh"] = true;
   const auto stamp_file = config.cache_dir / venture::first_launch::kStampName;
   const auto save_stamp = [&] {
     try { venture::paths::atomic_write(stamp_file, stamp.dump(1) + "\n"); }
@@ -317,7 +319,8 @@ int prepare_game(const std::filesystem::path& game, const std::string& package, 
   // The block cache's lock from the start, so a launch that begins meanwhile finds it held and
   // stops this process (stop_preparation) instead of running without a writable cache.
   auto* blocks = config.isa() == venture::GuestIsa::a64 ? venture::PortableBlockCache::get() : nullptr;
-  venture::log::info("prepare", "Preparing the first launch of {} ({})", config.package, config.version_code);
+  venture::log::info("prepare", "{} {} ({})", refresh ? "Refreshing translated code for" : "Preparing the first launch of",
+                     config.package, config.version_code);
   auto step = clock::now();
   const auto libraries = venture::extract_native_libraries();
   stamp["libraries_s"] = since(step);
@@ -325,10 +328,11 @@ int prepare_game(const std::filesystem::path& game, const std::string& package, 
   if (stop.requested()) return save_stamp(), 0;
   // Java conversion runs in its own (inherited idle priority) JVM while this process
   // translates native code beside it.
-  bool java_ok = !config.has_code;
+  const bool convert = config.has_code && !refresh;
+  bool java_ok = !convert;
   double java_seconds = 0;
   std::jthread java;  // joined before anything it sets is read, also on an exception
-  if (config.has_code)
+  if (convert)
     java = std::jthread([&] {
       const auto begin = clock::now();
       const auto support = venture::java::support_files();
@@ -359,6 +363,7 @@ int prepare_game(const std::filesystem::path& game, const std::string& package, 
     venture::Linker::get().set_search_paths({venture::paths::utf8(config.native_lib_dir)});
     venture::linker_set_inspection(true);
     for (const auto& path : libraries) {
+      if (stop.requested()) break;
       char magic[4]{};
       std::ifstream(path, std::ios::binary).read(magic, sizeof(magic));
       bool loadable = std::memcmp(magic, "\177ELF", sizeof(magic)) == 0;
@@ -366,21 +371,31 @@ int prepare_game(const std::filesystem::path& game, const std::string& package, 
       if (loadable && !venture::Linker::get().open(venture::paths::utf8(path.filename()), venture::kRtldNow | venture::kRtldGlobal, nullptr))
         venture::log::info("prepare", "{} not translated: {}", venture::paths::utf8(path.filename()), venture::Linker::get().take_error());
     }
-    venture::pretranslate::PrepareResult result;
-    code_ok = venture::pretranslate::prepare([](void* s) { return static_cast<venture::platform::RuntimeStop*>(s)->requested(); },
-                                             &stop, prepare_block_limit(), result) && result.complete;
+    const auto cancelled = [](void* s) { return static_cast<venture::platform::RuntimeStop*>(s)->requested(); };
+    if (refresh) {
+      venture::pretranslate::RefreshResult result;
+      code_ok = venture::pretranslate::refresh(cancelled, &stop, prepare_block_limit(), result);
+      stamp["hints"] = result.hints;
+      stamp["translated_blocks"] = result.translated;
+      stamp["cached_blocks"] = result.cached;
+      venture::log::info("prepare", "Code refresh: {} hints, {} translated, {} cached, {} failed in {:.1f} s",
+                         result.hints, result.translated, result.cached, result.failed, since(step));
+    } else {
+      venture::pretranslate::PrepareResult result;
+      code_ok = venture::pretranslate::prepare(cancelled, &stop, prepare_block_limit(), result) && result.complete;
+      stamp["translated_blocks"] = result.translated;
+      venture::log::info("prepare", "Native code: {} blocks translated, {} explored, {} failed in {:.1f} s{}", result.translated,
+                         result.explored, result.failed, since(step),
+                         result.limited ? " (limit reached)" : result.complete ? "" : " (stopped)");
+    }
     stamp["translation_s"] = since(step);
-    stamp["translated_blocks"] = result.translated;
-    venture::log::info("prepare", "Native code: {} blocks translated, {} explored, {} failed in {:.1f} s{}", result.translated,
-                       result.explored, result.failed, since(step),
-                       result.limited ? " (limit reached)" : result.complete ? "" : " (stopped)");
   }
   if (java.joinable()) java.join();
-  if (config.has_code) stamp["java_s"] = java_seconds;
+  if (convert) stamp["java_s"] = java_seconds;
   stamp["complete"] = java_ok && code_ok && !stop.requested();
   stamp["seconds"] = since(began);
   save_stamp();
-  venture::log::info("prepare", "First launch of {} {} in {:.1f} s", config.package,
+  venture::log::info("prepare", "{} {} {} in {:.1f} s", refresh ? "Code for" : "First launch of", config.package,
                      stamp["complete"] == true ? "prepared" : "partly prepared", since(began));
   return 0;
 }
@@ -417,7 +432,7 @@ int main(int argc, char** argv) {
     std::string package, logfile;
     std::string account_key;
     std::uintptr_t credential_read = 0, credential_write = 0;
-    bool inspect = false, boot_native = false, defer_gpu = false, test_a32_memory = false, prepare = false;
+    bool inspect = false, boot_native = false, defer_gpu = false, test_a32_memory = false, prepare = false, refresh = false;
     bool leaderboard_writes = true;
     bool runtime_worker = false, console = false;
     std::uint32_t parent_pid = 0;
@@ -452,6 +467,7 @@ int main(int argc, char** argv) {
       }
       else if (option == "--inspect") inspect = true;
       else if (option == "--prepare") prepare = true;
+      else if (option == "--refresh-code") refresh = true;
       else if (option == "--boot-native") boot_native = true;
       else if (option == "--defer-gpu") defer_gpu = true;
       else if (option == "--no-leaderboard-writes") leaderboard_writes = false;
@@ -484,7 +500,7 @@ int main(int argc, char** argv) {
       }
       else if (option == "--help") {
         std::cout << "venture-runtime --game <install dir> [--boot-native | "
-                     "--inspect | --prepare] [--package <pkg>] [--log <file>] [--console]\n"
+                     "--inspect | --prepare | --refresh-code] [--package <pkg>] [--log <file>] [--console]\n"
                      "venture-runtime --run-guest-test <so> [--test-dir "
                      "<dir>] [--log <file>] [--console]\n"
                      "Java options: --java-home <JDK/JRE> --class-path <jar or "
@@ -519,10 +535,10 @@ int main(int argc, char** argv) {
                        std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
     if (bool(credential_read) != bool(credential_write))
       throw std::runtime_error("Both credential channel handles are required");
-    if (prepare) {
-      if (game.empty() || inspect || boot_native || !guest_test.empty())
-        throw std::runtime_error("--prepare takes --game and no other mode");
-      return prepare_game(game, package, account_key, parent_pid);
+    if (prepare || refresh) {
+      if (game.empty() || inspect || boot_native || !guest_test.empty() || (prepare && refresh))
+        throw std::runtime_error("Preparation takes --game and no other mode");
+      return prepare_game(game, package, account_key, parent_pid, refresh);
     }
     if (!runtime_worker && !game.empty() && guest_test.empty() && !inspect && !boot_native) {
       // Android launches a replacement process when an app queues a cold task
@@ -598,7 +614,9 @@ int main(int argc, char** argv) {
       }
     }
     venture::platform::initialize_runtime_qos();
-    venture::profile::start();
+    // For an installed game, set up its driver environment before starting
+    // the sampler and diagnostic threads.
+    if (game.empty()) venture::profile::start();
     auto broker = credential_read ? venture::PipeChannel::inherited(credential_read,
                                                                credential_write)
                                   : nullptr;
@@ -672,9 +690,21 @@ int main(int argc, char** argv) {
             "Reconnect the selected account in the "
             "launcher before starting a game");
     }
-    venture::initialize_diagnostic_trace();
     venture::configure_game(game, package,
                        account_key.empty() ? "local" : account_key);
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Before loading host graphics drivers, give them the game's disk for
+    // shader caches. Respect explicit overrides (Steam and test harnesses).
+    if (!inspect && (!venture::environment::getenv("MESA_SHADER_CACHE_DIR") ||
+                     !venture::environment::getenv("__GL_SHADER_DISK_CACHE_PATH"))) {
+      const auto shaders = venture::process_config().cache_dir / "shaders";
+      std::filesystem::create_directories(shaders);
+      setenv("MESA_SHADER_CACHE_DIR", shaders.c_str(), 0);
+      setenv("__GL_SHADER_DISK_CACHE_PATH", shaders.c_str(), 0);
+    }
+#endif
+    venture::profile::start();
+    venture::initialize_diagnostic_trace();
     if (!inspect) stop_preparation();
     // The block cache opens (indexing every record: about a second for a game whose code is all
     // translated) while the libraries are validated and registered; the first guest thread waits

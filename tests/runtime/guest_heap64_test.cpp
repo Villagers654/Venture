@@ -3,6 +3,9 @@
 #include <mimalloc.h>
 #include "core/guest_heap.h"
 #include "platform/memory.h"
+#include <array>
+#include <chrono>
+#include <cstdio>
 #include <set>
 #include <vector>
 
@@ -38,4 +41,33 @@ TEST_CASE("A64 guest heap stays in one contiguous arena") {
   for (auto* p : blocks) guest_heap::allocator.free(p);
   for (auto h : host)
     if (h) platform::release(h, 256ull << 20);
+}
+
+// Exercise both the thread-local fast path and turnovers of larger pages.
+// Accumulate validity in the loop and report the result after timing.
+TEST_CASE("guest heap aligned allocation benchmark" * doctest::skip()) {
+  guest_heap::select64();
+  constexpr unsigned count = 128;
+  std::array<void*, count> blocks{};
+  for (unsigned size : {32u, 256u, 4096u, 65536u}) {
+    CAPTURE(size);
+    const auto rounds = size < 4096 ? 512u : 64u;
+    auto batch = [&] {
+      for (auto& p : blocks) p = guest_heap::allocator.aligned(size, 16);
+      bool valid = true;
+      for (auto* p : blocks) {
+        valid &= p && !(h2g(p) & 15);
+        guest_heap::allocator.free(p);
+      }
+      return valid;
+    };
+    REQUIRE(batch());
+    bool valid = true;
+    const auto start = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < rounds; ++i) valid &= batch();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(valid);
+    const auto ns = std::chrono::duration<double, std::nano>(elapsed).count();
+    std::printf("guest heap bytes=%u iterations=%u wall_ns=%.3f\n", size, count * rounds, ns / (count * rounds));
+  }
 }

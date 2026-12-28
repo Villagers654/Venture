@@ -133,6 +133,7 @@ struct Settings {
   bool console = false;
   // The launcher asks GitHub for a newer release at start; "Not now" skips that version.
   bool check_updates = true;
+  bool shortcut_updates = true;
   std::string dismissed_update;
   // The update channel (Settings > Updates): experimental also offers
   // pre-releases. Each new version that runs sets it from its own version
@@ -175,6 +176,7 @@ struct Settings {
   // Other folders that hold games: earlier games folders and ones picked when
   // installing. All are scanned; new downloads go to `games` unless one is picked.
   std::vector<fs::path> libraries;
+  fs::path cache;  // optional parent for game caches, empty keeps each with its install
   // Last, as defaults() initializes positionally. Launcher interface size in percent of the display's scale (Settings > Appearance).
   int interface_size = 100;
   // Decoded textures stored as BC7 (Settings > Runtime): 0 always, 1 once
@@ -232,10 +234,7 @@ struct Settings {
   // The headset Venture tells the Meta store it is (meta::kStoreHeadsets);
   // empty is Quest 3. Loading settings applies it (meta::set_store_headset).
   std::string store_headset;
-  // Whether a texture compression change, from one effective mode to another
-  // (texture_compression_modes ids), warns first: from Always to Automatic or
-  // Off, until the warning has been acknowledged.
-  // Turning compression down from Always (globally, or a game's effective setting) warns first, every time.
+  // Ask every time the effective choice changes from Always to Automatic or Off.
   static bool texture_compression_warns(std::string_view before, std::string_view after);
   // Passthrough by color key (Settings > Runtime, opt-in): the game's
   // see-through regions are drawn in key_color (RRGGBB, sRGB) for a tool that
@@ -246,6 +245,11 @@ struct Settings {
   // own, by app id (its Settings tab); a game's empty choices follow the global ones.
   DisplaySettings display;
   std::map<std::string, DisplaySettings> game_display;
+  std::pair<std::string, int> texture_compression_for(const std::string &id) const {
+    auto own = game_display.find(id);
+    return texture_compression_environment(texture_compression, texture_compression_threshold,
+                                           own == game_display.end() ? nullptr : &own->second);
+  }
   // One PC directory per library entry, mounted as removable storage at launch.
   std::map<std::string, std::string> shared_folders;
   bool runtime_override() const;

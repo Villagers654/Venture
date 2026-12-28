@@ -8,6 +8,7 @@
 #include "core/process_paths.h"
 #include "core/process_image.h"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
@@ -65,13 +66,13 @@ class Device final : public File {
  public:
   bool readiness_notifications() const override { return true; }
   explicit Device(int kind, std::string data = {}) : kind_(kind), data_(std::move(data)) {}
-  std::int64_t read_line(void* out, std::uint64_t n) override {
+  std::int64_t read_line(void* out, std::uint64_t n, unsigned char delimiter) override {
     if (kind_ != 4) return -err::enotsup;
     std::lock_guard lock(mutex);
     const auto offset = std::min<std::uint64_t>(offset_, data_.size());
     n = std::min<std::uint64_t>(n, data_.size() - offset);
     const auto* begin = data_.data() + offset;
-    if (const auto* end = static_cast<const char*>(std::memchr(begin, '\n', n)))
+    if (const auto* end = static_cast<const char*>(std::memchr(begin, delimiter, n)))
       n = end - begin + 1;
     std::memcpy(out, begin, n);
     offset_ += n;
@@ -299,8 +300,7 @@ int resolve_path(std::string_view path, int dirfd, MappedPath* out) {
   }
   if (!mapped) mapped = map(c.guest_native_lib_dir(), c.native_lib_dir, true);
   if (!mapped)
-    mapped = map(c.guest_data_dir() + "/cache", c.guest_cache_dir, false) ||
-             map("/data/data/" + c.package + "/cache", c.guest_cache_dir, false);
+    if (auto cache = guest_cache_mount(c, p)) mapped = map(cache->guest, cache->host, false);
   if (!mapped)
     mapped = map(c.guest_data_dir(), c.data_dir, false) ||
              map("/data/data/" + c.package, c.data_dir, false);
@@ -351,27 +351,50 @@ FdTable::FdTable() {
     auto f = std::make_shared<Device>(5 + i);
     f->flags = i ? 1 : 0;
     f->path = "/dev/stdio";
-    fds_[i] = {f, 0};
+    assign(i, std::move(f), false);
   }
 }
 FdTable& FdTable::get() {
   static FdTable table;
   return table;
 }
+FdTable::Entry* FdTable::lookup(int fd) {
+  if (static_cast<unsigned>(fd) >= DescriptorSet::limit || available_.test(fd)) return nullptr;
+  return &(*pages_[fd / page_size])[fd % page_size];
+}
+// Call with a free slot. Replacing an open descriptor leaves both masks intact.
+void FdTable::assign(int fd, std::shared_ptr<File> file, bool cloexec) {
+  unsigned index = fd / page_size;
+  auto& page = pages_[index];
+  if (!page) {
+    page = spare_ ? std::move(spare_) : std::make_unique<Page>();
+    occupied_[index / 64] |= std::uint64_t{1} << (index % 64);
+  }
+  ++count_;
+  available_.reset(fd);
+  (*page)[fd % page_size] = {std::move(file), cloexec ? 1 : 0, {}};
+}
+int FdTable::allocate(std::shared_ptr<File> file, int minimum, bool cloexec) {
+  if (static_cast<unsigned>(minimum) >= DescriptorSet::limit) return -err::einval;
+  int fd = available_.next(minimum);
+  if (fd == DescriptorSet::limit) return -err::emfile;
+  assign(fd, std::move(file), cloexec);
+  return fd;
+}
 std::shared_ptr<File> FdTable::file(int fd) {
   std::lock_guard lock(mutex_);
-  auto i = fds_.find(fd);
-  return i == fds_.end() ? nullptr : i->second.file;
+  auto* entry = lookup(fd);
+  return entry ? entry->file : nullptr;
 }
 int FdTable::watch(int fd, short events, ReadinessWaitSet& wait) {
   std::shared_ptr<File> file;
   {
     std::lock_guard lock(mutex_);
-    auto it = fds_.find(fd);
-    if (it == fds_.end()) return -err::ebadf;
-    if (!it->second.closed) it->second.closed = std::make_shared<ReadinessSource>();
-    wait.add(*it->second.closed, 0);
-    file = it->second.file;
+    auto* entry = lookup(fd);
+    if (!entry) return -err::ebadf;
+    if (!entry->closed) entry->closed = std::make_shared<ReadinessSource>();
+    wait.add(*entry->closed, 0);
+    file = entry->file;
   }
   return file->watch(wait, events);
 }
@@ -389,21 +412,26 @@ int File::wait_ready(short events, std::int64_t end) {
   }
 }
 int FdTable::insert(std::shared_ptr<File> f, int minimum, bool cloexec) {
-  if (minimum < 0 || minimum >= 32768) return -err::einval;
   std::lock_guard lock(mutex_);
-  while (fds_.contains(minimum) && minimum < 32768) ++minimum;
-  if (minimum == 32768) return -err::emfile;
-  fds_[minimum] = {std::move(f), cloexec ? 1 : 0};
-  return minimum;
+  return allocate(std::move(f), minimum, cloexec);
 }
 int FdTable::close(int fd) {
   std::shared_ptr<File> dying;
   {
     std::lock_guard lock(mutex_);
-    auto i = fds_.find(fd);
-    if (i == fds_.end()) return -err::ebadf;
-    dying = std::move(i->second.file);
-    fds_.erase(i);
+    auto* entry = lookup(fd);
+    if (!entry) return -err::ebadf;
+    dying = std::move(entry->file);
+    entry->closed.reset();
+    available_.set(fd);
+    --count_;
+    unsigned index = fd / page_size;
+    if (available_.word(index) == UINT64_MAX) {
+      // Bound storage after a burst, but avoid reallocating when a caller
+      // repeatedly opens and closes the same high descriptor.
+      spare_ = std::move(pages_[index]);
+      occupied_[index / 64] &= ~(std::uint64_t{1} << (index % 64));
+    }
   }
   release_record_locks(dying);
   if (file_io_trace::enabled) file_io_trace::closed(fd, 0);
@@ -412,40 +440,47 @@ int FdTable::close(int fd) {
 int FdTable::duplicate(int fd, int minimum, bool cloexec, int exact) {
   std::shared_ptr<File> dying;
   std::lock_guard lock(mutex_);
-  auto i = fds_.find(fd);
-  if (i == fds_.end()) return -err::ebadf;
-  if (exact >= 0) {
-    if (exact >= 32768) return -err::ebadf;
-    if (exact == fd) return fd;
-    auto& e = fds_[exact];
-    dying = std::move(e.file);
-    e = {i->second.file, cloexec ? 1 : 0};
+  auto* source = lookup(fd);
+  if (!source) return -err::ebadf;
+  if (exact < 0) return allocate(source->file, minimum, cloexec);
+  if (exact >= DescriptorSet::limit) return -err::ebadf;
+  if (exact == fd) return fd;
+  if (auto* target = lookup(exact)) {
+    dying = std::move(target->file);
+    *target = {source->file, cloexec ? 1 : 0, {}};
     if (dying) release_record_locks(dying);
-    return exact;
+  } else {
+    assign(exact, source->file, cloexec);
   }
-  if (minimum < 0 || minimum >= 32768) return -err::einval;
-  while (fds_.contains(minimum) && minimum < 32768) ++minimum;
-  if (minimum == 32768) return -err::emfile;
-  fds_[minimum] = {i->second.file, cloexec ? 1 : 0};
-  return minimum;
+  return exact;
 }
 int FdTable::get_fd_flags(int fd) {
   std::lock_guard lock(mutex_);
-  auto i = fds_.find(fd);
-  return i == fds_.end() ? -err::ebadf : i->second.flags;
+  auto* entry = lookup(fd);
+  return entry ? entry->flags : -err::ebadf;
 }
 int FdTable::set_fd_flags(int fd, int flags) {
   std::lock_guard lock(mutex_);
-  auto i = fds_.find(fd);
-  if (i == fds_.end()) return -err::ebadf;
-  i->second.flags = flags & 1;
+  auto* entry = lookup(fd);
+  if (!entry) return -err::ebadf;
+  entry->flags = flags & 1;
   return 0;
 }
 std::vector<std::pair<int, std::string>> FdTable::paths() {
+  std::vector<std::pair<int, std::string>> paths;
   std::lock_guard lock(mutex_);
-  std::vector<std::pair<int, std::string>> p;
-  for (auto& [fd, e] : fds_) p.emplace_back(fd, e.file->path);
-  return p;
+  paths.reserve(count_);
+  for (unsigned group = 0; group < occupied_.size(); ++group) {
+    for (auto bits = occupied_[group]; bits; bits &= bits - 1) {
+      unsigned index = group * 64 + std::countr_zero(bits);
+      const auto& page = *pages_[index];
+      for (auto open = ~available_.word(index); open; open &= open - 1) {
+        unsigned offset = std::countr_zero(open);
+        paths.emplace_back(index * page_size + offset, page[offset].file->path);
+      }
+    }
+  }
+  return paths;
 }
 namespace {
 // Android lets a game write its own Android/obb/<package> files. Venture's
@@ -459,7 +494,9 @@ class ExpansionFile final : public File {
       : inner_(std::move(inner)), m_(std::move(m)), open_flags_(flags) {}
   int duplicate_host_fd() override { return current()->duplicate_host_fd(); }
   std::int64_t read(void* p, std::uint64_t n) override { return current()->read(p, n); }
-  std::int64_t read_line(void* p, std::uint64_t n) override { return current()->read_line(p, n); }
+  std::int64_t read_line(void* p, std::uint64_t n, unsigned char delimiter) override {
+    return current()->read_line(p, n, delimiter);
+  }
   std::int64_t pread(void* p, std::uint64_t n, std::int64_t o) override { return current()->pread(p, n, o); }
   std::int64_t seek(std::int64_t o, int w) override { return current()->seek(o, w); }
   int stat(Stat* s) override { return current()->stat(s); }

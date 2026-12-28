@@ -553,7 +553,7 @@ void register_process(HleLibrary& lib) {
   constant("getegid", uid());
   constant("getpagesize", pagesize());
   B("uname", uname_fn);
-  B("sysconf", sysconf_fn);
+  add(lib, "sysconf", wrap<&sysconf_fn>(), Execution::InJit);
   B("getrlimit", getrlimit_fn);
   B("getrlimit64", getrlimit_fn);
   B("getdtablesize", getdtablesize_fn);

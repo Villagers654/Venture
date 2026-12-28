@@ -3,6 +3,9 @@
 
 // Venture: blocks captured by one JIT install into another (portable_block.h).
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -13,6 +16,7 @@
 
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
+#include "dynarmic/backend/x64/patch_information.h"
 #include "dynarmic/backend/x64/portable_block.h"
 #include <cstdio>
 
@@ -74,10 +78,11 @@ constexpr std::uint32_t kCallee[] = {
     0xd65f03c0,  // 44: RET
 };
 
+template<bool discard>
 constexpr std::uint32_t kAtomic[] = {
     0x3dc00001,  // LDR Q1, [X0] (keep a vector live across the callback)
     0x91000400,  // ADD X0, X0, #1 (unaligned, so LDADD enters the callback)
-    0xf8210002,  // LDADD X1, X2, [X0]
+    discard ? 0xf821001fu : 0xf8210002u,  // STADD X1, [X0] or LDADD X1, X2, [X0]
     0x3d800021,  // STR Q1, [X1]
     0xf9400025,  // LDR X5, [X1]
     0xf9400003,  // LDR X3, [X0]
@@ -117,7 +122,7 @@ Result RunProgram(std::map<std::uint64_t, std::vector<std::uint8_t>>& blocks, bo
     config.silently_mirror_fastmem = true;
     config.recompile_on_fastmem_failure = false;
     config.enable_cycle_counting = false;
-    if (program.data() == kAtomic) {
+    if (program.data() == kAtomic<false> || program.data() == kAtomic<true>) {
         config.unsafe_optimizations = true;
         config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
         config.check_halt_on_memory_access = true;
@@ -175,22 +180,26 @@ TEST_CASE("A64: portable blocks captured by one JIT run in another", "[a64]") {
 }
 
 TEST_CASE("A64: an installed LSE block retains its fallback and resume point", "[a64]") {
-    std::map<std::uint64_t, std::vector<std::uint8_t>> blocks;
-    std::size_t stores = 0, lookups = 0;
-    const auto first = RunProgram(blocks, true, false, stores, lookups, false, kAtomic);
-    // X5 holds the low half of Q1. X2 holds the unaligned read of the
-    // adjacent values 1 and 4. The callback adds X1 (0x2000).
-    REQUIRE(first.calls == 1);
-    REQUIRE(first.sum == 0x0400000000000000ULL);
-    REQUIRE(first.stored == first.sum + 0x2000);
-    REQUIRE(blocks.contains(0));
-    const auto count = stores;
-    const auto again = RunProgram(blocks, true, true, stores, lookups, false, kAtomic);
-    CHECK(again.calls == first.calls);
-    CHECK(again.sum == first.sum);
-    CHECK(again.stored == first.stored);
-    CHECK(lookups == 1);
-    CHECK(stores == count);
+    for (bool discard : {false, true}) {
+        const auto& program = discard ? kAtomic<true> : kAtomic<false>;
+        std::map<std::uint64_t, std::vector<std::uint8_t>> blocks;
+        std::size_t stores = 0, lookups = 0;
+        const auto first = RunProgram(blocks, true, false, stores, lookups, false, program);
+        // X5 holds the low half of Q1. Only LDADD writes X2, but both
+        // operations add X1 to the unaligned word spanning 1 and 4.
+        constexpr auto old = 0x0400000000000000ULL;
+        REQUIRE(first.calls == 1);
+        REQUIRE(first.sum == (discard ? 0 : old));
+        REQUIRE(first.stored == old + 0x2000);
+        REQUIRE(blocks.contains(0));
+        const auto count = stores;
+        const auto again = RunProgram(blocks, true, true, stores, lookups, false, program);
+        CHECK(again.calls == first.calls);
+        CHECK(again.sum == first.sum);
+        CHECK(again.stored == first.stored);
+        CHECK(lookups == 1);
+        CHECK(stores == count);
+    }
 }
 
 TEST_CASE("A64: a portable block does not install over changed guest code", "[a64]") {
@@ -252,6 +261,335 @@ TEST_CASE("A64: portable jump slots relink with either adjacent link setting", "
             CHECK(RunProgram(blocks, true, true, fresh, hits, false, program, install_adjacent).sum == 3);
             CHECK(hits == 3);
             CHECK(fresh == 0);
+        }
+    }
+}
+
+static Dynarmic::A64::UserConfig LinkConfig(PortableEnv& env, bool cache = false) {
+    Dynarmic::A64::UserConfig c{};
+    c.callbacks = &env;
+    c.enable_register_cache = cache;
+    c.fastmem_pointer = cache ? 0 : reinterpret_cast<std::uintptr_t>(env.memory);
+    c.fastmem_address_space_bits = cache ? 64 : 20;
+    c.silently_mirror_fastmem = false;
+    c.enable_cycle_counting = false;
+    c.enable_bounded_halt_polling = true;
+    c.cold_code_region = true;
+    c.compact_block_links = true;
+    c.adjacent_block_links = true;
+    c.block_alignment = 1;
+    c.fast_dispatch_table_bits = 12;
+    return c;
+}
+
+// Keep the synthetic install replay out of the default Catch2 run. CTest
+// selects it separately so timings are available with the benchmark label.
+TEST_CASE("A64: link table footprint and portable installation", "[.][jit-link-tables]") {
+    using namespace Dynarmic;
+    using Clock = std::chrono::steady_clock;
+    using Patch = Backend::X64::PatchInformation;
+    REQUIRE(sizeof(Patch) <= 64);
+    constexpr unsigned count = 32768;
+    constexpr unsigned fan_in = 32;
+    std::vector<std::uint32_t> words(1 << 18, 0xd4000001); // SVC #0
+    for (unsigned i = 0; i < count; ++i) {
+        // CBNZ X0, common destination or the block after next. The other
+        // edge always falls through to the next block.
+        words[i] = 0xb5000000u | ((i < fan_in ? count - i : 2) << 5);
+    }
+    words[count] = 0x91000442; // ADD X2, X2, #1
+    PortableEnv env{reinterpret_cast<std::uint8_t*>(words.data())};
+    auto c = LinkConfig(env);
+    std::vector<std::vector<std::uint8_t>> records(count);
+    unsigned fresh = 0;
+    c.portable_block_sink = [&](auto pc, const auto* data, auto size) {
+        if (pc / 4 < count) {
+            records[pc / 4].assign(data, data + size);
+            ++fresh;
+        }
+    };
+    {
+        A64::Jit seed(c);
+        for (unsigned i = 0; i < count; ++i)
+            if (!seed.Precompile(4 * i)) FAIL("precompile failed");
+        REQUIRE(fresh == count);
+    }
+    c.portable_block_source = [&](auto pc) -> std::pair<const std::uint8_t*, size_t> {
+        if (pc / 4 >= count) return {};
+        const auto& record = records[pc / 4];
+        return {record.data(), record.size()};
+    };
+    for (bool reserve : {false, true}) {
+        A64::Jit jit(c);
+        env.jit = &jit;
+        if (reserve) jit.ReserveBlocks(count);
+        fresh = 0;
+        const auto start = Clock::now();
+        auto batch = start;
+        double peak_us = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!jit.Precompile(4 * i)) FAIL("installation failed");
+            if (i % 256 == 255) {
+                const auto now = Clock::now();
+                peak_us = std::max(peak_us, std::chrono::duration<double, std::micro>(now - batch).count());
+                batch = now;
+            }
+        }
+        const auto us = std::chrono::duration<double, std::micro>(batch - start).count();
+        REQUIRE(fresh == 0);
+        std::printf("links targets=%u record=%zu reserve=%d us=%.2f peak256_us=%.2f\n",
+                    count + 1, sizeof(Patch), reserve, us, peak_us);
+
+        const auto run = [&](unsigned i, unsigned take, unsigned expected) {
+            jit.ClearHalt();
+            jit.SetPC(4 * i);
+            jit.SetRegister(0, take);
+            jit.SetRegister(2, 0);
+            jit.Run();
+            REQUIRE(jit.GetRegister(2) == expected);
+            REQUIRE(jit.GetPC() == 4 * (count + 2));
+        };
+        run(0, 0, 1);
+        // All incoming links, including overflow entries, must unpatch and
+        // relink when the destination changes, in either compilation order.
+        for (unsigned round : {2, 1}) {
+            words[count] = round == 2 ? 0x91000842 : 0x91000442;
+            jit.InvalidateCacheRange(4 * count, 4);
+            for (unsigned i = 0; i < fan_in; ++i)
+                run(i, 1, round);
+        }
+        jit.ClearCache();
+        REQUIRE(jit.Precompile(4 * count));
+        run(0, 1, 1);
+    }
+}
+
+TEST_CASE("A64: direct forward conditions survive installation and target replacement", "[portable]") {
+    using namespace Dynarmic;
+    using namespace Backend::X64;
+    constexpr std::uint32_t nop = 0xd503201f;
+    constexpr std::uint32_t svc = 0xd4000001;
+    constexpr std::uint32_t cmp = 0xeb01001f; // CMP X0, X1
+    constexpr std::uint32_t cmn = 0xab01001f; // CMN X0, X1
+    std::vector<std::uint32_t> words(1 << 18, svc);
+    PortableEnv env{reinterpret_cast<std::uint8_t*>(words.data())};
+    auto c = LinkConfig(env, true);
+    c.nzcv_exit_liveness = true;
+    c.direct_conditional_links = false;
+    A64::Jit reference(c);
+    c.direct_conditional_links = true;
+    std::vector<std::uint8_t> record;
+    c.portable_block_sink = [&](auto pc, const auto* data, auto size) {
+        if (!pc) record.assign(data, data + size);
+    };
+    A64::Jit seed(c);
+    c.portable_block_source = [&](auto pc) -> std::pair<const std::uint8_t*, size_t> {
+        if (pc) return {};
+        return {record.data(), record.size()};
+    };
+    unsigned misses = 0;
+    c.portable_block_sink = [&](auto pc, auto, auto) { if (!pc) ++misses; };
+    A64::Jit restored(c);
+    const auto run = [&](A64::Jit& jit, unsigned i) {
+        constexpr std::uint64_t inputs[]{0, 1, 0xffffffff, 1ull << 32, 1ull << 63, (1ull << 63) - 1, ~0ull};
+        env.jit = &jit;
+        jit.ClearHalt();
+        jit.SetPC(0);
+        jit.SetPstate(i << 28);
+        jit.SetRegister(0, inputs[i % 7]);
+        jit.SetRegister(1, inputs[(i / 7) % 7]);
+        jit.SetRegister(2, 0);
+        jit.Run();
+        return std::array<std::uint64_t, 3>{jit.GetPC(), jit.GetRegister(2), jit.GetPstate()};
+    };
+    const auto exercise = [&](std::uint32_t flags, std::uint32_t branch, std::uint32_t taken_flags) {
+        CAPTURE(flags, branch, taken_flags);
+        // On the sequential path flags are live. On the taken path they
+        // may be overwritten, exercising the deferred NZCV store.
+        const std::uint32_t program[]{flags, branch, 0x91000442, svc, nop, 0x91000842, taken_flags, svc};
+        std::vector<std::uint8_t> ordered_record;
+        for (const bool scattered : {false, true}) {
+            CAPTURE(scattered);
+            std::copy_n(program, 8, words.begin());
+            seed.ClearCache();
+            reference.ClearCache();
+            restored.ClearCache();
+            record.clear();
+            if (scattered) REQUIRE(seed.Precompile(4096));
+            REQUIRE(seed.Precompile(0));
+            auto block = DeserializePortableBlock(record);
+            REQUIRE(block);
+            const auto direct = std::find_if(block->links.begin(), block->links.end(),
+                [](const auto& link) { return link.type == PortableLink::Type::JccRel32; });
+            if (flags == nop || taken_flags != nop) {
+                REQUIRE(direct != block->links.end());
+                REQUIRE(direct->target == 20);
+                auto bad = *block;
+                bad.hot[direct->site - 2] = 0;
+                REQUIRE_FALSE(DeserializePortableBlock(SerializePortableBlock(bad)));
+            }
+            if (!scattered) {
+                ordered_record = record;
+            } else {
+                const auto difference = ComparePortableBlocks(ordered_record, record);
+                INFO(difference);
+                REQUIRE((difference.empty() || difference.starts_with('~')));
+            }
+            // Load the same record into a JIT with the opposite layout.
+            if (!scattered) REQUIRE(restored.Precompile(4096));
+            misses = 0;
+            REQUIRE(restored.Precompile(0));
+            REQUIRE(misses == 0);
+            for (unsigned round : {1, 2, 3}) {
+                if (round == 2) {
+                    words[5] = 0x91001042; // ADD X2, X2, #4
+                    for (auto* jit : {&reference, &seed, &restored})
+                        jit->InvalidateCacheRange(20, 4);
+                } else if (round == 3) {
+                    words[2] = 0x91002042; // ADD X2, X2, #8
+                    for (auto* jit : {&reference, &seed, &restored})
+                        jit->InvalidateCacheRange(8, 4);
+                }
+                for (unsigned i = 0; i < 49; ++i) {
+                    CAPTURE(i, round);
+                    const auto expected = run(reference, i);
+                    REQUIRE(run(seed, i) == expected);
+                    REQUIRE(run(restored, i) == expected);
+                }
+            }
+        }
+    };
+    for (unsigned cc = 0; cc < 14; ++cc) {
+        const auto branch = 0x54000080u | cc; // B.cond +16
+        exercise(nop, branch, nop);
+        exercise(cmp, branch, nop);
+        exercise(cmp, branch, cmn);
+        exercise(cmn, branch, cmp);
+    }
+    // CBZ, CBNZ, TBZ, TBNZ for low and high bits.
+    for (auto branch : {0x34000080u, 0xb4000080u, 0x35000080u, 0xb5000080u,
+                        0x36000080u, 0x37000080u, 0xb6f80080u, 0xb7f80080u})
+        exercise(nop, branch, nop);
+
+    for (auto branch : {0xb5ffffe0u, 0xb507ffe0u}) { // CBNZ X0, PC 0 or PC 65536
+        words[1] = branch;
+        seed.ClearCache();
+        record.clear();
+        REQUIRE(seed.Precompile(0));
+        const auto block = DeserializePortableBlock(record);
+        REQUIRE(block);
+        for (const auto& link : block->links)
+            REQUIRE(link.type != PortableLink::Type::JccRel32);
+    }
+}
+
+// Compile the same guest branches in PC order or a fixed permutation.
+// Replay a constant decision, then count nonzero words in real memory.
+TEST_CASE("A64: forward conditional throughput", "[.][jit-direct-conditions]") {
+    using namespace Dynarmic;
+    using Clock = std::chrono::steady_clock;
+    std::vector<std::uint32_t> words(1 << 18, 0xd4000001);
+    PortableEnv env{reinterpret_cast<std::uint8_t*>(words.data())};
+    auto c = LinkConfig(env, true);
+    c.nzcv_exit_liveness = true;
+    for (unsigned scenario : {0, 1, 2, 3}) {
+        const bool compare = scenario == 1;
+        const bool loads = scenario >= 2;
+        const unsigned count = scenario == 2 ? 128 : 1024;
+        const unsigned width = (loads || compare) ? 3 : 2;
+        const unsigned rounds = (loads ? 1048576 : 2097152) / count;
+        std::vector<std::uint64_t> values(count);
+        const auto addr = reinterpret_cast<std::uintptr_t>(values.data());
+        for (unsigned i = 0; i < count; ++i) {
+            auto* p = words.data() + i * width;
+            if (loads) {
+                p[0] = 0xf840840a; // LDR X10, [X0], #8
+                p[1] = 0xb400004a; // CBZ X10, +8
+                p[2] = 0x91000508; // ADD X8, X8, #1
+            } else {
+                p[0] = 0x91000508; // ADD X8, X8, #1
+                if (compare) p[1] = 0xf100001f; // CMP X0, #0
+                // CBNZ X0 or B.NE skips the next increment.
+                const auto delta = i + 1 == count ? 1 : width + 1;
+                p[width - 1] = (compare ? 0x54000001 : 0xb5000000) | (delta << 5);
+            }
+        }
+        const unsigned end = count * width;
+        unsigned exit = end;
+        if (loads) words[exit++] = 0xaa0103e0; // MOV X0, X1
+        words[exit++] = 0xd1000529; // SUB X9, X9, #1
+        words[exit] = 0xb5000009u | ((-exit & 0x7ffff) << 5); // CBNZ X9, start
+        words[++exit] = 0xd4000001;
+        for (bool scattered : {false, true}) {
+            std::size_t bytes[2]{};
+            unsigned links[2]{};
+            std::unique_ptr<A64::Jit> variants[2];
+            for (unsigned direct : {0, 1}) {
+                c.direct_conditional_links = direct != 0;
+                c.portable_block_sink = [&, direct](auto pc, const auto* data, auto size) {
+                    if (pc >= 4 * end) return;
+                    const auto block = Backend::X64::DeserializePortableBlock({data, size});
+                    REQUIRE(block);
+                    bytes[direct] += block->hot.size();
+                    for (const auto& link : block->links)
+                        links[direct] += link.type == Backend::X64::PortableLink::Type::JccRel32;
+                };
+                variants[direct] = std::make_unique<A64::Jit>(c);
+                auto& jit = *variants[direct];
+                env.jit = &jit;
+                const unsigned blocks = loads ? count * 2 : count;
+                for (unsigned i = 0; i < blocks; ++i) {
+                    const auto index = scattered ? i * 197 % blocks : i;
+                    const auto at = loads ? index / 2 * width + (index % 2 ? 2 : 0) : index * width;
+                    if (!jit.Precompile(4 * at)) FAIL("precompile failed");
+                }
+                REQUIRE(jit.Precompile(4 * end));
+                REQUIRE(jit.Precompile(4 * exit));
+            }
+            REQUIRE(links[0] == 0);
+            REQUIRE(links[1] >= count - 1);
+            REQUIRE(bytes[1] == bytes[0]);
+            for (unsigned input : {0, 1, 4, 8}) {
+                if (!loads && input > 1) continue;
+                unsigned expected = count / (input + 1);
+                if (loads) {
+                    expected = 0;
+                    std::uint32_t state = 1234567;
+                    for (auto& v : values) {
+                        state = state * 1664525 + 1013904223;
+                        v = (state >> 29) < input ? 0 : state;
+                        expected += v != 0;
+                    }
+                }
+                // Warm both JITs, then time both orders.
+                for (unsigned sample = 0; sample < 3; ++sample) {
+                    for (unsigned step : {0, 1}) {
+                        const unsigned direct = step ^ (sample & 1);
+                        auto& jit = *variants[direct];
+                        env.jit = &jit;
+                        jit.ClearHalt();
+                        jit.SetPC(0);
+                        jit.SetRegister(0, loads ? addr : input);
+                        jit.SetRegister(1, addr);
+                        jit.SetRegister(8, 0);
+                        jit.SetRegister(9, rounds);
+                        const auto start = Clock::now();
+                        jit.Run();
+                        const auto us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+                        REQUIRE(jit.GetRegister(0) == (loads ? addr : input));
+                        REQUIRE(jit.GetRegister(8) == rounds * expected);
+                        REQUIRE(jit.GetRegister(9) == 0);
+                        REQUIRE(jit.GetPC() == 4 * (exit + 1));
+                        if (!sample) continue;
+                        if (loads)
+                            std::printf("guard count=%u scattered=%d zero=%u direct=%u bytes=%zu us=%.2f\n",
+                                        count, scattered, input, direct, bytes[direct], us);
+                        else
+                            std::printf("cond cmp=%d scattered=%d take=%u direct=%u bytes=%zu us=%.2f\n",
+                                        compare, scattered, input, direct, bytes[direct], us);
+                    }
+                }
+            }
         }
     }
 }

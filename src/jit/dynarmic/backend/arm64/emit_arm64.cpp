@@ -290,7 +290,7 @@ static void MarkRematerializableReads(RegAlloc& reg_alloc, IR::Block& block, boo
     }
 }
 
-EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, RegisterUses& uses, const EmitConfig& conf, FastmemManager& fastmem_manager) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
     }
@@ -298,8 +298,8 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
     EmittedBlockInfo ebi;
 
     FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
-    RegAlloc reg_alloc{code, fpsr_manager, conf.a64_register_cache ? GPR_ORDER_A64_REGISTER_CACHE : GPR_ORDER, FPR_ORDER};
-    EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
+    RegAlloc reg_alloc{code, fpsr_manager, uses, conf.a64_register_cache ? GPR_ORDER_A64_REGISTER_CACHE : GPR_ORDER, FPR_ORDER};
+    EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, uses};
     if (conf.is_a64) {
         PrepareA64Terminal(ctx);
         PrepareA64NZCVExit(ctx);
@@ -458,10 +458,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
 
     const auto deferred_start = code.xptr<CodePtr>();
     // Venture: a deferred emit may add more (an out-of-line abort exit).
-    for (std::size_t i = 0; i < ctx.deferred_emits.size(); i++) {
-        const auto deferred_emit = std::move(ctx.deferred_emits[i]);
-        deferred_emit();
-    }
+    ctx.deferred_emits.Emit([] {});
     code.BRK(0);
     stats.Add(Backend::CodeStats::Chunk::Deferred, deferred_start, code.xptr<CodePtr>());
 

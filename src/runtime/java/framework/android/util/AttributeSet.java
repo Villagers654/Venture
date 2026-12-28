@@ -1,6 +1,7 @@
 package android.util;
 public interface AttributeSet {
   int getAttributeCount();
+  default String getAttributeNamespace(int index) { return null; }
   String getAttributeName(int index);
   String getAttributeValue(int index);
   String getAttributeValue(String namespace, String name);

@@ -32,3 +32,24 @@ TEST_CASE("gpu frames: a frame's time is known once its submissions are timed") 
   CHECK(gpu_ns_of(3'000) == 1'000'000);
   CHECK(gpu_ns_of(2'500) == -1);
 }
+
+TEST_CASE("gpu frames: the display controller sees complete, fixed-age frames only") {
+  using namespace venture::gpu_frames;
+  if (!enabled()) return;
+  const auto pending = submission_begins();
+  frame_ended(4'000, 11'111'111);
+  const auto dropped = submission_begins();
+  submission_dropped(submission_begins());
+  submission_timed(dropped, 10'000'000);
+  frame_ended(5'000, 11'111'111);
+  frame_ended(6'000, 11'111'111);
+  frame_ended(7'000, 11'111'111);
+  CHECK(completed_sample().frame == 0);
+  submission_timed(pending, 13'000'000);
+  CHECK(completed_sample().frame == pending);
+  CHECK(completed_sample().gpu_ns == 13'000'000);
+  frame_ended(8'000, 11'111'111);
+  CHECK(completed_sample().frame == 0);  // a dropped submission invalidates feedback
+  frame_ended(9'000, 11'111'111);
+  CHECK(completed_sample().frame == 0);  // no GPU work
+}

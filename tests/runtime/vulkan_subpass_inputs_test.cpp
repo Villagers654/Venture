@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +12,8 @@
 
 #include "common/environment.h"
 #include "gfx/multiview_resolve.h"
+#include "gfx/pipeline_library.h"
+#include "gfx/pipeline_trace.h"
 #include "hle/vulkan/internal.h"
 #include "vulkan_test_support.h"
 
@@ -233,6 +236,47 @@ TEST_CASE("Multiview subpass input probe results are kept per driver") {
   CHECK(v::cached_subpass_input_probe(file) == Probe::own_layer);
   std::filesystem::remove_all(directory);
 }
+namespace {
+// Time both compilers with the same sixteen write masks per subpass. Draw
+// with the last linked variant, which writes all four channels. Alternate
+// which compiler gets the first attempt and assert work counts, not time.
+struct Variants {
+  PFN_vkCreateGraphicsPipelines create;
+  PFN_vkDestroyPipeline destroy;
+  venture::gfx::GraphicsLibraries libraries;
+  std::chrono::nanoseconds full{}, linked{};
+  explicit Variants(VkDevice d)
+      : create(reinterpret_cast<PFN_vkCreateGraphicsPipelines>(venture::vulkan::raw_device_proc(d, "vkCreateGraphicsPipelines"))),
+        destroy(reinterpret_cast<PFN_vkDestroyPipeline>(venture::vulkan::raw_device_proc(d, "vkDestroyPipeline"))),
+        libraries(d, create, destroy) {}
+};
+thread_local Variants* variants{};
+VkResult VKAPI_CALL compile_variants(VkDevice d, VkPipelineCache cache, std::uint32_t count,
+                                     const VkGraphicsPipelineCreateInfo* info, const VkAllocationCallbacks*, VkPipeline* out) {
+  if (count != 1 || !variants) return VK_ERROR_INITIALIZATION_FAILED;
+  auto copy = *info;
+  auto blending = *info->pColorBlendState;
+  copy.pColorBlendState = &blending;
+  std::vector<VkPipelineColorBlendAttachmentState> attachments(blending.pAttachments,
+                                                             blending.pAttachments + blending.attachmentCount);
+  blending.pAttachments = attachments.data();
+  for (unsigned mask = 0; mask < 16; ++mask) {
+    for (auto& a : attachments) a.colorWriteMask = mask;
+    for (const bool link : {bool(mask & 1), !bool(mask & 1)}) {
+      VkPipeline pipeline{};
+      const auto start = std::chrono::steady_clock::now();
+      const bool done = link ? variants->libraries.link(cache, copy, pipeline)
+                             : variants->create(d, cache, 1, &copy, nullptr, &pipeline) == VK_SUCCESS;
+      (link ? variants->linked : variants->full) +=
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+      if (!done) return VK_ERROR_INITIALIZATION_FAILED;
+      if (link && mask == 15) *out = pipeline;
+      else variants->destroy(d, pipeline, nullptr);
+    }
+  }
+  return VK_SUCCESS;
+}
+}
 TEST_CASE("Multiview subpass input probe renders two views on the host GPU and its kept result decides") {
   using venture::test::vk_call;
   using Probe = venture::vulkan::SubpassInputProbe;
@@ -265,14 +309,38 @@ TEST_CASE("Multiview subpass input probe renders two views on the host GPU and i
   VkDevice device{};
   REQUIRE(vk_call("vkCreateDevice", physical, &di, nullptr, &device) == VK_SUCCESS);
   double milliseconds = 0;
-  const auto result = v::probe_subpass_inputs(physical, device, std::span(&queue, 1), &milliseconds);
+  // A cached startup probe skips the driver's first draw. Software
+  // renderers may then compile their shaders at this readback, particularly
+  // under CPU emulation. Keep the real one-second startup test below.
+  constexpr std::uint64_t readback_wait_ns = 5'000'000'000;
+  const auto result = v::probe_subpass_inputs(physical, device, std::span(&queue, 1),
+                                              &milliseconds, nullptr, readback_wait_ns);
   MESSAGE("Probe: ", result == Probe::own_layer ? "own layer" : result == Probe::other_layer ? "other layer" : "unavailable",
           " in ", milliseconds, " ms");
   CHECK(result != Probe::unavailable);
+  const bool benchmark = venture::environment::getenv("VENTURE_VK_LIBRARY_BENCH") != nullptr;
+  if (benchmark) {
+    if (venture::gfx::pipeline_libraries_enabled(device)) {
+      Variants bench(device);
+      variants = &bench;
+      const auto linked = v::probe_subpass_inputs(physical, device, std::span(&queue, 1),
+                                                  nullptr, compile_variants, readback_wait_ns);
+      variants = nullptr;
+      CHECK(linked == result);
+      const auto stats = bench.libraries.stats();
+      CHECK(stats.built == 2);
+      CHECK(stats.reused == 30);
+      CHECK(stats.linked == 32);
+      CHECK(stats.rejected == 0);
+      MESSAGE("32 variants in two stereo subpasses: ", bench.full.count() / 1000, " us full, ",
+              bench.linked.count() / 1000, " us linked (", stats.built, " libraries, ", stats.reused, " reuses)");
+    } else MESSAGE("This device does not offer fast pipeline linking");
+  }
   // A kept result stands without probing; without one the probe runs and is kept.
   VkPhysicalDeviceProperties properties{};
   vk_call("vkGetPhysicalDeviceProperties", physical, &properties);
-  const auto directory = std::filesystem::temp_directory_path() / "venture-subpass-probe-device-test";
+  const auto directory = std::filesystem::temp_directory_path() /
+      (benchmark ? "venture-subpass-probe-gpl-test" : "venture-subpass-probe-device-test");
   std::filesystem::remove_all(directory);
   const auto file = v::subpass_input_probe_file(directory, properties.vendorID, properties.deviceID,
                                                 properties.driverVersion);

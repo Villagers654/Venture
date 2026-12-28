@@ -2,6 +2,7 @@
 #include "common/android/manifest.h"
 #include "common/layoutlib_component.h"
 #include "core/process_runtime.h"
+#include "core/process_paths.h"
 #include "core/launch_payload.h"
 #include "core/java_script_loader.h"
 #include "core/a32_coverage.h"
@@ -15,6 +16,7 @@
 #include "common/log.h"
 #include "common/paths.h"
 #include "common/file_ops.h"
+#include "common/game_cache.h"
 #include "common/library/mods.h"
 #include "common/saves_migration.h"
 #include <nlohmann/json.hpp>
@@ -162,7 +164,7 @@ void configure_game(const std::filesystem::path& install,
   config.starts_on_panel = config.has_code && manifest_launches_2d(manifest, started_activity);
   if (const char* forced = environment::getenv("VENTURE_ANDROID_2D"); forced && *forced)
     config.starts_on_panel = config.launches_2d = std::string_view(forced) != "0";
-  else
+  else if (config.has_code) {
     // An app whose launch activity is 2D keeps AOSP's views in every process:
     // its VR activities are view-based too (a 2D menu that starts an AppCompat
     // VR activity in a new task). A restart into a 2D activity of a VR game
@@ -172,9 +174,16 @@ void configure_game(const std::filesystem::path& install,
     // into VR textures).
     // A game whose main thread died on API only they have gets them as well
     // (layoutlib_component::needs_2d).
-    config.launches_2d = config.has_code && (manifest_launches_2d(manifest) || config.starts_on_panel ||
-                                             android::uses_android_views(config.apk, config.package) ||
-                                             layoutlib_component::needs_2d(paths::data_dir(), config.package));
+    config.launches_2d = manifest_launches_2d(manifest) || config.starts_on_panel;
+    if (!config.launches_2d) {
+      const auto views = android::view_mode(config.apk, config.package);
+      config.launches_2d = views != android::ViewMode::none ||
+                           layoutlib_component::needs_2d(paths::data_dir(), config.package);
+      // Only a fresh launch can redirect to the SDL front end. Preserve
+      // explicit restart targets. The guest takes over XR on session creation.
+      config.starts_on_panel = started_activity.empty() && views == android::ViewMode::sdl_menu;
+    }
+  }
   log::info("launch", "Guest device identity: {} ({}){}", config.device_identity->model,
             config.device_identity->device,
             chosen ? " (player's choice)"
@@ -182,35 +191,23 @@ void configure_game(const std::filesystem::path& install,
   config.passthrough = environment::passthrough_enabled();
   config.passthrough_key = environment::passthrough_color_key();
   config.data_dir = account_data_dir(base, config.account_key, config.package, pin);
-  config.guest_cache_dir = config.data_dir / "cache";
-  config.cache_dir = base / "cache" / config.package / (pin.empty() ? std::to_string(config.version_code) : pin);
+  // Retire the old OBB aliases before adopting a cache across volumes. They
+  // can be multi-GB hard links to the installed files.
+  remove_cached_obb_aliases(base, config.package);
+  const auto cache = game_cache::prepare(base, fs::absolute(install).lexically_normal(), config.package,
+                                          pin.empty() ? std::to_string(config.version_code) : pin,
+                                          config.data_dir, config.account_key);
+  config.cache_dir = cache / game_cache::runtime;
+  config.guest_cache_dir = game_cache::account_directory(cache, config.account_key) / "cache";
   config.native_lib_dir = config.cache_dir / "lib" / config.abi;
-  // Extracted libraries and converted Java of earlier versions are only disk
-  // use once the game updated; one still in use stays until a later launch.
-  // Pinned versions' caches ("<code>-<binary>") are theirs and stay.
-  if (std::error_code ec; pin.empty() && std::filesystem::is_directory(config.cache_dir.parent_path(), ec))
-    for (const auto& entry : std::filesystem::directory_iterator(config.cache_dir.parent_path(), ec)) {
-      const auto name = paths::utf8(entry.path().filename());
-      if (name == std::to_string(config.version_code) || name.empty() ||
-          name.find_first_not_of("0123456789") != std::string::npos)
-        continue;
-      try {
-        remove_tree(base / "cache", entry.path());
-        log::info("launch", "Removed the cache of version {}", name);
-      } catch (const std::exception&) {
-      }
-    }
   std::filesystem::create_directories(config.data_dir);
   // NativeActivity receives these paths before Java Context getters can create
   // them. Android supplies existing files directories even on the first launch.
   std::filesystem::create_directories(config.data_dir / "files");
   std::filesystem::create_directories(config.data_dir / "external-data" / "files");
-  std::filesystem::create_directories(config.guest_cache_dir);
   std::filesystem::create_directories(config.native_lib_dir);
   // JDK File/ZipFile I/O needs a real host directory. Use one dedicated view
   // for Context, Environment and native VFS, with cross-volume copy fallback.
-  // Retire all legacy versioned views so updates cannot retain multi-GB files.
-  remove_cached_obb_aliases(base, config.package);
   config.obb_dir = obb_view_for(std::filesystem::absolute(install),
                                 config.data_dir / "external/Android/obb" / config.package, config.account_key);
   std::vector<std::string> obb_names;
@@ -338,21 +335,8 @@ std::vector<std::filesystem::path> extract_native_libraries() {
 std::filesystem::path resolve_guest_path(std::string_view path) {
   const auto& config = process_config();
   if (path == config.guest_apk_path()) return config.apk;
-  const std::array<std::pair<std::string, std::filesystem::path>, 13> mappings{{
-      {config.guest_native_lib_dir(), config.native_lib_dir},
-      {config.guest_data_dir() + "/cache", config.guest_cache_dir},
-      {"/data/data/" + config.package + "/cache", config.guest_cache_dir},
-      {config.guest_data_dir(), config.data_dir},
-      {"/data/data/" + config.package, config.data_dir},
-      {config.guest_obb_dir(), config.obb_dir},
-      {"/sdcard/Android/data/" + config.package, config.data_dir / "external-data"},
-      {"/sdcard/Android/obb/" + config.package, config.obb_dir},
-      {"/storage/emulated/0/Android/data/" + config.package, config.data_dir / "external-data"},
-      {"/storage/emulated/0", config.data_dir / "external"},
-      {"/data", config.data_dir / "volumes/data"},
-      {"/system", config.data_dir / "volumes/system"},
-      {"/sdcard", config.data_dir / "external"}}};
-  for (const auto& [prefix, root] : mappings) if (!root.empty() && below(path, prefix)) {
+  auto resolve = [&](std::string_view prefix, const fs::path& root) -> fs::path {
+    if (path == prefix) return root;
     auto suffix = path.substr(prefix.size());
     if (!suffix.empty()) suffix.remove_prefix(1);
     std::string escaped;
@@ -365,7 +349,22 @@ std::filesystem::path resolve_guest_path(std::string_view path) {
     if (relative.has_root_path()) return {};
     for (const auto& component : relative) if (component == "..") return {};
     return root / relative;
-  }
+  };
+  if (auto cache = guest_cache_mount(config, path)) return resolve(cache->guest, cache->host);
+  const std::array<std::pair<std::string, std::filesystem::path>, 11> mappings{{
+      {config.guest_native_lib_dir(), config.native_lib_dir},
+      {config.guest_data_dir(), config.data_dir},
+      {"/data/data/" + config.package, config.data_dir},
+      {config.guest_obb_dir(), config.obb_dir},
+      {"/sdcard/Android/data/" + config.package, config.data_dir / "external-data"},
+      {"/sdcard/Android/obb/" + config.package, config.obb_dir},
+      {"/storage/emulated/0/Android/data/" + config.package, config.data_dir / "external-data"},
+      {"/storage/emulated/0", config.data_dir / "external"},
+      {"/data", config.data_dir / "volumes/data"},
+      {"/system", config.data_dir / "volumes/system"},
+      {"/sdcard", config.data_dir / "external"}}};
+  for (const auto& [prefix, root] : mappings)
+    if (!root.empty() && below(path, prefix)) return resolve(prefix, root);
   // Explicit host paths are accepted by the runtime CLI and test runner.
   auto host = paths::from_utf8(path);
   if (std::filesystem::is_regular_file(host)) return host;

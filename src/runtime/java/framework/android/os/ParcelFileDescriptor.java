@@ -13,17 +13,17 @@ public final class ParcelFileDescriptor implements Closeable, Parcelable {
   public static final int MODE_READ_ONLY = 0x10000000, MODE_WRITE_ONLY = 0x20000000,
       MODE_READ_WRITE = 0x30000000, MODE_CREATE = 0x08000000,
       MODE_TRUNCATE = 0x04000000, MODE_APPEND = 0x02000000;
-  private final RandomAccessFile file;
+  private final Closeable file;
   private final FileDescriptor descriptor;
   private final File path;
   private final int mode;
   private int guestFd = -1;
   private boolean closed;
-  private ParcelFileDescriptor(RandomAccessFile file, File path, int mode) throws IOException {
+  private ParcelFileDescriptor(Closeable file, FileDescriptor descriptor, File path, int mode) {
     this.file = file;
     this.path = path;
     this.mode = mode;
-    descriptor = file.getFD();
+    this.descriptor = descriptor;
   }
   /** A host descriptor this object owns (AOSP's AssetManager natives make these for openFd). */
   public ParcelFileDescriptor(FileDescriptor descriptor) {
@@ -46,15 +46,25 @@ public final class ParcelFileDescriptor implements Closeable, Parcelable {
     if (access == MODE_READ_ONLY && (mode & (MODE_CREATE | MODE_TRUNCATE | MODE_APPEND)) != 0)
       throw new IllegalArgumentException("Read-only file cannot be created, truncated or appended");
     if (!path.exists() && (mode & MODE_CREATE) == 0) throw new FileNotFoundException(path.toString());
-    // Java opens a writable file for reading too; a write-only descriptor's
-    // owner simply never reads it.
-    RandomAccessFile file = new RandomAccessFile(path, access == MODE_READ_ONLY ? "r" : "rw");
+    Closeable owner = null;
     try {
+      // "wa" must append on every write, even after another writer extends
+      // the file. Seeking to EOF once cannot do that. Let the JDK open the
+      // file in append mode so streams made from getFileDescriptor inherit it.
+      if (access == MODE_WRITE_ONLY && (mode & MODE_APPEND) != 0) {
+        var output = new FileOutputStream(path, true);
+        owner = output;
+        if ((mode & MODE_TRUNCATE) != 0) output.getChannel().truncate(0);
+        return new ParcelFileDescriptor(output, output.getFD(), path, mode);
+      }
+      var file = new RandomAccessFile(path, access == MODE_READ_ONLY ? "r" : "rw");
+      owner = file;
       if ((mode & MODE_TRUNCATE) != 0) file.setLength(0);
       if ((mode & MODE_APPEND) != 0) file.seek(file.length());
-      return new ParcelFileDescriptor(file, path, mode);
+      return new ParcelFileDescriptor(file, file.getFD(), path, mode);
     } catch (IOException e) {
-      try { file.close(); } catch (IOException close) { e.addSuppressed(close); }
+      if (owner != null) try { owner.close(); } catch (IOException close) { e.addSuppressed(close); }
+      if (e instanceof FileNotFoundException missing) throw missing;
       FileNotFoundException failure = new FileNotFoundException(e.getMessage());
       failure.initCause(e); throw failure;
     }
@@ -74,7 +84,10 @@ public final class ParcelFileDescriptor implements Closeable, Parcelable {
   public static ParcelFileDescriptor adoptFd(int fd) { return new ParcelFileDescriptor(fd); }
   public FileDescriptor getFileDescriptor() { return descriptor; }
   public synchronized long getStatSize() {
-    try { return closed || file == null ? -1 : file.length(); } catch (IOException e) { return -1; }
+    if (closed || file == null) return -1;
+    try {
+      return file instanceof RandomAccessFile raf ? raf.length() : ((FileOutputStream) file).getChannel().size();
+    } catch (IOException e) { return -1; }
   }
   /** The guest descriptor for this file, opened on first use; this object still owns it. */
   public synchronized int getFd() {
@@ -116,7 +129,8 @@ public final class ParcelFileDescriptor implements Closeable, Parcelable {
   /** AOSP's hidden seekTo (AssetFileDescriptor's bounded streams). */
   public synchronized long seekTo(long position) throws IOException {
     if (file == null) throw new IOException("A native descriptor cannot seek here");
-    file.seek(position);
+    if (file instanceof RandomAccessFile raf) raf.seek(position);
+    else ((FileOutputStream) file).getChannel().position(position);
     return position;
   }
   public void closeWithError(String message) throws IOException { close(); }
@@ -145,6 +159,11 @@ public final class ParcelFileDescriptor implements Closeable, Parcelable {
   }
   public static class AutoCloseOutputStream extends FileOutputStream {
     private final ParcelFileDescriptor owner;
+    // A bounded asset cannot be written through an append-only handle.
+    protected static ParcelFileDescriptor forRegion(ParcelFileDescriptor pfd) throws IOException {
+      if (pfd.file instanceof FileOutputStream) throw new IOException("Cannot append inside a file region");
+      return pfd;
+    }
     public AutoCloseOutputStream(ParcelFileDescriptor pfd) { super(pfd.getFileDescriptor()); owner = pfd; }
     public void close() throws IOException { try { super.close(); } finally { owner.close(); } }
   }

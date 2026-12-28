@@ -189,8 +189,11 @@ final class WebRenderer {
       ui.post(() -> {
         drawing = false;
         if (destroyed) return;
-        if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h)
+        if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
           bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+          // Snapshot and view dimensions are both physical pixels.
+          bitmap.setDensity(Bitmap.DENSITY_NONE);
+        }
         bitmap.setPixels(pixels, 0, w, 0, 0, w, h);
         ui.postDelayed(() -> { if (!destroyed) view.invalidate(); }, 33);
       });

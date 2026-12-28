@@ -10,7 +10,9 @@
 // caches release memory, before any allocation fails. VENTURE_MEMORY_PRESSURE=0
 // turns the monitor off.
 namespace venture::memory_pressure {
-enum class Level : int { normal = 0, tight = 1, critical = 2 };
+// Reserve pauses optional preparation ahead of a GPU transition, without
+// forcing a texture format change or triggering low-memory callbacks.
+enum class Level : int { normal = 0, reserve, tight, critical };
 
 // Thresholds on available bytes: tight below max(2 GiB, 1/16 of the limit), critical
 // below max(1 GiB, 1/32); a raised level clears only 512 MiB above its threshold, so a
@@ -19,13 +21,22 @@ Level classify(std::uint64_t available, std::uint64_t limit, Level previous) noe
 // GPU memory: tight past 95% of the budget, critical past it; clears below 90%.
 Level classify_gpu(std::uint64_t usage, std::uint64_t budget, Level previous) noexcept;
 
+// Once per second. Target free space follows recent drops in headroom
+// (including OS budget reductions), then decays during a quiet scene.
+struct GpuReserve {
+  std::uint64_t target{}, previous_free{}, burst{};
+  unsigned quiet{};
+  bool active{};
+  bool sample(std::uint64_t usage, std::uint64_t budget) noexcept;
+};
+
 // The higher of the host and GPU levels at the last sample; normal before the first.
 Level level() noexcept;
 // Starts the monitor once per process (a no-op when turned off).
 void start();
 
 // A cache that can give memory back. Runs on the monitor thread when the level
-// rises, and again at most every 5 s while it stays raised; returns the bytes it
+// reaches tight or critical, then at most every 5 s; returns the bytes it
 // released (an estimate is fine; it goes to the log).
 void on_pressure(const char* name, std::function<std::uint64_t(Level)> release);
 // GPU memory in use and the driver's budget in bytes; false when unknown. One

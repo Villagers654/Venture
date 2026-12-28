@@ -1,4 +1,5 @@
 #include "xr/color_images.h"
+#include "xr/image_commands.h"
 #include "common/log.h"
 #include "core/wait.h"
 #include "gfx/queue_sync.h"
@@ -32,9 +33,9 @@ void check(VkResult r, const char *operation) {
     throw std::runtime_error(operation);
 }
 } // namespace
-struct ColorImages::Impl {
-  XrGraphicsBindingVulkanKHR binding;
-  PFN_vkGetInstanceProcAddr get;
+struct ColorImages::Impl : ImageDrawCommands {
+  using ImageDrawCommands::ImageDrawCommands;
+
   XrSwapchainCreateInfo info;
   VkQueue queue{};
   VkCommandPool pool{};
@@ -77,16 +78,12 @@ struct ColorImages::Impl {
   static constexpr std::size_t max_inputs = 8;
   std::vector<Input> inputs;
   VkDescriptorPool input_descriptors{};
-  template <class T> T fn(const char *name) const {
-    return reinterpret_cast<T>(get(binding.instance, name));
-  }
   std::uint32_t layers() const { return info.arraySize * info.faceCount; }
   void wait(Image &image, const char* reason = "xr_color_reuse") {
     if (!image.pending)
       return;
     const auto start = vulkan::timing_enabled() ? monotonic_ns() : 0;
-    auto result = fn<PFN_vkWaitForFences>("vkWaitForFences")(
-              binding.device, 1, &image.fence, VK_TRUE, UINT64_MAX);
+    auto result = vkWaitForFences(binding.device, 1, &image.fence, VK_TRUE, UINT64_MAX);
     if (start) vulkan::timing_host_wait(reason, monotonic_ns() - start);
     check(result, "Color wait failed");
     image.pending = false;
@@ -94,8 +91,7 @@ struct ColorImages::Impl {
   ~Impl() {
     for (auto &image : images) {
       if (image.pending)
-        fn<PFN_vkWaitForFences>("vkWaitForFences")(
-            binding.device, 1, &image.fence, VK_TRUE, UINT64_MAX);
+        vkWaitForFences(binding.device, 1, &image.fence, VK_TRUE, UINT64_MAX);
       for (auto &sub : image.subresources) {
         if (sub.framebuffer)
           fn<PFN_vkDestroyFramebuffer>("vkDestroyFramebuffer")(
@@ -477,7 +473,7 @@ struct ColorImages::Impl {
             ? 0
             : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
+    vkCmdPipelineBarrier(
         image.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
   }
@@ -507,22 +503,20 @@ struct ColorImages::Impl {
     rp.renderPass = render_pass;
     rp.framebuffer = sub.framebuffer;
     rp.renderArea = {{0, 0}, {width, height}};
-    fn<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(
-        command, &rp, VK_SUBPASS_CONTENTS_INLINE);
-    fn<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(
-        command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    fn<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets")(
+    vkCmdBeginRenderPass(command, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdBindDescriptorSets(
         command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0,
         1, &descriptor, 0, nullptr);
-    fn<PFN_vkCmdPushConstants>("vkCmdPushConstants")(
+    vkCmdPushConstants(
         command, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
         passthrough_alpha ? 64u : 48u, rows.data());
     VkViewport vp{0, 0, float(width), float(height), 0, 1};
     VkRect2D sc{{0, 0}, {width, height}};
-    fn<PFN_vkCmdSetViewport>("vkCmdSetViewport")(command, 0, 1, &vp);
-    fn<PFN_vkCmdSetScissor>("vkCmdSetScissor")(command, 0, 1, &sc);
-    fn<PFN_vkCmdDraw>("vkCmdDraw")(command, 3, 1, 0, 0);
-    fn<PFN_vkCmdEndRenderPass>("vkCmdEndRenderPass")(command);
+    vkCmdSetViewport(command, 0, 1, &vp);
+    vkCmdSetScissor(command, 0, 1, &sc);
+    vkCmdDraw(command, 3, 1, 0, 0);
+    vkCmdEndRenderPass(command);
   }
   // A view and descriptor per layer of a record_from source; null when full.
   const Input *input(VkImage image) {
@@ -586,7 +580,7 @@ struct ColorImages::Impl {
                     std::max(1u, info.height >> mip), 1};
         regions.push_back(r);
       }
-    fn<PFN_vkCmdCopyImage>("vkCmdCopyImage")(
+    vkCmdCopyImage(
         image.command, restore ? image.source : (input ? input : image.target),
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         restore ? image.target : image.source,
@@ -595,21 +589,14 @@ struct ColorImages::Impl {
   }
   void begin(Image &image) {
     wait(image);
-    check(
-        fn<PFN_vkResetFences>("vkResetFences")(binding.device, 1, &image.fence),
-        "Color fence reset failed");
-    check(
-        fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(image.command, 0),
-        "Color command reset failed");
+    check(vkResetFences(binding.device, 1, &image.fence), "Color fence reset failed");
+    check(vkResetCommandBuffer(image.command, 0), "Color command reset failed");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(image.command,
-                                                               &bi),
-          "Color command begin failed");
+    check(vkBeginCommandBuffer(image.command, &bi), "Color command begin failed");
   }
   void submit(Image &image, bool external_queue_held = false) {
-    check(fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(image.command),
-          "Color command end failed");
+    check(vkEndCommandBuffer(image.command), "Color command end failed");
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &image.command;
@@ -618,15 +605,14 @@ struct ColorImages::Impl {
                               queue == gfx::gpu_device().queue);
     if (!angle_queue)
       throw std::runtime_error("Color queue ownership failed");
-    check(fn<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &si, image.fence),
-          "Color submit failed");
+    check(vkQueueSubmit(queue, 1, &si, image.fence), "Color submit failed");
     image.pending = true;
   }
   void report(Image &image, std::uint32_t index, bool restore = false) {
     if ((!restore && !image.timing_pending) || !queries)
       return;
     std::array<std::uint64_t, 2> times{};
-    auto result = fn<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(
+    auto result = vkGetQueryPoolResults(
         binding.device, queries, 4 * index + (restore ? 2 : 0), 2,
         sizeof(times), times.data(), sizeof(std::uint64_t),
         VK_QUERY_RESULT_64_BIT);
@@ -657,9 +643,7 @@ ColorImages::ColorImages(const XrGraphicsBindingVulkanKHR &binding,
                          const XrSwapchainCreateInfo &info,
                          std::span<const XrSwapchainImageVulkanKHR> images,
                          bool binding_queue_ordered, bool passthrough_alpha)
-    : impl_(std::make_unique<Impl>()) {
-  impl_->binding = binding;
-  impl_->get = get;
+    : impl_(std::make_unique<Impl>(binding, get)) {
   impl_->info = info;
   impl_->binding_queue_ordered = binding_queue_ordered;
   impl_->passthrough_alpha = passthrough_alpha;
@@ -688,11 +672,8 @@ XrResult ColorImages::convert_from(VkImage input, std::uint32_t index, const Col
     s.report(image, index);
     s.begin(image);
     if (s.queries) {
-      s.fn<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(
-          image.command, s.queries, 4 * index, 2);
-      s.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(
-          image.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries,
-          4 * index);
+      s.vkCmdResetQueryPool(image.command, s.queries, 4 * index, 2);
+      s.vkCmdWriteTimestamp(image.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries, 4 * index);
     }
     if (!image.owns_source) {
       s.barrier(image, input, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -724,9 +705,7 @@ XrResult ColorImages::convert_from(VkImage input, std::uint32_t index, const Col
       s.barrier(image, input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (s.queries)
-      s.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(
-          image.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries,
-          4 * index + 1);
+      s.vkCmdWriteTimestamp(image.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, 4 * index + 1);
     s.submit(image, external_queue_held);
     image.initialized = true;
     image.source_initialized = true;
@@ -775,7 +754,7 @@ XrResult ColorImages::record_from(VkCommandBuffer command, VkImage source, VkIma
       b.srcAccessMask = before == VK_IMAGE_LAYOUT_UNDEFINED
                             ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
       b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-      s.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
+      s.vkCmdPipelineBarrier(
           command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
           nullptr, 1, &b);
     };
@@ -808,11 +787,8 @@ XrResult ColorImages::restore(std::uint32_t index) {
     s.report(image, index);
     s.begin(image);
     if (s.queries) {
-      s.fn<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(
-          image.command, s.queries, 4 * index + 2, 2);
-      s.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(
-          image.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries,
-          4 * index + 2);
+      s.vkCmdResetQueryPool(image.command, s.queries, 4 * index + 2, 2);
+      s.vkCmdWriteTimestamp(image.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries, 4 * index + 2);
     }
     s.barrier(image, image.source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -824,9 +800,7 @@ XrResult ColorImages::restore(std::uint32_t index) {
     s.barrier(image, image.target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (s.queries)
-      s.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(
-          image.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries,
-          4 * index + 3);
+      s.vkCmdWriteTimestamp(image.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, 4 * index + 3);
     s.submit(image);
     s.wait(image);
     s.report(image, index, true);

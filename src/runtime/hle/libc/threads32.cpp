@@ -1,5 +1,6 @@
 #include "vfs.h"
 #include "abi32.h"
+#include "thread_fast.h"
 #include "core/thread_api.h"
 #include "platform/thread_priority.h"
 #include <algorithm>
@@ -99,7 +100,8 @@ int cond_init(std::uint32_t* c, const std::uint32_t* a) {
 }
 int cond_destroy(std::uint32_t*) { return 0; }
 int cond_wake(std::uint32_t* c, int count) {
-  atom(*c).fetch_add(4, std::memory_order_release); futex_wake(h2g(c), count, sync_census::WakeSource::condition); return 0;
+  futex_advance_and_wake(*c, 4, count, sync_census::WakeSource::condition);
+  return 0;
 }
 int cond_signal(std::uint32_t* c) { return cond_wake(c, 1); }
 int cond_broadcast(std::uint32_t* c) { return cond_wake(c, INT_MAX); }
@@ -191,7 +193,8 @@ int rw_unlock(Rwlock* r) {
   } else do { if (!value) return err::eperm; }
     while (!atom(r->state).compare_exchange_weak(value, value - 1));
   if (!atom(r->waiters).load()) return 0;
-  atom(r->sequence).fetch_add(1); futex_wake(h2g(&r->sequence), INT_MAX, sync_census::WakeSource::rwlock); return 0;
+  futex_advance_and_wake(r->sequence, 1, INT_MAX, sync_census::WakeSource::rwlock);
+  return 0;
 }
 int attr_init(Attr* a) { *a = {0, 0, 1024 * 1024, 4096, 0, 0}; return 0; }
 int attr_destroy(Attr*) { return 0; }
@@ -297,9 +300,8 @@ int cond_clock_set(std::uint32_t* a, int v) {
   if (v != 0 && v != 1) return err::einval;
   *a = (*a & ~2u) | (v << 1); return 0;
 }
-}
-bool try_mutex32(CallContext& ctx, bool unlock) {
-  auto* m = static_cast<std::uint32_t*>(g2h(static_cast<std::uint32_t>(ctx.x(0))));
+template<bool unlock> bool try_mutex(CallContext& ctx) {
+  auto* m = g2h<std::uint32_t>(static_cast<std::uint32_t>(ctx.x(0)));
   if (!m) return false;
   auto state = atom(*m);
   auto value = state.load(std::memory_order_relaxed);
@@ -336,7 +338,35 @@ bool try_mutex32(CallContext& ctx, bool unlock) {
   ctx.return_x(0);
   return true;
 }
-void register_threads32_adapters(HleLibrary& lib) {
+// These operations can wake a waiter but cannot park the caller. Keep using
+// the one-word ARM cond/sem and 40-byte rwlock implementations above.
+template<class T, int (*operation)(T*)> bool complete(CallContext& ctx) {
+  auto* object = g2h<T>(static_cast<std::uint32_t>(ctx.x(0)));
+  if (!object) return false;
+  ctx.return_x(static_cast<std::uint32_t>(operation(object)));
+  return true;
+}
+template<bool writer> bool try_rw_lock(CallContext& ctx) {
+  auto* r = g2h<Rwlock>(static_cast<std::uint32_t>(ctx.x(0)));
+  if (!r) return false;
+  auto value = writer ? 0u : atom(r->state).load(std::memory_order_relaxed);
+  if (value >= UINT_MAX - 1 ||
+      !atom(r->state).compare_exchange_strong(value, writer ? UINT_MAX : value + 1, std::memory_order_acquire))
+    return false;
+  if (writer) atom(r->owner).store(owner());
+  ctx.return_x(0);
+  return true;
+}
+bool try_sem_wait(CallContext& ctx) {
+  auto* s = g2h<std::uint32_t>(static_cast<std::uint32_t>(ctx.x(0)));
+  if (!s) return false;
+  auto n = atom(*s).load(std::memory_order_relaxed);
+  if (!n || !atom(*s).compare_exchange_strong(n, n - 1, std::memory_order_acquire)) return false;
+  ctx.return_x(0);
+  return true;
+}
+}
+ThreadFast register_threads32_adapters(HleLibrary& lib) {
 #define A(n, f) abi32::adapt<&f>(n)
   A("pthread_create", create); A("pthread_getattr_np", getattr);
   A("pthread_mutex_init", mutex_init); A("pthread_mutex_destroy", mutex_destroy);
@@ -370,5 +400,14 @@ void register_threads32_adapters(HleLibrary& lib) {
   // Exported by 32-bit bionic only (after their adapters); Unity 2018 job queues wait with the relative form.
   VENTURE_LIBC_BIND(lib, "pthread_cond_timedwait_relative_np", cond_relative);
   VENTURE_LIBC_BIND(lib, "pthread_cond_timeout_np", cond_timeout_ms);
+  // Let the normal adapters retain A32 trace_enter/leave and any symbol filter.
+  if (environment::getenv("VENTURE_TRACE_A32_HLE")) return {};
+  return {
+      .mutex_lock = try_mutex<false>, .mutex_unlock = try_mutex<true>,
+      .cond_signal = complete<std::uint32_t, cond_signal>, .cond_broadcast = complete<std::uint32_t, cond_broadcast>,
+      .rw_read = try_rw_lock<false>, .rw_write = try_rw_lock<true>,
+      .rw_tryread = complete<Rwlock, rw_tryread>, .rw_trywrite = complete<Rwlock, rw_trywrite>,
+      .rw_unlock = complete<Rwlock, rw_unlock>,
+      .sem_post = complete<std::uint32_t, sem_post>, .sem_wait = try_sem_wait, .sem_try = complete<std::uint32_t, sem_try>};
 }
 }

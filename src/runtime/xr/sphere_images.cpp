@@ -1,4 +1,5 @@
 #include "xr/sphere_images.h"
+#include "xr/image_commands.h"
 #include "common/log.h"
 #include "gfx/gpu_device.h"
 #include "gfx/queue_sync.h"
@@ -25,9 +26,9 @@ void check(VkResult r, const char *operation) {
 }
 constexpr std::uint32_t max_sources = 64;
 } // namespace
-struct SphereImages::Impl {
-  XrGraphicsBindingVulkanKHR binding;
-  PFN_vkGetInstanceProcAddr get;
+struct SphereImages::Impl : ImageDrawCommands {
+  using ImageDrawCommands::ImageDrawCommands;
+
   XrSwapchainCreateInfo info;
   LayerFrame *frame{};
   VkDescriptorSetLayout descriptor_layout{};
@@ -56,7 +57,6 @@ struct SphereImages::Impl {
     std::array<VkFramebuffer, 2> framebuffers{};
   };
   std::vector<Target> targets;
-  template <class T> T fn(const char *name) const { return reinterpret_cast<T>(get(binding.instance, name)); }
   // Recorded commands may still use these objects.
   void wait_all() { frame->idle(); }
   void destroy(Source &source) {
@@ -117,11 +117,21 @@ struct SphereImages::Impl {
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     sub.colorAttachmentCount = 1;
     sub.pColorAttachments = &ref;
+    // Consecutive submissions can reuse the same eye image. UNDEFINED
+    // discards the contents, but the automatic layout transition still
+    // writes the attachment and must follow the previous pass's store.
+    VkSubpassDependency reuse{};
+    reuse.srcSubpass = VK_SUBPASS_EXTERNAL;
+    reuse.dstSubpass = 0;
+    reuse.srcStageMask = reuse.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    reuse.srcAccessMask = reuse.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rp.attachmentCount = 1;
     rp.pAttachments = &attachment;
     rp.subpassCount = 1;
     rp.pSubpasses = &sub;
+    rp.dependencyCount = 1;
+    rp.pDependencies = &reuse;
     check(fn<PFN_vkCreateRenderPass>("vkCreateRenderPass")(binding.device, &rp, nullptr, &render_pass),
           "Sphere render pass failed");
     VkSamplerCreateInfo sc{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -288,9 +298,7 @@ struct SphereImages::Impl {
 SphereImages::SphereImages(const XrGraphicsBindingVulkanKHR &binding, PFN_vkGetInstanceProcAddr get,
                            const XrSwapchainCreateInfo &target, std::span<const XrSwapchainImageVulkanKHR> images,
                            LayerFrame &frame)
-    : impl_(std::make_unique<Impl>()) {
-  impl_->binding = binding;
-  impl_->get = get;
+    : impl_(std::make_unique<Impl>(binding, get)) {
   impl_->info = target;
   impl_->info.next = nullptr;
   impl_->frame = &frame;
@@ -440,9 +448,9 @@ XrResult SphereImages::record(VkCommandBuffer command, std::uint32_t index, std:
       b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, found->second.layers};
       b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
       b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-      s.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
-                                                             nullptr, 1, &b);
+      s.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &b);
       found->second.readable = true;
     }
     for (std::uint32_t eye = 0; eye < 2; ++eye) {
@@ -453,25 +461,25 @@ XrResult SphereImages::record(VkCommandBuffer command, std::uint32_t index, std:
       rp.renderArea = {{0, 0}, {s.info.width, s.info.height}};
       rp.clearValueCount = 1;
       rp.pClearValues = &clear;
-      s.fn<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(command, &rp, VK_SUBPASS_CONTENTS_INLINE);
-      s.fn<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(command, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline);
+      s.vkCmdBeginRenderPass(command, &rp, VK_SUBPASS_CONTENTS_INLINE);
+      s.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline);
       VkViewport vp{0, 0, float(s.info.width), float(s.info.height), 0, 1};
-      s.fn<PFN_vkCmdSetViewport>("vkCmdSetViewport")(command, 0, 1, &vp);
+      s.vkCmdSetViewport(command, 0, 1, &vp);
       for (const auto &draw : draws) {
+        if (draw.eye != eye || !draw.area.extent.width || !draw.area.extent.height) continue;
         auto found = s.sources.find(draw.source);
-        if (draw.eye != eye || found == s.sources.end() || !found->second.filled) continue;
-        if (!draw.area.extent.width || !draw.area.extent.height) continue;
+        if (found == s.sources.end() || !found->second.filled) continue;
         // Only the pixels the layer can cover are shaded.
-        s.fn<PFN_vkCmdSetScissor>("vkCmdSetScissor")(command, 0, 1, &draw.area);
-        s.fn<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets")(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                                     s.pipeline_layout, 0, 1,
-                                                                     &found->second.descriptor, 0, nullptr);
-        s.fn<PFN_vkCmdPushConstants>("vkCmdPushConstants")(command, s.pipeline_layout,
-                                                           VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants),
-                                                           draw.constants.data());
-        s.fn<PFN_vkCmdDraw>("vkCmdDraw")(command, 3, 1, 0, 0);
+        s.vkCmdSetScissor(command, 0, 1, &draw.area);
+        s.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  s.pipeline_layout, 0, 1,
+                                  &found->second.descriptor, 0, nullptr);
+        s.vkCmdPushConstants(command, s.pipeline_layout,
+                             VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants),
+                             draw.constants.data());
+        s.vkCmdDraw(command, 3, 1, 0, 0);
       }
-      s.fn<PFN_vkCmdEndRenderPass>("vkCmdEndRenderPass")(command);
+      s.vkCmdEndRenderPass(command);
     }
     // External images go back to the layout their owner expects.
     for (const auto &draw : draws) {
@@ -485,9 +493,9 @@ XrResult SphereImages::record(VkCommandBuffer command, std::uint32_t index, std:
       b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, found->second.layers};
       b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
       b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-      s.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(command, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
-                                                             nullptr, 1, &b);
+      s.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &b);
       found->second.readable = false;
     }
     return XR_SUCCESS;
@@ -497,9 +505,9 @@ XrResult SphereImages::record(VkCommandBuffer command, std::uint32_t index, std:
     return XR_ERROR_RUNTIME_FAILURE;
   }
 }
-struct LayerFrame::Impl {
-  XrGraphicsBindingVulkanKHR binding;
-  PFN_vkGetInstanceProcAddr get;
+struct LayerFrame::Impl : ImageCommands {
+  using ImageCommands::ImageCommands;
+
   VkQueue queue{};
   VkCommandPool pool{};
   VkQueryPool queries{};
@@ -514,7 +522,6 @@ struct LayerFrame::Impl {
   std::array<Slot, 3> slots{};
   std::uint32_t next = 0;
   bool recording = false;
-  template <class T> T fn(const char *name) const { return reinterpret_cast<T>(get(binding.instance, name)); }
   void initialize() {
     if (pool) return;
     fn<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(binding.device, binding.queueFamilyIndex, binding.queueIndex, &queue);
@@ -554,16 +561,15 @@ struct LayerFrame::Impl {
   }
   void wait(Slot &slot) {
     if (!slot.pending) return;
-    check(fn<PFN_vkWaitForFences>("vkWaitForFences")(binding.device, 1, &slot.fence, VK_TRUE, UINT64_MAX),
+    check(vkWaitForFences(binding.device, 1, &slot.fence, VK_TRUE, UINT64_MAX),
           "Layer wait failed");
     slot.pending = false;
     if (slot.timed) {
       slot.timed = false;
       std::uint64_t ticks[2]{};
       const auto index = std::uint32_t(&slot - slots.data());
-      if (fn<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(binding.device, queries, 2 * index, 2, sizeof(ticks),
-                                                                 ticks, sizeof(ticks[0]),
-                                                                 VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+      if (vkGetQueryPoolResults(binding.device, queries, 2 * index, 2, sizeof(ticks),
+                                ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         vulkan::XrCopySample sample{"layer_draw", vulkan::timing_frame(), 0, 0, 0, 0, 0,
                                     std::uint64_t(double(ticks[0]) * period), std::uint64_t(double(ticks[1]) * period)};
         gpu_ns = sample.vk_end_ns - sample.vk_begin_ns;
@@ -573,7 +579,7 @@ struct LayerFrame::Impl {
   }
   ~Impl() {
     for (auto &slot : slots)
-      if (slot.pending) fn<PFN_vkWaitForFences>("vkWaitForFences")(binding.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+      if (slot.pending) vkWaitForFences(binding.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
     for (auto &slot : slots)
       if (slot.fence) fn<PFN_vkDestroyFence>("vkDestroyFence")(binding.device, slot.fence, nullptr);
     if (queries) fn<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(binding.device, queries, nullptr);
@@ -581,10 +587,7 @@ struct LayerFrame::Impl {
   }
 };
 LayerFrame::LayerFrame(const XrGraphicsBindingVulkanKHR &binding, PFN_vkGetInstanceProcAddr get)
-    : impl_(std::make_unique<Impl>()) {
-  impl_->binding = binding;
-  impl_->get = get;
-}
+    : impl_(std::make_unique<Impl>(binding, get)) {}
 LayerFrame::~LayerFrame() = default;
 std::uint64_t LayerFrame::last_gpu_ns() const { return impl_->gpu_ns; }
 VkCommandBuffer LayerFrame::begin() {
@@ -595,15 +598,15 @@ VkCommandBuffer LayerFrame::begin() {
     auto &slot = f.slots[f.next];
     if (f.recording) return slot.command;
     f.wait(slot);
-    check(f.fn<PFN_vkResetFences>("vkResetFences")(f.binding.device, 1, &slot.fence), "Layer fence reset failed");
-    check(f.fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(slot.command, 0), "Layer command reset failed");
+    check(f.vkResetFences(f.binding.device, 1, &slot.fence), "Layer fence reset failed");
+    check(f.vkResetCommandBuffer(slot.command, 0), "Layer command reset failed");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(f.fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(slot.command, &bi), "Layer command begin failed");
+    check(f.vkBeginCommandBuffer(slot.command, &bi), "Layer command begin failed");
     if (f.queries) {
-      f.fn<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(slot.command, f.queries, 2 * f.next, 2);
-      f.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(slot.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                                           f.queries, 2 * f.next);
+      f.vkCmdResetQueryPool(slot.command, f.queries, 2 * f.next, 2);
+      f.vkCmdWriteTimestamp(slot.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            f.queries, 2 * f.next);
     }
     f.recording = true;
     return slot.command;
@@ -620,16 +623,16 @@ XrResult LayerFrame::submit() {
   f.recording = false;
   try {
     if (f.queries)
-      f.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(slot.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                                           f.queries, 2 * f.next + 1);
-    check(f.fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(slot.command), "Layer command end failed");
+      f.vkCmdWriteTimestamp(slot.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            f.queries, 2 * f.next + 1);
+    check(f.vkEndCommandBuffer(slot.command), "Layer command end failed");
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.command;
     std::lock_guard queue_lock(*gfx::queue_mutex(f.queue));
     HostQueueLock angle_queue(f.queue == gfx::gpu_device().queue);
     if (!angle_queue) throw std::runtime_error("Layer queue ownership failed");
-    check(f.fn<PFN_vkQueueSubmit>("vkQueueSubmit")(f.queue, 1, &si, slot.fence), "Layer submit failed");
+    check(f.vkQueueSubmit(f.queue, 1, &si, slot.fence), "Layer submit failed");
     slot.pending = true;
     slot.timed = f.queries != VK_NULL_HANDLE;
     f.next = (f.next + 1) % std::uint32_t(f.slots.size());
@@ -643,7 +646,7 @@ XrResult LayerFrame::submit() {
 void LayerFrame::abandon() {
   auto &f = *impl_;
   if (!std::exchange(f.recording, false)) return;
-  if (f.fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(f.slots[f.next].command, 0) != VK_SUCCESS) f.failed = true;
+  if (f.vkResetCommandBuffer(f.slots[f.next].command, 0) != VK_SUCCESS) f.failed = true;
 }
 void LayerFrame::idle() {
   auto &f = *impl_;

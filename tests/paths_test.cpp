@@ -1,7 +1,12 @@
 #include "common/environment.h"
 #include "common/file_ops.h"
+#include "common/platform/read_file.h"
 #include <doctest/doctest.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <exception>
 #include <fstream>
 #include <set>
@@ -54,14 +59,14 @@ TEST_CASE("OBB file publication and cleanup support long per-account paths") {
   remove_tree(root, target);
   CHECK_FALSE(fs::exists(target));
 }
-TEST_CASE("local readers permit atomic publication and see a complete generation") {
+static void check_publication(std::size_t first_size, std::size_t second_size, int rounds) {
   const auto root = fs::temp_directory_path() / ("venture-read-" + random_account_key());
   struct Cleanup {
     fs::path root;
     ~Cleanup() { remove_tree(root.parent_path(), root); }
   } cleanup{root};
   const auto file = root / "manifest";
-  const std::string first(4 * 1024 * 1024, 'A'), second(first.size(), 'B');
+  const std::string first(first_size, 'A'), second(second_size, 'B');
   paths::atomic_write(file, first);
   std::atomic<bool> ready = false, done = false;
   std::exception_ptr reader_error, writer_error;
@@ -81,7 +86,7 @@ TEST_CASE("local readers permit atomic publication and see a complete generation
   });
   while (!ready) std::this_thread::yield();
   try {
-    for (int i = 0; i < 32; ++i) paths::atomic_write(file, i % 2 ? first : second);
+    for (int i = 0; i < rounds; ++i) paths::atomic_write(file, i % 2 ? first : second);
   } catch (...) { writer_error = std::current_exception(); }
   done = true;
   reader.join();
@@ -96,7 +101,7 @@ TEST_CASE("local readers permit atomic publication and see a complete generation
   }
   INFO(reader_message, " / ", writer_message);
   CHECK_FALSE(reader_error);
-  CHECK_FALSE(writer_error);
+  REQUIRE_FALSE(writer_error);
   CHECK(reads > 0);
   CHECK(paths::read(file) == first);
   CHECK(paths::read(root / "manifest", first.size()) == first);
@@ -104,6 +109,98 @@ TEST_CASE("local readers permit atomic publication and see a complete generation
   paths::atomic_write(file, "");
   CHECK(paths::read(file).empty());
   CHECK_THROWS(paths::read(root / "absent"));
+}
+
+TEST_CASE("local readers permit atomic publication and see a complete generation") {
+  check_publication(4u << 20, 4u << 20, 32);
+  check_publication(127, 16385, 512);
+}
+
+TEST_CASE("local file reads require complete chunks") {
+  using paths::detail::read_sized;
+  unsigned calls = 0;
+  const auto parts = [&](char* out, std::size_t size) noexcept {
+    const auto n = std::min<std::size_t>(size, 7);
+    std::fill_n(out, n, static_cast<char>('a' + calls++));
+    return n;
+  };
+  CHECK(read_sized(0, parts).empty());
+  CHECK(calls == 0);
+  CHECK(read_sized(17, parts) == "aaaaaaabbbbbbbccc");
+  CHECK(calls == 3);
+  const auto truncated = [&](char* out, std::size_t size) noexcept {
+    return calls == 3 ? parts(out, size) : std::size_t{0};
+  };
+  CHECK_THROWS_AS(read_sized(8, truncated), std::runtime_error);
+  CHECK(calls == 4);
+}
+
+TEST_CASE("local file reads keep binary bytes and enforce limits") {
+  const auto root = fs::temp_directory_path() / ("venture-binary-" + random_account_key());
+  struct Cleanup { fs::path root; ~Cleanup() { remove_tree(root.parent_path(), root); } } cleanup{root};
+  const auto file = root / "cache";
+  for (const auto length : {0u, 1u, 15u, 16u, 22u, 23u, 4097u, 16383u, 16384u, 16385u, 131111u}) {
+    CAPTURE(length);
+    std::string value(length, '\0');
+    for (unsigned i = 0; i < length; ++i) value[i] = char(i * 17u);
+    paths::atomic_write(file, value);
+    CHECK(paths::read(file, length) == value);
+    if (length) CHECK_THROWS_AS(paths::read(file, length - 1), std::runtime_error);
+  }
+  CHECK_THROWS_AS(paths::read(root), std::runtime_error);
+#ifdef _WIN32
+  // Holding delete access makes this read fail if it loses FILE_SHARE_DELETE.
+  struct Owner {
+    HANDLE handle;
+    ~Owner() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+  } owner{CreateFileW(file.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+  REQUIRE(owner.handle != INVALID_HANDLE_VALUE);
+  CHECK(paths::read(file).size() == 131111);
+#endif
+#ifdef __linux__
+  // procfs reports size zero even when the file has content.
+  const fs::path comm = "/proc/self/comm";
+  if (fs::exists(comm)) {
+    const auto name = paths::read(comm);
+    REQUIRE(!name.empty());
+    CHECK(paths::read(comm, name.size()) == name);
+    CHECK_THROWS_AS(paths::read(comm, name.size() - 1), std::runtime_error);
+  }
+#endif
+}
+
+TEST_CASE("cache file read benchmark" * doctest::skip()) {
+  const auto root = fs::temp_directory_path() / ("venture-read-bench-" + random_account_key());
+  struct Cleanup { fs::path root; ~Cleanup() { remove_tree(root.parent_path(), root); } } cleanup{root};
+  const auto file = root / "cache";
+  using Clock = std::chrono::steady_clock;
+  struct Input { unsigned size, iterations; };
+  // Warm OS page cache, from a small manifest up to a shader cache.
+  for (auto [size, iterations] : {Input{256, 1024}, Input{65536, 256},
+                                 Input{4u << 20, 8}, Input{16u << 20, 2}}) {
+    CAPTURE(size);
+    std::string input(size, '\0');
+    for (unsigned i = 0; i < size; ++i) input[i] = char(i * 37u + (i >> 9));
+    paths::atomic_write(file, input);
+    REQUIRE(paths::read(file, size) == input);
+    std::array<double, 7> samples;
+    std::size_t expected = 0;
+    for (unsigned i = 0; i < iterations; ++i)
+      expected += input.size() + static_cast<unsigned char>(input[(i * 9973u) % size]);
+    for (auto& sample : samples) {
+      std::size_t sum = 0;
+      const auto start = Clock::now();
+      for (unsigned i = 0; i < iterations; ++i) {
+        const auto text = paths::read(file, size);
+        sum += text.size() + static_cast<unsigned char>(text.at((i * 9973u) % size));
+      }
+      sample = std::chrono::duration<double, std::nano>(Clock::now() - start).count() / iterations;
+      REQUIRE(sum == expected);
+    }
+    std::sort(samples.begin(), samples.end());
+    std::printf("cache_read bytes=%u count=%u ns=%.2f\n", size, iterations, samples[3]);
+  }
 }
 
 TEST_CASE("file replacement preserves an open reader and failed publication") {

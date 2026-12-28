@@ -115,6 +115,20 @@ public final class Gamepads {
     return false;
   }
 
+  // MotionEvent's scalar factory has no tool type. The emulated headset
+  // touchpad, unlike a generic synthetic pointer, reports a finger.
+  static MotionEvent touchEvent(long down, long now, int action, float x, float y) {
+    MotionEvent.PointerProperties finger = new MotionEvent.PointerProperties();
+    finger.id = 0;
+    finger.toolType = MotionEvent.TOOL_TYPE_FINGER;
+    MotionEvent.PointerCoords point = new MotionEvent.PointerCoords();
+    point.x = x;
+    point.y = y;
+    point.pressure = point.size = 1;
+    return MotionEvent.obtain(down, now, action, 1, new MotionEvent.PointerProperties[]{finger},
+        new MotionEvent.PointerCoords[]{point}, 0, 0, 1, 1, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0);
+  }
+
   /** Applies a batch of host records: device changes, then events to the sink. Main thread. */
   public static void dispatch(int[] r) {
     long now = SystemClock.uptimeMillis();
@@ -154,9 +168,7 @@ public final class Gamepads {
           float x = r[i + 3] / 1000f * metrics.widthPixels, y = r[i + 4] / 1000f * metrics.heightPixels;
           i += 5;
           if (action == MotionEvent.ACTION_DOWN) touchDown = now;
-          MotionEvent event = MotionEvent.obtain(touchDown, now, action, x, y, 0);
-          event.setSource(0x1002);  // InputDevice.SOURCE_TOUCHSCREEN
-          send(event);
+          send(touchEvent(touchDown, now, action, x, y));
         }
         case DEVICE -> {
           if (i + 6 >= r.length) return;

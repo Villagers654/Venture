@@ -206,7 +206,12 @@ TEST_CASE("a pinned version installs beside the game's own install and uninstall
   const auto own_view = data / "data/users/local/com.example.versions/external/Android/obb/com.example.versions";
   const auto pinned_data = data / "data/users/local/com.example.versions@11-456700";
   const auto pinned_view = pinned_data / "external/Android/obb/com.example.versions";
+  const auto own_cache = by_id("123456")->directory / ".venture-cache";
+  const auto custom = directory.root / ".venture-cache/com.example.versions";
+  paths::atomic_write(data / "settings.json", Json{{"cacheDirectory", paths::utf8(directory.root)}}.dump());
   for (auto file : {own_view / "main.12.com.example.versions.obb", pinned_view / "main.11.com.example.versions.obb",
+                    own_cache / "runtime/jit-blocks/file", old.directory / ".venture-cache/users/local/cache/x",
+                    custom / "12/runtime/java/classes.jar", custom / "11-456700/runtime/java/classes.jar",
                     pinned_data / "files/save.dat", data / "cache/com.example.versions/12/lib/x.so",
                     data / "cache/com.example.versions/11-456700/lib/x.so"})
     paths::atomic_write(file, "x");
@@ -214,6 +219,9 @@ TEST_CASE("a pinned version installs beside the game's own install and uninstall
   CHECK_FALSE(fs::exists(old.directory));
   CHECK_FALSE(fs::exists(pinned_view));
   CHECK_FALSE(fs::exists(data / "cache/com.example.versions/11-456700"));
+  CHECK_FALSE(fs::exists(custom / "11-456700"));
+  CHECK(fs::exists(custom / "12/runtime/java/classes.jar"));
+  CHECK(fs::exists(own_cache / "runtime/jit-blocks/file"));
   CHECK(fs::exists(pinned_data / "files/save.dat"));
   CHECK(fs::exists(own_view / "main.12.com.example.versions.obb"));
   CHECK(fs::exists(data / "cache/com.example.versions/12/lib/x.so"));

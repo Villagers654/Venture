@@ -7,6 +7,7 @@
 #include <string>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -16,6 +17,7 @@
 #include <thread>
 #include <vector>
 #include "common/environment.h"
+#include "common/process.h"
 #include "gfx/pipeline_trace.h"
 #include "hle/vulkan/deferred_recording.h"
 
@@ -563,12 +565,23 @@ TEST_CASE("Commands after binding a pending compute pipeline replay in order at 
   CHECK(bad_copies() == 0);
 }
 
-TEST_CASE("Persistent pipeline cache retries VK_INCOMPLETE when saving on device release") {
+TEST_CASE("Persistent pipeline cache isolates writers, retries VK_INCOMPLETE and checks reloads") {
   struct CacheDriver {
     static std::atomic<unsigned>& fills() { static std::atomic<unsigned> n{0}; return n; }
-    static const std::string& payload() { static const std::string s = "VENTURE_CACHE_V1"; return s; }
-    static VkResult VKAPI_CALL create_cache(VkDevice, const VkPipelineCacheCreateInfo*, const VkAllocationCallbacks*,
+    static const std::string& payload() {
+      static const std::string bytes = [] {
+        VkPipelineCacheHeaderVersionOne header{sizeof(VkPipelineCacheHeaderVersionOne),
+                                               VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 1234, 5678, {}};
+        return std::string(reinterpret_cast<const char*>(&header), sizeof(header)) + "driver payload";
+      }();
+      return bytes;
+    }
+    static std::string& input() { static std::string bytes; return bytes; }
+    static VkResult VKAPI_CALL create_cache(VkDevice, const VkPipelineCacheCreateInfo* info, const VkAllocationCallbacks*,
                                             VkPipelineCache* out) {
+      input().clear();
+      if (info->initialDataSize)
+        input().assign(static_cast<const char*>(info->pInitialData), info->initialDataSize);
       *out = reinterpret_cast<VkPipelineCache>(0x5555);
       return VK_SUCCESS;
     }
@@ -601,19 +614,20 @@ TEST_CASE("Persistent pipeline cache retries VK_INCOMPLETE when saving on device
   };
   CacheDriver::fills() = 0;
 
-  const auto temp_dir = std::filesystem::temp_directory_path() / "venture_pipeline_cache_retry_test";
-  std::error_code ec;
-  std::filesystem::remove_all(temp_dir, ec);
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      std::format("venture_pipeline_cache_{}_{}", venture::current_process_id(),
+                  std::chrono::steady_clock::now().time_since_epoch().count());
+  REQUIRE(std::filesystem::create_directory(temp_dir));
   struct EnvGuard {
     std::filesystem::path dir;
     std::string previous;
     bool had_previous = false;
     explicit EnvGuard(std::filesystem::path d) : dir(std::move(d)) {
-      if (const auto* old = std::getenv("VENTURE_VK_PIPELINE_CACHE_DIR")) {
+      if (const auto* old = venture::environment::getenv("VENTURE_VK_PIPELINE_CACHE_DIR")) {
         had_previous = true;
         previous = old;
       }
-      set(dir.string().c_str());
+      set(venture::paths::utf8(dir).c_str());
     }
     ~EnvGuard() {
       set(had_previous ? previous.c_str() : "");
@@ -622,7 +636,7 @@ TEST_CASE("Persistent pipeline cache retries VK_INCOMPLETE when saving on device
     }
     static void set(const char* value) {
 #ifdef _WIN32
-      _putenv_s("VENTURE_VK_PIPELINE_CACHE_DIR", value);
+      _wputenv_s(L"VENTURE_VK_PIPELINE_CACHE_DIR", venture::paths::from_utf8(value).c_str());
 #else
       if (*value) setenv("VENTURE_VK_PIPELINE_CACHE_DIR", value, 1); else unsetenv("VENTURE_VK_PIPELINE_CACHE_DIR");
 #endif
@@ -632,8 +646,20 @@ TEST_CASE("Persistent pipeline cache retries VK_INCOMPLETE when saving on device
 
   FakeHandle cache_device_object;
   const auto cache_device = reinterpret_cast<VkDevice>(&cache_device_object);
-  venture::gfx::register_pipeline_device(cache_device, CacheDriver::cache_gdpa, false,
-                                         venture::profile::PipelineSource::guest, false);
+  const auto open = [&] {
+    venture::gfx::register_pipeline_device(cache_device, CacheDriver::cache_gdpa, false,
+                                           venture::profile::PipelineSource::guest, false);
+  };
+  const auto saved_path = temp_dir / "vk-pipeline-cache.bin";
+  const auto stale = temp_dir / std::format("vk-pipeline-cache.bin.{}.0.tmp", venture::current_process_id());
+  // A prior process with this PID did not finish its first save.
+  venture::paths::atomic_write(stale, "partial");
+  const auto other_path = temp_dir / "vk-pipeline-cache.bin.tmp";
+  // Another saver opened the old shared temporary and has buffered a short
+  // write. Flushing it later must not change this device's published bytes.
+  std::ofstream other(other_path, std::ios::binary);
+  REQUIRE(other.good());
+  open();
   auto create_pipelines = proc<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines");
   { std::lock_guard lock(driver.mutex); driver.hold = false; driver.created.clear(); driver.destroyed.clear(); }
   Description description(0xc80);
@@ -642,9 +668,33 @@ TEST_CASE("Persistent pipeline cache retries VK_INCOMPLETE when saving on device
   venture::gfx::release_pipeline_device(cache_device);
 
   CHECK(CacheDriver::fills().load() == 2);
-  const auto saved_path = temp_dir / "vk-pipeline-cache.bin";
+  other << "other";
+  other.close();
+  REQUIRE(other.good());
   REQUIRE(std::filesystem::exists(saved_path));
-  std::ifstream in(saved_path, std::ios::binary);
-  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  CHECK(content == CacheDriver::payload());
+  CHECK(venture::paths::read(saved_path) == CacheDriver::payload());
+  REQUIRE(std::filesystem::exists(other_path));
+  CHECK(venture::paths::read(other_path) == "other");
+  CHECK(venture::paths::read(stale) == "partial");
+
+  auto reload = [&](const std::string& bytes) {
+    std::ofstream out(saved_path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), std::streamsize(bytes.size()));
+    out.close();
+    REQUIRE(out.good());
+    open();
+    venture::gfx::release_pipeline_device(cache_device);
+    return CacheDriver::input();
+  };
+  const auto& valid = CacheDriver::payload();
+  CHECK(reload(valid) == valid);
+  const auto header = valid.substr(0, sizeof(VkPipelineCacheHeaderVersionOne));
+  CHECK(reload(header) == header);
+  CHECK(reload(valid.substr(0, sizeof(VkPipelineCacheHeaderVersionOne) - 1)).empty());
+  auto bad = valid;
+  bad[0] = 0;  // Wrong declared header length.
+  CHECK(reload(bad).empty());
+  bad = valid;
+  std::memset(bad.data() + offsetof(VkPipelineCacheHeaderVersionOne, headerVersion), 0xff, sizeof(std::uint32_t));
+  CHECK(reload(bad).empty());
 }

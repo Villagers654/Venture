@@ -126,6 +126,21 @@ TEST_CASE("JIT block list persists validated module-relative hints per thread na
   JitBlockList other; other.name("Other", false);
   CHECK(drain(other).empty());
   {
+    const auto hints = cache_directory / "Second-64.vhl";
+    paths::atomic_write(hints, hint_file({modules[0], "stale"}, {
+        {0, 0x184, 0}, {0, 0x180, mode}, {0, 0x180, 2ull << 56}, {0, 0x180, 1},
+        {0, 0x181, 0}, {0, 0x1000, 0}, {0, ~0ull, 0}, {1, 0x180, 0}}));
+    paths::atomic_write(cache_directory / "Bad-64.vhl", "VHL1");
+    paths::atomic_write(cache_directory / "Other-32.vhl", hint_file(modules, {{0, 0x180, 0}}));
+    std::filesystem::last_write_time(cache, std::filesystem::last_write_time(hints) - std::chrono::seconds(5));
+    const auto run = [] { return false; };
+    CHECK(JitBlockList::refresh_hints(16, run) == std::vector<std::uint64_t>{entry + 4, entry | mode});
+    CHECK(JitBlockList::refresh_hints(1, run) == std::vector<std::uint64_t>{entry + 4});
+    CHECK(JitBlockList::refresh_hints(16, [] { return true; }).empty());
+    for (const auto& file : {hints, cache_directory / "Bad-64.vhl", cache_directory / "Other-32.vhl"})
+      std::filesystem::remove(file);
+  }
+  {
     // A hint compiled again counts from its latest compilation: A, B, A, C saves as B, A, C.
     JitBlockList order; order.name("Order", false);
     for (const auto m : {1ull, 2ull, 1ull, 3ull}) order.record(entry | (m << 56));

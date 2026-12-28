@@ -6,6 +6,16 @@ import java.util.List;
 
 /** The hosted application is the sole Android process in this runtime. */
 public class ActivityManager {
+  // Layoutlib uses Android's complete service interface. Its generated
+  // Default supplies the methods that the local renderer never calls.
+  private static final class Service extends IActivityManager.Default {
+    static final Service INSTANCE = new Service();
+    private final android.os.Binder binder = new android.os.Binder();
+    private Service() { binder.attachInterface(this, "android.app.IActivityManager"); }
+    @Override public android.os.IBinder asBinder() { return binder; }
+  }
+  public static IActivityManager getService() { return Service.INSTANCE; }
+
   // AOSP frameworks/base/core/java/android/app/ActivityManager.java, API 32.
   public static class RunningAppProcessInfo {
     public static final int IMPORTANCE_FOREGROUND = 100, IMPORTANCE_BACKGROUND = 400;

@@ -105,6 +105,19 @@ public class AudioManager {
           "AudioManager", "Device inventory failed: " + failure.getClass().getSimpleName());
     }
   }
+  // The host reports music activity, but exposes no individual players or playback events.
+  public java.util.List<AudioPlaybackConfiguration> getActivePlaybackConfigurations() {
+    return new java.util.ArrayList<>();
+  }
+  public abstract static class AudioPlaybackCallback {
+    public void onPlaybackConfigChanged(java.util.List<AudioPlaybackConfiguration> configs) {}
+  }
+  public void registerAudioPlaybackCallback(AudioPlaybackCallback cb, android.os.Handler handler) {
+    java.util.Objects.requireNonNull(cb);
+  }
+  public void unregisterAudioPlaybackCallback(AudioPlaybackCallback cb) {
+    java.util.Objects.requireNonNull(cb);
+  }
   public java.util.List<AudioRecordingConfiguration> getActiveRecordingConfigurations() {
     var list = new java.util.ArrayList<AudioRecordingConfiguration>();
     for (AudioRecord record : AudioRecord.active)
@@ -139,9 +152,36 @@ public class AudioManager {
   public int getStreamMinVolume(int stream) {
     return 0;
   }
-  public synchronized void setStreamVolume(int stream, int v, int flags) {
-    volume = Math.max(0, Math.min(v, 15));
-    android.util.Log.w("AudioManager", "Volume policy updated; host audio gain bridge unavailable");
+  public void setStreamVolume(int stream, int v, int flags) {
+    synchronized (this) {
+      if (!changeVolume(v)) return;
+    }
+    notifyVolume(stream);
+  }
+  private boolean changeVolume(int requested) {
+    int next = Math.max(0, Math.min(requested, 15));
+    if (next == volume) return false;
+    volume = next;
+    return true;
+  }
+  private static void notifyVolume(int stream) {
+    // A synchronous observer can call back into AudioManager.
+    String name = switch (stream) {
+      case STREAM_VOICE_CALL -> "voice";
+      case STREAM_SYSTEM -> "system";
+      case STREAM_RING -> "ring";
+      case STREAM_MUSIC -> "music";
+      case STREAM_ALARM -> "alarm";
+      case STREAM_NOTIFICATION -> "notification";
+      case 6 -> "bluetooth_sco";
+      case STREAM_DTMF -> "dtmf";
+      case STREAM_ACCESSIBILITY -> "accessibility";
+      default -> null;
+    };
+    if (name != null) com.venture.runtime.ContentChanges.current().notifyChange(
+        android.provider.Settings.System.getUriFor("volume_" + name), null, 0);
+    if (com.venture.runtime.RuntimeEnvironment.current() != null)
+      android.util.Log.w("AudioManager", "Volume policy updated; host audio gain bridge unavailable");
   }
   public boolean isMusicActive() {
     return com.venture.runtime.RuntimeEnvironment.host().isMusicActive();
@@ -231,15 +271,19 @@ public class AudioManager {
   public boolean isVolumeFixed() { return false; }
   public synchronized boolean isStreamMute(int stream) { return muted; }
   public synchronized void setStreamMute(int stream, boolean state) { muted = state; }
-  public synchronized void adjustStreamVolume(int stream, int direction, int flags) {
-    switch (direction) {
-      case ADJUST_RAISE, ADJUST_LOWER -> setStreamVolume(stream, volume + direction, flags);
-      case ADJUST_MUTE -> muted = true;
-      case ADJUST_UNMUTE -> muted = false;
-      case ADJUST_TOGGLE_MUTE -> muted = !muted;
-      case ADJUST_SAME -> {}
-      default -> throw new IllegalArgumentException("Bad direction " + direction);
+  public void adjustStreamVolume(int stream, int direction, int flags) {
+    boolean changed = false;
+    synchronized (this) {
+      switch (direction) {
+        case ADJUST_RAISE, ADJUST_LOWER -> changed = changeVolume(volume + direction);
+        case ADJUST_MUTE -> muted = true;
+        case ADJUST_UNMUTE -> muted = false;
+        case ADJUST_TOGGLE_MUTE -> muted = !muted;
+        case ADJUST_SAME -> {}
+        default -> throw new IllegalArgumentException("Bad direction " + direction);
+      }
     }
+    if (changed) notifyVolume(stream);
   }
   public Spatializer getSpatializer() { return new Spatializer(); }
   public static boolean isOffloadedPlaybackSupported(AudioFormat format, AudioAttributes attributes) { return false; }

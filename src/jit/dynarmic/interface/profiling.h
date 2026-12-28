@@ -1,5 +1,6 @@
 // Venture opt-in diagnostics; no translated-code instrumentation.
 #pragma once
+#include <optional>
 #include <string_view>
 #include <array>
 #include <atomic>
@@ -28,18 +29,31 @@ struct CompileTiming {
 };
 using CompileTimingCallback = void (*)(const CompileTiming&) noexcept;
 void SetCompileTimingCallback(CompileTimingCallback callback);
-// Cold compilation only. Disabled scopes do not read the clock or allocate.
+// A successful block, including a portable install. Does not enable phase
+// timers. Can coexist with an independent timing observer.
+using CompiledBlockCallback = void (*)(std::uint64_t descriptor) noexcept;
+void SetCompiledBlockCallback(CompiledBlockCallback callback);
+// Outermost compilations contribute to the session totals in both modes.
 class CompileTimingScope {
 public:
     CompileTimingScope(std::uint64_t guest_pc, bool a32, std::uint64_t descriptor) noexcept;
     ~CompileTimingScope();
     CompileTimingScope(const CompileTimingScope&) = delete;
     CompileTimingScope& operator=(const CompileTimingScope&) = delete;
-    void Complete() noexcept { timing.completed = true; }
-    CompileTiming timing;
+    void Complete() noexcept { completed = true; }
+    // A cached-only miss leaves the outcome unset and contributes only
+    // to the session totals. Installs and translations share the end time.
+    enum class Portable : std::uint8_t { Inactive, Install, Translate };
+    void BeginPortable() noexcept;
+    std::uint64_t location_descriptor;
+    bool completed = false;
+    Portable portable = Portable::Inactive;
+    CompilePhase phase = CompilePhase::Prepare;
+    // Only initialize the phase sample when an observer requested timings.
+    std::optional<CompileTiming> timing;
     CompileTimingScope* previous = nullptr;
     CompileTimingCallback callback = nullptr;
-    CompilePhase phase = CompilePhase::Prepare;
+    std::uint64_t portable_begin_ns = 0;
     std::uint64_t last_ns = 0;
     std::uint64_t marker_before = 0;
     std::uint64_t total_begin_ns = 0;

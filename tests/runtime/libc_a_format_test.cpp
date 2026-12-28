@@ -123,3 +123,51 @@ TEST_CASE("libc A sscanf assignments, scansets, widths, wide conversions and va_
   CHECK(integer == 77);
   CHECK(std::string(word) == "hello");
 }
+
+TEST_CASE("libc A sscanf stops at numeric delimiters and respects field widths") {
+  test::LibcFixture f;
+  int first = 0, last = 0, n = -1;
+  float value = 0;
+  std::string row = "17,-0x1.8p+2,077,";
+  const auto consumed = row.size();
+  row.append(65536, '9');
+  CHECK(f.invoke("sscanf", {h2g(row.c_str()), h2g("%d,%f,%i,%n"), h2g(&first), h2g(&value),
+                            h2g(&last), h2g(&n)}) == 3);
+  CHECK(first == 17);
+  CHECK(value == -6);
+  CHECK(last == 63);
+  CHECK(n == static_cast<int>(consumed));
+
+  CHECK(f.invoke("sscanf", {h2g("1e+23"), h2g("%3fe+%d%n"), h2g(&value), h2g(&last), h2g(&n)}) == 2);
+  CHECK(value == 1);
+  CHECK(last == 23);
+  CHECK(n == 5);
+  CHECK(f.invoke("sscanf", {h2g("0x12"), h2g("%2ix%1d%n"), h2g(&first), h2g(&last), h2g(&n)}) == 2);
+  CHECK(first == 0);
+  CHECK(last == 1);
+  CHECK(n == 3);
+  CHECK(f.invoke("sscanf", {h2g("1.25e-,42"), h2g("%fe-,%d%n"), h2g(&value), h2g(&last), h2g(&n)}) == 2);
+  CHECK(value == 1.25f);
+  CHECK(last == 42);
+  CHECK(n == 9);
+}
+
+TEST_CASE("libc A vsscanf revisits destinations and sscanf only terminates string fields") {
+  test::LibcFixture f;
+  int values[10]{};
+  std::uint64_t pointers[10];
+  for (int i = 0; i < 10; ++i) pointers[i] = h2g(&values[i]);
+  hle::GuestVaListStruct list{h2g(pointers), 0, 0, 0, 0};
+  CHECK(f.invoke("vsscanf", {h2g("10/2/9/5"), h2g("%10$d/%2$d/%9$d/%2$d%1$n"), h2g(&list)}) == 4);
+  CHECK(values[9] == 10);
+  CHECK(values[8] == 9);
+  CHECK(values[1] == 5);
+  CHECK(values[0] == 8);
+
+  char word[5] = "....", raw[4] = "...";
+  int n = -1;
+  CHECK(f.invoke("sscanf", {h2g("skip:abc12"), h2g("%*[^:]:%3[a-z]%3c%n"), h2g(word), h2g(raw), h2g(&n)}) == 2);
+  CHECK(std::string(word, 4) == std::string("abc\0", 4));
+  CHECK(std::string(raw) == "12.");
+  CHECK(n == 10);
+}

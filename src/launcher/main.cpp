@@ -1,6 +1,7 @@
 #include "launcher/app.h"
 #include "launcher/sign_in_diag.h"
 #include "launcher/sign_in_link.h"
+#include <utility>
 #ifdef _WIN32
 #include "common/layoutlib_component.h"
 #include <windows.h>
@@ -56,15 +57,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     return 0;
   }
   // Started by an update (updater.h): waits for the launcher that updated to quit.
-  if (args.size() == 3 && args[1] == "--after-update") {
+  auto options = venture::launcher::parse_options(args);
+  if (options.after_update) {
     const auto pid = DWORD(std::strtoul(args[2].c_str(), nullptr, 10));
     if (HANDLE previous = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr) {
       WaitForSingleObject(previous, 30000);
       CloseHandle(previous);
     }
-    args.resize(1);
   }
-  return venture::launcher::run(venture::launcher::parse_options(args));
+  return venture::launcher::run(std::move(options));
 }
 #elif defined(__ANDROID__)
 // SDL's Java activity (src/android_app) calls SDL_main on its own thread once
@@ -111,11 +112,11 @@ int main(int argc, char **argv) {
   venture::environment::use_gamescope_wayland();
   std::vector<std::string> args(argv, argv + argc);
   // Started by an update (updater.h): waits up to 30 s for the launcher that updated to quit.
-  if (args.size() == 3 && args[1] == "--after-update") {
+  auto options = venture::launcher::parse_options(args);
+  if (options.after_update) {
     if (const auto pid = pid_t(std::strtol(args[2].c_str(), nullptr, 10)); pid > 0)
       for (int i = 0; i < 300 && (kill(pid, 0) == 0 || errno == EPERM); ++i) usleep(100'000);
-    args.resize(1);
   }
-  return venture::launcher::run(venture::launcher::parse_options(args));
+  return venture::launcher::run(std::move(options));
 }
 #endif

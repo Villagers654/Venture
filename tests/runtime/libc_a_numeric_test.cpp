@@ -49,6 +49,31 @@ TEST_CASE("libc A null integer input delivers a recoverable guest SIGSEGV") {
   }
   CHECK(calls == 11);
 }
+TEST_CASE("libc A integer cutoffs retain the sign, consume all digits and report range errors") {
+  char* end = nullptr;
+  set_error(0);
+  CHECK(parse_signed("000000000000000000009223372036854775807!", &end, 10) == INT64_MAX);
+  CHECK(*end == '!');
+  CHECK(*error_location() == 0);
+  CHECK(parse_signed("-9223372036854775808,", &end, 10) == INT64_MIN);
+  CHECK(*end == ',');
+  CHECK(*error_location() == 0);
+  CHECK(parse_signed("-92233720368547758090x", &end, 10) == INT64_MIN);
+  CHECK(*end == 'x');
+  CHECK(*error_location() == hle::err::kERANGE);
+  set_error(0);
+  CHECK(parse_unsigned("-18446744073709551616!", &end, 10) == UINT64_MAX);
+  CHECK(*end == '!');
+  CHECK(*error_location() == hle::err::kERANGE);
+  set_error(0);
+  CHECK(parse_unsigned("0xffffffffffffffff:", &end, 0) == UINT64_MAX);
+  CHECK(*end == ':');
+  CHECK(*error_location() == 0);
+  CHECK(parse_unsigned("10000000000000000ffg", &end, 16) == UINT64_MAX);
+  CHECK(*end == 'g');
+  CHECK(*error_location() == hle::err::kERANGE);
+  set_error(0);
+}
 TEST_CASE("libc A LP64 numeric parsing, end pointers and Linux errno") {
   test::LibcFixture f;
   char* end = nullptr;

@@ -43,6 +43,11 @@ inline int futex_wake(GuestAddr address, int count, sync_census::WakeSource sour
   return futex_wake(address, count, 0xffffffffu, source);
 }
 
+// Publish a sequence change and wake up to count waiters on that word. Used by
+// pthread notifications, including the one-word ARM condition variable.
+int futex_advance_and_wake(std::uint32_t& sequence, std::uint32_t increment,
+                           int count, sync_census::WakeSource source);
+
 // Sleeps until the deadline or an interrupting signal. Returns 0 or -EINTR.
 int sleep_until(GuestThread& thread, std::int64_t deadline_ns, std::int64_t requested_ns = -1);
 struct FutexWaitSnapshot {

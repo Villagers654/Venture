@@ -28,6 +28,11 @@ struct Job {
   // an asset job of a pinned version is pinned too.
   bool pinned = false;
   std::uint64_t generation = 1;
+
+  // A queued job can begin without another action from the player.
+  bool active() const noexcept {
+    return state == State::queued || state == State::checking || state == State::downloading;
+  }
 };
 // The base-game job of a library id (no add-on SKU or single asset) in a
 // snapshot: an app's own install, or a pinned version's (meta::version_id).

@@ -4,6 +4,8 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <type_traits>
+#include <utility>
 
 #include "common/log.h"
 #include "core/process.h"
@@ -13,6 +15,30 @@
 #include "core/memory_pressure.h"
 
 namespace venture::gfx {
+void TextureGroup::enqueue(PendingUpload upload) {
+  const auto bytes = astc_job_bytes(*upload.job);
+  auto [entry, inserted] = pending_textures.try_emplace(upload.texture, 0);
+  try {
+    pending.push_back(std::move(upload));
+  } catch (...) {
+    if (inserted) pending_textures.erase(entry);
+    throw;
+  }
+  ++entry->second;
+  pending_bytes += bytes;
+  ++queue_edits;
+  scanned_completions.reset();
+  pending_count.fetch_add(1, std::memory_order_relaxed);
+}
+TextureGroup::PendingIterator TextureGroup::take(PendingIterator it, PendingUpload& upload) {
+  upload = std::move(*it);
+  if (auto entry = pending_textures.find(upload.texture); entry != pending_textures.end() && !--entry->second)
+    pending_textures.erase(entry);
+  pending_bytes -= std::min(pending_bytes, astc_job_bytes(*upload.job));
+  ++queue_edits;
+  pending_count.fetch_sub(1, std::memory_order_relaxed);
+  return pending.erase(it);
+}
 namespace {
 GLint integer(GLenum name) {
   GLint value{};
@@ -136,16 +162,14 @@ std::filesystem::path texture_cache() {
   return cache.empty() ? std::filesystem::path{} : cache / "textures";
 }
 // The result is RGBA8, or BC7 blocks when `blocks`.
-std::vector<std::uint8_t> decoded(GLenum format, GLsizei w, GLsizei h,
-                                  GLsizei depth, GLsizei size,
-                                  const void* data, bool blocks = false) {
-  std::vector<std::uint8_t> output;
+AstcUpload decoded(GLenum format, GLsizei w, GLsizei h, GLsizei depth,
+                   GLsizei size, const void* data, bool blocks = false) {
+  AstcUpload output;
   if (!with_input(size, data, [&](std::span<const std::uint8_t> input) {
         if (w && h && depth)
-          output = blocks ? transcode_astc_bc7(format, w, h, depth, input, texture_cache())
-                          : decode_astc(format, w, h, depth, input, texture_cache());
+          output = prepare_astc_upload(format, w, h, depth, input, texture_cache(), blocks);
       }))
-    output.clear();
+    return {};
   return output;
 }
 struct PackedUpload {
@@ -196,13 +220,7 @@ GLenum bind_target(GLenum target) {
 // Under memory pressure (core/memory_pressure.h) the bound is an eighth.
 constexpr std::size_t kPendingLimit = std::size_t(512) << 20;
 std::size_t pending_limit() {
-  return memory_pressure::level() == memory_pressure::Level::normal ? kPendingLimit : kPendingLimit / 8;
-}
-void forget(TextureGroup& group, const PendingUpload& upload) {
-  if (auto it = group.pending_textures.find(upload.texture); it != group.pending_textures.end() && !--it->second)
-    group.pending_textures.erase(it);
-  group.pending_bytes -= std::min(group.pending_bytes, astc_job_bytes(*upload.job));
-  group.pending_count.fetch_sub(1, std::memory_order_relaxed);
+  return memory_pressure::level() >= memory_pressure::Level::tight ? kPendingLimit / 8 : kPendingLimit;
 }
 // The GL upload of a pending ASTC upload, in the current context (any context
 // of the share group), waiting for its decode if needed. Errors here are not
@@ -250,10 +268,11 @@ void upload_pending(TextureGroup& group, Select&& select) {
       ++it;
       continue;
     }
-    auto upload = std::move(*it);
-    it = group.pending.erase(it);
-    forget(group, upload);
+    PendingUpload upload;
+    it = group.take(it, upload);
+    const auto version = group.queue_edits;
     upload_now(upload);
+    if (version != group.queue_edits) it = group.pending.begin();
   }
 }
 // Before the guest uses a texture in any other way. Caller holds the lock.
@@ -276,29 +295,24 @@ void settle_target(GLenum target) {
 // later waits stay small. Caller holds the lock.
 void settle_for_draw(GlContextState& state, bool samples) {
   auto& group = *state.textures;
-  std::vector<GLuint> bound;
-  if (samples)
-    for (const auto& unit : state.texture_units)
-      for (const auto texture : unit)
-        if (texture && group.pending_textures.contains(texture)) bound.push_back(texture);
-  if (!bound.empty())
-    upload_pending(group, [&](const PendingUpload& u) { return std::ranges::find(bound, u.texture) != bound.end(); });
+  if (samples) {
+    const auto bound = state.pending_bindings();
+    if (!bound.empty())
+      upload_pending(group, [&](const PendingUpload& u) { return std::ranges::find(bound, u.texture) != bound.end(); });
+  }
   thread_local std::uint64_t window = 0, spent = 0;
   if (const auto now = now_ns(); now - window > 10000000) window = now, spent = 0;
-  std::vector<GLuint> blocked;
-  for (auto it = group.pending.begin(); it != group.pending.end() && spent < 1000000;) {
-    if (std::ranges::find(blocked, it->texture) != blocked.end() || !astc_job_done(*it->job)) {
-      blocked.push_back(it->texture);
-      ++it;
-      continue;
-    }
-    const auto begin = now_ns();
-    auto upload = std::move(*it);
-    it = group.pending.erase(it);
-    forget(group, upload);
-    upload_now(upload);
-    spent += now_ns() - begin;
-  }
+  if (group.pending.empty() || spent >= 1000000) return;
+  group.drain_ready(astc_job_completions(),
+      [](const PendingUpload& u) { return astc_job_done(*u.job); },
+      [&group](auto& it) {
+        const auto begin = now_ns();
+        PendingUpload upload;
+        it = group.take(it, upload);
+        upload_now(upload);
+        spent += now_ns() - begin;
+        return spent < 1000000;
+      });
 }
 // Copies the ASTC data and starts its decode; the GL upload happens later.
 void queue_upload(GlContextState& state, GLuint texture, GLenum target, GLint level, GLint x, GLint y, GLint z,
@@ -329,10 +343,7 @@ void queue_upload(GlContextState& state, GLuint texture, GLenum target, GLint le
   upload.blocks = blocks;
   upload.job = start_astc_job(format, w, h, depth, std::move(input), texture_cache(), blocks);
   auto& group = *state.textures;
-  group.pending_bytes += astc_job_bytes(*upload.job);
-  ++group.pending_textures[texture];
-  group.pending.push_back(std::move(upload));
-  group.pending_count.fetch_add(1, std::memory_order_relaxed);
+  group.enqueue(std::move(upload));
   while (group.pending_bytes > pending_limit() && !group.pending.empty()) {
     const auto oldest = group.pending.front().texture;
     upload_pending(group, [&](const PendingUpload& u) { return u.texture == oldest; });
@@ -380,26 +391,33 @@ void compressed_image(GLenum target, GLint level, GLenum format, GLsizei w,
   auto pixels = decoded(format, w, h, depth, size, data, blocks);
   const bool pbo = current_gl_state()->major_version >= 3 &&
                    integer(GL_PIXEL_UNPACK_BUFFER_BINDING);
-  if (size && (data || pbo) && pixels.empty()) return;
+  if (size && (data || pbo) && !pixels) return;
   auto state = current_gl_state();
   std::lock_guard lock(state->textures->lock);
   const auto texture = bound_texture(target);
   PackedUpload packed;
   // Compressed uploads need data; without guest data the level's contents are
   // undefined, so zero blocks serve.
-  if (blocks && pixels.empty()) pixels.resize(bc7_size(w, h, depth));
+  if (blocks && !pixels) {
+    try {
+      pixels = std::make_shared<const std::vector<std::uint8_t>>(bc7_size(w, h, depth));
+    } catch (const std::bad_alloc&) {
+      gl_error(GL_OUT_OF_MEMORY);
+      return;
+    }
+  }
   if (blocks && three)
     angle_function<PFNGLCOMPRESSEDTEXIMAGE3DPROC, "glCompressedTexImage3D">()(
         target, level, backing_format(format), w, h, depth, 0,
-        static_cast<GLsizei>(pixels.size()), pixels.data());
+        static_cast<GLsizei>(pixels->size()), pixels->data());
   else if (blocks)
     angle_function<PFNGLCOMPRESSEDTEXIMAGE2DPROC, "glCompressedTexImage2D">()(
         target, level, backing_format(format), w, h, 0,
-        static_cast<GLsizei>(pixels.size()), pixels.data());
+        static_cast<GLsizei>(pixels->size()), pixels->data());
   else if (three)
     angle_function<PFNGLTEXIMAGE3DPROC, "glTexImage3D">()(
         target, level, backing_format(format), w, h, depth, 0, GL_RGBA,
-        GL_UNSIGNED_BYTE, pixels.empty() ? nullptr : pixels.data());
+        GL_UNSIGNED_BYTE, pixels ? pixels->data() : nullptr);
   else {
     auto internal = backing_format(format);
     if (state->major_version < 3)
@@ -407,7 +425,7 @@ void compressed_image(GLenum target, GLint level, GLenum format, GLsizei w,
     angle_function<PFNGLTEXIMAGE2DPROC, "glTexImage2D">()(
         target, level, internal, w, h, 0,
         state->major_version < 3 ? internal : GL_RGBA, GL_UNSIGNED_BYTE,
-        pixels.empty() ? nullptr : pixels.data());
+        pixels ? pixels->data() : nullptr);
   }
   if (capture_gl_errors()) {
     state->textures->levels[{texture, target, level}] = {format, w, h, depth};
@@ -434,13 +452,12 @@ void bc7_sub(GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w,
   const bool aligned = x % 4 == 0 && y % 4 == 0 &&
                        (w % 4 == 0 || x + w == tex.width) &&
                        (h % 4 == 0 || y + h == tex.height);
-  std::vector<std::uint8_t> blocks;
+  AstcUpload blocks;
   GLint bx = x, by = y;
   GLsizei bw = w, bh = h;
   if (aligned) {
     blocks = decoded(format, w, h, depth, size, data, true);
-  } else if (auto pixels = decoded(format, w, h, depth, size, data);
-             !pixels.empty()) {
+  } else if (auto pixels = decoded(format, w, h, depth, size, data)) {
     static std::once_flag once;
     std::call_once(once, [] {
       log::warn("gles", "ASTC sub-image off the BC7 block grid: edges of partial "
@@ -458,15 +475,15 @@ void bc7_sub(GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w,
             const auto sx = std::clamp<GLint>(bx + column - x, 0, w - 1);
             const auto sy = std::clamp<GLint>(by + row - y, 0, h - 1);
             std::memcpy(&region[((std::size_t(layer) * bh + row) * bw + column) * 4],
-                        &pixels[((std::size_t(layer) * h + sy) * w + sx) * 4], 4);
+                        pixels->data() + ((std::size_t(layer) * h + sy) * w + sx) * 4, 4);
           }
-      blocks = encode_bc7(bw, bh, depth, region);
+      blocks = std::make_shared<const std::vector<std::uint8_t>>(encode_bc7(bw, bh, depth, region));
     } catch (const std::bad_alloc&) {
       gl_error(GL_OUT_OF_MEMORY);
       return;
     }
   }
-  if (blocks.empty()) {
+  if (!blocks) {
     gl_error(GL_INVALID_VALUE);
     return;
   }
@@ -474,11 +491,11 @@ void bc7_sub(GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w,
   if (three)
     angle_function<PFNGLCOMPRESSEDTEXSUBIMAGE3DPROC, "glCompressedTexSubImage3D">()(
         target, level, bx, by, z, bw, bh, depth, backing_format(format),
-        static_cast<GLsizei>(blocks.size()), blocks.data());
+        static_cast<GLsizei>(blocks->size()), blocks->data());
   else
     angle_function<PFNGLCOMPRESSEDTEXSUBIMAGE2DPROC, "glCompressedTexSubImage2D">()(
         target, level, bx, by, bw, bh, backing_format(format),
-        static_cast<GLsizei>(blocks.size()), blocks.data());
+        static_cast<GLsizei>(blocks->size()), blocks->data());
 }
 void compressed_sub(GLenum target, GLint level, GLint x, GLint y, GLint z,
                     GLsizei w, GLsizei h, GLsizei depth, GLenum format,
@@ -542,6 +559,24 @@ void sub3(GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
   stall_watch::texture_upload();
   compressed_sub(t, l, x, y, z, w, h, d, f, s, p, true);
 }
+// A share group can contain thousands of emulated mips. The texture name
+// is the leading map key, so all its faces and levels are contiguous.
+// Callers hold the group lock. No end sentinel needs to increment the name.
+auto first_level(const TextureGroup& group, GLuint texture) {
+  return group.levels.lower_bound({texture, 0, std::numeric_limits<GLint>::min()});
+}
+auto erase_levels(TextureGroup& group, GLuint texture) {
+  auto it = first_level(group, texture);
+  while (it != group.levels.end() && std::get<0>(it->first) == texture)
+    it = group.levels.erase(it);
+  return it;
+}
+bool has_level(const TextureGroup& group, GLuint texture, GLint level) {
+  for (auto it = first_level(group, texture);
+       it != group.levels.end() && std::get<0>(it->first) == texture; ++it)
+    if (std::get<2>(it->first) == level) return true;
+  return false;
+}
 void storage(GLenum target, GLsizei levels, GLenum format, GLsizei w, GLsizei h,
              GLsizei depth, bool three) {
   settle_target(target);
@@ -565,19 +600,20 @@ void storage(GLenum target, GLsizei levels, GLenum format, GLsizei w, GLsizei h,
   std::lock_guard lock(state->textures->lock);
   auto texture = bound_texture(target);
   ++state->textures->generation;
-  std::erase_if(state->textures->levels, [&](const auto& pair) {
-    return std::get<0>(pair.first) == texture;
-  });
+  const auto after = erase_levels(*state->textures, texture);
   if (!replace) return;
-  for (GLint level = 0; level < levels; ++level) {
-    if (target == GL_TEXTURE_CUBE_MAP)
-      for (GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X;
-           face <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z; ++face)
-        state->textures->levels[{texture, face, level}] = {format, w, h, 1};
-    else
-      state->textures->levels[{texture, target, level}] = {format, w, h, depth};
-    w = std::max(w / 2, 1);
-    h = std::max(h / 2, 1);
+  // The erased range already gives the insertion point. Emit faces and
+  // mips in map order so no level needs another tree search.
+  const bool cube = target == GL_TEXTURE_CUBE_MAP;
+  const GLenum first = cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X : target;
+  for (unsigned face = 0; face < (cube ? 6u : 1u); ++face) {
+    auto width = w, height = h;
+    for (GLint level = 0; level < levels; ++level) {
+      state->textures->levels.emplace_hint(after, std::tuple{texture, first + face, level},
+                                            TextureLevel{format, width, height, cube ? 1 : depth});
+      width = std::max(width / 2, 1);
+      height = std::max(height / 2, 1);
+    }
   }
 }
 void storage2(GLenum t, GLsizei n, GLenum f, GLsizei w, GLsizei h) {
@@ -617,10 +653,9 @@ void delete_textures(GLsizei n, const GLuint* ids) {
     if (auto state = current_gl_state()) {
       std::lock_guard lock(state->textures->lock);
       ++state->textures->generation;
+      state->checked_texture_queue.reset();
       for (GLsizei i = 0; i < n; ++i) {
-        std::erase_if(state->textures->levels, [&](const auto& p) {
-          return std::get<0>(p.first) == ids[i];
-        });
+        erase_levels(*state->textures, ids[i]);
         if (!ids[i]) continue;
         for (auto& unit : state->texture_units)
           for (auto& texture : unit)
@@ -632,9 +667,9 @@ void delete_textures(GLsizei n, const GLuint* ids) {
             ++it;
             continue;
           }
-          cancel_astc_job(*it->job);
-          forget(group, *it);
-          it = group.pending.erase(it);
+          PendingUpload upload;
+          it = group.take(it, upload);
+          cancel_astc_job(*upload.job);
         }
       }
     }
@@ -716,26 +751,32 @@ void copy_image2(GLenum t, GLint l, GLenum internal, GLint x, GLint y,
                                                               y, w, h, border);
   if (capture_gl_errors()) erase_level(t, l);
 }
-bool framebuffer_astc(GLenum target) {
-  auto state = current_gl_state();
-  if (!state || !state->astc_fallback) return false;
+void bind_framebuffer(GLenum target, GLuint name) {
+  // Never infer the binding from the request. A rejected bind can leave
+  // it unchanged. Observe ANGLE's actual state on the next draw.
+  if (auto* state = current_gl_dispatch_state()) state->draw_astc.reset();
+  angle_function<PFNGLBINDFRAMEBUFFERPROC, "glBindFramebuffer">()(target, name);
+}
+GLuint bound_framebuffer(GLenum target, const GlContextState& state) {
   const GLenum binding = target == GL_READ_FRAMEBUFFER
                              ? GL_READ_FRAMEBUFFER_BINDING
                              : GL_DRAW_FRAMEBUFFER_BINDING;
-  const auto framebuffer = static_cast<GLuint>(
-      integer(state->major_version < 3 ? GL_FRAMEBUFFER_BINDING : binding));
-  if (framebuffer == 0) return false;
-  std::lock_guard lock(state->textures->lock);
-  if (state->textures->levels.empty()) return false;
+  return static_cast<GLuint>(integer(state.major_version < 3 ? GL_FRAMEBUFFER_BINDING : binding));
+}
+// Caller keeps the context alive and holds its texture group lock.
+bool framebuffer_astc_locked(GLenum target, GLuint framebuffer, GlContextState* state) {
   if (state->framebuffer_generation != state->textures->generation) {
-    state->framebuffer_cache.clear();
+    state->invalidate_framebuffers();
     state->framebuffer_generation = state->textures->generation;
   }
+  if (!framebuffer || state->textures->levels.empty()) return false;
   if (auto it = state->framebuffer_cache.find(framebuffer);
       it != state->framebuffer_cache.end())
     return it->second;
   auto query = angle_function<PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC, "glGetFramebufferAttachmentParameteriv">();
-  auto count = state->major_version < 3 ? 1 : integer(GL_MAX_COLOR_ATTACHMENTS);
+  if (!state->max_color_attachments)
+    state->max_color_attachments = state->major_version < 3 ? 1 : integer(GL_MAX_COLOR_ATTACHMENTS);
+  const auto count = state->max_color_attachments;
   for (GLint i = 0; i < count; ++i) {
     GLint type{}, object{}, level{};
     query(target, GL_COLOR_ATTACHMENT0 + i,
@@ -745,15 +786,21 @@ bool framebuffer_astc(GLenum target) {
           GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &object);
     query(target, GL_COLOR_ATTACHMENT0 + i,
           GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
-    for (const auto& [key, value] : state->textures->levels)
-      if (std::get<0>(key) == static_cast<GLuint>(object) &&
-          std::get<2>(key) == level) {
-        state->framebuffer_cache[framebuffer] = true;
-        return true;
-      }
+    if (has_level(*state->textures, static_cast<GLuint>(object), level)) {
+      state->framebuffer_cache[framebuffer] = true;
+      return true;
+    }
   }
   state->framebuffer_cache[framebuffer] = false;
   return false;
+}
+bool framebuffer_astc(GLenum target) {
+  auto state = current_gl_state();
+  if (!state || !state->astc_fallback) return false;
+  const auto framebuffer = bound_framebuffer(target, *state);
+  if (!framebuffer) return false;
+  std::lock_guard lock(state->textures->lock);
+  return framebuffer_astc_locked(target, framebuffer, state.get());
 }
 GLenum framebuffer_status(GLenum target) {
   auto result = angle_function<PFNGLCHECKFRAMEBUFFERSTATUSPROC, "glCheckFramebufferStatus">()(target);
@@ -791,13 +838,12 @@ void generate_mipmap(GLenum target) {
   if (state) {
     std::lock_guard lock(state->textures->lock);
     auto texture = bound_texture(target);
-    for (const auto& [key, value] : state->textures->levels)
-      if (std::get<0>(key) == texture) {
-        // GLES 3.0 GenerateMipmap errors: compressed base images are
-        // ineligible.
-        gl_error(GL_INVALID_OPERATION);
-        return;
-      }
+    auto it = first_level(*state->textures, texture);
+    if (it != state->textures->levels.end() && std::get<0>(it->first) == texture) {
+      // GLES 3.0 GenerateMipmap errors: compressed base images are ineligible.
+      gl_error(GL_INVALID_OPERATION);
+      return;
+    }
   }
   angle_function<PFNGLGENERATEMIPMAPPROC, "glGenerateMipmap">()(target);
 }
@@ -819,9 +865,7 @@ void bind_texture(GLenum target, GLuint texture) {
   const int slot = unit_slot(target);
   auto* state = current_gl_dispatch_state();
   if (slot < 0 || !state) return;
-  auto& units = state->texture_units;
-  if (units.size() <= state->active_texture_unit) units.resize(state->active_texture_unit + 1);
-  units[state->active_texture_unit][slot] = texture;
+  state->bind_texture_unit(slot, texture);
 }
 void settle_names(std::initializer_list<GLuint> names) {
   auto state = current_gl_state();
@@ -867,8 +911,60 @@ void texture_view_oes(GLuint texture, GLenum target, GLuint original, GLenum for
 }
 }  // namespace
 void settle_texture_uploads(GLuint texture) { settle_names({texture}); }
-bool try_gl_draw_dispatch(hle::CallContext& ctx) {
+bool try_gl_framebuffer_status(hle::CallContext& ctx) {
   auto* state = current_gl_dispatch_state();
+  if (gl_dispatch_needs_run_loop(state)) return false;
+  // Never wait for a texture owner from the JIT. Preserve the original
+  // error, trace and ABI adapters for the actual completeness query.
+  std::unique_lock<std::recursive_mutex> lock;
+  if (state && state->astc_fallback) {
+    lock = std::unique_lock(state->textures->lock, std::try_to_lock);
+    if (!lock) return false;
+  }
+  ctx.info().handler(ctx);
+  return true;
+}
+namespace {
+// Requires the texture lock and an initialized context with ASTC fallback.
+bool draw_allowed(GlContextState& state) {
+  if (state.textures->levels.empty()) return true;
+  if (!state.draw_astc || state.framebuffer_generation != state.textures->generation) {
+    const GLenum target = state.major_version < 3 ? GL_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER;
+    state.draw_astc = framebuffer_astc_locked(target, bound_framebuffer(target, state), &state);
+  }
+  if (!*state.draw_astc) return true;
+  gl_error(GL_INVALID_FRAMEBUFFER_OPERATION);
+  return false;
+}
+template<class T, class Word>
+T draw_argument(Word value) {
+  // An index pointer can also be a byte offset. Zero-extend ILP32 words.
+  if constexpr (std::is_same_v<T, const void*>)
+    return reinterpret_cast<const void*>(static_cast<std::uintptr_t>(value));
+  else {
+    static_assert(std::is_integral_v<T> && sizeof(T) <= 4);
+    return static_cast<T>(value);
+  }
+}
+template<class... Args>
+void invoke_draw(void (*draw)(Args...), hle::CallContext& ctx) {
+  // Every admitted draw fits the A64 register bank. On ARM32 only the
+  // first four words do. Keep its checked stack reads and fault handling.
+  static_assert(sizeof...(Args) <= 8);
+  const auto issue = [&]<class Word, std::size_t... I>(const Word* words, std::index_sequence<I...>) {
+    draw(draw_argument<Args>(words[I])...);
+  };
+  if (const auto* words = ctx.registers64()) return issue(words, std::index_sequence_for<Args...>{});
+  if constexpr (sizeof...(Args) <= 4) {
+    if (const auto* words = ctx.registers32()) return issue(words, std::index_sequence_for<Args...>{});
+  }
+  if (ctx.info().a32) return hle::a32::invoke(draw, ctx);
+  invoke(draw, ctx);
+}
+template<class Proc = void>
+bool try_draw(hle::CallContext& ctx) {
+  auto* state = current_gl_dispatch_state();
+  if (gl_dispatch_needs_run_loop(state)) return false;
   std::unique_lock<std::recursive_mutex> buffers_lock, textures_lock;
   if (state && state->buffers32) {
     buffers_lock = std::unique_lock(state->buffers32->lock, std::try_to_lock);
@@ -882,13 +978,49 @@ bool try_gl_draw_dispatch(hle::CallContext& ctx) {
   // Keep both guards through validation and forwarding: a shared context must
   // not introduce an emulated map between admission and materialization. ASTC
   // checks retain their framebuffer cache and share-group generation invalidation.
+  if constexpr (!std::is_void_v<Proc>) {
+    // A completed sweep can also admit a draw while an unrelated decode runs.
+    // Leave traced ILP32, unsettled uploads and unusual adapters on the full path.
+    constexpr bool samples = !std::is_same_v<Proc, PFNGLCLEARPROC>;
+    if (state && ctx.user() && (!ctx.info().a32 || ctx.info().a32_plain_words) &&
+        (!state->textures->pending_count.load(std::memory_order_relaxed) ||
+         (textures_lock.owns_lock() && state->uploads_idle(samples, astc_job_completions())))) {
+      if (state->astc_fallback && !draw_allowed(*state)) return true;
+      begin_gl_render_timing();
+      invoke_draw(reinterpret_cast<Proc>(ctx.user()), ctx);
+      return true;
+    }
+  }
   ctx.info().handler(ctx);
   return true;
+}
+}  // namespace
+hle::TryHandler gl_draw_dispatch(std::string_view name) {
+  if (name == "glClear") return try_draw<PFNGLCLEARPROC>;
+  if (name == "glDrawArrays") return try_draw<PFNGLDRAWARRAYSPROC>;
+  if (name == "glDrawElements") return try_draw<PFNGLDRAWELEMENTSPROC>;
+  if (name == "glDrawArraysInstanced") return try_draw<PFNGLDRAWARRAYSINSTANCEDPROC>;
+  if (name == "glDrawElementsInstanced" || name == "glDrawElementsInstancedEXT")
+    return try_draw<PFNGLDRAWELEMENTSINSTANCEDPROC>;
+  if (name == "glDrawRangeElements") return try_draw<PFNGLDRAWRANGEELEMENTSPROC>;
+  if (name == "glDrawElementsBaseVertex" || name == "glDrawElementsBaseVertexEXT" ||
+      name == "glDrawElementsBaseVertexOES")
+    return try_draw<PFNGLDRAWELEMENTSBASEVERTEXPROC>;
+  if (name == "glDrawElementsInstancedBaseVertex" || name == "glDrawElementsInstancedBaseVertexEXT" ||
+      name == "glDrawElementsInstancedBaseVertexOES")
+    return try_draw<PFNGLDRAWELEMENTSINSTANCEDBASEVERTEXPROC>;
+  if (name == "glDrawRangeElementsBaseVertex" || name == "glDrawRangeElementsBaseVertexEXT" ||
+      name == "glDrawRangeElementsBaseVertexOES")
+    return try_draw<PFNGLDRAWRANGEELEMENTSBASEVERTEXPROC>;
+  return try_draw<>;
 }
 bool validate_gl_call(GlCheck check) {
   if (check != GlCheck::framebuffer_change && !materialize_buffer_maps()) return false;
   if (check == GlCheck::framebuffer_change) {
-    if (auto state = current_gl_state()) state->framebuffer_cache.clear();
+    auto* state = current_gl_dispatch_state();
+    if (gl_dispatch_needs_run_loop(state)) {
+      if (auto current = current_gl_state()) current->invalidate_framebuffers();
+    } else if (state) state->invalidate_framebuffers();
     return true;
   }
   const bool draw = check == GlCheck::draw || check == GlCheck::clear, read = check == GlCheck::read,
@@ -900,6 +1032,16 @@ bool validate_gl_call(GlCheck check) {
     if (dispatch && dispatch->textures->pending_count.load(std::memory_order_relaxed)) {
       std::lock_guard lock(dispatch->textures->lock);
       settle_for_draw(*dispatch, check != GlCheck::clear);
+    } else if (draw && dispatch && !gl_dispatch_needs_run_loop(dispatch)) {
+      // No guest callback or pending work can replace the bound context.
+      // Keep its texture guard through the lookup and skip the binding
+      // query altogether when there are no emulated attachment levels.
+      if (dispatch->astc_fallback) {
+        std::lock_guard lock(dispatch->textures->lock);
+        if (!draw_allowed(*dispatch)) return false;
+      }
+      begin_gl_render_timing();
+      return true;
     }
   }
   if (!draw && !read && !blit) return true;
@@ -961,6 +1103,7 @@ hle::Handler texture_gl_handler(std::string_view name) {
   if (name == "glCheckFramebufferStatus") return wrap<&framebuffer_status>();
   if (name == "glGetInternalformativ") return wrap<&internal_format>();
   if (name == "glGenerateMipmap") return wrap<&generate_mipmap>();
+  if (name == "glBindFramebuffer") return wrap<&bind_framebuffer>();
   if (name == "glActiveTexture") return wrap<&active_texture>();
   if (name == "glBindTexture") return wrap<&bind_texture>();
   if (name == "glCopyImageSubData") return wrap<&copy_image_sub_data>();

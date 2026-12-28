@@ -100,6 +100,10 @@ void App::fit_window() {
   const float window_scale = scale_ / pixel_density(window_);
   int width = int(1380 * window_scale), height = int(880 * window_scale);
   int min_width = int(900 * window_scale), min_height = int(620 * window_scale);
+  if (options_.launch_requested) {
+    width = min_width = int(520 * window_scale);
+    height = min_height = int(420 * window_scale);
+  }
   // Never larger than the screen: a compositor squeezes an oversized window, which puts the UI
   // and the mouse out of step.
   SDL_Rect usable{};
@@ -119,6 +123,7 @@ void App::fit_window() {
 }
 App::App(Options options) : Core(std::move(options)) {
   settings_games_ = paths::utf8(settings_.games);
+  settings_cache_ = paths::utf8(settings_.cache);
   settings_adb_ = paths::utf8(settings_.adb);
   settings_key_hex_ = settings_.key_color;
   prefer_native_video_driver();
@@ -137,11 +142,11 @@ App::App(Options options) : Core(std::move(options)) {
   window_ = SDL_CreateWindow(
       "Venture", 1380, 880,
       SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN |
-          (client_side_decorations() ? SDL_WINDOW_BORDERLESS : 0));
+          (!options_.launch_requested && client_side_decorations() ? SDL_WINDOW_BORDERLESS : 0));
   if (!window_)
     throw std::runtime_error("Could not create the launcher window.");
   fit_window();
-  if (client_side_decorations())
+  if (!options_.launch_requested && client_side_decorations())
     SDL_SetWindowHitTest(
         window_,
         [](SDL_Window *, const SDL_Point *point, void *data) {
@@ -187,7 +192,7 @@ App::App(Options options) : Core(std::move(options)) {
   if (g_backend_ime)
     platform.Platform_SetImeDataFn = set_ime_data;
   textures_ =
-      std::make_unique<TextureCache>(renderer_, data_, [this] { wake(); });
+      std::make_unique<TextureCache>(renderer_, [this] { wake(); });
 #ifdef VENTURE_TEST_FIXED_POSE
   // Reuse the account library for selection during repeated headset checks.
   // A pinned download still lists the official builds, checks current ownership
@@ -201,6 +206,7 @@ App::App(Options options) : Core(std::move(options)) {
 #else
   start();
 #endif
+  if (options_.launch_requested && !options_.automation) check_update();
   if (options_.smoke_install.empty() && !options_.launch_requested)
     SDL_ShowWindow(window_);
   if (options_.smoke_view == "downloads")
@@ -223,8 +229,14 @@ App::App(Options options) : Core(std::move(options)) {
   // -downloading (40% in), -installing (downloaded, files being replaced), -page (a copy that
   // updates from the release page). Nothing downloads.
   if (options_.smoke_view.starts_with("update-dialog")) {
+    if (options_.launch_requested && options_.smoke_view == "update-dialog" && settings_.shortcut_updates) {
+      const auto now = SDL_GetTicks();
+      shortcut_update_.check(now);
+      shortcut_update_.checked(now, true);
+    }
     update_checked_ = true;
-    update_ = Update{"0.3.0-alpha.19", "https://github.com/Villagers654/Venture/releases/tag/v0.3.0-alpha.19"};
+    const std::string preview = options_.launch_requested ? "0.3.3" : "0.3.0-alpha.19";
+    update_ = Update{preview, "https://github.com/Villagers654/Venture/releases/tag/v" + preview};
     update_->method = options_.smoke_view == "update-dialog-page" ? update::Method::page : update::Method::folder;
     update_->file = update::Asset{"Venture-windows64.zip", "", 100};
     update_->sums = update::Asset{"SHA256SUMS", "", 1};
@@ -306,6 +318,7 @@ App::App(Options options) : Core(std::move(options)) {
     scan_local(options_.smoke_import);
 }
 App::~App() {
+  update_worker_.reset();
   shutdown();
   textures_.reset();
   for (auto &[pixels, texture] : logos_)
@@ -626,6 +639,13 @@ void App::choose_import(bool folder) {
   }
 }
 
+void App::set_cache_location(const fs::path &path) {
+  auto next = settings_;
+  next.cache = path.lexically_normal();
+  apply_settings(std::move(next), true);
+  settings_cache_ = paths::utf8(settings_.cache);
+}
+
 void App::set_mod_location(const std::string &app_id, const fs::path &path) {
   const auto *install = installed(app_id);
   if (!install) throw std::runtime_error(i18n::tr("Install this game first."));
@@ -732,6 +752,7 @@ void App::take_import_picks() {
         else settings_adb_ = paths::utf8(settings_.adb);
         return;
       }
+      if (use == LocationUse::cache) return set_cache_location(selected);
       if (use == LocationUse::mods) return set_mod_location(id, selected);
       if (use == LocationUse::saves) {
         import_saves_later(id, selected);
@@ -1120,8 +1141,9 @@ int App::run() {
       settle_frames = std::max(settle_frames, 3);
     }
     if (options_.launch_requested) {
-      if (!direct_started_ && !scanning_) {
-        direct_started_ = true;
+      if (!quit_ && update_worker_) update_worker_->drain();
+      if (quit_) break;  // the updater is restarting Venture
+      if (direct_app_.empty() && !scanning_) {
         auto found = std::ranges::find_if(installs_, [&](const auto& i) {
           return i.complete && (i.plan.pinned ? i.plan.package + "@" + i.plan.folder() : i.plan.package) ==
                                    options_.launch_package;
@@ -1131,17 +1153,39 @@ int App::run() {
           smoke_exit_ = 1;
         } else {
           direct_app_ = found->id();
-          // A shortcut's start shows no launcher window to ask in: the Android 2D
-          // component is downloaded when the game is first played from Venture.
+          // Android 2D support must be installed from the full launcher.
           if (const auto size = android_2d_download(direct_app_)) {
             // i18n: {0} is the download's size in megabytes.
             error(i18n::trf("This game needs Venture's Android 2D support, a one-time {0} MB download. Play it "
                             "once from Venture to download it.", (*size + (1 << 20) - 1) >> 20));
             smoke_exit_ = 1;
-          } else
-          try { launch_game(direct_app_, play_key(direct_app_), {}); }
-          catch (...) { error(exception_text()); smoke_exit_ = 1; }
+          }
         }
+      }
+      if (!direct_started_ && !scanning_ && !smoke_exit_) {
+        const auto state = shortcut_update_.poll(SDL_GetTicks());
+        if (state == ShortcutUpdate::State::checking) {
+          SDL_Delay(20);
+          continue;
+        }
+        if (state != ShortcutUpdate::State::play) {
+          if (SDL_GetWindowFlags(window_) & SDL_WINDOW_HIDDEN) {
+#ifdef _WIN32
+            if (SDL_InitSubSystem(SDL_INIT_GAMEPAD)) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+#endif
+            SDL_ShowWindow(window_);
+          }
+          if (settle_frames > 0 && !got_event) --settle_frames;
+          render_frame(slept_last_frame, refresh_hz);
+          if (!options_.screenshot.empty() && ImGui::GetFrameCount() == 5)
+            action([&] { save_screenshot(renderer_, options_.screenshot); });
+          SDL_RenderPresent(renderer_);
+          continue;
+        }
+        SDL_HideWindow(window_);
+        direct_started_ = true;
+        try { launch_game(direct_app_, play_key(direct_app_), {}); }
+        catch (...) { error(exception_text()); smoke_exit_ = 1; }
       }
       if (direct_started_ && !scanning_ && !launch_pending_.contains(direct_app_)) {
         auto r = running_.find(direct_app_);
@@ -1343,8 +1387,15 @@ int run(Options options) {
   const auto report_path = options.smoke_report;
   const bool direct = options.launch_requested;
   try {
-    App app(std::move(options));
-    return app.run();
+    update::Restart restart;
+    int result;
+    {
+      App app(std::move(options));
+      result = app.run();
+      restart = std::move(app.restart_after_update);
+    }
+    if (restart) restart();
+    return result;
   } catch (const std::exception &e) {
     const auto status = exit_report("launcher_exception", 1, 0, {});
     log::error("launcher", "Startup failed: {}", e.what());

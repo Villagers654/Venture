@@ -3,21 +3,39 @@ package android.database;
 import android.content.ContentResolver;
 import android.net.Uri;
 import android.os.Bundle;
+import java.lang.ref.Cleaner;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.Arrays;
 
 /** AOSP android.database.AbstractCursor: position, column lookup and observer bookkeeping. */
 public abstract class AbstractCursor implements Cursor {
   protected int mPos = -1;
-  protected boolean mClosed;
-  private final ArrayList<ContentObserver> contentObservers = new ArrayList<>();
+  protected volatile boolean mClosed;
+  protected ContentResolver mContentResolver;
+  private final ContentObservable contentObservers = new ContentObservable();
   private final ArrayList<DataSetObserver> dataSetObservers = new ArrayList<>();
-  private Uri notifyUri;
+  private final Object notificationLock = new Object();
+  private List<Uri> notifyUris;
+  private Watch watch;
+  private Cleaner.Cleanable cleanup;
   private Bundle extras = Bundle.EMPTY;
 
   public abstract int getCount();
   public abstract String[] getColumnNames();
   public abstract String getString(int column);
+  public void copyStringToBuffer(int column, CharArrayBuffer buffer) {
+    String value = getString(column);
+    if (value == null) {
+      buffer.sizeCopied = 0;
+      return;
+    }
+    if (buffer.data == null || buffer.data.length < value.length()) buffer.data = value.toCharArray();
+    else value.getChars(0, value.length(), buffer.data, 0);
+    buffer.sizeCopied = value.length();
+  }
   public abstract short getShort(int column);
   public abstract int getInt(int column);
   public abstract long getLong(int column);
@@ -31,16 +49,21 @@ public abstract class AbstractCursor implements Cursor {
   public int getColumnCount() { return getColumnNames().length; }
   @Deprecated public void deactivate() { onDeactivateOrClose(); }
   @Deprecated public boolean requery() {
+    synchronized (notificationLock) {
+      if (mClosed) return false;
+      if (notifyUris != null && watch == null) subscribe();
+    }
     for (var o : new ArrayList<>(dataSetObservers)) o.onChanged();
     return true;
   }
   protected void onDeactivateOrClose() {
+    synchronized (notificationLock) { unsubscribe(); }
     for (var o : new ArrayList<>(dataSetObservers)) o.onInvalidated();
   }
   public boolean isClosed() { return mClosed; }
   public void close() {
     mClosed = true;
-    contentObservers.clear();
+    contentObservers.unregisterAll();
     onDeactivateOrClose();
   }
   public boolean onMove(int oldPosition, int newPosition) { return true; }
@@ -85,14 +108,84 @@ public abstract class AbstractCursor implements Cursor {
     return index;
   }
   public String getColumnName(int columnIndex) { return getColumnNames()[columnIndex]; }
-  public void registerContentObserver(ContentObserver observer) { contentObservers.add(observer); }
+  public void registerContentObserver(ContentObserver observer) { contentObservers.registerObserver(observer); }
   public void unregisterContentObserver(ContentObserver observer) {
-    if (!mClosed) contentObservers.remove(observer);
+    if (!mClosed) contentObservers.unregisterObserver(observer);
   }
   public void registerDataSetObserver(DataSetObserver observer) { dataSetObservers.add(observer); }
   public void unregisterDataSetObserver(DataSetObserver observer) { dataSetObservers.remove(observer); }
-  public void setNotificationUri(ContentResolver cr, Uri uri) { notifyUri = uri; }
-  public Uri getNotificationUri() { return notifyUri; }
+  public void setNotificationUri(ContentResolver cr, Uri uri) { setNotificationUris(cr, List.of(uri)); }
+  public void setNotificationUris(ContentResolver cr, List<Uri> uris) {
+    Objects.requireNonNull(cr);
+    List<Uri> copy = List.copyOf(uris);
+    if (copy.isEmpty()) throw new IllegalArgumentException("No notification URIs");
+    synchronized (notificationLock) {
+      unsubscribe();
+      notifyUris = copy;
+      mContentResolver = cr;
+      if (!mClosed) subscribe();
+    }
+  }
+  public Uri getNotificationUri() {
+    synchronized (notificationLock) { return notifyUris == null ? null : notifyUris.getFirst(); }
+  }
+  public List<Uri> getNotificationUris() {
+    synchronized (notificationLock) { return notifyUris; }
+  }
+
+  protected void onChange(boolean selfChange) {
+    Watch active;
+    List<Uri> uris;
+    synchronized (notificationLock) {
+      if (mClosed) return;
+      active = watch;
+      uris = notifyUris;
+    }
+    // AOSP AbstractCursor invalidates the cursor as a whole. Only changes
+    // initiated by this cursor should be sent back to the resolver.
+    contentObservers.dispatchChange(selfChange, null);
+    if (selfChange && active != null)
+      for (Uri uri : uris) active.resolver.notifyChange(uri, active);
+  }
+
+  private void subscribe() {
+    watch = new Watch(this, mContentResolver);
+    cleanup = Watch.CLEANER.register(this, watch);
+    try {
+      for (Uri uri : notifyUris) mContentResolver.registerContentObserver(uri, true, watch);
+    } catch (RuntimeException failure) {
+      unsubscribe();
+      throw failure;
+    }
+  }
+  private void unsubscribe() {
+    if (cleanup == null) return;
+    watch = null;
+    cleanup.clean();
+    cleanup = null;
+  }
+
+  // Neither the resolver nor the cleanup action may keep a cursor alive.
+  private static final class Watch extends ContentObserver implements Runnable {
+    static final Cleaner CLEANER = Cleaner.create();
+    private final WeakReference<AbstractCursor> cursor;
+    private final ContentResolver resolver;
+
+    Watch(AbstractCursor cursor, ContentResolver resolver) {
+      super(null);
+      this.cursor = new WeakReference<>(cursor);
+      this.resolver = resolver;
+    }
+    @Override public void run() { resolver.unregisterContentObserver(this); }
+    @Override public void onChange(boolean selfChange) {
+      AbstractCursor owner = cursor.get();
+      if (owner == null) return;
+      synchronized (owner.notificationLock) {
+        if (owner.watch != this || owner.mClosed) return;
+      }
+      owner.onChange(false);
+    }
+  }
   public boolean getWantsAllOnMoveCalls() { return false; }
   public void setExtras(Bundle value) { extras = value == null ? Bundle.EMPTY : value; }
   public Bundle getExtras() { return extras; }

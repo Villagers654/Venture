@@ -94,9 +94,13 @@ public class KXmlParser implements XmlPullParser {
     private boolean unresolved;
     private boolean token;
 
+    // Most Android resource documents fit in a single short read. Grow
+    // only at a refill boundary, after all characters have been consumed.
+    private static final int INITIAL_BUFFER = 1024;
+    private static final int STREAM_BUFFER = 8192;
+
     public KXmlParser() {
-        srcBuf =
-            new char[Runtime.getRuntime().freeMemory() >= 1048576 ? 8192 : 128];
+        srcBuf = new char[INITIAL_BUFFER];
     }
 
     private final boolean isProp(String n1, boolean prop, String n2) {
@@ -113,49 +117,30 @@ public class KXmlParser implements XmlPullParser {
         boolean any = false;
 
         for (int i = 0; i < attributeCount << 2; i += 4) {
-            // * 4 - 4; i >= 0; i -= 4) {
-
             String attrName = attributes[i + 2];
             int cut = attrName.indexOf(':');
-            String prefix;
-
-            if (cut != -1) {
-                prefix = attrName.substring(0, cut);
-                attrName = attrName.substring(cut + 1);
-            }
-            else if (attrName.equals("xmlns")) {
-                prefix = attrName;
+            if (cut == -1) {
+                if (!attrName.equals("xmlns")) continue;
                 attrName = null;
-            }
-            else
-                continue;
-
-            if (!prefix.equals("xmlns")) {
+            } else if (cut == 5 && attrName.startsWith("xmlns")) {
+                attrName = attrName.substring(cut + 1);
+            } else {
+                // Split ordinary qualified names just once, after all
+                // namespace declarations on this tag have been collected.
                 any = true;
+                continue;
             }
-            else {
-                int j = (nspCounts[depth]++) << 1;
 
-                nspStack = ensureCapacity(nspStack, j + 2);
-                nspStack[j] = attrName;
-                nspStack[j + 1] = attributes[i + 3];
+            int j = (nspCounts[depth]++) << 1;
+            nspStack = ensureCapacity(nspStack, j + 2);
+            nspStack[j] = attrName;
+            nspStack[j + 1] = attributes[i + 3];
 
-                if (attrName != null && attributes[i + 3].equals(""))
-                    error("illegal empty namespace");
+            if (attrName != null && attributes[i + 3].equals(""))
+                error("illegal empty namespace");
 
-                //  prefixMap = new PrefixMap (prefixMap, attrName, attr.getValue ());
-
-                //System.out.println (prefixMap);
-
-                System.arraycopy(
-                    attributes,
-                    i + 4,
-                    attributes,
-                    i,
-                    ((--attributeCount) << 2) - i);
-
-                i -= 4;
-            }
+            System.arraycopy(attributes, i + 4, attributes, i, ((--attributeCount) << 2) - i);
+            i -= 4;
         }
 
         if (any) {
@@ -757,12 +742,23 @@ public class KXmlParser implements XmlPullParser {
             name = code;
         }
 
-        if (code.charAt(0) == '#') {
-            int c =
-                (code.charAt(1) == 'x'
-                    ? Integer.parseInt(code.substring(2), 16)
-                    : Integer.parseInt(code.substring(1)));
-            push(c);
+        if (code.startsWith("#")) {
+            int c;
+            try {
+                boolean hex = code.startsWith("#x");
+                c = Integer.parseInt(code, hex ? 2 : 1, code.length(), hex ? 16 : 10);
+            } catch (NumberFormatException e) {
+                error("invalid character reference");
+                return;
+            }
+            if (!Character.isValidCodePoint(c) || (c >= 0xd800 && c <= 0xdfff)) {
+                error("invalid character reference");
+            } else if (Character.isSupplementaryCodePoint(c)) {
+                push(Character.highSurrogate(c));
+                push(Character.lowSurrogate(c));
+            } else {
+                push(c);
+            }
             return;
         }
 
@@ -869,6 +865,8 @@ public class KXmlParser implements XmlPullParser {
             else if (srcPos < srcCount)
                 nw = srcBuf[srcPos++];
             else {
+                if (srcCount == INITIAL_BUFFER && srcBuf.length == INITIAL_BUFFER)
+                    srcBuf = new char[STREAM_BUFFER];
                 srcCount = reader.read(srcBuf, 0, srcBuf.length);
                 if (srcCount <= 0)
                     nw = -1;
@@ -983,6 +981,8 @@ public class KXmlParser implements XmlPullParser {
         try {
 
             if (enc == null) {
+                // Encoding detection can also read the declaration into srcBuf.
+                if (srcBuf.length != STREAM_BUFFER) srcBuf = new char[STREAM_BUFFER];
                 // read four bytes
 
                 int chk = 0;

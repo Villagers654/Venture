@@ -200,17 +200,18 @@ public class HostContext extends ContextStubs {
   @Override public File getDataDir() { return RuntimeEnvironment.directory(RuntimeEnvironment.get().data); }
   @Override public File getFilesDir() { return RuntimeEnvironment.directory(new File(RuntimeEnvironment.get().data, "files")); }
   @Override public File getCacheDir() { return RuntimeEnvironment.directory(RuntimeEnvironment.get().cache); }
-  @Override public File getCodeCacheDir() { return RuntimeEnvironment.directory(new File(getDataDir(), "code_cache")); }
+  @Override public File getCodeCacheDir() { return RuntimeEnvironment.directory(RuntimeEnvironment.get().codeCache); }
   @Override public File getNoBackupFilesDir() { return RuntimeEnvironment.directory(new File(getDataDir(), "no_backup")); }
   @Override public File getObbDir() { return RuntimeEnvironment.get().obb; }
   @Override public File[] getObbDirs() { return new File[] {getObbDir()}; }
   @Override public File getExternalFilesDir(String type) {
+    if ("il2cpp".equals(type)) return RuntimeEnvironment.directory(RuntimeEnvironment.get().unityCache);
     File root = RuntimeEnvironment.directory(RuntimeEnvironment.get().external);
     return type == null ? root : RuntimeEnvironment.directory(child(root, type));
   }
   @Override public File[] getExternalFilesDirs(String type) { return new File[] {getExternalFilesDir(type)}; }
   @Override public File getExternalCacheDir() {
-    return RuntimeEnvironment.directory(new File(RuntimeEnvironment.get().data, "external-data/cache"));
+    return RuntimeEnvironment.directory(RuntimeEnvironment.get().externalCache);
   }
   @Override public File[] getExternalCacheDirs() { return new File[] {getExternalCacheDir()}; }
   @Override public File[] getExternalMediaDirs() { return new File[0]; }

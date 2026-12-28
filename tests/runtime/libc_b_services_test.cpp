@@ -118,8 +118,9 @@ TEST_CASE("libc B: VFS roots and path traversal") {
   c.obb_dir = root / "obb";
   c.apk = root / "base.apk";
   c.native_lib_dir = root / "lib";
-  c.cache_dir = root / "version-cache";
-  c.guest_cache_dir = c.data_dir / "cache";
+  c.cache_dir = root / ".venture-cache/runtime";
+  const auto cache = root / ".venture-cache/users/local";
+  c.guest_cache_dir = cache / "cache";
   c.expansion_files = {"main.obb"};
   MappedPath p;
   CHECK(resolve_path("/data/user/0/test.game/save.bin", at_cwd, &p) == 0);
@@ -215,6 +216,31 @@ TEST_CASE("libc B: VFS roots and path traversal") {
   CHECK(resolve_path((c.guest_cache_dir / "shader.bin").string(), at_cwd, &p) == 0);
   CHECK(p.host == c.guest_cache_dir / "shader.bin");
   CHECK(p.guest == c.guest_data_dir() + "/cache/shader.bin");
+  for (auto [guest, host] : {
+      std::pair{"/data/user/0/test.game/cache", "cache"},
+      std::pair{"/data/data/test.game/code_cache", "code_cache"},
+      std::pair{"/data/cache", "volumes/data/cache"},
+      std::pair{"/sdcard/Android/data/test.game/cache", "external-data/cache"},
+      std::pair{"/storage/emulated/0/Android/data/test.game/files/il2cpp", "external-data/files/il2cpp"},
+      std::pair{"/mnt/sdcard/Android/data/test.game/cache", "external-data/cache"},
+      std::pair{"/storage/self/primary/Android/data/test.game/cache", "external-data/cache"}}) {
+    INFO(guest);
+    std::filesystem::create_directories(cache / host);
+    const auto path = std::string(guest) + "/entry";
+    REQUIRE(resolve_path(path, at_cwd, &p) == 0);
+    CHECK_FALSE(p.readonly);
+    CHECK(p.root == cache / host);
+    CHECK(p.host == cache / host / "entry");
+    const auto fd = fd_open(path.c_str(), 1 | 0100 | 01000, 0600);
+    REQUIRE(fd >= 0);
+    CHECK(fd_write(static_cast<int>(fd), "cached", 6) == 6);
+    CHECK(FdTable::get().close(static_cast<int>(fd)) == 0);
+    CHECK(paths::read(cache / host / "entry") == "cached");
+    std::filesystem::remove(cache / host / "entry");
+  }
+  REQUIRE(resolve_path("/data/data/test.game/cache/../files/save", at_cwd, &p) == 0);
+  CHECK(p.host == c.data_dir / "files/save");
+  CHECK(resolve_path((c.cache_dir / "users/other/cache/secret").string(), at_cwd, &p) < 0);
   CHECK(resolve_path((c.cache_dir / "shader.bin").string(), at_cwd, &p) < 0);
   CHECK(resolve_path((c.data_dir / "external-data/files/save").string(), at_cwd, &p) == 0);
   CHECK(p.host == c.data_dir / "external-data/files/save");

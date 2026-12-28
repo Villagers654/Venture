@@ -3,6 +3,11 @@ set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE)
 set(MI_OVERRIDE OFF CACHE BOOL "" FORCE)
+# Respect the Linux host baseline. Let the toolchain select outlined
+# atomics so ARMv8.1 hosts still use LSE and earlier hosts use LL/SC.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  set(MI_NO_OPT_ARCH ON)
+endif()
 FetchContent_Declare(mimalloc
   URL https://github.com/microsoft/mimalloc/archive/fbd8b99c2b828428947d70fdc046bb55609be93e.tar.gz # v2.2.4
   URL_HASH SHA256=083ea3a867ce85d0f552b2333f3629c10f86e29edfdaa944c35e3e0051375b99

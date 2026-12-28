@@ -1,6 +1,9 @@
 package android.content.pm;
 import android.content.*;
+import android.os.Parcel;
+import android.os.Parcelable;
 import com.venture.runtime.*;
+import java.util.Objects;
 public class PackageManager {
   public static final String FEATURE_BLUETOOTH = "android.hardware.bluetooth";
   public static final String FEATURE_BLUETOOTH_LE = "android.hardware.bluetooth_le";
@@ -234,10 +237,14 @@ public class PackageManager {
   // launchable Activity or bindable service in this framework. Null for any
   // other package.
   public static ApplicationInfo systemApplicationInfo(String pkg) {
-    ApplicationInfo info = new ApplicationInfo();
+    ApplicationInfo info;
     switch (pkg == null ? "" : pkg) {
-      case "com.oculus.systemactivities" -> info.nativeLibraryDir = "/system/lib64";
+      case "com.oculus.systemactivities" -> {
+        info = new ApplicationInfo();
+        info.nativeLibraryDir = "/system/lib64";
+      }
       case "com.oculus.systemdriver" -> {
+        info = new ApplicationInfo();
         info.sourceDir = "/system/priv-app/VrDriver/VrDriver.apk";
         info.publicSourceDir = info.sourceDir;
         info.nativeLibraryDir = "/system/priv-app/VrDriver/lib/arm64";
@@ -253,10 +260,10 @@ public class PackageManager {
     return info;
   }
   public ApplicationInfo getApplicationInfo(String pkg, int flags) throws NameNotFoundException {
+    if (model.info.packageName.equals(pkg)) return model.info.applicationInfo;
     ApplicationInfo system = systemApplicationInfo(pkg);
     if (system != null) return system;
-    check(pkg);
-    return model.info.applicationInfo;
+    throw new NameNotFoundException(pkg);
   }
   public PackageInfo getPackageInfo(String pkg, int flags) throws NameNotFoundException {
     ApplicationInfo system = systemApplicationInfo(pkg);
@@ -296,47 +303,63 @@ public class PackageManager {
       throw new NameNotFoundException(pkg.toString());
     return info;
   }
-  public ProviderInfo getProviderInfo(ComponentName name, int flags) throws NameNotFoundException {
+  private <T extends ComponentInfo> T findComponent(ComponentName name, java.util.List<T> components)
+      throws NameNotFoundException {
     check(name.getPackageName());
-    return model.providers.stream()
-        .filter(p -> p.name.equals(name.getClassName()))
-        .findFirst()
-        .orElseThrow(() -> new NameNotFoundException(name.toString()));
+    String cls = name.getClassName();
+    for (int i = 0; i < components.size(); ++i) {
+      T entry = components.get(i);
+      if (cls.equals(entry.name)) return entry;
+    }
+    throw new NameNotFoundException(name.toString());
+  }
+  public ProviderInfo getProviderInfo(ComponentName name, int flags) throws NameNotFoundException {
+    return findComponent(name, model.providers);
   }
   // The app's own provider for an authority (authorities are ';'-separated), or
   // null as for any other package: Quest has no Google Play services provider.
   public ProviderInfo resolveContentProvider(String authority, int flags) {
-    if (authority == null) return null;
-    for (ProviderInfo p : model.providers)
-      if (p.authority != null && java.util.Arrays.asList(p.authority.split(";")).contains(authority)) return p;
+    if (authority == null || authority.isEmpty() || authority.indexOf(';') >= 0) return null;
+    for (var provider : model.providers) {
+      String names = provider.authority;
+      if (names == null || !provider.isEnabled() && (flags & MATCH_DISABLED_COMPONENTS) == 0) continue;
+      if (authority.equals(names)) return provider;
+      int start = 0;
+      while (start < names.length()) {
+        int end = names.indexOf(';', start);
+        if (end < 0) end = names.length();
+        if (end - start == authority.length() && names.startsWith(authority, start)) return provider;
+        start = end + 1;
+      }
+    }
     return null;
+  }
+  public java.util.List<ProviderInfo> queryContentProviders(String process, int uid, int flags) {
+    var result = new java.util.ArrayList<ProviderInfo>();
+    for (ProviderInfo provider : model.providers) {
+      if (provider.authority == null || provider.authority.isEmpty()) continue;
+      if (process != null && (!process.equals(provider.processName) || uid != provider.applicationInfo.uid)) continue;
+      if (provider.isEnabled() || (flags & MATCH_DISABLED_COMPONENTS) != 0) result.add(provider);
+    }
+    return result;
+  }
+  public java.util.List<ProviderInfo> queryContentProviders(String process, int uid, ComponentInfoFlags flags) {
+    return queryContentProviders(process, uid, (int) flags.getValue());
   }
   private void check(String pkg) throws NameNotFoundException {
     if (!model.info.packageName.equals(pkg))
       throw new NameNotFoundException(pkg);
   }
   public ActivityInfo getActivityInfo(ComponentName name, int flags) throws NameNotFoundException {
-    check(name.getPackageName());
-    return model.activities.stream()
-        .filter(a -> a.name.equals(name.getClassName()))
-        .findFirst()
-        .orElseThrow(() -> new NameNotFoundException(name.toString()));
+    return findComponent(name, model.activities);
   }
   public ServiceInfo getServiceInfo(ComponentName name, int flags) throws NameNotFoundException {
-    check(name.getPackageName());
-    return model.services.stream()
-        .filter(s -> s.name.equals(name.getClassName()))
-        .findFirst()
-        .orElseThrow(() -> new NameNotFoundException(name.toString()));
+    return findComponent(name, model.services);
   }
   // A manifest receiver's information (Google measurement checks its AppMeasurementReceiver at start);
   // NameNotFoundException for another package or an undeclared class, as Android does.
   public ActivityInfo getReceiverInfo(ComponentName name, int flags) throws NameNotFoundException {
-    check(name.getPackageName());
-    return model.receivers.stream()
-        .filter(r -> r.name.equals(name.getClassName()))
-        .findFirst()
-        .orElseThrow(() -> new NameNotFoundException(name.toString()));
+    return findComponent(name, model.receivers);
   }
   public static final int COMPONENT_ENABLED_STATE_DEFAULT = 0, COMPONENT_ENABLED_STATE_ENABLED = 1,
                           COMPONENT_ENABLED_STATE_DISABLED = 2, COMPONENT_ENABLED_STATE_DISABLED_USER = 3,
@@ -421,19 +444,21 @@ public class PackageManager {
   public Intent getLaunchIntentForPackage(String pkg) {
     return model.info.packageName.equals(pkg) ? model.launchIntent() : null;
   }
+  public static final int MATCH_DISABLED_COMPONENTS = 0x200;
+  @Deprecated public static final int GET_DISABLED_COMPONENTS = MATCH_DISABLED_COMPONENTS;
   public static final int MATCH_DEFAULT_ONLY = 0x10000;
   public java.util.List<ResolveInfo> queryIntentActivities(Intent intent, int flags) {
-    return new java.util.ArrayList<>(model.resolveActivities(intent, flags));
+    return model.resolveActivities(intent, flags);
   }
   public java.util.List<ResolveInfo> queryIntentActivities(Intent intent, ResolveInfoFlags flags) {
     return queryIntentActivities(intent, (int) flags.getValue());
   }
   public java.util.List<ResolveInfo> queryIntentServices(Intent intent, int flags) {
-    return new java.util.ArrayList<>(model.resolveServices(intent, flags));
+    return model.resolveServices(intent, flags);
   }
-  /** Receivers registered in the manifest are not modelled; no broadcast reaches them. */
+  /** Query declared receivers independently of broadcast delivery. */
   public java.util.List<ResolveInfo> queryBroadcastReceivers(Intent intent, int flags) {
-    return new java.util.ArrayList<>();
+    return model.resolveReceivers(intent, flags);
   }
   public ResolveInfo resolveService(Intent intent, ResolveInfoFlags flags) {
     return resolveService(intent, (int) flags.getValue());
@@ -515,7 +540,6 @@ public class PackageManager {
     for (var info : getInstalledPackages(flags)) list.add(info.applicationInfo);
     return list;
   }
-  /** Services are matched by explicit component; this framework records no service intent filters. */
   public ResolveInfo resolveService(Intent intent, int flags) {
     var matches = model.resolveServices(intent, flags);
     return matches.isEmpty() ? null : matches.get(0);
@@ -638,14 +662,122 @@ public class PackageManager {
     String installer = getInstallerPackageName(pkg);
     return new InstallSourceInfo(installer, null, null, installer);
   }
-  // Framework code (views, widgets, resources) asks these of every app.
-  // Application properties (<property> in the manifest) are not modelled; a
-  // query finds none, as for an app that declares none.
-  public java.util.List<?> queryApplicationProperty(String name) {
-    return java.util.Collections.emptyList();
+  /** A typed property declared on the application or one manifest component. */
+  public static final class Property implements Parcelable {
+    private static final int BOOLEAN = 1, FLOAT = 2, INTEGER = 3, RESOURCE = 4, STRING = 5;
+    private final String name, packageName, className, text;
+    private final int type, data;
+
+    private Property(String name, int type, int data, String text, String packageName, String className) {
+      this.name = Objects.requireNonNull(name);
+      this.type = type;
+      this.data = data;
+      this.text = text;
+      this.packageName = Objects.requireNonNull(packageName);
+      this.className = className;
+    }
+
+    public Property(String name, boolean value, String pkg, String owner) {
+      this(name, BOOLEAN, value ? 1 : 0, null, pkg, owner);
+    }
+    public Property(String name, float value, String pkg, String owner) {
+      this(name, FLOAT, Float.floatToIntBits(value), null, pkg, owner);
+    }
+    public Property(String name, int value, boolean resource, String pkg, String owner) {
+      this(name, resource ? RESOURCE : INTEGER, value, null, pkg, owner);
+    }
+    public Property(String name, String value, String pkg, String owner) {
+      this(name, STRING, 0, value, pkg, owner);
+    }
+
+    public String getName() { return name; }
+    public String getPackageName() { return packageName; }
+    public String getClassName() { return className; }
+    public boolean isBoolean() { return type == BOOLEAN; }
+    public boolean isFloat() { return type == FLOAT; }
+    public boolean isInteger() { return type == INTEGER; }
+    public boolean isResourceId() { return type == RESOURCE; }
+    public boolean isString() { return type == STRING; }
+    public boolean getBoolean() { return isBoolean() && data != 0; }
+    public float getFloat() { return isFloat() ? Float.intBitsToFloat(data) : 0f; }
+    public int getInteger() { return isInteger() ? data : 0; }
+    public int getResourceId() { return isResourceId() ? data : 0; }
+    public String getString() { return text; }
+
+    @Override public boolean equals(Object value) {
+      return value instanceof Property other && type == other.type && data == other.data
+          && name.equals(other.name) && packageName.equals(other.packageName)
+          && Objects.equals(className, other.className) && Objects.equals(text, other.text);
+    }
+    @Override public int hashCode() {
+      int hash = 31 * (31 + name.hashCode()) + type;
+      hash = 31 * hash + Objects.hashCode(className);
+      hash = 31 * hash + packageName.hashCode();
+      return 31 * hash + (isString() ? Objects.hashCode(text) : data);
+    }
+    @Override public int describeContents() { return 0; }
+    @Override public void writeToParcel(Parcel out, int flags) {
+      out.writeString(name);
+      out.writeInt(type);
+      out.writeString(packageName);
+      out.writeString(className);
+      switch (type) {
+        case BOOLEAN -> out.writeBoolean(getBoolean());
+        case FLOAT -> out.writeFloat(getFloat());
+        case INTEGER, RESOURCE -> out.writeInt(data);
+        case STRING -> out.writeString(text);
+      }
+    }
+    public static final Creator<Property> CREATOR = new Creator<>() {
+      @Override public Property createFromParcel(Parcel in) {
+        String name = in.readString();
+        int type = in.readInt();
+        String pkg = in.readString(), owner = in.readString();
+        return switch (type) {
+          case BOOLEAN -> new Property(name, in.readBoolean(), pkg, owner);
+          case FLOAT -> new Property(name, in.readFloat(), pkg, owner);
+          case INTEGER, RESOURCE -> new Property(name, in.readInt(), type == RESOURCE, pkg, owner);
+          case STRING -> new Property(name, in.readString(), pkg, owner);
+          default -> null;
+        };
+      }
+      @Override public Property[] newArray(int size) { return new Property[size]; }
+    };
+  }
+
+  public Property getProperty(String name, String packageName) throws NameNotFoundException {
+    check(Objects.requireNonNull(packageName));
+    return property(name, null);
+  }
+  public Property getProperty(String name, ComponentName component) throws NameNotFoundException {
+    check(component.getPackageName());
+    return property(name, Objects.requireNonNull(component.getClassName()));
+  }
+  private Property property(String name, String owner) throws NameNotFoundException {
+    Property property = model.properties.get(Objects.requireNonNull(name), owner);
+    if (property == null) throw new NameNotFoundException(name);
+    return property;
+  }
+  public java.util.List<Property> queryApplicationProperty(String name) {
+    return model.properties.query(ManifestProperties.Kind.APPLICATION, name);
+  }
+  public java.util.List<Property> queryActivityProperty(String name) {
+    return model.properties.query(ManifestProperties.Kind.ACTIVITY, name);
+  }
+  public java.util.List<Property> queryProviderProperty(String name) {
+    return model.properties.query(ManifestProperties.Kind.PROVIDER, name);
+  }
+  public java.util.List<Property> queryReceiverProperty(String name) {
+    return model.properties.query(ManifestProperties.Kind.RECEIVER, name);
+  }
+  public java.util.List<Property> queryServiceProperty(String name) {
+    return model.properties.query(ManifestProperties.Kind.SERVICE, name);
   }
   public int getUserId() {
     return android.os.UserHandle.myUserId();
+  }
+  public int getPackageUid(String pkg, PackageInfoFlags flags) throws NameNotFoundException {
+    return getPackageUid(pkg, (int) flags.getValue());
   }
   public int getPackageUid(String pkg, int flags) throws NameNotFoundException {
     check(pkg);
@@ -681,8 +813,11 @@ public class PackageManager {
   public java.util.List<ResolveInfo> queryIntentServicesAsUser(Intent intent, ResolveInfoFlags flags, int user) {
     return queryIntentServices(intent, (int) flags.getValue());
   }
+  public java.util.List<ResolveInfo> queryIntentContentProviders(Intent intent, ResolveInfoFlags flags) {
+    return queryIntentContentProviders(intent, (int) flags.getValue());
+  }
   public java.util.List<ResolveInfo> queryIntentContentProviders(Intent intent, int flags) {
-    return new java.util.ArrayList<>();
+    return model.resolveProviders(intent, flags);
   }
   public ResolveInfo resolveActivityAsUser(Intent intent, int flags, int user) {
     return resolveActivity(intent, flags);
@@ -740,15 +875,38 @@ public class PackageManager {
                                                               android.os.UserHandle user) {
     return icon;
   }
-  // Menu.addIntentOptions: the specific intents first, then the general one.
+  public java.util.List<ResolveInfo> queryIntentActivityOptions(ComponentName caller, java.util.List<Intent> specifics,
+                                                              Intent intent, ResolveInfoFlags flags) {
+    return queryIntentActivityOptions(caller, specifics == null ? null : specifics.toArray(Intent[]::new),
+        intent, (int) flags.getValue());
+  }
+  // Menu.addIntentOptions puts specific matches first, with their original
+  // indices. Neither the caller nor a duplicate generic result is an option.
   public java.util.List<ResolveInfo> queryIntentActivityOptions(ComponentName caller, Intent[] specifics,
-                                                                Intent intent, int flags) {
-    java.util.List<ResolveInfo> results = new java.util.ArrayList<>();
-    if (specifics != null)
-      for (Intent specific : specifics)
-        if (specific != null) results.addAll(queryIntentActivities(specific, flags));
-    for (ResolveInfo info : queryIntentActivities(intent, flags))
-      if (!results.contains(info)) results.add(info);
+                                                              Intent intent, int flags) {
+    var results = new java.util.ArrayList<ResolveInfo>();
+    if (specifics != null) {
+      for (int i = 0; i < specifics.length; ++i) {
+        if (specifics[i] == null) continue;
+        var match = resolveActivity(specifics[i], flags);
+        if (match == null || matches(match.activityInfo, caller)) continue;
+        match.specificIndex = i;
+        results.add(match);
+      }
+    }
+    int specificCount = results.size();
+    general: for (ResolveInfo info : queryIntentActivities(intent, flags)) {
+      if (matches(info.activityInfo, caller)) continue;
+      for (int i = 0; i < specificCount; i++) {
+        ActivityInfo previous = results.get(i).activityInfo;
+        if (previous.name.equals(info.activityInfo.name) && previous.packageName.equals(info.activityInfo.packageName))
+          continue general;
+      }
+      results.add(info);
+    }
     return results;
+  }
+  private static boolean matches(ActivityInfo info, ComponentName name) {
+    return name != null && info.packageName.equals(name.getPackageName()) && info.name.equals(name.getClassName());
   }
 }

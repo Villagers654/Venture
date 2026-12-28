@@ -126,7 +126,8 @@ protected:
   std::string version_;
   fs::path data_;
   // What the runtime saw of a game when it last ran (VENTURE_APP_FACTS).
-  fs::path app_facts_file(std::string_view id) const { return data_ / "facts" / (std::string(id) + ".json"); }
+  fs::path app_facts_file(std::string_view id) const;
+  fs::path runtime_cache(const library::Install &install) const;
   SecretStore secrets_;
   meta::AccountVault vault_;
   meta::AccountIndex account_index_;
@@ -193,6 +194,8 @@ protected:
   uint64_t library_revision_ = 1;
   std::vector<meta::Game> games_;
   std::vector<library::Install> installs_;
+  std::map<std::string, fs::path, std::less<>> game_art_;
+  fs::path artwork_directory(std::string_view id) const;
   std::map<std::string, meta::Details> details_;
   std::map<std::string, std::string> detail_errors_;
   std::set<std::string> details_pending_;
@@ -212,6 +215,8 @@ protected:
     std::optional<int> exit;
     std::string failure; // shown for a non-zero exit, or why a game closed itself
     std::string save_key, save_package;
+    // Only an effective change from the launch values needs a restart.
+    std::pair<std::string, int> texture_compression;
     bool quitting = false; // Quit game was pressed; the game is saving and closing
     // Quit game takes the Play button's place; it ignores clicks for a moment
     // after the start so a double click on Play does not quit the game.
@@ -229,7 +234,7 @@ protected:
   std::shared_ptr<Preparation> preparing_;
   std::map<std::string, int> prepare_failures_;
   uint64_t prepare_poll_ = 0;
-  bool needs_preparation(const library::Install &install) const;
+  bool needs_preparation(const library::Install &install, uint64_t &priority);
   void prepare_tick();
   // Asks the running preparation to stop (only one of `package` when given) and
   // hands it over for the caller to wait on with finish_preparation.

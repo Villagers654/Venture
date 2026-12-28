@@ -13,17 +13,21 @@ std::uint32_t method(jmethodID);
 jmethodID method(std::uint32_t);
 std::uint32_t field(jfieldID);
 jfieldID field(std::uint32_t);
-void retain_id_owner(std::uint32_t token, bool is_method, jclass owner);
+void retain_id_owner(JNIEnv*, std::uint32_t token, bool is_method, jclass owner);
 void clear_thread();  // before host detach, while its JNIEnv is still usable
+std::uint64_t trim_copies();  // release shared idle buffers without touching live JNI copies
 void push_scope();
 void pop_scope();
 class PinScope {
-  // Detach destroys this state; an older guard must not retain it or clean a replacement.
-  std::weak_ptr<void> state_;
+  // The active thread's locals link the innermost guard. Detach discards
+  // that link, so an old guard cannot unwind a replacement attachment.
+  PinScope* previous_;
+  std::size_t start_;
  public:
   PinScope();
   ~PinScope();
   PinScope(const PinScope&) = delete;
+  PinScope& operator=(const PinScope&) = delete;
 };
 class NativeScope {
   std::weak_ptr<void> state_;
@@ -36,7 +40,18 @@ class NativeScope {
   NativeScope(const NativeScope&) = delete;
   jobject pop(jobject result);
 };
-bool special(JNIEnv*, hle::CallContext&);
+// The generated JNI table is checked against jni.h in guest_jni.cpp.
+// Use these same indices to select ARM32 adapters at compile time.
+enum class AdapterSlot {
+#define JNI_FIXED(Index, Name) Name = Index,
+#define JNI_SPECIAL(Index, Name) JNI_FIXED(Index, Name)
+#define JNI_CALL(Index, Name, Mode, Result, Form)
+#include "java/jni_slots.inc"
+#undef JNI_FIXED
+#undef JNI_SPECIAL
+#undef JNI_CALL
+};
+void special(AdapterSlot, JNIEnv*, hle::CallContext&);
 hle::a32::CallBuilder32 native_arguments(const Descriptor&, const HostArguments&, HostAbi, GuestAddr,
                                          bool critical = false);
 

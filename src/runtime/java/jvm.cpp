@@ -297,6 +297,7 @@ bool stop_jvm(std::string* error) {
   vm.store(nullptr);
   local().env = nullptr;
   local().attached_here = false;
+  if (process_config().isa() == GuestIsa::a32) jni32::trim_copies();
   {
     std::lock_guard lock(lifecycle_mutex);
     state = State::Stopped;

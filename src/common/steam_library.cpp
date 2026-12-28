@@ -765,8 +765,8 @@ PendingCheck unlisted(const fs::path &root, const fs::path &executable,
       }
       // Steam saves shortcut keys with its own casing (e.g. "AppName", "Exe",
       // "StartDir", "LaunchOptions"), so match keys case-insensitively.
-      if (auto name = text_any(*found->second, "appname"); name != g.name) {
-        note(g.name + ": its shortcut is named " + name, true);
+      if (text_any(*found->second, "appname").empty() && !g.name.empty()) {
+        note(g.name + ": its shortcut has no name", true);
         continue;
       }
       if (auto old = text_any(*found->second, "exe"); !same_shortcut_path(old, exe)) {
@@ -801,6 +801,7 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
     uint32_t id = 0;    // of the shortcut made from Venture's desktop entry
     uint32_t appid = 0;  // of the shortcut that works, the desktop entry's first
     bool works = false;
+    std::string stale_name;
   };
   try {
     const auto config = account_config(root);
@@ -824,6 +825,8 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
         } else if (const auto program = paths::from_utf8(unquoted(text_any(e, "exe")));
                    !program.is_absolute() || fs::exists(program, ec)) {
           works = true;
+        } else if (l.stale_name.empty()) {
+          l.stale_name = text_any(e, "appname");
         }
         // The shortcut that works, the live-added one first.
         if (works && (!l.appid || from_entry)) l.appid = number(field(e, "appid"));
@@ -834,6 +837,7 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
     const auto before = listing();
     for (const auto &g : games) {
       if (!paths::safe_launch_target(g.package) || live.tried.contains(g.package)) continue;
+      const auto &images = g.art_directory.empty() ? art : g.art_directory;
       if (!live.steam_running || !live.steam_running()) return;
       if (auto found = before.find(g.package); found != before.end() && found->second.works) {
         std::error_code ec;
@@ -845,8 +849,8 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
           const auto destination = config / "grid" / artwork_name(found->second.appid, "portrait");
           safe_target(config, destination);
           if (const auto existing = artwork_present(destination);
-              !existing.empty() && replaced_art(existing, art, g.art_id, g.package, "portrait"))
-            if (const auto source = best_art(art, g.art_id, "portrait"); !source.empty())
+              !existing.empty() && replaced_art(existing, images, g.art_id, g.package, "portrait"))
+            if (const auto source = best_art(images, g.art_id, "portrait"); !source.empty())
               install_art(source, destination, "portrait", g.package);
         } catch (...) {
         }
@@ -859,7 +863,11 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
       }
       fs::create_directories(entry_folder());
       const auto entry = entry_file(g.package);
-      paths::atomic_write(entry, desktop_entry(executable, g));
+      // Steam names a replacement from its desktop entry when the old launcher is gone.
+      auto replacement = g;
+      if (auto found = before.find(g.package); found != before.end() && !found->second.stale_name.empty())
+        replacement.name = found->second.stale_name;
+      paths::atomic_write(entry, desktop_entry(executable, replacement));
       paths::atomic_write(live.sentinel, "");
       const bool handed = live.open(add_game_url(entry));
       if (handed) paths::atomic_write(handed_file(g.package), "");
@@ -890,9 +898,9 @@ void add_while_running(const fs::path &root, const fs::path &executable, const f
         const auto destination = config / "grid" / artwork_name(listed.id, kind);
         safe_target(config, destination);
         if (const auto existing = artwork_present(destination);
-            !existing.empty() && !replaced_art(existing, art, g.art_id, g.package, kind))
+            !existing.empty() && !replaced_art(existing, images, g.art_id, g.package, kind))
           continue;
-        if (const auto source = best_art(art, g.art_id, kind); !source.empty())
+        if (const auto source = best_art(images, g.art_id, kind); !source.empty())
           install_art(source, destination, kind, g.package);
       }
     }
@@ -1011,10 +1019,14 @@ Result sync(const fs::path &root, const fs::path &executable,
   for (const auto &g : games) {
     if (!paths::safe_launch_target(g.package) || !packages.insert(g.package).second)
       continue;
+    const auto &images = g.art_directory.empty() ? art : g.art_directory;
     Vdf entry = prior.contains(g.package) ? prior.at(g.package) : Vdf{};
+    // Steam users can rename shortcuts. Read their title before normalizing key casing.
+    auto name = text_any(entry, "appname");
+    if (name.empty()) name = g.name;
     auto id = number(field_any(entry, "appid"));
     if (!id)
-      id = appid(exe, g.name);
+      id = appid(exe, name);
     while (keys.contains(std::to_string(next)))
       ++next;
     entry.key = std::to_string(next++);
@@ -1026,7 +1038,7 @@ Result sync(const fs::path &root, const fs::path &executable,
       return false;
     });
     put(entry, "appid", integer(id), 2);
-    put(entry, "appname", g.name);
+    put(entry, "appname", name);
     put(entry, "exe", exe);
     put(entry, "StartDir", start);
     put(entry, "LaunchOptions", prefix + "--launch " + g.package);
@@ -1060,12 +1072,12 @@ Result sync(const fs::path &root, const fs::path &executable,
             fs::exists(paths::from_utf8(icon->value.c_str())))
           continue;
       if (auto existing = artwork_present(destination);
-          !existing.empty() && !replaced_art(existing, art, g.art_id, g.package, kind)) {
+          !existing.empty() && !replaced_art(existing, images, g.art_id, g.package, kind)) {
         if (icon_kind)
           put(entry, "icon", paths::utf8(existing));
         continue;
       }
-      auto source = best_art(art, g.art_id, kind);
+      auto source = best_art(images, g.art_id, kind);
       if (source.empty())
         continue;
       artwork.push_back({source, destination, retained.size(), kind, g.package});
@@ -1208,7 +1220,8 @@ std::vector<std::pair<std::string, std::string>> session_environment() {
 std::string write_handoff(const Handoff &handoff) {
   Json games = Json::array();
   for (const auto &g : handoff.games)
-    games.push_back({{"package", g.package}, {"name", g.name}, {"art_id", g.art_id}});
+    games.push_back({{"package", g.package}, {"name", g.name}, {"art_id", g.art_id},
+                     {"art_directory", paths::utf8(g.art_directory)}});
   Json environment = Json::object();
   for (const auto &[key, value] : handoff.environment) environment[key] = value;
   return Json{{"root", paths::utf8(handoff.root)},
@@ -1227,7 +1240,8 @@ Handoff read_handoff(std::string_view json) {
     throw std::runtime_error("Incomplete Steam sync request.");
   if (const auto &games = venture::field(doc, "games"); games.is_array())
     for (const auto &g : games)
-      out.games.push_back({str(g, "package"), str(g, "name"), str(g, "art_id")});
+      out.games.push_back({str(g, "package"), str(g, "name"), str(g, "art_id"),
+                           paths::from_utf8(str(g, "art_directory"))});
   if (const auto &environment = venture::field(doc, "environment"); environment.is_object())
     for (const auto &[key, value] : environment.items())
       if (value.is_string() && handoff_variable(key)) out.environment.emplace_back(key, value.get<std::string>());

@@ -1,12 +1,46 @@
 """Real NDK libunwind/libc++ against translated signal frames and HLE waits."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+
+
+def shared_guest(runner, root):
+    """Reload NDK output in another process, then interrupt a second guest CPU."""
+    with tempfile.TemporaryDirectory() as cache:
+        env = dict(os.environ, VENTURE_JIT_PTC="1", VENTURE_JIT_PTC_DIR=cache)
+        env.pop("VENTURE_PROFILE", None)  # Full per-thread profiling keeps all code private.
+        for warm in (False, True):
+            if warm:
+                env.pop("VENTURE_JIT_SHARE_CODE", None)
+            else:
+                env["VENTURE_JIT_SHARE_CODE"] = "0"
+            run = subprocess.run([str(runner.resolve()), str((root / "a64/libsignal_unwind.so").resolve()), "12"],
+                                 env=env, capture_output=True, text=True, timeout=20)
+            print(run.stderr, flush=True)
+            lines = [line for line in run.stdout.splitlines() if line.startswith("RESULT ")]
+            assert run.returncode == 0 and len(lines) == 1, (warm, run.returncode, run.stdout)
+            status, _, _, joined, _, frames, interrupted, handler, layout = map(int, lines[0].split()[1:])
+            assert (status, joined, handler, layout) == (0, 1, 1, 1) and frames >= 3 and interrupted, lines
+            shared = [line for line in run.stdout.splitlines() if line.startswith("SHARED ")]
+            if warm:
+                assert len(shared) == 1, run.stdout
+                bodies, reuses, reused_bytes = map(int, shared[0].split()[1:])
+                assert bodies and reuses and reused_bytes >= 192, shared
+                print(shared[0], flush=True)
+            else:
+                assert not shared
+                assert any(f.stat().st_size > 4 for f in Path(cache).glob("*.vpc"))
+            print("warm" if warm else "cold", lines[0], flush=True)
+    return 0
 
 
 def main():
     runner, root = Path(sys.argv[1]), Path(sys.argv[2])
+    if sys.argv[3:] == ["--share"]:
+        return shared_guest(runner, root)
     if any(not (root / abi / "libsignal_unwind.so").exists() for abi in ("a64", "a32")):
         print("NDK fixtures missing: provision with tools/bootstrap.py --ndk, then rebuild")
         return 77

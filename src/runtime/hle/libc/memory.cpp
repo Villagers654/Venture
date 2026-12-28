@@ -14,6 +14,7 @@
 #include "common/log.h"
 #include "core/address_space.h"
 #include "core/guest_heap.h"
+#include "core/hle_runtime.h"
 #include "core/os_quit.h"
 #include "core/process.h"
 #include "core/signals.h"
@@ -216,21 +217,36 @@ void mallinfo_handler(CallContext& c) {
   std::fill_n(out, 10, 0);
   out[0] = out[7] = total_allocated_bytes();
 }
+// Cold A32 allocation can change the guest address space, and the optional
+// heap checker takes a registry lock. Decline before consuming any arguments.
+// Foreign pointers need the run loop too: reporting one looks up its mapping.
+template<bool takes_pointer>
+bool try_heap32(CallContext& ctx) {
+  if (!guest_heap::thread_ready()) return false;
+  if constexpr (takes_pointer) {
+    if (const auto p = ctx.x(0); p && !guest_heap::contains(p)) return false;
+  }
+  invoke_prepared(ctx);
+  return true;
+}
+template<auto F, bool takes_pointer = false>
+void bind_heap(HleLibrary& lib, const char* name) {
+  const auto fast = process_config().isa() == GuestIsa::a32 ? try_heap32<takes_pointer> : nullptr;
+  lib.add_function(name, make_thunk(lib.soname(), name, wrap<F>(), nullptr, Execution::InJit, fast));
+}
 int mallopt_impl(int, int) {
   log::warn("libc", "mallopt: unsupported allocator tuning");
   return 0;
 }
 }  // namespace
 void register_memory(HleLibrary& lib) {
-  // A64 allocations call mimalloc directly: no guest callbacks, guest waits
-  // or address space changes, so they complete inside the JIT. The A32
-  // arena maps guest memory on first use and stays in the run loop.
+  bind_heap<&allocate>(lib, "malloc");
+  bind_heap<&deallocate, true>(lib, "free");
+  bind_heap<&zero_allocate>(lib, "calloc");
+  bind_heap<&reallocate, true>(lib, "realloc");
+  bind_heap<&allocate_aligned>(lib, "memalign");
+  // Retain run-loop handling for A32 output cells and unaudited extensions.
   const auto execution = process_config().isa() == GuestIsa::a64 ? Execution::InJit : Execution::RunLoop;
-  bind<&allocate>(lib, "malloc", execution);
-  bind<&deallocate>(lib, "free", execution);
-  bind<&zero_allocate>(lib, "calloc", execution);
-  bind<&reallocate>(lib, "realloc", execution);
-  bind<&allocate_aligned>(lib, "memalign", execution);
   bind<&allocate_aligned>(lib, "aligned_alloc", execution);
   if (process_config().isa() == GuestIsa::a32)
     bind<&posix_allocate32>(lib, "posix_memalign");
@@ -238,7 +254,7 @@ void register_memory(HleLibrary& lib) {
     bind<&posix_allocate>(lib, "posix_memalign", execution);
   bind<&page_allocate>(lib, "valloc", execution);
   bind<&rounded_page_allocate>(lib, "pvalloc", execution);
-  bind<&usable_size>(lib, "malloc_usable_size", execution);
+  bind_heap<&usable_size, true>(lib, "malloc_usable_size");
   bind(lib, "mallinfo", mallinfo_handler);
   bind(lib, "mallinfo2", mallinfo_handler);
   bind<&mallopt_impl>(lib, "mallopt");

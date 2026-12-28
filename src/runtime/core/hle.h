@@ -104,6 +104,7 @@ struct FunctionInfo {
   Execution execution = Execution::RunLoop;
   TryHandler try_handler = nullptr;
   FunctionId id = 0;            // immutable after registry publication
+  bool a32_plain_words = false; // proven by the descriptor and host signature together
 };
 
 // Registers a handler and returns its id. Thread-safe. Thunks are allocated
@@ -150,10 +151,15 @@ class CallContext {
     if (auto* r = registers_.a32(); r && unsigned(i) < 16) return r[i];
     return cpu_.x(i);
   }
-  GuestAddr sp() const { if (auto* r = registers_.a32()) return r[13]; return cpu_.sp(); }
+  GuestAddr sp() const {
+    if (auto* r = registers_.a32()) return r[13];
+    if (auto* frame = cpu_.hle_frame(registers_.a64())) return *frame->sp;
+    return cpu_.sp();
+  }
   std::uint32_t* registers32() const { return registers_.a32(); }
-  float s(int i) const { return std::bit_cast<float>(static_cast<std::uint32_t>(cpu_.v(i).lo)); }
-  double d(int i) const { return std::bit_cast<double>(cpu_.v(i).lo); }
+  const std::uint64_t* registers64() const { return registers_.a64(); }
+  float s(int i) const { return std::bit_cast<float>(static_cast<std::uint32_t>(v(i).lo)); }
+  double d(int i) const { return std::bit_cast<double>(v(i).lo); }
   std::uint64_t stack_word(int index) const {  // 8-byte slots above SP at the call
     std::uint64_t value;
     std::memcpy(&value, g2h(sp() + 8ull * static_cast<unsigned>(index)), 8);
@@ -162,10 +168,28 @@ class CallContext {
 
   void return_x(std::uint64_t value) { return_register(0, value); }
   void return_x1(std::uint64_t value) { return_register(1, value); }
-  void return_s(float value) { cpu_.set_v(0, Vec128{std::bit_cast<std::uint32_t>(value), 0}); }
-  void return_d(double value) { cpu_.set_v(0, Vec128{std::bit_cast<std::uint64_t>(value), 0}); }
+  void return_s(float value) { return_scalar(std::bit_cast<std::uint32_t>(value)); }
+  void return_d(double value) { return_scalar(std::bit_cast<std::uint64_t>(value)); }
 
  private:
+  friend class ArgCursor;
+  const std::uint64_t* vector_words() const {
+    const auto* frame = cpu_.hle_frame(registers_.a64());
+    return frame ? frame->vectors : nullptr;
+  }
+  Vec128 v(int i) const {
+    if (const auto* words = vector_words(); words && unsigned(i) < 32)
+      return {words[i * 2], words[i * 2 + 1]};
+    return cpu_.v(i);
+  }
+  void return_scalar(std::uint64_t value) {
+    if (auto* frame = cpu_.hle_frame(registers_.a64())) {
+      frame->vectors[0] = value;
+      frame->vectors[1] = 0;
+    } else {
+      cpu_.set_v(0, Vec128{value, 0});
+    }
+  }
   void return_register(unsigned r, std::uint64_t value) {
     if (auto* values = registers_.a64()) values[r] = value;
     else if (auto* values = registers_.a32()) values[r] = static_cast<std::uint32_t>(value);
@@ -182,7 +206,7 @@ class CallContext {
 
 class ArgCursor {
  public:
-  explicit ArgCursor(CallContext& ctx) : ctx_(ctx) {}
+  explicit ArgCursor(CallContext& ctx) : ctx_(ctx), vectors_(ctx.vector_words()) {}
 
   // Start at x1 when the caller has already consumed x0.
   static ArgCursor after_first_gpr(CallContext& ctx) {
@@ -194,18 +218,12 @@ class ArgCursor {
     if (ngrn_ < 8) return ctx_.x(ngrn_++);
     return next_stack_word();
   }
-  double next_double() {
-    if (nsrn_ < 8) return ctx_.d(nsrn_++);
-    return std::bit_cast<double>(next_stack_word());
-  }
-  float next_float() {
-    if (nsrn_ < 8) return ctx_.s(nsrn_++);
-    return std::bit_cast<float>(static_cast<std::uint32_t>(next_stack_word()));
-  }
+  double next_double() { return std::bit_cast<double>(next_fp()); }
+  float next_float() { return std::bit_cast<float>(static_cast<std::uint32_t>(next_fp())); }
   // AAPCS64 C.2/C.8: binary128 occupies a full SIMD register or a 16-byte
   // aligned stack slot. It does not consume an integer-register pair.
   Vec128 next_quad() {
-    if (nsrn_ < 8) return ctx_.cpu().v(nsrn_++);
+    if (nsrn_ < 8) return ctx_.v(nsrn_++);
     capture_stack();
     stack_ = align_up(stack_, 16);
     Vec128 value;
@@ -222,7 +240,15 @@ class ArgCursor {
  private:
   friend class VarArgs;
 
-  // SP requires a backend call even when the integer registers are borrowed.
+  // Resolve the register bank once, even for calls passing all eight
+  // argument registers and additional stack arguments.
+  std::uint64_t next_fp() {
+    if (nsrn_ >= 8) return next_stack_word();
+    const unsigned index = nsrn_++;
+    if (vectors_) return vectors_[2 * index];
+    return ctx_.cpu().v(index).lo;
+  }
+
   // Fixed arguments are decoded before entering the handler.
   void capture_stack() {
     if (!have_stack_) {
@@ -239,6 +265,7 @@ class ArgCursor {
   }
 
   CallContext& ctx_;
+  const std::uint64_t* vectors_;
   std::uint8_t ngrn_ = 0;
   std::uint8_t nsrn_ = 0;
   bool have_stack_ = false;

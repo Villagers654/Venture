@@ -29,7 +29,7 @@ install(FILES ${venture_vma_SOURCE_DIR}/LICENSE.txt DESTINATION LICENSES RENAME 
 set(vk_generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_custom_command(OUTPUT ${vk_generated}/vk_commands.inc ${vk_generated}/vk_structs.inc ${vk_generated}/vk_members.inc
   ${vk_generated}/vk_borrow_traits.inc ${vk_generated}/vk_borrow_members.inc
-  ${vk_generated}/vk_plain_members.inc ${vk_generated}/vk_plain_borrow.inc ${vk_generated}/vk_structure_extensions.inc
+  ${vk_generated}/vk_plain_members.inc ${vk_generated}/vk_plain_borrow.inc ${vk_generated}/vk_density_structures.inc
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/codegen/vk_generate.py
           --registry ${venture_vulkan_headers_SOURCE_DIR}/registry/vk.xml --out ${vk_generated}
   DEPENDS ${PROJECT_SOURCE_DIR}/tools/codegen/vk_generate.py
@@ -40,7 +40,7 @@ add_library(venture_vulkan STATIC
   vulkan.cpp multiview.cpp multiview_pipeline.cpp input_attachments.cpp callbacks.cpp chain.cpp hardware_buffer.cpp sync_fd.cpp timing.cpp window_readback.cpp wsi.cpp address_log.cpp breadcrumbs.cpp fault_markers.cpp shader.cpp full_rate_image.cpp
   ${vk_generated}/vk_commands.inc ${vk_generated}/vk_structs.inc ${vk_generated}/vk_members.inc
   ${vk_generated}/vk_borrow_traits.inc ${vk_generated}/vk_borrow_members.inc
-  ${vk_generated}/vk_plain_members.inc ${vk_generated}/vk_plain_borrow.inc ${vk_generated}/vk_structure_extensions.inc)
+  ${vk_generated}/vk_plain_members.inc ${vk_generated}/vk_plain_borrow.inc ${vk_generated}/vk_density_structures.inc)
 target_include_directories(venture_vulkan PUBLIC ${PROJECT_SOURCE_DIR}/src/runtime
   ${venture_vulkan_headers_SOURCE_DIR}/include ${vk_generated})
 target_link_libraries(venture_vulkan PUBLIC venture_common venture_runtime venture_gfx venture_android)
@@ -121,6 +121,10 @@ function(texture_buffer_shaders name shader)
   texture_shader(${name} ${shader} INCLUDES ${ARGN})
   texture_shader(${name}_address ${shader} DEFINES -DTEXTURE_ADDRESS
     INCLUDES shaders/texture_address.glsl ${ARGN})
+  # Keep the original modules and their cache keys on other GPUs.
+  texture_shader(${name}_32 ${shader} DEFINES -DTEXTURE_GROUP_32 INCLUDES ${ARGN})
+  texture_shader(${name}_address_32 ${shader} DEFINES -DTEXTURE_GROUP_32 -DTEXTURE_ADDRESS
+    INCLUDES shaders/texture_address.glsl ${ARGN})
 endfunction()
 texture_buffer_shaders(texture_decode decode.comp shaders/astc_decompressor.glsl)
 texture_buffer_shaders(etc2_decode etc2_decode.comp shaders/etc2.glsl)
@@ -140,6 +144,7 @@ foreach(shader subpass_probe.vert subpass_probe_write.frag subpass_probe_read.fr
   target_sources(venture_vulkan PRIVATE ${vk_generated}/${shader_name}.inc)
 endforeach()
 target_sources(venture_vulkan PRIVATE subpass_input_probe.cpp rate_layer_probe.cpp)
+target_sources(venture_vulkan PRIVATE pipeline_inputs.cpp)
 target_sources(venture_vulkan PRIVATE texture.cpp render_area.cpp render_checks.cpp subpass_sync.cpp deferred_free.cpp descriptor_fill.cpp bound_sets.cpp tracked_layouts.cpp)
 foreach(mode float_array srgb_array float_volume srgb_volume unorm_array unorm_volume)
   set(image_defines -DIMAGE_OUTPUT=1)

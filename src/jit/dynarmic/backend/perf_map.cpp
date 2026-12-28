@@ -8,24 +8,31 @@
 
 #include <atomic>
 #include <chrono>
+#include "dynarmic/backend/compile_counters.h"
 #include "dynarmic/interface/profiling.h"
 namespace Dynarmic {
 namespace {
 std::atomic<CodeRegistrationCallback> code_registration{nullptr};
 std::atomic<CompileTimingCallback> compile_timing_callback{nullptr};
+std::atomic<CompiledBlockCallback> compiled_block_callback{nullptr};
 thread_local CompileTimingScope* current_compile = nullptr;
 thread_local std::atomic<std::uint64_t>* compile_marker = nullptr;
 thread_local unsigned compile_depth = 0;
-std::atomic<std::uint64_t> compiled_blocks{0}, compile_ns{0};
 std::uint64_t CompileNow() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }
 void SetCompileTimingCallback(CompileTimingCallback cb) { compile_timing_callback.store(cb); }
+void SetCompiledBlockCallback(CompiledBlockCallback cb) { compiled_block_callback.store(cb); }
 void SetCompileMarker(std::atomic<std::uint64_t>* marker) noexcept { compile_marker = marker; }
 CompileTotals GetCompileTotals() noexcept {
-    return {compiled_blocks.load(std::memory_order_relaxed), compile_ns.load(std::memory_order_relaxed)};
+    CompileTotals total;
+    for (const auto& slot : Backend::compile_counters) {
+        total.blocks += slot.blocks.load(std::memory_order_relaxed);
+        total.ns += slot.compile_ns.load(std::memory_order_relaxed);
+    }
+    return total;
 }
 CompileTimingScope::CompileTimingScope(std::uint64_t pc, bool a32, std::uint64_t descriptor) noexcept {
     // Only the owning thread writes its marker: a plain load and store suffice.
@@ -34,32 +41,54 @@ CompileTimingScope::CompileTimingScope(std::uint64_t pc, bool a32, std::uint64_t
         marker->store(pc | 1, std::memory_order_relaxed);
     }
     if (!compile_depth++) total_begin_ns = CompileNow();
+    location_descriptor = descriptor;
     callback = compile_timing_callback.load(std::memory_order_relaxed);
     if (!callback) return;
-    timing.guest_pc = pc; timing.a32 = a32; timing.location_descriptor = descriptor;
-    timing.begin_ns = last_ns = CompileNow();
+    auto& sample = timing.emplace();
+    sample.location_descriptor = descriptor;
+    sample.guest_pc = pc; sample.a32 = a32;
+    sample.begin_ns = last_ns = CompileNow();
     previous = current_compile; current_compile = this;
+}
+void CompileTimingScope::BeginPortable() noexcept {
+    portable_begin_ns = CompileNow();
 }
 void SetCompilePhase(CompilePhase phase) noexcept {
     if (!current_compile) return;
     const auto now = CompileNow();
-    current_compile->timing.phase_ns[std::size_t(current_compile->phase)] += now - current_compile->last_ns;
+    current_compile->timing->phase_ns[std::size_t(current_compile->phase)] += now - current_compile->last_ns;
     current_compile->last_ns = now; current_compile->phase = phase;
 }
 CompileTimingScope::~CompileTimingScope() {
     if (auto* marker = compile_marker) marker->store(marker_before, std::memory_order_relaxed);
-    compiled_blocks.fetch_add(1, std::memory_order_relaxed);
-    if (!--compile_depth) compile_ns.fetch_add(CompileNow() - total_begin_ns, std::memory_order_relaxed);
-    if (!callback) return;
-    SetCompilePhase(phase);
-    timing.end_ns = last_ns;
-    current_compile = previous;
-    // Exclude a nested compilation from its parent's exclusive phase time.
-    if (previous) {
-        const auto nested = timing.end_ns - timing.begin_ns;
-        previous->last_ns += nested;
+    auto& slot = Backend::LocalCompileCounters();
+    slot.blocks.fetch_add(1, std::memory_order_relaxed);
+    const bool outer = !--compile_depth;
+    if (outer || portable != Portable::Inactive) {
+        const auto now = CompileNow();
+        if (outer) slot.compile_ns.fetch_add(now - total_begin_ns, std::memory_order_relaxed);
+        if (portable != Portable::Inactive) {
+            const bool installed = portable == Portable::Install;
+            (installed ? slot.install_ns : slot.translate_ns).fetch_add(now - portable_begin_ns, std::memory_order_relaxed);
+            (installed ? slot.install_count : slot.translate_count).fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    callback(timing);
+    if (callback) {
+        SetCompilePhase(phase);
+        timing->end_ns = last_ns;
+        timing->completed = completed;
+        current_compile = previous;
+        // Exclude a nested compilation from its parent's exclusive phase time.
+        if (previous) {
+            const auto nested = timing->end_ns - timing->begin_ns;
+            previous->last_ns += nested;
+        }
+        callback(*timing);
+    }
+    if (completed) {
+        if (const auto compiled = compiled_block_callback.load(std::memory_order_relaxed))
+            compiled(location_descriptor);
+    }
 }
 void SetCodeRegistrationCallback(CodeRegistrationCallback cb) { code_registration.store(cb); }
 }

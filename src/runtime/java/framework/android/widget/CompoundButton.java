@@ -22,11 +22,18 @@ public abstract class CompoundButton extends Button implements Checkable {
   public void setChecked(boolean value) {
     if (checked == value) return;
     checked = value;
+    refreshDrawableState();
     invalidate();
     if (notifying || listener == null) return;
     notifying = true;
     try { listener.onCheckedChanged(this, checked); }
     finally { notifying = false; }
+  }
+  private static final int[] CHECKED = {android.R.attr.state_checked};
+  @Override protected int[] onCreateDrawableState(int extraSpace) {
+    int[] state = super.onCreateDrawableState(extraSpace + 1);
+    if (isChecked()) mergeDrawableStates(state, CHECKED);
+    return state;
   }
   public void toggle() { setChecked(!checked); }
   public void setOnCheckedChangeListener(OnCheckedChangeListener value) { listener = value; }

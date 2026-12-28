@@ -53,6 +53,7 @@ struct TranslationOptions {
     /// so the embedder can complete instruction-cache invalidations it deferred at the barrier that
     /// architecturally completes them.
     bool dsb_raises_isb = false;
+    bool inline_leaf_calls = false;
 };
 
 /**

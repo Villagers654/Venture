@@ -1,4 +1,4 @@
-// Each 64-lane workgroup handles one ASTC block. All lanes initialize
+// Each workgroup handles one ASTC block. All lanes initialize
 // the same block and call prepareAstcBlock(srgb). Synchronize the group
 // with barrier() before calling astcDecodeTexel for each covered texel.
 //
@@ -158,20 +158,15 @@ void astcDecoderInitialize(uvec4 blockData, uvec2 blockSize_, bool hdr) {
 // numBits: number of bits to extract. (0-32). If numBits is 0, this returns 0.
 // Result is undefined if offset >= 128 or offset + numBits > 128
 uint extractBits(uvec4 data, uint offset, uint numBits) {
-    if (numBits == 0) return 0;
-
-    const uint i = 3 - offset / 32;
-    const uint j = 3 - (offset + numBits - 1) / 32;
-    const uint start = offset & 31;
-    if (i == j) {
-        // All the bits to extract are located on the same component of the vector
-        return bitfieldExtract(data[i], int(start), int(numBits));
-    } else {
-        uint numLowBits = 32 - start;
-        uint lowBits = bitfieldExtract(data[i], int(start), int(numLowBits));
-        uint highBits = bitfieldExtract(data[j], 0, int(numBits - numLowBits));
-        return (highBits << numLowBits) | lowBits;
-    }
+    // In increasing bit order the words are w, z, y, x. Select the pair
+    // containing the field without indexing a vector per lane. After x the
+    // second word is immaterial because the field ends inside the block.
+    uvec2 pair = offset >= 64u ? data.yx : data.wz;
+    pair = (offset & 32u) == 0u ? pair : uvec2(pair.y, data.y);
+    uint start = offset & 31u;
+    // Split the left shift so an aligned field never shifts by 32.
+    uint word = (pair.x >> start) | ((pair.y << (31u - start)) << 1u);
+    return bitfieldExtract(word, 0, int(numBits));
 }
 
 // Returns the CEM, a number between 0 and 15 that determines how the endpoints are encoded.
@@ -231,9 +226,8 @@ uint decodeCEM(uint partitionIndex, out uint startOfExtraCem, out uint totalEndp
 uint decodeTrit(uvec4 data, uint offset, uint numBits, uint i) {
     const int inumBits = int(numBits);
 
-    // In the largest encoding possible (1 trit + 6 bits), the block is 38 bits long (5 * 6 + 8).
-    // Since this wouldn't fit in 32 bits, we extract the low bits for the trit index 0 separately,
-    // this way we only need at most 4 * 6 + 8 = 32 bits, which fits perfectly.
+    // A group can span 38 bits. Skip the first binary field so all
+    // interleaved trit bits fit in a single word (4 * 6 + 8 = 32).
     const uint block = extractBits(data, offset + numBits, 4 * numBits + 8);
 
     // Extract the 8 bits that encode the pack of 5 trits
@@ -244,15 +238,9 @@ uint decodeTrit(uvec4 data, uint offset, uint numBits, uint i) {
                              bitfieldExtract(block, 3 * inumBits + 5, 2) << 5 |
                              bitfieldExtract(block, 4 * inumBits + 7, 1) << 7;
 
-    // Extract the LSB
-    uint lowBits;
-    if (i == 0) {
-        lowBits = extractBits(data, offset, numBits);
-    } else {
-        const int j = int(i) - 1;
-        const ivec4 deltas = {2, 4, 5, 7};
-        lowBits = bitfieldExtract(block, j * inumBits + deltas[j], inumBits);
-    }
+    // The binary fields start after 0, 2, 4, 5, 7 interleaved trit bits.
+    const uint binaryOffset = i * (numBits + 2u) - (i >= 3u ? 1u : 0u);
+    const uint lowBits = extractBits(data, offset + binaryOffset, numBits);
 
     // C.2.12: the escape pattern encodes two high trits of 2 and
     // moves the upper three bits into the low trit group.
@@ -286,9 +274,8 @@ uint decodeQuint(uvec4 data, uint offset, uint numBits, uint i) {
                               bitfieldExtract(block, 2 * inumBits + 3, 2) << 3 |
                               bitfieldExtract(block, 3 * inumBits + 5, 2) << 5;
 
-    // Extract the LSB
-    const ivec3 deltas = {0, 3, 5};
-    const uint lowBits = bitfieldExtract(block, int(i) * inumBits + deltas[i], inumBits);
+    // The binary fields start after 0, 3, 5 interleaved quint bits.
+    const uint lowBits = bitfieldExtract(block, int(i) * (inumBits + 2) + int(i != 0u), inumBits);
 
     // C.2.12: codes 5-7 signal a quint of 4. Pack the result
     // into three 3-bit fields for the extraction below. The all-4
@@ -881,10 +868,19 @@ Endpoints decodePartition(uint partitionIndex, bool srgb) {
 void prepareAstcBlock(bool srgb) {
     if (decodeError || voidExtent) return;
     uint lane = gl_LocalInvocationIndex;
+#ifdef TEXTURE_GROUP_32
+    // A block can contain 64 weights even when only 32 lanes decode it.
+    // Partition assignment below always starts at the original lane.
+    for (; lane < numWeights; lane += gl_WorkGroupSize.x) {
+#else
     if (lane < numWeights) {
+#endif
         uvec4 data = bitfieldReverse(astcBlock.wzyx) & buildBitmask(weightDataSize);
         grid[lane] = decode1Weight(data, weightEncoding, lane);
     }
+#ifdef TEXTURE_GROUP_32
+    lane = gl_LocalInvocationIndex;
+#endif
     if (lane < numPartitions) partitions[lane] = decodePartition(lane, srgb);
 }
 

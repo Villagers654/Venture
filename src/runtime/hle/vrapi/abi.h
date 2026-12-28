@@ -36,6 +36,8 @@ struct Init {
   std::int32_t type, product, major, minor, patch, graphics_api;
   Java java;
 };
+// VRAPI_MODE_FLAG_FRONT_BUFFER_SRGB (VrApi_Types.h).
+inline constexpr std::uint32_t front_buffer_srgb = 0x00080000;
 struct Mode {
   std::int32_t type;
   std::uint32_t flags;

@@ -116,6 +116,9 @@ class GuestThread {
   // Interrupt generations prevent a wake between a wait's check and enqueue from being lost.
   std::atomic<std::uint64_t> interrupt_epoch{0};
   std::atomic<bool> interrupted{false};
+  // One owner-thread wait at a time. Zero means no registered futex or
+  // sleep, otherwise the one-based index of its permanent wait bucket.
+  std::atomic<std::uint16_t> wait_bucket{0};
   std::atomic<std::uint64_t> signal_mask_snapshot{0};
   std::atomic<bool> exit_requested{false};
   GuestAddr clear_child_tid = 0; // Linux set_tid_address: clear and futex-wake at exit.

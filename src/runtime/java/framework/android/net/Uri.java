@@ -1,5 +1,6 @@
 package android.net;
-public final class Uri implements android.os.Parcelable, Comparable<Uri> {
+public final class Uri implements android.os.Parcelable, Comparable<Uri>,
+    com.venture.runtime.ContentChanges.EncodedUri {
   public static final Uri EMPTY = parse("");
   private final String text;
   // AOSP Builder returns HierarchicalUri/OpaqueUri: their components cannot be
@@ -9,8 +10,18 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   // Parsed URIs can reuse these immutable slices, just as built URIs reuse
   // Parts. Concurrent readers can safely recompute the same String (JLS 17.5).
   private String encodedPath, encodedQuery;
-  // Publish the fully populated, read-only list to concurrent readers.
-  private volatile java.util.List<String> pathSegments;
+  // Many URIs only get compared or passed on. Allocate the less common
+  // caches on demand so these addresses stay as small as a plain URI.
+  private static final class Details {
+    String encodedAuthority, authority;
+    volatile java.util.List<String> segments;
+  }
+  private Details details;
+  private Details details() {
+    Details value = details;
+    if (value == null) details = value = new Details();
+    return value;
+  }
   private Uri(String s) {
     this(s, null);
   }
@@ -60,10 +71,19 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   public String getSchemeSpecificPart() { return decode(getEncodedSchemeSpecificPart()); }
   public String getEncodedAuthority() {
     if (parts != null) return isOpaque() ? null : parts.authority;
+    Details d = details();
+    String cached = d.encodedAuthority;
+    if (cached != null) return cached;
     int start = start();
-    return text.startsWith("//", start) ? text.substring(start + 2, authorityEnd(start + 2)) : null;
+    if (!text.startsWith("//", start)) return null;
+    return d.encodedAuthority = text.substring(start + 2, authorityEnd(start + 2));
   }
-  public String getAuthority() { return decode(getEncodedAuthority()); }
+  public String getAuthority() {
+    Details d = details();
+    String cached = d.authority;
+    if (cached != null) return cached;
+    return d.authority = decode(getEncodedAuthority());
+  }
   private static int portSeparator(String authority) {
     if (authority != null) for (int i = authority.length() - 1; i >= 0; i--) {
       char c = authority.charAt(i);
@@ -122,21 +142,35 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
   }
   public String getFragment() { return decode(getEncodedFragment()); }
   public java.util.List<String> getPathSegments() {
-    var cached = pathSegments;
+    Details d = details;
+    var cached = d == null ? null : d.segments;
     if (cached != null) return cached;
     String path = getEncodedPath();
     if (path == null || path.isEmpty()) return java.util.List.of();
-    var segments = new java.util.ArrayList<String>();
+    var segments = new java.util.ArrayList<String>(4);
     for (int start = 0; start < path.length();) {
       int end = path.indexOf('/', start);
       if (end == -1) end = path.length();
       if (start < end) segments.add(decode(path.substring(start, end)));
       start = end + 1;
     }
-    return pathSegments = java.util.Collections.unmodifiableList(segments);
+    return details().segments = java.util.Collections.unmodifiableList(segments);
+  }
+  // Identical text has the same segments when both addresses were parsed
+  // (both parts null) or share the very same Builder components.
+  @Override public boolean ventureSameEncoded(Uri base) {
+    return parts == base.parts && text.equals(base.text);
+  }
+  // A Builder may include literal separators in its components. Leave those
+  // and alternate encodings to the content service's full segment comparison.
+  @Override public boolean ventureChildOf(Uri base) {
+    return parts == null && base.parts == null && text.length() > base.text.length()
+        && text.charAt(base.text.length()) == '/'
+        && text.startsWith(base.text);
   }
   public String getLastPathSegment() {
-    var cached = pathSegments;
+    Details d = details;
+    var cached = d == null ? null : d.segments;
     if (cached != null) return cached.isEmpty() ? null : cached.getLast();
     String path = getEncodedPath();
     if (path == null) return null;

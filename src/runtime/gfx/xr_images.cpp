@@ -22,14 +22,29 @@ namespace {
 using ExportImage = EGLBoolean (*)(EGLDisplay, EGLImageKHR, void*, void*);
 using TransferTextures = void (*)(GLuint, const GLuint*, GLenum*);
 using AcquireTextures = void (*)(GLuint, const GLuint*, const GLenum*);
-template <class T>
-T device_proc(const char* name) {
+template <class T, std::size_t N>
+T device_proc(const char (&name)[N]) {
   auto& gpu = gpu_device();
+  // Procedures are scoped to the shared host device and loader. A C
+  // function type can describe more than one Vulkan command.
+  struct Procedure {
+    VkInstance instance;
+    VkDevice device;
+    PFN_vkGetInstanceProcAddr loader;
+    T function;
+    char name[N];
+  };
+  static thread_local Procedure cached{};
+  if (cached.function && gpu.instance == cached.instance && gpu.device == cached.device &&
+      gpu.get_instance_proc_addr == cached.loader && std::equal(name, name + N, cached.name))
+    return cached.function;
   auto get = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
       gpu.get_instance_proc_addr(gpu.instance, "vkGetDeviceProcAddr"));
-  auto result = reinterpret_cast<T>(get(gpu.device, name));
+  auto result = get ? reinterpret_cast<T>(get(gpu.device, name)) : nullptr;
   if (!result)
     throw std::runtime_error(std::string("Missing Vulkan procedure: ") + name);
+  cached = {gpu.instance, gpu.device, gpu.get_instance_proc_addr, result, {}};
+  std::copy_n(name, N, cached.name);
   return result;
 }
 void check(VkResult r, const char* name) {
@@ -211,6 +226,10 @@ struct XrImageBridge::Impl {
     std::vector<GLuint> bridge_textures;
     std::vector<EGLImageKHR> siblings;
     std::vector<VkImage> sources;
+    // Immutable source/target images and query slots belong to this bridge
+    // for its lifetime. Only released layouts and row order vary per copy.
+    std::vector<GLenum> layouts, recorded_layouts;
+    bool recorded_bottom_up = false;
     std::shared_ptr<DirectSource> direct;
     VkCommandBuffer command{};
     SharedFence fence, submitted_fence;
@@ -222,6 +241,81 @@ struct XrImageBridge::Impl {
   // VENTURE_VULKAN_GPU_TIMING: two timestamps per image around its release copy.
   VkQueryPool queries{};
   double timestamp_period = 1;
+  void record_copy(Image& image, std::uint32_t index, bool bottom_up) {
+    // acquire() has already waited for the previous submission. The first
+    // copy uses an undefined destination layout and cannot be replayed.
+    const auto& layouts = image.layouts;
+    if (image.initialized && image.recorded_bottom_up == bottom_up &&
+        image.recorded_layouts == layouts) return;
+    const auto& desc = description;
+    check(device_proc<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(
+              image.command, 0),
+          "vkResetCommandBuffer");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (!image.initialized) begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(device_proc<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(
+              image.command, &begin),
+          "vkBeginCommandBuffer");
+    auto timestamp = [&](std::uint32_t which) {
+      // BOTTOM_OF_PIPE: written once all earlier queue work has completed.
+      device_proc<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(
+          image.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 2 * index + which);
+    };
+    if (queries) {
+      device_proc<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(
+          image.command, queries, 2 * index, 2);
+      timestamp(0);
+    }
+    barrier(image.command, targets[index],
+            image.initialized ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, desc.layers, desc.mip_count);
+    for (std::size_t subresource = 0; subresource < image.sources.size(); ++subresource) {
+      const auto layer = static_cast<std::uint32_t>(subresource / desc.mip_count);
+      const auto level = static_cast<std::uint32_t>(subresource % desc.mip_count);
+      const auto width = static_cast<std::int32_t>(std::max(1u, desc.width >> level));
+      const auto height = static_cast<std::int32_t>(std::max(1u, desc.height >> level));
+      barrier(image.command, image.sources[subresource], vk_layout(layouts[subresource]),
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1);
+      // GLES framebuffer rows increase from bottom to top; Vulkan/OpenXR
+      // subimages increase from top to bottom. Convert the image coordinate
+      // convention here, before XR ownership transfer (never in capture code).
+      // VrApi layers whose texture row 0 is their top are copied unchanged.
+      VkImageBlit blit{};
+      blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
+      blit.srcOffsets[0] = {0, bottom_up ? height : 0, 0};
+      blit.srcOffsets[1] = {width, bottom_up ? 0 : height, 1};
+      blit.dstOffsets[1] = {width, height, 1};
+      // A smaller presentation image (VrApi eyes past the reported eye size).
+      const bool scaled = desc.target_width && desc.target_height &&
+                          (desc.target_width != desc.width || desc.target_height != desc.height);
+      if (scaled)
+        blit.dstOffsets[1] = {std::int32_t(std::max(1u, desc.target_width >> level)),
+                              std::int32_t(std::max(1u, desc.target_height >> level)), 1};
+      device_proc<PFN_vkCmdBlitImage>("vkCmdBlitImage")(
+          image.command, image.sources[subresource], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          targets[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+          scaled ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+      if (image.direct && vk_layout(layouts[subresource]) != VK_IMAGE_LAYOUT_UNDEFINED)
+        barrier(image.command, image.sources[subresource],
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk_layout(layouts[subresource]), 1);
+      else if (angle_uses_general_layout())
+        barrier(image.command, image.sources[subresource],
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, 1);
+    }
+    barrier(image.command, targets[index],
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, desc.layers, desc.mip_count);
+    if (queries) timestamp(1);
+    check(device_proc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(
+              image.command),
+          "vkEndCommandBuffer");
+    if (image.initialized) {
+      image.recorded_layouts = layouts;
+      image.recorded_bottom_up = bottom_up;
+    }
+  }
   ~Impl() {
     if (!pool && images.empty()) return;
     try {
@@ -399,6 +493,8 @@ std::unique_ptr<XrImageBridge> XrImageBridge::create(
         state.storage.aggregate_bytes += aggregate_bytes;
       }
       image.bridge_textures.resize(desc.layers * desc.mip_count);
+      image.layouts.resize(image.bridge_textures.size());
+      image.recorded_layouts.reserve(image.bridge_textures.size());
       if (image.bridge_textures.size() == 1 && !state.textures.empty())
         image.bridge_textures[0] = state.textures[index];
       else
@@ -478,6 +574,10 @@ bool XrImageBridge::acquire(std::uint32_t index, std::string* error, std::int64_
     return failure(error,
                    "Invalid, failed, or already-acquired XR bridge index");
   auto& image = impl_->images[index];
+  // A queued stereo batch must submit before this command buffer can
+  // be waited, recorded into or submitted again.
+  if (image.initialized && !image.submitted)
+    return failure(error, "XR bridge image is awaiting batch submission");
   try {
     if (image.submitted) {
       const auto start = wait_ns ? monotonic_ns() : 0;
@@ -488,9 +588,9 @@ bool XrImageBridge::acquire(std::uint32_t index, std::string* error, std::int64_
     }
     if (image.released_to_vulkan) {
       std::lock_guard queue(gpu_device().queue_lock);
-      std::vector<GLenum> layouts(image.bridge_textures.size(),
-                                  GL_LAYOUT_TRANSFER_SRC_EXT);
-      angle_function<AcquireTextures>("glAcquireTexturesANGLE")(
+      auto& layouts = image.layouts;
+      std::fill(layouts.begin(), layouts.end(), GL_LAYOUT_TRANSFER_SRC_EXT);
+      angle_function<AcquireTextures, "glAcquireTexturesANGLE">()(
           static_cast<GLuint>(layouts.size()), image.bridge_textures.data(),
           layouts.data());
       image.released_to_vulkan = false;
@@ -518,10 +618,9 @@ bool XrImageBridge::release(std::uint32_t index, std::string* error, bool bottom
     return failure(error, "Direct bridge sources require layers or mip levels");
   try {
     if (desc.external_subresources || desc.layers > 1 || desc.mip_count > 1) {
-      auto copy = reinterpret_cast<PFNGLCOPYIMAGESUBDATAPROC>(
-          angle_proc("glCopyImageSubDataEXT"));
+      auto copy = angle_function<PFNGLCOPYIMAGESUBDATAPROC, "glCopyImageSubDataEXT">();
       if (!copy)
-        copy = angle_function<PFNGLCOPYIMAGESUBDATAPROC>("glCopyImageSubData");
+        copy = angle_function<PFNGLCOPYIMAGESUBDATAPROC, "glCopyImageSubData">();
       if (!copy)
         throw std::runtime_error("Array/mip bridge requires GL copy_image");
       for (GLuint layer = 0; layer < desc.layers; ++layer)
@@ -537,84 +636,23 @@ bool XrImageBridge::release(std::uint32_t index, std::string* error, bool bottom
     // afterwards leaves it pending until another GL submission, measuring
     // the next CPU frame's delay as part of this GPU handoff.
     if (end_query && !impl_->gpu_ownership)
-      angle_function<PFNGLQUERYCOUNTEREXTPROC>("glQueryCounterEXT")(
+      angle_function<PFNGLQUERYCOUNTEREXTPROC, "glQueryCounterEXT">()(
           end_query, GL_TIMESTAMP_EXT);
-    std::vector<GLenum> layouts(image.sources.size());
+    auto& layouts = image.layouts;
+    std::fill(layouts.begin(), layouts.end(), GL_NONE);
     if (image.direct && image.direct->released) {
       layouts[0] = image.direct->layout;
     } else {
-      angle_function<TransferTextures>("glReleaseTexturesANGLE")(
+      angle_function<TransferTextures, "glReleaseTexturesANGLE">()(
           static_cast<GLuint>(layouts.size()), image.bridge_textures.data(), layouts.data());
       if (image.direct) {
         image.direct->released = true;
         image.direct->layout = layouts[0];
       } else image.released_to_vulkan = true;
     }
-    if (angle_function<PFNGLGETERRORPROC>("glGetError")() != GL_NO_ERROR)
+    if (angle_function<PFNGLGETERRORPROC, "glGetError">()() != GL_NO_ERROR)
       throw std::runtime_error("GL error releasing XR bridge textures");
-    check(device_proc<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(
-              image.command, 0),
-          "vkResetCommandBuffer");
-    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(device_proc<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(
-              image.command, &begin),
-          "vkBeginCommandBuffer");
-    auto timestamp = [&](std::uint32_t which) {
-      // BOTTOM_OF_PIPE: written once all earlier queue work has completed.
-      device_proc<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(
-          image.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->queries, 2 * index + which);
-    };
-    if (impl_->queries) {
-      device_proc<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(
-          image.command, impl_->queries, 2 * index, 2);
-      timestamp(0);
-    }
-    barrier(image.command, impl_->targets[index],
-            image.initialized ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                              : VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, desc.layers, desc.mip_count);
-    for (std::size_t subresource = 0; subresource < image.sources.size(); ++subresource) {
-      const auto layer = static_cast<std::uint32_t>(subresource / desc.mip_count);
-      const auto level = static_cast<std::uint32_t>(subresource % desc.mip_count);
-      const auto width = static_cast<std::int32_t>(std::max(1u, desc.width >> level));
-      const auto height = static_cast<std::int32_t>(std::max(1u, desc.height >> level));
-      barrier(image.command, image.sources[subresource], vk_layout(layouts[subresource]),
-              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1);
-      // GLES framebuffer rows increase from bottom to top; Vulkan/OpenXR
-      // subimages increase from top to bottom. Convert the image coordinate
-      // convention here, before XR ownership transfer (never in capture code).
-      // VrApi layers whose texture row 0 is their top are copied unchanged.
-      VkImageBlit blit{};
-      blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
-      blit.srcOffsets[0] = {0, bottom_up ? height : 0, 0};
-      blit.srcOffsets[1] = {width, bottom_up ? 0 : height, 1};
-      blit.dstOffsets[1] = {width, height, 1};
-      // A smaller presentation image (VrApi eyes past the reported eye size).
-      const bool scaled = desc.target_width && desc.target_height &&
-                          (desc.target_width != desc.width || desc.target_height != desc.height);
-      if (scaled)
-        blit.dstOffsets[1] = {std::int32_t(std::max(1u, desc.target_width >> level)),
-                              std::int32_t(std::max(1u, desc.target_height >> level)), 1};
-      device_proc<PFN_vkCmdBlitImage>("vkCmdBlitImage")(
-          image.command, image.sources[subresource], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-          impl_->targets[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-          scaled ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
-      if (image.direct && vk_layout(layouts[subresource]) != VK_IMAGE_LAYOUT_UNDEFINED)
-        barrier(image.command, image.sources[subresource],
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk_layout(layouts[subresource]), 1);
-      else if (angle_uses_general_layout())
-        barrier(image.command, image.sources[subresource],
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, 1);
-    }
-    barrier(image.command, impl_->targets[index],
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, desc.layers, desc.mip_count);
-    if (impl_->queries) timestamp(1);
-    check(device_proc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(
-              image.command),
-          "vkEndCommandBuffer");
+    impl_->record_copy(image, index, bottom_up);
     auto finish = [&image, direct = bool(desc.source_texture), format = desc.format,
                    gpu_ownership = impl_->gpu_ownership, begin_query, end_query](bool submitted) {
       image.submitted = submitted;
@@ -622,23 +660,23 @@ bool XrImageBridge::release(std::uint32_t index, std::string* error, bool bottom
       // Restore guest ownership only after the batched Vulkan submit. Queue
       // ordering makes subsequent ANGLE rendering wait for the orientation blit.
       if (gpu_ownership && begin_query)
-        angle_function<PFNGLQUERYCOUNTEREXTPROC>("glQueryCounterEXT")(begin_query, GL_TIMESTAMP_EXT);
+        angle_function<PFNGLQUERYCOUNTEREXTPROC, "glQueryCounterEXT">()(begin_query, GL_TIMESTAMP_EXT);
       if (direct && image.direct->released) {
         auto& source = *image.direct;
         const GLenum layout = vk_layout(source.layout) == VK_IMAGE_LAYOUT_UNDEFINED
             ? GL_LAYOUT_TRANSFER_SRC_EXT : source.layout;
-        angle_function<AcquireTextures>("glAcquireTexturesANGLE")(1, &source.texture, &layout);
+        angle_function<AcquireTextures, "glAcquireTexturesANGLE">()(1, &source.texture, &layout);
         source.released = false;
         if (gpu_ownership) gpu_acquire_marker(source, format);
-        if (angle_function<PFNGLGETERRORPROC>("glGetError")() != GL_NO_ERROR)
+        if (angle_function<PFNGLGETERRORPROC, "glGetError">()() != GL_NO_ERROR)
           throw std::runtime_error("GL error reacquiring direct XR source");
       }
       // Measure the GPU ownership read/wait separately from the Vulkan blit.
       // The old GLES-copy interval precedes the blit and would miss this work.
       if (gpu_ownership) {
         if (end_query)
-          angle_function<PFNGLQUERYCOUNTEREXTPROC>("glQueryCounterEXT")(end_query, GL_TIMESTAMP_EXT);
-        angle_function<PFNGLFLUSHPROC>("glFlush")();
+          angle_function<PFNGLQUERYCOUNTEREXTPROC, "glQueryCounterEXT">()(end_query, GL_TIMESTAMP_EXT);
+        angle_function<PFNGLFLUSHPROC, "glFlush">()();
       }
     };
     if (batch().active) {

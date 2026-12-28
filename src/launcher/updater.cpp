@@ -3,6 +3,7 @@
 #include "common/android/archive.h"
 #include "common/digest.h"
 #include "common/environment.h"
+#include "common/game_cache.h"
 #include "common/paths.h"
 #include "common/json.h"
 #include "common/log.h"
@@ -19,6 +20,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <system_error>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -383,7 +386,8 @@ void finish_folder_update(const fs::path &root) {
   for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
        !ec && it != end; it.increment(ec)) {
     // A link or junction (MSVC reports a junction as its own type) is not entered.
-    if (it->is_symlink(ec) || it->symlink_status(ec).type() != it->status(ec).type()) {
+    if (it->path().filename() == game_cache::name || it->is_symlink(ec) ||
+        it->symlink_status(ec).type() != it->status(ec).type()) {
       it.disable_recursion_pending();
       continue;
     }
@@ -395,12 +399,36 @@ void finish_folder_update(const fs::path &root) {
   fs::remove_all(root / ".update", ec);
 }
 
-void apply(Method method, const fs::path &file, bool unattended) {
+Restart apply(Method method, const fs::path &file, bool unattended, const std::string &launch) {
+  if (!launch.empty() && !paths::safe_launch_target(launch))
+    throw std::invalid_argument("Invalid shortcut update target.");
+  auto restart = [&](const fs::path &program) -> Restart {
+#if defined(__linux__) && !defined(__ANDROID__)
+    // SteamOS (including Steam Frame) can terminate the shortcut's descendants
+    // when its original process exits. Replace it in place after SDL shuts down.
+    if (!launch.empty()) {
+      return [program, launch] {
+        execl(program.c_str(), program.c_str(), "--after-update", "0", "--launch", launch.c_str(),
+              static_cast<char*>(nullptr));
+        throw std::system_error(errno, std::generic_category(), "Could not restart Venture");
+      };
+    }
+#endif
+    std::vector<std::string> args{"--after-update", process_id()};
+    if (!launch.empty()) args.insert(args.end(), {"--launch", launch});
+    start_detached(program, args);
+    return {};
+  };
   if (method == Method::installer) {
     // /UPDATE: the installer waits for this launcher to quit, installs without its
     // pages and starts Venture again. An older release's installer shows its pages.
-    start_detached(file, unattended ? std::vector<std::string>{"/S", "/UPDATE"} : std::vector<std::string>{});
-    return;
+    std::vector<std::string> args;
+    if (unattended) {
+      args = {"/S", "/UPDATE"};
+      if (!launch.empty()) args.push_back("/LAUNCH=" + launch);
+    }
+    start_detached(file, args);
+    return {};
   }
   if (method == Method::folder) {
     const auto root = paths::executable().parent_path();
@@ -411,13 +439,12 @@ void apply(Method method, const fs::path &file, bool unattended) {
     fs::remove_all(staged, ec);
     fs::remove(file, ec);
     // The new launcher waits for this one to quit before it starts.
-    start_detached(root / kLauncher, {"--after-update", process_id()});
-    return;
+    return restart(root / kLauncher);
   }
   if (method == Method::apk) {
 #ifdef __ANDROID__
     launcher::headset::update_self(file);
-    return;
+    return {};
 #endif
   }
   if (method != Method::appimage) throw std::runtime_error(i18n::tr("This copy of Venture updates from the release page."));
@@ -432,6 +459,6 @@ void apply(Method method, const fs::path &file, bool unattended) {
   fs::rename(staged, target);
   std::error_code ec;
   fs::remove(file, ec);
-  start_detached(target, {});
+  return restart(target);
 }
 }  // namespace venture::launcher::update

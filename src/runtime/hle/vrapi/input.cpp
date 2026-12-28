@@ -99,49 +99,49 @@ XrResult initialize_input() {
     const char *right;
   };
   Spec specs[]{
-      {&input.grip_action, "grip", XR_ACTION_TYPE_POSE_INPUT, "/input/grip/pose",
+      {&input.grip_action.handle, "grip", XR_ACTION_TYPE_POSE_INPUT, "/input/grip/pose",
        "/input/grip/pose"},
       {&input.aim_action, "aim", XR_ACTION_TYPE_POSE_INPUT, "/input/aim/pose", "/input/aim/pose"},
-      {&input.trigger, "trigger", XR_ACTION_TYPE_FLOAT_INPUT, "/input/trigger/value",
+      {&input.trigger.handle, "trigger", XR_ACTION_TYPE_FLOAT_INPUT, "/input/trigger/value",
        "/input/trigger/value"},
-      {&input.squeeze, "squeeze", XR_ACTION_TYPE_FLOAT_INPUT, "/input/squeeze/value",
+      {&input.squeeze.handle, "squeeze", XR_ACTION_TYPE_FLOAT_INPUT, "/input/squeeze/value",
        "/input/squeeze/value"},
-      {&input.stick, "stick", XR_ACTION_TYPE_VECTOR2F_INPUT, "/input/thumbstick",
+      {&input.stick.handle, "stick", XR_ACTION_TYPE_VECTOR2F_INPUT, "/input/thumbstick",
        "/input/thumbstick"},
-      {&input.a, "a", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/x/click", "/input/a/click"},
-      {&input.b, "b", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/y/click", "/input/b/click"},
-      {&input.click, "click", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/click",
+      {&input.a.handle, "a", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/x/click", "/input/a/click"},
+      {&input.b.handle, "b", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/y/click", "/input/b/click"},
+      {&input.click.handle, "click", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/click",
        "/input/thumbstick/click"},
-      {&input.menu, "menu", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/menu/click", nullptr},
+      {&input.menu.handle, "menu", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/menu/click", nullptr},
       {&input.haptic, "haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, "/output/haptic",
        "/output/haptic"},
-      {&input.touch_trigger, "touch_trigger", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/trigger/touch",
+      {&input.touch_trigger.handle, "touch_trigger", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/trigger/touch",
        "/input/trigger/touch"},
-      {&input.touch_stick, "touch_stick", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/touch",
+      {&input.touch_stick.handle, "touch_stick", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/touch",
        "/input/thumbstick/touch"},
-      {&input.touch_a, "touch_a", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/x/touch", "/input/a/touch"},
-      {&input.touch_b, "touch_b", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/y/touch", "/input/b/touch"},
-      {&input.touch_rest, "touch_rest", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbrest/touch",
+      {&input.touch_a.handle, "touch_a", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/x/touch", "/input/a/touch"},
+      {&input.touch_b.handle, "touch_b", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/y/touch", "/input/b/touch"},
+      {&input.touch_rest.handle, "touch_rest", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbrest/touch",
        "/input/thumbrest/touch"},
-      {&input.stick_up, "stick_up", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_up",
+      {&input.stick_up.handle, "stick_up", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_up",
        "/input/thumbstick/dpad_up"},
-      {&input.stick_down, "stick_down", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_down",
+      {&input.stick_down.handle, "stick_down", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_down",
        "/input/thumbstick/dpad_down"},
-      {&input.stick_left, "stick_left", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_left",
+      {&input.stick_left.handle, "stick_left", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_left",
        "/input/thumbstick/dpad_left"},
-      {&input.stick_right, "stick_right", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_right",
+      {&input.stick_right.handle, "stick_right", XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/dpad_right",
        "/input/thumbstick/dpad_right"},
-      {&input.other_stick_up, "other_stick_up", XR_ACTION_TYPE_BOOLEAN_INPUT,
+      {&input.other_stick_up.handle, "other_stick_up", XR_ACTION_TYPE_BOOLEAN_INPUT,
        "/input/other_stick/dpad_up", "/input/other_stick/dpad_up"},
-      {&input.other_stick_down, "other_stick_down", XR_ACTION_TYPE_BOOLEAN_INPUT,
+      {&input.other_stick_down.handle, "other_stick_down", XR_ACTION_TYPE_BOOLEAN_INPUT,
        "/input/other_stick/dpad_down", "/input/other_stick/dpad_down"},
-      {&input.other_stick_left, "other_stick_left", XR_ACTION_TYPE_BOOLEAN_INPUT,
+      {&input.other_stick_left.handle, "other_stick_left", XR_ACTION_TYPE_BOOLEAN_INPUT,
        "/input/other_stick/dpad_left", "/input/other_stick/dpad_left"},
-      {&input.other_stick_right, "other_stick_right", XR_ACTION_TYPE_BOOLEAN_INPUT,
+      {&input.other_stick_right.handle, "other_stick_right", XR_ACTION_TYPE_BOOLEAN_INPUT,
        "/input/other_stick/dpad_right", "/input/other_stick/dpad_right"},
       // Bound below, only where the player's controls use pad halves the host cannot bind.
-      {&input.pad, "trackpad", XR_ACTION_TYPE_VECTOR2F_INPUT, nullptr, nullptr},
-      {&input.pad_press, "trackpad_press", XR_ACTION_TYPE_BOOLEAN_INPUT, nullptr, nullptr},
+      {&input.pad.handle, "trackpad", XR_ACTION_TYPE_VECTOR2F_INPUT, nullptr, nullptr},
+      {&input.pad_press.handle, "trackpad_press", XR_ACTION_TYPE_BOOLEAN_INPUT, nullptr, nullptr},
   };
   for (auto &spec : specs) {
     XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
@@ -153,9 +153,9 @@ XrResult initialize_input() {
     r = ::xrCreateAction(input.set, &ci, spec.handle);
     if (XR_FAILED(r))
       return r;
-    if (spec.handle == &input.menu)
+    if (spec.handle == &input.menu.handle)
       venture::xr::register_menu_action(input.set, input.menu);
-    if (spec.handle == &input.squeeze)
+    if (spec.handle == &input.squeeze.handle)
       venture::xr::register_grip_action(input.squeeze, 3);
   }
   XrPath menu_path{};
@@ -174,13 +174,23 @@ XrResult initialize_input() {
         !profile.starts_with("/interaction_profiles/bytedance/")) continue;
 #endif
     std::vector<XrActionSuggestedBinding> bindings;
+    if (profile == controls::kTouchProfilePath) input.late.pending = pending_touch_controls();
     for (auto &spec : specs)
       for (int hand = 0; hand < 2; ++hand) {
         auto suffix = hand ? spec.right : spec.left;
         if (!suffix)
           continue;
-        for (const auto &mapped : touch_bindings(
-                 std::string(hand ? "/user/hand/right" : "/user/hand/left") + suffix, profile)) {
+        const auto guest = std::string(controls::hand_root(hand)) + suffix;
+        const auto paths = touch_bindings(guest, profile);
+        if (profile == controls::kTouchProfilePath && spec.type != XR_ACTION_TYPE_POSE_INPUT &&
+            spec.type != XR_ACTION_TYPE_VIBRATION_OUTPUT) {
+          for (std::size_t variant = 0; variant < input.late.pending.size(); ++variant) {
+            if (!input.late.pending[variant]) continue;
+            input.late.suggest(instance, input.set, input.hands, *spec.handle, spec.name, spec.type, hand, guest,
+                               variant, paths, bindings);
+          }
+        }
+        for (const auto &mapped : paths) {
           XrPath path{};
           if (XR_SUCCEEDED(::xrStringToPath(instance, mapped.c_str(), &path)))
             bindings.push_back({*spec.handle, path});
@@ -293,26 +303,80 @@ std::array<bool, 2> trigger_down{}, grip_down{};
 // Gear VR era apps: per hand, when Back (B, Y or menu) went down, while it is held.
 std::array<std::chrono::steady_clock::time_point, 2> back_since{};
 std::array<bool, 2> back_held{};
+// OpenXR guarantees stable action states between xrSyncActions calls.
+// Cache successful reads only. All callers use null next chains. Pose
+// locations, input timestamps, toggles and keyboard masking stay live.
+struct ActionReader {
+  Input& input;
+  XrSession host = session().handle;
+
+  template<class T, class Read>
+  bool sample(Input::Action<T>& action, int hand, XrActionStateGetInfo info, T& value, Read query) const {
+    const auto snapshot = input.snapshot;
+    if (snapshot && action.sampled[hand] == snapshot) {
+      value = action.value[hand];
+      return true;
+    }
+    // Select once per snapshot. Keep the logical action for grip and menu processing.
+    info.action = input.late.select(action, hand);
+    const auto result = query(host, &info, &value);
+    if (result == XR_SUCCESS && snapshot) {
+      action.value[hand] = value;
+      action.sampled[hand] = snapshot;
+    }
+    return XR_SUCCEEDED(result);
+  }
+  float axis(Input::Action<XrActionStateFloat>& action, int hand) const {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, action,
+                            input.hands[hand]};
+    XrActionStateFloat value{XR_TYPE_ACTION_STATE_FLOAT};
+    if (!sample(action, hand, gi, value, ::xrGetActionStateFloat)) return 0;
+    venture::xr::grip_action_state(host, &gi, &value);  // the grip, latched with grip toggle on
+    return value.isActive ? value.currentState : 0;
+  }
+  bool button(Input::Action<XrActionStateBoolean>& action, int hand) const {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, action,
+                            input.hands[hand]};
+    XrActionStateBoolean value{XR_TYPE_ACTION_STATE_BOOLEAN};
+    return sample(action, hand, gi, value, ::xrGetActionStateBoolean) && value.isActive &&
+           value.currentState;
+  }
+  bool active(int hand) const {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, input.grip_action,
+                            input.hands[hand]};
+    XrActionStatePose value{XR_TYPE_ACTION_STATE_POSE};
+    return sample(input.grip_action, hand, gi, value, ::xrGetActionStatePose) && value.isActive;
+  }
+};
 void follow_gear_hand();
 } // namespace
 XrResult sync_input() {
   ++input_syncs;
+  state().input.snapshot = 0;
   XrActiveActionSet active{state().input.set, XR_NULL_PATH};
   XrActionsSyncInfo info{XR_TYPE_ACTIONS_SYNC_INFO, nullptr, 1, &active};
   const auto r = venture::xr::sync_with_menu_chord(session().handle, &info);
-  if (r == XR_SUCCESS)
+  if (r == XR_SUCCESS) {
+    auto& input = state().input;
+    const bool refresh = input.profiles_stale || input_syncs % 128 == 1;
     refresh_profiles();
+    if (refresh)
+      for (int hand = 0; hand < 2; ++hand)
+        input.late.refresh(hand, input.profile_names[hand] == controls::kTouchProfilePath);
+    input.snapshot = input_syncs;
+  }
   if (r == XR_SUCCESS && gear_vr_era())
     follow_gear_hand();
   // The system keyboard, while open, takes each controller's aim ray and trigger.
   if (r == XR_SUCCESS && venture::xr::keyboard::shown()) [[unlikely]] {
     auto &i = state().input;
+    const ActionReader read{i};
     XrTime now = 0;
     if (XR_FAILED(venture::xr::monotonic_to_time(venture::monotonic_ns(), &now))) now = 0;
     for (int hand = 0; hand < 2; ++hand) {
       XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, i.trigger, i.hands[hand]};
       XrActionStateFloat value{XR_TYPE_ACTION_STATE_FLOAT};
-      const float pulled = XR_SUCCEEDED(::xrGetActionStateFloat(session().handle, &gi, &value)) && value.isActive
+      const float pulled = read.sample(i.trigger, hand, gi, value, ::xrGetActionStateFloat) && value.isActive
                                ? value.currentState : 0.f;
       if (venture::xr::keyboard::point(hand, i.aim[hand], pulled, now))
         venture::xr::keyboard::tick("vrapi_simple", session().handle, i.haptic, i.hands[hand]);
@@ -321,38 +385,18 @@ XrResult sync_input() {
   return r;
 }
 namespace {
-float axis(XrAction action, int hand) {
-  XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, action,
-                          state().input.hands[hand]};
-  XrActionStateFloat value{XR_TYPE_ACTION_STATE_FLOAT};
-  if (XR_FAILED(::xrGetActionStateFloat(session().handle, &gi, &value))) return 0;
-  venture::xr::grip_action_state(session().handle, &gi, &value);  // the grip, latched with grip toggle on
-  return value.isActive ? value.currentState : 0;
-}
-bool button(XrAction action, int hand) {
-  XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, action,
-                          state().input.hands[hand]};
-  XrActionStateBoolean value{XR_TYPE_ACTION_STATE_BOOLEAN};
-  return XR_SUCCEEDED(::xrGetActionStateBoolean(session().handle, &gi, &value)) && value.isActive &&
-         value.currentState;
-}
-bool active(int hand) {
-  XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, state().input.grip_action,
-                          state().input.hands[hand]};
-  XrActionStatePose value{XR_TYPE_ACTION_STATE_POSE};
-  return XR_SUCCEEDED(::xrGetActionStatePose(session().handle, &gi, &value)) && value.isActive;
-}
 // A Gear VR or Go had one controller, held in either hand. Here it is the
 // controller last pressed with (trigger, A or X, or a stick click), so either
 // hand plays and the other is free; Back (B, Y or menu) does not move it.
 void follow_gear_hand() {
   auto &i = state().input;
+  const ActionReader read{i};
   auto pressed = [&](int hand) {
-    return axis(i.trigger, hand) > 0.55f || button(i.a, hand) || button(i.click, hand);
+    return read.axis(i.trigger, hand) > 0.55f || read.button(i.a, hand) || read.button(i.click, hand);
   };
   int &held = state().gear_hand;
   const int other = 1 - held;
-  if ((pressed(other) && !pressed(held)) || (!active(held) && active(other))) held = other;
+  if ((pressed(other) && !pressed(held)) || (!read.active(held) && read.active(other))) held = other;
 }
 XrResult joints(int hand, XrTime time, XrHandJointLocationsEXT &out) {
   if (!state().input.hands_supported)
@@ -374,12 +418,13 @@ XrResult joints(int hand, XrTime time, XrHandJointLocationsEXT &out) {
     if (!input.hands_required) return result;
   }
   out.isActive = XR_FALSE;
-  if (!active(hand)) return XR_SUCCESS;
+  const ActionReader read{input};
+  if (!read.active(hand)) return XR_SUCCESS;
   XrSpaceLocation grip{XR_TYPE_SPACE_LOCATION};
   auto result = ::xrLocateSpace(input.grip[hand], state().app, time, &grip);
   if (XR_FAILED(result)) return result;
   venture::xr::sanitize(grip.locationFlags, grip.pose);
-  venture::xr::controller_hand_joints(hand == 0, grip, axis(input.trigger, hand), axis(input.squeeze, hand), out);
+  venture::xr::controller_hand_joints(hand == 0, grip, read.axis(input.trigger, hand), read.axis(input.squeeze, hand), out);
   return XR_SUCCESS;
 }
 XrQuaternionf hand_basis(bool left) {
@@ -428,7 +473,9 @@ std::int32_t vrapi_EnumerateInputDevices(Mobile *mobile, std::uint32_t index, In
   // extension a present controller wins over a skeleton the host may derive from it, unless the
   // app requires hand tracking.
   static const bool sourced = host_xr().enabled_extensions.contains("XR_EXT_hand_tracking_data_source");
-  std::vector<InputHeader> devices, hands;
+  const ActionReader read{state().input};
+  std::array<InputHeader, 2> devices{};
+  unsigned count = 0;
   bool hand_shown[2]{};
   if (state().input.hands_supported)
     for (int hand = 0; hand < 2; ++hand) {
@@ -436,20 +483,22 @@ std::int32_t vrapi_EnumerateInputDevices(Mobile *mobile, std::uint32_t index, In
       XrHandJointLocationsEXT loc{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE, 26,
                                   locations};
       hand_shown[hand] = venture::xr::hand_replaces_controller(
-          XR_SUCCEEDED(joints(hand, time_from_seconds(0), loc)) && loc.isActive, sourced, active(hand),
+          XR_SUCCEEDED(joints(hand, time_from_seconds(0), loc)) && loc.isActive, sourced, read.active(hand),
           state().input.hands_required);
-      if (hand_shown[hand])
-        hands.push_back({32, std::uint32_t(hand + 3)});
     }
   for (int hand = 0; hand < 2; ++hand)
-    if (!hand_shown[hand] && active(hand))
-      devices.push_back({4, std::uint32_t(hand + 1)});
+    if (!hand_shown[hand] && read.active(hand))
+      devices[count++] = {4, std::uint32_t(hand + 1)};
   // A Gear VR or Go had one controller: an app of that era (VrApi before 1.16)
   // sees one, id 2, the hand last pressed with (controller_hand).
-  if (gear_vr_era() && !devices.empty())
-    devices = {{4, 2}};
-  devices.insert(devices.end(), hands.begin(), hands.end());
-  if (index >= devices.size())
+  if (gear_vr_era() && count) {
+    devices[0] = {4, 2};
+    count = 1;
+  }
+  for (int hand = 0; hand < 2; ++hand)
+    if (hand_shown[hand])
+      devices[count++] = {32, std::uint32_t(hand + 3)};
+  if (index >= count)
     return no_device;
   *out = devices[index];
   return success;
@@ -498,7 +547,8 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
     *remote = {};
     remote->header.type = 4;
     remote->header.time = vrapi_GetTimeInSeconds();
-    if (!active(hand))
+    const ActionReader read{i};
+    if (!read.active(hand))
       return no_device;
     // The open system keyboard has the controllers: the game sees them at rest,
     // still connected and tracked, as on a Quest.
@@ -512,18 +562,18 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
       if (!i.pad || venture::xr::host_dpad()) return half;
       XrActionStateGetInfo pi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, i.pad, i.hands[source]};
       XrActionStateVector2f at{XR_TYPE_ACTION_STATE_VECTOR2F};
-      if (XR_SUCCEEDED(::xrGetActionStateVector2f(session().handle, &pi, &at)) && at.isActive)
-        half = venture::xr::split_pad(i.profile_names[source], source, at.currentState, button(i.pad_press, source));
+      if (read.sample(i.pad, source, pi, at, ::xrGetActionStateVector2f) && at.isActive)
+        half = venture::xr::split_pad(i.profile_names[source], source, at.currentState, read.button(i.pad_press, source));
       return half;
     };
     const auto half = halves(hand);
     using controls::Quest;
     auto pad = [&](Quest q) { return half[std::size_t(q)]; };
     // The player's tuning and toggles for this hand's controller.
-    const auto resolved = venture::xr::resolved_controls(i.profile_names[hand]);
+    const auto resolved = i.late.mapping(i.profile_names[hand], hand);
     const controls::Tuning tuning = resolved ? resolved->tuning[hand] : controls::Tuning{};
-    remote->trigger = pad(Quest::trigger) ? 1.f : axis(i.trigger, hand);
-    remote->grip = pad(Quest::grip) ? 1.f : axis(i.squeeze, hand);
+    remote->trigger = pad(Quest::trigger) ? 1.f : read.axis(i.trigger, hand);
+    remote->grip = pad(Quest::grip) ? 1.f : read.axis(i.squeeze, hand);
     remote->recenter = std::uint8_t(state().recenter_count);
     bool trigger_pressed = remote->trigger > 0.55f;
     if (tuning.trigger_press)
@@ -531,8 +581,8 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
     bool grip_pressed = remote->grip > 0.55f;
     if (tuning.grip_press && !(resolved && resolved->grip_toggle))
       grip_pressed = grip_down[hand] = controls::analog_press(remote->grip, grip_down[hand], tuning.grip_press);
-    bool a = button(i.a, hand) || pad(Quest::primary), b = button(i.b, hand) || pad(Quest::secondary),
-         click = button(i.click, hand) || pad(Quest::stick_click);
+    bool a = read.button(i.a, hand) || pad(Quest::primary), b = read.button(i.b, hand) || pad(Quest::secondary),
+         click = read.button(i.click, hand) || pad(Quest::stick_click);
     auto toggled = [&](Quest q, bool pressed) {
       auto &latch = toggles[hand][std::size_t(q)];
       if (!resolved || !resolved->toggles[std::size_t(q)]) return latch = {}, pressed;
@@ -545,17 +595,17 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
       remote->trigger = (trigger_pressed = toggled(Quest::trigger, trigger_pressed)) ? 1.f : 0.f;
     remote->buttons =
         (a ? (hand ? 1u : 0x100u) : 0u) | (b ? (hand ? 2u : 0x200u) : 0u) | (click ? 0x80000000u : 0u) |
-        ((button(i.menu, hand) || (!hand && venture::xr::menu_chord_pulse(session().handle))) ? 0x100000u : 0u) |
+        ((read.button(i.menu, hand) || (!hand && venture::xr::menu_chord_pulse(session().handle))) ? 0x100000u : 0u) |
         (trigger_pressed ? 0x20000000u : 0u) | (grip_pressed ? 0x04000000u : 0u);
     // A touch row's buttons reach the touch actions through touch_bindings; its pad halves here.
-    remote->touches = (button(i.touch_trigger, hand) || pad(Quest::trigger_touch) ? 0x40u : 0u) |
-                      (button(i.touch_stick, hand) || pad(Quest::stick_touch) ? 0x20u : 0u) |
-                      (button(i.touch_a, hand) || pad(Quest::primary_touch) ? (hand ? 1u : 4u) : 0u) |
-                      (button(i.touch_b, hand) || pad(Quest::secondary_touch) ? (hand ? 2u : 8u) : 0u) |
-                      (button(i.touch_rest, hand) || pad(Quest::thumbrest) ? 0x1000u : 0u);
+    remote->touches = (read.button(i.touch_trigger, hand) || pad(Quest::trigger_touch) ? 0x40u : 0u) |
+                      (read.button(i.touch_stick, hand) || pad(Quest::stick_touch) ? 0x20u : 0u) |
+                      (read.button(i.touch_a, hand) || pad(Quest::primary_touch) ? (hand ? 1u : 4u) : 0u) |
+                      (read.button(i.touch_b, hand) || pad(Quest::secondary_touch) ? (hand ? 2u : 8u) : 0u) |
+                      (read.button(i.touch_rest, hand) || pad(Quest::thumbrest) ? 0x1000u : 0u);
     XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, i.stick, i.hands[hand]};
     XrActionStateVector2f stick{XR_TYPE_ACTION_STATE_VECTOR2F};
-    if (XR_SUCCEEDED(::xrGetActionStateVector2f(session().handle, &gi, &stick)) && stick.isActive) {
+    if (read.sample(i.stick, hand, gi, stick, ::xrGetActionStateVector2f) && stick.isActive) {
       controls::Tuning turned = tuning;  // inversion only: the raw stick keeps its centre
       turned.deadzone = 0;
       const auto raw = controls::shape_stick(turned, stick.currentState.x, stick.currentState.y);
@@ -569,18 +619,20 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
     }
     // The direction rows' buttons push the stick all the way; the thumb is on it.
     const auto source = 1 - hand;
-    const auto other_controls = venture::xr::resolved_controls(i.profile_names[source]);
+    // A shared host profile can still have different per-hand mappings.
+    const auto other_controls = i.profile_names[source] == i.profile_names[hand] && i.late.active[source] == i.late.active[hand]
+                                    ? resolved : i.late.mapping(i.profile_names[source], source);
     std::optional<std::array<bool, controls::kQuestCount>> other_half;
-    auto other = [&](XrAction action, Quest q) {
+    auto other = [&](auto& action, Quest q) {
       if (!other_controls || other_controls->rows[source][std::size_t(q)].empty()) return false;
-      if (button(action, source)) return true;
+      if (read.button(action, source)) return true;
       if (!other_half) other_half = halves(source);
       return (*other_half)[std::size_t(q)];
     };
-    const bool up = button(i.stick_up, hand) || pad(Quest::stick_up) || other(i.other_stick_up, Quest::other_stick_up);
-    const bool down = button(i.stick_down, hand) || pad(Quest::stick_down) || other(i.other_stick_down, Quest::other_stick_down);
-    const bool left = button(i.stick_left, hand) || pad(Quest::stick_left) || other(i.other_stick_left, Quest::other_stick_left);
-    const bool right = button(i.stick_right, hand) || pad(Quest::stick_right) || other(i.other_stick_right, Quest::other_stick_right);
+    const bool up = read.button(i.stick_up, hand) || pad(Quest::stick_up) || other(i.other_stick_up, Quest::other_stick_up);
+    const bool down = read.button(i.stick_down, hand) || pad(Quest::stick_down) || other(i.other_stick_down, Quest::other_stick_down);
+    const bool left = read.button(i.stick_left, hand) || pad(Quest::stick_left) || other(i.other_stick_left, Quest::other_stick_left);
+    const bool right = read.button(i.stick_right, hand) || pad(Quest::stick_right) || other(i.other_stick_right, Quest::other_stick_right);
     if (up || down || left || right) {
       const auto raw = controls::push_stick(remote->raw_joystick.x, remote->raw_joystick.y, up, down, left, right);
       const auto shaped = controls::push_stick(remote->joystick.x, remote->joystick.y, up, down, left, right);
@@ -590,7 +642,7 @@ std::int32_t vrapi_GetCurrentInputState(Mobile *mobile, std::uint32_t id, InputS
     }
     if (!internal_input_read && gear_vr_era())
       gear_vr_controller(hand, *remote, trigger_pressed, click || a,
-                         b || button(i.menu, hand) || button(i.b, 1 - hand) || button(i.menu, 1 - hand));
+                         b || read.button(i.menu, hand) || read.button(i.b, 1 - hand) || read.button(i.menu, 1 - hand));
     if (av::enabled()) {
       using Clock = std::chrono::steady_clock;
       static std::array<Clock::time_point, 2> reported{}; // protected by state().mutex

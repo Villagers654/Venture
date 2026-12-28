@@ -281,47 +281,27 @@ static void RegisterPass(IR::Block& block, bool precise_memory_aborts) {
         };
     };
 
-    enum class ExtValueType {
-        Empty,
-        Single,
-        Double,
-        VectorDouble,
-        VectorQuad,
+    // A D register aliases two single-width slots and a Q register four.
+    // Keep the shape on every slot, but only the aligned first slot needs
+    // a value and a pending write. Overlapping accesses of a different
+    // shape break the match, including scalar and vector uses of D.
+    enum class ExtValueType : u8 { Empty, Single, Double, VectorDouble, VectorQuad };
+    struct Extended {
+        std::array<ExtValueType, 64> types{};
+        std::array<RegInfo, 64> values;
     };
-    struct ExtRegInfo {
-        ExtValueType value_type = {};
-        IR::Value register_value;
-        std::optional<Iterator> last_set_instruction;
-    };
-    std::array<ExtRegInfo, 64> ext_reg_info;
-
-    const auto do_ext_get = [](ExtValueType type, std::initializer_list<std::reference_wrapper<ExtRegInfo>> infos, Iterator get_inst) {
-        if (!std::all_of(infos.begin(), infos.end(), [type](const auto& info) { return info.get().value_type == type; })) {
-            for (auto& info : infos) {
-                info.get() = {
-                    .value_type = type,
-                    .register_value = IR::Value(&*get_inst),
-                    .last_set_instruction = std::nullopt,
-                };
-            }
-            return;
+    // Most integer blocks never access VFP/NEON state.
+    std::optional<Extended> extended;
+    const auto ext_register = [&](A32::ExtReg reg, ExtValueType type) -> RegInfo& {
+        auto& bank = extended ? *extended : extended.emplace();
+        const size_t count = type == ExtValueType::Single ? 1 : type == ExtValueType::VectorQuad ? 4 : 2;
+        const size_t first = A32::RegNumber(reg) * count;
+        const auto begin = bank.types.begin() + first;
+        if (!std::all_of(begin, begin + count, [type](auto slot) { return slot == type; })) {
+            std::fill_n(begin, count, type);
+            bank.values[first] = {};
         }
-        get_inst->ReplaceUsesWith(std::data(infos)[0].get().register_value);
-    };
-
-    const auto do_ext_set = [](ExtValueType type, std::initializer_list<std::reference_wrapper<ExtRegInfo>> infos, IR::Value value, Iterator set_inst) {
-        if (std::all_of(infos.begin(), infos.end(), [type](const auto& info) { return info.get().value_type == type; })) {
-            if (std::data(infos)[0].get().last_set_instruction) {
-                (*std::data(infos)[0].get().last_set_instruction)->Invalidate();
-            }
-        }
-        for (auto& info : infos) {
-            info.get() = {
-                .value_type = type,
-                .register_value = value,
-                .last_set_instruction = set_inst,
-            };
-        }
+        return bank.values[first];
     };
 
     // Location and version don't matter here.
@@ -346,99 +326,45 @@ static void RegisterPass(IR::Block& block, bool precise_memory_aborts) {
             do_set(reg_info[reg_index], inst->GetArg(1), inst);
             break;
         }
-        case IR::Opcode::A32GetExtendedRegister32: {
-            const A32::ExtReg reg = inst->GetArg(0).GetA32ExtRegRef();
-            const size_t reg_index = A32::RegNumber(reg);
-            do_ext_get(ExtValueType::Single, {ext_reg_info[reg_index]}, inst);
+        case IR::Opcode::A32GetExtendedRegister32:
+            do_get(ext_register(inst->GetArg(0).GetA32ExtRegRef(), ExtValueType::Single), inst);
             break;
-        }
-        case IR::Opcode::A32SetExtendedRegister32: {
-            const A32::ExtReg reg = inst->GetArg(0).GetA32ExtRegRef();
-            const size_t reg_index = A32::RegNumber(reg);
-            do_ext_set(ExtValueType::Single, {ext_reg_info[reg_index]}, inst->GetArg(1), inst);
+        case IR::Opcode::A32SetExtendedRegister32:
+            do_set(ext_register(inst->GetArg(0).GetA32ExtRegRef(), ExtValueType::Single), inst->GetArg(1), inst);
             break;
-        }
-        case IR::Opcode::A32GetExtendedRegister64: {
-            const A32::ExtReg reg = inst->GetArg(0).GetA32ExtRegRef();
-            const size_t reg_index = A32::RegNumber(reg);
-            do_ext_get(ExtValueType::Double,
-                       {
-                           ext_reg_info[reg_index * 2 + 0],
-                           ext_reg_info[reg_index * 2 + 1],
-                       },
-                       inst);
+        case IR::Opcode::A32GetExtendedRegister64:
+            do_get(ext_register(inst->GetArg(0).GetA32ExtRegRef(), ExtValueType::Double), inst);
             break;
-        }
-        case IR::Opcode::A32SetExtendedRegister64: {
-            const A32::ExtReg reg = inst->GetArg(0).GetA32ExtRegRef();
-            const size_t reg_index = A32::RegNumber(reg);
-            do_ext_set(ExtValueType::Double,
-                       {
-                           ext_reg_info[reg_index * 2 + 0],
-                           ext_reg_info[reg_index * 2 + 1],
-                       },
-                       inst->GetArg(1),
-                       inst);
+        case IR::Opcode::A32SetExtendedRegister64:
+            do_set(ext_register(inst->GetArg(0).GetA32ExtRegRef(), ExtValueType::Double), inst->GetArg(1), inst);
             break;
-        }
         case IR::Opcode::A32GetVector: {
             const A32::ExtReg reg = inst->GetArg(0).GetA32ExtRegRef();
-            const size_t reg_index = A32::RegNumber(reg);
-            if (A32::IsDoubleExtReg(reg)) {
-                do_ext_get(ExtValueType::VectorDouble,
-                           {
-                               ext_reg_info[reg_index * 2 + 0],
-                               ext_reg_info[reg_index * 2 + 1],
-                           },
-                           inst);
-            } else {
-                DEBUG_ASSERT(A32::IsQuadExtReg(reg));
-                do_ext_get(ExtValueType::VectorQuad,
-                           {
-                               ext_reg_info[reg_index * 4 + 0],
-                               ext_reg_info[reg_index * 4 + 1],
-                               ext_reg_info[reg_index * 4 + 2],
-                               ext_reg_info[reg_index * 4 + 3],
-                           },
-                           inst);
-            }
+            DEBUG_ASSERT(A32::IsDoubleExtReg(reg) || A32::IsQuadExtReg(reg));
+            do_get(ext_register(reg, A32::IsDoubleExtReg(reg) ? ExtValueType::VectorDouble : ExtValueType::VectorQuad), inst);
             break;
         }
         case IR::Opcode::A32SetVector: {
             const A32::ExtReg reg = inst->GetArg(0).GetA32ExtRegRef();
-            const size_t reg_index = A32::RegNumber(reg);
             if (A32::IsDoubleExtReg(reg)) {
                 ir.SetInsertionPointAfter(inst);
                 const IR::U128 stored_value = ir.VectorZeroUpper(IR::U128{inst->GetArg(1)});
-                do_ext_set(ExtValueType::VectorDouble,
-                           {
-                               ext_reg_info[reg_index * 2 + 0],
-                               ext_reg_info[reg_index * 2 + 1],
-                           },
-                           stored_value,
-                           inst);
+                do_set(ext_register(reg, ExtValueType::VectorDouble), stored_value, inst);
             } else {
                 DEBUG_ASSERT(A32::IsQuadExtReg(reg));
-                do_ext_set(ExtValueType::VectorQuad,
-                           {
-                               ext_reg_info[reg_index * 4 + 0],
-                               ext_reg_info[reg_index * 4 + 1],
-                               ext_reg_info[reg_index * 4 + 2],
-                               ext_reg_info[reg_index * 4 + 3],
-                           },
-                           inst->GetArg(1),
-                           inst);
+                do_set(ext_register(reg, ExtValueType::VectorQuad), inst->GetArg(1), inst);
             }
             break;
         }
         default: {
             if (precise_memory_aborts && IsMemoryReadOrWrite(opcode)) {
                 for (auto& info : reg_info) info.last_set_instruction.reset();
-                for (auto& info : ext_reg_info) info.last_set_instruction.reset();
+                if (extended)
+                    for (auto& info : extended->values) info.last_set_instruction.reset();
             }
             if (ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
                 reg_info = {};
-                ext_reg_info = {};
+                extended.reset();
             }
             break;
         }
@@ -551,8 +477,23 @@ static void A64GetSetElimination(IR::Block& block, const A64::UserConfig& conf) 
         bool from_set = false;
         size_t pending = no_pending;
     };
-    std::array<RegisterInfo, 31> reg_info;
-    std::array<RegisterInfo, 32> vec_info;
+    // Most blocks touch only a few registers. Only setters need to be
+    // considered for an abort exit at the next memory access.
+    struct RegisterBank {
+        std::array<std::optional<RegisterInfo>, 32> slots;
+        u32 writes = 0;
+
+        RegisterInfo& Get(size_t index) {
+            auto& slot = slots[index];
+            return slot ? *slot : slot.emplace();
+        }
+
+        RegisterInfo& Set(size_t index) {
+            writes |= u32{1} << index;
+            return Get(index);
+        }
+    };
+    RegisterBank reg_info, vec_info;
     RegisterInfo sp_info;
     RegisterInfo nzcv_info;
 
@@ -696,27 +637,27 @@ static void A64GetSetElimination(IR::Block& block, const A64::UserConfig& conf) 
         switch (opcode) {
         case IR::Opcode::A64GetW: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
-            do_get(reg_info[index], inst, TrackingType::W);
+            do_get(reg_info.Get(index), inst, TrackingType::W);
             break;
         }
         case IR::Opcode::A64GetX: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
-            do_get(reg_info[index], inst, TrackingType::X);
+            do_get(reg_info.Get(index), inst, TrackingType::X);
             break;
         }
         case IR::Opcode::A64GetS: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            do_get(vec_info[index], inst, TrackingType::S);
+            do_get(vec_info.Get(index), inst, TrackingType::S);
             break;
         }
         case IR::Opcode::A64GetD: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            do_get(vec_info[index], inst, TrackingType::D);
+            do_get(vec_info.Get(index), inst, TrackingType::D);
             break;
         }
         case IR::Opcode::A64GetQ: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            do_get(vec_info[index], inst, TrackingType::Q);
+            do_get(vec_info.Get(index), inst, TrackingType::Q);
             break;
         }
         case IR::Opcode::A64GetSP: {
@@ -729,27 +670,27 @@ static void A64GetSetElimination(IR::Block& block, const A64::UserConfig& conf) 
         }
         case IR::Opcode::A64SetW: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
-            do_set(reg_info[index], inst->GetArg(1), inst, TrackingType::W);
+            do_set(reg_info.Set(index), inst->GetArg(1), inst, TrackingType::W);
             break;
         }
         case IR::Opcode::A64SetX: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
-            do_set(reg_info[index], inst->GetArg(1), inst, TrackingType::X);
+            do_set(reg_info.Set(index), inst->GetArg(1), inst, TrackingType::X);
             break;
         }
         case IR::Opcode::A64SetS: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            do_set(vec_info[index], inst->GetArg(1), inst, TrackingType::S);
+            do_set(vec_info.Set(index), inst->GetArg(1), inst, TrackingType::S);
             break;
         }
         case IR::Opcode::A64SetD: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            do_set(vec_info[index], inst->GetArg(1), inst, TrackingType::D);
+            do_set(vec_info.Set(index), inst->GetArg(1), inst, TrackingType::D);
             break;
         }
         case IR::Opcode::A64SetQ: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            do_set(vec_info[index], inst->GetArg(1), inst, TrackingType::Q);
+            do_set(vec_info.Set(index), inst->GetArg(1), inst, TrackingType::Q);
             break;
         }
         case IR::Opcode::A64SetSP: {
@@ -771,7 +712,7 @@ static void A64GetSetElimination(IR::Block& block, const A64::UserConfig& conf) 
             // register instead of reloading the guest flags it was stored to.
             const IR::Value flags = nzcv_info.register_value;
             const auto same = [&flags](const IR::Value& arg) { return !arg.IsImmediate() && arg.GetInst() == flags.GetInst(); };
-            if (nzcv_info.tracking_type == TrackingType::NZCV && !flags.IsEmpty() && !flags.IsImmediate()
+            if (!flags.IsEmpty() && nzcv_info.tracking_type == TrackingType::NZCV && !flags.IsImmediate()
                 && !same(inst->GetArg(1)) && !same(inst->GetArg(2))) {
                 inst->op = opcode == IR::Opcode::ConditionalSelect32 ? IR::Opcode::ConditionalSelectFlags32
                          : opcode == IR::Opcode::ConditionalSelect64 ? IR::Opcode::ConditionalSelectFlags64
@@ -784,10 +725,12 @@ static void A64GetSetElimination(IR::Block& block, const A64::UserConfig& conf) 
         }
         default: {
             if (precise_memory_aborts && IsMemoryReadOrWrite(opcode)) {
-                for (size_t i = 0; i < reg_info.size(); ++i)
-                    keep_for_access(reg_info[i], inst, i);
-                for (auto& info : vec_info)
-                    keep_for_access(info, inst, std::nullopt);
+                for (auto bits = reg_info.writes; bits; bits &= bits - 1) {
+                    const auto i = std::countr_zero(bits);
+                    keep_for_access(*reg_info.slots[i], inst, i);
+                }
+                for (auto bits = vec_info.writes; bits; bits &= bits - 1)
+                    keep_for_access(*vec_info.slots[std::countr_zero(bits)], inst, std::nullopt);
                 keep_for_access(sp_info, inst, std::nullopt);
                 keep_for_access(nzcv_info, inst, std::nullopt);
             }
@@ -807,22 +750,24 @@ static void A64GetSetElimination(IR::Block& block, const A64::UserConfig& conf) 
     if (std::none_of(pending_sets.begin(), pending_sets.end(), [](const PendingSet& p) { return p.replaced; }))
         return;
 
-    // Last position at which each value is used. Forwarded gets are now Identity
-    // instructions; their users count as users of the forwarded value. A replaced
-    // setter counts at its own position: kept, it stays there; moved, its value is
-    // used after a later access.
-    ::Common::unordered_map<const IR::Inst*, size_t> position, last_use;
-    size_t index = 0;
-    for (auto& inst : block.instructions) {
-        position[&inst] = index;
-        if (inst.GetOpcode() != IR::Opcode::Identity) {
+    if (cold == ColdAbortState::Live) {
+        // NamingPass numbered every memory access before this pass. New
+        // conversions between them have no name, so keep the most recent
+        // named position. Only the order relative to accesses matters.
+        // Reuse the position field until the backend assigns emit positions.
+        // Each pending value has at least the setter itself as a use.
+        u32 position = 0;
+        for (auto& inst : block.instructions) {
+            if (inst.GetName())
+                position = inst.GetName();
+            if (inst.GetOpcode() == IR::Opcode::Identity)
+                continue;
             for (size_t i = 0; i < inst.NumArgs(); ++i) {
                 const IR::Value arg = inst.GetArg(i);
                 if (!arg.IsImmediate())
-                    last_use[arg.GetInstRecursive()] = index;
+                    arg.GetInstRecursive()->SetEmitPosition(position);
             }
         }
-        ++index;
     }
 
     for (auto& pending : pending_sets) {
@@ -832,8 +777,7 @@ static void A64GetSetElimination(IR::Block& block, const A64::UserConfig& conf) 
         const IR::Value value = pending.set->GetArg(has_register ? 1 : 0);
         if (cold == ColdAbortState::Live && !value.IsImmediate()) {
             // Moving the value to the abort exits must not extend its live range.
-            const auto use = last_use.find(value.GetInstRecursive());
-            if (use == last_use.end() || use->second < position[&*pending.accesses.back()])
+            if (value.GetInstRecursive()->GetEmitPosition() < pending.accesses.back()->GetName())
                 continue;
         }
         for (const auto access : pending.accesses) {
@@ -941,14 +885,21 @@ static void FoldAdd(IR::Inst& inst, bool is_32_bit) {
 /// 3. 0 & y -> 0
 /// 4. x & y -> y (where x has all bits set to 1)
 /// 5. x & y -> x (where y has all bits set to 1)
+/// 6. A32 FPSCR & mode mask -> bits from the block location
 ///
-static void FoldAND(IR::Inst& inst, bool is_32_bit) {
+static void FoldAND(const IR::Block& block, IR::Inst& inst, bool is_32_bit) {
     if (FoldCommutative(inst, is_32_bit, [](u64 a, u64 b) { return a & b; })) {
         const auto rhs = inst.GetArg(1);
         if (rhs.IsZero()) {
             ReplaceUsesWith(inst, is_32_bit, 0);
         } else if (rhs.HasAllBitsSet()) {
             inst.ReplaceUsesWith(inst.GetArg(0));
+        } else if (is_32_bit && rhs.IsImmediate() && (rhs.GetU32() & ~A32::LocationDescriptor::FPSCR_MODE_MASK) == 0
+                   && !inst.GetArg(0).IsImmediate() && inst.GetArg(0).GetInstRecursive()->GetOpcode() == Op::A32GetFpscr) {
+            // VMRS followed by a mask of only FPSCR mode bits. VMSR ends the
+            // block, so the translation key already gives these bits. Never
+            // substitute live exceptions, QC or comparison flags.
+            inst.ReplaceUsesWith(IR::Value{A32::LocationDescriptor{block.Location()}.FPSCR().Value() & rhs.GetU32()});
         }
     }
 }
@@ -1419,7 +1370,7 @@ static void ConstantPropagation(IR::Block& block, bool fold_low_lanes) {
             break;
         case Op::And32:
         case Op::And64:
-            FoldAND(inst, opcode == Op::And32);
+            FoldAND(block, inst, opcode == Op::And32);
             break;
         case Op::Eor32:
         case Op::Eor64:
@@ -1477,14 +1428,20 @@ static void DeadCodeElimination(IR::Block& block) {
 static void IdentityRemovalPass(IR::Block& block) {
     boost::container::small_vector<IR::Inst*, 128> to_invalidate;
     for (auto it = block.instructions.begin(); it != block.instructions.end();) {
-        auto const num_args = it->NumArgs();
-        for (size_t i = 0; i < num_args; ++i)
-            if (IR::Value arg = it->GetArg(i); arg.IsIdentity()) {
-                do arg = arg.GetInst()->GetArg(0); while (arg.IsIdentity());
+        for (size_t i = 0; i < it->NumArgs(); ++i) {
+            auto* producer = it->GetArg(i).GetInstIfPresent();
+            if (producer && producer->GetOpcode() == IR::Opcode::Identity) {
+                auto arg = producer->GetArg(0);
+                while (arg.IsIdentity())
+                    arg = arg.GetInst()->GetArg(0);
                 it->SetArg(i, arg);
             }
+        }
         if (it->GetOpcode() == IR::Opcode::Identity || it->GetOpcode() == IR::Opcode::Void) {
-            to_invalidate.push_back(&*it);
+            // Void has no arguments left to release. Keep Identity producers
+            // intact until every use in this block has been rewritten.
+            if (it->GetOpcode() == IR::Opcode::Identity)
+                to_invalidate.push_back(&*it);
             it = block.Instructions().erase(it);
         } else {
             ++it;
@@ -1494,10 +1451,14 @@ static void IdentityRemovalPass(IR::Block& block) {
         inst->Invalidate();
 }
 
-static void NamingPass(IR::Block& block) {
+static bool NamingPass(IR::Block& block, bool check_data_cache = false) {
     u32 name = 1;
-    for (auto& inst : block.instructions)
+    for (auto& inst : block.instructions) {
+        if (check_data_cache && inst.GetOpcode() == IR::Opcode::A64DataCacheOperationRaised)
+            return false;
         inst.SetName(name++);
+    }
+    return true;
 }
 
 static void PolyfillSHA256MessageSchedule0(IR::IREmitter& ir, IR::Inst& inst) {
@@ -1638,12 +1599,20 @@ static void PolyfillVectorMultiplyWiden(IR::IREmitter& ir, IR::Inst& inst) {
     inst.ReplaceUsesWith(result);
 }
 
-static void PolyfillPass(IR::Block& block, const PolyfillOptions& polyfill) {
+// Most blocks need no expansion. Assign their instruction numbers while
+// checking opcodes, so the common path only walks the list once. If a
+// rewrite could insert instructions, finish all rewrites before numbering
+// the final list. Memory fault markers rely on this order.
+static bool PolyfillAndName(IR::Block& block, const PolyfillOptions& polyfill, bool check_data_cache = false) {
     if (polyfill == PolyfillOptions{}) {
-        return;
+        Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::Naming);
+        return NamingPass(block, check_data_cache);
     }
 
+    Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::Polyfill);
     IR::IREmitter ir{block};
+    bool complete = true;
+    u32 name = 1;
 
     for (auto& inst : block.instructions) {
         ir.SetInsertionPointBefore(&inst);
@@ -1694,10 +1663,17 @@ static void PolyfillPass(IR::Block& block, const PolyfillOptions& polyfill) {
                 PolyfillVectorMultiplyWiden<32, false>(ir, inst);
             }
             break;
+        case IR::Opcode::A64DataCacheOperationRaised:
+            if (check_data_cache)
+                break;
+            [[fallthrough]];
         default:
-            break;
+            inst.SetName(name++);
+            continue;
         }
+        complete = false;
     }
+    return complete;
 }
 
 static void VerificationPass(const IR::Block& block) {
@@ -1719,10 +1695,10 @@ static void VerificationPass(const IR::Block& block) {
 }
 
 void Optimize(IR::Block& block, const A32::UserConfig& conf, const Optimization::PolyfillOptions& polyfill_options) {
-    Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::Polyfill);
-    Optimization::PolyfillPass(block, polyfill_options);
-    Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::Naming);
-    Optimization::NamingPass(block);
+    if (!PolyfillAndName(block, polyfill_options)) {
+        Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::Naming);
+        NamingPass(block);
+    }
     if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
         Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::GetSet);
         Optimization::A32GetSetElimination(block, {.convert_nzc_to_nz = true}, conf.check_halt_on_memory_access);
@@ -1746,12 +1722,12 @@ void Optimize(IR::Block& block, const A32::UserConfig& conf, const Optimization:
 }
 
 void Optimize(IR::Block& block, const A64::UserConfig& conf, const Optimization::PolyfillOptions& polyfill_options) {
-    Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::Polyfill);
-    Optimization::PolyfillPass(block, polyfill_options);
-    Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::CallbackConfig);
-    Optimization::A64CallbackConfigPass(block, conf);
-    Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::Naming);
-    Optimization::NamingPass(block);
+    if (!PolyfillAndName(block, polyfill_options, !conf.hook_data_cache_operations)) {
+        Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::CallbackConfig);
+        Optimization::A64CallbackConfigPass(block, conf);
+        Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::Naming);
+        NamingPass(block);
+    }
     if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
         Dynarmic::SetCompilePhase(Dynarmic::CompilePhase::GetSet);
         Optimization::A64GetSetElimination(block, conf);

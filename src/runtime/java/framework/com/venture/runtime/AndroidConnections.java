@@ -75,7 +75,8 @@ public final class AndroidConnections {
 
   private static final class Http extends HttpURLConnection {
     private final HttpURLConnection origin;
-    private boolean prepared, negotiated;
+    private boolean prepared;
+    private volatile boolean negotiated;
     private Body body;
 
     Http(HttpURLConnection origin) {
@@ -155,10 +156,28 @@ public final class AndroidConnections {
     @Override public void setFixedLengthStreamingMode(int size) { origin.setFixedLengthStreamingMode(size); }
     @Override public void setFixedLengthStreamingMode(long size) { origin.setFixedLengthStreamingMode(size); }
     @Override public void setChunkedStreamingMode(int size) { origin.setChunkedStreamingMode(size); }
-    @Override public void setRequestProperty(String name, String value) { origin.setRequestProperty(name, value); }
-    @Override public void addRequestProperty(String name, String value) { origin.addRequestProperty(name, value); }
-    @Override public String getRequestProperty(String name) { return origin.getRequestProperty(name); }
-    @Override public Map<String, List<String>> getRequestProperties() { return origin.getRequestProperties(); }
+    @Override public synchronized void setRequestProperty(String name, String value) {
+      origin.setRequestProperty(name, value);
+      if ("Accept-Encoding".equalsIgnoreCase(name)) negotiated = false;
+    }
+    @Override public synchronized void addRequestProperty(String name, String value) {
+      // If a failed attempt left the request editable, the first explicit
+      // value replaces the automatic one. Keep the flag if the JDK rejects it.
+      if (negotiated && "Accept-Encoding".equalsIgnoreCase(name)) setRequestProperty(name, value);
+      else origin.addRequestProperty(name, value);
+    }
+    @Override public synchronized String getRequestProperty(String name) {
+      String value = origin.getRequestProperty(name);
+      return negotiated && "Accept-Encoding".equalsIgnoreCase(name) ? null : value;
+    }
+    @Override public synchronized Map<String, List<String>> getRequestProperties() {
+      // Let the JDK enforce its own connection-state checks first.
+      var fields = origin.getRequestProperties();
+      if (!negotiated) return fields;
+      var copy = new LinkedHashMap<>(fields);
+      copy.keySet().removeIf("Accept-Encoding"::equalsIgnoreCase);
+      return Collections.unmodifiableMap(copy);
+    }
     @Override public void setReadTimeout(int timeout) { origin.setReadTimeout(timeout); }
     @Override public int getReadTimeout() { return origin.getReadTimeout(); }
     @Override public void setConnectTimeout(int timeout) { origin.setConnectTimeout(timeout); }

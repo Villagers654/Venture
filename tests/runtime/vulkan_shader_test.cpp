@@ -1,12 +1,23 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <thread>
+#include <utility>
 
+#include "core/process.h"
+#include "gfx/pipeline_history.h"
+#include "gfx/pipeline_trace.h"
 #include "hle/vulkan/internal.h"
 #include "vulkan_test_support.h"
 
 using namespace venture;
-TEST_CASE("Vulkan uninitialized loop counters execute a bounded compute loop") {
+namespace {
+enum class Visit { ordinary, learn, predict };
+void run_loop_shader(Visit visit) {
   // GLSL: int counter, accumulator; for (;;) { if(counter>=8)break;
   // accumulator+=1; ++counter; } result.value=accumulator;
   const std::uint32_t code[]{
@@ -86,6 +97,41 @@ TEST_CASE("Vulkan uninitialized loop counters execute a bounded compute loop") {
   pipeline_info.stage.module = shader;
   pipeline_info.stage.pName = "main";
   pipeline_info.layout = layout;
+  const auto history = gfx::pipeline_history(gpu.device);
+  if (visit != Visit::ordinary) {
+    REQUIRE(history);
+    const auto recipe = history->describe(pipeline_info);
+    REQUIRE(recipe.has_value());
+    if (visit == Visit::learn) {
+      // Seed a deterministic bind delay even on a driver with a warm cache.
+      REQUIRE(history->delayed(*recipe, 10'000'000));
+    } else {
+      // A different loop bound makes the trigger distinguishable from the
+      // predicted shader at readback. Both go through the real guest wrappers.
+      auto other = std::to_array(code);
+      constexpr std::uint32_t bound[]{0x0004002b, 0x0000000a, 0x0000000e, 8};
+      auto limit = std::ranges::search(other, bound);
+      REQUIRE_FALSE(limit.empty());
+      limit.back() = 5;
+      auto module_info = shader_info;
+      module_info.pCode = other.data();
+      VkShaderModule module{};
+      REQUIRE(test::vk_call("vkCreateShaderModule", gpu.device, &module_info, nullptr, &module) == VK_SUCCESS);
+      auto trigger = pipeline_info;
+      trigger.stage.module = module;
+      VkPipeline first{};
+      REQUIRE(test::vk_call("vkCreateComputePipelines", gpu.device, VK_NULL_HANDLE, 1u, &trigger,
+                            nullptr, &first) == VK_SUCCESS);
+      gfx::await_pipelines({&first, 1});
+      test::vk_call("vkDestroyPipeline", gpu.device, first, nullptr);
+      test::vk_call("vkDestroyShaderModule", gpu.device, module, nullptr);
+      CHECK_FALSE(history->describe(trigger));
+      const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!history->stats().built && std::chrono::steady_clock::now() < end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      REQUIRE(history->stats().built == 1);
+    }
+  }
   VkPipeline pipeline{};
   REQUIRE(test::vk_call("vkCreateComputePipelines", gpu.device, VK_NULL_HANDLE,
                         1u, &pipeline_info, nullptr, &pipeline) == VK_SUCCESS);
@@ -124,12 +170,38 @@ TEST_CASE("Vulkan uninitialized loop counters execute a bounded compute loop") {
               VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
   gpu.submit();
   CHECK(*static_cast<std::int32_t*>(output.mapped) == 8);
+  if (visit == Visit::predict) CHECK(history->stats().used == 1);
   test::vk_call("vkDestroyDescriptorPool", gpu.device, pool, nullptr);
   test::vk_call("vkDestroyPipeline", gpu.device, pipeline, nullptr);
   test::vk_call("vkDestroyPipelineLayout", gpu.device, layout, nullptr);
   test::vk_call("vkDestroyDescriptorSetLayout", gpu.device, set_layout,
                 nullptr);
   test::vk_call("vkDestroyShaderModule", gpu.device, shader, nullptr);
+}
+}  // namespace
+
+TEST_CASE("Vulkan uninitialized loop counters execute a bounded compute loop") {
+  run_loop_shader(Visit::ordinary);
+}
+
+TEST_CASE("Vulkan pipeline history in guest compute survives a cleared driver cache" * doctest::skip()) {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() /
+      ("venture-guest-prediction-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  REQUIRE(fs::create_directory(dir));
+  struct Restore {
+    fs::path previous, root;
+    ~Restore() {
+      process_config().cache_dir = std::move(previous);
+      std::error_code ec;
+      fs::remove_all(root, ec);
+    }
+  } restore{process_config().cache_dir, dir};
+  process_config().cache_dir = dir;
+  run_loop_shader(Visit::learn);
+  REQUIRE(fs::is_regular_file(dir / "vk-waits-v1.txt"));
+  fs::remove(dir / "vk-pipeline-cache.bin");
+  run_loop_shader(Visit::predict);
 }
 
 TEST_CASE("Vulkan shaders initialize numeric private and local reads even after optimization") {

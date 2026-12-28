@@ -10,9 +10,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <tuple>
 #include <string>
 #include <type_traits>
@@ -26,7 +28,9 @@
 
 #include "dynarmic/backend/x64/xbyak.h"
 #include "dynarmic/mcl/bit.hpp"
+#include "dynarmic/backend/deferred_emits.h"
 #include "dynarmic/backend/exception_handler.h"
+#include "dynarmic/backend/x64/patch_information.h"
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/ir/location_descriptor.h"
@@ -45,7 +49,6 @@ namespace Dynarmic::Backend::X64 {
 
 class A64EmitX64;
 class BlockOfCode;
-class PortableCapture;
 
 using A64FullVectorWidth = std::integral_constant<size_t, 128>;
 
@@ -78,7 +81,8 @@ struct EmitContext {
     /// Add64(base, imm32) addresses whose only user is an identity-fastmem
     /// access: the add is not emitted and the access uses [base + imm32].
     [[nodiscard]] inline bool IsFoldedAddress(const IR::Inst* inst) const noexcept {
-        return std::find(folded_addresses.begin(), folded_addresses.end(), inst) != folded_addresses.end();
+        const auto i = inst->fold_index;
+        return i < folded_addresses.size() && folded_addresses[i] == inst;
     }
     /// Venture: Add64(base, index) addresses whose only user is an identity-fastmem
     /// access: the add aliases base and the access uses [base + index*scale] (an
@@ -90,8 +94,8 @@ struct EmitContext {
         u8 shift;          // log2 of the scale
     };
     [[nodiscard]] inline const IndexedAddress* FindIndexedAddress(const IR::Inst* add) const noexcept {
-        const auto it = std::find_if(indexed_addresses.begin(), indexed_addresses.end(), [&](const auto& p) { return p.add == add; });
-        return it == indexed_addresses.end() ? nullptr : &*it;
+        const auto i = add->fold_index;
+        return i < indexed_addresses.size() && indexed_addresses[i].add == add ? &indexed_addresses[i] : nullptr;
     }
     [[nodiscard]] inline bool IsIndexedAddress(const IR::Inst* inst) const noexcept {
         return FindIndexedAddress(inst) != nullptr;
@@ -104,20 +108,26 @@ struct EmitContext {
     /// Venture: a LogicalShiftLeft by 1-3 whose only user is an Add emitted as
     /// LEA [x + y*scale]: its value aliases the unshifted operand.
     [[nodiscard]] inline bool IsScaledIndex(const IR::Inst* inst) const noexcept {
-        return std::find(scaled_indices.begin(), scaled_indices.end(), inst) != scaled_indices.end();
+        const auto i = inst->fold_index;
+        return i < scaled_indices.size() && scaled_indices[i] == inst;
     }
 
-    std::vector<std::function<void()>> deferred_emits;
+    DeferredStorage handlers;
+    DeferredEmits deferred_emits{handlers};
     /// Venture: deferred handlers that register native unwind frames. They are
     /// emitted after the block in the hot region, never in the cold region.
-    std::vector<std::function<void()>> framed_deferred_emits;
-    boost::container::small_vector<const IR::Inst*, 16> folded_addresses;
-    boost::container::small_vector<IndexedAddress, 16> indexed_addresses;
+    DeferredEmits framed_deferred_emits{handlers};
+    // A64 publishes each span after building the corresponding table.
+    std::span<const IR::Inst* const> folded_addresses;
+    std::span<const IndexedAddress> indexed_addresses;
     boost::container::small_vector<const IR::Inst*, 8> lane_aliases;
-    boost::container::small_vector<const IR::Inst*, 8> scaled_indices;
+    std::span<const IR::Inst* const> scaled_indices;
     /// Set by the A64 emit loop for the ConditionalSelectFlags* being emitted
     /// when host FLAGS still hold its NZCV argument (CF holds ARM C).
     bool select_flags_in_host = false;
+    /// An A64 CMP used only by the following select.
+    /// Its NZCV projection can stay in FLAGS, without a saved copy.
+    const IR::Inst* select_compare = nullptr;
     /// Venture: the Add/Sub whose result FLAGS a conditional terminal uses
     /// directly (no NZCV materialization or LEA form); its emitter records
     /// whether x64 CF is the inverse of ARM C.
@@ -162,8 +172,9 @@ constexpr u8 FPSelectPredicate(IR::Cond cond, bool signaling) noexcept {
 /// Venture: word producers whose emitters always end by writing a 32-bit GPR
 /// (or an XMM register), so a GPR holding the value has bits 32-63 clear. Moves
 /// and spill reloads of a word use 32-bit (or the location's widest, equally
-/// clear) forms. A shift by 0 may leave the register unwritten, so only
-/// immediate shifts by 1-31 qualify; LeastSignificantWord aliases its source.
+/// clear) forms. A shift by 0 may leave a register unwritten. Qualify only
+/// known nonzero counts. LeastSignificantWord aliases its source, and
+/// ByteReverseHalf only updates the low 16 bits.
 inline bool WritesZeroExtendedWord(const IR::Inst* inst) noexcept {
     switch (inst->GetOpcode()) {
     case IR::Opcode::Add32:
@@ -173,6 +184,14 @@ inline bool WritesZeroExtendedWord(const IR::Inst* inst) noexcept {
     case IR::Opcode::Or32:
     case IR::Opcode::Eor32:
     case IR::Opcode::Mul32:
+    case IR::Opcode::UnsignedDiv32:
+    case IR::Opcode::SignedDiv32:
+    case IR::Opcode::Not32:
+    case IR::Opcode::ByteReverseWord:
+    case IR::Opcode::CountLeadingZeros32:
+    case IR::Opcode::ReplicateBit32:
+    case IR::Opcode::SignExtendByteToWord:
+    case IR::Opcode::SignExtendHalfToWord:
     case IR::Opcode::ZeroExtendByteToWord:
     case IR::Opcode::ZeroExtendHalfToWord:
     case IR::Opcode::ConditionalSelect32:
@@ -181,7 +200,18 @@ inline bool WritesZeroExtendedWord(const IR::Inst* inst) noexcept {
     case IR::Opcode::A64ReadMemory32:
         return true;
     case IR::Opcode::LogicalShiftLeft32:
-        return inst->GetArg(1).IsImmediate() && inst->GetArg(1).GetU8() >= 1 && inst->GetArg(1).GetU8() <= 31;
+    case IR::Opcode::LogicalShiftRight32:
+    case IR::Opcode::ArithmeticShiftRight32:
+    case IR::Opcode::BitRotateRight32:
+    case IR::Opcode::ExtractRegister32: {
+        const auto amount = inst->GetArg(inst->GetOpcode() == IR::Opcode::ExtractRegister32 ? 2 : 1);
+        return amount.IsImmediate() && amount.GetU8() >= 1 && amount.GetU8() <= 31;
+    }
+    case IR::Opcode::LogicalShiftLeftMasked32:
+    case IR::Opcode::LogicalShiftRightMasked32:
+    case IR::Opcode::ArithmeticShiftRightMasked32:
+    case IR::Opcode::RotateRightMasked32:
+        return inst->GetArg(1).IsImmediate() && (inst->GetArg(1).GetU32() & 31) != 0;
     default:
         return false;
     }
@@ -212,6 +242,10 @@ bool IsZeroAboveScalar(BlockOfCode& code, const EmitContext& ctx, const IR::Valu
 /// only its second operand is zero above the value's width.
 bool SwapsScalarFPOperands(BlockOfCode& code, const EmitContext& ctx, const IR::Inst* inst);
 
+/// SSE4.1 FRINTA and VRINTA for a scalar or a full vector of 32- or 64-bit lanes.
+void EmitRoundAway(BlockOfCode& code, size_t fsize, bool packed, u8 immediate, Xbyak::Xmm result,
+                   Xbyak::Xmm input, Xbyak::Xmm sign, Xbyak::Xmm delta);
+
 class EmitX64 {
 public:
     struct BlockDescriptor {
@@ -224,7 +258,31 @@ public:
     virtual ~EmitX64();
 
     /// Looks up an emitted host block in the cache.
-    std::optional<BlockDescriptor> GetBasicBlock(IR::LocationDescriptor descriptor) const;
+    // Let dispatcher lookups consume the entry point directly, without
+    // passing the optional descriptor across a call boundary on every hit.
+    std::optional<BlockDescriptor> GetBasicBlock(IR::LocationDescriptor descriptor) const {
+        const auto iter = block_descriptors.find(descriptor);
+        if (iter == block_descriptors.end())
+            return std::nullopt;
+        return iter->second;
+    }
+
+    // Guest threads often re-enter Run at a small set of PCs after host calls.
+    // Keep this off the generated dispatcher path. Include mode bits in the tag.
+    template<typename Lookup>
+    CodePtr GetRunEntry(u64 location, Lookup&& lookup) {
+        const auto index = RunIndex(location);
+        auto& slot = run_entries[index];
+        if (run_valid[index] && slot.location == location)
+            return slot.entrypoint;
+
+        // A miss can evacuate the entire code cache. Publish only on success.
+        const CodePtr entrypoint = lookup(IR::LocationDescriptor{location});
+        slot = {location, entrypoint};
+        run_valid[index] = true;
+        return entrypoint;
+    }
+
     /// Venture: the location of the block whose code holds each host address (0: none).
     void ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* locations, std::size_t count) const;
 
@@ -248,9 +306,10 @@ public:
     // Helpers
     virtual std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const = 0;
     void EmitAddCycles(size_t cycles);
+    bool EmitMaskedFPSR(EmitContext& ctx, IR::Inst* inst, const NextUseTable& uses, u32 mode = 0);
     /// flags_available: host FLAGS hold the condition's NZCV, CF as ARM C or,
     /// with carry_inverted, as its inverse (an x64 subtraction's borrow).
-    Xbyak::Label EmitCond(IR::Cond cond, bool flags_available = false, bool carry_inverted = false);
+    Xbyak::Label EmitCond(IR::Cond cond, bool flags_available = false, bool carry_inverted = false, CodePtr target = nullptr);
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
 
@@ -262,15 +321,7 @@ public:
     virtual bool EmitTerminal(IR::Term::Terminal const& terminal, IR::LocationDescriptor initial_location, bool is_single_step) = 0;
 
     // Patching
-    struct PatchInformation {
-        boost::container::small_vector<CodePtr, 4> jg; //4*8=32
-        boost::container::small_vector<CodePtr, 4> jz; //4*8=32
-        boost::container::small_vector<CodePtr, 4> jmp; //4*8=32
-        boost::container::small_vector<CodePtr, 4> mov_rcx; //4*8=32
-        // Compact links: cold-region stub that stores the target PC and
-        // returns to the dispatcher; unlinked jg/jz/jmp sites jump here.
-        CodePtr unlinked_exit = nullptr;
-    };
+    void EmitPatch(PortableLink::Type type, const IR::LocationDescriptor& target, CodePtr target_code);
     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
     virtual void Unpatch(const IR::LocationDescriptor& target_desc);
     virtual void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
@@ -309,17 +360,34 @@ public:
     // instead of scanning every block on the guest thread every 250 ms.
     mutable std::vector<BlockRange> block_ranges_by_addr;
     mutable bool block_ranges_dirty = false;
-    // Venture: nodes, not a flat table. A JIT's link targets reach hundreds of thousands
-    // (one ~200-byte entry each), and growing a flat table moved them all within one
-    // compile: tens of milliseconds on the guest thread.
+    // Fresh code emitted for disk only is never published for execution.
+    bool capture_only = false;
+    // Keep the map node-based. Growing a flat table moved hundreds of
+    // thousands of patch records during a single guest-thread compile.
     boost::unordered_node_map<IR::LocationDescriptor, PatchInformation, std::hash<IR::LocationDescriptor>> patch_information;
     /// Venture: set while a block is emitted for capture as a portable block.
     PortableCapture* active_capture = nullptr;
-    void RecordLinkSite(u8 type, const IR::LocationDescriptor& target);
+    void RecordLinkSite(PortableLink::Type type, const IR::LocationDescriptor& target);
+    void RecordLinkSite(PortableLink::Type type, const IR::LocationDescriptor& target, size_t offset, PatchInformation* info);
     void RecordFastmemSite(u64 location, u64 resume, u64 callback, const std::tuple<IR::LocationDescriptor, unsigned>& marker, bool recompile);
 
     // We need materialized protected members
     friend class A64EmitX64;
+
+private:
+    struct RunEntry {
+        u64 location;
+        CodePtr entrypoint;
+    };
+    static constexpr unsigned run_entry_bits = 12;
+    static constexpr size_t RunIndex(u64 location) {
+        // Mix aligned PCs, including page-sized strides, into the high bits.
+        return (location * 0x85ebca77c2b2ae63ULL) >> (64 - run_entry_bits);
+    }
+    // Only touch slots on use. Clear 512 bytes of validity bits on a
+    // full eviction instead of rewriting all 64 KiB of code pointers.
+    std::bitset<1u << run_entry_bits> run_valid{};
+    std::array<RunEntry, 1u << run_entry_bits> run_entries;
 };
 
 }  // namespace Dynarmic::Backend::X64

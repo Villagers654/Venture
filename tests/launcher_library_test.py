@@ -61,4 +61,22 @@ with tempfile.TemporaryDirectory(prefix="venture-library-") as temporary:
     (root / "downloads.json").write_text(json.dumps(dict(version=2, jobs=jobs)))
     result = run(root, "downloads")
     assert 0 < result["artworkTextures"] == result["artworkPrepared"] < 16, result
+
+    # An installed game's cover follows its installation. The offline library
+    # must still find it on the next start without a profile copy.
+    (root / "downloads.json").unlink()
+    title = games[0]["id"]
+    install = root / "games/com.venture.cover/1"
+    install.mkdir(parents=True)
+    (install / "base.apk").write_bytes(b"fixture")
+    (install / "plan.json").write_text(json.dumps(dict(
+        appId=title, binaryId="45678", versionCode=1, package="com.venture.cover",
+        files=[dict(id="45678", kind="apk", name="base.apk", size=7)])))
+    (root / "library.json").write_text(json.dumps(dict(version=1, games=games[:1])))
+    for _ in range(2):
+        result = run(root, "library")
+        assert result["installed"] == result["artworkTextures"] == 1, result
+        assert (install / ".venture-cache/art" / (title + ".image")).read_bytes() == image
+        assert not (art / (title + ".image")).exists()
+        assert (art / (games[1]["id"] + ".image")).exists()
     assert 0 < result["drawVertices"] < 40000, result

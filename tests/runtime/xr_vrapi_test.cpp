@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <mutex>
 #include <numbers>
 #include <tuple>
@@ -229,7 +230,7 @@ TEST_CASE("VrApi legacy stereo producers copy a shared slot only once") {
   REQUIRE(vg::vrapi_Initialize(&init) == 0);
   auto ring = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 32, 32, 6, 3);
   REQUIRE(ring);
-  vr::abi::Mode mode{2, 0, {1, 2, 3}, 4, 5, 6};
+  vr::abi::Mode mode{2, vr::abi::front_buffer_srgb, {1, 2, 3}, 4, 5, 6};
   auto mobile = vg::vrapi_EnterVrMode(&mode);
   REQUIRE(mobile);
   vr::abi::LegacyFrame frame{};
@@ -902,8 +903,8 @@ TEST_CASE("VrApi Vulkan copies persistent guest images on the guest-owned device
     CHECK(bytes[eye * 4 + 2] == 191);
     CHECK(bytes[eye * 4 + 3] == 255);
   }
-  // A midtone in a plain UNORM image needs an sRGB encode on a substituted
-  // sRGB host. With INHIBIT_SRGB_FRAMEBUFFER it already has that encoding.
+  // Linear UNORM needs an encode on an sRGB host. With the ordinary
+  // front buffer requested above, unflagged UNORM should keep its bytes.
   // Read actual Vulkan pixels for the copy, blit and host fallback paths.
   auto color_copy = [&](bool encoded, VkFormat format, bool flip, unsigned size, std::array<int, 3> expected) {
     INFO("encoded=" << encoded << " format=" << int(format) << " flip=" << flip << " size=" << size);
@@ -927,7 +928,8 @@ TEST_CASE("VrApi Vulkan copies persistent guest images on the guest-owned device
     REQUIRE(xr::xr_images()->release_images({&output.image, 1}) == XR_SUCCESS);
   };
   color_copy(false, VK_FORMAT_R8G8B8A8_SRGB, false, 32, {137, 188, 225});
-  color_copy(true, VK_FORMAT_R8G8B8A8_SRGB, false, 32, {64, 128, 191});
+  const bool preserve = vr::inhibit_srgb_write({}, vr::state().srgb_front_buffer);
+  color_copy(preserve, VK_FORMAT_R8G8B8A8_SRGB, false, 32, {64, 128, 191});
   color_copy(true, VK_FORMAT_R8G8B8A8_SRGB, true, 32, {64, 128, 191});
   color_copy(true, VK_FORMAT_B8G8R8A8_SRGB, false, 16, {191, 128, 64});
   color_copy(true, VK_FORMAT_R8G8B8A8_UNORM, true, 16, {13, 55, 133});
@@ -1158,6 +1160,24 @@ TEST_CASE("VrApi Vulkan copies reverse rows only for bottom-up layers") {
   vg::vrapi_Shutdown();
 }
 
+TEST_CASE("VrApi front buffer and layer flags select the transfer function for direct and sampled images") {
+  vr::Ring ring{};
+  vr::abi::LayerHeader layer{};
+  for (bool sampled : {false, true}) {
+    for (bool srgb : {false, true}) {
+      for (auto flags : {0u, vr::inhibit_srgb_framebuffer}) {
+        layer.flags = flags;
+        const bool inhibit = vr::inhibit_srgb_write(layer, srgb);
+        ring.desc.vk_format = VK_FORMAT_B8G8R8A8_UNORM;
+        const auto chain = ring.host_chain(0, false, sampled, inhibit);
+        CHECK(bool(chain & vr::Ring::encoded) == (!srgb || flags != 0));
+        ring.desc.vk_format = VK_FORMAT_B8G8R8A8_SRGB;
+        CHECK(ring.host_chain(0, false, sampled, inhibit) == ring.host_chain(0, false, sampled));
+      }
+    }
+  }
+}
+
 TEST_CASE("VrApi copies a slot shown with both row orders into separate host chains") {
   venture::test::XrImageFixture images;
   venture::xr::install_xr_images(&images);
@@ -1166,8 +1186,12 @@ TEST_CASE("VrApi copies a slot shown with both row orders into separate host cha
   auto *ring = vg::vrapi_CreateTextureSwapChain3(0, 0x8058, 4, 4, 1, 1);
   REQUIRE(ring);
   vr::abi::Mode mode{2, 0, {1, 2, 3}, 4, 5, 6};
+  SUBCASE("sRGB front buffer") { mode.flags = 0x00080000; }
+  SUBCASE("ordinary front buffer") { mode.flags = 0; }
+  const bool srgb_front = mode.flags != 0;
   auto *mobile = vg::vrapi_EnterVrMode(&mode);
   REQUIRE(mobile);
+  CHECK(vg::vrapi_GetSystemStatusInt(nullptr, 130) == int(srgb_front));
   // A GLES eye projection (T grows upward) and a helper-built quad (T grows
   // downward) sampling the same image in one frame.
   vr::abi::Projection eye_buffer{}, quad{};
@@ -1194,8 +1218,8 @@ TEST_CASE("VrApi copies a slot shown with both row orders into separate host cha
   CHECK_FALSE(images.destinations[1].second);
   CHECK(images.destinations[0].first != images.destinations[1].first);
   auto &native = *vr::state().rings.at(ring);
-  const auto up = native.host[native.host_chain(0, true)].handle;
-  const auto down = native.host[native.host_chain(0, false)].handle;
+  const auto up = native.host[native.host_chain(0, true, false, !srgb_front)].handle;
+  const auto down = native.host[native.host_chain(0, false, false, !srgb_front)].handle;
   CHECK(up);
   CHECK(down);
   CHECK(up != down);
@@ -1205,20 +1229,21 @@ TEST_CASE("VrApi copies a slot shown with both row orders into separate host cha
   REQUIRE(vg::vrapi_SubmitFrame2(mobile, &submit) == 0);
   REQUIRE(images.destinations.size() == 3);
   CHECK(images.destinations[2].second);
-  // One image can be read by two layers with different transfer functions
-  // in the same frame. Neither the original ring nor the first layer changes.
+  // Inhibiting writes changes the transfer function only on an sRGB
+  // front buffer. Otherwise both layers should reuse the same copy.
   auto encoded = eye_buffer;
   encoded.header.flags |= 1u << 8;
   const vr::abi::LayerHeader *mixed[]{&eye_buffer.header, &encoded.header};
   submit = {0, 1, 3, 0, 0x1234, 2, mixed};
   REQUIRE(vg::vrapi_SubmitFrame2(mobile, &submit) == 0);
-  REQUIRE(images.destinations.size() == 5);
+  REQUIRE(images.destinations.size() == (srgb_front ? 5 : 4));
   const auto &srgb = native.host[native.host_chain(0, true, false, true)];
-  CHECK(srgb.handle != up);
+  CHECK((srgb.handle != up) == srgb_front);
   CHECK(srgb.format == VK_FORMAT_R8G8B8A8_SRGB);
-  CHECK(native.host[native.host_chain(0, true)].format == VK_FORMAT_R8G8B8A8_UNORM);
+  if (srgb_front) CHECK(native.host[native.host_chain(0, true)].format == VK_FORMAT_R8G8B8A8_UNORM);
   CHECK(native.desc.vk_format == VK_FORMAT_R8G8B8A8_UNORM);
   vg::vrapi_LeaveVrMode(mobile);
+  CHECK(vg::vrapi_GetSystemStatusInt(nullptr, 130) == 0);
   vg::vrapi_DestroyTextureSwapChain(ring);
   vg::vrapi_Shutdown();
   venture::xr::install_xr_images(nullptr);
@@ -2124,11 +2149,11 @@ struct VrApiFrames {
   venture::test::XrImageFixture images;
   vr::abi::Mobile *mobile{};
   vr::abi::Submit submit{0, 1, 0, 0, 0, 0, nullptr};
-  VrApiFrames() {
+  explicit VrApiFrames(std::uint32_t mode_flags = 0) {
     venture::xr::install_xr_images(&images);
     vr::abi::Init init{1, 1, 1, 42, 0, 0x10300, {1, 2, 3}};
     REQUIRE(vg::vrapi_Initialize(&init) == 0);
-    vr::abi::Mode mode{2, 0, {1, 2, 3}, 4, 5, 6};
+    vr::abi::Mode mode{2, mode_flags, {1, 2, 3}, 4, 5, 6};
     mobile = vg::vrapi_EnterVrMode(&mode);
     REQUIRE(mobile);
     drain();
@@ -3231,6 +3256,133 @@ struct MenuButtonController {
 };
 }  // namespace
 
+TEST_CASE("VrApi action reads share only successful states within one input sync") {
+  MenuButtonController controller;
+  VrApiFrames frames;
+  struct Reset {
+    ~Reset() { MockXrScript restored{}; ventureMockXrSetScript(&restored); }
+  } reset;
+  MockXrScript script{};
+  script.left.trigger = 0.25f;
+  script.right.trigger = 0.75f;
+  script.right.thumbstick_click = true;
+  ventureMockXrSetScript(&script);
+  REQUIRE(vr::sync_input() == XR_SUCCESS);
+  vr::abi::RemoteState left{}, right{};
+  left.header.type = right.header.type = 4;
+  auto read_left = [&] { return vg::vrapi_GetCurrentInputState(frames.mobile, 1, &left.header); };
+  auto read_right = [&] { return vg::vrapi_GetCurrentInputState(frames.mobile, 2, &right.header); };
+  const auto calls = [] { return ventureMockXrStats().action_reads; };
+  // A transient failure must not become a cached disconnected controller.
+  script.fail_next_action_read = true;
+  ventureMockXrSetScript(&script);
+  const auto start = calls();
+  CHECK(read_left() == vr::abi::no_device);
+  CHECK(calls() == start + 1);
+  REQUIRE(read_left() == vr::abi::success);
+  REQUIRE(read_right() == vr::abi::success);
+  CHECK(left.trigger == doctest::Approx(0.25));
+  CHECK(right.trigger == doctest::Approx(0.75));
+  CHECK((left.buttons & 0x80000000u) == 0);
+  CHECK((right.buttons & 0x80000000u) != 0);
+  const auto first = calls();
+  const auto time = left.header.time;
+  ++vr::state().recenter_count;
+  REQUIRE(read_right() == vr::abi::success);
+  REQUIRE(read_left() == vr::abi::success);
+  CHECK(left.recenter == std::uint8_t(vr::state().recenter_count));
+  --vr::state().recenter_count;
+  CHECK(left.header.time >= time);
+  CHECK(calls() == first);
+  vr::abi::InputHeader device{};
+  REQUIRE(vg::vrapi_EnumerateInputDevices(frames.mobile, 0, &device) == vr::abi::success);
+  CHECK(device.id == 1);
+  REQUIRE(vg::vrapi_EnumerateInputDevices(frames.mobile, 1, &device) == vr::abi::success);
+  CHECK(device.id == 2);
+  CHECK(calls() == first);
+
+  script.fail_next_action_read = false;
+  script.left.trigger = 0.875f;
+  ventureMockXrSetScript(&script);
+  REQUIRE(vr::sync_input() == XR_SUCCESS);
+  auto count = calls();
+  REQUIRE(read_left() == vr::abi::success);
+  CHECK(calls() > count);
+  CHECK(left.trigger == doctest::Approx(0.875));
+  script.fail_sync = true;
+  ventureMockXrSetScript(&script);
+  CHECK(vr::sync_input() == XR_ERROR_RUNTIME_FAILURE);
+  count = calls();
+  CHECK(read_left() == vr::abi::success);
+  CHECK(calls() > count);
+  count = calls();
+  CHECK(read_left() == vr::abi::success);
+  CHECK(calls() > count);
+  script.fail_sync = false;
+  ventureMockXrSetScript(&script);
+  REQUIRE(vr::sync_input() == XR_SUCCESS);
+  REQUIRE(read_left() == vr::abi::success);
+
+  ventureMockXrSetProfile("/interaction_profiles/valve/index_controller");
+  frames.drain();
+  count = calls();
+  (void)read_left();
+  CHECK(calls() > count);
+  REQUIRE(vr::sync_input() == XR_SUCCESS);
+  REQUIRE(read_left() == vr::abi::success);
+  ventureMockXrRestartSession();
+  frames.drain();
+  CHECK(venture::xr::session().running);
+  count = calls();
+  (void)read_left();
+  CHECK(calls() > count);
+}
+
+TEST_CASE("VrApi action reads per controller poll" * doctest::skip()) {
+  MenuButtonController controller;
+  VrApiFrames frames;
+  MockXrScript script{};
+  script.left.trigger = 0.25f;
+  script.right.trigger = 0.75f;
+  ventureMockXrSetScript(&script);
+  struct Reset {
+    ~Reset() { MockXrScript restored{}; ventureMockXrSetScript(&restored); }
+  } reset;
+  vr::abi::RemoteState state[2]{};
+  state[0].header.type = state[1].header.type = 4;
+  constexpr unsigned syncs = 128;
+  using Clock = std::chrono::steady_clock;
+  std::uint32_t once = 0;
+  for (unsigned polls : {1u, 2u, 8u}) for (bool enabled : {false, true, true, false}) {
+    std::uint32_t calls = 0;
+    unsigned failures = 0;
+    Clock::duration elapsed{};
+    for (unsigned i = 0; i < syncs; ++i) {
+      REQUIRE(vr::sync_input() == XR_SUCCESS);
+      // Clearing the active snapshot forces exactly the same reads through
+      // the host. Time polling separately from host input synchronization.
+      if (!enabled) vr::state().input.snapshot = 0;
+      const auto before = ventureMockXrStats().action_reads;
+      const auto start = Clock::now();
+      for (unsigned p = 0; p < polls; ++p) {
+        for (unsigned h = 0; h < 2; ++h)
+          failures += vg::vrapi_GetCurrentInputState(frames.mobile, h + 1, &state[h].header) != vr::abi::success;
+      }
+      elapsed += Clock::now() - start;
+      calls += ventureMockXrStats().action_reads - before;
+    }
+    CHECK(failures == 0);
+    if (!once) once = calls;
+    CHECK(once > 0);
+    CHECK(calls == once * (enabled ? 1u : polls));
+    CHECK(state[0].trigger == doctest::Approx(0.25));
+    CHECK(state[1].trigger == doctest::Approx(0.75));
+    const auto ns = std::chrono::duration<double, std::nano>(elapsed).count() / (syncs * polls);
+    std::printf("vrapi-input polls=%u enabled=%d syncs=%u calls=%u ns_per_pair=%.3f\n",
+                polls, int(enabled), syncs, calls, ns);
+  }
+}
+
 TEST_CASE("VrApi prediction followed by frame wait preserves the input snapshot") {
   MenuButtonController controller;
   venture::test::ScopedMenuMode automatic("");
@@ -3470,6 +3622,56 @@ TEST_CASE("Controller fingers keep their own knuckles and lengths through a part
   }
 }
 
+TEST_CASE("Controller trigger and grip move separate fingers through distinct pressure ranges") {
+  constexpr auto flags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+                         XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+  XrSpaceLocation grip{XR_TYPE_SPACE_LOCATION, nullptr, flags, {{0, 0.6f, 0, 0.8f}, {1, 2, 3}}};
+  for (bool left : {true, false}) {
+    const auto pose = [&](float trigger, float squeeze) {
+      std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> joints{};
+      XrHandJointLocationsEXT out{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE,
+                                  XR_HAND_JOINT_COUNT_EXT, joints.data()};
+      venture::xr::controller_hand_joints(left, grip, trigger, squeeze, out);
+      REQUIRE(out.isActive);
+      return joints;
+    };
+    const auto open = pose(0, 0);
+    const auto closed = pose(1, 1);
+    for (float pressure : {0.f, 0.375f, 1.f}) {
+      const auto trigger = pose(pressure, 0);
+      const auto squeeze = pose(0, pressure);
+      const auto both = pose(pressure, pressure);
+      for (std::size_t j = 0; j < both.size(); ++j) {
+        CAPTURE(j);
+        const bool pinches = j >= XR_HAND_JOINT_THUMB_METACARPAL_EXT &&
+                             j <= XR_HAND_JOINT_INDEX_TIP_EXT;
+        const auto &expected = pinches ? trigger[j] : squeeze[j];
+        const auto &fixed = pinches ? squeeze[j] : trigger[j];
+        const auto check = [&](const auto &got, const auto &want) {
+          CHECK(got.locationFlags == flags);
+          CHECK(got.radius == want.radius);
+          const auto a = got.pose, b = want.pose;
+          CHECK(a.orientation.x == b.orientation.x);
+          CHECK(a.orientation.y == b.orientation.y);
+          CHECK(a.orientation.z == b.orientation.z);
+          CHECK(a.orientation.w == b.orientation.w);
+          CHECK(a.position.x == b.position.x);
+          CHECK(a.position.y == b.position.y);
+          CHECK(a.position.z == b.position.z);
+        };
+        check(both[j], expected);
+        check(fixed, open[j]);
+      }
+      if (pressure == 0.375f)
+        for (int tip : {XR_HAND_JOINT_THUMB_TIP_EXT, XR_HAND_JOINT_INDEX_TIP_EXT,
+                        XR_HAND_JOINT_MIDDLE_TIP_EXT, XR_HAND_JOINT_RING_TIP_EXT, XR_HAND_JOINT_LITTLE_TIP_EXT}) {
+          CHECK(both[tip].pose.position.y < open[tip].pose.position.y);
+          CHECK(both[tip].pose.position.y > closed[tip].pose.position.y);
+        }
+    }
+  }
+}
+
 TEST_CASE("XR vector rotation preserves the quaternion product including non-unit scale") {
   for (auto q : {XrQuaternionf{0, 0, 0, 1}, XrQuaternionf{0.25f, -0.5f, 0.75f, 1.f}}) {
     const XrVector3f v{-3, 4, 2};
@@ -3542,7 +3744,9 @@ struct DrawnLayerScene {
   std::uint64_t index = 1;
   static constexpr std::array<std::uint8_t, 4> red{255, 0, 0, 255}, green{0, 255, 0, 255}, blue{0, 0, 255, 255},
       white{255, 255, 255, 255}, clear{0, 0, 0, 0};
-  DrawnLayerScene() {
+  // The geometry and blending checks below read linear UNORM bytes.
+  // Select the front buffer mode explicitly so midtones stay linear.
+  explicit DrawnLayerScene(std::uint32_t mode_flags = vr::abi::front_buffer_srgb) : frames(mode_flags) {
     const float quarter = std::numbers::pi_v<float> / 4;
     script.view_fov = std::array{-quarter, quarter, quarter, -quarter};
     ventureMockXrSetScript(&script);
@@ -3611,6 +3815,17 @@ vr::abi::Cylinder head_locked_cylinder(vr::abi::TextureSwapChain *ring) {
   return cylinder;
 }
 } // namespace
+TEST_CASE("VrApi drawn cylinders encode midtones when sampling an ordinary front buffer") {
+  DrawnLayerScene scene{0};
+  auto cylinder = head_locked_cylinder(scene.ring());
+  HostExtension hidden("XR_KHR_composition_layer_color_scale_bias");
+  cylinder.header = {3, 4, {.5f, .5f, .5f, 1}, 1, 0, 0};
+  REQUIRE(scene.submit(cylinder.header) == 2);
+  // A linear half-intensity white pixel becomes 188 in the sRGB image.
+  for (int eye = 0; eye < 2; ++eye)
+    CHECK(near(scene.pixel(eye, .3f, .15f), {188, 188, 188, 255}));
+}
+
 TEST_CASE("VrApi cylinders the host cannot compose are drawn at their true arc") {
   DrawnLayerScene scene;
   auto *ring = scene.ring();

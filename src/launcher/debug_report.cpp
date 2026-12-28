@@ -916,7 +916,7 @@ Run read_run(const fs::path &log, const fs::path &console) {
   run.ended = modified(log);
   if (auto c = modified(console); c && (!run.ended || *c > *run.ended)) run.ended = c;
   std::optional<int> exit;
-  bool stopped = false, runtime_error = false, host_quit = false;
+  bool stopped = false, runtime_error = false, host_quit = false, java_fatal = false;
   // A guest's fatal signal (libc's line, or Unity's crash handler). The process can end
   // in its crash handler before Venture logs an exit code (Trombone Champ).
   std::optional<int> guest_signal;
@@ -940,6 +940,9 @@ Run read_run(const fs::path &log, const fs::path &console) {
     if (auto at = line.find(terminal); at != std::string::npos && !exit)
       exit = std::atoi(line.c_str() + at + terminal.size());
     if (line.find(" E [runtime] ") != std::string::npos) runtime_error = true;
+    // Unity can finish shutdown with status zero after AppMain reports a
+    // fatal worker exception (Noclip VR). Keep the original failure visible.
+    if (line.find(" E [AndroidRuntime] FATAL EXCEPTION: ") != std::string::npos) java_fatal = true;
     for (std::string_view fatal : {" E [libc] Fatal signal ", " E [CRASH] signal "})
       if (auto at = line.find(fatal); at != std::string::npos)
         if (const int n = std::atoi(line.c_str() + at + fatal.size()); n > 0 && n < 32) guest_signal = n;
@@ -963,7 +966,7 @@ Run read_run(const fs::path &log, const fs::path &console) {
     run.result = std::format("stopped from Venture (exit code {})", *exit);
   } else if (host_quit) {
     run.result = "quit from the VR runtime's menu, which ended it before its quit finished";
-  } else if (exit && *exit == 0) {
+  } else if (exit && *exit == 0 && !java_fatal) {
     run.result = "the game exited normally (exit code 0)";
   } else if (exit || runtime_error) {
     // A runtime that failed before opening its log still wrote its console.
@@ -1696,10 +1699,12 @@ fs::path write_debug_report(const DebugReport &request) {
   for (const char *name : {"settings.json", "host-displays.json", "passthrough.json"}) {
     if (!request.runtime && std::string_view(name) != "settings.json") continue;
     std::string text = read_file(request.data / name);
-    if (std::string_view(name) == "settings.json" && text.find("sharedFolders") != std::string::npos) {
+    if (std::string_view(name) == "settings.json" &&
+        (text.find("sharedFolders") != std::string::npos || text.find("cacheDirectory") != std::string::npos)) {
       auto settings = Json::parse(text, nullptr, false);
       if (!settings.is_object()) continue;
       settings.erase("sharedFolders");
+      settings.erase("cacheDirectory");
       text = settings.dump(2);
     }
     if (text.empty()) continue;

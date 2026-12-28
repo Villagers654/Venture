@@ -193,7 +193,7 @@ std::int32_t vrapi_GetSystemStatusInt(const Java *, std::int32_t property) {
   case 15:
     return 0; // USER_RECENTER_COUNT; application recenter is separate.
   case 130:
-    return 1; // color-managed sRGB compositor baseline
+    return state().srgb_front_buffer; // FRONT_BUFFER_SRGB
   case 131:
     return 0; // no capture in this process
   default:

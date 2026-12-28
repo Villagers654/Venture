@@ -6,6 +6,8 @@
 #include <climits>
 #include <cmath>
 #include <limits>
+#include <optional>
+#include <type_traits>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
 #endif
@@ -31,6 +33,13 @@ constexpr bool sse_math = true;
 // underflow 0x10, inexact 0x20. Denormal input has no FE_* bit.
 unsigned guest_mxcsr_exceptions(unsigned csr) {
   return (csr & 0x01) | ((csr >> 1) & 0x1e);
+}
+unsigned enter_mxcsr(unsigned mode) {
+  // MXCSR: flags [5:0], masks [12:7], rounding [14:13] = nearest, -inf, +inf, zero.
+  constexpr unsigned rounding[] = {0u << 13, 2u << 13, 1u << 13, 3u << 13};
+  const auto saved = _mm_getcsr();
+  _mm_setcsr((saved & ~0x603fu) | 0x1f80u | rounding[mode]);
+  return saved;
 }
 #else
 constexpr bool sse_math = false;
@@ -59,10 +68,7 @@ struct MathScope {
       std::fesetround(modes[mode]);
     } else {
 #if defined(__x86_64__) || defined(_M_X64)
-      // MXCSR: flags [5:0], masks [12:7], rounding [14:13] = nearest, -inf, +inf, zero.
-      constexpr unsigned rounding[] = {0u << 13, 2u << 13, 1u << 13, 3u << 13};
-      saved_csr = _mm_getcsr();
-      _mm_setcsr((saved_csr & ~0x603fu) | 0x1f80u | rounding[mode]);
+      saved_csr = enter_mxcsr(mode);
 #endif
     }
   }
@@ -201,8 +207,7 @@ void fma_quad(CallContext& c) {
   c.cpu().set_v(0, double_to_quad(r));
 }
 template <class T>
-T ldexp_impl(CallContext& c, T x, int e) {
-  MathScope<> scope(c);
+T scale_binary(T x, int e) {
   // Adapted from musl scalbn/scalbnf. Copyright (c) 2005-2020 Rich Felker,
   // et al.; MIT license, see LICENSES/MIT.txt.
   using Bits = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
@@ -229,7 +234,26 @@ T ldexp_impl(CallContext& c, T x, int e) {
       e = std::max(e - (min_exponent + precision), min_exponent);
     }
   }
-  x *= power(e);
+  return x * power(e);
+}
+template <class T>
+T ldexp_impl(CallContext& c, T x, int e) {
+#if defined(__x86_64__) || defined(_M_X64)
+  // Pure arithmetic cannot set host errno. ARM32 supplies both rounding
+  // and sticky flags in one FPSCR, and only newly raised flags need a write.
+  if (c.info().a32) {
+    const auto fpscr = c.cpu().fpsr();
+    const auto saved = enter_mxcsr((fpscr >> 22) & 3);
+    const T result = scale_binary(x, e);
+    const auto raised = guest_mxcsr_exceptions(_mm_getcsr());
+    _mm_setcsr(saved);
+    if (raised & ~fpscr) c.cpu().set_fpsr(fpscr | raised);
+    if (raised & (4 | 8)) set_error(err::kERANGE);
+    return result;
+  }
+#endif
+  MathScope<> scope(c);
+  x = scale_binary(x, e);
   // Inspect this call's flags, not its result: directed overflow may return
   // the largest finite value, and underflow may return a nonzero subnormal.
 #if defined(__x86_64__) || defined(_M_X64)
@@ -320,13 +344,53 @@ T lgamma_impl(CallContext& c, T x) {
 void lgamma_quad(CallContext& c) {
   c.cpu().set_v(0, double_to_quad(lgamma_impl(c, quad_to_double(c.cpu().v(0)))));
 }
+#if defined(__x86_64__) && defined(__GLIBC__)
+template <class T, bool Away>
+std::optional<std::int64_t> exceptional_rounding(CallContext& c, T x) {
+  // On x64 glibc both conversions use the SSE integer indefinite value
+  // for invalid inputs. They raise invalid without touching errno.
+  // Compare raw bits so the host DAZ mode cannot hide a tiny input.
+  using UInt = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+  constexpr UInt sign = UInt{1} << (sizeof(T) * 8 - 1);
+  constexpr UInt limit = std::bit_cast<UInt>(T(0x1p63));
+  const auto bits = std::bit_cast<UInt>(x);
+  const auto magnitude = bits & (sign - 1);
+  // When MXCSR is live the instruction itself sets the guest flags.
+  // Outside the range both rounding rules have the same result and flags.
+  if (guest_fp_environment && (!Away || magnitude >= limit)) {
+    if constexpr (sizeof(T) == 4) return _mm_cvtss_si64(_mm_set_ss(x));
+    else return _mm_cvtsd_si64(_mm_set_sd(x));
+  }
+  if (magnitude >= limit) {
+    if (bits != (sign | limit)) raise_invalid(c);
+    return std::numeric_limits<std::int64_t>::min();
+  }
+  if (magnitude >= std::bit_cast<UInt>(std::numeric_limits<T>::min()))
+    return std::nullopt;
+  if constexpr (Away) return 0;  // llround discards fractions without inexact.
+  // CVTSS2SI/CVTSD2SI sees zero with DAZ. Otherwise a subnormal
+  // is inexact, rounding to zero except in the directed modes.
+  if (!magnitude || (_mm_getcsr() & 0x40u)) return 0;
+  const auto status = c.cpu().fpsr();
+  const unsigned control = c.info().a32 ? status : c.cpu().fpcr();
+  const unsigned mode = (control >> 22) & 3;
+  c.cpu().set_fpsr(status | 0x10u);
+  return bits & sign ? -int(mode == 2) : int(mode == 1);
+}
+#endif
 template <class T>
 std::int64_t lrint_impl(CallContext& c, T x) {
+#if defined(__x86_64__) && defined(__GLIBC__)
+  if (auto value = exceptional_rounding<T, false>(c, x)) return *value;
+#endif
   MathScope scope(c);
   return static_cast<std::int64_t>(std::llrint(x));
 }
 template <class T>
 std::int64_t lround_impl(CallContext& c, T x) {
+#if defined(__x86_64__) && defined(__GLIBC__)
+  if (auto value = exceptional_rounding<T, true>(c, x)) return *value;
+#endif
   MathScope scope(c);
   return static_cast<std::int64_t>(std::llround(x));
 }
@@ -530,16 +594,14 @@ void register_libm(HleLibrary& lib) {
   M(finite);
   M(nan);
   MX(scalbln, Execution::InJitFp);
-  bind<&lrint_impl<double>>(lib, "llrint");
-  bind<&lrint_impl<float>>(lib, "llrintf");
-  bind<&lround_impl<double>>(lib, "llround");
-  bind<&lround_impl<float>>(lib, "llroundf");
-  bind<&ldexp_impl<double>>(lib, "scalbn");
-  bind<&ldexp_impl<float>>(lib, "scalbnf");
-  if (process_config().isa() == GuestIsa::a32) bind<&ldexp_impl<double>>(lib, "scalbnl");
+  bind<&lrint_impl<double>>(lib, "llrint", Execution::InJitFp);
+  bind<&lrint_impl<float>>(lib, "llrintf", Execution::InJitFp);
+  bind<&lround_impl<double>>(lib, "llround", Execution::InJitFp);
+  bind<&lround_impl<float>>(lib, "llroundf", Execution::InJitFp);
+  bind<&ldexp_impl<double>>(lib, "scalbn", Execution::InJitFp);
+  bind<&ldexp_impl<float>>(lib, "scalbnf", Execution::InJitFp);
+  if (process_config().isa() == GuestIsa::a32) bind<&ldexp_impl<double>>(lib, "scalbnl", Execution::InJitFp);
   else bind(lib, "scalbnl", ldexp_quad);
-  extern void register_guest_math(HleLibrary&);
-  register_guest_math(lib);
   bind(lib, "nexttoward", nexttoward_impl<double>);
   bind(lib, "nexttowardf", nexttoward_impl<float>);
   bind<&isnan_impl<float>>(lib, "__isnanf");
@@ -550,6 +612,8 @@ void register_libm(HleLibrary& lib) {
   bind<&isinf_impl<double>>(lib, "__isinf");
   bind<&finite_impl<float>>(lib, "__isfinitef");
   bind<&finite_impl<double>>(lib, "__isfinite");
+  extern void register_guest_math(HleLibrary&);
+  register_guest_math(lib);
 #undef Q
 #undef M
 #undef QX
@@ -582,5 +646,7 @@ void register_libm(HleLibrary& lib) {
     lib.add_data("__fe_dfl_env", h2g(&default_env));
     lib.add_data("signgam", h2g(&signgam_value));
   }
+  extern void register_guest_fenv(HleLibrary&, bool);
+  register_guest_fenv(lib, process_config().isa() == GuestIsa::a32);
 }
 }  // namespace venture::hle::libc

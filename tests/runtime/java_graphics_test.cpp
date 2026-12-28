@@ -2,6 +2,7 @@
 #include "core/process.h"
 #include "core/thread_runtime.h"
 #include "gfx/dispatch.h"
+#include "hle/gles/gles_state.h"
 #include "hle/vulkan/vulkan.h"
 #include "java/jvm.h"
 #include "java/natives/graphics_bridge.h"
@@ -10,6 +11,19 @@
 #include <cstdlib>
 #include <doctest/doctest.h>
 #include <jni.h>
+
+namespace {
+jboolean JNICALL framebuffer_cache(JNIEnv*, jclass, jboolean prime) {
+  auto* state = venture::gfx::current_gl_dispatch_state();
+  if (!state) return JNI_FALSE;
+  if (prime) {
+    state->draw_astc = false;
+    state->framebuffer_cache[1] = false;
+    return JNI_TRUE;
+  }
+  return !state->draw_astc.has_value() && state->framebuffer_cache.empty();
+}
+}  // namespace
 
 TEST_CASE("Java EGL14 probe uses real guest EGL and GLES capabilities") {
   using namespace venture;
@@ -30,6 +44,9 @@ TEST_CASE("Java EGL14 probe uses real guest EGL and GLES capabilities") {
   auto *env = java::host_env();
   auto fixture = env->FindClass("GraphicsTest");
   REQUIRE(fixture);
+  JNINativeMethod cache{const_cast<char*>("framebufferCache"), const_cast<char*>("(Z)Z"),
+                        reinterpret_cast<void*>(&framebuffer_cache)};
+  REQUIRE(env->RegisterNatives(fixture, &cache, 1) == JNI_OK);
   // The validation-only CTest never asks for a display/device. Its JNI array
   // and EGL error paths can run while the shared GPU is occupied.
   const auto *validation = std::getenv("VENTURE_TEST_EGL_INPUTS_ONLY");

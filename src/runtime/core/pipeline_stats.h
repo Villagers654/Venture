@@ -7,8 +7,8 @@
 #include <memory>
 
 namespace venture::profile {
-// async: a guest pipeline created by a background worker (gfx/pipeline_trace.cpp).
-enum class PipelineSource { guest, angle, decode, async };
+// Async requests satisfy a real guest pipeline. A prediction may never be used.
+enum class PipelineSource { guest, angle, decode, async, prediction };
 struct PipelineFeedback { std::uint64_t duration_ns; std::uint32_t flags; };
 // Exact wall time, independent of the optional sampling profiler. Feedback's
 // cache-hit bit describes the supplied VkPipelineCache, not the driver disk cache.

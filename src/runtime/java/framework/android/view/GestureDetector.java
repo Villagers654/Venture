@@ -5,7 +5,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 
-/** Android's tap, long-press, double-tap, scroll and fling detection over one pointer's focus. */
+/** Android's tap, long-press, double-tap, scroll and fling detection over a gesture's focus. */
 public class GestureDetector {
   public interface OnGestureListener {
     boolean onDown(MotionEvent e);
@@ -56,10 +56,7 @@ public class GestureDetector {
   private boolean isDoubleTapping, ignoreNextUpEvent;
   private MotionEvent currentDownEvent, previousUpEvent;
   private float lastFocusX, lastFocusY, downFocusX, downFocusY;
-  // The pointer's recent focus samples, for the fling velocity.
-  private final float[] sampleX = new float[20], sampleY = new float[20];
-  private final long[] sampleTime = new long[20];
-  private int samples, sampleHead;
+  private final VelocityTracker velocity = VelocityTracker.obtain();
 
   private final class GestureHandler extends Handler {
     GestureHandler(Looper looper) { super(looper); }
@@ -142,8 +139,7 @@ public class GestureDetector {
     final int div = pointerUp ? count - 1 : count;
     final float focusX = div > 0 ? sumX / div : ev.getX();
     final float focusY = div > 0 ? sumY / div : ev.getY();
-    if (action == MotionEvent.ACTION_DOWN) samples = 0;
-    addSample(focusX, focusY, ev.getEventTime());
+    velocity.addMovement(ev);
 
     boolean handled = false;
     switch (action) {
@@ -151,7 +147,26 @@ public class GestureDetector {
       case MotionEvent.ACTION_POINTER_UP:
         downFocusX = lastFocusX = focusX;
         downFocusY = lastFocusY = focusY;
-        samples = 0;
+        if (pointerUp) {
+          // Do not fling when two fingers separate in opposite directions.
+          velocity.computeCurrentVelocity(1000, maximumFlingVelocity);
+          int lifted = ev.getPointerId(skipIndex);
+          float vx = velocity.getXVelocity(lifted), vy = velocity.getYVelocity(lifted);
+          for (int i = 0; i < count; ++i) {
+            if (i == skipIndex) continue;
+            int id = ev.getPointerId(i);
+            if (vx * velocity.getXVelocity(id) + vy * velocity.getYVelocity(id) < 0) {
+              velocity.clear();
+              break;
+            }
+          }
+        } else {
+          handler.removeMessages(SHOW_PRESS);
+          handler.removeMessages(LONG_PRESS);
+          handler.removeMessages(TAP);
+          isDoubleTapping = alwaysInTapRegion = alwaysInBiggerTapRegion = false;
+          inLongPress = deferConfirmSingleTap = ignoreNextUpEvent = false;
+        }
         break;
 
       case MotionEvent.ACTION_DOWN:
@@ -223,9 +238,11 @@ public class GestureDetector {
           handled = listener.onSingleTapUp(ev);
           if (deferConfirmSingleTap && doubleTapListener != null) doubleTapListener.onSingleTapConfirmed(ev);
         } else if (!ignoreNextUpEvent) {
-          float[] velocity = velocity();
-          if (Math.abs(velocity[0]) > minimumFlingVelocity || Math.abs(velocity[1]) > minimumFlingVelocity)
-            handled = listener.onFling(currentDownEvent, ev, velocity[0], velocity[1]);
+          velocity.computeCurrentVelocity(1000, maximumFlingVelocity);
+          int id = ev.getPointerId(0);
+          float vx = velocity.getXVelocity(id), vy = velocity.getYVelocity(id);
+          if (Math.abs(vx) > minimumFlingVelocity || Math.abs(vy) > minimumFlingVelocity)
+            handled = listener.onFling(currentDownEvent, ev, vx, vy);
         }
         if (previousUpEvent != null) previousUpEvent.recycle();
         previousUpEvent = currentUpEvent;
@@ -240,7 +257,6 @@ public class GestureDetector {
         handler.removeMessages(SHOW_PRESS);
         handler.removeMessages(LONG_PRESS);
         handler.removeMessages(TAP);
-        samples = 0;
         isDoubleTapping = false;
         stillDown = false;
         alwaysInTapRegion = false;
@@ -270,31 +286,5 @@ public class GestureDetector {
     deferConfirmSingleTap = false;
     inLongPress = true;
     if (currentDownEvent != null) listener.onLongPress(currentDownEvent);
-  }
-
-  private void addSample(float x, float y, long time) {
-    sampleX[sampleHead] = x;
-    sampleY[sampleHead] = y;
-    sampleTime[sampleHead] = time;
-    sampleHead = (sampleHead + 1) % sampleTime.length;
-    if (samples < sampleTime.length) samples++;
-  }
-
-  /** Pixels per second over the last 100 ms of samples, clamped to the maximum fling velocity. */
-  private float[] velocity() {
-    if (samples < 2) return new float[] {0, 0};
-    int last = (sampleHead - 1 + sampleTime.length) % sampleTime.length;
-    int first = last;
-    for (int i = 1; i < samples; i++) {
-      int index = (last - i + sampleTime.length) % sampleTime.length;
-      if (sampleTime[last] - sampleTime[index] > 100) break;
-      first = index;
-    }
-    long dt = sampleTime[last] - sampleTime[first];
-    if (dt <= 0) return new float[] {0, 0};
-    float vx = (sampleX[last] - sampleX[first]) * 1000f / dt;
-    float vy = (sampleY[last] - sampleY[first]) * 1000f / dt;
-    float max = maximumFlingVelocity;
-    return new float[] {Math.max(-max, Math.min(max, vx)), Math.max(-max, Math.min(max, vy))};
   }
 }

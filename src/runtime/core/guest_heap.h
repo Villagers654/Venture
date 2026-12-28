@@ -40,6 +40,9 @@ using DetachedThreadHeap = std::unique_ptr<mi_heap_s, ThreadHeapDeleter>;
 // are retained.
 DetachedThreadHeap detach_thread();
 void release_thread();  // after guest destructors; live allocations are retained
+// True for an initialized A32 thread heap outside the heap checker. These
+// calls cannot lazily map the arena or enter the diagnostic registry.
+bool thread_ready();
 void prepare_thread();  // before an adopted GuestThread's thread_local owner
 bool contains(GuestAddr);
 // True when `p` lies in memory the selected allocator manages, so its free,

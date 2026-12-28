@@ -28,8 +28,8 @@ struct TranslatorVisitor final {
     TranslationOptions options;
     const MemoryReadCodeFuncType* read_code = nullptr;
 
-    /// The address and encoding of the LSE instruction of an outlined atomic helper at target.
-    std::optional<std::pair<u64, u32>> OutlinedAtomic(u64 target) const;
+    /// Match the rest of an outlined atomic helper starting with ADRP X16 at pc.
+    std::optional<std::pair<u64, u32>> OutlinedAtomic(u64 pc) const;
 
     bool UnpredictableInstruction();
     bool DecodeError();

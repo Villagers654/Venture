@@ -53,9 +53,19 @@ static inline size_t GetBitWidth(const IR::Type type) noexcept {
     }
 }
 
-static inline bool IsValuelessType(const IR::Type type) noexcept {
-    // Void: an A64ColdSet* record names its (possibly void) memory access.
-    return type == IR::Type::Table || type == IR::Type::Void;
+// Most allocator inputs are either immediates or direct results. Query the
+// opcode table once, preserving the normal type rules for an Identity.
+static const IR::Inst* RegisterOperand(const IR::Value& arg) noexcept {
+    const auto* const producer = arg.GetInstIfPresent();
+    if (!producer)
+        return nullptr;
+    const auto op = producer->GetOpcode();
+    const bool identity = op == IR::Opcode::Identity;
+    if (identity && arg.IsImmediate())
+        return nullptr;
+    const auto type = identity ? arg.GetType() : IR::GetTypeOf(op);
+    // An A64ColdSet* record can refer to a void memory access.
+    return type == IR::Type::Table || type == IR::Type::Void ? nullptr : producer;
 }
 
 const bool RegAlloc::check_untouched_slots = [] {
@@ -87,7 +97,7 @@ void HostLocInfo::ReleaseAll() noexcept {
     current_references = 0;
     is_set_last_use = false;
     if (total_uses == accumulated_uses) {
-        values.clear();
+        first_value = last_value = nullptr;
         accumulated_uses = 0;
         total_uses = 0;
         max_bit_width = 0;
@@ -100,9 +110,15 @@ void HostLocInfo::ReleaseAll() noexcept {
 void HostLocInfo::AddValue(HostLoc loc, IR::Inst* inst) noexcept {
     if (is_set_last_use) {
         is_set_last_use = false;
-        values.clear();
+        first_value = last_value = nullptr;
     }
-    values.push_back(inst);
+    inst->next_alias = nullptr;
+    if (last_value)
+        last_value->next_alias = inst;
+    else
+        first_value = inst;
+    last_value = inst;
+    inst->host_location = static_cast<u32>(loc);
 
     ASSERT(size_t(total_uses) + inst->UseCount() < (std::numeric_limits<decltype(total_uses)>::max)());
     total_uses += inst->UseCount();
@@ -112,7 +128,7 @@ void HostLocInfo::AddValue(HostLoc loc, IR::Inst* inst) noexcept {
 #ifndef NDEBUG
 void HostLocInfo::EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const noexcept {
     using namespace Xbyak::util;
-    for (auto const value : values) {
+    for (auto* value = first_value; value; value = value->next_alias) {
         code.mov(code.ABI_PARAM1, rsp);
         code.mov(code.ABI_PARAM2, host_loc_index);
         code.mov(code.ABI_PARAM3, value->GetName());
@@ -212,8 +228,8 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(const IR::Inst* inst) noexcept 
     for (size_t i = 0; i < inst->NumArgs() && i < 4; i++) {
         const auto arg = inst->GetArg(i);
         ret[i].value = arg;
-        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
-            auto const loc = ValueLocation(arg.GetInst());
+        if (const auto* def = RegisterOperand(arg)) {
+            auto const loc = ValueLocation(def);
             ASSERT(loc && "argument must already been defined");
             LocInfo(*loc).AddArgReference();
         }
@@ -224,8 +240,8 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(const IR::Inst* inst) noexcept 
 Argument RegAlloc::GetArgument(const IR::Value& value) noexcept {
     Argument ret{};
     ret.value = value;
-    if (!value.IsImmediate() && !IsValuelessType(value.GetType())) {
-        auto const loc = ValueLocation(value.GetInst());
+    if (const auto* def = RegisterOperand(value)) {
+        auto const loc = ValueLocation(def);
         ASSERT(loc && "argument must already been defined");
         LocInfo(*loc).AddArgReference();
     }
@@ -236,8 +252,8 @@ void RegAlloc::RegisterPseudoOperation(const IR::Inst* inst) noexcept {
     ASSERT(IsValueLive(inst) || !inst->HasUses());
     for (size_t i = 0; i < inst->NumArgs(); i++) {
         auto const arg = inst->GetArg(i);
-        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
-            if (auto const loc = ValueLocation(arg.GetInst())) {
+        if (const auto* def = RegisterOperand(arg)) {
+            if (auto const loc = ValueLocation(def)) {
                 // May not necessarily have a value (e.g. CMP variant of Sub32).
                 LocInfo(*loc).AddArgReference();
             }
@@ -468,21 +484,28 @@ HostLoc RegAlloc::SelectARegister(std::bitset<32> desired_locations) const noexc
     // spilling. Otherwise evict the register whose values are needed furthest
     // ahead (Belady's rule, the fewest reloads within a block); among equals,
     // one without a REX prefix.
+    // Keep the original increasing order. Skip unrequested registers
+    // (including all GPRs for an XMM request) and defer the next-use
+    // lookups until we know a spill or exchange is necessary.
+    u32 occupied = 0;
+    for (auto bits = static_cast<u32>(desired_locations.to_ulong()); bits; bits &= bits - 1) {
+        const auto index = std::countr_zero(bits);
+        const HostLoc i = HostLoc(index);
+        DEBUG_ASSERT(i != ABI_JIT_PTR);
+        if (i == HostLoc::RBP || (i >= HostLoc::R13 && i <= HostLoc::R15))
+            continue;
+        const auto& loc_info = LocInfo(i);
+        if (loc_info.IsEmpty())
+            return i;
+        if (!loc_info.IsLocked())
+            occupied |= u32(1) << index;
+    }
     auto selected = HostLoc::FirstSpill;
     u32 selected_next_use = 0;
     bool selected_rex = true;
-    for (size_t index = 0; index < desired_locations.size(); ++index) {
-        if (!desired_locations.test(index))
-            continue;
-        const HostLoc i = HostLoc(index);
+    for (; occupied; occupied &= occupied - 1) {
+        const HostLoc i = HostLoc(std::countr_zero(occupied));
         const auto& loc_info = LocInfo(i);
-        DEBUG_ASSERT(i != ABI_JIT_PTR);
-        // R13 and R14 are technically available but never allocated: skipping
-        // them is better than spilling all over the place. RBP must not be trashed.
-        if (loc_info.IsLocked() || i == HostLoc::RBP || (i >= HostLoc::R13 && i <= HostLoc::R15))
-            continue;
-        if (loc_info.IsEmpty())
-            return i;
         const u32 next_use = NextUse(loc_info);
         const bool rex = i >= HostLoc::R8 && i <= HostLoc::R15;
         if (selected == HostLoc::FirstSpill || next_use > selected_next_use ||
@@ -499,7 +522,7 @@ HostLoc RegAlloc::SelectARegister(std::bitset<32> desired_locations) const noexc
 u32 RegAlloc::NextUse(const HostLocInfo& info) const noexcept {
     u32 next = NextUseTable::no_use;
     if (next_uses)
-        for (const IR::Inst* value : info.values)
+        for (const IR::Inst* value = info.first_value; value; value = value->next_alias)
             next = std::min(next, next_uses->NextUse(value, current_position));
     return next;
 }
@@ -537,9 +560,10 @@ void NextUseTable::Build(IR::Block& block) {
         }
         for (size_t i = 0; i < inst.NumArgs(); ++i) {
             const IR::Value arg = inst.GetArg(i);
-            if (arg.IsImmediate())
+            const auto* const producer = arg.GetInstIfPresent();
+            if (!producer || (producer->GetOpcode() == IR::Opcode::Identity && arg.IsImmediate()))
                 continue;
-            if (const auto found = Position(arg.GetInst()))
+            if (const auto found = Position(producer))
                 uses[*found].push_back(position);
         }
         ++position;
@@ -641,12 +665,20 @@ u32 NextUseTable::NextUse(const IR::Inst* value, u32 position) const noexcept {
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const noexcept {
-    for (size_t i = 0; i < hostloc_info.size(); i++)
+    // A slot can be released or reused without visiting all its old IR
+    // values. Verify membership on every hit and compare against the
+    // original search when allocator checks are enabled.
+    const size_t hint = value->host_location;
+    const bool hit = hint < hostloc_info.size() && hostloc_info[hint].ContainsValue(value);
+    if (hit && !check_untouched_slots)
+        return HostLoc(hint);
+    for (size_t i = 0; i < hostloc_info.size(); ++i) {
         if (hostloc_info[i].ContainsValue(value)) {
-            //for (size_t j = 0; j < hostloc_info.size(); ++j)
-            //    ASSERT((i == j || !hostloc_info[j].ContainsValue(value)) && "duplicate defs");
+            if (check_untouched_slots)
+                ASSERT(hit && i == hint);
             return HostLoc(i);
         }
+    }
     return std::nullopt;
 }
 
@@ -681,6 +713,7 @@ void RegAlloc::Move(BlockOfCode& code, HostLoc to, HostLoc from) noexcept {
     ASSERT(!LocInfo(from).IsEmpty() && "Mov eliminated");
     EmitMove(code, bit_width, to, from);
     LocInfo(to) = std::exchange(LocInfo(from), {});
+    LocInfo(to).UpdateHints(to);
 }
 
 void RegAlloc::CopyToScratch(BlockOfCode& code, size_t bit_width, HostLoc to, HostLoc from) noexcept {
@@ -700,6 +733,8 @@ void RegAlloc::Exchange(BlockOfCode& code, HostLoc a, HostLoc b) noexcept {
     } else {
         EmitExchange(code, a, b);
         std::swap(LocInfo(a), LocInfo(b));
+        LocInfo(a).UpdateHints(a);
+        LocInfo(b).UpdateHints(b);
     }
 }
 
@@ -707,9 +742,8 @@ void RegAlloc::MoveOutOfTheWay(BlockOfCode& code, HostLoc reg) noexcept {
     ASSERT(!LocInfo(reg).IsLocked());
     if (!LocInfo(reg).IsEmpty()) {
         const auto& order = HostLocIsGPR(reg) ? gpr_order : xmm_order;
-        for (size_t index = 0; index < order.size(); ++index) {
-            if (!order[index]) continue;
-            const auto free = HostLoc(index);
+        for (auto bits = static_cast<u32>(order.to_ulong()); bits; bits &= bits - 1) {
+            const auto free = HostLoc(std::countr_zero(bits));
             if (LocInfo(free).IsEmpty() && !LocInfo(free).IsLocked()) {
                 Move(code, free, reg);
                 return;
@@ -723,17 +757,19 @@ void RegAlloc::SpillRegister(BlockOfCode& code, HostLoc loc) noexcept {
     ASSERT(HostLocIsRegister(loc) && "Only registers can be spilled");
     ASSERT(!LocInfo(loc).IsEmpty() && "There is no need to spill unoccupied registers");
     ASSERT(!LocInfo(loc).IsLocked() && "Registers that have been allocated must not be spilt");
+    spilled = true;
     auto const new_loc = FindFreeSpill(HostLocIsXMM(loc));
     auto& remat = spill_remat[size_t(new_loc) - size_t(HostLoc::FirstSpill)];
     remat = 0;
     // Venture: every value of a location holds the same register bits, so one
     // rematerializable value makes the store unnecessary; reloads read its memory.
     if (next_uses && HostLocIsGPR(loc)) {
-        for (const IR::Inst* value : LocInfo(loc).values) {
+        for (const IR::Inst* value = LocInfo(loc).first_value; value; value = value->next_alias) {
             const auto source = next_uses->Rematerializable(value);
             if (source && std::find(remat_ended.begin(), remat_ended.end(), source->offset) == remat_ended.end()) {
                 remat = (source->offset + 1) | (source->word ? u32(1) << 31 : 0);
                 LocInfo(new_loc) = std::exchange(LocInfo(loc), {});
+                LocInfo(new_loc).UpdateHints(new_loc);
                 return;
             }
         }

@@ -4,24 +4,28 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <string>
+#include <vector>
 
+#include "common/environment.h"
+#include "core/hle_runtime.h"
 #include "hle/libc/ctype_unicode.h"
 #include "hle/libc/libc_a.h"
 namespace venture::hle::libc {
 namespace {
-bool in(int c, int lo, int hi) { return c >= lo && c <= hi; }
-int alpha(int c) { return in(c, 'a', 'z') || in(c, 'A', 'Z'); }
-int digit(int c) { return in(c, '0', '9'); }
-int alnum(int c) { return alpha(c) || digit(c); }
-int blank(int c) { return c == ' ' || c == '\t'; }
-int cntrl(int c) { return in(c, 0, 31) || c == 127; }
-int graph(int c) { return in(c, 33, 126); }
-int lower(int c) { return in(c, 'a', 'z'); }
-int print(int c) { return in(c, 32, 126); }
-int punct(int c) { return graph(c) && !alnum(c); }
-int space(int c) { return c == ' ' || in(c, 9, 13); }
-int upper(int c) { return in(c, 'A', 'Z'); }
-int xdigit(int c) { return digit(c) || in(c, 'a', 'f') || in(c, 'A', 'F'); }
+constexpr bool in(int c, int lo, int hi) { return c >= lo && c <= hi; }
+constexpr int alpha(int c) { return in(c, 'a', 'z') || in(c, 'A', 'Z'); }
+constexpr int digit(int c) { return in(c, '0', '9'); }
+constexpr int alnum(int c) { return alpha(c) || digit(c); }
+constexpr int blank(int c) { return c == ' ' || c == '\t'; }
+constexpr int cntrl(int c) { return in(c, 0, 31) || c == 127; }
+constexpr int graph(int c) { return in(c, 33, 126); }
+constexpr int lower(int c) { return in(c, 'a', 'z'); }
+constexpr int print(int c) { return in(c, 32, 126); }
+constexpr int punct(int c) { return graph(c) && !alnum(c); }
+constexpr int space(int c) { return c == ' ' || in(c, 9, 13); }
+constexpr int upper(int c) { return in(c, 'A', 'Z'); }
+constexpr int xdigit(int c) { return digit(c) || in(c, 'a', 'f') || in(c, 'A', 'F'); }
 int tolower_impl(int c) { return upper(c) ? c + 32 : c; }
 int toupper_impl(int c) { return lower(c) ? c - 32 : c; }
 int tolower_unchecked(int c) { return c | 0x20; }
@@ -32,6 +36,114 @@ constexpr std::array<const char*, 12> classes = {"alnum", "alpha", "blank", "cnt
                                                  "lower", "print", "punct", "space", "upper", "xdigit"};
 constexpr std::array<int (*)(int), 12> narrow = {alnum, alpha, blank, cntrl, digit, graph,
                                                  lower, print, punct, space, upper, xdigit};
+
+// One 128-bit row per ASCII predicate in wctype descriptor order.
+constexpr auto ascii_masks = [] {
+  std::array<std::array<std::uint32_t, 4>, narrow.size()> masks{};
+  for (unsigned i = 0; i < narrow.size(); ++i)
+    for (unsigned c = 0; c < 128; ++c)
+      if (narrow[i](c)) masks[i][c / 32] |= 1u << (c % 32);
+  return masks;
+}();
+
+using Words = std::vector<std::uint32_t>;
+enum class NonAscii { compute, zero, unicode };
+
+// The body includes its return and any constant data. An unsigned test
+// keeps negative ints and WEOF out of the ASCII table. Branch to the
+// registered Unicode thunk with both arguments and the caller's LR intact.
+GuestAddr ctype_stub(const HleLibrary& lib, const std::string& name, const Words& body, NonAscii high, bool arm) {
+  Words code;
+  code.reserve(body.size() + 8);
+  if (arm) {
+    if (high == NonAscii::zero)
+      code = {0xe3500080, 0x23a00000, 0x212fff1e}; // cmp r0,#128 / movhs r0,#0 / bxhs lr
+    if (high == NonAscii::unicode)
+      code = {0xe3500080, 0x259ff000u | std::uint32_t((body.size() - 1) * 4)}; // cmp r0,#128 / ldrhs pc,host
+  } else {
+    code = {0xd5033f5f}; // clrex as for an A64 HLE call
+    if (high != NonAscii::compute) {
+      // cmp w0,#128 / b.hs tail
+      code.insert(code.end(), {0x7102001f, 0x54000002u | (std::uint32_t(body.size() + 1) << 5)});
+    }
+  }
+  code.insert(code.end(), body.begin(), body.end());
+  if (high == NonAscii::unicode) {
+    const auto host = lib.hle_symbol(name);
+    if (arm) {
+      code.push_back(std::uint32_t(host));
+      return arm_branch_stub(code, name, 1);
+    }
+    if (code.size() & 1) code.push_back(0xd503201f); // nop to align the literal
+    code.insert(code.end(), {0x58000050, 0xd61f0200, // ldr x16,.+8 / br x16
+                             std::uint32_t(host), std::uint32_t(host >> 32)});
+  } else if (!arm && high == NonAscii::zero) {
+    code.insert(code.end(), {0x2a1f03e0, 0xd65f03c0}); // mov w0,wzr / ret
+  }
+  return code_stub(code, name);
+}
+
+void register_guest_ctype(HleLibrary& lib, bool arm) {
+  const auto add = [&](const std::string& name, const Words& body, NonAscii high, bool locale = true) {
+    lib.add_function(name, ctype_stub(lib, name, body, high, arm));
+    // The *_l aliases ignore locale on A64. Leave A32's diagnostic
+    // bindings for aliases with an extra locale_t argument unchanged.
+    if (locale && !arm) lib.add_function(name + "_l", ctype_stub(lib, name + "_l", body, high, arm));
+  };
+
+  // Extract bit c from the 16-byte row. ARM shifts use the low byte of Rs,
+  // whereas A64 variable shifts already mask the shift count to five bits.
+  const Words extract = arm ?
+      Words{0xe7dcc1a0, 0xe2000007, // ldrb ip,[ip,r0,lsr #3] / and r0,r0,#7
+            0xe1a0003c, 0xe2000001, 0xe12fff1e} : // lsr r0,ip,r0 / and r0,r0,#1 / bx lr
+      Words{0x53057c09, 0xb8695949, // lsr w9,w0,#5 / ldr w9,[x10,w9,uxtw #2]
+            0x1ac02520, 0x12000000, 0xd65f03c0}; // lsr w0,w9,w0 / and w0,w0,#1 / ret
+  for (unsigned i = 0; i < classes.size(); ++i) {
+    Words body{arm ? 0xe28fc010u : 0x100000cau}; // adr ip,row or adr x10,row
+    body.insert(body.end(), extract.begin(), extract.end());
+    body.insert(body.end(), ascii_masks[i].begin(), ascii_masks[i].end());
+    add(std::string("is") + classes[i], body, NonAscii::zero);
+    add(std::string("isw") + classes[i], body, NonAscii::unicode);
+  }
+
+  // iswctype takes a one-based wctype_t, 32 bits on ARM and 64 on A64.
+  static_assert(ascii_masks.size() == 12);
+  Words dynamic = arm ?
+      Words{0xe2412001, 0xe352000c, // sub r2,r1,#1 / cmp r2,#12
+            0x23a00000, 0x212fff1e, // movhs r0,#0 / bxhs lr
+            0xe28fc014, 0xe08cc202} : // adr ip,rows / add ip,ip,r2,lsl #4
+      Words{0xd1000429, 0xf100313f, 0x54000102, // sub x9,x1,#1 / cmp x9,#12 / b.hs zero
+            0x1000012a, 0x8b09114a}; // adr x10,rows / add x10,x10,x9,lsl #4
+  dynamic.insert(dynamic.end(), extract.begin(), extract.end());
+  if (!arm) dynamic.insert(dynamic.end(), {0x2a1f03e0, 0xd65f03c0}); // zero: mov w0,wzr / ret
+  for (const auto& mask : ascii_masks) dynamic.insert(dynamic.end(), mask.begin(), mask.end());
+  add("iswctype", dynamic, NonAscii::unicode);
+
+  // Flip bit five only in the source alphabet. Preserve sign extension
+  // of negative int results on A64, including EOF and unchecked mappings.
+  for (bool to_lower : {true, false}) {
+    const Words body = arm ?
+        Words{to_lower ? 0xe240c041u : 0xe240c061u, // sub ip,r0,#'A' or #'a'
+              0xe35c001a, 0x32200020, 0xe12fff1e} : // cmp ip,#26 / eorlo r0,r0,#32 / bx lr
+        Words{to_lower ? 0x51010409u : 0x51018409u, // sub w9,w0,#'A' or #'a'
+              0x7100693f, 0x521b0009, // cmp w9,#26 / eor w9,w0,#32
+              0x1a803120, 0x93407c00, 0xd65f03c0}; // csel w0,w9,w0,lo / sxtw x0,w0 / ret
+    add(to_lower ? "tolower" : "toupper", body, NonAscii::compute);
+    add(to_lower ? "towlower" : "towupper", body, NonAscii::unicode);
+  }
+  if (arm) {
+    add("isascii", {0xe3500080, 0xe3a00000, 0x33a00001, 0xe12fff1e}, NonAscii::compute, false); // cmp / mov / movlo
+    add("toascii", {0xe200007f, 0xe12fff1e}, NonAscii::compute, false); // and r0,r0,#127
+    add("_tolower", {0xe3800020, 0xe12fff1e}, NonAscii::compute, false); // orr r0,r0,#32
+    add("_toupper", {0xe3c00020, 0xe12fff1e}, NonAscii::compute, false); // bic r0,r0,#32
+  } else {
+    add("isascii", {0x7102001f, 0x1a9f27e0, 0xd65f03c0}, NonAscii::compute, false); // cmp w0,#128 / cset w0,lo
+    add("toascii", {0x12001800, 0xd65f03c0}, NonAscii::compute, false); // and w0,w0,#127
+    add("_tolower", {0x321b0000, 0x93407c00, 0xd65f03c0}, NonAscii::compute, false); // orr w0,w0,#32 / sxtw
+    add("_toupper", {0x121a7800, 0x93407c00, 0xd65f03c0}, NonAscii::compute, false); // and w0,w0,#~32 / sxtw
+  }
+}
+
 std::uint64_t wctype_impl(const char* name) {
   for (unsigned i = 0; i < classes.size(); ++i)
     if (!std::strcmp(name, classes[i])) return i + 1;
@@ -43,8 +155,6 @@ int iswctype_impl(std::uint32_t cp, std::uint64_t kind) {
   auto cat = utf8proc_category(static_cast<utf8proc_int32_t>(cp));
   // bionic/wctype.cpp selects ICU binary properties, including Other_*
   // characters that have no case mapping (utf8proc_isupper/islower differ).
-  bool a = (cat >= UTF8PROC_CATEGORY_LU && cat <= UTF8PROC_CATEGORY_LO) || cat == UTF8PROC_CATEGORY_NL ||
-           unicode::contains(unicode::other_alphabetic, cp);
   bool d = cat == UTF8PROC_CATEGORY_ND;
   bool s =
       cp == 0x85 || cat == UTF8PROC_CATEGORY_ZS || cat == UTF8PROC_CATEGORY_ZL || cat == UTF8PROC_CATEGORY_ZP;
@@ -52,9 +162,11 @@ int iswctype_impl(std::uint32_t cp, std::uint64_t kind) {
       cat != UTF8PROC_CATEGORY_CN && cat != UTF8PROC_CATEGORY_CC && cat != UTF8PROC_CATEGORY_CS && !s;
   switch (kind) {
     case 1:
-      return a || d;
+      if (d) return 1;
+      [[fallthrough]];
     case 2:
-      return a;
+      return (cat >= UTF8PROC_CATEGORY_LU && cat <= UTF8PROC_CATEGORY_LO) || cat == UTF8PROC_CATEGORY_NL ||
+             unicode::contains(unicode::other_alphabetic, cp);
     case 3:
       return cat == UTF8PROC_CATEGORY_ZS;
     case 4:
@@ -79,6 +191,9 @@ int iswctype_impl(std::uint32_t cp, std::uint64_t kind) {
       return 0;
   }
 }
+// ARM passes wctype_t in a single register. All negative kinds are invalid,
+// so no sign extension to the A64 width is needed.
+int iswctype32(std::uint32_t cp, std::uint32_t kind) { return iswctype_impl(cp, kind); }
 template <unsigned Kind>
 int wide(std::uint32_t cp) {
   return iswctype_impl(cp, Kind);
@@ -236,11 +351,17 @@ void register_ctype_locale(HleLibrary& lib) {
     lib.add_data("_tolower_tab_", h2g(&lower_ptr));
     lib.add_data("_toupper_tab_", h2g(&upper_ptr));
   }
-#define CLASS(n, i)              \
-  bind<&n>(lib, "is" #n);        \
-  bind<&n>(lib, "is" #n "_l");   \
-  bind<&wide<i>>(lib, "isw" #n); \
-  bind<&wide<i>>(lib, "isw" #n "_l")
+  // Preserve per-call diagnostics. The wide fallbacks use only integer
+  // arithmetic and immutable Unicode tables. No guest pointers or callbacks.
+  const bool arm = process_config().isa() == GuestIsa::a32;
+  const bool trace = census_enabled || (arm && environment::getenv("VENTURE_TRACE_A32_HLE"));
+  const auto wide_call = trace ? Execution::RunLoop : Execution::InJit;
+  const auto wide_locale = arm ? Execution::RunLoop : wide_call;
+#define CLASS(n, i)                               \
+  bind<&n>(lib, "is" #n);                         \
+  bind<&n>(lib, "is" #n "_l");                    \
+  bind<&wide<i>>(lib, "isw" #n, wide_call);       \
+  bind<&wide<i>>(lib, "isw" #n "_l", wide_locale)
   CLASS(alnum, 1);
   CLASS(alpha, 2);
   CLASS(blank, 3);
@@ -265,16 +386,16 @@ void register_ctype_locale(HleLibrary& lib) {
   B("_toupper", toupper_unchecked);
   B("wctype", wctype_impl);
   B("wctype_l", wctype_impl);
-  B("iswctype", iswctype_impl);
-  B("iswctype_l", iswctype_impl);
+  bind_cursors<&iswctype_impl, &iswctype32>(lib, "iswctype", wide_call);
+  bind<&iswctype_impl>(lib, "iswctype_l", wide_locale);
   B("wctrans", wctrans_impl);
   B("wctrans_l", wctrans_impl);
   B("towctrans", towctrans_impl);
   B("towctrans_l", towctrans_impl);
-  B("towlower", towlower_impl);
-  B("towlower_l", towlower_impl);
-  B("towupper", towupper_impl);
-  B("towupper_l", towupper_impl);
+  bind<&towlower_impl>(lib, "towlower", wide_call);
+  bind<&towlower_impl>(lib, "towlower_l", wide_locale);
+  bind<&towupper_impl>(lib, "towupper", wide_call);
+  bind<&towupper_impl>(lib, "towupper_l", wide_locale);
   B("newlocale", newlocale_impl);
   B("uselocale", uselocale_impl);
   B("freelocale", deallocate);
@@ -294,5 +415,6 @@ void register_ctype_locale(HleLibrary& lib) {
 #undef B
   extern void register_multibyte(HleLibrary&);
   register_multibyte(lib);
+  if (!trace) register_guest_ctype(lib, arm);
 }
 }  // namespace venture::hle::libc

@@ -1,6 +1,6 @@
-"""Rewrites venture-framework.jar in place: every entry deflated at level 9,
-Android's framework resources reduced to the display's density, and Android's
-default wallpapers dropped.
+"""Rewrites venture-framework.jar in place, keeping the Paint startup path
+uncompressed and using level 9 for deflated entries. Reduces Android's framework
+resources to the display's density and drops Android's default wallpapers.
 
 Density: the framework draws at 320 dpi (xhdpi, Configuration.densityDpi).
 aapt2 optimize --target-densities keeps, for every drawable, the variant
@@ -24,6 +24,23 @@ from pathlib import Path
 RESOURCES = "venture/android-32/"
 DROPPED = ("/default_wallpaper.png",)
 DENSITY = "xhdpi"
+PAINT_CLASSES = (
+    "android/graphics/Paint",
+    "android/graphics/TextWidths",
+    "android/graphics/Typeface",
+    # The verifier loads these two while checking Paint.setBlendMode.
+    "android/graphics/Xfermode",
+    "android/graphics/PorterDuffXfermode",
+)
+
+
+def stored_on_startup(name: str) -> bool:
+    # JDK 21 allocates an inflater buffer sized to each uncompressed class.
+    # Keep the manifest and the first Paint and font classes directly readable,
+    # including nested enums and cache helpers, without changing font selection.
+    if name == "META-INF/MANIFEST.MF":
+        return True
+    return name.endswith(".class") and name.removesuffix(".class").partition("$")[0] in PAINT_CLASSES
 
 
 def optimized_resources(source: zipfile.ZipFile, aapt2: Path) -> dict[str, bytes]:
@@ -67,7 +84,8 @@ def main():
                 data = source.read(info)
             entry = zipfile.ZipInfo(name, info.date_time)
             entry.external_attr = info.external_attr
-            entry.compress_type = zipfile.ZIP_DEFLATED if info.compress_type != zipfile.ZIP_STORED else zipfile.ZIP_STORED
+            if info.compress_type != zipfile.ZIP_STORED and not stored_on_startup(name):
+                entry.compress_type = zipfile.ZIP_DEFLATED
             out.writestr(entry, data, compresslevel=9)
         if resources is not None and not resources.keys() <= set(source.namelist()):
             raise SystemExit("aapt2 optimize renamed framework resources")

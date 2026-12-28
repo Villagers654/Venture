@@ -16,6 +16,7 @@
 #include "common/android/headset_games.h"
 #include "common/android/pico_scene.h"
 #include "common/download/manager.h"
+#include "common/game_cache.h"
 #include "common/json.h"
 #include "common/log.h"
 #include "common/paths.h"
@@ -458,8 +459,8 @@ void play(const library::Install& install, const std::string& account, const fs:
     throw std::runtime_error(std::string(reason));
 
   const auto apk = install.directory / paths::from_utf8(apk_file->name);
-  const auto config = jni::app().cache / "play" / paths::from_utf8(plan.package) / "venture-settings.json";
-  fs::create_directories(config.parent_path());
+  const auto cache = game_cache::headset_directory(install);
+  const auto config = cache / "venture-settings.json";
   auto effective = settings;
 #ifdef VENTURE_TEST_FIXED_POSE
   if (!g_runtime_file.empty()) {
@@ -539,7 +540,7 @@ void play(const library::Install& install, const std::string& account, const fs:
       throw std::runtime_error(
           "This game ships only 32-bit ARM code, and this headset's CPU has no 32-bit mode to run it. Venture for "
           "headsets cannot translate it yet.");
-    const auto work = jni::app().cache / "headset" / paths::from_utf8(plan.package);
+    const auto work = cache / "staging";
     std::error_code ec;
     fs::remove_all(work, ec);
     fs::create_directories(work);

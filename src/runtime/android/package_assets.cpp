@@ -388,6 +388,7 @@ struct ProbeInflater final : AssetInflater {
   ~ProbeInflater() override {
     if (stream.state) inflateEnd(&stream);
   }
+  std::unique_ptr<AssetInflater> snapshot() override { return detail::copy_inflater(*this, inflateCopy); }
   Step decode(std::span<std::uint8_t> output) override {
     stream.next_in = const_cast<Bytef*>(input.data());
     stream.avail_in = static_cast<std::uint32_t>(input.size());
@@ -409,6 +410,25 @@ std::unique_ptr<AssetInflater> begin_inflate(bool bulk) {
   if (!decoder || inflateInit2(&decoder->stream, -MAX_WBITS) != Z_OK) return {};
   return decoder;
 }
+// A large deflated entry cannot use the full replay buffer. After the
+// first rewind, retain at most 31 independent decoder states at evenly
+// spaced offsets. Charge 56 KiB per slot for a 32 KiB history window,
+// decoder state and index storage, using the same process-wide budget.
+struct SeekIndex {
+  static constexpr std::size_t slots = 32;
+  // A larger discard buffer reduces history copies during a long seek.
+  std::array<unsigned char, 256 * 1024> buffer;
+  static constexpr std::uint64_t charge = slots * (56 * 1024) + sizeof(buffer);
+  struct Point {
+    std::unique_ptr<AssetInflater> decoder;
+    std::uint64_t packed = 0;
+  };
+  std::array<Point, slots> points{};
+  // Strictly larger than length/slots, so even an EOF seek fits.
+  static constexpr std::uint64_t spacing(std::uint64_t length) { return (length / slots / 65536 + 1) * 65536; }
+  explicit SeekIndex(std::uint64_t length) : stride(spacing(length)) {}
+  const std::uint64_t stride;
+};
 class ZipStream : public AssetStream {
  public:
   explicit ZipStream(const Record& record)
@@ -423,6 +443,10 @@ class ZipStream : public AssetStream {
   }
   ~ZipStream() override {
     if (replay_) replay_reserved.fetch_sub(length(), std::memory_order_relaxed);
+    if (checkpoints_) {
+      checkpoints_.reset();
+      replay_reserved.fetch_sub(SeekIndex::charge, std::memory_order_relaxed);
+    }
   }
   bool valid() const { return offset_ != 0; }
   std::uint64_t length() const final { return size_; }
@@ -535,6 +559,21 @@ class ZipStream : public AssetStream {
     decoder_.reset();
     inflated_ = packed_position_ = buffered_ = 0;
   }
+  // Use the nearest earlier snapshot, including on a forward seek after a
+  // rewind. Keep the current decoder on an allocation failure.
+  void restore_checkpoint(std::uint64_t target) {
+    const auto step = checkpoints_->stride;
+    for (auto i = target / step; i > inflated_ / step; --i) {
+      const auto& point = checkpoints_->points[i];
+      if (!point.decoder) continue;
+      if (auto saved = point.decoder->snapshot()) {
+        decoder_ = std::move(saved);
+        inflated_ = i * step;
+        packed_position_ = point.packed;
+      }
+      return;
+    }
+  }
   bool advance(std::uint64_t target) {
     if (target <= inflated_) return true;
     buffered_ = 0;
@@ -547,10 +586,32 @@ class ZipStream : public AssetStream {
       }
       return inflate_bytes(replay_.get() + inflated_, target - inflated_) > 0;
     }
-    std::array<unsigned char, 65536> discard;
+    // A header probe or a single rewind for getBuffer needs no index.
+    // Wait until a seek actually crosses a checkpoint after a rewind.
+    if (repeated_ && length() > replay_limit && !checkpoints_) {
+      const auto step = SeekIndex::spacing(length());
+      if (target / step > inflated_ / step) {
+        const auto used = replay_reserved.fetch_add(SeekIndex::charge, std::memory_order_relaxed);
+        if (used <= replay_budget - SeekIndex::charge)
+          checkpoints_.reset(new (std::nothrow) SeekIndex(length()));
+        if (!checkpoints_) replay_reserved.fetch_sub(SeekIndex::charge, std::memory_order_relaxed);
+      }
+    }
+    if (checkpoints_) restore_checkpoint(target);
+    std::array<unsigned char, 65536> scratch;
+    std::span<unsigned char> discard = checkpoints_ ? std::span<unsigned char>(checkpoints_->buffer)
+                                                    : std::span<unsigned char>(scratch);
     while (inflated_ < target) {
       auto size = std::min<std::uint64_t>(target - inflated_, discard.size());
+      if (checkpoints_) size = std::min(size, checkpoints_->stride - inflated_ % checkpoints_->stride);
       if (inflate_bytes(discard.data(), size) <= 0) return false;
+      if (checkpoints_ && decoder_ && inflated_ % checkpoints_->stride == 0) {
+        auto& point = checkpoints_->points[inflated_ / checkpoints_->stride];
+        if (!point.decoder) {
+          point.packed = packed_position_ - decoder_->input.size();
+          point.decoder = decoder_->snapshot();
+        }
+      }
     }
     return true;
   }
@@ -630,6 +691,7 @@ class ZipStream : public AssetStream {
   std::uint64_t position_ = 0, inflated_ = 0, packed_position_ = 0;
   std::uint64_t repeated_ = 0;
   std::unique_ptr<unsigned char[]> replay_;
+  std::unique_ptr<SeekIndex> checkpoints_;
   std::unique_ptr<unsigned char[]> window_;
   std::uint64_t buffered_ = 0;
   std::unique_ptr<AssetInflater> decoder_;

@@ -76,7 +76,14 @@ XrResult pump_events() {
   auto poll = [&] {
     venture::xr::FocusDips::Hidden hidden;
     const auto result = s.focus_dips.poll(s.handle, monotonic_ns(), event,
-        [](XrEventDataBuffer &e) { return ::xrPollEvent(host_xr().instance, &e); }, &hidden);
+        [](XrEventDataBuffer &e) {
+          const auto status = ::xrPollEvent(host_xr().instance, &e);
+          // Host focus can change even when a brief dip is hidden from the app.
+          if (status == XR_SUCCESS && (e.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED ||
+              e.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED || e.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING))
+            state().input.snapshot = 0;
+          return status;
+        }, &hidden);
     if (hidden.ns)
       log::info("xr", "Host focus came back after {:.0f} ms; the game kept focus ({} state changes hidden)",
                 hidden.ns / 1e6, hidden.changes);
@@ -468,6 +475,7 @@ Mobile *vrapi_EnterVrMode(const Mode *mode) {
   if (XR_FAILED(host::create_session(*mode)))
     return nullptr;
   log::info("vrapi", "Entering VR with {} mode flags={:#x}", vulkan ? "Vulkan" : "GLES", mode->flags);
+  v.srgb_front_buffer = (mode->flags & front_buffer_srgb) != 0;
   v.mobile = reinterpret_cast<Mobile *>(++v.generation);
   v.token = v.next_token = false;
   v.frame_bound = false;
@@ -528,6 +536,7 @@ void vrapi_LeaveVrMode(Mobile *mobile) {
     return;
   }
   v.mobile = nullptr;
+  v.srgb_front_buffer = false;
   v.token = v.next_token = false;
   wake_frame_waiters();
 }

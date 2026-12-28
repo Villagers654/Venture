@@ -1,5 +1,34 @@
 package android.view;
+
+import android.os.Parcel;
+
 public class KeyEvent extends InputEvent {
+  public static final Creator<KeyEvent> CREATOR = new Creator<>() {
+    @Override public KeyEvent createFromParcel(Parcel in) {
+      return (KeyEvent) InputEvent.CREATOR.createFromParcel(in);
+    }
+    @Override public KeyEvent[] newArray(int size) { return new KeyEvent[size]; }
+  };
+
+  @Override public void writeToParcel(Parcel out, int parcelFlags) {
+    out.writeInt(KEY);
+    out.writeLong(downTime);
+    out.writeLong(eventTime);
+    out.writeInt(action);
+    out.writeInt(code);
+    out.writeInt(repeat);
+    out.writeInt(meta);
+    out.writeInt(device);
+    out.writeInt(scan);
+    out.writeInt(flags);
+    out.writeInt(source);
+  }
+
+  static KeyEvent readBody(Parcel in) {
+    return new KeyEvent(in.readLong(), in.readLong(), in.readInt(), in.readInt(), in.readInt(),
+        in.readInt(), in.readInt(), in.readInt(), in.readInt(), in.readInt());
+  }
+
   public int getSource() {
     return source;
   }
@@ -10,15 +39,19 @@ public class KeyEvent extends InputEvent {
     return eventTime;
   }
   public static final int ACTION_DOWN = 0, ACTION_UP = 1, KEYCODE_BACK = 4;
+  public static final int KEYCODE_DPAD_UP = 19, KEYCODE_DPAD_DOWN = 20, KEYCODE_DPAD_LEFT = 21,
+      KEYCODE_DPAD_RIGHT = 22, KEYCODE_DPAD_CENTER = 23;
   public static final int FLAG_SOFT_KEYBOARD = 2, FLAG_KEEP_TOUCH_MODE = 4, FLAG_EDITOR_ACTION = 16;
   public static final int KEYCODE_UNKNOWN = 0, KEYCODE_0 = 7, KEYCODE_STAR = 17, KEYCODE_POUND = 18,
       KEYCODE_A = 29, KEYCODE_COMMA = 55, KEYCODE_PERIOD = 56, KEYCODE_ALT_LEFT = 57, KEYCODE_ALT_RIGHT = 58,
       KEYCODE_SHIFT_LEFT = 59, KEYCODE_SHIFT_RIGHT = 60, KEYCODE_TAB = 61, KEYCODE_SPACE = 62, KEYCODE_SYM = 63,
       KEYCODE_ENTER = 66, KEYCODE_DEL = 67, KEYCODE_GRAVE = 68, KEYCODE_MINUS = 69, KEYCODE_EQUALS = 70,
       KEYCODE_LEFT_BRACKET = 71, KEYCODE_RIGHT_BRACKET = 72, KEYCODE_BACKSLASH = 73, KEYCODE_SEMICOLON = 74,
-      KEYCODE_APOSTROPHE = 75, KEYCODE_SLASH = 76, KEYCODE_AT = 77, KEYCODE_PLUS = 81, KEYCODE_ESCAPE = 111,
+      KEYCODE_APOSTROPHE = 75, KEYCODE_SLASH = 76, KEYCODE_AT = 77, KEYCODE_PLUS = 81,
+      KEYCODE_PAGE_UP = 92, KEYCODE_PAGE_DOWN = 93, KEYCODE_ESCAPE = 111,
       KEYCODE_CTRL_LEFT = 113, KEYCODE_CTRL_RIGHT = 114, KEYCODE_CAPS_LOCK = 115, KEYCODE_SCROLL_LOCK = 116,
-      KEYCODE_META_LEFT = 117, KEYCODE_META_RIGHT = 118, KEYCODE_FUNCTION = 119, KEYCODE_NUM_LOCK = 143,
+      KEYCODE_META_LEFT = 117, KEYCODE_META_RIGHT = 118, KEYCODE_FUNCTION = 119,
+      KEYCODE_MOVE_HOME = 122, KEYCODE_MOVE_END = 123, KEYCODE_NUM_LOCK = 143,
       KEYCODE_NUMPAD_0 = 144, KEYCODE_NUMPAD_DIVIDE = 154, KEYCODE_NUMPAD_MULTIPLY = 155,
       KEYCODE_NUMPAD_SUBTRACT = 156, KEYCODE_NUMPAD_ADD = 157, KEYCODE_NUMPAD_DOT = 158,
       KEYCODE_NUMPAD_COMMA = 159, KEYCODE_NUMPAD_ENTER = 160, KEYCODE_NUMPAD_EQUALS = 161,
@@ -63,6 +96,12 @@ public class KeyEvent extends InputEvent {
   public long getDownTime() { return downTime; }
   public int getMetaState() { return meta; }
   public int getModifiers() { return normalizeMetaState(meta) & META_MODIFIER_MASK; }
+  public final boolean isShiftPressed() { return (getModifiers() & META_SHIFT_ON) != 0; }
+  public final boolean isAltPressed() { return (getModifiers() & META_ALT_ON) != 0; }
+  public final boolean isCtrlPressed() { return (getModifiers() & META_CTRL_ON) != 0; }
+  public final boolean isMetaPressed() { return (getModifiers() & META_META_ON) != 0; }
+  public final boolean isSymPressed() { return (getModifiers() & META_SYM_ON) != 0; }
+  public final boolean isFunctionPressed() { return (getModifiers() & META_FUNCTION_ON) != 0; }
   public int getScanCode() { return scan; }
   public int getFlags() { return flags; }
   // AOSP: side bits imply their "either" bit, legacy locked bits their current ones.

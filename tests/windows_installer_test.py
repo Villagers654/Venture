@@ -69,6 +69,11 @@ def exercise_setup(work, layout, names, makensis):
     assert restart in script
     script = script.replace(restart, r'''CreateDirectory "$INSTDIR\restarted"
     CopyFiles /SILENT "$INSTDIR\venture.exe" "$INSTDIR\restarted"''')
+    resume = r"""Exec '"$INSTDIR\venture.exe" --after-update 0 --launch "$LaunchTarget"'"""
+    assert resume in script
+    script = script.replace(resume, r'''FileOpen $0 "$INSTDIR\resumed.txt" w
+      FileWrite $0 "$LaunchTarget"
+      FileClose $0''')
     assert r"Software\Venture" not in script and r"CurrentVersion\Uninstall\Venture" not in script
     assert "$SMPROGRAMS" not in script and "$DESKTOP" not in script
     assert 'InstallDir "' + str(work / "installed") + '"' in script
@@ -94,6 +99,10 @@ def exercise_setup(work, layout, names, makensis):
     (folder / "venture.exe").write_bytes(b"old launcher")
     subprocess.run([installer, "/S", "/UPDATE"], check=True, timeout=30)
     assert (folder / "restarted/venture.exe").read_bytes() == FILES["venture.exe"]
+    assert not (folder / "resumed.txt").exists()
+    target = "org.example.game@42-7"
+    subprocess.run([installer, "/S", "/UPDATE", "/LAUNCH=" + target], check=True, timeout=30)
+    assert (folder / "resumed.txt").read_text() == target
     removed = (folder / "uninstall.lst").read_text().splitlines()
     for name in packaging.OPTIONAL:
         assert not (folder / name).exists() and name not in removed

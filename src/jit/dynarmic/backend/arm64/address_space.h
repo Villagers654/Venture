@@ -39,9 +39,6 @@ public:
     // Returns "most likely" LocationDescriptor assocated with the emitted code at that location
     std::optional<IR::LocationDescriptor> ReverseGetLocation(CodePtr host_pc);
 
-    // Returns "most likely" entry_point associated with the emitted code at that location
-    CodePtr ReverseGetEntryPoint(CodePtr host_pc);
-
     CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
 
     void InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& descriptors);
@@ -115,7 +112,7 @@ protected:
     }
 
     std::size_t GetRemainingSize();
-    EmittedBlockInfo Emit(IR::Block ir_block);
+    CodePtr Emit(IR::Block& block);
     void Link(EmittedBlockInfo& block);
     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
@@ -148,6 +145,7 @@ protected:
     FastDispatchTable fast_dispatch_table;
 
     IR::Block ir_block;
+    RegisterUses register_uses;
     const std::size_t code_cache_size;
     oaknut::CodeBlock mem;
     oaknut::CodeGenerator code;
@@ -156,8 +154,15 @@ protected:
     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
     std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
     ::Common::unordered_map<IR::LocationDescriptor, CodePtr> block_entries;
-    ::Common::unordered_map<CodePtr, EmittedBlockInfo> block_infos;
-    ::Common::unordered_map<IR::LocationDescriptor, ::Common::unordered_set<CodePtr>> block_references;
+    // A source contributes one list per target. Keep the sites with the
+    // incoming edge so relinking does not need to look up the source block.
+    struct LinkSource {
+        CodePtr entry;
+        std::size_t size;
+        std::vector<BlockRelocation> sites;
+    };
+    ::Common::unordered_map<IR::LocationDescriptor, std::vector<LinkSource>> block_references;
+    ::Common::unordered_map<CodePtr, FastmemPatchInfo> fastmem_patches;
 
     ExceptionHandler exception_handler;
     FastmemManager fastmem_manager;

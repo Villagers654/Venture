@@ -54,6 +54,11 @@ struct ProcessConfig {
   // cache.
   std::string account_key = "local";
   std::filesystem::path guest_cache_dir;
+  // Other Android cache mounts share the same per-account parent. Persistent
+  // files under data_dir can be on a different drive.
+  std::filesystem::path guest_cache_path(std::string_view relative) const {
+    return guest_cache_dir.empty() ? std::filesystem::path{} : guest_cache_dir.parent_path() / relative;
+  }
   bool platform_leaderboard_writes = true; // per-launch opt-out, owner-authorized by default
   bool embedded_java_scripts = false; // tooling agent needed only for prepared Java loaders
   bool has_code = true; // classes.dex present; a native-only APK (hasCode="false") has none

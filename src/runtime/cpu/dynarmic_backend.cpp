@@ -1,8 +1,9 @@
 #include "cpu/engine_choice.h"
+#include "cpu/a64_code_read.h"
 #include "cpu/native_a64.h"
 #include "cpu/cpu.h"
 #include "cpu/outlined_atomics.h"
-#include "cpu/invalidation_gate.h"
+#include "cpu/jit_cpu_slots.h"
 #include "cpu/block_list.h"
 #include "cpu/portable_cache.h"
 #include "cpu/pretranslate.h"
@@ -23,6 +24,9 @@
 #include "platform/process_info.h"
 #include <dynarmic/interface/A64/a64.h>
 #include "cpu/jit_backend.h"
+#if VENTURE_JIT_PORTABLE_BLOCKS
+#include <dynarmic/backend/x64/shared_code.h>
+#endif
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <dynarmic/interface/profiling.h>
 #include <algorithm>
@@ -68,7 +72,7 @@ class Backend final : public CpuBackend {
   // One slot per live guest thread. Unity titles keep more than 64 native threads
   // alive (OVRPlugin telemetry starts more on fresh data); Android allows hundreds.
   // The patched monitor scans only slots used by guest CPUs.
-  std::array<DynarmicCpu*, kGuestCpuSlots> cpus{};
+  JitCpuSlots<DynarmicCpu> cpus{kGuestCpuSlots};
   Dynarmic::ExclusiveMonitor monitor{cpus.size()};
   // Live-CPU peak logging only with the dispatch census (VENTURE_JIT_DISPATCH_CENSUS=1).
   const bool census = [] { const auto* e = environment::getenv("VENTURE_JIT_DISPATCH_CENSUS"); return e && std::string_view(e) == "1"; }();
@@ -86,13 +90,15 @@ class Backend final : public CpuBackend {
   std::unique_ptr<Cpu> create_cpu() override;
   void retire_cpu(std::unique_ptr<Cpu> cpu) override;
   void invalidate(GuestAddr address, std::uint64_t size, InvalidationCause cause) override;
-  void refresh_dispatch(GuestAddr address, std::uint64_t size, InvalidationCause cause = InvalidationCause::other);
 };
 class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
  public:
   DynarmicCpu(Backend& backend, std::size_t slot) : backend_(backend), slot_(slot) {
     if (profile::enabled) Dynarmic::SetCodeRegistrationCallback(profile::register_translation);
-    if (profile::compile_timing_enabled || JitBlockList::enabled()) Dynarmic::SetCompileTimingCallback(JitBlockList::compilation);
+    // Thread history only needs the completed descriptor. Collect the
+    // per-phase timestamps just when compile profiling requests them.
+    if (profile::compile_timing_enabled) Dynarmic::SetCompileTimingCallback(JitBlockList::compilation);
+    else if (JitBlockList::enabled()) Dynarmic::SetCompiledBlockCallback(JitBlockList::compiled);
     Dynarmic::A64::UserConfig config{};
     config.callbacks = this;
     const auto* outlined = environment::getenv("VENTURE_PROFILE_OUTLINED_ATOMICS");
@@ -120,6 +126,8 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     config.fastmem_address_space_bits = 64;
     config.silently_mirror_fastmem = false;
     config.enable_register_cache = true;
+    if (const auto* bias = environment::getenv("VENTURE_JIT_BIASED_STATE"); bias && std::string_view(bias) == "0")
+      config.short_state_offsets = false;
     if (const auto* chain = environment::getenv("VENTURE_JIT_FRAME_CHAIN")) {
       config.enable_block_frame_chain = std::string_view(chain) == "1";
       if (config.enable_block_frame_chain) config.enable_register_cache = false;
@@ -169,6 +177,8 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     config.adjacent_block_links = true;
     if (const auto* adjacent = environment::getenv("VENTURE_JIT_ADJACENT_LINKS"); adjacent && std::string_view(adjacent) == "0")
       config.adjacent_block_links = false;
+    if (const auto* loops = environment::getenv("VENTURE_JIT_LOOP_LINKS"); loops && std::string_view(loops) == "0")
+      config.compact_loop_links = false;
     config.block_alignment = 1;
     if (const auto* align = environment::getenv("VENTURE_JIT_BLOCK_ALIGN")) {
       const std::string_view value{align};
@@ -210,6 +220,8 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     config.enable_bounded_halt_polling = true;
     if (const auto* bounded = environment::getenv("VENTURE_JIT_BOUNDED_HALT"))
       config.enable_bounded_halt_polling = std::string_view(bounded) == "1";
+    if (const auto* direct = environment::getenv("VENTURE_JIT_DIRECT_CONDITIONS"); direct && std::string_view(direct) == "0")
+      config.direct_conditional_links = false;
     // One JIT per guest thread: 2^16 entries on zero-filled OS pages (upstream's
     // filled 2^20-entry arrays committed about 1 GiB in Unity titles and missed
     // L2/TLB; Batman main thread -3.1%). VENTURE_JIT_DISPATCH_BITS overrides.
@@ -250,11 +262,18 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
 #endif
       config.dispatch_site_cache = policy == "1" || config.dispatch_site_second_target;
     }
+    // Unroll short scalar searches on x64 under bounded polling.
+    // Keep a halt poll after each continuing guest iteration.
+    const auto* scans = environment::getenv("VENTURE_JIT_SCAN_LOOPS");
+    config.unroll_scan_loops = !scans || std::string_view(scans) != "0";
     // Conditional exits store NZCV only where the successor's code may read it
     // before overwriting it. "0" stores it on every exit.
     config.nzcv_exit_liveness = true;
     if (const auto* liveness = environment::getenv("VENTURE_JIT_NZCV_LIVENESS"))
       config.nzcv_exit_liveness = std::string_view(liveness) == "1";
+    // Tiny direct leaf calls can reuse the caller's live registers on x64.
+    const auto* leaves = environment::getenv("VENTURE_JIT_INLINE_LEAVES");
+    config.inline_leaf_calls = !leaves || std::string_view(leaves) != "0";
     // Calls to compiler-rt outlined atomic helpers run their LSE instruction in
     // the calling block. "0" keeps the call and return.
     config.inline_outlined_atomics = true;
@@ -286,6 +305,14 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
       config.inline_outlined_atomics = false;
     }
     if (auto* blocks = PortableBlockCache::get()) {
+#if VENTURE_JIT_PORTABLE_BLOCKS
+      // The full profiler attributes code registrations and removals to
+      // individual host threads. A shared range can outlive any of them.
+      if (!profile::enabled) {
+        config.shared_code = blocks->shared_code();
+        shared_pool_ = config.shared_code.get();
+      }
+#endif
       // Every block a guest thread translates or installs seeds background translation of its successors.
       config.portable_block_sink = [blocks](std::uint64_t descriptor, const std::uint8_t* data, std::size_t size) {
         blocks->store(descriptor, data, size);
@@ -301,37 +328,27 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     }
     jit_bits_ = config.fast_dispatch_table_bits;
     jit_ = std::make_unique<Dynarmic::A64::Jit>(config);
+    const auto view = jit_->BorrowRegisters();
+    bind_hle_a64(view.x.data(), view.sp, view.vectors);
     cache_begin_ = reinterpret_cast<std::uintptr_t>(jit_->CodeCacheBegin());
     cache_end_ = cache_begin_ + jit_->CodeCacheSize();
-    initial_pstate_ = jit_->GetPstate();
-    initial_fpcr_ = jit_->GetFpcr();
-    initial_fpsr_ = jit_->GetFpsr();
   }
-  // A finished thread's CPU, before the pool keeps it (on that thread).
+  bool reusable() const { return !parked_ && !jit_->IsExecuting(); }
+  // Release the old thread's state outside the backend lock.
   void retire() {
+    unbind_thread();
     pretranslate::flush_reached();
-    JitBlockList::retire(std::move(block_list_));
+    JitBlockList::retire(detach_jit_hints());
+    clear_exclusive();
   }
-  // A pooled CPU for the calling thread, with the backend's mutex held: its
-  // translations stay, and everything else is as a new CPU has it. Ranges
-  // queued while pooled are applied; a new gate makes this thread its owner.
-  void reuse() {
-    invalidations_->enter([&](GuestAddr p, std::uint64_t n) { jit_->InvalidateCacheRange(p, n); });
-    invalidations_->leave();
-    invalidations_ = std::make_shared<InvalidationGate>();
-    for (int i = 0; i < 31; ++i) jit_->SetRegister(i, 0);
-    for (int i = 0; i < 32; ++i) jit_->SetVector(i, {0, 0});
-    jit_->SetSP(0);
-    jit_->SetPC(0);
-    jit_->SetPstate(initial_pstate_);
-    jit_->SetFpcr(initial_fpcr_);
-    jit_->SetFpsr(initial_fpsr_);
-    jit_->ClearExclusiveState();
-    backend_.monitor.ClearProcessor(slot_);
-    // Pending cache invalidation (HaltReason::CacheInvalidation) stays requested.
-    using enum HaltReason;
-    jit_->ClearHalt(Step | MemoryAbort | UserDefined1 | UserDefined2 | UserDefined3 | UserDefined4 |
-                    UserDefined5 | UserDefined6 | UserDefined7 | UserDefined8);
+  // Quiescent, with the backend lock excluding invalidators. Reset the
+  // complete execution state (including return prediction) in place. The
+  // borrowed register addresses and all translated code remain valid.
+  static constexpr std::uint64_t guest_span = 1ull << 56;
+  void pool() {
+    invalidations_->retire(guest_span);
+    jit_->Reset();
+    jit_->ClearHalt(~HaltReason::CacheInvalidation);
     tp_ = tpro_ = 0;
     exit_.reset();
     fault_ = {};
@@ -343,20 +360,23 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     idle_hints_ = 0;
     idle_ns_ = 0;
   }
+  // Change owner before removing the CPU from the pool. Pending edits
+  // are applied by the first JIT entry, outside the backend lock.
+  void reuse() { invalidations_->adopt(); }
   ~DynarmicCpu() override {
     pretranslate::flush_reached();  // a thread that ends without ever waiting
     if (census_) log_census();
     JitBlockList::retire(std::move(block_list_));
     std::lock_guard lock(backend_.mutex);
     backend_.monitor.ClearProcessor(slot_);
-    backend_.cpus[slot_] = nullptr;
+    backend_.cpus.erase(slot_);
   }
   CpuExit run() override {
     std::optional<JitBlockList::Scope> recording;
     if (hints_) recording.emplace(&block_list_);
     if (external_halt_.exchange(false)) { jit_->ClearHalt(HaltReason::UserDefined2); return CpuExit::HaltRequested; }
     for (;;) {
-      invalidations_->enter([&](GuestAddr p, std::uint64_t n) { jit_->InvalidateCacheRange(p, n); });
+      enter();
       exit_.reset();
       HaltReason reason;
       try { reason = jit_->Run(); }
@@ -374,16 +394,23 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   void request_halt() override { external_halt_.store(true); jit_->HaltExecution(HaltReason::UserDefined2); }
   JitBlockList detach_jit_hints() noexcept override { return std::exchange(block_list_, JitBlockList{}); }
   bool pretranslate(std::uint64_t descriptor) noexcept override {
-    invalidations_->enter([&](GuestAddr p, std::uint64_t n) { jit_->InvalidateCacheRange(p, n); });
-    struct Leave { DynarmicCpu* cpu; ~Leave() { cpu->acknowledge_stop(); } } leave{this};
     try {
+      enter();
+      struct Leave { DynarmicCpu* cpu; ~Leave() { cpu->acknowledge_stop(); } } leave{this};
       // Only the captured copy matters: the code cache is cleared often, so it commits little memory.
       if (++pretranslated_ % 16384 == 0) jit_->ClearCache();
-      if (jit_->Precompile(descriptor)) return true;
+      const auto compile = [&] {
+#if VENTURE_JIT_PORTABLE_BLOCKS
+        return jit_->PrecompileForCache(descriptor);
+#else
+        return jit_->Precompile(descriptor);
+#endif
+      };
+      if (compile()) return true;
       jit_->ClearCache();
-      return jit_->Precompile(descriptor);
+      return compile();
     } catch (...) {
-      return false;  // Precompile has requested a clear; the next call performs it.
+      return false;  // Pending edits or a requested clear will be retried on entry.
     }
   }
   void set_thread_name(std::string_view name) override { if (hints_) block_list_.name(name, false); }
@@ -404,7 +431,9 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     if (!block_list_.hints_ready(memory_pressure::level())) return;
     // Outside Run the gate must be held, as for any compile; inside, the run already holds it.
     const bool outside = !jit_->IsExecuting();
-    if (outside) invalidations_->enter([&](GuestAddr p, std::uint64_t n) { jit_->InvalidateCacheRange(p, n); });
+    if (outside) {
+      try { enter(); } catch (...) { return; }  // Leave pending edits for the next entry.
+    }
     struct Leave { DynarmicCpu* cpu; bool outside; ~Leave() { if (outside) cpu->acknowledge_stop(); } } leave{this, outside};
     // Installing the thread's remaining hints here keeps them off its busy frames.
     JitBlockList::Scope scope(nullptr);
@@ -434,7 +463,9 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     if (std::exchange(parked_, false)) invalidations_->unpark();
   }
   std::pair<std::shared_ptr<InvalidationGate>, std::uint64_t> queue_invalidation(GuestAddr p, std::uint64_t n) {
-    return {invalidations_, invalidations_->queue(p, n, [&] { jit_->HaltExecution(HaltReason::UserDefined3); })};
+    const auto epoch = invalidations_->queue(p, n, [&] { jit_->HaltExecution(HaltReason::UserDefined3); });
+    if (!epoch) return {};
+    return {invalidations_, epoch};
   }
   std::uint32_t svc_immediate() const override { return svc_; }
   CpuFault fault() const override { return fault_; }
@@ -466,7 +497,12 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   std::uint64_t frame_pointer() const override { return jit_->GetRegister(29); }
   std::uint32_t trap_instruction_size() const override { return 4; }
   CpuProfileSnapshot profile_snapshot(std::uintptr_t ip) const noexcept override {
-    return {jit_->GetPC(), ip >= cache_begin_ && ip < cache_end_, outlined_enabled_, outlined_counts_};
+    bool in_code = ip >= cache_begin_ && ip < cache_end_;
+#if VENTURE_JIT_PORTABLE_BLOCKS
+    if (!in_code && shared_pool_)
+      in_code = shared_pool_->Contains(ip);
+#endif
+    return {jit_->GetPC(), in_code, outlined_enabled_, outlined_counts_};
   }
   void resolve_code(const std::uintptr_t* addresses, GuestAddr* pcs, std::size_t count) const override {
     jit_->ResolveHostAddresses(addresses, pcs, count);
@@ -479,10 +515,12 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   unsigned jit_bits_ = 0;
   std::array<std::uint64_t, 16> outlined_counts_{};
   std::uint64_t tp_{}, tpro_{};
-  std::uint32_t initial_pstate_ = 0, initial_fpcr_ = 0, initial_fpsr_ = 0;
   std::vector<std::uint8_t> portable_buffer_;  // the last cached block found (portable_block_source)
   std::unique_ptr<Dynarmic::A64::Jit> jit_;
   std::uintptr_t cache_begin_ = 0, cache_end_ = 0;
+#if VENTURE_JIT_PORTABLE_BLOCKS
+  const jit_backend::portable::SharedCode* shared_pool_ = nullptr;  // held by jit_
+#endif
   std::optional<CpuExit> exit_;
   CpuFault fault_{};
   std::uint32_t svc_{};
@@ -496,6 +534,12 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
   std::int64_t idle_ns_ = 0;
   bool hints_reserved_ = false;
   std::uint64_t pretranslated_ = 0;
+  void enter() {
+    invalidations_->enter([&](GuestAddr p, std::uint64_t n) {
+      if (!p && n == guest_span) jit_->ClearCache();
+      else jit_->InvalidateCacheRange(p, n);
+    });
+  }
   void acknowledge_stop() { invalidations_->leave(); }
   // VENTURE_JIT_DISPATCH_CENSUS=1: cumulative per-thread dispatch and callback counts.
   struct Census {
@@ -539,16 +583,15 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     // Fault callbacks must not take the exclusive monitor: Dynarmic may hold it here.
     const auto mapped = data_address(address);
     if constexpr (std::is_integral_v<T>) {
-      // One fault-contained CAS. The arm64 backend sends every store-exclusive
-      // here, and memory_accessible reads /proc/self/maps on Linux; only a
-      // fault takes that path below.
       std::uint64_t old = 0;
-      if (!(address & (sizeof(T) - 1)) &&
-          platform::atomic_rmw(mapped, sizeof(T), platform::AtomicRmw::compare_exchange, expected, value, old))
+      if (platform::atomic_rmw(mapped, sizeof(T), platform::AtomicRmw::compare_exchange, expected, value, old))
         return static_cast<T>(old) == expected;
+    } else {
+      Vector old;
+      if (platform::compare_exchange_pair(mapped, expected, value, old)) return old == expected;
     }
-    if ((address & (sizeof(T) - 1)) || !platform::memory_accessible(mapped, sizeof(T), true)) { memory_fault(address, true); return false; }
-    return platform::compare_exchange(mapped, &value, &expected, sizeof(T));
+    memory_fault(address, true);
+    return false;
   }
   // LSE atomics the JIT cannot do inline (faulting, unaligned or non-fastmem
   // addresses). Add, Swap and CAS are one locked host instruction; the others
@@ -587,16 +630,9 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     return old;
   }
   Vector MemoryAtomicCompareAndSwap128(VAddr address, Vector expected, Vector desired) override {
-    // CASP of doublewords. A mismatching pair is stored back so the result is one
-    // snapshot (x86 CMPXCHG16B always writes too). A CAS that fails while memory
-    // still holds the pair it compared against cannot store: a write fault.
-    Vector seen{}, again{};
-    const auto mapped = data_address(address);
-    while (!(address & 15) && platform::read_memory(mapped, &seen, 16)) {
-      const Vector store = seen == expected ? desired : seen;
-      if (platform::compare_exchange(mapped, &store, &seen, 16)) return seen;
-      if (!platform::read_memory(mapped, &again, 16) || again == seen) break;
-    }
+    // The host CAS itself supplies both old words, including on mismatch.
+    Vector seen;
+    if (platform::compare_exchange_pair(data_address(address), expected, desired, seen)) return seen;
     memory_fault(address, true);
     return expected;
   }
@@ -605,33 +641,10 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
     // Translation reads every instruction once. Use a plain guarded load, not a
     // ReadProcessMemory call per instruction; a racing unmap still faults precisely.
     if (!AddressSpace::get().is_guest_executable(address) || !platform::guarded_load32(address, insn)) return std::nullopt;
-    return rewrite_code(insn);
+    return a64_code::rewrite(insn);
   }
   void MemoryReadCodeWords(VAddr address, std::uint32_t* out, std::size_t count) override {
-    // Cached-block checks read whole blocks: test executability once per page.
-    const auto& space = AddressSpace::get();
-    for (std::size_t i = 0; i < count;) {
-      const VAddr page_end = (address | (kGuestPageSize - 1)) + 1;
-      const std::size_t n = std::min<std::size_t>(count - i, (page_end - address) / 4);
-      const bool executable = space.is_guest_executable(address);
-      for (std::size_t k = 0; k < n; ++k, ++i, address += 4) {
-        std::uint32_t insn{};
-        out[i] = executable && platform::guarded_load32(address, insn) ? rewrite_code(insn) : 0;
-      }
-    }
-  }
-  static std::uint32_t rewrite_code(std::uint32_t insn) {
-    // CNTVCT has the same clock domain here as CNTPCT. This pin only decodes CNTPCT.
-    if ((insn & ~31u) == 0xd53be040u) return (insn & 31u) | 0xd53be020u;
-    // Arm's backwards-compatible HINT space includes PAC/AUT, BTI and XPACLRI.
-    if ((insn & 0xfffff01fu) == 0xd503201fu) return 0xd503201fu;
-    // Expose HLT through the same debugger stop as BRK (the backend only decodes BRK).
-    if ((insn & 0xffe0001fu) == 0xd4400000u) return 0xd4200000u | (insn & 0x001fffe0u);
-    // Privileged cache operations and forbidden ZVA become a precise undefined instruction.
-    if ((insn & ~31u) == 0xd50b7420u || (insn & ~31u) == 0xd5087620u ||
-        (insn & ~31u) == 0xd5087640u || (insn & ~31u) == 0xd5087a40u ||
-        (insn & ~31u) == 0xd5087e40u || insn == 0xd508751fu || insn == 0xd508711fu) return 0;
-    return insn;
+    a64_code::read_words(address, out, count);
   }
   std::uint64_t MemoryRead(VAddr p, std::size_t size) override {
     switch (size) {
@@ -727,51 +740,33 @@ class DynarmicCpu final : public Cpu, private Dynarmic::A64::UserCallbacks {
 std::unique_ptr<Cpu> Backend::create_cpu() {
   std::lock_guard lock(mutex);
   if (!pool.empty()) {
+    static_cast<DynarmicCpu*>(pool.back().get())->reuse();
     auto cpu = std::move(pool.back());
     pool.pop_back();
-    static_cast<DynarmicCpu*>(cpu.get())->reuse();
     return cpu;
   }
-  auto it = std::find(cpus.begin(), cpus.end(), nullptr);
-  if (it == cpus.end()) throw std::runtime_error("Dynarmic exclusive monitor slots exhausted (" + std::to_string(cpus.size()) + " threads)");
-  auto cpu = std::make_unique<DynarmicCpu>(*this, static_cast<std::size_t>(it - cpus.begin()));
-  *it = cpu.get();
-  if (census) {
-    const auto live = cpus.size() - std::count(cpus.begin(), cpus.end(), nullptr);
-    if (live > peak) { peak = live; log::info("cpu", "A64 live CPUs peak {}/{}", peak, cpus.size()); }
-  }
+  const auto slot = cpus.next();
+  if (slot == cpus.size()) throw std::runtime_error("Dynarmic exclusive monitor slots exhausted (" + std::to_string(cpus.size()) + " threads)");
+  auto cpu = std::make_unique<DynarmicCpu>(*this, slot);
+  const auto live = cpus.insert(slot, cpu.get());
+  if (census && live > peak) { peak = live; log::info("cpu", "A64 live CPUs peak {}/{}", peak, cpus.size()); }
   return cpu;
 }
 void Backend::retire_cpu(std::unique_ptr<Cpu> cpu) {
-  if (!cpu) return;
-  if (pool_limit) {
-    static_cast<DynarmicCpu*>(cpu.get())->retire();
-    std::lock_guard lock(mutex);
-    if (pool.size() < pool_limit) {
-      pool.push_back(std::move(cpu));
-      return;
-    }
+  if (!cpu || !pool_limit) return;
+  auto& worker = static_cast<DynarmicCpu&>(*cpu);
+  if (!worker.reusable()) return;
+  worker.retire();
+  std::lock_guard lock(mutex);
+  if (pool.size() < pool_limit) {
+    worker.pool();
+    pool.push_back(std::move(cpu));
   }
-  cpu.reset();  // outside the mutex: the destructor takes it
+  // Overflow CPUs are destroyed after unlocking.
 }
 void Backend::invalidate(GuestAddr p, std::uint64_t n, InvalidationCause cause) {
   if (!n) return;
-  refresh_dispatch(p,n,cause);
-}
-void Backend::refresh_dispatch(GuestAddr p, std::uint64_t n, InvalidationCause cause) {
-  if (!n) return;
-  const auto begin = profile::invalidation_tracing ? monotonic_ns() : 0;
-  std::vector<std::pair<std::shared_ptr<InvalidationGate>, std::uint64_t>> tickets;
-  {
-    std::lock_guard lock(mutex);
-    for (auto* cpu : cpus) if (cpu) tickets.push_back(cpu->queue_invalidation(p, n));
-  }
-  for (const auto& [gate, epoch] : tickets) gate->wait(epoch);
-  if (profile::invalidation_tracing) {
-    const auto running = std::count_if(tickets.begin(), tickets.end(), [](const auto& t) { return t.second != 0; });
-    profile::record_invalidation(cause, n, static_cast<unsigned>(tickets.size()), static_cast<unsigned>(running),
-                                 begin, static_cast<std::uint64_t>(monotonic_ns() - begin));
-  }
+  cpus.invalidate(mutex, p, n, cause);
 }
 }
 CpuBackend& cpu_backend() {

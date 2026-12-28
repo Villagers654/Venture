@@ -40,6 +40,10 @@ Manifest read_apk(const fs::path &apk);
 // a NativeActivity (or names its native library, android.app.lib_name) or the
 // application is vr_only (the runtime's own rule, core/device_identity.h).
 bool launches_2d(const Manifest &m);
+// SDL games with an app-owned AppCompat front end can redirect from their
+// immersive entry point to a panel before opening their own XR session.
+enum class ViewMode { none, embedded, sdl_menu };
+ViewMode view_mode(const fs::path &apk, std::string_view package);
 // Whether the app's code draws Android views, so even an immersive app needs
 // AOSP's View stack (layoutlib, docs/design/layoutlib.md): it bundles Jetpack
 // Compose UI, or classes in its own package (the manifest package's first two
@@ -47,7 +51,9 @@ bool launches_2d(const Manifest &m);
 // or an android.widget class, as 4XVR's
 // menus extend LinearLayout and render into VR textures. Engine games define
 // their views in the engine's packages, if at all.
-bool uses_android_views(const fs::path &apk, std::string_view package);
+inline bool uses_android_views(const fs::path &apk, std::string_view package) {
+  return view_mode(apk, package) != ViewMode::none;
+}
 Manifest read_apk(std::span<const std::uint8_t> apk);  // an APK in memory
 // resources.arsc lookups as Android resolves them for an en-US device. Both
 // follow references and return an empty string for missing or odd entries.

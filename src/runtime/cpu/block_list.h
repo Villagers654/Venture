@@ -13,9 +13,10 @@
 namespace Dynarmic { struct CompileTiming; }
 
 namespace venture {
-// Default-off descriptor hints, one file per guest thread name. A named thread's
-// earlier blocks are loaded off-thread and installed from the portable block cache
-// while the thread waits. Never contains host code or guest data.
+// Descriptor hints, one file per guest thread name. A named thread's
+// earlier block locations load off-thread. A64 can install portable blocks
+// and A32 can translate live code while the guest thread waits. Hints
+// never contain host code or guest data.
 class JitBlockList {
  public:
   JitBlockList() = default;
@@ -24,8 +25,12 @@ class JitBlockList {
   JitBlockList(const JitBlockList&) = delete;
   JitBlockList& operator=(const JitBlockList&) = delete;
   static bool enabled();
+  // Idle launcher only, after the installed libraries are mapped. Resolve early
+  // A64 blocks across thread histories against the current executable images.
+  static std::vector<std::uint64_t> refresh_hints(std::size_t budget, const std::function<bool()>& stop);
   // Owner thread: the name selects the hint file; its hints load on the background worker.
-  void name(std::string_view thread_name, bool a32) noexcept;
+  // Returns whether the history has a persistence target.
+  bool name(std::string_view thread_name, bool a32) noexcept;
   void record(std::uint64_t descriptor) noexcept;
   // The next loaded hint, oldest first; false until the load completes and once exhausted.
   bool next_hint(std::uint64_t& descriptor) noexcept;

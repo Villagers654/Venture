@@ -272,7 +272,21 @@ template<>
 
 template<>
 [[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
-    if (ctx.conf.enable_register_cache) return Xbyak::RegExp{vaddr};
+    if (ctx.conf.enable_register_cache) {
+#ifdef _WIN32
+        // X30 lives in RBP. A non-canonical address with an RBP base can
+        // raise #SS, reported as a stack overflow under Wine. Use a data
+        // register for just those operands so the normal fastmem fault
+        // handler receives an access violation. Keep LR for the fallback.
+        if (vaddr.getIdx() == rbp.getIdx()) {
+            if (!tmp)
+                tmp = ctx.reg_alloc.ScratchGpr(code);
+            code.mov(*tmp, vaddr);
+            return Xbyak::RegExp{*tmp};
+        }
+#endif
+        return Xbyak::RegExp{vaddr};
+    }
     auto const unused_top_bits = 64 - ctx.conf.fastmem_address_space_bits;
     if (unused_top_bits == 0) {
         return r13 + vaddr;

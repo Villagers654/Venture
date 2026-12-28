@@ -12,11 +12,14 @@
 // bindings for a profile that is not a Quest controller (hand interaction, eye
 // gaze) and a game's own bindings for the host's controller (an Index game
 // that binds Index itself), combined with the fixed inputs as the host would.
+#include "core/hle.h"
 #include "hle/openxr/state.h"
 #include <array>
 #include <span>
 
 namespace venture::hle::openxr::controls {
+// A64 only. A busy lifecycle lock sends the original arguments to the run loop.
+TryHandler action_reader(std::string_view name);
 // The host actions a guest vibration action reaches for `info.subactionPath`:
 // each fixed vibration input the game bound it to (per hand, or both hands at
 // once), and its own host action where a profile Venture does not translate

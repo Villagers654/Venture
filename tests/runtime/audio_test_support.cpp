@@ -29,6 +29,7 @@ GuestAddr symbol(std::string_view library, std::string_view name) {
 }
 namespace venture::audio {
 struct BackendTestAccess {
+  static double mix_energy() { return Backend::get().mix_energy_.load(); }
   static bool stop_null_output() {
     auto& b = Backend::get();
     std::lock_guard lock(b.device_lock_);
@@ -44,6 +45,7 @@ struct BackendTestAccess {
 };
 }  // namespace venture::audio
 namespace venture::test::audio_core {
+double mix_energy() { return audio::BackendTestAccess::mix_energy(); }
 bool stop_null_output() { return audio::BackendTestAccess::stop_null_output(); }
 bool stop_null_input() { return audio::BackendTestAccess::stop_null_input(); }
 }

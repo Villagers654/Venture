@@ -1,5 +1,6 @@
 #pragma once
 #include "hle/openxr/openxr.h"
+#include "xr/adaptive_resolution.h"
 #include "xr/session.h"
 #include "xr/sanitize.h"
 #include "xr/sampler.h"
@@ -36,6 +37,13 @@ struct Object {
 // OpenXR handles are unique only within their type: a runtime may give an instance and a session the
 // same value (Virtual Desktop's VDXR numbers both from 1). Type names are string literals.
 using ObjectKey = std::pair<std::string_view, std::uintptr_t>;
+struct ObjectHash {
+  std::size_t operator()(ObjectKey k) const noexcept {
+    // A runtime can reuse a handle across types. Hash the handle bits and
+    // length cheaply. Equality still compares the full type name and handle.
+    return std::hash<std::uintptr_t>{}(k.second) ^ k.first.size();
+  }
+};
 template <class H> constexpr std::string_view handle_type();
 #define VENTURE_XR_HANDLE_TYPE(T) \
   template <> constexpr std::string_view handle_type<T>() { return #T; }
@@ -156,8 +164,9 @@ struct State {
   // query (xrGetVulkanGraphicsDevice2KHR), with their instance.
   std::map<VkPhysicalDevice, VkInstance> vouched_vulkan_gpus;
   std::set<std::string, std::less<>> enabled;
-  std::map<ObjectKey, Object> objects;
+  std::unordered_map<ObjectKey, Object, ObjectHash> objects;
   std::map<XrSwapchain, Swapchain> swapchains;
+  AdaptiveResolution adaptive_resolution;
   std::uint64_t presentation_epoch = 0;
   std::size_t host_swapchain_limit = 0; // learned from XR_ERROR_LIMIT_REACHED, zero means unknown
   std::uint64_t host_evictions = 0;

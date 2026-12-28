@@ -13,6 +13,8 @@ struct A32BackendConfig {
   bool use_global_monitor = false;
   // Callback-only execution also permits deterministic mapping-race fixtures.
   bool enable_fastmem = true;
+  // Retain a few small JITs for sequential workers. Zero disables reuse.
+  std::size_t pool_limit = 4;
 };
 std::unique_ptr<CpuBackend> make_a32_backend(A32BackendConfig config);
 // Install before the first A32 Cpu is created; the arena owns query lifetime.

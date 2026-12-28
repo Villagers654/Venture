@@ -6,13 +6,14 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <iterator>
+#include <span>
 
 namespace Dynarmic::Decoder {
 
 // Matching indices are exactly the expected bits plus any subset of the free bits.
 template<std::size_t N, typename Visit>
-void ForEachMatchingIndex(std::size_t mask, std::size_t expect, Visit visit) {
+constexpr void ForEachMatchingIndex(std::size_t mask, std::size_t expect, Visit visit) {
     static_assert(std::has_single_bit(N));
     if (expect >= N || (expect & mask) != expect)
         return;
@@ -25,21 +26,42 @@ void ForEachMatchingIndex(std::size_t mask, std::size_t expect, Visit visit) {
     }
 }
 
-template<std::size_t N, typename Entry, std::size_t Count, typename Index>
-auto BuildIndexTable(const Entry (&rules)[Count], Index index) {
-    // Allocate buckets in index order to keep neighboring buckets together.
-    static_assert(Count <= UINT16_MAX);
-    std::array<std::uint16_t, N> sizes{};
-    for (const auto& rule : rules)
-        ForEachMatchingIndex<N>(index(rule.mask), index(rule.expect), [&](std::size_t i) { ++sizes[i]; });
+// Keep the whole dispatch index in read-only storage. Store a rule number
+// instead of repeating the function pointer (and its relocation) per match.
+template<std::size_t N, std::size_t Entries>
+struct IndexTable {
+    static_assert(Entries <= UINT16_MAX);
+    std::array<std::uint16_t, N + 1> offsets{};
+    std::array<std::uint16_t, Entries> rows{};
 
-    std::array<std::vector<Entry>, N> table;
-    for (std::size_t i = 0; i < N; ++i)
-        table[i].reserve(sizes[i]);
+    constexpr std::span<const std::uint16_t> operator[](std::size_t i) const {
+        return {rows.data() + offsets[i], std::size_t(offsets[i + 1] - offsets[i])};
+    }
+};
 
-    // Declaration order determines which overlapping rule wins.
-    for (const auto& rule : rules)
-        ForEachMatchingIndex<N>(index(rule.mask), index(rule.expect), [&](std::size_t i) { table[i].push_back(rule); });
+template<std::size_t N, const auto& Rules, auto index>
+consteval auto BuildIndexTable() {
+    static_assert(std::size(Rules) <= UINT16_MAX);
+    constexpr auto count = [] {
+        std::size_t total = 0;
+        for (const auto& rule : Rules)
+            ForEachMatchingIndex<N>(index(rule.mask), index(rule.expect), [&](std::size_t) { ++total; });
+        return total;
+    }();
+
+    IndexTable<N, count> table;
+    for (const auto& rule : Rules)
+        ForEachMatchingIndex<N>(index(rule.mask), index(rule.expect), [&](std::size_t i) { ++table.offsets[i]; });
+    // Each offset initially points one past the end of its bucket. Insert
+    // backwards so overlapping encodings keep their declaration order.
+    for (std::size_t i = 1; i <= N; ++i)
+        table.offsets[i] += table.offsets[i - 1];
+    for (std::size_t row = std::size(Rules); row--;) {
+        const auto& rule = Rules[row];
+        ForEachMatchingIndex<N>(index(rule.mask), index(rule.expect), [&](std::size_t i) {
+            table.rows[--table.offsets[i]] = static_cast<std::uint16_t>(row);
+        });
+    }
     return table;
 }
 

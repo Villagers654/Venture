@@ -1382,6 +1382,27 @@ TEST_CASE("an app whose own classes extend Android views, or that bundles Compos
                                        {"assets/classes9.dex", dex_with_parents({{"Lcom/studio/game/Menu;", "Landroid/widget/LinearLayout;"}})}}));
 }
 
+TEST_CASE("SDL front ends with app-owned AppCompat activities need a launch panel") {
+  auto mode = [](const std::vector<Member>& members) {
+    const auto apk = temp_file(".apk");
+    write_zip(apk, members);
+    const auto result = android::view_mode(apk, "com.example.game");
+    fs::remove(apk);
+    return result;
+  };
+  const Member game{"classes.dex", dex_with_parents({
+      {"Lcom/example/game/MainActivity;", "Lorg/libsdl/app/SDLActivity;"}})};
+  const Member menu{"classes2.dex", dex_with_parents({
+      {"Lcom/example/game/LauncherActivity;", "Landroidx/appcompat/app/AppCompatActivity;"}})};
+  const Member sdk{"classes2.dex", dex_with_parents({
+      {"Lcom/example/ads/AdActivity;", "Landroidx/appcompat/app/AppCompatActivity;"}})};
+  CHECK(mode({game, menu}) == android::ViewMode::sdl_menu);
+  CHECK(mode({menu, game}) == android::ViewMode::sdl_menu);
+  CHECK(mode({game, sdk}) == android::ViewMode::none);
+  CHECK(mode({game}) == android::ViewMode::none);
+  CHECK(mode({menu}) == android::ViewMode::none);
+}
+
 TEST_CASE("an adapted APK keeps the game's entries, drops its signature and aligns stored entries") {
   CHECK(android::stored_alignment("lib/arm64-v8a/libmain.so") == 16384);
   CHECK(android::stored_alignment("resources.arsc") == 4);

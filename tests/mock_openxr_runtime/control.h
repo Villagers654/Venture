@@ -58,6 +58,8 @@ struct MockXrScript {
   std::optional<std::array<XrPosef, 26>> left_hand_joints, right_hand_joints;
   // Both eyes' view angles (left/right/up/down); unset uses scene_signature.h's host_fov.
   std::optional<std::array<float, 4>> view_fov;
+  bool fail_next_action_read = false;
+  bool fail_sync = false;
 };
 struct MockXrStats {
   std::uint32_t waits, begins, ends, copies, acquired, released, bindings, live_images;
@@ -71,6 +73,7 @@ struct MockXrStats {
   float passthrough_htc_alpha;
   std::uint32_t live_passthrough;
   std::uint32_t swapchain_destroys;  // xrDestroySwapchain calls that destroyed a swapchain
+  std::uint32_t action_reads;  // calls to xrGetActionState*, including failed attempts
 };
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrRefreshEnvironment();
 // The next xrDestroySession calls through a null pointer (an access violation).
@@ -79,6 +82,9 @@ extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetScript(const MockXrScript *)
 // The interaction profile the mock reports for both hands (null: the input timeline's).
 // The next xrPollEvent reports the change.
 extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetProfile(const char *profile);
+// For control tests on the thread creating and destroying actions.
+extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrHasAction(const char *name);
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrFailNextActionCreation();
 // The binding paths last suggested for `profile`, one per line, into `out`
 // (truncated to `capacity`); returns the size the whole text needs.
 extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrSuggestedBindings(const char *profile, char *out,

@@ -151,18 +151,10 @@ public final class Rewrite {
                                     super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/GuestFiles", "isDirectory", "(Ljava/io/File;)Z", false);
                                 } else if (opcode == Opcodes.INVOKESPECIAL && cls.equals("java/io/File") && method.equals("<init>")
                                         && (descriptor.equals("(Ljava/io/File;Ljava/lang/String;)V") || descriptor.equals("(Ljava/lang/String;Ljava/lang/String;)V"))) {
-                                    // parent, child -> parent, GuestFiles.child(parent, child)
+                                    // Choose the backing mount after joining: the child can be a cache.
                                     rewrite("java/io/File.<init> child path join");
-                                    super.visitInsn(Opcodes.DUP2);
-                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/GuestFiles", "child", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;", false);
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.POP);
-                                    if (descriptor.startsWith("(Ljava/lang/String;")) {
-                                        super.visitInsn(Opcodes.SWAP);
-                                        hostPath();
-                                        super.visitInsn(Opcodes.SWAP);
-                                    }
-                                    super.visitMethodInsn(opcode, cls, method, descriptor, itf);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/venture/runtime/GuestFiles", "join", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;", false);
+                                    super.visitMethodInsn(opcode, cls, method, "(Ljava/lang/String;)V", itf);
                                 } else if (opcode == Opcodes.INVOKESPECIAL && method.equals("<init>") && hostPathConstructor(cls, descriptor)) {
                                     // Android absolute paths (/storage/emulated/0/..., /data/user/0/<pkg>/...) that the
                                     // app hardcodes or gets from native code name the application's host directories.

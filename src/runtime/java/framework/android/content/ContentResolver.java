@@ -1,4 +1,7 @@
 package android.content;
+
+import com.venture.runtime.ContentChanges;
+
 public class ContentResolver {
   public static final String SCHEME_CONTENT = "content";
   public static final String SCHEME_ANDROID_RESOURCE = "android.resource";
@@ -22,21 +25,29 @@ public class ContentResolver {
       return null;
     }
   }
-  private record
-      Watch(android.net.Uri uri, boolean descendants, android.database.ContentObserver observer) {}
-  private final java.util.List<Watch> watches = new java.util.concurrent.CopyOnWriteArrayList<>();
+  public static final int NOTIFY_SYNC_TO_NETWORK = 1, NOTIFY_SKIP_NOTIFY_FOR_DESCENDANTS = 2,
+      NOTIFY_INSERT = 4, NOTIFY_UPDATE = 8, NOTIFY_DELETE = 16;
+
   public void registerContentObserver(
       android.net.Uri uri, boolean descendants, android.database.ContentObserver observer) {
-    watches.add(new Watch(uri, descendants, observer));
+    registerContentObserver(uri, descendants, observer, android.os.UserHandle.myUserId());
   }
   public void unregisterContentObserver(android.database.ContentObserver observer) {
-    watches.removeIf(w -> w.observer == observer);
+    ContentChanges.current().unregister(observer);
   }
   public void notifyChange(android.net.Uri uri, android.database.ContentObserver source) {
-    for (var w : watches)
-      if ((w.observer != source || w.observer.deliverSelfNotifications())
-          && (w.uri.equals(uri) || w.descendants && uri.toString().startsWith(w.uri + "/")))
-        w.observer.dispatchChange(w.observer == source, uri);
+    notifyChange(uri, source, NOTIFY_SYNC_TO_NETWORK);
+  }
+  @Deprecated
+  public void notifyChange(android.net.Uri uri, android.database.ContentObserver source, boolean syncToNetwork) {
+    notifyChange(uri, source, syncToNetwork ? NOTIFY_SYNC_TO_NETWORK : 0);
+  }
+  public void notifyChange(android.net.Uri uri, android.database.ContentObserver source, int flags) {
+    ContentChanges.current().notifyChange(uri, source, flags);
+  }
+  public void notifyChange(java.util.Collection<android.net.Uri> uris, android.database.ContentObserver source,
+      int flags) {
+    ContentChanges.current().notifyChange(uris, source, flags);
   }
   /** Provider queries; null when no provider serves the authority, as on Android. */
   public android.database.Cursor query(android.net.Uri uri, String[] projection, String selection,
@@ -100,7 +111,7 @@ public class ContentResolver {
   }
   public void registerContentObserver(android.net.Uri uri, boolean descendants,
                                       android.database.ContentObserver observer, int userHandle) {
-    registerContentObserver(uri, descendants, observer);
+    ContentChanges.current().register(uri, descendants, observer, userHandle);
   }
   /** A resource named by an android.resource URI (ImageView.setImageURI and similar). */
   public class OpenResourceIdResult {

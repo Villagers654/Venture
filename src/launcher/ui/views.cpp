@@ -427,20 +427,20 @@ void App::request_art(std::string_view id) {
   // package as the cache key. The library has already resolved these links.
   if (library_grid_.revision == library_revision_) {
     if (const auto* tile = library_grid_.find(id)) {
-      textures_->request(tile->game, !options_.offline, tile->store_id);
+      textures_->request(tile->game, artwork_directory(id), !options_.offline, tile->store_id);
       return;
     }
   }
   // Downloads, imports and pinned versions can refer to an unlisted app.
   const auto store = store_id_of(id);
   if (const auto* listing = game(id)) {
-    textures_->request(*listing, !options_.offline, store);
+    textures_->request(*listing, artwork_directory(id), !options_.offline, store);
   } else {
     meta::Game entry;
     entry.id = id;
     if (!store.empty() && store != id)
       if (const auto* linked = game(store)) entry.image = linked->image;
-    textures_->request(entry, !options_.offline, store);
+    textures_->request(entry, artwork_directory(id), !options_.offline, store);
   }
 }
 
@@ -524,6 +524,13 @@ void App::draw() {
   ImGui::PopStyleVar();
   // Keep zero spacing between the integrated titlebar, sidebar, and content panes.
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 0});
+
+  if (options_.launch_requested) {
+    draw_update();
+    ImGui::PopStyleVar();
+    ImGui::End();
+    return;
+  }
 
   // The on-device smoke tour only visits pages. An installed title is
   // required for the three game tabs. No preferences are edited.
@@ -968,10 +975,7 @@ void App::draw_sidebar(const std::vector<download::Job>& jobs) {
     gap(6);
   }
 
-  auto active = std::ranges::count_if(jobs, [](auto& j) {
-    return j.state == download::State::downloading || j.state == download::State::queued ||
-           j.state == download::State::checking;
-  });
+  auto active = std::ranges::count_if(jobs, &download::Job::active);
 
   struct Nav {
     const char* label;
@@ -1279,17 +1283,13 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
 
   // Filter chips; "Updates" appears when installed unpinned games have newer builds.
   size_t updates_count = grid.updates;
-  const auto in_progress = [](const download::Job& job) {
-    return job.state == download::State::downloading || job.state == download::State::queued ||
-           job.state == download::State::checking;
-  };
   // Match base_job's first base install per library id. Exclude active
   // downloads by walking the queue, even when every game has an update.
   std::unordered_map<std::string, const download::Job*> base_jobs;
   for (const auto& job : jobs) {
     if (!job.sku.empty() || !job.asset_id.empty()) continue;
     const auto id = job.pinned ? meta::version_id(job.app_id, job.binary_id) : job.app_id;
-    if (!base_jobs.try_emplace(id, &job).second || !in_progress(job)) continue;
+    if (!base_jobs.try_emplace(id, &job).second || !job.active()) continue;
     const auto* tile = grid.find(id);
     if (tile && tile->newer && !tile->pinned && (!tile->hidden || settings_.show_hidden)) --updates_count;
   }
@@ -1517,7 +1517,7 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
     bool running = running_.contains(g.id) && running_[g.id].process.active();
     auto found = base_jobs.find(g.id);
     const auto* job = found == base_jobs.end() ? nullptr : found->second;
-    bool downloading = job && in_progress(*job);
+    bool downloading = job && job->active();
     // An installed game with a newer build: a prominent pill badge in the top-right
     // corner that updates it, plus Update in the right-click menu. Pinned games show
     // a quiet lock mark instead of nagging with update prompts.
@@ -1740,7 +1740,7 @@ void App::draw_library(const std::vector<download::Job>& jobs) {
 // transferred size and speed under it. Paused progress is drawn muted.
 void App::download_progress(const download::Job& job, float width) {
   using download::State;
-  bool active = job.state == State::queued || job.state == State::checking || job.state == State::downloading;
+  bool active = job.active();
   bool measured = job.total && job.state != State::queued && job.state != State::checking;
   float frac = job.total ? float(double(job.done) / double(job.total)) : 0.f;
   float shown = anim(ImGui::GetID(("progress-" + job.app_id).c_str()), frac, 6.f);
@@ -1813,8 +1813,7 @@ void App::draw_game_page(const std::vector<download::Job>& jobs) {
   // --smoke-view running shows a running game's page for screenshots.
   bool running = (running_.contains(g.id) && running_[g.id].process.active()) || options_.smoke_view == "running";
   auto job = download::base_job(jobs, g.id);
-  bool downloading = job && (job->state == download::State::downloading || job->state == download::State::queued ||
-                             job->state == download::State::checking);
+  bool downloading = job && job->active();
 
   ImDrawList* dl = ImGui::GetWindowDrawList();
   ImVec2 origin = ImGui::GetWindowPos();
@@ -3189,8 +3188,7 @@ void App::draw_downloads(const std::vector<download::Job>& jobs) {
     std::string title = j.asset_name.empty() ? j.name : j.name + "  \xC2\xB7  " + j.asset_name;
     draw_text(dl, fonts().semibold, kBody, {x, text_y(fonts().semibold, kBody, mid - s(18))}, color::text,
               ellipsize(fonts().semibold, kBody, title, right - x - s(170)));
-    bool active = j.state == download::State::queued || j.state == download::State::checking ||
-                  j.state == download::State::downloading;
+    bool active = j.active();
     float fraction = j.total ? float(double(j.done) / double(j.total)) : 0.f;
     std::string state = j.importing && j.state == download::State::downloading ? tr("Importing") : state_label(j.state);
     if (j.state == download::State::downloading && j.total) state += std::format("  \xC2\xB7  {:.0f}%", fraction * 100);
@@ -3287,6 +3285,32 @@ void App::draw_settings() {
   if (shows(Feature::games_folder)) {
     setting_row(tr("Games folder"), "New downloads go here. Games already installed stay where they are.", field_w,
                 s(38), input("##games", &settings_games_, "", LocationUse::games));
+    divider();
+  }
+  if (shows(Feature::game_cache)) {
+    setting_row(tr("Game cache folder"), "", field_w, s(38), [&] {
+      const bool custom = !settings_.cache.empty();
+      const auto field = location_field("##game-cache", tr("With each game"), &settings_cache_,
+                                        field_w - (custom ? s(44) : 0));
+      if (custom) {
+        ImGui::SameLine(0, s(6));
+        if (icon_button("reset-game-cache", icons::cancel, tr("Store caches with each game"), 38)) {
+          action([&] { set_cache_location({}); });
+          return;
+        }
+      }
+      if (field.committed) {
+        const auto requested = std::exchange(settings_cache_, paths::utf8(settings_.cache));
+        action([&] { set_cache_location(paths::from_utf8(requested)); });
+      }
+      if (field.browse)
+        choose_location({}, LocationUse::cache, settings_cache_.empty()
+            ? paths::utf8(paths::launch_program().parent_path()) : settings_cache_);
+    }, [&] {
+      icon_button("game-cache-help", icons::info,
+                  tr("Leave empty to store caches with each game, or choose one folder for all games. Changing this setting leaves previous caches in place."),
+                  kHelpIcon);
+    });
     divider();
   }
   if (shows(Feature::adb_location)) {
@@ -3650,6 +3674,12 @@ void App::draw_settings() {
   setting_row(tr("Check for updates"), "Venture tells you when a new version is out.", s(44), s(24), [&] {
     if (toggle("updates", &settings_.check_updates)) action([&] { save_settings(); });
   });
+  if (shows(Feature::steam) && !venture::environment::getenv("FLATPAK_ID")) {
+    divider();
+    setting_row(tr("Show Venture updates when launching from shortcuts"), "", s(44), s(24), [&] {
+      if (toggle("shortcut-updates", &settings_.shortcut_updates)) action([&] { save_settings(); });
+    });
+  }
   divider();
   {
     // i18n: Update channels (Settings > Updates > Update channel): Stable offers full releases only, Experimental pre-releases too.
@@ -3898,6 +3928,8 @@ const library::HostDisplay* App::host_display() {
   }
   return host_display_ ? &*host_display_ : nullptr;
 }
+
+static void restart_note();
 
 void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const char* id) {
   ImGui::PushID(id);
@@ -4298,14 +4330,16 @@ void App::draw_display_rows(library::DisplaySettings& d, bool per_game, const ch
   for (const auto& [game, run] : running_) playing |= run.process.active();
   if (changed && playing) display_restart_note_ = true;
   if (!playing) display_restart_note_ = false;
-  if (display_restart_note_ || options_.smoke_view == "display-restart") {
-    divider();
-    ImGui::Dummy({0, s(10)});
-    text(fonts().regular, kBody, color::text2, tr("Restart the game to apply these changes."), false);
-    ImGui::Dummy({0, s(2)});
-  }
+  if (display_restart_note_ || options_.smoke_view == "display-restart") restart_note();
   ImGui::PopID();
   if (changed) action([this] { save_settings(); });
+}
+
+static void restart_note() {
+  divider();
+  ImGui::Dummy({0, s(10)});
+  text(fonts().regular, kBody, color::text2, tr("Restart the game to apply these changes."), false);
+  ImGui::Dummy({0, s(2)});
 }
 
 void App::draw_game_settings(const meta::Game& g, float width) {
@@ -4470,53 +4504,56 @@ void App::draw_game_advanced(const std::string& id, float width) {
 
 void App::draw_game_runtime_rows(const std::string& id) {
   ImGui::PushID("game-runtime");
-  // Looked up by id: saving drops an entry back at "Use global setting".
-  auto entry = [this, id]() -> library::DisplaySettings& {
-    return settings_.game_display.try_emplace(id, library::game_display_defaults()).first->second;
-  };
-  auto& d = entry();
   const float dw = s(kControlW);
-  bool changed = false;
-  // The global row's choices after "Use global setting" (an empty choice).
-  std::vector<std::string> ids{""};
-  ids.insert(ids.end(), std::begin(library::texture_compression_modes), std::end(library::texture_compression_modes));
+  // The first choice inherits the global setting. Build the dropdown from
+  // the same mode order as the global row, without allocating each frame.
+  constexpr auto& ids = library::texture_compression_modes;
   const char* modes[] = {tr("Use global setting"), tr("Always"), tr("Automatic"), tr("Off")};
+  static_assert(std::size(modes) == std::size(ids) + 1);
+  int choice = 0, threshold = 0;
+  if (auto it = settings_.game_display.find(id); it != settings_.game_display.end()) {
+    const auto& game = it->second;
+    auto mode = std::ranges::find(ids, game.texture_compression);
+    if (mode != std::end(ids)) choice = 1 + int(mode - std::begin(ids));
+    threshold = game.texture_compression_threshold;
+  }
+  const int previous = choice;
   setting_row(tr("Compress textures"), "", dw, s(38), [&] {
-    int choice = int(std::ranges::find(ids, d.texture_compression) - ids.begin()) % int(ids.size());
-    if (dropdown("textures", "", modes, int(std::size(modes)), &choice, dw)) {
-      auto apply = [this, entry, next = ids[choice]] {
-        auto& game = entry();
-        game.texture_compression = next;
-        // A threshold belongs to the game's own Automatic only.
-        if (next != "auto") game.texture_compression_threshold = 0;
-        save_settings();
-      };
-      // A change that takes the game's effective setting down from Always asks first.
-      auto effective = [&](const std::string& mode) {
-        return mode.empty() ? library::texture_compression_environment(settings_.texture_compression, 0, nullptr).first
-                            : mode;
-      };
-      if (settings_.texture_compression_warns(effective(d.texture_compression), effective(ids[choice])))
-        texture_warning_ = apply;
-      else action(apply);
-    }
+    dropdown("textures", "", modes, int(std::size(modes)), &choice, dw);
   });
-  // The game's own Automatic takes its own threshold or follows the global one.
-  if (d.texture_compression == "auto") {
+  bool changed = choice != previous;
+  if (!changed && choice && std::string_view(ids[choice - 1]) == "auto") {
     divider();
     static constexpr int percents[] = {0, 25, 50, 75, 90};
     const char* shares[] = {tr("Use global setting"), "25%", "50%", "75%", "90%"};
-    int choice = int(std::ranges::find(percents, d.texture_compression_threshold) - std::begin(percents));
-    if (choice == int(std::size(percents))) choice = 0;
+    int selected = int(std::ranges::find(percents, threshold) - std::begin(percents));
+    if (selected == int(std::size(percents))) selected = 0;
     setting_row(tr("Compression threshold"), "", dw, s(38), [&] {
-      if (dropdown("texture-threshold", "", shares, int(std::size(shares)), &choice, dw)) {
-        d.texture_compression_threshold = percents[choice];
+      if (dropdown("texture-threshold", "", shares, int(std::size(shares)), &selected, dw)) {
+        threshold = percents[selected];
         changed = true;
       }
     });
   }
+  if (auto run = running_.find(id); run != running_.end() && !display_restart_note_
+      && run->second.process.active() && run->second.texture_compression != settings_.texture_compression_for(id))
+    restart_note();
   ImGui::PopID();
-  if (changed) action([this] { save_settings(); });
+  if (!changed) return;
+
+  // Saving replaces settings_. Finish reading the rows first, then look up
+  // the game again when the change is accepted, possibly in a later frame.
+  const char* next = choice ? ids[choice - 1] : "";
+  auto apply = [this, id, next, threshold] {
+    auto& game = settings_.game_display.try_emplace(id, library::game_display_defaults()).first->second;
+    game.texture_compression = next;
+    game.texture_compression_threshold = game.texture_compression == "auto" ? threshold : 0;
+    save_settings();
+  };
+  const auto global = library::texture_compression_environment(settings_.texture_compression, 0, nullptr).first;
+  if (settings_.texture_compression_warns(previous ? ids[previous - 1] : global, choice ? next : global))
+    texture_warning_ = apply;
+  else action(apply);
 }
 
 // Signing in from any browser: Meta's link to open there. Its Continue button
@@ -5878,22 +5915,29 @@ void App::draw_cancel_download() {
   }
 }
 
-// Once per start: Flatpak updates itself, and offline or direct launches ask no one.
+// Once per start: Flatpak updates itself, and offline launches ask no one.
 void App::check_update() {
   if (update_checked_ || !worker_) return;
   update_checked_ = true;
   // The files a zip copy's last update replaced, once per start.
   static bool cleaned = false;
-  if (!std::exchange(cleaned, true) && update::method() == update::Method::folder)
+  if ((!options_.launch_requested || options_.after_update) && !std::exchange(cleaned, true) &&
+      update::method() == update::Method::folder)
     worker_->submit([](std::stop_token) -> Worker::Completion {
       update::finish_folder_update(paths::executable().parent_path());
       return [] {};
     });
-  if (!settings_.check_updates || options_.offline || options_.launch_requested ||
-      venture::environment::getenv("FLATPAK_ID"))
-    return;
+  if (!settings_.check_updates || options_.offline || venture::environment::getenv("FLATPAK_ID")) return;
+  // Keep the release lookup independent of the install scan and game startup.
+  Worker* lookup = worker_.get();
+  if (options_.launch_requested) {
+    if (options_.after_update || !settings_.shortcut_updates || !shows(Feature::steam)) return;
+    update_worker_ = std::make_unique<Worker>([this] { wake(); });
+    lookup = update_worker_.get();
+    shortcut_update_.check(SDL_GetTicks());
+  }
   const auto channel = settings_.experimental_updates ? update::Channel::experimental : update::Channel::stable;
-  worker_->submit([this, channel](std::stop_token stop) -> Worker::Completion {
+  lookup->submit([this, channel](std::stop_token stop) -> Worker::Completion {
     std::string tag, url;
     Json release;
     try {
@@ -5928,8 +5972,10 @@ void App::check_update() {
       // A check started before the channel changed is dropped.
       if (channel != (settings_.experimental_updates ? update::Channel::experimental : update::Channel::stable) ||
           !update::offered(tag, version_, channel) ||
-          !url.starts_with("https://github.com/Villagers654/Venture/releases/"))
+          !url.starts_with("https://github.com/Villagers654/Venture/releases/")) {
+        if (options_.launch_requested) shortcut_update_.checked(SDL_GetTicks(), false);
         return;
+      }
       log::info("launcher", "Venture {} is available on the {} channel", version,
                 channel == update::Channel::experimental ? "experimental" : "stable");
       update_ = Update{version, url};
@@ -5948,6 +5994,7 @@ void App::check_update() {
       // An older release's installer (Stable offered on a pre-release build) has no
       // unattended update mode: it shows its own pages.
       update_->unattended = update::newer_version(tag, version_);
+      if (options_.launch_requested) shortcut_update_.checked(SDL_GetTicks(), update_->show_dialog);
     };
   });
 }
@@ -5976,11 +6023,16 @@ void App::check_os_sdk() {
 // Downloads and checks the update off the UI thread; then starts it and quits.
 void App::start_update() {
   if (!update_ || update_->downloading || update_->method == update::Method::page) return;
-  for (const auto &[id, r] : running_)
-    if (!r.exit) {
-      update_->error = tr("Close your game first, then update.");
-      return;
-    }
+  // A game being prepared for launch has no entry in running_ yet.
+  if (!launch_pending_.empty() || std::ranges::any_of(running_, [](const auto &r) { return !r.second.exit; })) {
+    update_->error = tr("Close your game first, then update.");
+    return;
+  }
+  // Check the entire queue. A filtered snapshot can omit another account.
+  if (downloads_ && downloads_->busy()) {
+    update_->error = tr("Finish or pause downloads before updating Venture.");
+    return;
+  }
   if (!update_worker_) update_worker_ = std::make_unique<Worker>([this] { wake(); });
   update_->downloading = true;
   update_->error.clear();
@@ -5988,7 +6040,7 @@ void App::start_update() {
   update_->total->store(update_->file->size);
   update_worker_->submit([this, file = *update_->file, sums = *update_->sums, method = update_->method,
                           unattended = update_->unattended, done = update_->done, total = update_->total,
-                          folder = data_ / "updates"](std::stop_token stop) -> Worker::Completion {
+                          launch = options_.launch_package, folder = data_ / "updates"](std::stop_token stop) -> Worker::Completion {
     try {
       auto path = update::fetch(file, sums, folder, stop, [done, total](uint64_t d, uint64_t t) {
         done->store(d);
@@ -5996,23 +6048,24 @@ void App::start_update() {
       });
       if (method == update::Method::apk) {
         // Waits here for Android's confirmation; a completed install restarts Venture.
-        update::apply(method, path);
+        (void)update::apply(method, path);
         return [this] {
           if (update_) update_->downloading = false;
         };
       }
       if (method == update::Method::folder) {
         // Extracts and swaps the files here, off the UI thread; then the new launcher starts.
-        update::apply(method, path);
-        return [this, path] {
+        auto restart = update::apply(method, path, unattended, launch);
+        return [this, path, restart = std::move(restart)]() mutable {
+          restart_after_update = std::move(restart);
           log::info("launcher", "Updated Venture's files from {}; restarting", paths::utf8(path));
           exit_reason_ = "update";
           quit_ = true;
         };
       }
-      return [this, method, path, unattended] {
+      return [this, method, path, unattended, launch] {
         try {
-          update::apply(method, path, unattended);
+          restart_after_update = update::apply(method, path, unattended, launch);
           log::info("launcher", "Started the update from {}", paths::utf8(path));
           exit_reason_ = "update";
           quit_ = true;
@@ -6036,9 +6089,11 @@ void App::start_update() {
 }
 
 void App::draw_update() {
-  check_update();
-  check_os_sdk();
-  if (update_worker_) update_worker_->drain();
+  if (!options_.launch_requested) {
+    check_update();
+    check_os_sdk();
+    if (update_worker_) update_worker_->drain();
+  }
   // Waits for any other dialog, so it never stacks on one.
   if (update_ && update_->show_dialog && !ImGui::IsPopupOpen("Update available") &&
       !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
@@ -6053,7 +6108,9 @@ void App::draw_update() {
       // i18n: Title of the update dialog while the update downloads and installs; {0} is the new version.
       dialog_text(trf("Updating to Venture {0}", version),
                   // i18n: Message of the update dialog while the update downloads and installs.
-                  tr("Venture restarts after updating."),
+                  options_.launch_requested && (update_->method != update::Method::installer || update_->unattended)
+                      ? tr("Your game starts after the update.")
+                      : tr("Venture restarts after updating."),
                   dialog_icon::info(icons::update));
       if (total && done >= total)
         // i18n: Update progress once the download is complete and the files are being replaced.
@@ -6068,22 +6125,26 @@ void App::draw_update() {
       return;
     }
     std::string detail;
-    // i18n: Update dialog: {0} is the installed version. More text follows on the same line.
-    detail += trf("You're on {0}. ", version_);
-    if (update_ && update_->android_downgrade)
-      // i18n: Update dialog on a headset when Stable offers a release older than the installed pre-release.
-      detail += tr("Downgrading requires uninstalling Venture, which deletes its data.");
-    else if (!in_place)
-      detail += tr("Download from the release page.");
-    else if (update_->method == update::Method::installer && !update_->unattended)
-      detail += tr("Venture closes to update. Games and saves stay.");
-    else if (update_->method == update::Method::installer || update_->method == update::Method::folder)
-      // i18n: Update dialog on Windows: Update now downloads, installs and starts the new version.
-      detail += tr("Venture restarts after updating. Games and saves stay.");
-    else if (update_->method == update::Method::apk)
-      detail += tr("Confirm in Android to update and restart Venture.");
-    else
-      detail += tr("Venture replaces the AppImage and restarts.");
+    if (options_.launch_requested) {
+      detail = trf("Current version: {0}", version_);
+    } else {
+      // i18n: Update dialog: {0} is the installed version. More text follows on the same line.
+      detail += trf("You're on {0}. ", version_);
+      if (update_ && update_->android_downgrade)
+        // i18n: Update dialog on a headset when Stable offers a release older than the installed pre-release.
+        detail += tr("Downgrading requires uninstalling Venture, which deletes its data.");
+      else if (!in_place)
+        detail += tr("Download from the release page.");
+      else if (update_->method == update::Method::installer && !update_->unattended)
+        detail += tr("Venture closes to update. Games and saves stay.");
+      else if (update_->method == update::Method::installer || update_->method == update::Method::folder)
+        // i18n: Update dialog on Windows: Update now downloads, installs and starts the new version.
+        detail += tr("Venture restarts after updating. Games and saves stay.");
+      else if (update_->method == update::Method::apk)
+        detail += tr("Confirm in Android to update and restart Venture.");
+      else
+        detail += tr("Venture replaces the AppImage and restarts.");
+    }
     if (update::prerelease(version))
       // i18n: Update dialog when the offered version is a pre-release (experimental channel).
       detail += std::string("\n\n") + tr("Experimental release. May contain bugs.");
@@ -6095,27 +6156,67 @@ void App::draw_update() {
       text(fonts().regular, kSmall, color::danger, update_->error);
       ImGui::PopTextWrapPos();
     }
+    const bool shortcut = options_.launch_requested;
+    if (shortcut && shortcut_update_.counting_down()) {
+      const int seconds = shortcut_update_.seconds_left(SDL_GetTicks());
+      // i18n: A game launched from a shortcut starts automatically after the countdown.
+      dialog_progress(float(seconds) / ShortcutUpdate::countdown_seconds, false,
+                      trf("Game starts in {0} s.", seconds), "");
+    }
+    bool skip = !settings_.shortcut_updates;
+    bool skip_changed = false;
     bool news = false;
     const int clicked = dialog_footer(
-        {{tr("Not now")}, {in_place ? tr("Update now") : tr("Download"), Tone::primary, true,
-                           in_place ? icons::update : icons::download}},
+        {{shortcut ? tr("Play now") : tr("Not now")},
+         {in_place ? tr("Update now") : tr("Download"), Tone::primary, true, in_place ? icons::update : icons::download}},
         [&](float h) {
-          if (in_place)
+          if (shortcut) {
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (h - s(16)) * 0.5f);
+            skip_changed = checkbox("skip-shortcut-updates", tr("Don't ask again"), &skip, {}, true);
+          } else if (in_place)
             news = button((std::string(tr("What's new")) + "##update").c_str(), 0, Tone::secondary,
                           {button_width(tr("What's new")), h});
         });
-    if (news) action([url = update_->url] { open_url(url); });
-    if (clicked == 0) {
-      settings_.dismissed_update = version;
-      action([&] { save_settings(); });
-    } else if (clicked == 1 && in_place) {
-      start_update();
-    } else if (clicked == 1 && update_) {
-      action([url = update_->url] { open_url(url); });
+    if (skip_changed) {
+      try {
+        // Preserve changes made in a separate launcher window since startup.
+        auto latest = library::Settings::load(data_);
+        latest.shortcut_updates = !skip;
+        latest.save(data_);
+        settings_.shortcut_updates = !skip;
+      } catch (...) {
+        update_->error = exception_text();
+      }
     }
-    if (clicked == 0 || (clicked == 1 && !in_place)) {
-      if (update_) update_->show_dialog = false;
+    if (news) action([url = update_->url] { open_url(url); });
+    const bool back = shortcut && (ImGui::IsKeyPressed(ImGuiKey_Escape) ||
+                                   ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight));
+    if (clicked == 0 || back) {
+      if (shortcut) {
+        shortcut_update_.play();
+      } else {
+        settings_.dismissed_update = version;
+        action([&] { save_settings(); });
+      }
+      update_->show_dialog = false;
       ImGui::CloseCurrentPopup();
+    } else if (clicked == 1) {
+      if (shortcut) shortcut_update_.update();
+      if (in_place) {
+        start_update();
+      } else if (shortcut) {
+        try {
+          open_url(update_->url);
+          exit_reason_ = "update";
+          quit_ = true;
+        } catch (...) {
+          update_->error = exception_text();
+        }
+      } else {
+        action([url = update_->url] { open_url(url); });
+        update_->show_dialog = false;
+        ImGui::CloseCurrentPopup();
+      }
     }
     end_dialog();
   }
@@ -6878,8 +6979,9 @@ bool App::gear_vr_game(const meta::Game& g) {
   if (now < next) return gear;
   next = now + 2.0;
   std::string text;
-  if (std::error_code ec; fs::is_regular_file(app_facts_file(g.id), ec)) try {
-      text = paths::read(app_facts_file(g.id), 1 << 12);
+  const auto file = app_facts_file(g.id);
+  if (std::error_code ec; fs::is_regular_file(file, ec)) try {
+      text = paths::read(file, 1 << 12);
     } catch (const std::exception&) {
     }
   const Json facts = Json::parse(text, nullptr, false);

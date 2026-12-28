@@ -6,7 +6,11 @@
 // (0) or opaque (255) decode exactly: mode 6 shares each index between color and
 // alpha, so colors hidden under alpha 0 otherwise pull a cutout's alpha
 // (Batman: Arkham Shadow's combat icons showed their box).
+#ifdef TEXTURE_GROUP_32
+layout(local_size_x=8, local_size_y=4, local_size_z=1) in;
+#else
 layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
+#endif
 #ifdef TEXTURE_ADDRESS
 #extension GL_GOOGLE_include_directive : require
 #define BC7_OUTPUT
@@ -60,23 +64,33 @@ void chooseIndices() {
     uvec4 e0 = low * 2u + lowP, e1 = high * 2u + highP;
     vec4 base = vec4(e0), axis = vec4(e1) - base;
     float length2 = dot(axis * weight, axis);
+    vec4 step = axis * (1.0 / 64.0);
+
+    // setEndpoints preserves 0 at e0 and 255 at e1 when present in
+    // the block. Rounding keeps those values while delta * weight <= 31
+    // (or <= 32 for 255). The first eight mode 6 weights are
+    // 0, 4, 9, 13, 17, 21, 26, 30. The other eight are their complements.
+    uint delta = uint(abs(int(e1.w) - int(e0.w)));
+    int nearZero = delta <= 1u ? 7 : delta == 2u ? 3 : delta == 3u ? 2 : delta <= 7u ? 1 : 0;
+    int nearOne = delta == 8u ? 1 : nearZero;
     for (uint i = 0u; i < 16u; ++i) {
         float t = length2 > 0.0 ? dot((texels[i] - base) * weight, axis) / length2 : 0.0;
         int guess = clamp(int(t * 15.0 + 0.5), 0, 15);
-        // A transparent or opaque texel takes only an index that keeps its alpha.
-        bool exact = (texels[i].w == 0.0 || texels[i].w == 255.0) && e0.w != e1.w;
-        int first = exact ? 0 : max(guess - 1, 0), last = exact ? 15 : min(guess + 1, 15);
-        uint best = 0u; float bestError = 1e30;
-        for (int pass = exact ? 0 : 1; pass < 2; ++pass) {
-            for (int k = first; k <= last; ++k) {
-                uint w = indexWeight(uint(k));
-                vec4 d = vec4((e0 * (64u - w) + e1 * w + 32u) >> 6u) - texels[i];
-                if (pass == 0 && d.w != 0.0) continue;
-                float e = dot(d * weight, d);
-                if (e < bestError) { bestError = e; best = uint(k); }
-            }
-            if (bestError < 1e30) break;
-            first = max(guess - 1, 0); last = min(guess + 1, 15);
+        int first = max(guess - 1, 0), last = min(guess + 1, 15);
+        if (delta != 0u && (texels[i].w == 0.0 || texels[i].w == 255.0)) {
+            first = texels[i].w == 0.0 ? 0 : 15 - nearOne;
+            last = texels[i].w == 0.0 ? nearZero : 15;
+        }
+        // Subtract the integer texel before rounding. The offset and
+        // weighted step are exact multiples of 1/64 with magnitude below
+        // 256, so floor gives the same error as BC7's (sum + 32) >> 6.
+        vec4 origin = (base + 0.5) - texels[i];
+        uint best = uint(first); float bestError = 1e30;
+        for (int k = first; k <= last; ++k) {
+            uint w = indexWeight(uint(k));
+            vec4 d = floor(origin + step * float(w));
+            float e = dot(d * weight, d);
+            if (e < bestError) { bestError = e; best = uint(k); }
         }
         indices[i] = best;
     }

@@ -274,9 +274,7 @@ bool Manager::cancel_asset(std::string_view app, std::string_view binary,
   bool cancelled = false;
   for (auto& e : jobs_)
     if (e->job.app_id == app && e->job.binary_id == binary &&
-        e->job.account == account && e->job.asset_name == filename &&
-        (e->job.state == State::queued || e->job.state == State::checking ||
-         e->job.state == State::downloading)) {
+        e->job.account == account && e->job.asset_name == filename && e->job.active()) {
       e->cancel.request_stop();
       cancelled = true;
       if (e->job.state == State::queued) {
@@ -292,9 +290,7 @@ bool Manager::delete_asset(const fs::path& install, std::string_view app,
                            std::string_view binary, std::string_view filename) {
   std::lock_guard lock(mutex_);
   for (auto& e : jobs_)
-    if (e->job.app_id == app &&
-        (e->job.state == State::queued || e->job.state == State::checking ||
-         e->job.state == State::downloading))
+    if (e->job.app_id == app && e->job.active())
       throw std::runtime_error("Pause downloads before deleting an asset.");
   bool removed = remove_asset(install, app, binary, filename);
   std::erase_if(jobs_, [&](auto& e) {
@@ -328,8 +324,7 @@ void Manager::enqueue_job(std::string app, std::string name, fs::path root,
       if (e->removed)
         throw std::runtime_error(
             "The cancelled download is still stopping. Try again shortly.");
-      if (e->job.state == State::queued || e->job.state == State::checking ||
-          e->job.state == State::downloading)
+      if (e->job.active())
         return;
       e->job.state = State::queued;
       e->job.generation = next_generation_++;
@@ -373,9 +368,7 @@ void Manager::uninstall_addon(std::string_view app, const fs::path &root,
                               std::string_view binary, std::string_view sku) {
   std::lock_guard lock(mutex_);
   for (auto &e : jobs_)
-    if (e->job.app_id == app &&
-        (e->job.state == State::queued || e->job.state == State::checking ||
-         e->job.state == State::downloading))
+    if (e->job.app_id == app && e->job.active())
       throw std::runtime_error(
           "Pause this game's downloads before removing an add-on.");
   auto installs = library::scan(root);
@@ -395,9 +388,7 @@ void Manager::uninstall_addon(std::string_view app, const fs::path &root,
 bool Manager::refresh_catalog(const fs::path &root, const meta::Plan &catalog) {
   std::lock_guard lock(mutex_);
   for (auto &e : jobs_)
-    if (e->job.app_id == catalog.app_id &&
-        (e->job.state == State::queued || e->job.state == State::checking ||
-         e->job.state == State::downloading))
+    if (e->job.app_id == catalog.app_id && e->job.active())
       return false;
   library::refresh_catalog(root, catalog);
   return true;
@@ -566,10 +557,7 @@ void Manager::cancel_account(std::string_view key) {
 }
 bool Manager::busy() const {
   std::lock_guard lock(mutex_);
-  return std::ranges::any_of(jobs_, [](auto &e) {
-    return e->job.state == State::queued || e->job.state == State::checking ||
-           e->job.state == State::downloading;
-  });
+  return std::ranges::any_of(jobs_, [](const auto &e) { return e->job.active(); });
 }
 void Manager::run(std::stop_token shutdown) {
   while (!shutdown.stop_requested()) {

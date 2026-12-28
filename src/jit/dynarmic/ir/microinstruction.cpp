@@ -46,20 +46,14 @@ void Inst::SetArg(size_t index, Value value) noexcept {
     DEBUG_ASSERT(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)));
     //DEBUG_ASSERT(index < GetNumArgsOf(op) && "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
     //DEBUG_ASSERT(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)) && "Inst::SetArg: type {} of argument {} not compatible with operation {} ({})", value.GetType(), index, op, GetArgTypeOf(op, index));
-    if (!args[index].IsImmediate()) {
-        UndoUse(args[index]);
-    }
-    if (!value.IsImmediate()) {
-        Use(value);
-    }
+    UndoUse(args[index]);
+    Use(value);
     args[index] = value;
 }
 
 void Inst::ClearArgs() {
     for (auto& value : args) {
-        if (!value.IsImmediate()) {
-            UndoUse(value);
-        }
+        UndoUse(value);
         value = {};
     }
 }
@@ -69,9 +63,7 @@ void Inst::ReplaceUsesWith(Value replacement) {
 
     op = Opcode::Identity;
 
-    if (!replacement.IsImmediate()) {
-        Use(replacement);
-    }
+    Use(replacement);
 
     args[0] = replacement;
 }
@@ -81,31 +73,47 @@ void Inst::ReplaceOpcode(Opcode replacement) {
     op = replacement;
 }
 
+// Immediates and empty slots have no producer. Only an Identity can
+// hide an immediate. For other chains count the direct edge, since
+// identity removal will rewrite the edge and transfer the use later.
+static Inst* CountedProducer(const Value& value) {
+    auto* inst = value.GetInstIfPresent();
+    if (inst && inst->GetOpcode() == Opcode::Identity && value.IsImmediate())
+        return nullptr;
+    return inst;
+}
+
 void Inst::Use(const Value& value) {
-    value.GetInst()->use_count++;
+    auto* producer = CountedProducer(value);
+    if (!producer)
+        return;
+    producer->use_count++;
 
     if (IsAPseudoOperation(op)) {
         if (op == Opcode::GetNZCVFromOp) {
-            ASSERT(MayGetNZCVFromOp(value.GetInst()->GetOpcode()) && "This value doesn't support the GetNZCVFromOp pseduo-op");
+            ASSERT(MayGetNZCVFromOp(producer->GetOpcode()) && "This value doesn't support the GetNZCVFromOp pseduo-op");
         }
 
-        Inst* insert_point = value.GetInst();
+        Inst* insert_point = producer;
         while (insert_point->next_pseudoop) {
             insert_point = insert_point->next_pseudoop;
-            DEBUG_ASSERT(insert_point->GetArg(0).GetInst() == value.GetInst());
+            DEBUG_ASSERT(insert_point->GetArg(0).GetInst() == producer);
         }
         insert_point->next_pseudoop = this;
     }
 }
 
 void Inst::UndoUse(const Value& value) {
-    value.GetInst()->use_count--;
+    auto* producer = CountedProducer(value);
+    if (!producer)
+        return;
+    producer->use_count--;
 
     if (IsAPseudoOperation(op)) {
-        Inst* insert_point = value.GetInst();
+        Inst* insert_point = producer;
         while (insert_point->next_pseudoop != this) {
             insert_point = insert_point->next_pseudoop;
-            DEBUG_ASSERT(insert_point->GetArg(0).GetInst() == value.GetInst());
+            DEBUG_ASSERT(insert_point->GetArg(0).GetInst() == producer);
         }
         insert_point->next_pseudoop = next_pseudoop;
         next_pseudoop = nullptr;

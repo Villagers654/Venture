@@ -86,6 +86,10 @@ struct Jit::Impl final {
         current_state.pc = value;
     }
 
+    RegisterView BorrowRegisters() {
+        return {current_state.reg, current_state.sp, current_state.vec};
+    }
+
     std::uint64_t SP() const {
         return current_state.sp;
     }
@@ -245,6 +249,10 @@ void Jit::HaltExecution(HaltReason hr) {
 
 void Jit::ClearHalt(HaltReason hr) {
     impl->ClearHalt(hr);
+}
+
+Jit::RegisterView Jit::BorrowRegisters() {
+    return impl->BorrowRegisters();
 }
 
 std::uint64_t Jit::GetSP() const {

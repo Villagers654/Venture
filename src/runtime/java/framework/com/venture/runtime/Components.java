@@ -6,6 +6,8 @@ import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.res.AssetManager;
+import android.content.res.Resources;
 
 /**
  * The component model AppMain, LocalServices and the host services drive: the
@@ -18,6 +20,11 @@ public final class Components {
 
   /** Before the application's environment is created. */
   public static void configureProcess() {}
+
+  // Share the table already parsed for the manifest with the app's contexts.
+  static Resources newResources(ResourceTable table) {
+    return new Resources(new AssetManager(table), null, null);
+  }
 
   /** After the application's environment is created. */
   public static void configured(RuntimeEnvironment env) {}
@@ -42,28 +49,29 @@ public final class Components {
   public static void attachApplication(Application application) { application.ventureAttach(new Context()); }
 
   /** Constructs and attaches the activity an intent resolved to; it is not launched yet. */
-  public static Activity createActivity(Intent intent, ActivityInfo resolved, Activity caller, int request)
+  public static Activity createActivity(Intent intent, ActivityInfo resolved, Object retained)
       throws ReflectiveOperationException {
     var env = RuntimeEnvironment.get();
     String className = resolved.targetActivity == null ? intent.getComponent().getClassName() : resolved.targetActivity;
     Activity activity = (Activity) env.loader.loadClass(className).getDeclaredConstructor().newInstance();
-    activity.ventureAttach(env.application);
+    activity.ventureAttach(env.application, retained);
     activity.setIntent(intent);
-    activity.ventureSetResultCaller(caller, request);
-    String name = intent.getComponent().getClassName();
-    for (var info : env.manifest.activities)
-      if (info.name.equals(name) && info.theme != 0) {
-        activity.setTheme(info.theme);
-        break;
-      }
+    if (resolved.theme != 0) activity.setTheme(resolved.theme);
     return activity;
   }
 
-  public static void launch(Activity activity) { activity.performLaunch(); }
+  public static void launch(Activity activity, android.os.Bundle state) { activity.ventureCreate(state); }
+  public static void cancel(Activity activity) { activity.ventureCancel(); }
   public static void pause(Activity activity) { activity.performPause(); }
   public static void stop(Activity activity) { activity.performStop(); }
+  public static void restart(Activity activity) { activity.ventureRestart(); }
+  public static boolean visible(Activity activity) { return activity.ventureVisible(); }
+  public static void showPaused(Activity activity) { activity.ventureShowPaused(); }
   public static void resume(Activity activity) { activity.performResume(); }
-  public static void deliverResult(Activity activity) { activity.ventureDeliverResult(); }
+  public static Object retain(Activity activity, android.os.Bundle state) { return activity.ventureRetain(state); }
+  public static void result(Activity caller, String who, int request, int code, Intent data) {
+    caller.ventureResult(request, code, data);
+  }
 
   public static void displayPeriodChanged(long period) { android.view.Choreographer.displayPeriodChanged(period); }
 

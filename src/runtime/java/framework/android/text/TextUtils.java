@@ -15,12 +15,15 @@ public final class TextUtils {
     if (s instanceof String text) text.getChars(start, end, dest, offset);
     else if (s instanceof StringBuilder builder) builder.getChars(start, end, dest, offset);
     else if (s instanceof StringBuffer buffer) buffer.getChars(start, end, dest, offset);
+    else if (s instanceof GetChars bulk) bulk.getChars(start, end, dest, offset);
     else for (int i = start; i < end; i++) dest[offset++] = s.charAt(i);
   }
   public static String substring(CharSequence s, int start, int end) {
     if (s instanceof String text) return text.substring(start, end);
     if (s instanceof StringBuilder builder) return builder.substring(start, end);
     if (s instanceof StringBuffer buffer) return buffer.substring(start, end);
+    if (s.getClass() == SpannableStringBuilder.class) return ((SpannableStringBuilder) s).substring(start, end);
+    if (s instanceof SpannableStringInternal fixed) return fixed.toString().substring(start, end);
     char[] chars = new char[end - start];
     getChars(s, start, end, chars, 0);
     return new String(chars);
@@ -94,8 +97,14 @@ public final class TextUtils {
   /** AOSP: which requested CAP_MODE_* apply to text typed at off (start of a paragraph, word or sentence). */
   public static int getCapsMode(CharSequence cs, int off, int reqModes) {
     if (off < 0) return 0;
-    int mode = (reqModes & CAP_MODE_CHARACTERS) != 0 ? CAP_MODE_CHARACTERS : 0;
+    int mode = reqModes & CAP_MODE_CHARACTERS;
     if ((reqModes & (CAP_MODE_WORDS | CAP_MODE_SENTENCES)) == 0) return mode;
+    // The common query is in the middle of a word. There is no
+    // punctuation or whitespace to scan after a letter or number.
+    if (off > 0 && Character.isLetterOrDigit(cs.charAt(off - 1))) return mode;
+    return scanCapsMode(cs, off, reqModes, mode);
+  }
+  private static int scanCapsMode(CharSequence cs, int off, int reqModes, int mode) {
     int i = off;
     char c;
     // Back over allowed opening punctuation.
@@ -216,6 +225,24 @@ public final class TextUtils {
   public static String[] split(String text, java.util.regex.Pattern pattern) {
     return text.isEmpty() ? new String[0] : pattern.split(text, -1);
   }
+  public static CharSequence stringOrSpannedString(CharSequence source) {
+    if (source == null) return null;
+    return source instanceof Spanned ? SpannedString.valueOf(source) : source.toString();
+  }
+  public static CharSequence concat(CharSequence... parts) {
+    if (parts.length == 0) return "";
+    if (parts.length == 1) return parts[0];
+    for (CharSequence part : parts) {
+      if (part instanceof Spanned) {
+        var all = new SpannableStringBuilder();
+        for (CharSequence text : parts) all.append(text);
+        return new SpannedString(all);
+      }
+    }
+    var text = new StringBuilder();
+    for (CharSequence part : parts) text.append(part);
+    return text.toString();
+  }
   /** Copies spans of {@code kind} overlapping [start, end) to {@code dest} at {@code destOffset}. */
   public static void copySpansFrom(Spanned source, int start, int end, Class kind, Spannable dest, int destOffset) {
     if (kind == null) kind = Object.class;
@@ -228,17 +255,13 @@ public final class TextUtils {
   public static int getLayoutDirectionFromLocale(java.util.Locale locale) {
     if (locale == null || locale.equals(java.util.Locale.ROOT)) return android.util.LayoutDirection.LTR;
     String script = locale.getScript();
-    if (script.isEmpty()) {
-      script = switch (locale.getLanguage()) {
-        case "ar", "fa", "ur", "ps", "sd", "ug", "ckb" -> "Arab";
-        case "he", "iw", "yi", "ji" -> "Hebr";
-        case "dv" -> "Thaa";
-        case "syr" -> "Syrc";
-        default -> "";
-      };
-    }
+    if (script.isEmpty())
+      script = com.venture.runtime.LocaleData.script(locale.getLanguage(), locale.getCountry());
     return switch (script) {
-      case "Arab", "Hebr", "Thaa", "Syrc", "Nkoo", "Adlm", "Rohg", "Mand", "Samr" -> android.util.LayoutDirection.RTL;
+      case "Arab", "Hebr", "Thaa", "Syrc", "Nkoo", "Adlm", "Rohg", "Mand", "Samr",
+          "Armi", "Avst", "Chrs", "Elym", "Hatr", "Hung", "Khar", "Lydi", "Mani", "Mend",
+          "Merc", "Mero", "Narb", "Nbat", "Orkh", "Palm", "Phli", "Phlp", "Phnx", "Prti",
+          "Sarb", "Sogd", "Sogo", "Yezi" -> android.util.LayoutDirection.RTL;
       default -> android.util.LayoutDirection.LTR;
     };
   }

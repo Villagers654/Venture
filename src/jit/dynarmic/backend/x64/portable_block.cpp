@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "dynarmic/backend/x64/portable_block.h"
+#include "dynarmic/backend/compile_counters.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,7 +25,8 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr u32 magic = 0x32425056;  // "VPB2"
+constexpr u32 magic = 0x32425056;       // "VPB2"
+constexpr u32 leaf_magic = 0x33425056;  // "VPB3", optional leaf boundary
 
 // Integers are LEB128 varints; guest addresses and descriptors are zigzag
 // deltas from the block's own descriptor, so a record is mostly its code.
@@ -34,7 +36,7 @@ bool GuestValued(PortableRefKind kind) { return kind == PortableRefKind::Svc || 
 
 class Writer {
 public:
-    std::vector<u8> bytes;
+    std::vector<u8>& bytes;
     u64 base = 0;
     template<typename T>
     void Put(T value) {
@@ -132,15 +134,25 @@ public:
 }  // namespace
 
 std::vector<u8> SerializePortableBlock(const PortableBlock& block) {
-    Writer w;
-    w.bytes.reserve(block.hot.size() + block.cold.size() + block.relocs.size() * 8 + 64);
-    w.Put<u32>(magic);
+    std::vector<u8> bytes;
+    SerializePortableBlock(block, bytes);
+    return bytes;
+}
+
+static void Serialize(const PortableBlockMetadata& block, std::span<const u8> hot,
+                      std::span<const u8> cold, std::vector<u8>& bytes) {
+    bytes.clear();
+    Writer w{bytes};
+    w.bytes.reserve(hot.size() + cold.size() + block.relocs.size() * 8 + 64);
+    w.Put<u32>(block.leaf_size ? leaf_magic : magic);
     w.Put<u64>(block.descriptor);
     w.base = block.descriptor;
     w.V(block.size);
+    if (block.leaf_size)
+        w.V(block.leaf_size);
     w.Put<u64>(block.code_hash);
-    w.PutBytes(block.hot);
-    w.PutBytes(block.cold);
+    w.PutBytes(hot);
+    w.PutBytes(cold);
     w.V(block.relocs.size());
     for (const auto& r : block.relocs) {
         w.V(r.site);
@@ -189,21 +201,32 @@ std::vector<u8> SerializePortableBlock(const PortableBlock& block) {
     w.V(block.modules.size());
     for (const auto& m : block.modules)
         w.PutBytes({reinterpret_cast<const u8*>(m.data()), m.size()});
-    return std::move(w.bytes);
 }
 
-bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlock& block) {
+void SerializePortableBlock(const PortableBlock& block, std::vector<u8>& bytes) {
+    Serialize(block, block.hot, block.cold, bytes);
+}
+
+void SerializePortableBlock(const PortableBlockView& block, std::vector<u8>& bytes) {
+    Serialize(block, block.hot, block.cold, bytes);
+}
+
+static bool Deserialize(std::span<const u8> bytes, PortableBlockMetadata& block,
+                        std::span<const u8>& hot, std::span<const u8>& cold) {
     Reader r{bytes};
-    if (r.Get<u32>() != magic || !r.ok)
+    const u32 version = r.Get<u32>();
+    if ((version != magic && version != leaf_magic) || !r.ok)
         return false;
     block.descriptor = r.Get<u64>();
     r.base = block.descriptor;
     block.size = u32(r.V());
+    const u64 leaf_size = version == leaf_magic ? r.V() : 0;
+    if (leaf_size > block.size)
+        return false;
+    block.leaf_size = u32(leaf_size);
     block.code_hash = r.Get<u64>();
-    const auto hot = r.GetBytes();
-    const auto cold = r.GetBytes();
-    block.hot.assign(hot.begin(), hot.end());
-    block.cold.assign(cold.begin(), cold.end());
+    hot = r.GetBytes();
+    cold = r.GetBytes();
     block.relocs.resize(r.GetCount());
     for (auto& x : block.relocs) {
         x.site = u32(r.V());
@@ -212,7 +235,7 @@ bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlock& block) {
         x.size = bits >> 1;
         x.addend = s32(r.S());
         x.target = r.GetRef();
-        const auto& part = x.cold ? block.cold : block.hot;
+        const auto& part = x.cold ? cold : hot;
         if ((x.size != 1 && x.size != 4 && x.size != 8) || x.site > part.size() || x.size > part.size() - x.site)
             r.ok = false;
     }
@@ -222,9 +245,13 @@ bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlock& block) {
         const u8 type = r.Get<u8>();
         x.type = static_cast<PortableLink::Type>(type);
         x.target = r.Guest();
-        const size_t n = type == 3 ? 10 : type == 2 ? 5 : 6;
-        if (type > static_cast<u8>(PortableLink::Type::MovRcx) || x.site > block.hot.size() || block.hot.size() - x.site < n)
+        const size_t n = LinkSiteSize(x.type);
+        if (!n || x.site > hot.size() || hot.size() - x.site < n) {
             r.ok = false;
+        } else if (x.type == PortableLink::Type::JccRel32 &&
+                   (x.site < 2 || hot[x.site - 2] != 0x0f || (hot[x.site - 1] & 0xf0) != 0x80)) {
+            r.ok = false;
+        }
     }
     block.fastmem.resize(r.GetCount());
     for (auto& x : block.fastmem) {
@@ -247,7 +274,7 @@ bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlock& block) {
             op.reg = r.Get<u8>();
             op.stack_offset = static_cast<size_t>(r.V());
         }
-        if (x.begin > x.end || x.end > block.hot.size())
+        if (x.begin > x.end || x.end > hot.size())
             r.ok = false;
     }
     block.ranges.resize(r.GetCount());
@@ -265,7 +292,23 @@ bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlock& block) {
         const auto name = r.GetBytes();
         m.assign(reinterpret_cast<const char*>(name.data()), name.size());
     }
-    return r.ok && r.rest.empty() && block.size <= block.hot.size();
+    return r.ok && r.rest.empty() && block.size <= hot.size();
+}
+
+bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlock& block) {
+    std::span<const u8> hot, cold;
+    if (!Deserialize(bytes, block, hot, cold))
+        return false;
+    block.hot.assign(hot.begin(), hot.end());
+    block.cold.assign(cold.begin(), cold.end());
+    return true;
+}
+
+bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlockView& block) {
+    if (Deserialize(bytes, block, block.hot, block.cold))
+        return true;
+    block.hot = block.cold = {};
+    return false;
 }
 
 std::optional<PortableBlock> DeserializePortableBlock(std::span<const u8> bytes) {
@@ -370,6 +413,8 @@ std::string ComparePortableBlocks(std::span<const u8> expected_bytes, std::span<
     auto expected = DeserializePortableBlock(expected_bytes), actual = DeserializePortableBlock(actual_bytes);
     if (!expected || !actual)
         return "unreadable";
+    if (expected->leaf_size != actual->leaf_size)
+        return "leaf boundary";
     char text[256];
     // An unlinked exit stub lands in the cold part of whichever block first needs
     // it, so cold parts may differ by whole stubs; compare the rest without them.
@@ -430,35 +475,32 @@ std::map<std::string, u64>& Stats() {
 }
 }  // namespace
 
-// Every install and capture counts one of these: no lock on that path.
-static std::atomic<u64> installed_count{0}, captured_count{0};
-
 void PortableStat(const char* outcome) {
-    if (outcome && !std::strcmp(outcome, "installed"))
-        return void(installed_count.fetch_add(1, std::memory_order_relaxed));
     if (outcome && !std::strcmp(outcome, "captured"))
-        return void(captured_count.fetch_add(1, std::memory_order_relaxed));
+        return void(LocalCompileCounters().captured.fetch_add(1, std::memory_order_relaxed));
     std::lock_guard lock{stats_mutex};
     ++Stats()[outcome ? outcome : "?"];
 }
 
-static std::atomic<long long> install_ns{0}, install_count{0}, translate_ns{0}, translate_count{0};
-
-void PortableTime(bool installed, long long nanoseconds) {
-    (installed ? install_ns : translate_ns).fetch_add(nanoseconds, std::memory_order_relaxed);
-    (installed ? install_count : translate_count).fetch_add(1, std::memory_order_relaxed);
-}
-
 std::string PortableStatsReport() {
     std::lock_guard lock{stats_mutex};
+    u64 captured = 0;
+    long long install_ns = 0, install_count = 0, translate_ns = 0, translate_count = 0;
+    for (const auto& slot : compile_counters) {
+        captured += slot.captured.load(std::memory_order_relaxed);
+        install_ns += slot.install_ns.load(std::memory_order_relaxed);
+        install_count += slot.install_count.load(std::memory_order_relaxed);
+        translate_ns += slot.translate_ns.load(std::memory_order_relaxed);
+        translate_count += slot.translate_count.load(std::memory_order_relaxed);
+    }
     std::string result;
     char times[160];
     std::snprintf(times, sizeof(times), "install avg %.1f us (%.2f s), translate avg %.1f us (%.2f s)",
                   install_count ? install_ns / 1e3 / install_count : 0.0, install_ns / 1e9, translate_count ? translate_ns / 1e3 / translate_count : 0.0, translate_ns / 1e9);
     result = times;
     auto stats = Stats();
-    if (const u64 n = installed_count.load()) stats["installed"] += n;
-    if (const u64 n = captured_count.load()) stats["captured"] += n;
+    if (install_count) stats["installed"] += install_count;
+    if (captured) stats["captured"] += captured;
     for (const auto& [outcome, count] : stats)
         result += ", " + outcome + " " + std::to_string(count);
     return result;
@@ -531,6 +573,7 @@ std::optional<std::pair<size_t, u64>> FindHostModule(u64 address) {
 }
 
 void PortableCapture::Reset() {
+    leaf_size = 0;
     events.clear();
     svcs.clear();
     links.clear();

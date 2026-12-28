@@ -1,10 +1,18 @@
 // Exact lane-extraction fixtures: poisoned upper lanes, shared source uses,
 // integer and scalar-FP consumers. Expected bits are independent of the JIT.
 #include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/backend/x64/host_feature.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+#include <tests/A32/testenv.h>
+#include <algorithm>
+#include <bit>
+#include <cstring>
 #include <array>
+#include <chrono>
 #include <cstdio>
+#include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <utility>
 namespace {
@@ -130,9 +138,365 @@ void upper_snan_fixture(Cpu& cpu, std::uint32_t fpcr) {
   for(unsigned i=0;i<32;++i) require(jit.GetVector(i)==expected_v[i],"upper-lane SNaN vector bits");
   require(jit.GetFpsr()==fpsr,"upper-lane SNaN FPSR");
 }
+
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+
+enum class Kind { Widen, Min, Max, Mask, Pair, Add };
+struct Reduction {
+  const char* name;
+  u32 opcode;
+  Kind kind;
+  bool sign = false;
+};
+
+constexpr Reduction reductions[]{
+    {"saddlv", 0x0e303800, Kind::Widen, true}, {"uaddlv", 0x2e303800, Kind::Widen},
+    {"sminv", 0x0e31a800, Kind::Min, true}, {"uminv", 0x2e31a800, Kind::Min},
+    {"smaxv", 0x0e30a800, Kind::Max, true}, {"umaxv", 0x2e30a800, Kind::Max},
+    {"saddlp", 0x0e202800, Kind::Pair, true}, {"uaddlp", 0x2e202800, Kind::Pair},
+    {"mask", 0x2e30a800, Kind::Mask}, {"addv", 0x0e31b800, Kind::Add}};
+
+u64 mask(unsigned width) { return width == 64 ? ~u64(0) : (u64(1) << width) - 1; }
+
+// Independent scalar model. A D input ignores the top 64 bits. Long sums
+// return twice the element width. Every result clears all remaining bits.
+A64::Vector reduce(Reduction op, unsigned width, unsigned lanes, A64::Vector data) {
+  A64::Vector pairs{};
+  std::int64_t result = 0;
+  for (unsigned i = 0; i < lanes; ++i) {
+    const auto raw = (data[i * width / 64] >> (i * width % 64)) & mask(width);
+    const bool negative = raw >> (width - 1);
+    std::int64_t value = static_cast<std::int64_t>(raw);
+    if (op.sign && negative) value -= std::int64_t(1) << width;
+    if (op.kind == Kind::Mask) value = negative ? mask(width) : 0;
+    if (op.kind == Kind::Pair) {
+      if (i % 2 == 0) result = value;
+      else {
+        const auto bit = (i - 1) * width;
+        pairs[bit / 64] |= (u64(result + value) & mask(width * 2)) << (bit % 64);
+      }
+    } else if (op.kind == Kind::Widen || op.kind == Kind::Add) {
+      result += value;
+    } else if (!i || (op.kind == Kind::Min ? value < result : value > result)) {
+      result = value;
+    }
+  }
+  if (op.kind == Kind::Pair) return pairs;
+  return {u64(result) & mask(op.kind == Kind::Widen ? width * 2 : width), 0};
 }
-int main() {
+
+// Check each signed predicate lane directly, including the doubleword forms
+// and register-register compares with equal inputs and opposite signs.
+unsigned comparison_checks(A64::Jit& jit, Callbacks& cb, std::mt19937_64& rng) {
+  constexpr u32 cmlt_zero = 0x0e20a800, cmge_zero = 0x2e208800, cmge_v2 = 0x0e223c00;
+  unsigned cases = 0;
+  for (u32 op : {cmlt_zero, cmge_zero, cmge_v2}) for (u32 size = 0; size < 4; ++size) for (bool q : {false, true}) {
+    if (!q && size == 3) continue;
+    const unsigned width = 8u << size, lanes = (q ? 128 : 64) / width;
+    const u64 sign = u64(1) << (width - 1);
+    const u32 shape = size << 22 | u32(q) << 30;
+    for (u32 dest : {0u, 1u}) {
+      const auto pc = base + 4 * cb.words.size();
+      cb.words.insert(cb.words.end(), {op | shape | dest, 0xd4000001});
+      for (unsigned i = 0; i < 256; ++i) {
+        const A64::Vector data = i ? A64::Vector{rng(), rng()} : A64::Vector{};
+        const A64::Vector rhs = i % 8 ? A64::Vector{rng(), rng()} : data;
+        A64::Vector expected{};
+        for (unsigned j = 0; j < lanes; ++j) {
+          const unsigned word = j * width / 64, shift = j * width % 64;
+          const u64 a = (data[word] >> shift) & mask(width);
+          const u64 b = op == cmge_v2 ? (rhs[word] >> shift) & mask(width) : 0;
+          if (op == cmlt_zero ? (a & sign) != 0 : (a ^ sign) >= (b ^ sign))
+            expected[word] |= mask(width) << shift;
+        }
+        jit.SetVector(0, data);
+        jit.SetVector(1, {~u64(0), ~u64(0)});
+        jit.SetVector(2, rhs);
+        jit.SetPC(pc);
+        jit.ClearHalt(HaltReason::UserDefined1);
+        require(Has(jit.Run(), HaltReason::UserDefined1), "compare SVC");
+        require(jit.GetVector(dest) == expected && jit.GetVector(2) == rhs, "signed vector compare");
+        ++cases;
+      }
+    }
+  }
+  return cases;
+}
+
+void reduction_checks(bool baseline, bool cache) {
+  Callbacks cb;
+  auto config = Cpu::configuration(cb, !baseline, true, cache, true);
+  if (baseline) config.disabled_host_features = ~u32(0);
+  A64::Jit jit(config);
+  cb.jit = &jit;
+  std::mt19937_64 rng(42);
+  unsigned cases = 0;
+  for (auto op : reductions) for (u32 size = 0; size < 3; ++size) for (bool q : {false, true}) {
+    if (!q && size == 2 && op.kind != Kind::Pair) continue;
+    const unsigned width = 8u << size, lanes = (q ? 128 : 64) / width;
+    const u32 shape = size << 22 | u32(q) << 30;
+    for (u32 dest : {0u, 1u}) {
+      const auto pc = base + 4 * cb.words.size();
+      if (op.kind == Kind::Mask) cb.words.push_back(0x0e20a800 | shape);  // CMLT V0,V0,#0
+      cb.words.insert(cb.words.end(), {op.opcode | shape | dest, 0xd4000001});
+      for (unsigned i = 0; i < 256; ++i) {
+        A64::Vector data{rng(), rng()};
+        if (i < 6) {
+          constexpr u64 edges[]{0, ~u64(0), 0x8080808080808080, 0x7fff7fff7fff7fff, 0x8000000080000000, 0x7fffffff7fffffff};
+          data = {edges[i], edges[i]};
+        } else if (i < 6 + lanes * 2) {
+          const unsigned lane = (i - 6) / 2;
+          data = {0, 0};
+          data[lane * width / 64] = (mask(width) >> (i & 1)) << (lane * width % 64);
+        }
+        jit.SetVector(0, data);
+        jit.SetVector(1, {~u64(0), ~u64(0)});
+        jit.SetPstate(0xb0000000);
+        jit.SetFpsr(0x08000011);
+        jit.SetPC(pc);
+        jit.ClearHalt(HaltReason::UserDefined1);
+        require(Has(jit.Run(), HaltReason::UserDefined1), "reduction SVC");
+        const A64::Vector expected = reduce(op, width, lanes, data);
+        if (jit.GetVector(dest) != expected)
+          throw std::runtime_error(std::string(op.name) + " reduction case " + std::to_string(cases));
+        if (dest != 0 && op.kind != Kind::Mask) require(jit.GetVector(0) == data, "reduction changed source");
+        require(jit.GetPstate() == 0xb0000000 && jit.GetFpsr() == 0x08000011, "reduction changed flags");
+        ++cases;
+      }
+    }
+  }
+  cases += comparison_checks(jit, cb, rng);
+  std::printf("jit_neon_reductions: %u cases passed, baseline=%d cache=%d\n", cases, baseline, cache);
+}
+
+enum class Narrow { Unsigned, Signed, ToUnsigned };
+struct NarrowOp {
+  Narrow kind;
+  const char* name;
+  u32 a64;
+  u32 a32;
+};
+constexpr NarrowOp narrows[]{
+    {Narrow::Unsigned, "uqxtn", 0x2e214820, 0xf3b202c2},
+    {Narrow::Signed, "sqxtn", 0x0e214820, 0xf3b20282},
+    {Narrow::ToUnsigned, "sqxtun", 0x2e212820, 0xf3b20242},
+};
+constexpr u32 qc = 1u << 27;
+constexpr u64 poison = 0x57a9658cda0b3c6full;
+
+// Compute each destination lane in isolation. Only the scalar lane can
+// affect QC in a scalar instruction, even if every other lane overflows.
+std::pair<u64, u32> narrow_result(Narrow kind, unsigned width, A64::Vector data, bool scalar = false) {
+  const unsigned bits = width / 2;
+  const std::int64_t limit = std::int64_t{1} << (bits - 1);
+  u64 result = 0;
+  u32 flags = 0;
+  for (unsigned i = 0; i < (scalar ? 1u : 128 / width); ++i) {
+    const u64 raw = (data[i * width / 64] >> (i * width % 64)) & mask(width);
+    u64 value;
+    if (kind == Narrow::Unsigned) {
+      value = std::min(raw, mask(bits));
+      if (value != raw) flags = qc;
+    } else {
+      const auto sign = u64{1} << (width - 1);
+      const auto x = std::bit_cast<std::int64_t>((raw ^ sign) - sign);
+      const auto clipped = kind == Narrow::Signed
+          ? std::clamp(x, -limit, limit - 1)
+          : std::clamp<std::int64_t>(x, 0, mask(bits));
+      if (x != clipped) flags = qc;
+      value = u64(clipped) & mask(bits);
+    }
+    result |= value << (i * bits);
+  }
+  return {result, flags};
+}
+
+A64::Vector narrow_input(unsigned width, unsigned index, std::mt19937_64& random) {
+  const auto top = mask(width / 2);
+  const auto sign = (top + 1) / 2;
+  const auto full = mask(width);
+  const u64 edges[]{0, 1, sign - 1, sign, top - 1, top, top + 1, full / 2, full / 2 + 1,
+                    full - sign, full - sign + 1, full - 1, full};
+  const auto lanes = 128 / width;
+  if (index >= std::size(edges) * lanes) return {random(), random()};
+  // Poison one lane at a time, including the last lane of each vector.
+  const unsigned lane = index % lanes;
+  A64::Vector data{};
+  data[lane * width / 64] = edges[index / lanes] << (lane * width % 64);
+  return data;
+}
+
+void narrow_checks(u32 disabled) {
+  Callbacks cb;
+  auto config = Cpu::configuration(cb, true, true, true, true);
+  config.disabled_host_features = disabled;
+  A64::Jit jit(config);
+  cb.jit = &jit;
+  ArmTestEnv env;
+  A32::UserConfig arm;
+  arm.callbacks = &env;
+  arm.disabled_host_features = disabled;
+  A32::Jit jit32(arm);
+  std::mt19937_64 random(0x44);
+  unsigned checks = 0;
+  for (auto op : narrows) for (unsigned size = 0; size < 3; ++size) {
+    const unsigned width = 16u << size;
+    for (auto shape : {0u, 0x40000000u, 0x50000000u}) for (u32 dest : {0u, 1u}) {
+      const auto pc = base + 4 * cb.words.size();
+      cb.words.insert(cb.words.end(), {op.a64 | (size << 22) | shape | dest, 0xd4000001});
+      for (unsigned i = 0; i < 256; ++i) {
+        const auto input = narrow_input(width, i, random);
+        const auto [out, flags] = narrow_result(op.kind, width, input, shape == 0x50000000u);
+        const auto status = u32(0x11 | ((i == 1 || i >= 240) ? qc : 0));
+        const A64::Vector expected = shape == 0x40000000u
+            ? A64::Vector{dest ? input[0] : poison, out} : A64::Vector{out, 0};
+        jit.ClearHalt(HaltReason::UserDefined1);
+        jit.SetVector(0, {poison, ~poison});
+        jit.SetVector(1, input);
+        jit.SetFpsr(status);
+        jit.SetPC(pc);
+        jit.Run();
+        require(jit.GetVector(dest) == expected, "A64 narrow bits");
+        if (!dest) require(jit.GetVector(1) == input, "A64 narrow input");
+        require(jit.GetFpsr() == (status | flags), "A64 narrow QC");
+        ++checks;
+      }
+    }
+    for (u32 dest : {0u, 2u, 3u}) {
+      const auto pc = u32(env.code_mem.size() * 4);
+      env.code_mem.insert(env.code_mem.end(), {op.a32 | (size << 18) | (dest << 12), 0xeafffffe});
+      for (unsigned i = 0; i < 256; ++i) {
+        const auto input = narrow_input(width, i, random);
+        const auto [out, flags] = narrow_result(op.kind, width, input);
+        const auto status = u32(0x11 | ((i == 1 || i >= 240) ? qc : 0));
+        jit32.ExtRegs().fill(0xa55a1234);
+        std::memcpy(&jit32.ExtRegs()[4], input.data(), sizeof(input));
+        auto expected = jit32.ExtRegs();
+        std::memcpy(&expected[2 * dest], &out, sizeof(out));
+        jit32.Regs()[15] = pc;
+        jit32.SetFpscr(status);
+        jit32.SetCpsr(0x1d0);
+        env.ticks_left = 1;
+        jit32.Run();
+        require(jit32.ExtRegs() == expected, "A32 narrow bits");
+        require(jit32.Fpscr() == (status | flags), "A32 narrow QC");
+        ++checks;
+      }
+    }
+  }
+  std::printf("narrow checks=%u disabled=%x\n", checks, disabled);
+}
+
+void narrow_benchmark(u32 disabled) {
+  Callbacks cb;
+  auto config = Cpu::configuration(cb, true, true, true, true);
+  config.disabled_host_features = disabled;
+  config.enable_bounded_halt_polling = config.nzcv_exit_liveness = true;
+  config.block_alignment = 1;
+  A64::Jit jit(config);
+  cb.jit = &jit;
+  constexpr unsigned count = 32'768;
+  std::mt19937_64 rng(82);
+  std::vector<A64::Vector> data(count);
+  for (auto& item : data) item = {rng(), rng()};
+  for (auto op : narrows) for (unsigned size = 0; size < 3; ++size) {
+    const auto width = 16u << size;
+    u64 expected = 0;
+    for (const auto& input : data) expected += narrow_result(op.kind, width, input).first;
+    std::array<double, 24> ns{};
+    for (auto& sample : ns) {
+      const auto pc = base + cb.words.size() * 4;
+      cb.words.insert(cb.words.end(), {
+          0x3cc10401, op.a64 | (size << 22), 0x4e083c08, 0x8b080084, // LDR Q1, narrow into V0, UMOV, ADD
+          0xf10004a5, 0x54ffff61, 0xd4000001}); // SUBS X5,X5,#1, B.NE loop, SVC
+      const auto run = [&](unsigned n) {
+        jit.ClearHalt(HaltReason::UserDefined1);
+        jit.SetRegister(0, reinterpret_cast<std::uintptr_t>(data.data()));
+        jit.SetRegister(4, 0);
+        jit.SetRegister(5, n);
+        jit.SetFpsr(0);
+        jit.SetPC(pc);
+        jit.Run();
+      };
+      run(128);
+      const auto start = std::chrono::steady_clock::now();
+      run(count);
+      sample = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / count;
+      require(jit.GetRegister(4) == expected && jit.GetRegister(5) == 0 && jit.GetFpsr() == qc, "narrow checksum");
+    }
+    std::sort(ns.begin(), ns.end());
+    std::printf("narrow op=%s%u disabled=%x count=%u layouts=%zu ns=%.3f\n",
+                op.name, width, disabled, count, ns.size(), (ns[11] + ns[12]) / 2);
+  }
+}
+
+void reduction_benchmarks(const char* prefix, u32 disabled) {
+  Callbacks cb;
+  auto config = Cpu::configuration(cb, true, true, true, true);
+  config.disabled_host_features = disabled;
+  config.enable_bounded_halt_polling = config.nzcv_exit_liveness = true;
+  config.cold_code_region = config.compact_block_links = config.adjacent_block_links = true;
+  config.block_alignment = 1;
+  A64::Jit jit(config);
+  cb.jit = &jit;
+  constexpr unsigned count = 62500;
+  std::mt19937_64 rng(42);
+  std::vector<A64::Vector> data(count);
+  for (auto& item : data) item = {rng(), rng()};
+  for (auto op : reductions) for (u32 size = 0; size < 3; ++size) for (bool q : {false, true}) {
+    if (!q && size == 2 && op.kind != Kind::Pair) continue;
+    if (disabled && disabled != ~u32(0) && size != 2) continue;
+    const unsigned width = 8u << size, lanes = (q ? 128 : 64) / width;
+    const u32 shape = size << 22 | u32(q) << 30;
+    u64 expected = 0;
+    for (const auto& item : data) expected += reduce(op, width, lanes, item)[0];
+    std::array<double, 24> samples{};
+    for (auto& ns : samples) {
+      const auto pc = base + 4 * cb.words.size();
+      cb.words.push_back(0x3cc10400);  // LDR Q0,[X0],#16
+      if (op.kind == Kind::Mask) cb.words.push_back(0x0e20a800 | shape);  // CMLT V0,V0,#0
+      cb.words.insert(cb.words.end(), {
+          op.opcode | shape | 1, 0x4e083c28, 0x8b080084,  // reduce into V1, UMOV X8,V1.D[0], ADD X4,X4,X8
+          0xf10004a5, op.kind == Kind::Mask ? 0x54ffff41u : 0x54ffff61u, 0xd4000001});  // SUBS X5,X5,#1, B.NE loop, SVC
+      const auto run = [&](unsigned n) {
+        jit.ClearHalt(HaltReason::UserDefined1);
+        jit.SetRegister(0, reinterpret_cast<std::uintptr_t>(data.data()));
+        jit.SetRegister(4, 0);
+        jit.SetRegister(5, n);
+        jit.SetPC(pc);
+        jit.Run();
+      };
+      run(256);
+      const auto start = std::chrono::steady_clock::now();
+      run(count);
+      ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / count;
+      require(jit.GetRegister(4) == expected && jit.GetRegister(5) == 0, "reduction checksum");
+    }
+    std::sort(samples.begin(), samples.end());
+    const auto median = (samples[samples.size() / 2] + samples[samples.size() / 2 - 1]) / 2;
+    std::printf("neon case=%s%s%u%c iterations=%u layouts=%zu ns=%.3f\n",
+                prefix, op.name, lanes, "bhs"[size], count, samples.size(), median);
+  }
+}
+}
+int main(int argc, char** argv) {
  try {
+  if (argc == 2 && std::string(argv[1]) == "reductions") {
+    for (bool baseline : {false, true}) for (bool cache : {false, true}) reduction_checks(baseline, cache);
+    reduction_benchmarks("", 0);
+    reduction_benchmarks("sse2_", ~u32(0));
+    reduction_benchmarks("no512_", u32(Backend::X64::HostFeature::AVX512F));
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "narrow") {
+    for (auto disabled : {0u, ~u32(0)}) {
+      narrow_checks(disabled);
+      narrow_benchmark(disabled);
+    }
+    return 0;
+  }
+  require(argc == 1, "usage: jit_low_lane_test [reductions|narrow]");
   unsigned cases=0;
   for(bool passes:{false,true}) for(bool alias:{false,true}) for(bool cache:{false,true}) {
    Cpu scalar(alias,passes,cache,true), upper(alias,passes,cache,false);

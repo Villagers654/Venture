@@ -6,13 +6,19 @@
 // result: several selects after one compare, immediate operands (CSET) and
 // CSINC's add between selects must all keep them intact.
 #include <dynarmic/interface/A64/a64.h>
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 namespace {
 using namespace Dynarmic;
@@ -50,13 +56,19 @@ bool holds(unsigned cond, unsigned f) {
 
 class Cpu final : private A64::UserCallbacks {
  public:
-  Cpu() {
+  explicit Cpu(bool packed = false, bool baseline = false) {
     A64::UserConfig c;
     c.callbacks = this;
     c.enable_cycle_counting = false;
     c.check_halt_on_memory_access = true;
     c.fastmem_pointer = 0; c.fastmem_address_space_bits = 64; c.silently_mirror_fastmem = false;
     c.enable_register_cache = true;
+    if (baseline) c.disabled_host_features = ~std::uint32_t(0);
+    if (packed) {
+      c.enable_bounded_halt_polling = c.nzcv_exit_liveness = true;
+      c.cold_code_region = c.compact_block_links = c.adjacent_block_links = true;
+      c.block_alignment = 1;
+    }
     jit = std::make_unique<A64::Jit>(c);
   }
   void run(const std::array<std::uint32_t, 5>& code, const std::array<std::uint64_t, 7>& x) {
@@ -86,10 +98,150 @@ class Cpu final : private A64::UserCallbacks {
 };
 
 void require(bool ok, const std::string& what) { if (!ok) throw std::runtime_error(what); }
+
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+constexpr u32 svc = 0xd4000001;
+
+void fp_checks() {
+  struct Pair { u64 a, b; unsigned nzcv; bool nan = false, snan = false; };
+  unsigned cases = 0;
+  for (bool baseline : {false, true}) for (bool wide : {false, true}) {
+    const u32 width = wide ? 0x400000 : 0;
+    const u64 one = wide ? 0x3ff0000000000000ull : 0x3f800000;
+    const u64 sign = wide ? 1ull << 63 : 1ull << 31;
+    const u64 inf = wide ? 0x7ff0000000000000ull : 0x7f800000;
+    const u64 quiet = inf | (wide ? 1ull << 51 : 1ull << 22);
+    Cpu cpu(true, baseline);
+    auto& jit = *cpu.jit;
+    std::deque<std::array<u32, 6>> blocks;
+    for (bool signal : {false, true}) for (unsigned cond = 0; cond < 14; ++cond) {
+      // FCMP(E), CSEL, CSET, FCSEL and MRS NZCV. The flags have multiple
+      // consumers and remain visible on exit, precluding select fusion.
+      const auto& block = blocks.emplace_back(std::array<u32, 6>{
+          0x1e212000 | width | (signal ? 16u : 0u), 0x9a840062 | cond << 12,
+          0x9a9f07e5 | (cond ^ 1) << 12, 0x1e240c62 | width | cond << 12, 0xd53b4206, svc});
+      for (Pair p : {Pair{0, sign, 6}, Pair{one, one, 6}, Pair{one, 0, 2}, Pair{0, one, 8},
+                     Pair{sign | inf, one, 8}, Pair{inf, sign | inf, 2}, Pair{quiet, one, 3, true},
+                     Pair{0, sign | quiet, 3, true}, Pair{inf | 1, one, 3, true, true}, Pair{one, inf | 1, 3, true, true}}) {
+        jit.SetVector(0, {p.a, ~0ull});
+        jit.SetVector(1, {p.b, ~0ull});
+        jit.SetVector(3, {one, ~0ull});
+        jit.SetVector(4, {sign, ~0ull});
+        jit.SetRegister(3, 33);
+        jit.SetRegister(4, 44);
+        jit.SetFpsr(0x10);  // Sticky inexact must survive.
+        jit.SetPstate(0xf0000000);
+        jit.ClearHalt(HaltReason::UserDefined1);
+        jit.SetPC(address(block.data()));
+        jit.Run();
+        const bool yes = holds(cond, p.nzcv);
+        require(jit.GetRegister(2) == (yes ? 33u : 44u) && jit.GetRegister(5) == yes, "FP CSEL/CSET");
+        require(jit.GetVector(2) == A64::Vector{yes ? one : sign, 0}, "FP FCSEL");
+        require(jit.GetPstate() == p.nzcv << 28 && jit.GetRegister(6) == p.nzcv << 28, "FP NZCV");
+        require(jit.GetFpsr() == (0x10u | u32(p.snan || (signal && p.nan))), "FP FPSR");
+        ++cases;
+      }
+    }
+  }
+  std::printf("jit_fp_flags: %u cases passed\n", cases);
+}
+
+template<class Float>
+void fp_benchmark() {
+  constexpr bool wide = sizeof(Float) == 8;
+  constexpr u32 width = wide ? 0x400000 : 0;
+  constexpr unsigned n = 125000;
+  std::vector<Float> data(n);
+  unsigned expected = 0;
+  u64 flags = 0;
+  u32 seed = 42;
+  for (auto& x : data) {
+    seed = 1664525u * seed + 1013904223u;
+    x = Float(int(seed >> 29) - 3);
+    expected += x > 0;
+    flags += u64(x > 0 ? 2 : x < 0 ? 8 : 6) << 28;
+  }
+  const Float maximum = *std::max_element(data.begin(), data.end());
+  const Float previous_max = *std::max_element(data.begin(), data.end() - 1);
+  Cpu cpu(true);
+  auto& jit = *cpu.jit;
+  std::deque<std::array<u32, 8>> blocks;
+  enum Kind { Cset, Csel, Fcsel, Read, Conditional, Maximum, Fused };
+  for (auto kind : {Cset, Csel, Fcsel, Read, Conditional, Maximum, Fused}) {
+    const char* names[]{"cset", "csel", "fcsel", "mrs", "fccmp", "maximum", "fused"};
+    std::array<double, 24> samples{};
+    for (auto& ns : samples) {
+      // Count positives, sum NZCV or propagate the maximum into the next compare.
+      // The fused control overwrites NZCV with CMN before the loop edge.
+      auto& block = blocks.emplace_back();
+      unsigned i = 0;
+      block[i++] = wide ? 0xfc408400 : 0xbc404400;  // LDR D0/S0,[X0],#size
+      block[i++] = 0x1e212000 | width;  // FCMP 0,1
+      if (kind == Conditional) block[i++] = 0x1e21c404 | width;  // FCCMP 0,1,#4,GT
+      if (kind == Maximum) {
+        block[i++] = 0x1e21cc01 | width;  // FCSEL 1,0,1,GT
+      } else if (kind == Fcsel) {
+        block[i++] = 0x1e24cc62 | width;  // FCSEL 2,3,4,GT
+        block[i++] = 0x1e2228c6 | width;  // FADD 6,6,2
+      } else if (kind == Csel) {
+        block[i++] = 0x9a84c062;  // CSEL X2,X3,X4,GT
+        block[i++] = 0x8b0200c6;  // ADD X6,X6,X2
+      } else {
+        block[i++] = kind == Read ? 0xd53b4205 : 0x9a9fd7e5;  // MRS X5,NZCV or CSET X5,GT
+        block[i++] = 0x8b0500c6;  // ADD X6,X6,X5
+      }
+      if (kind == Fused) block[i++] = 0xb10003df;  // CMN X30,#0
+      block[i++] = 0xd10004e7;  // SUB X7,X7,#1
+      block[i] = 0xb5000007 | ((0u - i) & 0x7ffffu) << 5;  // CBNZ X7,loop
+      block[i + 1] = svc;
+      const auto run = [&](unsigned count) {
+        jit.ClearHalt(HaltReason::UserDefined1);
+        jit.SetRegister(0, address(data.data()));
+        jit.SetRegister(3, 1);
+        jit.SetRegister(4, 0);
+        jit.SetRegister(6, 0);
+        jit.SetRegister(7, count);
+        jit.SetRegister(30, 0);
+        jit.SetVector(1, {});
+        jit.SetVector(3, {wide ? 0x3ff0000000000000ull : 0x3f800000u, 0});
+        jit.SetVector(4, {});
+        jit.SetVector(6, {});
+        jit.SetPC(address(block.data()));
+        jit.Run();
+      };
+      run(256);
+      const auto start = std::chrono::steady_clock::now();
+      run(n);
+      ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / n;
+      if (kind == Fcsel || kind == Maximum) {
+        using Bits = std::conditional_t<wide, u64, u32>;
+        const auto value = kind == Maximum ? maximum : Float(expected);
+        require(jit.GetVector(kind == Maximum ? 1 : 6) == A64::Vector{std::bit_cast<Bits>(value), 0}, "FP reduction");
+      } else {
+        require(jit.GetRegister(6) == (kind == Read ? flags : expected), "FP count");
+      }
+      const auto rhs = kind == Maximum ? previous_max : Float(0);
+      u32 final = data.back() > rhs ? 2 : data.back() < rhs ? 8 : 6;
+      if (kind == Fused || (kind == Conditional && data.back() <= 0)) final = 4;
+      require(jit.GetPstate() == final << 28 && jit.GetFpsr() == 0, "FP scan flags");
+    }
+    std::sort(samples.begin(), samples.end());
+    const auto median = (samples[samples.size() / 2] + samples[samples.size() / 2 - 1]) / 2;
+    std::printf("fpcc case=%s%u iterations=%u layouts=%zu ns=%.3f\n", names[kind], wide ? 64 : 32, n, samples.size(), median);
+  }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    if (argc == 2 && std::string(argv[1]) == "fp") {
+      fp_checks();
+      fp_benchmark<float>();
+      fp_benchmark<double>();
+      return 0;
+    }
+    require(argc == 1, "usage: jit_flags_select_test [fp]");
     constexpr std::array<std::uint64_t, 7> edges{0, 1, 2, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff, 0x123456789};
     constexpr std::uint32_t cmp = 0xeb01001f, svc = 0xd4000001, nop = 0xd503201f;
     Cpu cpu;

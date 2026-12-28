@@ -1,3 +1,4 @@
+#include "common/environment.h"
 #include "common/log.h"
 #include "core/session_timeline.h"
 #include "hle/openxr/state.h"
@@ -101,8 +102,7 @@ XrResult xrGetRecommendedLayerResolutionMETA(XrSession handle,
       return invalid(HandleField::swapchain, false, int(layer->type));
     query.constrain(found->second.info.width, found->second.info.height);
   }
-  // XR_META_recommended_layer_resolution permits a fixed quality recommendation.
-  // Use the real runtime's stereo render target as the pixel budget, preserving
+  // Use the real runtime's stereo render target as the initial budget, preserving
   // non-projection aspect ratios. A null swapchain requests allocation sizing;
   // only an entirely allocated layer must fit every existing swapchain.
   // https://registry.khronos.org/OpenXR/specs/1.0/man/html/xrGetRecommendedLayerResolutionMETA.html
@@ -139,8 +139,19 @@ XrResult xrGetRecommendedLayerResolutionMETA(XrSession handle,
     budget = fresh;
   }
   query.recommend({budget.width, budget.height, budget.max_width, budget.max_height}, out);
-  if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION && out->isValid)
+  if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION && out->isValid) {
+    static const bool adaptive = [] {
+      const auto* setting = environment::getenv("VENTURE_XR_ADAPTIVE_RESOLUTION");
+      return gpu_frames::enabled() && (!setting || std::string_view(setting) != "0");
+    }();
+    // Never resize allocations, including a mixed null/allocated pair.
+    const auto fixed = [](XrSwapchain image) {
+      return (state().swapchains.at(image).info.createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) != 0;
+    };
+    if (adaptive && !query.unbounded && std::ranges::none_of(query.swapchains(), fixed))
+      state().adaptive_resolution.recommend(info->predictedDisplayTime, query.swapchains(), out->recommendedImageDimensions);
     session_timeline::recommended_size(out->recommendedImageDimensions.width, out->recommendedImageDimensions.height);
+  }
   return XR_SUCCESS;
 }
 // Venture draws no Guardian boundary of its own; the host runtime keeps its

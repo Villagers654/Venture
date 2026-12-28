@@ -330,10 +330,12 @@ const float* Ring::read_pointer(std::uint32_t* count) const {
   return data_.data() + std::size_t(at) * channels;
 }
 void Ring::produced(std::uint32_t frames) {
-  write_.fetch_add(frames, std::memory_order_release);
+  // Each position has exactly one writer. Publish completed samples
+  // without a locked read-modify-write on the device thread.
+  write_.store(write_.load(std::memory_order_relaxed) + frames, std::memory_order_release);
 }
 void Ring::consumed(std::uint32_t frames) {
-  read_.fetch_add(frames, std::memory_order_release);
+  read_.store(read_.load(std::memory_order_relaxed) + frames, std::memory_order_release);
 }
 void Ring::reset() {
   read_.store(0);
@@ -981,24 +983,46 @@ void Stream::render(float* output, const float* input, std::uint32_t frames) {
       if (!contiguous) break;
       source = contiguous;
       dest = std::min(1024u, frames - offset);
-      result = ma_data_converter_process_pcm_frames(&converter_, p, &source,
-                                                    scratch, &dest);
+      const float* samples = scratch;
+      if (config.rate == 48000) {
+        // The ring already holds host-rate float PCM. Keep these frames
+        // pinned until both channels have been mixed, including mono.
+        source = dest = std::min(source, dest);
+        samples = p;
+        result = MA_SUCCESS;
+      } else {
+        result = ma_data_converter_process_pcm_frames(&converter_, p, &source,
+                                                      scratch, &dest);
+      }
+      const float l = gain_left.load(std::memory_order_relaxed),
+                  r = gain_right.load(std::memory_order_relaxed);
+      if (config.rate == 48000 && config.channels == 1) {
+        for (std::uint32_t i = 0; i < dest; ++i) {
+          output[2 * (offset + i)] += samples[i] * l;
+          output[2 * (offset + i) + 1] += samples[i] * r;
+        }
+      } else {
+        for (std::uint32_t i = 0; i < dest; ++i) {
+          output[2 * (offset + i)] += samples[2 * i] * l;
+          output[2 * (offset + i) + 1] += samples[2 * i + 1] * r;
+        }
+      }
       ring.consumed(std::uint32_t(source));
       frames_read.fetch_add(std::int64_t(source));
-      float l = gain_left.load(std::memory_order_relaxed),
-            r = gain_right.load(std::memory_order_relaxed);
-      for (std::uint32_t i = 0; i < dest; ++i) {
-        output[2 * (offset + i)] += scratch[2 * i] * l;
-        output[2 * (offset + i) + 1] += scratch[2 * i + 1] * r;
-      }
       offset += std::uint32_t(dest);
     } else {
       auto p = ring.write_pointer(&contiguous);
       if (!contiguous) break;
       source = frames - offset;
       dest = contiguous;
-      result = ma_data_converter_process_pcm_frames(
-          &converter_, input + 2 * offset, &source, p, &dest);
+      if (config.rate == 48000 && config.channels == 2) {
+        source = dest = std::min(source, dest);
+        std::memcpy(p, input + 2 * offset, std::size_t(dest) * 2 * sizeof(float));
+        result = MA_SUCCESS;
+      } else {
+        result = ma_data_converter_process_pcm_frames(
+            &converter_, input + 2 * offset, &source, p, &dest);
+      }
       ring.produced(std::uint32_t(dest));
       frames_written.fetch_add(std::int64_t(dest));
       offset += std::uint32_t(source);
@@ -1694,6 +1718,7 @@ std::int32_t Backend::attach(Stream& stream) {
       }
       stream.slot_ = int(i);
       slots_[i].stream.store(&stream);
+      attached_[std::size_t(direction)].fetch_or(std::uint64_t{1} << i);
       return 0;
     }
   }
@@ -1708,6 +1733,7 @@ void Backend::detach(Stream& stream) {
   if (stream.slot_ < 0) { remember(stream); return; }
   auto& slot = slots_[std::size_t(stream.slot_)];
   slot.stream.store(nullptr);
+  attached_[std::size_t(stream.config.direction)].fetch_and(~(std::uint64_t{1} << stream.slot_));
   // readers increments before loading the pointer. Seq-cst closes the race
   // between acquiring a stream and destruction; no shared_ptr refcount or
   // reclamation runs on the real-time thread. Only control threads wait here.
@@ -1751,7 +1777,9 @@ std::int32_t Backend::frames_per_burst(Direction direction, std::int32_t guest_r
 }
 bool Backend::output_active() {
   // The same pin protocol as process() protects streams against detach.
-  for (auto& slot : slots_) {
+  auto mask = attached_[std::size_t(Direction::output)].load();
+  for (; mask; mask &= mask - 1) {
+    auto& slot = slots_[std::size_t(std::countr_zero(mask))];
     slot.readers.fetch_add(1);
     auto* stream = slot.stream.load();
     const bool active = stream && stream->config.direction == Direction::output &&
@@ -1776,17 +1804,40 @@ void Backend::process(Direction direction, float* output, const float* input,
     output_pull_ns_ = monotonic_ns();
   }
   if (output) std::fill_n(output, std::size_t(frames) * 2, 0);
-  for (auto& slot : slots_) {
+  // Preserve slot order for floating-point accumulation. A slot can be
+  // removed and reused after the snapshot, even by the other direction.
+  const auto attached = attached_[std::size_t(direction)].load();
+  for (auto mask = attached; mask; mask &= mask - 1) {
+    auto& slot = slots_[std::size_t(std::countr_zero(mask))];
     slot.readers.fetch_add(1);
     auto* s = slot.stream.load();
     if (s && s->config.direction == direction) s->render(output, input, frames);
     slot.readers.fetch_sub(1);
   }
   if (output) {
+    const auto samples = attached ? std::size_t(frames) * 2 : 0;
     std::uint64_t non_silent = 0;
     float peak = 0;
     double energy = 0;
-    for (std::size_t i = 0; i < std::size_t(frames) * 2; ++i) {
+    std::size_t i = 0;
+    // Four independent peaks and counts let the compiler clip in SIMD.
+    // Keep the sample order in the double-precision energy sum for RMS.
+    std::array<float, 4> peaks{};
+    std::array<std::uint32_t, 4> counts{};
+    for (; i + 4 <= samples; i += 4) {
+      for (unsigned j = 0; j < 4; ++j) {
+        const float v = std::clamp(output[i + j], -1.f, 1.f);
+        output[i + j] = v;
+        const float magnitude = std::abs(v);
+        counts[j] += magnitude > 0;
+        peaks[j] = std::max(peaks[j], magnitude);
+      }
+      for (unsigned j = 0; j < 4; ++j)
+        energy += double(output[i + j]) * output[i + j];
+    }
+    for (auto n : counts) non_silent += n;
+    for (auto v : peaks) peak = std::max(peak, v);
+    for (; i < samples; ++i) {
       output[i] = std::clamp(output[i], -1.0f, 1.0f);
       energy += double(output[i]) * output[i];
       const float magnitude = std::abs(output[i]);

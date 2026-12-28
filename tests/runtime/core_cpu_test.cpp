@@ -10,6 +10,7 @@
 #include "cpu/state.h"
 #include "hle/ovravatar/driver.h"
 #include "platform/memory.h"
+#include "platform/thread_priority.h"
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <array>
@@ -17,6 +18,7 @@
 #include <barrier>
 #include <bit>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -117,6 +119,80 @@ class MonitoredTestCpu final : private Dynarmic::A64::UserCallbacks {
   CpuExit exit_ = CpuExit::UndefinedInstruction;
 };
 }
+TEST_CASE("core CPU resets an A64 worker before adoption and keeps pending edits") {
+  if (guest_code_runs_natively()) return;
+  if (const auto* pool = environment::getenv("VENTURE_JIT_CPU_POOL"); pool && !std::strtoul(pool, nullptr, 10)) return;
+  auto& backend = cpu_backend();
+  auto cpu = backend.create_cpu();
+  const CpuState fresh(*cpu);
+  const auto identity = cpu.get();
+  Code code{0xd28000e0, svc, 0xc85f7c02, svc, 0xc8037c02, svc}; // MOV X0,#7 / LDXR X2,[X0] / STXR W3,X2,[X0]
+  cpu->set_pc(code.address);
+  REQUIRE(cpu->run() == CpuExit::Svc);
+  CHECK(cpu->x(0) == 7);
+  cpu->set_pc(0);
+  REQUIRE(cpu->run() == CpuExit::MemoryFault);
+  CHECK(cpu->fault().execute);
+  std::uint64_t value = 5;
+  cpu->set_pc(code.address + 8);
+  cpu->set_x(0, h2g(&value));
+  REQUIRE(cpu->run() == CpuExit::Svc);
+  CHECK(cpu->x(2) == value);
+  for (int i = 0; i < 31; ++i) cpu->set_x(i, 42 + i);
+  for (int i = 0; i < 32; ++i) cpu->set_v(i, {1234u + i, UINT64_MAX - i});
+  cpu->set_sp(0x1234000);
+  cpu->set_pstate(0xa0000000);
+  cpu->set_fpcr(0x400000);
+  cpu->set_fpsr(0x08000011);
+  cpu->set_tpidr(0x11110000);
+  cpu->set_tpidrro(0x22220000);
+  cpu->request_halt();
+  backend.retire_cpu(std::move(cpu));
+
+  *g2h<std::uint32_t>(code.address) = 0xd2800120; // MOV X0,#9
+  backend.invalidate(code.address, 4);
+  std::thread next([&] {
+    auto other = backend.create_cpu();
+    CHECK(other.get() == identity);
+    const CpuState state(*other);
+    CHECK(state.x == fresh.x);
+    for (int i = 0; i < 32; ++i) {
+      CHECK(state.v[i].lo == fresh.v[i].lo);
+      CHECK(state.v[i].hi == fresh.v[i].hi);
+    }
+    CHECK(state.sp == fresh.sp);
+    CHECK(state.pc == fresh.pc);
+    CHECK(state.tp == fresh.tp);
+    CHECK(state.tpro == fresh.tpro);
+    CHECK(state.pstate == fresh.pstate);
+    CHECK(state.fpcr == fresh.fpcr);
+    CHECK(state.fpsr == fresh.fpsr);
+    CHECK_FALSE(other->fault().execute);
+    CHECK(other->svc_immediate() == 0);
+    other->set_pc(code.address);
+    CHECK(other->run() == CpuExit::Svc);
+    CHECK(other->x(0) == 9);
+    other->set_pc(code.address + 16);
+    other->set_x(0, h2g(&value));
+    other->set_x(2, 99);
+    CHECK(other->run() == CpuExit::Svc);
+    CHECK(other->x(3) == 1);
+    CHECK(value == 5);
+    backend.retire_cpu(std::move(other));
+  });
+  next.join();
+
+  // A fragmented idle queue falls back to a whole-cache clear. The next
+  // owner can retire without executing any guest instructions.
+  *g2h<std::uint32_t>(code.address) = 0xd2800160; // MOV X0,#11
+  for (unsigned i = 0; i < 300; ++i) backend.invalidate(code.address + i * 8, 4);
+  backend.retire_cpu(backend.create_cpu());
+  cpu = backend.create_cpu();
+  cpu->set_pc(code.address);
+  CHECK(cpu->run() == CpuExit::Svc);
+  CHECK(cpu->x(0) == 11);
+}
+
 TEST_CASE("core CPU arithmetic, identity loads/stores and NEON") {
   GuestThread thread(20); thread.attach_to_current_host_thread();
   Code add{0x8b010000, 0xd65f03c0}; // add x0,x0,x1; ret
@@ -380,6 +456,39 @@ TEST_CASE("core CPU keeps exclusives working beyond 64 live guest CPUs") {
   for (auto& worker : workers) worker.join();
   CHECK(counter == 400000);
 }
+TEST_CASE("A64 atomic pair benchmark" * doctest::skip()) {
+  // Reset the expected low word, CASP x2,x3,x4,x5,[x0], count down,
+  // and return the observed low word. The mismatch case must never store.
+  Code casp{0xaa0603e2, 0x48227c04, 0xf1000421, 0x54ffffa1, 0xaa0203e0, 0xd65f03c0};
+  // LDXP, increment x2, STXP, retry failed stores, count successes.
+  Code exclusive{0xc87f0c02, 0x91000442, 0xc8240c02, 0x35ffffa4,
+                 0xf1000421, 0x54ffff61, 0xaa0203e0, 0xd65f03c0};
+  GuestThread thread(71);
+  thread.attach_to_current_host_thread();
+  auto sample = [&](const char* kind, const Code& code, bool miss, bool increment) {
+    CAPTURE(kind);
+    alignas(16) std::array<std::uint64_t, 2> memory{1, 2};
+    auto run = [&](unsigned count) {
+      return thread.call(code.address, {h2g(memory.data()), count, 1, 2, miss ? 7u : 1u, 2, miss ? 0u : 1u});
+    };
+    constexpr unsigned iterations = 16'384;
+    REQUIRE(run(32) == (increment ? 33 : 1));
+    memory = {1, 2};
+    const auto before = platform::thread_cpu_time_ns();
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = run(iterations);
+    const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+    const auto after = platform::thread_cpu_time_ns();
+    CHECK(memory[0] == (increment ? iterations + 1 : 1));
+    CHECK(memory[1] == 2);
+    CHECK(result == memory[0]);
+    std::printf("A64 pair %s iterations=%u wall_ns=%.2f cpu_ns=%.2f\n", kind, iterations, ns / iterations,
+                before >= 0 && after >= before ? double(after - before) / iterations : -1.0);
+  };
+  sample("match", casp, false, false);
+  sample("mismatch", casp, true, false);
+  sample("exclusive", exclusive, false, true);
+}
 TEST_CASE("core CPU CASP pairs and CAS with one register for both operands") {
   auto cpu = cpu_backend().create_cpu();
   alignas(16) std::array<std::uint64_t, 4> memory{1, 2, 0, 0};
@@ -460,6 +569,86 @@ TEST_CASE("core CPU LSE and exclusive increments are atomic across threads") {
   for (auto& worker : workers) worker.join();
   CHECK(counter == 16000);
 }
+TEST_CASE("core CPU guarded pairs distinguish compare failures from write faults") {
+  using platform::AtomicPair;
+  using platform::compare_exchange_pair;
+  constexpr AtomicPair initial{0x123456789abcdef0ull, 0x13579bdf2468ace0ull};
+  constexpr AtomicPair desired{23, 45};
+  constexpr AtomicPair sentinel{0xdead, 0xbeef};
+  auto& space = AddressSpace::get();
+  const auto page = space.allocate(2 * kGuestPageSize, kProtRead | kProtWrite, "[guarded pair]");
+  REQUIRE(page);
+  const auto last = page + kGuestPageSize - sizeof(AtomicPair);
+  auto& pair = *g2h<AtomicPair>(last);
+  pair = initial;
+  REQUIRE(space.protect(page + kGuestPageSize, kGuestPageSize, kProtNone) == 0);
+  AtomicPair seen = sentinel;
+  for (unsigned i = 0; i < 2; ++i) {
+    auto wrong = initial;
+    wrong[i] ^= 1ull << 63;
+    REQUIRE(compare_exchange_pair(last, wrong, desired, seen));
+    CHECK(seen == initial);
+    CHECK(pair == initial);
+  }
+  REQUIRE(compare_exchange_pair(last, initial, desired, seen));
+  CHECK(seen == initial);
+  CHECK(pair == desired);
+  seen = sentinel;
+  CHECK_FALSE(compare_exchange_pair(last + 1, desired, initial, seen));
+  CHECK(seen == sentinel);
+  REQUIRE(space.protect(page, kGuestPageSize, kProtRead) == 0);
+  for (auto address : {GuestAddr{0}, last, page + kGuestPageSize}) {
+    for (const auto& expected : {initial, desired}) {
+      CHECK_FALSE(compare_exchange_pair(address, expected, initial, seen));
+      CHECK(seen == sentinel);
+    }
+  }
+  CHECK(pair == desired);
+  REQUIRE(space.protect(page, kGuestPageSize, kProtRead | kProtWrite) == 0);
+  REQUIRE(compare_exchange_pair(last, desired, initial, seen));
+  CHECK(seen == desired);
+  CHECK(pair == initial);
+  space.free(page);
+}
+
+TEST_CASE("core CPU guarded pairs publish one snapshot under contention") {
+  using platform::AtomicPair;
+  alignas(16) AtomicPair counter{0, UINT64_MAX};
+  std::array<std::thread, 4> threads;
+  std::array<unsigned, 4> committed{};
+  std::atomic<bool> failed{false};
+  std::barrier start(4);
+  for (unsigned i = 0; i < threads.size(); ++i) {
+    threads[i] = std::thread([&, i] {
+      AtomicPair expected{0, UINT64_MAX};
+      start.arrive_and_wait();
+      for (unsigned attempt = 0; attempt < 2048; ++attempt) {
+        const auto next = expected[0] + 1;
+        const AtomicPair desired{next, ~next};
+        AtomicPair seen;
+        if (!platform::compare_exchange_pair(h2g(counter.data()), expected, desired, seen) ||
+            seen[0] != ~seen[1]) {
+          failed = true;
+          return;
+        }
+        if (seen == expected) {
+          ++committed[i];
+          expected = desired;
+        } else {
+          expected = seen;
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  CHECK_FALSE(failed.load());
+  unsigned total = 0;
+  for (auto count : committed) total += count;
+  CHECK(total > 0);
+  CHECK(counter[0] == total);
+  CHECK(counter[1] == ~counter[0]);
+}
+
 TEST_CASE("core CPU guarded host atomics contain faults and store once") {
   using platform::AtomicRmw;
   alignas(8) std::uint64_t memory = 0xa5a5a5a5a5a5a5feull;

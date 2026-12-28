@@ -9,13 +9,17 @@
 // temporaries.
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+#include <dynarmic/interface/profiling.h>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -66,8 +70,14 @@ std::string hex(u64 v) { char b[24]; std::snprintf(b, sizeof(b), "%#llx", static
 class Cpu final : private A64::UserCallbacks {
  public:
   // The runtime's code layout and dispatch, or the per-site inline dispatch candidates.
-  Cpu(ExclusiveMonitor& monitor, A64::UserConfig::ColdAbortState cold, bool inline_dispatch) {
-    A64::UserConfig c;
+  Cpu(ExclusiveMonitor& monitor, A64::UserConfig::ColdAbortState cold, bool inline_dispatch,
+      std::optional<bool> bias = {}, A64::UserConfig c = {}) {
+    if (bias) {
+      c.short_state_offsets = *bias;
+      c.svc_fast = 0;
+      c.svc_lookup = [this](u64, u32) { return this; };
+      c.block_alignment = 1;
+    }
     c.callbacks = this; c.global_monitor = &monitor; c.processor_id = 0;
     c.fastmem_pointer = 0; c.fastmem_address_space_bits = 64; c.silently_mirror_fastmem = false;
     c.enable_register_cache = true; c.fastmem_exclusive_access = true; c.plain_exclusive_loads = true;
@@ -93,6 +103,7 @@ class Cpu final : private A64::UserCallbacks {
   std::unique_ptr<A64::Jit> jit;
   u64 fake_word = 0;
   unsigned callbacks = 0;
+  bool raw_state_matches = false;
 
  private:
   void touch(u64 p) {
@@ -116,6 +127,17 @@ class Cpu final : private A64::UserCallbacks {
   A64::Vector MemoryRead128(u64 p) override { throw std::runtime_error("unexpected read128 at " + hex(p)); }
   void MemoryWrite128(u64 p, A64::Vector) override { throw std::runtime_error("unexpected write128 at " + hex(p)); }
   A64::Vector MemoryAtomicCompareAndSwap128(u64 p, A64::Vector, A64::Vector) override { throw std::runtime_error("unexpected CASP at " + hex(p)); }
+  void CallSVCFastKnown(u32 imm, const void* metadata, void* state) override {
+    // A64JitState begins with X0..X30. The runtime borrows these registers
+    // directly when calling a known HLE thunk.
+    const auto regs = jit->GetRegisters();
+    raw_state_matches = metadata == this && std::memcmp(state, regs.data(), sizeof(regs)) == 0;
+    if (raw_state_matches) {
+      const u64 x0 = regs[0] + 1;
+      std::memcpy(state, &x0, sizeof(x0));
+    }
+    CallSVC(imm);
+  }
   void CallSVC(u32 imm) override {
     ++callbacks; clobber_r10_r11();
     if (imm == 0) jit->HaltExecution(HaltReason::UserDefined1);
@@ -200,10 +222,101 @@ unsigned run_all(A64::UserConfig::ColdAbortState cold, bool inline_dispatch) {
   }
   return checks;
 }
+
+// A portable record from the other addressing convention must miss before
+// it can run. Installing a matching record should still skip translation.
+void portable_offsets() {
+  const std::vector<u32> code{mov_x2, b4, svc0};
+  const auto pc = std::uintptr_t(code.data());
+  ExclusiveMonitor monitor(1);
+  for (bool source : {false, true}) {
+    std::vector<std::uint8_t> bytes;
+    A64::UserConfig config;
+    config.portable_block_sink = [&](auto, const auto* data, auto size) { bytes.assign(data, data + size); };
+    {
+      Cpu cpu(monitor, A64::UserConfig::ColdAbortState::Live, false, source, config);
+      require(cpu.jit->Precompile(pc) && !bytes.empty(), "offset record");
+    }
+    config.portable_block_source = [&](auto) { return std::pair{bytes.data(), bytes.size()}; };
+    for (bool target : {false, true}) {
+      unsigned translations = 0;
+      config.portable_block_sink = [&](auto, const auto*, auto) { ++translations; };
+      Cpu cpu(monitor, A64::UserConfig::ColdAbortState::Live, false, target, config);
+      require(cpu.jit->Precompile(pc) && translations == (source != target), "offset cache compatibility");
+    }
+  }
+}
+
+// A working set that fits L1I and a wider walk across guest blocks. Check
+// code density deterministically and report warmed execution time separately.
+std::size_t emitted_bytes = 0;
+void count_bytes(const void* begin, const void* end, std::string_view name) {
+  if (name.starts_with("a64_"))
+    emitted_bytes += static_cast<const std::uint8_t*>(end) - static_cast<const std::uint8_t*>(begin);
+}
+void state_offsets(const char* name, unsigned blocks, unsigned first, unsigned count, bool call = false) {
+  std::vector<u32> words;
+  std::array<u64, 31> start{}, expected{};
+  for (unsigned i = 0; i < start.size(); ++i) start[i] = expected[i] = 0x100000000ULL + i;
+  for (unsigned i = 0; i < blocks; ++i) {
+    for (unsigned j = 0; j < 8; ++j) {
+      const u32 reg = first + (i * 8 + j) % count;
+      words.push_back(0x91000400 | (reg << 5) | reg);  // ADD Xn, Xn, #1
+      ++expected[reg];
+    }
+    if (call) {
+      words.push_back(svc1);  // Exercise register-cache flush and reload.
+    } else {
+      words.push_back(0x910043ff);  // ADD SP, SP, #16
+      words.push_back(b4);
+    }
+  }
+  words.push_back(0xeb02005f);    // CMP X2, X2
+  words.push_back(svc0);
+  ++expected[0];  // Written through the fast SVC's raw state argument.
+  const auto pc = std::uintptr_t(words.data());
+  ExclusiveMonitor monitor(1);
+  std::array<std::size_t, 2> sizes{};
+  // Run in both orders to expose warmup effects.
+  for (bool biased : {false, true, true, false}) {
+    Cpu cpu(monitor, A64::UserConfig::ColdAbortState::Live, false, biased);
+    auto& jit = *cpu.jit;
+    const auto run = [&] {
+      jit.ClearHalt();
+      jit.SetRegisters(start);
+      jit.SetSP(0x100000);
+      jit.SetPC(pc);
+      jit.SetPstate(0xa0000000);
+      jit.Run();
+      require(cpu.raw_state_matches && jit.GetRegisters() == expected, "state pointer or registers");
+      require(jit.GetSP() == 0x100000 + (call ? 0 : blocks * 16) && jit.GetPC() == pc + words.size() * 4, "SP/PC");
+      require((jit.GetPstate() & 0xf0000000) == 0x60000000, "NZCV");
+    };
+    emitted_bytes = 0;
+    SetCodeRegistrationCallback(count_bytes);
+    run();
+    SetCodeRegistrationCallback(nullptr);
+    require(emitted_bytes != 0, "missing code");
+    sizes[biased] = emitted_bytes;
+    const auto begin = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < 524288 / blocks; ++i) run();
+    const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
+    std::printf("state %s biased=%d blocks=%u bytes=%zu us=%.2f\n", name, biased, blocks, emitted_bytes, us);
+  }
+  if (!call) require(sizes[1] < sizes[0], "expected shorter state offsets");
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "--state-offsets") {
+      portable_offsets();
+      state_offsets("small", 32, 19, 12);
+      state_offsets("wide", 1024, 19, 12);
+      state_offsets("mixed", 1024, 0, 31);
+      state_offsets("calls", 128, 0, 8, true);
+      return 0;
+    }
     unsigned checks = 0;
     for (const auto cold : {A64::UserConfig::ColdAbortState::Off, A64::UserConfig::ColdAbortState::Live})
       for (const bool inline_dispatch : {false, true})

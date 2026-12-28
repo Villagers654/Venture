@@ -14,6 +14,12 @@ public class InputConnectionWrapper implements InputConnection {
   @Override public CharSequence getSelectedText(int flags) { return target.getSelectedText(flags); }
   @Override public int getCursorCapsMode(int modes) { return target.getCursorCapsMode(modes); }
   @Override public boolean deleteSurroundingText(int before, int after) { return target.deleteSurroundingText(before, after); }
+  @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+    return target.deleteSurroundingTextInCodePoints(before, after);
+  }
+  @Override public SurroundingText getSurroundingText(int before, int after, int flags) {
+    return target.getSurroundingText(SurroundingText.length(before), SurroundingText.length(after), flags);
+  }
   @Override public boolean setComposingText(CharSequence text, int newCursorPosition) { return target.setComposingText(text, newCursorPosition); }
   @Override public boolean setComposingRegion(int start, int end) { return target.setComposingRegion(start, end); }
   @Override public boolean finishComposingText() { return target.finishComposingText(); }

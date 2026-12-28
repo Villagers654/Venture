@@ -78,6 +78,20 @@ public class SparseBooleanArray implements Cloneable {
     --size;
   }
   public void clear() { size = 0; }
+  @Override public boolean equals(Object other) {
+    return other == this || (other instanceof SparseBooleanArray a && size == a.size
+        && Arrays.equals(keys, 0, size, a.keys, 0, size)
+        && Arrays.equals(values, 0, size, a.values, 0, size));
+  }
+  @Override public int hashCode() {
+    int hash = size;
+    for (int i = 0; i < size; ++i) {
+      hash = hash * 31 + keys[i];
+      if (values[i]) hash |= 1;
+    }
+    return hash;
+  }
+  @Override
   public String toString() {
     var out = new StringBuilder("{");
     for (int i = 0; i < size; ++i) {

@@ -41,6 +41,7 @@ constexpr int probe_version = 2;
 struct Probe {
   VkPhysicalDevice physical{};
   VkDevice device{};
+  PFN_vkCreateGraphicsPipelines create{};  // optional alternate compiler for A/B readbacks
   bool idle = true;  // false when submitted work did not finish: nothing is destroyed
   std::array<VkImage, 4> images{};  // multisampled, resolved, two outputs
   std::array<VkImageView, 4> views{};
@@ -160,14 +161,14 @@ struct Probe {
     info.renderPass = pass;
     info.subpass = subpass;
     VkPipeline p{};
-    check(vk<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(device, VK_NULL_HANDLE, 1, &info, nullptr,
-                                                                         &p),
+    const auto compile = create ? create : vk<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines");
+    check(compile(device, VK_NULL_HANDLE, 1, &info, nullptr, &p),
           "vkCreateGraphicsPipelines");
     return p;
   }
 
   // Returns the readback: two outputs x two layers x size^2 RGBA8 pixels.
-  std::vector<std::uint8_t> run(std::uint32_t family) {
+  std::vector<std::uint8_t> run(std::uint32_t family, std::uint64_t wait_ns) {
     // Attachments: 0 multisampled color, 1 its resolve, 2 and 3 the copies.
     for (std::uint32_t i = 0; i < images.size(); ++i) {
       VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -369,7 +370,7 @@ struct Probe {
       check(vk<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &submit, fence), "vkQueueSubmit");
     }
     idle = false;
-    check(vk<PFN_vkWaitForFences>("vkWaitForFences")(device, 1, &fence, VK_TRUE, 1'000'000'000), "vkWaitForFences");
+    check(vk<PFN_vkWaitForFences>("vkWaitForFences")(device, 1, &fence, VK_TRUE, wait_ns), "vkWaitForFences");
     idle = true;
     VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, memory.back(), 0, VK_WHOLE_SIZE};
     check(vk<PFN_vkInvalidateMappedMemoryRanges>("vkInvalidateMappedMemoryRanges")(device, 1, &range),
@@ -392,7 +393,8 @@ bool layer_is(const std::vector<std::uint8_t>& pixels, std::uint32_t output, std
 }  // namespace
 
 SubpassInputProbe probe_subpass_inputs(VkPhysicalDevice physical, VkDevice device,
-                                       std::span<const VkDeviceQueueCreateInfo> queues, double* milliseconds) {
+                                       std::span<const VkDeviceQueueCreateInfo> queues, double* milliseconds,
+                                       PFN_vkCreateGraphicsPipelines create, std::uint64_t wait_ns) {
   const auto start = std::chrono::steady_clock::now();
   auto result = SubpassInputProbe::unavailable;
   try {
@@ -410,8 +412,8 @@ SubpassInputProbe probe_subpass_inputs(VkPhysicalDevice physical, VkDevice devic
           (properties[q.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT))
         family = q.queueFamilyIndex;
     if (!family) throw std::runtime_error("no graphics queue");
-    Probe probe{physical, device};
-    const auto pixels = probe.run(*family);
+    Probe probe{physical, device, create};
+    const auto pixels = probe.run(*family, wait_ns);
     constexpr std::array<std::uint8_t, 4> red{255, 0, 0, 255}, green{0, 255, 0, 255};
     bool view0 = true, view1 = true;
     for (std::uint32_t output = 0; output < 2; ++output) {

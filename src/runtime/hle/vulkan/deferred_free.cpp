@@ -228,9 +228,13 @@ void deferred_free_queue_idle(VkQueue queue) {
   }
   release(std::move(freed));
 }
-// vkDestroyDevice requires all of the device's work to have completed.
+// The guest must finish its own work before destroying the device. A
+// subsequent guest free can enqueue one last, private completion marker
+// after the guest has waited. Detach this device before waiting so other
+// queues can still submit and release resources.
 void release_deferred_free_device(VkDevice device) {
   std::vector<Pending> freed;
+  decltype(queues) retiring;
   {
     std::lock_guard lock(mutex);
     std::erase_if(pending, [&](Pending& p) {
@@ -239,14 +243,22 @@ void release_deferred_free_device(VkDevice device) {
       return true;
     });
     any_pending.store(!pending.empty(), std::memory_order_relaxed);
-    std::erase_if(queues, [&](auto& entry) {
-      auto& q = entry.second;
-      if (q.device != device) return false;
-      auto destroy = host<PFN_vkDestroyFence>(device, "vkDestroyFence");
-      for (auto& [serial, fence] : q.fences) destroy(device, fence, nullptr);
-      for (auto fence : q.spare) destroy(device, fence, nullptr);
-      return true;
-    });
+    for (auto it = queues.begin(); it != queues.end();) {
+      if (it->second.device == device) retiring.insert(queues.extract(it++));
+      else ++it;
+    }
+  }
+  for (auto& [queue, q] : retiring) {
+    if (q.fences.empty() && q.spare.empty()) continue;
+    auto destroy = host<PFN_vkDestroyFence>(device, "vkDestroyFence");
+    auto wait = host<PFN_vkWaitForFences>(device, "vkWaitForFences");
+    for (auto& [serial, fence] : q.fences) {
+      const auto result = wait(device, 1, &fence, VK_TRUE, UINT64_MAX);
+      if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+        host<PFN_vkQueueWaitIdle>(device, "vkQueueWaitIdle")(queue);
+      destroy(device, fence, nullptr);
+    }
+    for (auto fence : q.spare) destroy(device, fence, nullptr);
   }
   release(std::move(freed));
 }

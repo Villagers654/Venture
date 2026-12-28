@@ -4,7 +4,15 @@ import android.content.*;
 import android.os.*;
 public final class AppMain {
   // Android main-thread confined; there is one in-process activity task.
-  private static final java.util.ArrayDeque<Activity> activities = new java.util.ArrayDeque<>();
+  private static final ActivityTask activities = new ActivityTask();
+  // The legacy synchronous finish path must not overtake a pending
+  // launch or destroy an activity inside one of its own callbacks.
+  private static final java.util.concurrent.atomic.AtomicInteger pendingStarts =
+      new java.util.concurrent.atomic.AtomicInteger();
+  private static boolean updatingTask;
+  public static boolean deferFinish() {
+    return !shutdownRequested && (updatingTask || pendingStarts.get() != 0);
+  }
   public static final boolean MENU_QUIT = !"0".equals(System.getenv("VENTURE_MENU_QUIT"));
   public static final boolean QUIT_DIAGNOSTICS = "1".equals(System.getenv("VENTURE_MENU_QUIT")) || "1".equals(System.getenv("VENTURE_SHUTDOWN_SNAPSHOTS"));
   public static void quitLog(String message) {
@@ -155,7 +163,7 @@ public final class AppMain {
   // "<thread>: <exception>"; null when the failure was elsewhere.
   private static volatile String fatalThread, fatalFailure;
   public static String fatalText() { return fatalThread == null ? null : fatalThread + " thread: " + fatalFailure; }
-  private static boolean isThreadExit(Throwable failure) {
+  static boolean isThreadExit(Throwable failure) {
     // Unity's uncaught-exception handler wraps native exits in a diagnostic
     // Error before delegating to ours. Preserve the termination signal.
     var seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Throwable, Boolean>());
@@ -257,7 +265,7 @@ public final class AppMain {
     return new Handler(main).post(AppMain::removeTask);
   }
   private static void removeTask() {
-    for (Activity activity : new java.util.ArrayList<>(activities)) {
+    for (Activity activity : activities.snapshot()) {
       quitStages.putIfAbsent(activity, 0);
       try { Components.stop(activity); }
       catch (RuntimeException | Error exited) {
@@ -276,7 +284,7 @@ public final class AppMain {
       new Handler(Looper.getMainLooper()).post(AppMain::shutdown);
       return;
     }
-    var ending = new java.util.ArrayList<>(activities);
+    var ending = activities.snapshot();
     if (!MENU_QUIT) activities.clear();
     if (MENU_QUIT) for (Activity activity : ending)
       if (quitStages.putIfAbsent(activity, 0) == null && nativeGlue(activity)) ++quitNativeCount;
@@ -319,19 +327,60 @@ public final class AppMain {
       main.quitSafely();
     }
   }
-  public static void activityFinished(Activity activity) {
-    boolean wasTop = activities.peek() == activity;
-    boolean removed = activities.remove(activity);
-    Components.deliverResult(activity);
-    if (removed && activities.isEmpty())
-      requestShutdown();
-    else if (removed && wasTop)
-      Components.resume(activities.peek());
+  public static void activityFinished(Activity activity, int result, Intent data) {
+    updatingTask = true;
+    try {
+      if (activities.finished(activity, result, data, shutdownRequested) && activities.isEmpty()
+          && (shutdownRequested || pendingStarts.get() == 0))
+        requestShutdown();
+    } finally { updatingTask = false; }
+  }
+  public static ComponentName callingActivity(Activity activity) {
+    return activities.callingActivity(activity);
+  }
+  public static boolean activityAbove(Activity first, Activity second) {
+    return activities.above(first, second);
+  }
+  public static void visibilityChanged(Activity activity) {
+    new Handler(Looper.getMainLooper()).post(() -> {
+      if (shutdownRequested) return;
+      updatingTask = true;
+      try { activities.visibilityChanged(activity); }
+      finally { updatingTask = false; }
+    });
+  }
+  public static void finishSubActivity(Activity caller, String who, int request) {
+    var target = activities.target(caller, who, request, 0);
+    if (target == null) return;
+    new Handler(Looper.getMainLooper()).post(() -> {
+      if (shutdownRequested) return;
+      updatingTask = true;
+      try { activities.cancel(target); }
+      finally { updatingTask = false; }
+    });
+  }
+  public static void recreateActivity(Activity activity) {
+    if (Looper.getMainLooper() == null || Looper.myLooper() != Looper.getMainLooper())
+      throw new IllegalStateException("Must be called from main thread");
+    new Handler(Looper.getMainLooper()).post(() -> {
+      if (shutdownRequested) return;
+      updatingTask = true;
+      try {
+        activities.recreate(activity);
+      } catch (ReflectiveOperationException failure) {
+        throw new IllegalStateException("Cannot recreate activity", failure);
+      } finally { updatingTask = false; }
+    });
   }
   public static void startActivity(Intent intent) {
     startActivityForResult(null, intent, -1);
   }
   public static void startActivityForResult(Activity caller, Intent intent, int request) {
+    startActivityForResult(caller, null, intent, request);
+  }
+  public static void startActivityForResult(Activity caller, String who, Intent intent, int request) {
+    if (request >= 0 && (intent.getFlags() & Intent.FLAG_ACTIVITY_FORWARD_RESULT) != 0)
+      throw new android.util.AndroidRuntimeException("FORWARD_RESULT_FLAG used while also requesting a result");
     if (intent.getComponent() == null
         || !intent.getComponent().getPackageName().equals(
             RuntimeEnvironment.get().manifest.info.packageName))
@@ -344,7 +393,10 @@ public final class AppMain {
     final int cold = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK;
     boolean relaunch = (snapshot.getFlags() & cold) == cold;
     if (relaunch) pendingRelaunch.set(snapshot);
-    new Handler(Looper.getMainLooper()).post(() -> {
+    // Resolve the logical caller before another queued message can replace its activity.
+    var target = relaunch ? null : activities.target(caller, who, request, snapshot.getFlags());
+    if (!relaunch) pendingStarts.incrementAndGet();
+    boolean posted = new Handler(Looper.getMainLooper()).post(() -> {
       if (relaunch) {
         // Delivery can race the app's Runtime.exit. Either ordering must
         // preserve the cold launcher task; do not construct a second native
@@ -352,46 +404,35 @@ public final class AppMain {
         if (pendingRelaunch.get() == snapshot) NativeLoader.exit(0);
         return;
       }
-      if (shutdownRequested) return;
       try {
-        startNow(snapshot, caller, request);
+        if (shutdownRequested) return;
+        startNow(snapshot, target);
       } catch (ReflectiveOperationException e) {
         throw new IllegalStateException(e);
+      } finally {
+        pendingStarts.decrementAndGet();
       }
     });
+    if (!posted && !relaunch) pendingStarts.decrementAndGet();
   }
   private static Activity startNow(Intent intent) throws ReflectiveOperationException {
-    return startNow(intent, null, -1);
+    return startNow(intent, null);
   }
-  private static Activity startNow(Intent intent, Activity caller, int request) throws ReflectiveOperationException {
+  private static Activity startNow(Intent intent, ActivityTask.Target target) throws ReflectiveOperationException {
     var env = RuntimeEnvironment.get();
     String name = intent.getComponent().getClassName();
     var matches = env.manifest.resolveActivities(intent, 0);
     if (matches.isEmpty())
       throw new ActivityNotFoundException("Undeclared activity " + name);
     RuntimeEnvironment.trace("Activity.construct(" + name + ")");
-    Activity next = Components.createActivity(intent, matches.get(0).activityInfo, caller, request);
-    Activity previous = activities.peek();
-    if (previous != null)
-      Components.pause(previous);
-    activities.push(next);
+    updatingTask = true;
     try {
-      Components.launch(next);
-      if (activities.peek() == next && previous != null)
-        Components.stop(previous);
-    } catch (ThreadDeath exited) {
-      throw exited;
-    } catch (RuntimeException | Error e) {
-      if (isThreadExit(e)) throw e;
+      return activities.start(intent, matches.get(0).activityInfo, target);
+    } catch (RuntimeException | Error failure) {
+      if (isThreadExit(failure)) throw failure;
       failureStatus = 1;
-      e.printStackTrace();
-      activities.remove(next);
-      try { next.finish(); }
-      catch (RuntimeException | Error cleanup) { e.addSuppressed(cleanup); }
-      if (previous != null)
-        Components.resume(previous);
-      throw e;
-    }
-    return next;
+      failure.printStackTrace();
+      throw failure;
+    } finally { updatingTask = false; }
   }
 }

@@ -24,7 +24,7 @@ public final class Environment {
   // GeckoView (Vuplex 3D WebView) reads it while preparing Gecko's environment;
   // Android sets DOWNLOAD_CACHE to /data/cache.
   public static File getDownloadCacheDirectory() {
-    return RuntimeEnvironment.directory(new File(getDataDirectory(), "cache"));
+    return RuntimeEnvironment.directory(RuntimeEnvironment.get().downloadCache);
   }
   public static File getExternalStorageDirectory() {
     var environment = RuntimeEnvironment.get();
@@ -47,7 +47,8 @@ public final class Environment {
     var root = getExternalStorageDirectory().toPath().toAbsolutePath().normalize();
     var app = RuntimeEnvironment.get().external.toPath().toAbsolutePath().normalize().getParent();
     var candidate = path.toPath().toAbsolutePath().normalize();
-    if (!candidate.startsWith(root) && !candidate.startsWith(app)) return MEDIA_REMOVED;
+    var cached = RuntimeEnvironment.get().externalCache.toPath().toAbsolutePath().normalize().getParent();
+    if (!candidate.startsWith(root) && !candidate.startsWith(app) && !candidate.startsWith(cached)) return MEDIA_REMOVED;
     return root.toFile().canWrite() ? MEDIA_MOUNTED : MEDIA_MOUNTED_READ_ONLY;
   }
   public static boolean isExternalStorageEmulated() { return true; }

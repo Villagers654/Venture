@@ -7,6 +7,9 @@ namespace venture::hle {
 // Checked HLE memory operations unwind to dispatch, which delivers a guest
 // SIGSEGV at the SVC instruction. A guest handler can repair state or longjmp.
 struct MemoryFault { GuestAddr address; bool write = false, bus = false; };
+// For conditional handlers that have audited the regular handler for this
+// call. Keep the caller's ABI adapter, borrowed registers and host-call marker.
+void invoke_prepared(CallContext& ctx);
 bool dispatch_in_jit(GuestThread& thread, FunctionId id);
 bool dispatch_registered_in_jit(GuestThread& thread, const FunctionInfo& info, Registers registers = {});
 // Translation-only lookup. Exact registered instruction bytes are required;
@@ -20,6 +23,9 @@ GuestAddr missing_symbol(std::string_view library, std::string_view name);
 GuestAddr call_return_trampoline(std::uint32_t depth);
 // Runtime stubs that do not dispatch to a host handler (e.g. TLS and sigreturn).
 GuestAddr code_stub(std::span<const std::uint32_t> instructions, std::string_view name);
+// For an ARM-state LDR pc at the specified word index using the final word
+// as its target. Keep the original slot and literal if a direct B cannot reach.
+GuestAddr arm_branch_stub(std::span<const std::uint32_t> instructions, std::string_view name, std::size_t index);
 // Stable snapshots for diagnostics; no additional work on dispatch.
 std::vector<FunctionInfo> registered_functions();
 std::uint64_t registered_functions_generation() noexcept;

@@ -512,6 +512,8 @@ public final class ApkCache {
         Map<String, Object> identity = new LinkedHashMap<>();
         identity.put("pipeline", PIPELINE);
         identity.put("converter", hashes(sortedGlob(tools.resolve("com/venture/dex"), "Convert*.class")));
+        identity.put("expressions", hashes(sortedGlob(tools.resolve("com/googlecode/dex2jar/ir/expr"), "Value*.class")));
+        identity.put("constants", hashes(sortedGlob(tools.resolve("com/googlecode/d2j/asm"), "LdcOptimizeAdapter*.class")));
         List<Path> libraries = new ArrayList<>();
         libraries.add(deps.resolve("asm/asm.jar"));
         libraries.addAll(sortedGlob(deps.resolve("dex2jar/lib"), "*.jar"));

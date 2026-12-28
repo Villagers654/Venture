@@ -5,6 +5,7 @@ add_library(venture_common STATIC
   environment.cpp
   log.cpp
   paths.cpp
+  game_cache.cpp
   saves_migration.cpp
   process.cpp
   steam.cpp

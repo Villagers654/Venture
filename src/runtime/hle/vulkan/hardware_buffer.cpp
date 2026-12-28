@@ -91,14 +91,20 @@ T* find(const void* chain, VkStructureType type) {
     if (p->sType == type) return reinterpret_cast<T*>(const_cast<VkBaseInStructure*>(p));
   return nullptr;
 }
-// Inputs reaching these overrides are the call's translated copies.
-void unlink(void* owner, VkStructureType type) {
-  for (auto* p = static_cast<VkBaseOutStructure*>(owner); p->pNext;) {
+// Chain owns mutable, translated nodes. The local root is a concrete
+// Vulkan struct. Write its pNext through the actual type so the compiler
+// can see the new head when we prepend a platform import or export.
+template<class Info>
+void unlink(Info* owner, VkStructureType type) {
+  VkBaseOutStructure head{};
+  head.pNext = static_cast<VkBaseOutStructure*>(const_cast<void*>(owner->pNext));
+  for (auto* p = &head; p->pNext;) {
     if (p->pNext->sType == type)
       p->pNext = p->pNext->pNext;
     else
       p = p->pNext;
   }
+  owner->pNext = head.pNext;
 }
 
 bool host_extension(VkPhysicalDevice physical, std::string_view name) {

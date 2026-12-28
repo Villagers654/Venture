@@ -264,6 +264,7 @@ Image blurred_thumbnail(const Image &src, int out_w, int out_h) {
 // CPU levels are prepared together, but a tile normally uses just one of
 // them. Upload a level on its first draw and release its pixel buffer then.
 struct TextureCache::Cover {
+  fs::path file;
   struct Level {
     Image image;
     Texture texture{nullptr, SDL_DestroyTexture};
@@ -297,9 +298,8 @@ struct TextureCache::Cover {
   uint64_t used = 0, last_draw = 0;
   size_t bytes = 0;
 };
-TextureCache::TextureCache(SDL_Renderer *r, fs::path data,
-                           std::function<void()> wake)
-    : renderer_(r), directory_(data / "cache/art"), worker_(std::move(wake), kCoverWorkers) {}
+TextureCache::TextureCache(SDL_Renderer *r, std::function<void()> wake)
+    : renderer_(r), worker_(std::move(wake), kCoverWorkers) {}
 TextureCache::~TextureCache() { worker_.stop(); }
 size_t TextureCache::uploaded() const {
   return std::ranges::count_if(covers_, [](const auto &entry) {
@@ -344,9 +344,8 @@ SDL_Texture *TextureCache::get(std::string_view id, float width, bool full_size)
     if (auto *texture = level.get(*this)) return texture;
   return nullptr;
 }
-void TextureCache::load_full(const std::string &id, std::weak_ptr<Cover> target) {
-  auto file = directory_ / (id + ".image");
-  worker_.submit([this, id, file, target](std::stop_token) -> Worker::Completion {
+void TextureCache::load_full(const std::string &id, const std::shared_ptr<Cover> &cover) {
+  worker_.submit([this, id, file = cover->file, target = std::weak_ptr(cover)](std::stop_token) -> Worker::Completion {
     try {
       auto image = fit_width(decode(paths::read(file, 20 * 1024 * 1024)), kFullWidth);
       return [this, target, image] {
@@ -426,7 +425,8 @@ bool TextureCache::can_request(std::string_view id) {
     return false;
   return fetching_ < kCoverWorkers / 2 || !needs_network_.contains(id);
 }
-void TextureCache::request(const meta::Game &game, bool allow_network, std::string_view store_id) {
+void TextureCache::request(const meta::Game &game, const fs::path &directory, bool allow_network,
+                           std::string_view store_id) {
   // A Meta app id, or an import's package whose cover came from its APK or,
   // linked to its store listing, from the store.
   if (!can_request(game.id)) return;
@@ -438,14 +438,14 @@ void TextureCache::request(const meta::Game &game, bool allow_network, std::stri
   allow_network = allow_network && !source.empty();
   const bool network_slot = needs_network_.erase(game.id) && allow_network;
   if (network_slot) ++fetching_;
-  worker_.submit([this, id = game.id, image_uri = game.image, source,
+  worker_.submit([this, id = game.id, image_uri = game.image, source, directory,
                   allow_network, network_slot](std::stop_token stop) -> Worker::Completion {
     auto finish = [this, id, network_slot] {
       pending_.erase(id);
       if (network_slot) --fetching_;
     };
     try {
-      auto file = directory_ / (id + ".image");
+      auto file = directory / (id + ".image");
       std::string bytes;
       int w = 0, h = 0;
       if (fs::exists(file))
@@ -462,18 +462,18 @@ void TextureCache::request(const meta::Game &game, bool allow_network, std::stri
         };
       }
       // A page without a cover is asked again after a week.
-      if (network_slot && (bytes.empty() || wide) && !recent_miss(directory_ / (id + ".nocover"))) {
+      if (network_slot && (bytes.empty() || wide) && !recent_miss(directory / (id + ".nocover"))) {
         try {
           auto uri = meta::Store({}, stop).cover(source);
           std::string fresh = uri.empty() ? std::string() : http::get_image(uri, stop);
           int fw = 0, fh = 0;
           if (!fresh.empty() && info(fresh, fw, fh) && !banner(fw, fh)) {
-            if (wide && !fs::exists(directory_ / (id + "_hero.image")))
-              paths::atomic_write(directory_ / (id + "_hero.image"), bytes);
+            if (wide && !fs::exists(directory / (id + "_hero.image")))
+              paths::atomic_write(directory / (id + "_hero.image"), bytes);
             paths::atomic_write(file, fresh);
             bytes = std::move(fresh);
           } else if (uri.empty()) {
-            paths::atomic_write(directory_ / (id + ".nocover"), "");
+            paths::atomic_write(directory / (id + ".nocover"), "");
           }
         } catch (...) {
           if (stop.stop_requested())
@@ -495,6 +495,7 @@ void TextureCache::request(const meta::Game &game, bool allow_network, std::stri
       auto image = decode(bytes);
       if (fetch) paths::atomic_write(file, bytes); // cache only after validation
       auto cover = std::make_shared<Cover>();
+      cover->file = file;
       cover->source_width = image.w;
       auto level = fit_width(image, kTileWidth);
       for (;;) {

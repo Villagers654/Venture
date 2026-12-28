@@ -7,6 +7,7 @@
  */
 
 #include "dynarmic/backend/x64/block_of_code.h"
+#include "dynarmic/backend/x64/shared_code.h"
 
 #ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
@@ -30,6 +31,9 @@
 #include <atomic>
 #include <cerrno>
 #include <exception>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include <stdexcept>
 #include <array>
 #include <cstring>
@@ -46,7 +50,7 @@
 
 namespace Dynarmic::Backend::X64 {
 
-const Xbyak::Reg64 BlockOfCode::ABI_JIT_PTR = HostLocToReg64(Dynarmic::Backend::X64::ABI_JIT_PTR);
+const Xbyak::Reg64 BlockOfCode::ABI_JIT_REG = HostLocToReg64(Dynarmic::Backend::X64::ABI_JIT_PTR);
 #ifdef _WIN32
 const Xbyak::Reg64 BlockOfCode::ABI_RETURN = HostLocToReg64(Dynarmic::Backend::X64::ABI_RETURN);
 const Xbyak::Reg64 BlockOfCode::ABI_PARAM1 = HostLocToReg64(Dynarmic::Backend::X64::ABI_PARAM1);
@@ -317,6 +321,7 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
         , nullptr //Allow RWE
 #endif
         , &s_allocator)
+    , ABI_JIT_PTR(ABI_JIT_REG - jsi.state_bias)
     , jsi(jsi)
     , a64_register_cache_offset(a64_register_cache_offset)
     , host_features(GetHostFeatures(disabled_host_features))
@@ -511,6 +516,127 @@ namespace {
 std::atomic<int> failing_commits{0};
 }  // namespace
 
+struct SharedCode::Storage {
+    std::mutex mutex;
+    Stats stats;
+    static_assert(std::atomic<std::uintptr_t>::is_always_lock_free);
+    std::atomic<std::uintptr_t> base{0};
+    struct Body {
+        u64 descriptor;
+        u32 offset;
+        u32 size;
+    };
+    std::vector<Body> ranges;  // Append order is also host address order.
+    std::unordered_map<u64, size_t> index;
+#ifdef VENTURE_DUAL_MAPPED_CODE
+    CustomXbyakAllocator allocator;
+    u8* exec = nullptr;
+    ~Storage() {
+        if (exec)
+            allocator.free(exec);
+    }
+#endif
+};
+
+SharedCode::SharedCode() : storage(std::make_unique<Storage>()) {}
+SharedCode::~SharedCode() = default;
+
+SharedCode::Stats SharedCode::GetStats() const {
+    std::lock_guard lock(storage->mutex);
+    return storage->stats;
+}
+
+bool SharedCode::Contains(std::uintptr_t address) const noexcept {
+    const auto base = storage->base.load(std::memory_order_relaxed);
+    return base && address - base < capacity;
+}
+
+u64 SharedCode::Resolve(std::uintptr_t address) const {
+    auto& s = *storage;
+    std::unique_lock lock(s.mutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return 0;
+    const auto offset = address - s.base.load(std::memory_order_relaxed);
+    auto it = std::upper_bound(s.ranges.begin(), s.ranges.end(), offset,
+                               [](auto pos, const Storage::Body& range) { return pos < range.offset; });
+    if (it == s.ranges.begin())
+        return 0;
+    --it;
+    return offset - it->offset < it->size ? it->descriptor : 0;
+}
+
+const void* SharedCode::Intern([[maybe_unused]] u64 descriptor, [[maybe_unused]] std::span<const u8> body) noexcept {
+#ifdef VENTURE_DUAL_MAPPED_CODE
+    if (body.size() < min_body || body.size() > max_body)
+        return nullptr;
+    try {
+        auto& s = *storage;
+        // Installation on the rendering or audio thread must not queue
+        // behind another JIT or wait while it commits executable memory.
+        std::unique_lock lock(s.mutex, std::try_to_lock);
+        if (!lock.owns_lock())
+            return nullptr;
+        constexpr u8 entry[]{0xf3, 0x0f, 0x1e, 0xfa};  // ENDBR64 for the indirect call
+        if (const auto found = s.index.find(descriptor); found != s.index.end()) {
+            const auto& range = s.ranges[found->second];
+            const auto* start = s.exec + range.offset;
+            // A descriptor may have been retranslated. Reuse only identical
+            // bytes. A changed block stays private, leaving live callers alone.
+            if (range.size != sizeof(entry) + body.size() + 1 ||
+                std::memcmp(start + sizeof(entry), body.data(), body.size()) != 0)
+                return nullptr;
+            ++s.stats.reuses;
+            s.stats.reused_bytes += body.size();
+            return start;
+        }
+        const size_t first = (s.stats.used + 15) & ~size_t(15);
+        const size_t end = first + sizeof(entry) + body.size() + 1;
+        if (end > capacity)
+            return nullptr;
+        if (!s.exec) {
+            s.exec = s.allocator.alloc(capacity);
+            s.base.store(reinterpret_cast<std::uintptr_t>(s.exec), std::memory_order_relaxed);
+        }
+        auto* writable = s.allocator.getWritable(s.exec);
+        if (end > s.stats.committed) {
+            const size_t next = (end + COMMIT_GRANULE - 1) & ~(COMMIT_GRANULE - 1);
+            auto* begin = writable + s.stats.committed;
+            const size_t bytes = next - s.stats.committed;
+#    ifdef _WIN32
+            if (!VirtualAlloc(begin, bytes, MEM_COMMIT, PAGE_READWRITE))
+                return nullptr;
+#    else
+            if (!PopulateWritable(begin, bytes))
+                return nullptr;
+#    endif
+            s.stats.committed = next;
+        }
+        std::memcpy(writable + first, entry, sizeof(entry));
+        std::memcpy(writable + first + sizeof(entry), body.data(), body.size());
+        writable[end - 1] = 0xc3;  // RET to this CPU's private terminal
+#    ifdef _WIN32
+        if (!FlushInstructionCache(GetCurrentProcess(), s.exec + first, end - first))
+            return nullptr;
+#    else
+        __builtin___clear_cache(reinterpret_cast<char*>(s.exec + first), reinterpret_cast<char*>(s.exec + end));
+#    endif
+        s.ranges.push_back({descriptor, u32(first), u32(end - first)});
+        try {
+            s.index.emplace(descriptor, s.ranges.size() - 1);
+        } catch (...) {
+            s.ranges.pop_back();
+            throw;
+        }
+        s.stats.used = end;
+        ++s.stats.bodies;
+        return s.exec + first;
+    } catch (...) {
+        // The caller still owns the original, complete portable block.
+    }
+#endif
+    return nullptr;
+}
+
 void BlockOfCode::UpdateWriteLimit() {
 #ifdef VENTURE_DUAL_MAPPED_CODE
     writeLimit_ = in_arena ? arena_committed : in_cold ? cold_committed : committed_size;
@@ -611,8 +737,22 @@ void BlockOfCode::ForceReturnFromRunCode(bool mxcsr_already_exited) {
     jmp(return_from_run_code[index]);
 }
 
+void BlockOfCode::LoadJitStatePointer(const Xbyak::Reg64& dest) {
+    if (jsi.state_bias)
+        lea(dest, ptr[ABI_JIT_PTR]);
+    else
+        mov(dest, ABI_JIT_REG);
+}
+
 void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     Xbyak::Label return_to_caller, return_to_caller_mxcsr_already_exited;
+    const auto initialize_state = [&] {
+        if (jsi.state_bias)
+            lea(ABI_JIT_REG, ptr[ABI_PARAM1 + jsi.state_bias]);
+        else
+            mov(ABI_JIT_REG, ABI_PARAM1);
+        ReloadA64RegisterCache();
+    };
 
     align();
     run_code = getCurr<RunCodeFuncType>();
@@ -623,8 +763,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     //    that the stack is appropriately aligned for CALLs.
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout), &run_prologue);
 
-    mov(ABI_JIT_PTR, ABI_PARAM1);
-    ReloadA64RegisterCache();
+    initialize_state();
     mov(r8, ABI_PARAM2);
 
     if (cb.enable_cycle_counting) {
@@ -650,8 +789,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(ABI_JIT_PTR, ABI_PARAM1);
-    ReloadA64RegisterCache();
+    initialize_state();
 
     if (cb.enable_cycle_counting) {
         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], 1);
@@ -667,6 +805,16 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     SwitchMxcsrOnEntry();
     jmp(ABI_PARAM2);
 
+    // Both dispatcher entries have guest MXCSR active by the time they
+    // look up a block. Translation can call a code reader that requests
+    // a stop or invalidation. Return through the normal guest FP exit.
+    const auto lookup_and_jump = [&] {
+        cb.LookupBlock.EmitCall(*this);
+        cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+        jne(return_to_caller, T_NEAR);
+        jmp(ABI_RETURN);
+    };
+
     // Dispatcher loop
 
     align();
@@ -678,8 +826,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
         jng(return_to_caller, T_NEAR);
     }
-    cb.LookupBlock.EmitCall(*this);
-    jmp(ABI_RETURN);
+    lookup_and_jump();
 
     align();
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
@@ -691,8 +838,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
         jng(return_to_caller_mxcsr_already_exited, T_NEAR);
     }
     SwitchMxcsrOnEntry();
-    cb.LookupBlock.EmitCall(*this);
-    jmp(ABI_RETURN);
+    lookup_and_jump();
 
     align();
     return_from_run_code[FORCE_RETURN] = getCurr<const void*>();

@@ -1,5 +1,7 @@
 import android.os.*;
+import android.speech.SpeechRecognizer;
 import android.view.DragEvent;
+import android.view.animation.*;
 import android.text.style.TtsSpan;
 import com.venture.runtime.*;
 import java.nio.file.*;
@@ -1384,6 +1386,11 @@ public final class FrameworkTest {
     storage.unmountObb(obbImage.toString(), false, new android.os.storage.OnObbStateChangeListener() {});
     check(!storage.isObbMounted(obbImage.toString()), "an unmounted OBB image is no longer mounted");
     var activities = (android.app.ActivityManager) context.getSystemService(android.content.Context.ACTIVITY_SERVICE);
+    var activityService = android.app.ActivityManager.getService();
+    activityService.setRenderThread(android.os.Process.myTid());
+    check(activityService == android.app.ActivityManager.getService()
+        && activityService.asBinder().queryLocalInterface("android.app.IActivityManager") == activityService,
+        "HardwareRenderer can register its thread with the local activity manager");
     check(activities.getHistoricalProcessExitReasons(null, 0, 0).isEmpty(), "no earlier process exits are recorded");
     var attributes = new android.media.AudioAttributes.Builder()
         .setLegacyStreamType(android.media.AudioManager.STREAM_ALARM).build();
@@ -1441,6 +1448,15 @@ public final class FrameworkTest {
     check(audio.requestAudioFocus(focus) == android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         && audio.abandonAudioFocusRequest(focus) == android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         && audio.generateAudioSessionId() != audio.generateAudioSessionId(), "audio focus requests and session ids");
+    // SKYBOX 2.1.0 loads a subclass of AudioPlaybackCallback during startup.
+    var playback = new android.media.AudioManager.AudioPlaybackCallback() {
+      @Override public void onPlaybackConfigChanged(List<android.media.AudioPlaybackConfiguration> configs) {
+        super.onPlaybackConfigChanged(configs);
+      }
+    };
+    audio.registerAudioPlaybackCallback(playback, null);
+    check(audio.getActivePlaybackConfigurations().isEmpty(), "no playback is active at startup");
+    audio.unregisterAudioPlaybackCallback(playback);
     check(audio.getActiveRecordingConfigurations().isEmpty(), "no recordings are active without an AudioRecord");
     var horizon = context.createPackageContext("com.oculus.horizon", 0);
     check(horizon.getPackageName().equals("com.oculus.horizon")
@@ -1638,6 +1654,121 @@ public final class FrameworkTest {
     for (String name : java.util.List.of("onAnimationStart", "onAnimationEnd", "onAnimationRepeat")) {
       check(listener.getMethod(name, android.view.animation.Animation.class).getReturnType() == void.class,
           "view animation listener signature: " + name);
+    }
+  }
+  private static void viewAnimations() throws Exception {
+    var frame = new Transformation();
+    float[] matrix = new float[9];
+    var slide = new TranslateAnimation(Animation.RELATIVE_TO_SELF, -1,
+        Animation.RELATIVE_TO_PARENT, 0.5f, Animation.ABSOLUTE, 10, Animation.ABSOLUTE, 20);
+    slide.setInterpolator(new LinearInterpolator());
+    slide.setDuration(100);
+    slide.setStartOffset(10);
+    slide.setRepeatCount(1);
+    slide.setRepeatMode(Animation.REVERSE);
+    var events = new ArrayList<String>();
+    slide.setAnimationListener(new Animation.AnimationListener() {
+      public void onAnimationStart(Animation a) { events.add("start"); }
+      public void onAnimationRepeat(Animation a) { events.add("repeat"); }
+      public void onAnimationEnd(Animation a) { events.add("end"); }
+    });
+    slide.initialize(40, 30, 200, 100);
+    slide.start();
+    check(slide.getTransformation(500, frame), "slide starts on first frame");
+    frame.getMatrix().getValues(matrix);
+    check(matrix[2] == -40 && matrix[5] == 10, "start offset holds initial translation");
+    slide.getTransformation(560, frame);
+    frame.getMatrix().getValues(matrix);
+    check(matrix[2] == 30 && matrix[5] == 15, "relative and absolute translation midpoint");
+    check(slide.getTransformation(610, frame), "repeat keeps animation alive");
+    slide.getTransformation(620, frame);
+    check(!slide.getTransformation(730, frame), "reverse finishes");
+    frame.getMatrix().getValues(matrix);
+    slide.cancel();
+    check(matrix[2] == -40 && events.equals(List.of("start", "repeat", "end")),
+        "reverse returns to origin with one end callback");
+    slide.start();
+    slide.getTransformation(800, frame);
+    slide.cancel();
+    check(!slide.getTransformation(810, frame) && slide.hasEnded() && events.size() == 5,
+        "restart and cancellation");
+
+    var set = new AnimationSet(true);
+    set.setDuration(100);
+    set.setInterpolator(new LinearInterpolator());
+    set.addAnimation(new ScaleAnimation(1, 2, 1, 2, Animation.RELATIVE_TO_SELF, 0.5f,
+        Animation.RELATIVE_TO_SELF, 0.5f));
+    set.addAnimation(new TranslateAnimation(0, 20, 0, 10));
+    set.addAnimation(new AlphaAnimation(1, 0));
+    set.initialize(40, 20, 200, 100);
+    set.setStartTime(100);
+    check(set.getTransformation(150, frame, 1), "set runs all children");
+    frame.getMatrix().getValues(matrix);
+    check(matrix[0] == 1.5f && matrix[2] == 0 && matrix[5] == 0 && frame.getAlpha() == 0.5f,
+        "scale around center, then translate and fade");
+    check(!set.getTransformation(200, frame) && set.hasEnded(), "set completion");
+    var curve = new PathInterpolator(0.42f, 0, 0.58f, 1);
+    check(Math.abs(curve.getInterpolation(0.5f) - 0.5f) < 0.001f
+        && new AccelerateInterpolator().getInterpolation(0.5f) == 0.25f
+        && new DecelerateInterpolator().getInterpolation(0.5f) == 0.75f, "interpolators");
+
+    var resources = new android.content.res.Resources(null, new android.util.DisplayMetrics(), null) {
+      @Override public java.io.InputStream openRawResource(int id) {
+        String xml = id == 1 ? """
+            <set xmlns:android="http://schemas.android.com/apk/res/android" android:duration="100">
+              <translate android:fromXDelta="-50%" android:toXDelta="50%p"/>
+              <alpha android:fromAlpha="0" android:toAlpha="1"/>
+            </set>""" : "<linearInterpolator/>";
+        return new java.io.ByteArrayInputStream(xml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      }
+    };
+    var system = new android.content.Context();
+    var fade = AnimationUtils.loadAnimation(system, android.R.anim.fade_in);
+    check(fade.getDuration() > 0 && fade.getDuration() < 10000, "compiled fade duration");
+    fade.initialize(100, 100, 100, 100);
+    fade.setStartTime(0);
+    frame.clear();
+    fade.getTransformation(fade.getDuration() / 2, frame);
+    check(frame.getAlpha() > 0 && frame.getAlpha() < 1, "compiled fade alpha");
+    var thread = new HandlerThread("view animation test");
+    thread.start();
+    try {
+      var context = new android.content.Context() {
+        @Override public android.content.res.Resources getResources() { return resources; }
+        @Override public Looper getMainLooper() { return thread.getLooper(); }
+      };
+      var loaded = AnimationUtils.loadAnimation(context, 1);
+      loaded.setInterpolator(AnimationUtils.loadInterpolator(context, 2));
+      loaded.initialize(40, 20, 200, 100);
+      loaded.setStartTime(100);
+      loaded.getTransformation(150, frame);
+      frame.getMatrix().getValues(matrix);
+      check(matrix[2] == 40 && frame.getAlpha() == 0.5f, "XML set resolves percentages");
+      var view = new android.view.View(context);
+      var replacement = new RotateAnimation(0, 90);
+      replacement.setFillAfter(true);
+      var done = new CountDownLatch(1);
+      var first = new TranslateAnimation(0, 10, 0, 0);
+      first.setAnimationListener(new Animation.AnimationListener() {
+        public void onAnimationStart(Animation a) {}
+        public void onAnimationRepeat(Animation a) {}
+        public void onAnimationEnd(Animation a) { view.startAnimation(replacement); }
+      });
+      replacement.setAnimationListener(new Animation.AnimationListener() {
+        public void onAnimationStart(Animation a) {}
+        public void onAnimationRepeat(Animation a) {}
+        public void onAnimationEnd(Animation a) { view.post(done::countDown); }
+      });
+      view.startAnimation(first);
+      view.post(view::attach);
+      check(done.await(5, TimeUnit.SECONDS) && view.getAnimation() == replacement,
+          "attached view retains fillAfter animation started by callback");
+      view.clearAnimation();
+      check(view.getAnimation() == null, "clear animation");
+      view.detach();
+    } finally {
+      thread.quitSafely();
+      thread.join(3000);
     }
   }
   // GameAnalytics (Puzzling Places) samples FPS with an infinitely repeating
@@ -1862,6 +1993,9 @@ public final class FrameworkTest {
     memoryHostField.set(null, java.lang.reflect.Proxy.newProxyInstance(Host.class.getClassLoader(), new Class<?>[]{Host.class},
         (p, method, args) -> {
           if (method.getName().equals("processMemory")) return new long[]{4096, 1024};
+          if (method.getName().equals("audioDevices")) return new android.media.AudioDeviceInfo[]{
+              new android.media.AudioDeviceInfo(1, false, "speaker"),
+              new android.media.AudioDeviceInfo(2, true, "mic")};
           if (method.getName().equals("audioOutputProperties")) return new int[]{0, 0};  // no output device
           throw new UnsupportedOperationException(method.getName());
         }));
@@ -1890,7 +2024,13 @@ public final class FrameworkTest {
       // Meta XR Audio's EPS (Batman 1.0) opens its output at the device's last listed
       // rate and refused 192000: whatever the host endpoint runs at, the guest sees Quest's.
       var speakerRates = new android.media.AudioDeviceInfo(1, false, "speaker").getSampleRates();
-      var micRates = new android.media.AudioDeviceInfo(2, true, "mic").getSampleRates();
+      var inputs = new android.media.AudioManager().getDevices(android.media.AudioManager.GET_DEVICES_INPUTS);
+      check(inputs.length == 1 && inputs[0].getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC
+          && inputs[0].isSource() && !inputs[0].isSink(), "voice chat can identify the headset microphone");
+      var micRates = inputs[0].getSampleRates();
+      for (int encoding : inputs[0].getEncodings())
+        check(android.media.AudioRecord.getMinBufferSize(48000, android.media.AudioFormat.CHANNEL_IN_MONO, encoding) > 0,
+            "AudioRecord supports advertised microphone encoding " + encoding);
       check(java.util.Arrays.equals(speakerRates, new int[]{48000}) && micRates[micRates.length - 1] == 48000,
           "audio devices list Quest's rates, never a host endpoint's 96 or 192 kHz");
       // Photon Voice's echo-cancelling input routes voice chat (Android 12+).
@@ -3194,6 +3334,93 @@ public final class FrameworkTest {
     parcel.recycle();
   }
 
+  private static void xmlStreams() throws Exception {
+    check(android.util.Xml.findEncodingByName(null) == android.util.Xml.Encoding.UTF_8, "default XML encoding");
+    check(android.util.Xml.findEncodingByName("uTf-16") == android.util.Xml.Encoding.UTF_16, "XML encoding case");
+    try {
+      android.util.Xml.findEncodingByName("utf8");
+      throw new AssertionError("undocumented XML alias accepted");
+    } catch (java.io.UnsupportedEncodingException expected) {}
+
+    var events = new ArrayList<String>();
+    var text = new StringBuilder();
+    var handler = new org.xml.sax.helpers.DefaultHandler() {
+      @Override public void startElement(String uri, String local, String qName, org.xml.sax.Attributes attributes) {
+        events.add(uri + "/" + local + "/" + attributes.getValue("urn:p", "label"));
+      }
+      @Override public void characters(char[] chars, int start, int length) { text.append(chars, start, length); }
+      @Override public void endElement(String uri, String local, String qName) { events.add("/" + local); }
+    };
+    var out = new java.io.StringWriter();
+    var writer = android.util.Xml.newSerializer();
+    writer.setOutput(out);
+    writer.setPrefix("p", "urn:p");
+    writer.startTag("urn:p", "item").attribute("urn:p", "label", "café\t😀").attribute(null, "id", "0x13");
+    writer.text("@😀<&").cdsect("a]]>b😀");
+    writer.endTag("urn:p", "item").endDocument();
+    String xml = out.toString();
+    check(xml.contains("caf&#233;&#9;&#128512;") && xml.contains("@&#128512;&lt;&amp;"), "XML escaping");
+    android.util.Xml.parse(xml, handler);
+    check(events.equals(List.of("urn:p/item/café\t😀", "/item")) && text.toString().equals("@😀<&a]]>b😀"),
+        "namespaces, CDATA and supplementary text");
+    text.setLength(0);
+    android.util.Xml.parse(new java.io.StringReader("<r>x&amp;y</r>"), handler);
+    String latin = "<?xml version='1.0' encoding='UTF-8'?><r>é</r>";
+    android.util.Xml.parse(new java.io.ByteArrayInputStream(latin.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)),
+        android.util.Xml.Encoding.ISO_8859_1, handler);
+    check(text.toString().equals("x&yé"), "Reader and explicitly encoded XML bytes");
+    try {
+      android.util.Xml.parse("<a>\n</b>", handler);
+      throw new AssertionError("mismatched XML tags");
+    } catch (org.xml.sax.SAXParseException expected) {
+      check(expected.getLineNumber() == 2 && expected.getColumnNumber() > 0, "parse location");
+    }
+    try {
+      android.util.Xml.parse("<!DOCTYPE item><item/>", handler);
+      throw new AssertionError("doctype accepted");
+    } catch (org.xml.sax.SAXException expected) {}
+
+    var parser = android.util.Xml.newPullParser();
+    parser.setInput(new java.io.StringReader(xml));
+    var attrs = android.util.Xml.asAttributeSet(parser);
+    check(parser.nextTag() == 2 && "item".equals(parser.getName()) && "urn:p".equals(parser.getNamespace()),
+        "namespace-aware pull parser");
+    check(attrs.getAttributeCount() == 2 && "urn:p".equals(attrs.getAttributeNamespace(0))
+        && "café\t😀".equals(attrs.getAttributeValue("urn:p", "label"))
+        && attrs.getIdAttributeResourceValue(-1) == 19, "pull attribute view");
+    check(parser.nextText().equals("@😀<&a]]>b😀"), "pull parser round trip");
+    parser.setInput(new java.io.StringReader("<a mask='#ffffffff' flag='TRUE'><b flag='0' size='1.5' /></a>"));
+    parser.nextTag();
+    check(attrs.getAttributeUnsignedIntValue(0, 0) == -1 && attrs.getAttributeBooleanValue(null, "flag", false),
+        "unsigned and boolean attributes");
+    parser.nextTag();
+    check(!attrs.getAttributeBooleanValue(0, true) && attrs.getAttributeFloatValue(null, "size", 0) == 1.5f,
+        "attribute view follows the parser");
+
+    var stream = new java.io.ByteArrayOutputStream();
+    writer.setOutput(stream, "UTF-8");
+    writer.startDocument(null, true);
+    writer.startTag(null, "r").text("é".repeat(9000));
+    check(stream.size() > 0, "long text streams before the end of the document");
+    writer.endTag(null, "r").endDocument();
+    text.setLength(0);
+    android.util.Xml.parse(new java.io.ByteArrayInputStream(stream.toByteArray()), android.util.Xml.Encoding.UTF_8, handler);
+    check(text.toString().equals("é".repeat(9000)), "UTF-8 across output buffer boundaries");
+    var second = new java.io.StringWriter();
+    writer.setOutput(second);
+    writer.startDocument(null, null);
+    writer.startTag(null, "b").endTag(null, "b").endDocument();
+    check(second.toString().equals("<?xml version='1.0' ?><b />"), "reset encoding and document state");
+
+    for (String bad : List.of("\001", "\ud800", "\udc00", "\uffff")) {
+      writer.setOutput(new java.io.StringWriter());
+      try {
+        writer.startTag(null, "r").text(bad);
+        throw new AssertionError("invalid XML text");
+      } catch (IllegalArgumentException expected) {}
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 1 && args[0].equals("--host-quit")) {
       hostQuitFixture();
@@ -3203,6 +3430,21 @@ public final class FrameworkTest {
         "menu termination is on and quit diagnostics are off in the default fixture");
     check(AppMain.quitProgress() == 0 && AppMain.quitNativeCount() == 0,
         "default lifecycle has no menu termination admission state before a quit");
+    // Noclip VR's Firebase Auth resolves the class even on the portable path.
+    check(Class.forName("libcore.io.Memory") == libcore.io.Memory.class, "Firebase Memory class literal");
+    byte[] memory = new byte[10];
+    var little = java.nio.ByteOrder.LITTLE_ENDIAN;
+    var big = java.nio.ByteOrder.BIG_ENDIAN;
+    libcore.io.Memory.pokeLong(memory, 1, 0x0123456789abcdefL, little);
+    check(libcore.io.Memory.peekLong(memory, 1, big) == 0xefcdab8967452301L, "unaligned long byte order");
+    libcore.io.Memory.pokeInt(memory, 2, 0x10203040, big);
+    check(libcore.io.Memory.peekInt(memory, 2, little) == 0x40302010, "int byte order");
+    libcore.io.Memory.pokeShort(memory, 8, (short) 0x80ff, little);
+    check(libcore.io.Memory.peekShort(memory, 8, big) == (short) 0xff80, "signed short at array end");
+    try {
+      libcore.io.Memory.pokeLong(memory, 3, 0L, little);
+      check(false, "reject memory access past array end");
+    } catch (IndexOutOfBoundsException expected) {}
     questTlsClient();
     legacyApacheHttp();
     jsonStreams();
@@ -3694,6 +3936,17 @@ public final class FrameworkTest {
     // software keys, grant flags per requested permission, and the game's own class list.
     check(!((android.app.KeyguardManager) packaged.getSystemService(android.content.Context.KEYGUARD_SERVICE)).isDeviceSecure()
         && packaged.getSystemService(android.app.KeyguardManager.class) != null, "a game sees no lock screen credential");
+    var appOps = packaged.getSystemService(android.app.AppOpsManager.class);
+    check(appOps != null && appOps == packaged.getSystemService("appops"), "Firebase Analytics app ops service");
+    appOps.checkPackage(android.os.Process.myUid(), packaged.getPackageName());
+    check(appOps.checkOpNoThrow("android:camera", android.os.Process.myUid(), packaged.getPackageName())
+        == android.app.AppOpsManager.MODE_DEFAULT, "app ops defers to permission checks");
+    check(appOps.noteOpNoThrow("android:camera", -1, packaged.getPackageName())
+        == android.app.AppOpsManager.MODE_ERRORED, "app ops rejects a foreign uid");
+    try {
+      appOps.checkPackage(android.os.Process.myUid(), "com.example.absent");
+      check(false, "app ops rejects a foreign package");
+    } catch (SecurityException expected) {}
     check(((android.app.usage.UsageStatsManager) packaged.getSystemService(android.content.Context.USAGE_STATS_SERVICE))
         .queryUsageStats(0, 0, Long.MAX_VALUE).isEmpty(), "usage stats need an access a game never has");
     check(((android.view.accessibility.AccessibilityManager) packaged.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE))
@@ -4649,6 +4902,7 @@ public final class FrameworkTest {
     check(parser.nextTag() == 2 && parser.getAttributeValue(null, "a").equals("3"),
         "XMLPull attributes");
     check(parser.nextText().equals("hello & world"), "XMLPull text");
+    xmlStreams();
     for (int size = 0; size < 32; size++) {
       boolean rejected = false;
       try {
@@ -4680,6 +4934,34 @@ public final class FrameworkTest {
     check(com.google.android.play.core.tasks.OnCompleteListener.class
         .getMethod("onComplete", com.google.android.play.core.tasks.Task.class).getReturnType() == void.class,
         "legacy Play Core completion callback uses its own Task ABI");
+    // Metulas loads a RecognitionListener during MainActivity.onCreate.
+    class SpeechListener implements android.speech.RecognitionListener {
+      final List<Integer> errors = new ArrayList<>();
+      public void onReadyForSpeech(Bundle params) {}
+      public void onBeginningOfSpeech() {}
+      public void onRmsChanged(float rmsdB) {}
+      public void onBufferReceived(byte[] buffer) {}
+      public void onEndOfSpeech() {}
+      public void onError(int error) {
+        check(Looper.myLooper() == Looper.getMainLooper(), "speech errors use the main Looper");
+        errors.add(error);
+      }
+      public void onResults(Bundle results) {}
+      public void onPartialResults(Bundle results) {}
+      public void onEvent(int type, Bundle params) {}
+    }
+    var speechContext = new android.content.Context();
+    check(!SpeechRecognizer.isRecognitionAvailable(speechContext)
+        && !SpeechRecognizer.isOnDeviceRecognitionAvailable(speechContext), "no speech service installed");
+    var speechListener = new SpeechListener();
+    var recognizer = SpeechRecognizer.createSpeechRecognizer(speechContext);
+    recognizer.setRecognitionListener(speechListener);
+    recognizer.startListening(new android.content.Intent("android.speech.action.RECOGNIZE_SPEECH"));
+    check(speechListener.errors.isEmpty(), "speech error is asynchronous");
+    var disposed = SpeechRecognizer.createSpeechRecognizer(speechContext, null);
+    disposed.setRecognitionListener(speechListener);
+    disposed.startListening(new android.content.Intent());
+    disposed.destroy();
     var taskEvents = new ArrayList<String>();
     var remainingTasks = new java.util.concurrent.atomic.AtomicInteger(3);
     Runnable completeTask = () -> { if (remainingTasks.decrementAndGet() == 0) Looper.getMainLooper().quitSafely(); };
@@ -4715,6 +4997,11 @@ public final class FrameworkTest {
     check(broadcasts.isEmpty(), "broadcasts are delivered asynchronously");
     new Handler(Looper.getMainLooper()).postDelayed(() -> { throw new AssertionError("AsyncTask callback timeout"); }, 3000);
     Looper.loop();
+    check(speechListener.errors.equals(List.of(SpeechRecognizer.ERROR_CLIENT)),
+        "only the live recognizer reports the missing service");
+    recognizer.stopListening();
+    recognizer.cancel();
+    recognizer.destroy();
     check(broadcasts.equals(List.of("test.BROADCAST")), "only matching receivers get the broadcast");
     check(initialLayouts.get() == 1, "initial global layout delivered once for an attachment");
     check(initialLateChild.getMeasuredWidth() == 120 && initialLateChild.getMeasuredHeight() == 80,
@@ -4775,8 +5062,9 @@ public final class FrameworkTest {
           if (method.getName().equals("bindClass")) return null;
           throw new UnsupportedOperationException(method.getName());
         });
+    var accountCache = obbRoot.resolve("game/.venture-cache/users/local");
     RuntimeEnvironment.configure(new String[]{"test.game", obbRoot.resolve("base.apk").toString(),
-        obbRoot.resolve("data").toString(), obbRoot.resolve("cache").toString(), obbView.toString(),
+        obbRoot.resolve("data").toString(), accountCache.resolve("cache").toString(), obbView.toString(),
         obbRoot.resolve("lib").toString(), "32", obbRoot.resolve("app.jar").toString()}, obbHost);
     // This fixture's base.apk is not a zip, so the loader serves no APK Java resources.
     check(providerWarnings.remove("APK Java resources are unavailable (ZipException)"),
@@ -4798,10 +5086,47 @@ public final class FrameworkTest {
     // AOSP ContextImpl: code_cache is a sibling of cache in the data directory;
     // handleBindApplication names the EGL blob cache inside it.
     var codeCache = obbContext.getCodeCacheDir();
-    check(codeCache.equals(obbRoot.resolve("data").resolve("code_cache").toFile().getAbsoluteFile())
+    check(codeCache.equals(accountCache.resolve("code_cache").toFile().getAbsoluteFile())
         && codeCache.isDirectory()
         && RuntimeEnvironment.toGuestPath(codeCache.toString()).equals("/data/user/0/test.game/code_cache"),
-        "code cache directory is data/code_cache");
+        "code cache stays with the game under the account's cache root");
+    check(obbContext.getCacheDir().toPath().equals(accountCache.resolve("cache"))
+        && obbContext.getFilesDir().toPath().equals(obbRoot.resolve("data/files"))
+        && !Files.exists(obbRoot.resolve("data/cache")) && !Files.exists(obbRoot.resolve("data/code_cache")),
+        "cache directories are separate from save data");
+    for (String alias : List.of("/data/user/0/test.game", "/data/data/test.game")) {
+      check(RuntimeEnvironment.toHostPath(alias + "/code_cache").equals(codeCache.getPath())
+          && RuntimeEnvironment.toHostPath(alias + "/cache").equals(obbContext.getCacheDir().getPath())
+          && RuntimeEnvironment.toHostPath(alias + "/cache/../files").equals(obbContext.getFilesDir().getPath()),
+          "Android data and cache mounts agree for " + alias);
+    }
+    var sharedCache = obbContext.getExternalCacheDir();
+    check(GuestFiles.join(obbContext.getDataDir(), "cache").equals(obbContext.getCacheDir().getPath())
+        && GuestFiles.join(obbContext.getFilesDir(), "../code_cache").equals(codeCache.getPath())
+        && GuestFiles.join(obbContext.getCacheDir(), "../files").equals(obbContext.getFilesDir().getPath())
+        && GuestFiles.join("/data/data/test.game", "cache").equals(obbContext.getCacheDir().getPath())
+        && GuestFiles.join(Environment.getExternalStorageDirectory(), "Android/data/test.game/cache")
+            .equals(sharedCache.getPath())
+        && GuestFiles.join(obbContext.getExternalFilesDir(null), "il2cpp")
+            .equals(obbContext.getExternalFilesDir("il2cpp").getPath())
+        && GuestFiles.host(obbContext.getDataDir() + "/cache").equals(obbContext.getCacheDir().getPath())
+        && GuestFiles.join(obbContext.getDataDir(), "cacheable").equals(new java.io.File(obbContext.getDataDir(), "cacheable").getPath()),
+        "paths assembled from host-backed Android directories follow the same cache mounts");
+    check(obbContext.getExternalCacheDirs()[0].equals(sharedCache)
+        && sharedCache.toPath().equals(accountCache.resolve("external-data/cache"))
+        && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(sharedCache)),
+        "external cache is mounted in the game's account cache");
+    for (String storage : List.of("/sdcard", "/storage/emulated/0", "/storage/self/primary", "/mnt/sdcard")) {
+      String shared = storage + "/Android/data/test.game";
+      check(RuntimeEnvironment.toHostPath(shared + "/cache").equals(sharedCache.getPath())
+          && RuntimeEnvironment.toHostPath(shared + "/files").equals(obbContext.getExternalFilesDir(null).getPath())
+          && RuntimeEnvironment.toHostPath(shared + "/files/il2cpp").equals(obbContext.getExternalFilesDir("il2cpp").getPath()),
+          "Android external cache and persistent files agree for " + storage);
+    }
+    check(obbContext.getExternalFilesDir("il2cpp").toPath().equals(accountCache.resolve("external-data/files/il2cpp"))
+        && RuntimeEnvironment.toGuestPath(obbContext.getExternalFilesDir("il2cpp").getPath())
+            .equals("/storage/emulated/0/Android/data/test.game/files/il2cpp"),
+        "Unity's extracted metadata stays with the game");
     android.app.ActivityThread.ventureAttach();
     var jvmTmpdir = System.getProperty("java.io.tmpdir");
     android.app.ActivityThread.currentActivityThread().ventureBindApplication(obbContext);
@@ -4814,6 +5139,7 @@ public final class FrameworkTest {
     System.setProperty("java.io.tmpdir", jvmTmpdir);
     censusWidgets(obbContext);
     viewAnimationListener();
+    viewAnimations();
     valueAnimators();
     sharedElementTransitions();
     cursors();
@@ -5057,8 +5383,7 @@ public final class FrameworkTest {
     // DEX the app has at run time (Swappy's classes from the Android Game SDK)
     // goes through the host converter; the converted JAR serves its classes.
     byte[] dex = "dex\n035\0fixture".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
-    Files.createDirectories(obbRoot.resolve("cache"));
-    Files.write(obbRoot.resolve("cache/ags1.dex"), dex);
+    Files.write(accountCache.resolve("cache/ags1.dex"), dex);
     dexResult[0] = lifecycleJar.toString();
     try (var loader = new dalvik.system.DexClassLoader("/data/user/0/test.game/cache/ags1.dex",
         null, null, FrameworkTest.class.getClassLoader())) {
@@ -5298,6 +5623,8 @@ public final class FrameworkTest {
     check(RuntimeEnvironment.toGuestPath(Environment.getRootDirectory().toString()).equals("/system"),
         "Environment.getRootDirectory projects the Android system partition");
     check(RuntimeEnvironment.toGuestPath(Environment.getDownloadCacheDirectory().toString()).equals("/data/cache")
+        && Environment.getDownloadCacheDirectory().toPath().equals(accountCache.resolve("volumes/data/cache"))
+        && RuntimeEnvironment.toHostPath("/data/cache").equals(Environment.getDownloadCacheDirectory().getPath())
         && Environment.getDownloadCacheDirectory().isDirectory(),
         "Environment.getDownloadCacheDirectory is the data partition's existing cache directory");
     var depth = new android.graphics.PixelFormat();

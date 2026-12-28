@@ -138,6 +138,7 @@ struct Heap {
 };
 thread_local Heap heap;
 mi_heap_t* current() {
+  if (heap.value) return heap.value;
   auto& a = arena();
   std::call_once(a.once, [&] {
     // Real private reservation inside the placeholder arena, initially
@@ -310,6 +311,7 @@ void ThreadHeapDeleter::operator()(mi_heap_s* value) const noexcept {
 }
 DetachedThreadHeap detach_thread() { return DetachedThreadHeap(std::exchange(heap.value, nullptr)); }
 void release_thread() { auto retired = detach_thread(); }
+bool thread_ready() { return heap.value && !check().enabled; }
 void prepare_thread() {
   if (!current()) throw std::bad_alloc();
 }

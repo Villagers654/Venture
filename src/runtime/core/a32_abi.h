@@ -7,7 +7,7 @@
 #include "core/hle.h"
 
 namespace venture::hle::a32 {
-struct Check { bool compatible; std::string_view reason; };
+struct Check { bool compatible; std::string_view reason; bool plain_words = false; };
 using Checker = Check (*)(const Descriptor&);
 // Records a marshaler's alternate, retaining the original A64 Handler exactly.
 // Static GL tables call this before process ISA selection, hence no ISA check here.
@@ -70,21 +70,36 @@ template<class T> bool compatible_type(Type t, bool result = false) {
     return sizeof(U) >= bytes;
   } else return false;
 }
+// Bit i describes host argument i, excluding the injected context. The
+// first twelve positions cover the short fixed-signature path.
+struct WordWidths {
+  unsigned wide = 0, bytes = 0, halves = 0;
+};
+bool plain_words(const Descriptor&, WordWidths);
+const std::uint32_t* capture_words(CallContext&, std::uint32_t* local, unsigned count);
 template<class R, class... A> Check check_signature(R (*)(A...), const Descriptor& d) {
   std::size_t i = 0;
   bool good = compatible_type<R>(d.result, true), varargs = false;
+  WordWidths widths;
   auto check = [&]<class T>() {
     if constexpr (std::is_same_v<T, CallContext&>) return;
     else if constexpr (std::is_same_v<T, VarArgs32>) { varargs = true; good &= i == d.arguments.size(); }
     else {
       if (i >= d.arguments.size()) good = false;
       else good &= compatible_type<T>(d.arguments[i]);
+      if (i < 12) {
+        if constexpr (sizeof(T) > 4) widths.wide |= 1u << i;
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+          if constexpr (sizeof(T) == 1) widths.bytes |= 1u << i;
+          if constexpr (sizeof(T) == 2) widths.halves |= 1u << i;
+        }
+      }
       ++i;
     }
   };
   (check.template operator()<A>(), ...);
   good &= i == d.arguments.size() && varargs == d.variadic;
-  return {good, good ? "compatible" : "host signature or layout requires adapter"};
+  return {good, good ? "compatible" : "host signature or layout requires adapter", good && plain_words(d, widths)};
 }
 
 // Stable storage per argument: pointers handed to F never refer to moved tuple
@@ -99,6 +114,13 @@ struct OutCell {
   std::uint32_t narrowed;
 };
 static_assert(std::is_trivially_default_constructible_v<OutCell>);
+template<class R> std::uint64_t result_bits(R value) {
+  if constexpr (std::is_pointer_v<R>) return reinterpret_cast<std::uintptr_t>(value);
+  else if constexpr (std::is_same_v<R, float>) return std::bit_cast<std::uint32_t>(value);
+  else if constexpr (std::is_same_v<R, double>) return std::bit_cast<std::uint64_t>(value);
+  else if constexpr (std::is_integral_v<R> || std::is_enum_v<R>) return static_cast<std::uint64_t>(value);
+  else throw std::logic_error("unadapted A32 result");
+}
 class Invocation {
  public:
   explicit Invocation(CallContext& ctx)
@@ -145,13 +167,7 @@ class Invocation {
     for (unsigned i = 0; i < out_count_; ++i) write_bytes(outputs_[i].guest, &outputs_[i].narrowed, 4);
   }
   template<class R> void result(R value) {
-    std::uint64_t bits;
-    if constexpr (std::is_pointer_v<R>) bits = reinterpret_cast<std::uintptr_t>(value);
-    else if constexpr (std::is_same_v<R, float>) bits = std::bit_cast<std::uint32_t>(value);
-    else if constexpr (std::is_same_v<R, double>) bits = std::bit_cast<std::uint64_t>(value);
-    else if constexpr (std::is_integral_v<R> || std::is_enum_v<R>) bits = static_cast<std::uint64_t>(value);
-    else throw std::logic_error("unadapted A32 result");
-    writer_.scalar(ctx_.info().a32->result, bits);
+    writer_.scalar(ctx_.info().a32->result, result_bits(value));
   }
  private:
   CallContext& ctx_;
@@ -161,7 +177,7 @@ class Invocation {
   std::array<OutCell, 32> outputs_;
   unsigned out_count_ = 0;
 };
-template<class R, class... A> void invoke(R (*fn)(A...), CallContext& ctx) {
+template<class R, class... A> void invoke_frame(R (*fn)(A...), CallContext& ctx) {
   try {
     trace_enter(ctx);
     Invocation frame(ctx);
@@ -171,6 +187,43 @@ template<class R, class... A> void invoke(R (*fn)(A...), CallContext& ctx) {
   } catch (const AbiError& e) { fail(ctx, e.error); }
   trace_leave(ctx);
 }
+template<class T>
+inline constexpr bool word_value = std::is_integral_v<T> || std::is_enum_v<T> || std::is_same_v<T, float>;
+
+template<class R, class... A> void invoke(R (*fn)(A...), CallContext& ctx) {
+  if constexpr ((std::is_void_v<R> || word_value<R> || std::is_pointer_v<R>) &&
+                ((std::is_same_v<A, CallContext&> || word_value<A> || std::is_pointer_v<A>) && ...)) {
+    if (ctx.info().a32_plain_words) {
+      constexpr unsigned count = (0u + ... + !std::is_same_v<A, CallContext&>);
+      try {
+        std::array<std::uint32_t, count> local;
+        const std::uint32_t* words = ctx.registers32();
+        if constexpr (count) {
+          if (!words || count > 4) words = capture_words(ctx, local.data(), count);
+        }
+        const auto read = [&]<class T>() -> T {
+          if constexpr (std::is_same_v<T, CallContext&>) return ctx;
+          else if constexpr (std::is_pointer_v<T>) return reinterpret_cast<T>(static_cast<std::uintptr_t>(*words++));
+          else if constexpr (std::is_same_v<T, float>) return std::bit_cast<float>(*words++);
+          else return static_cast<T>(*words++);
+        };
+        std::tuple<A...> args{read.template operator()<A>()...};
+        if constexpr (std::is_void_v<R>) std::apply(fn, args);
+        else {
+          const auto bits = result_bits(std::apply(fn, args));
+          // A guest pointer returned as a host pointer or GuestAddr still
+          // needs the original overflow check before it can be narrowed.
+          if constexpr (sizeof(R) > 4)
+            ResultWriter32(ctx.cpu(), ctx.registers32()).scalar(ctx.info().a32->result, bits);
+          else ctx.return_x(static_cast<std::uint32_t>(bits));
+        }
+      } catch (const AbiError& e) { fail(ctx, e.error); }
+      return;
+    }
+  }
+  invoke_frame(fn, ctx);
+}
+
 template<auto F> Handler bind(Handler original) {
   return bind_handler(original, [](CallContext& ctx) { invoke(F, ctx); },
                       [](const Descriptor& d) { return check_signature(F, d); });

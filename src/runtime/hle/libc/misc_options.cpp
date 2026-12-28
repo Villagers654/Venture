@@ -2,9 +2,9 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 
 #include "common/log.h"
+#include "hle/libc/filename_match.h"
 #include "hle/libc/libc_a.h"
 namespace venture::hle::libc {
 namespace {
@@ -192,100 +192,10 @@ template <bool Low = false>
 int getopt_long_only_impl(int argc, char** argv, const char* options, const LongOption* longs, int* index) {
   return getopt_impl_common<Low>(argc, argv, options, longs, index, true);
 }
-int fold(int c, int flags) { return (flags & 16) && c >= 'A' && c <= 'Z' ? c + 32 : c; }
-bool char_class(std::string_view name, unsigned c) {
-  bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'), digit = c >= '0' && c <= '9',
-       space = c == ' ' || (c >= 9 && c <= 13);
-  if (name == "alnum") return alpha || digit;
-  if (name == "alpha") return alpha;
-  if (name == "digit") return digit;
-  if (name == "space") return space;
-  if (name == "blank") return c == ' ' || c == '\t';
-  if (name == "lower") return c >= 'a' && c <= 'z';
-  if (name == "upper") return c >= 'A' && c <= 'Z';
-  if (name == "xdigit") return digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-  if (name == "cntrl") return c < 32 || c == 127;
-  if (name == "print") return c >= 32 && c < 127;
-  if (name == "graph") return c > 32 && c < 127;
-  if (name == "punct") return c > 32 && c < 127 && !alpha && !digit;
-  return false;
-}
-int fnmatch_impl(const char* pattern, const char* text, int flags) {
-  std::string_view pat(pattern), str(text);
-  std::unordered_map<std::uint64_t, bool> memo;
-  auto match = [&](auto&& self, std::size_t p, std::size_t s) -> bool {
-    auto key = (std::uint64_t(p) << 32) | s;
-    if (auto it = memo.find(key); it != memo.end()) return it->second;
-    auto run = [&]() -> bool {
-      for (;;) {
-        if (p == pat.size()) return s == str.size() || ((flags & 8) && str[s] == '/');
-        char c = pat[p++];
-        bool leading = s < str.size() && str[s] == '.' && (s == 0 || ((flags & 1) && str[s - 1] == '/'));
-        if (c == '*') {
-          if ((flags & 4) && leading) return false;
-          while (p < pat.size() && pat[p] == '*') ++p;
-          for (auto i = s;; ++i) {
-            if (self(self, p, i)) return true;
-            if (i == str.size() || ((flags & 1) && str[i] == '/')) break;
-          }
-          return false;
-        }
-        if (s == str.size()) return false;
-        if (c == '?') {
-          if (((flags & 1) && str[s] == '/') || ((flags & 4) && leading)) return false;
-          ++s;
-          continue;
-        }
-        if (c == '[') {
-          auto q = p;
-          bool inverse = q < pat.size() && (pat[q] == '!' || pat[q] == '^');
-          if (inverse) ++q;
-          bool matched = false, any = false;
-          while (q < pat.size() && (pat[q] != ']' || !any)) {
-            if (pat[q] == '[' && q + 1 < pat.size() && pat[q + 1] == ':') {
-              auto end = pat.find(":]", q + 2);
-              if (end != std::string_view::npos) {
-                matched |= char_class(pat.substr(q + 2, end - q - 2), static_cast<unsigned char>(str[s]));
-                q = end + 2;
-                any = true;
-                continue;
-              }
-            }
-            unsigned a = static_cast<unsigned char>(pat[q++]);
-            if (a == '\\' && !(flags & 2) && q < pat.size()) a = static_cast<unsigned char>(pat[q++]);
-            unsigned b = a;
-            if (q + 1 < pat.size() && pat[q] == '-' && pat[q + 1] != ']') {
-              ++q;
-              b = static_cast<unsigned char>(pat[q++]);
-              if (b == '\\' && !(flags & 2) && q < pat.size()) b = static_cast<unsigned char>(pat[q++]);
-            }
-            auto ch = fold(static_cast<unsigned char>(str[s]), flags);
-            matched |= ch >= fold(a, flags) && ch <= fold(b, flags);
-            any = true;
-          }
-          if (q < pat.size()) {
-            if (((flags & 1) && str[s] == '/') || ((flags & 4) && leading) || (matched == inverse))
-              return false;
-            p = q + 1;
-            ++s;
-            continue;
-          }
-        }
-        if (c == '\\' && !(flags & 2)) {
-          if (p == pat.size()) return false;
-          c = pat[p++];
-        }
-        if (fold(static_cast<unsigned char>(c), flags) != fold(static_cast<unsigned char>(str[s++]), flags))
-          return false;
-      }
-    };
-    return memo[key] = run();
-  };
-  return match(match, 0, 0) ? 0 : 1;
-}
 }  // namespace
+
 void register_options(HleLibrary& lib) {
-  bind<&fnmatch_impl>(lib, "fnmatch");
+  bind<&filename::match>(lib, "fnmatch");
   if (process_config().isa() == GuestIsa::a32) {
     bind<&getopt_impl<true>>(lib, "getopt");
     bind<&getopt_long_impl<true>>(lib, "getopt_long");

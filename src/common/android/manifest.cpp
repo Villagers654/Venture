@@ -261,20 +261,32 @@ bool launches_2d(const Manifest &m) {
         return !m.vr_only && !filter.immersive && filter.activity != "android.app.NativeActivity";
   return false;
 }
-bool uses_android_views(const fs::path &apk, std::string_view package) {
+ViewMode view_mode(const fs::path &apk, std::string_view package) {
   const auto dot = package.find('.');
   const auto end = dot == std::string_view::npos ? package.size() : package.find('.', dot + 1);
   std::string own = "L" + std::string(package.substr(0, end)) + "/";
   std::ranges::replace(own, '.', '/');
   std::unordered_map<std::string, std::string> parents;
+  std::string app = "L" + std::string(package) + "/";
+  std::ranges::replace(app, '.', '/');
+  bool sdl = false, menu = false, compose = false;
   Archive archive(apk);
   for (const auto &entry : archive.entries()) {
     if (!dex::is_entry(entry.name)) continue;
     for (auto &[name, parent] : dex::class_parents(archive.read(entry, 512ull << 20))) {
-      if (name == "Landroidx/compose/ui/platform/AndroidComposeView;") return true;
+      if (name == "Landroidx/compose/ui/platform/AndroidComposeView;") compose = true;
+      // AppCompat can inflate the entire menu from XML without defining
+      // a single custom view. Ignore bundled SDK activities and engines
+      // that only ship the AppCompat library.
+      if (name.starts_with(app)) {
+        sdl |= parent == "Lorg/libsdl/app/SDLActivity;";
+        menu |= parent == "Landroidx/appcompat/app/AppCompatActivity;";
+        if (sdl && menu) return ViewMode::sdl_menu;
+      }
       parents.emplace(std::move(name), std::move(parent));
     }
   }
+  if (compose) return ViewMode::embedded;
   // An immersive app can draw its UI on a virtual display under a different
   // Java namespace from its store ID. Count custom views alongside a
   // Presentation, without counting unrelated engine or library widgets.
@@ -295,9 +307,9 @@ bool uses_android_views(const fs::path &apk, std::string_view package) {
     }
     if (parent.starts_with("Landroid/widget/") ||
         (parent.starts_with("Landroid/view/View") && !parent.starts_with("Landroid/view/ViewTreeObserver")))
-      return true;
+      return ViewMode::embedded;
   }
-  return false;
+  return ViewMode::none;
 }
 Manifest read_apk(const fs::path &apk) {
   Archive archive(apk);

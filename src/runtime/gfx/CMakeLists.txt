@@ -11,9 +11,11 @@ add_custom_command(OUTPUT ${generated}/gl_dispatch.cpp ${generated}/egl_dispatch
     ${venture_gl_registry_SOURCE_DIR}/xml/gl.xml ${venture_egl_registry_SOURCE_DIR}/api/egl.xml
   VERBATIM)
 add_library(venture_gfx STATIC
+  pipeline_library.cpp
   angle.cpp anisotropy.cpp blob_cache.cpp foveation.cpp foveation_vulkan.cpp gpu_device.cpp multiview_resolve.cpp pipeline_trace.cpp spirv_precision.cpp queue_probe.cpp queue_sync.cpp dispatch.cpp texture_decode.cpp xr_images.cpp shared_texture.cpp a32_handles.cpp
   ../hle/egl/egl.cpp ../hle/gles/gles.cpp ../hle/gles/gles_a32.cpp ../hle/gles/buffers.cpp ../hle/gles/textures.cpp
   ${generated}/gl_dispatch.cpp ${generated}/egl_dispatch.inc)
+target_sources(venture_gfx PRIVATE pipeline_history.cpp)
 if(NOT WIN32)
   target_link_libraries(venture_gfx PRIVATE ${CMAKE_DL_LIBS})
 endif()

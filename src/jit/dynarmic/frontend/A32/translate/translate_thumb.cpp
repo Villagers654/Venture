@@ -7,6 +7,7 @@
  */
 
 #include <tuple>
+#include <utility>
 
 #include "common/assert.h"
 #include "dynarmic/mcl/bit.hpp"
@@ -47,40 +48,31 @@ bool IsUnconditionalInstruction(bool is_thumb_16, u32 instruction) {
     return false;
 }
 
-std::optional<std::tuple<u32, ThumbInstSize>> ReadThumbInstruction(u32 arm_pc, TranslateCallbacks* tcb) {
-    u32 instruction;
-
-    const std::optional<u32> first_part = tcb->MemoryReadCode(arm_pc & 0xFFFFFFFC);
-    if (!first_part)
+std::optional<std::tuple<u32, ThumbInstSize>> ReadThumbInstruction(u32 arm_pc, TranslateCallbacks* tcb, std::optional<u16>& next_half, bool reuse) {
+    // Only successive halfwords of the same aligned word can share a
+    // fetch. An unaligned Thumb-32 can still fault on its second page.
+    const auto read = [&](u32 pc) -> std::optional<u16> {
+        if (next_half)
+            return std::exchange(next_half, std::nullopt);
+        const auto word = tcb->MemoryReadCode(pc & ~3u);
+        if (!word)
+            return std::nullopt;
+        if (pc & 2)
+            return static_cast<u16>(*word >> 16);
+        if (reuse)
+            next_half = static_cast<u16>(*word >> 16);
+        return static_cast<u16>(*word);
+    };
+    const auto first = read(arm_pc);
+    if (!first)
         return std::nullopt;
+    if (IsThumb16(*first))
+        return std::make_tuple(u32(*first), ThumbInstSize::Thumb16);
 
-    if ((arm_pc & 0x2) != 0) {
-        instruction = *first_part >> 16;
-    } else {
-        instruction = *first_part & 0xFFFF;
-    }
-
-    if (IsThumb16(static_cast<u16>(instruction))) {
-        // 16-bit thumb instruction
-        return std::make_tuple(instruction, ThumbInstSize::Thumb16);
-    }
-
-    // 32-bit thumb instruction
-    // These always start with 0b11101, 0b11110 or 0b11111.
-
-    instruction <<= 16;
-
-    const std::optional<u32> second_part = tcb->MemoryReadCode((arm_pc + 2) & 0xFFFFFFFC);
-    if (!second_part)
+    const auto second = read(arm_pc + 2);
+    if (!second)
         return std::nullopt;
-
-    if (((arm_pc + 2) & 0x2) != 0) {
-        instruction |= *second_part >> 16;
-    } else {
-        instruction |= *second_part & 0xFFFF;
-    }
-
-    return std::make_tuple(instruction, ThumbInstSize::Thumb32);
+    return std::make_tuple((u32(*first) << 16) | *second, ThumbInstSize::Thumb32);
 }
 
 // Convert from thumb ASIMD format to ARM ASIMD format.
@@ -103,10 +95,18 @@ inline bool MaybeVFPOrASIMDInstruction(u32 thumb_instruction) noexcept {
 
 }  // namespace
 
+bool TranslatorVisitor::DecodeThumbCore(u16 instruction) {
+    if (const auto decoded = DecodeThumb16<TranslatorVisitor, bool>(*this, instruction))
+        return *decoded;
+    return thumb16_UDF();
+}
+
 void TranslateThumb(IR::Block& block, LocationDescriptor descriptor, TranslateCallbacks* tcb, const TranslationOptions& options) {
     const bool single_step = descriptor.SingleStepping();
     TranslatorVisitor visitor{block, descriptor, options};
     bool should_continue = true;
+    const bool reuse = tcb->ReuseThumbHalfword();
+    std::optional<u16> next_half;
     do {
         const u32 arm_pc = visitor.ir.current_location.PC();
         u64 ticks_for_instruction = 1;
@@ -116,21 +116,20 @@ void TranslateThumb(IR::Block& block, LocationDescriptor descriptor, TranslateCa
             break;
         }
 
-        if (const auto maybe_instruction = ReadThumbInstruction(arm_pc, tcb)) {
+        if (const auto maybe_instruction = ReadThumbInstruction(arm_pc, tcb, next_half, reuse)) {
             const auto [thumb_instruction, inst_size] = *maybe_instruction;
             const bool is_thumb_16 = inst_size == ThumbInstSize::Thumb16;
             visitor.current_instruction_size = is_thumb_16 ? 2 : 4;
 
-            tcb->PreCodeTranslationHook(true, arm_pc, visitor.ir);
+            if (!tcb->PreDecodeHook(true, arm_pc, thumb_instruction, visitor.ir)) {
+                should_continue = false;
+                break;
+            }
             ticks_for_instruction = tcb->GetTicksForCode(true, arm_pc, thumb_instruction);
 
             if (IsUnconditionalInstruction(is_thumb_16, thumb_instruction) || visitor.ThumbConditionPassed()) {
                 if (is_thumb_16) {
-                    if (const auto decoder = DecodeThumb16<TranslatorVisitor, bool>(visitor, u16(thumb_instruction))) {
-                        should_continue = *decoder;
-                    } else {
-                        should_continue = visitor.thumb16_UDF();
-                    }
+                    should_continue = visitor.DecodeThumbCore(u16(thumb_instruction));
                 } else {
                     if (MaybeVFPOrASIMDInstruction(thumb_instruction)) {
                         if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor, bool>(visitor, thumb_instruction)) {
@@ -191,11 +190,7 @@ bool TranslateSingleThumbInstruction(IR::Block& block, LocationDescriptor descri
     const u64 ticks_for_instruction = 1;
 
     if (is_thumb_16) {
-        if (const auto decoder = DecodeThumb16<TranslatorVisitor, bool>(visitor, u16(thumb_instruction))) {
-            should_continue = *decoder;
-        } else {
-            should_continue = visitor.thumb16_UDF();
-        }
+        should_continue = visitor.DecodeThumbCore(u16(thumb_instruction));
     } else {
         thumb_instruction = mcl::bit::swap_halves_32(thumb_instruction);
         if (MaybeVFPOrASIMDInstruction(thumb_instruction)) {

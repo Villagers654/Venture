@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <bit>
+#include <thread>
 
 #include "core/a32_types.h"
 #include "fake_cpu.h"
@@ -93,6 +94,31 @@ TEST_CASE("JNI method metadata remains valid through repeated registration") {
   CHECK_FALSE(original->is_static);
   CHECK(updated->descriptor.parameters.empty());
   CHECK(updated->descriptor.result == Type::Int);
+  CHECK(updated->is_static);
+}
+TEST_CASE("JNI method updates reach warm threads and preserve in-flight metadata") {
+  static std::uint64_t tokens[65];
+  const auto id = reinterpret_cast<jmethodID>(&tokens[0]);
+  const auto other = reinterpret_cast<jmethodID>(&tokens[64]);
+  remember_method(id, "(Ljava/lang/String;)V", true);
+  const auto original = method_info(id);
+  REQUIRE(original->redirect == LoadRedirect::None);
+  std::thread publisher([&] {
+    remember_method(id, "(Ljava/lang/String;)V", true, LoadRedirect::Library);
+  });
+  publisher.join();
+  const auto updated = method_info(id);
+  CHECK(updated->redirect == LoadRedirect::Library);
+  CHECK(original->redirect == LoadRedirect::None);
+  remember_method(other, "()J", false);
+  CHECK(method_info(other)->descriptor.result == Type::Long);
+  CHECK(method_info(id)->redirect == LoadRedirect::Library);
+  CHECK_THROWS_AS(remember_method(id, "(I)", false), std::invalid_argument);
+  CHECK(method_info(id)->signature == "(Ljava/lang/String;)V");
+  remember_method(id, "()I", false);
+  CHECK(method_info(id)->descriptor.result == Type::Int);
+  CHECK_FALSE(method_info(id)->is_static);
+  CHECK(updated->descriptor.parameters.size() == 1);
   CHECK(updated->is_static);
 }
 TEST_CASE("JNI argument arrays are copied into caller-owned storage of the exact parameter count") {

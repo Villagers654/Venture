@@ -196,6 +196,21 @@ TEST_CASE("debug report: a failed run, its times, cause and next steps come firs
   in.close();
   fs::remove(data / "logs" / "launcher.log");
 
+  // Noclip VR logged a fatal Firebase exception but still returned zero.
+  std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
+      << std::format("  1.000 1 I [launch] Process started at {:%FT%TZ}\n"
+                     "  2.000 2 E [AndroidRuntime] FATAL EXCEPTION: Firebase Blocking Thread #2: "
+                     "java.lang.NoClassDefFoundError: libcore/io/Memory\n"
+                     "  3.000 1 I [launch] Exit code: 0\n",
+                     start);
+  file = write_debug_report({.data = data, .version = "9.9.9", .package = "com.example.game"});
+  in.open(file, std::ios::binary);
+  text.assign(std::istreambuf_iterator<char>(in), {});
+  CHECK(text.find("Result: The runtime stopped unexpectedly (exit code 0). Last error: FATAL EXCEPTION:") !=
+        std::string::npos);
+  CHECK(text.find("=== Likely cause ===\nThe game stopped on an uncaught Java exception") != std::string::npos);
+  in.close();
+
   // A guest crash with no exit code logged (the process ended in Unity's crash handler)
   // is a failed run, not "did not fail" (Trombone Champ).
   std::ofstream(data / "logs" / "runtime-com.example.game.log", std::ios::binary)
@@ -375,9 +390,11 @@ TEST_CASE("debug report: the game's overrides, effective settings and launch env
 
   auto settings = library::Settings::load(data);
   settings.shared_folders["5678"] = paths::utf8(data / "private-movie-directory");
+  settings.cache = data / "private-cache-directory";
   settings.save(data);
   text = report("5678");
   CHECK(text.find("private-movie-directory") == std::string::npos);
+  CHECK(text.find("private-cache-directory") == std::string::npos);
   CHECK(text.find("VENTURE_SHARED_FOLDER=(shared)") != std::string::npos);
   CHECK(text.find("Game overrides:\n  texture compression: auto\n  texture compression threshold: 70%\n") !=
         std::string::npos);

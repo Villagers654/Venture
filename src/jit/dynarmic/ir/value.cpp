@@ -17,71 +17,6 @@
 
 namespace Dynarmic::IR {
 
-Value::Value(Inst* value)
-        : type(Type::Opaque) {
-    inner.inst = value;
-}
-
-Value::Value(A32::Reg value)
-        : type(Type::A32Reg) {
-    inner.imm_a32regref = value;
-}
-
-Value::Value(A32::ExtReg value)
-        : type(Type::A32ExtReg) {
-    inner.imm_a32extregref = value;
-}
-
-Value::Value(A64::Reg value)
-        : type(Type::A64Reg) {
-    inner.imm_a64regref = value;
-}
-
-Value::Value(A64::Vec value)
-        : type(Type::A64Vec) {
-    inner.imm_a64vecref = value;
-}
-
-Value::Value(bool value)
-        : type(Type::U1) {
-    inner.imm_u1 = value;
-}
-
-Value::Value(u8 value)
-        : type(Type::U8) {
-    inner.imm_u8 = value;
-}
-
-Value::Value(u16 value)
-        : type(Type::U16) {
-    inner.imm_u16 = value;
-}
-
-Value::Value(u32 value)
-        : type(Type::U32) {
-    inner.imm_u32 = value;
-}
-
-Value::Value(u64 value)
-        : type(Type::U64) {
-    inner.imm_u64 = value;
-}
-
-Value::Value(CoprocessorInfo value)
-        : type(Type::CoprocInfo) {
-    inner.imm_coproc = value;
-}
-
-Value::Value(Cond value)
-        : type(Type::Cond) {
-    inner.imm_cond = value;
-}
-
-Value::Value(AccType value)
-        : type(Type::AccType) {
-    inner.imm_acctype = value;
-}
-
 Value Value::EmptyNZCVImmediateMarker() {
     Value result{};
     result.type = Type::NZCVFlags;
@@ -95,19 +30,11 @@ bool Value::IsIdentity() const noexcept {
     return false;
 }
 
-bool Value::IsEmpty() const noexcept {
-    return type == Type::Void;
-}
-
 bool Value::IsImmediate() const noexcept {
-    IR::Type current_type = type;
-    IR::Inst const* current_inst = inner.inst;
-    while (current_type == Type::Opaque && current_inst->GetOpcode() == Opcode::Identity) {
-        Value const& arg = current_inst->GetArg(0);
-        current_type = arg.type;
-        current_inst = arg.inner.inst;
-    }
-    return current_type != Type::Opaque;
+    const auto* producer = GetInstIfPresent();
+    while (producer && producer->GetOpcode() == Opcode::Identity)
+        producer = producer->GetArg(0).GetInstIfPresent();
+    return !producer;
 }
 
 Type Value::GetType() const noexcept {
@@ -138,16 +65,11 @@ A64::Vec Value::GetA64VecRef() const {
     return inner.imm_a64vecref;
 }
 
-Inst* Value::GetInst() const {
-    ASSERT(type == Type::Opaque);
-    return inner.inst;
-}
-
 Inst* Value::GetInstRecursive() const {
-    ASSERT(type == Type::Opaque);
-    if (IsIdentity())
-        return inner.inst->GetArg(0).GetInstRecursive();
-    return inner.inst;
+    auto* producer = GetInst();
+    while (producer->GetOpcode() == Opcode::Identity)
+        producer = producer->GetArg(0).GetInst();
+    return producer;
 }
 
 bool Value::GetU1() const {

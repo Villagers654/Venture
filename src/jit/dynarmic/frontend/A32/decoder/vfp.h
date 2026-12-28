@@ -16,6 +16,7 @@
 #include "common/common_types.h"
 
 #include "dynarmic/frontend/decoder/decoder_detail.h"
+#include "dynarmic/frontend/decoder/index_table.h"
 #include "dynarmic/frontend/decoder/matcher.h"
 
 namespace Dynarmic::A32 {
@@ -25,15 +26,36 @@ using VFPMatcher = Decoder::Matcher<Visitor, u32>;
 
 template<typename V, typename ReturnType>
 static std::optional<ReturnType> DecodeVFP(V& visitor, u32 instruction) {
+    // Ordinary ARM instructions need no walk through the VFP rules.
+    constexpr u32 common_mask = 0x0c000e00u, common_value = 0x0c000a00u;
+    if ((instruction & common_mask) != common_value)
+        return std::nullopt;
+
     bool const i_uncond = (instruction & 0xF0000000) == 0xF0000000;
+    constexpr auto index = [](u32 word) { return ((word >> 20) & 0x3f) | ((word << 2) & 0x40); };
+    struct Handler {
+        ReturnType (*fn)(V&, u32);
+        u32 mask;
+        u32 expect;
+    };
+    static constexpr Handler rules[] = {
 #define INST(fn, name, bitstring) \
-    do { \
-        auto const [mask, expect] = DYNARMIC_DECODER_GET_MATCHER(VFPMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
-        bool const m_uncond = (mask & 0xF0000000) == 0xF0000000; \
-        if ((instruction & mask) == expect && m_uncond == i_uncond) return DYNARMIC_DECODER_GET_MATCHER_FUNCTION(VFPMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
-    } while (0);
+    [] { \
+        constexpr auto rule = DYNARMIC_DECODER_GET_MATCHER(VFPMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
+        static_assert((std::get<0>(rule) & common_mask) == common_mask && (std::get<1>(rule) & common_mask) == common_value); \
+        return Handler{[](V& visitor, u32 instruction) -> ReturnType { \
+            return DYNARMIC_DECODER_GET_MATCHER_FUNCTION(VFPMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
+        }, std::get<0>(rule), std::get<1>(rule)}; \
+    }(),
 #include "./vfp.inc"
 #undef INST
+    };
+    alignas(64) static constexpr auto table = Decoder::BuildIndexTable<128, rules, index>();
+    for (auto row : table[index(instruction)]) {
+        const auto& e = rules[row];
+        if ((instruction & e.mask) == e.expect && i_uncond == ((e.mask & 0xF0000000) == 0xF0000000))
+            return e.fn(visitor, instruction);
+    }
     return std::nullopt;
 }
 

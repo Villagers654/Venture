@@ -6,11 +6,13 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "common/log.h"
 #include "gfx/angle.h"
 #include "gfx/shared_texture.h"
 #include "hle/egl/egl.h"
+#include "hle/gles/gles_state.h"
 #include "java/jvm.h"
 
 namespace venture::java {
@@ -190,7 +192,16 @@ jboolean JNICALL wait_native(JNIEnv* env, jclass, jint engine) {
 
 // android.opengl.GLES20 on the thread's current context. Java checked arrays
 // and buffers; these only move data.
-template <class T, gfx::detail::AngleName Name> T gl() { return gfx::angle_function<T, Name>(); }
+template <class T, gfx::detail::AngleName Name> T gl() {
+  // The Java GLES bridge can change the same context without going
+  // through the native guest dispatch hooks.
+  constexpr std::string_view command{Name.text};
+  if constexpr (command == "glBindFramebuffer" || command == "glDeleteFramebuffers" ||
+                command.starts_with("glFramebuffer")) {
+    if (auto* state = gfx::current_gl_dispatch_state()) state->invalidate_framebuffers();
+  }
+  return gfx::angle_function<T, Name>();
+}
 #define GL(type, name) gl<type, #name>()
 std::string utf8(JNIEnv* env, jstring text) {
   if (!text) return {};

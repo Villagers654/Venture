@@ -1,6 +1,7 @@
 #include "gfx/blob_cache.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <format>
 #include <fstream>
 #include <thread>
+#include <vector>
 
 #include <vulkan/vulkan.h>
 
@@ -46,75 +48,96 @@ bool take(std::string_view& in, T& value) {
 
 BlobStore::BlobStore(Limits limits)
     : limits_(limits),
+      // Start with buckets for 16 KiB programs. Small stores need few.
+      entries_(std::min<std::size_t>(limits.total / (16u << 10), 4096)),
       random_(static_cast<std::uint64_t>(
                   std::chrono::steady_clock::now().time_since_epoch().count()) |
               1) {}
 
-void BlobStore::set_locked(std::string key,
-                           std::shared_ptr<const std::string> value,
-                           bool replace) {
-  if (key.empty() || value->empty() || key.size() > limits_.key ||
-      value->size() > limits_.value ||
-      key.size() + value->size() > limits_.total)
-    return;
+BlobStore::Entry::Entry(std::string_view key, std::string_view value)
+    : key_size(static_cast<std::uint32_t>(key.size())),
+      value_size(static_cast<std::uint32_t>(value.size())) {
+  auto data = std::make_shared_for_overwrite<char[]>(header + size());
+  const std::uint32_t sizes[2]{key_size, value_size};
+  std::memcpy(data.get(), sizes, sizeof(sizes));
+  std::memcpy(data.get() + header, key.data(), key_size);
+  std::memcpy(data.get() + header + key_size, value.data(), value_size);
+  bytes = std::move(data);
+  std::memcpy(&prefix, key.data(), std::min(sizeof(prefix), key.size()));
+  if constexpr (std::endian::native == std::endian::little) prefix = std::byteswap(prefix);
+}
+
+void BlobStore::evict_locked() {
+  // Pick random entries without replacement until half the budget
+  // remains. Erasing a victim preserves every other iterator.
+  std::vector<Entries::iterator> candidates;
+  candidates.reserve(entries_.size());
+  for (auto i = entries_.begin(); i != entries_.end(); ++i) candidates.push_back(i);
+  while (total_ > limits_.total / 2) {
+    random_ ^= random_ << 13;
+    random_ ^= random_ >> 7;
+    random_ ^= random_ << 17;
+    auto& slot = candidates[random_ % candidates.size()];
+    const auto victim = slot;
+    slot = candidates.back();
+    candidates.pop_back();
+    total_ -= victim->size();
+    entries_.erase(victim);
+  }
+}
+
+void BlobStore::set_locked(Entry entry, bool replace) {
+  if (entry.size() > limits_.total) return;
   for (;;) {
-    auto it = std::lower_bound(
-        entries_.begin(), entries_.end(), key,
-        [](const Entry& e, const std::string& k) { return e.key < k; });
-    const bool found = it != entries_.end() && it->key == key;
-    if (found && !replace) return;
-    const auto next = total_ + value->size() -
-                      (found ? it->value->size() : 0) +
-                      (found ? 0 : key.size());
-    if (next > limits_.total) {
-      if (total_ <= limits_.total / 2) return;
-      // BlobCache::clean: random entries until at most half is used. Mark
-      // victims first so the vector is compacted once.
-      std::vector<char> victim(entries_.size());
-      while (total_ > limits_.total / 2) {
-        random_ ^= random_ << 13;
-        random_ ^= random_ >> 7;
-        random_ ^= random_ << 17;
-        const auto i = static_cast<std::size_t>(random_ % entries_.size());
-        if (victim[i]) continue;
-        victim[i] = 1;
-        total_ -= entries_[i].key.size() + entries_[i].value->size();
+    Entries::iterator existing;
+    if (entry.size() <= limits_.total - total_) {
+      // A fresh blob normally fits. Do one lookup and retain the input
+      // if an existing key needs replacing.
+      const auto [it, inserted] = entries_.insert(entry);
+      if (inserted) {
+        total_ += it->size();
+        return;
       }
-      std::size_t index = 0;
-      std::erase_if(entries_, [&](const Entry&) { return victim[index++]; });
-      continue;
+      existing = it;
+    } else {
+      existing = entries_.find(entry.key());
     }
-    if (found)
-      it->value = std::move(value);
-    else
-      entries_.insert(it, Entry{std::move(key), std::move(value)});
-    total_ = next;
-    return;
+    if (existing != entries_.end()) {
+      if (!replace) return;
+      const auto retained = total_ - existing->size();
+      if (entry.size() <= limits_.total - retained) {
+        auto node = entries_.extract(existing);
+        node.value() = std::move(entry);
+        const auto inserted = entries_.insert(std::move(node));
+        total_ = retained + inserted.position->size();
+        return;
+      }
+    }
+    if (total_ <= limits_.total / 2) return;
+    evict_locked();
   }
 }
 
 void BlobStore::set(const void* key, std::size_t key_size, const void* value,
                     std::size_t value_size) {
-  if (!key || !value) return;
-  auto blob = std::make_shared<const std::string>(
-      static_cast<const char*>(value), value_size);
+  if (!key || !value || !key_size || !value_size || key_size > limits_.key ||
+      value_size > limits_.value || key_size > UINT32_MAX || value_size > UINT32_MAX ||
+      key_size > limits_.total || value_size > limits_.total - key_size) return;
+  Entry entry({static_cast<const char*>(key), key_size},
+              {static_cast<const char*>(value), value_size});
   std::lock_guard lock(lock_);
-  set_locked(std::string(static_cast<const char*>(key), key_size),
-             std::move(blob), true);
+  set_locked(std::move(entry), true);
 }
 
 std::size_t BlobStore::get(const void* key, std::size_t key_size, void* value,
                            std::size_t value_size) const {
-  if (!key || key_size > limits_.key) return 0;
+  if (!key || !key_size || key_size > limits_.key) return 0;
   const std::string_view wanted(static_cast<const char*>(key), key_size);
   std::lock_guard lock(lock_);
-  auto it = std::lower_bound(
-      entries_.begin(), entries_.end(), wanted,
-      [](const Entry& e, std::string_view k) { return e.key < k; });
-  if (it == entries_.end() || it->key != wanted) return 0;
-  const auto size = it->value->size();
-  if (value && size <= value_size) std::memcpy(value, it->value->data(), size);
-  return size;
+  const auto it = entries_.find(wanted);
+  if (it == entries_.end()) return 0;
+  if (value && it->value_size <= value_size) std::memcpy(value, it->value(), it->value_size);
+  return it->value_size;
 }
 
 std::size_t BlobStore::entries() const {
@@ -164,9 +187,11 @@ bool BlobStore::load(const std::filesystem::path& file,
   }
   if (!in.empty() || sum != expected) return false;
   std::lock_guard lock(lock_);
+  // A file can contain duplicates. Bound speculative allocation.
+  if (entries_.empty() && parsed.size() > entries_.bucket_count())
+    entries_.reserve(std::min<std::size_t>(parsed.size(), 16384));
   for (auto [key, value] : parsed)
-    set_locked(std::string(key), std::make_shared<const std::string>(value),
-               false);
+    set_locked(Entry(key, value), false);
   return true;
 }
 
@@ -175,23 +200,28 @@ bool BlobStore::save(const std::filesystem::path& file,
   std::vector<Entry> snapshot;
   {
     std::lock_guard lock(lock_);
-    snapshot = entries_;
+    snapshot.assign(entries_.begin(), entries_.end());
   }
+  std::sort(snapshot.begin(), snapshot.end(), [](const Entry& a, const Entry& b) {
+    return a.prefix != b.prefix ? a.prefix < b.prefix : a.key() < b.key();
+  });
   std::uint64_t sum = kChecksumSeed, payload = 0;
   for (const auto& e : snapshot) {
-    const std::uint32_t sizes[2]{static_cast<std::uint32_t>(e.key.size()),
-                                 static_cast<std::uint32_t>(e.value->size())};
-    sum = checksum(sum, sizes, sizeof(sizes));
-    sum = checksum(sum, e.key.data(), e.key.size());
-    sum = checksum(sum, e.value->data(), e.value->size());
-    payload += sizeof(sizes) + e.key.size() + e.value->size();
+    sum = checksum(sum, e.bytes.get(), Entry::header);
+    sum = checksum(sum, e.key().data(), e.key_size);
+    sum = checksum(sum, e.value(), e.value_size);
+    payload += Entry::header + e.size();
   }
   auto temporary = file;
   temporary += ".tmp";
   try {
     std::filesystem::create_directories(file.parent_path());
     {
-      std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+      constexpr std::size_t buffer_size = 32u << 10;
+      auto buffer = std::make_unique_for_overwrite<char[]>(buffer_size);
+      std::ofstream out;
+      out.rdbuf()->pubsetbuf(buffer.get(), buffer_size);
+      out.open(temporary, std::ios::binary | std::ios::trunc);
       auto put = [&](const void* data, std::size_t size) {
         out.write(static_cast<const char*>(data),
                   static_cast<std::streamsize>(size));
@@ -205,14 +235,7 @@ bool BlobStore::save(const std::filesystem::path& file,
       put(&count, 4);
       put(&payload, 8);
       put(&sum, 8);
-      for (const auto& e : snapshot) {
-        const std::uint32_t sizes[2]{
-            static_cast<std::uint32_t>(e.key.size()),
-            static_cast<std::uint32_t>(e.value->size())};
-        put(sizes, sizeof(sizes));
-        put(e.key.data(), e.key.size());
-        put(e.value->data(), e.value->size());
-      }
+      for (const auto& e : snapshot) put(e.bytes.get(), Entry::header + e.size());
       out.flush();
       if (!out) throw std::runtime_error("short write");
     }

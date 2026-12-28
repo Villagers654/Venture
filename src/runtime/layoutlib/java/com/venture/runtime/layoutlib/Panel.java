@@ -194,7 +194,15 @@ public final class Panel {
   public void addWindow(View view, WindowManager.LayoutParams lp, Context context) {
     VentureWindow window = new VentureWindow(context, display, this);
     int index = windows.size();
-    while (index > 0 && layer(windows.get(index - 1).params()) > layer(lp)) --index;
+    // A recreated activity or a newly added dialog can belong below
+    // a translucent foreground window. Keep each activity's own order.
+    while (index > 0) {
+      VentureWindow above = windows.get(index - 1);
+      int priority = layer(above.params()) - layer(lp);
+      if (priority < 0 || priority == 0 && (window.owner() == null || above.owner() == null
+          || !com.venture.runtime.AppMain.activityAbove(above.owner(), window.owner()))) break;
+      --index;
+    }
     windows.add(index, window);
     try {
       window.attach(view, lp, null);

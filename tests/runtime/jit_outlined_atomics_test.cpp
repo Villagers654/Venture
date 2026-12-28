@@ -9,6 +9,7 @@
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -38,12 +39,15 @@ std::string hex(u64 v) { char b[24]; std::snprintf(b, sizeof(b), "%#llx", static
 
 class Cpu final : private A64::UserCallbacks {
  public:
-  Cpu(ExclusiveMonitor& monitor, bool inline_atomics) {
+  Cpu(ExclusiveMonitor& monitor, bool inline_atomics, bool recompile = true,
+      A64::UserConfig::ColdAbortState cold = A64::UserConfig::ColdAbortState::Off) {
     A64::UserConfig c;
     c.callbacks = this; c.global_monitor = &monitor; c.processor_id = 0;
     c.fastmem_pointer = 0; c.fastmem_address_space_bits = 64; c.silently_mirror_fastmem = false;
     c.enable_register_cache = true; c.fastmem_exclusive_access = true; c.plain_exclusive_loads = true;
     c.check_halt_on_memory_access = true;
+    c.cold_memory_abort_state = cold;
+    c.recompile_on_fastmem_failure = recompile;
     c.enable_cycle_counting = false;
     c.cold_code_region = true; c.compact_block_links = true; c.enable_bounded_halt_polling = true;
     c.fast_dispatch_table_bits = 16; c.fast_dispatch_table_pages = true; c.nzcv_exit_liveness = true;
@@ -55,6 +59,9 @@ class Cpu final : private A64::UserCallbacks {
   }
   std::unique_ptr<A64::Jit> jit;
   bool hints_as_nop = true;
+  bool resume = false;
+  struct Access { u64 address; size_t bytes; A64::AtomicOp op; u64 value; };
+  std::optional<Access> access;
 
  private:
   std::optional<u32> MemoryReadCode(u64 p) override {
@@ -70,7 +77,11 @@ class Cpu final : private A64::UserCallbacks {
   u64 MemoryRead(u64 p, size_t) override { abort(p); return 0; }
   void MemoryWrite(u64 p, u64, size_t) override { abort(p); }
   bool MemoryWriteExclusive64(u64 p, u64, u64) override { abort(p); return false; }
-  u64 MemoryAtomic(u64 p, size_t, A64::AtomicOp, u64, u64) override { abort(p); return 0; }
+  u64 MemoryAtomic(u64 p, size_t bytes, A64::AtomicOp op, u64 value, u64) override {
+    access = {p, bytes, op, value};
+    if (!resume) abort(p);
+    return 0xab;
+  }
   A64::Vector MemoryRead128(u64 p) override { throw std::runtime_error("unexpected read128 at " + hex(p)); }
   void MemoryWrite128(u64 p, A64::Vector) override { throw std::runtime_error("unexpected write128 at " + hex(p)); }
   A64::Vector MemoryAtomicCompareAndSwap128(u64 p, A64::Vector, A64::Vector) override { throw std::runtime_error("unexpected CASP at " + hex(p)); }
@@ -193,6 +204,109 @@ unsigned equivalence() {
   return checks;
 }
 
+u64 updated(Op op, u64 old, u64 value, u64 mask) {
+  switch (op) {
+    case Add: return (old & ~mask) | ((old + value) & mask);
+    case Clr: return old & ~(value & mask);
+    case Eor: return old ^ (value & mask);
+    case Set: return old | (value & mask);
+    default: throw std::runtime_error("unexpected operation");
+  }
+}
+
+// Both ST{ADD,CLR,EOR,SET} and a call whose result is overwritten discard
+// the old value. Even a store-only update must preserve the original operand
+// and the pre-access guest registers when the callback reports an abort.
+unsigned discarded() {
+  unsigned checks = 0;
+  constexpr u64 initial = 0xfedcba98765432f1ull, arg = 0x0123456789abcda5ull;
+  constexpr u64 x9 = 0x5a5a000000000009ull;
+  constexpr u32 overwrite = 0xd28005e0; // MOV X0, #47
+  for (Op op : {Add, Clr, Eor, Set}) for (unsigned size = 0; size < 4; ++size)
+  for (unsigned order = 0; order < 4; ++order) for (bool outlined : {false, true}) {
+    const auto what = std::string(op_names[op]) + order_names[order] + " size " + std::to_string(1u << size) +
+                      (outlined ? " outlined" : " zero register");
+    const u64 mask = ~u64(0) >> (64 - (8 << size));
+    const u64 operand = outlined ? arg : x9;
+    Layout layout;
+    layout.build(lse(op, size, order), fallback_first(op, size), true);
+    if (outlined) layout.code[1] = overwrite;
+    else layout.code[0] = lse(op, size, order) | (9 << 16) | 31; // Rs=X9, Rt=XZR
+    ExclusiveMonitor monitor(1);
+    Cpu cpu(monitor, true, false);
+    u64 word = initial;
+    const auto ok = run(cpu, layout, op, arg, 0, &word, reinterpret_cast<std::uintptr_t>(&word));
+    require(!cpu.access && Has(ok.halt, HaltReason::UserDefined1), what + ": fastmem");
+    require(word == updated(op, initial, operand, mask), what + ": memory");
+    require(ok.x[0] == (outlined ? 47 : arg) && ok.x[9] == x9 && ok.nzcv == 0x60000000, what + ": result");
+    const auto fault = run(cpu, layout, op, arg, 0, nullptr, abort_at);
+    require(Has(fault.halt, HaltReason::MemoryAbort), what + ": missed abort");
+    require(fault.pc == (outlined ? layout.lse_address(true) : layout.at(0)), what + ": fault PC");
+    require(fault.x[0] == arg && fault.x[9] == x9 && fault.x[30] == ok.x[30] && fault.nzcv == ok.nzcv,
+            what + ": fault state");
+    const auto check_access = [&](u64 address) {
+      require(cpu.access && cpu.access->address == address && cpu.access->bytes == size_t(1u << size) &&
+              cpu.access->op == static_cast<A64::AtomicOp>(op) && cpu.access->value == (operand & mask),
+              what + ": callback arguments");
+      cpu.access.reset();
+    };
+    check_access(abort_at);
+    cpu.resume = true;
+    const u64 address = abort_at + (size > 0); // misaligned for every multi-byte access
+    const auto recovered = run(cpu, layout, op, arg, 0, nullptr, address);
+    check_access(address);
+    require(Has(recovered.halt, HaltReason::UserDefined1) && recovered.pc == ok.pc && recovered.x[1] == address &&
+            recovered.x[0] == ok.x[0] && recovered.x[9] == x9 && recovered.nzcv == ok.nzcv, what + ": resume");
+    ++checks;
+  }
+  return checks;
+}
+
+// If Rs aliases the address, the locked operation must not modify it.
+// XZR is a no-op operand, but the memory access may still fault.
+unsigned aliased_and_zero() {
+  unsigned checks = 0;
+  for (Op op : {Add, Clr, Eor, Set}) for (bool zero : {false, true}) {
+    Layout layout;
+    layout.code[0] = lse(op, 3, 2) | ((zero ? 31u : 1u) << 16) | 31;
+    layout.code[1] = svc0;
+    ExclusiveMonitor monitor(1);
+    Cpu cpu(monitor, true);
+    constexpr u64 initial = 0xffaabbccdd551133ull;
+    u64 word = initial;
+    const auto address = reinterpret_cast<std::uintptr_t>(&word);
+    const auto s = run(cpu, layout, op, 0, 0, &word, address);
+    require(Has(s.halt, HaltReason::UserDefined1) && s.x[1] == address &&
+            word == updated(op, initial, zero ? 0 : address, ~u64(0)), "alias or zero operand");
+    const auto fault = run(cpu, layout, op, 0, 0, nullptr, abort_at);
+    require(Has(fault.halt, HaltReason::MemoryAbort) && fault.pc == layout.at(0) &&
+            cpu.access && cpu.access->value == (zero ? 0 : abort_at), "alias or zero fault");
+    ++checks;
+  }
+  return checks;
+}
+
+// X2 is overwritten on the normal path. A later fault still needs the
+// previous word, even when only the deferred state store references it.
+unsigned needed_on_abort() {
+  using Cold = A64::UserConfig::ColdAbortState;
+  Layout layout;
+  layout.code[0] = lse(Set, 3, 3) | 2; // LDSETAL X0, X2, [X1]
+  layout.code[1] = 0xd2801004; // MOV X4, #0x80
+  layout.code[2] = 0xf9400083; // LDR X3, [X4]
+  layout.code[3] = 0xd2800002; // MOV X2, #0
+  layout.code[4] = svc0;
+  for (auto cold : {Cold::Off, Cold::Live, Cold::All}) {
+    ExclusiveMonitor monitor(1);
+    Cpu cpu(monitor, true, false, cold);
+    u64 word = 0x55;
+    const auto s = run(cpu, layout, Set, 0x02, 0, &word, reinterpret_cast<std::uintptr_t>(&word));
+    require(Has(s.halt, HaltReason::MemoryAbort) && s.pc == layout.at(2), "later memory abort");
+    require(word == 0x57 && s.x[2] == 0x55 && s.x[4] == abort_at, "old value at later abort");
+  }
+  return 3;
+}
+
 // Rewriting the inlined helper and invalidating its range recompiles the caller.
 unsigned invalidation() {
   Layout layout;
@@ -238,11 +352,64 @@ unsigned near_misses() {
   }
   return checks;
 }
+// Measure warm execution only. Check the work and exit state but never
+// assert a timing threshold on shared machines.
+void benchmark(Op op, bool outlined, bool live) {
+  Layout layout;
+  layout.build(lse(op, 3, 3), fallback_first(op, 3), true);
+  size_t k = 0;
+  if (outlined) {
+    layout.code[k++] = 0xd2800020; // MOV X0, #1
+    layout.code[k++] = 0x94000000u | u32(kHelper - 1);
+    layout.code[k++] = live ? 0x8b0000e7 : 0xd2800000; // ADD X7, X7, X0 or MOV X0, #0
+  } else {
+    layout.code[k++] = lse(op, 3, 3) | (live ? 6 : 31); // LD<op>AL X0, X6/XZR, [X1]
+  }
+  layout.code[k++] = 0xf1000463; // SUBS X3, X3, #1
+  layout.code[k] = 0x54000001u | ((-u32(k) & 0x7ffff) << 5); // B.NE to start
+  layout.code[++k] = svc0;
+  ExclusiveMonitor monitor(1);
+  Cpu cpu(monitor, true, true, A64::UserConfig::ColdAbortState::Live);
+  auto& jit = *cpu.jit;
+  alignas(64) u64 word;
+  const u64 initial = op == Set ? 0x54 : 0x55;
+  const auto reset = [&](unsigned count) {
+    word = initial;
+    jit.ClearHalt(HaltReason::UserDefined1);
+    jit.SetRegister(0, 1);
+    jit.SetRegister(1, reinterpret_cast<std::uintptr_t>(&word));
+    jit.SetRegister(3, count);
+    jit.SetRegister(7, 0);
+    jit.SetPC(layout.at(0));
+  };
+  reset(256);
+  require(Has(jit.Run(), HaltReason::UserDefined1), "benchmark warmup");
+  constexpr unsigned n = 3000000;
+  reset(n);
+  const auto begin = std::chrono::steady_clock::now();
+  const auto halt = jit.Run();
+  const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin).count();
+  require(Has(halt, HaltReason::UserDefined1) && jit.GetRegister(3) == 0 && jit.GetPC() == layout.at(k + 1),
+          "benchmark exit");
+  const u64 penultimate = op == Add ? initial + n - 1 : updated(op, initial, 1, ~u64(0));
+  require(word == updated(op, penultimate, 1, ~u64(0)), "benchmark memory");
+  if (outlined && live) require(jit.GetRegister(7) == (initial + penultimate) * n / 2, "benchmark sum");
+  if (!outlined && live) require(jit.GetRegister(6) == penultimate, "benchmark old value");
+  std::printf("atomic op=%s outlined=%u live=%u iterations=%u ns=%.3f\n",
+              op_names[op], unsigned(outlined), unsigned(live), n, ns / n);
+}
 }  // namespace
 
 int main() {
   try {
-    const unsigned checks = equivalence() + invalidation() + near_misses();
+    const unsigned checks = equivalence() + invalidation() + near_misses() + discarded() +
+                            aliased_and_zero() + needed_on_abort();
+    for (Op op : {Add, Clr, Eor, Set}) {
+      benchmark(op, false, false);
+      benchmark(op, true, false);
+      benchmark(op, false, true);
+    }
+    benchmark(Add, true, true);
     std::printf("jit_outlined_atomics: %u checks passed\n", checks);
     return 0;
   } catch (const std::exception& e) {

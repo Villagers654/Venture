@@ -1,9 +1,12 @@
 package com.venture.runtime;
 import android.util.AttributeSet;
-public final class LayoutAttributes implements AttributeSet {
+public class LayoutAttributes implements AttributeSet {
   public final BinaryResources.Node node;
-  public LayoutAttributes(BinaryResources.Node n) {
+  public final int sourceId;
+  public LayoutAttributes(BinaryResources.Node n) { this(n, 0); }
+  public LayoutAttributes(BinaryResources.Node n, int sourceId) {
     node = n;
+    this.sourceId = sourceId;
   }
   private BinaryResources.Value value(int i) {
     return node.orderedAttributes.get(i).value();
@@ -92,13 +95,33 @@ public final class LayoutAttributes implements AttributeSet {
     return getAttributeResourceValue(null, "id", def);
   }
   public int getStyleAttribute() {
-    return getAttributeResourceValue(null, "style", 0);
+    var style = node.attributes.get("style");
+    return style != null && (style.type() == 1 || style.type() == 2) ? style.data() : 0;
   }
+  // A view and its superclasses query the same XML element several
+  // times. Keep a small index of positions, validating the ID on every
+  // hit. Collisions and large elements use the ordinary ordered search.
+  private byte[] positions;
   public BinaryResources.Value byId(int id) {
-    return node.orderedAttributes.stream()
-        .filter(a -> a.resourceId() == id)
-        .map(BinaryResources.Attribute::value)
-        .findFirst()
-        .orElse(null);
+    var attrs = node.orderedAttributes;
+    int n = attrs.size(), bucket = (id ^ (id >>> 8)) & 31;
+    if (positions != null) {
+      int i = (positions[bucket] & 255) - 1;
+      if (i >= 0 && i < n) {
+        var hit = attrs.get(i);
+        if (hit.resourceId() == id) return hit.value();
+      }
+    }
+    for (int i = 0; i < n; ++i) {
+      var attr = attrs.get(i);
+      if (attr.resourceId() == id) {
+        if (n >= 8 && i < 255) {
+          if (positions == null) positions = new byte[32];
+          positions[bucket] = (byte) (i + 1);
+        }
+        return attr.value();
+      }
+    }
+    return null;
   }
 }

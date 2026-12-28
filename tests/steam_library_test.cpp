@@ -241,8 +241,9 @@ TEST_CASE("Steam sync makes portrait art from a landscape cover and replaces an 
   CHECK(png_size(paths::read(portrait)) == std::pair<std::uint32_t, std::uint32_t>{600, 900});
   // A framed title whose cover is not the framed one (as after a store
   // update) gets the default portrait, the same as an unknown title's.
-  paths::atomic_write(f.root / "art" / "222222.image", image(160, 90));
-  const std::vector<Game> both{games[0], {"com.YourCompany.RoboRecall", "Framed", "222222"}};
+  const auto game_art = f.root / "game/.venture-cache/art";
+  paths::atomic_write(game_art / "222222.image", image(160, 90));
+  const std::vector<Game> both{games[0], {"com.YourCompany.RoboRecall", "Framed", "222222", game_art}};
   sync(f.root, exe, f.root / "art", both, [] { return false; });
   std::uint32_t framed = 0;
   for (const auto &e : member(read_vdf(paths::read(f.target)), "shortcuts").children)
@@ -404,6 +405,52 @@ TEST_CASE("Steam installation scans cannot prune shortcuts when unavailable or "
 }
 #ifdef VENTURE_TEST_STEAM_ART
 #endif
+TEST_CASE("An imported game keeps its Steam rename through a restart") {
+  Fixture f;
+  const auto exe = f.root / "venture.exe", moved = f.root / "moved/venture.exe";
+  const std::vector<Game> games{{"com.Armature.VR4", "VR4", "com.Armature.VR4"}};
+  REQUIRE_FALSE(sync(f.root, exe, {}, games, [] { return false; }).pending);
+  auto doc = read_vdf(paths::read(f.target));
+  auto &entry = doc.children.at(0).children.at(0);
+  const auto id = member(entry, "appid").value;
+  for (auto &field : entry.children)
+    if (field.key == "appname") field = vstring("AppName", "Resident Evil 4 VR");
+  SUBCASE("Steam saves AppName alone") {}
+  SUBCASE("Steam also leaves an empty alternate key") { entry.children.push_back(vstring("appname", "")); }
+  paths::atomic_write(f.target, write_vdf(doc));
+
+  auto running = sync(f.root, exe, {}, games, [] { return true; });
+  CHECK_FALSE(running.pending);
+  CHECK(running.pending_games == 0);
+  CHECK(running.reason.empty());
+  CHECK(sync(f.root, moved, {}, games, [] { return true; }).pending);
+  // A launcher move requires a restart. The helper still receives the original import label.
+  using namespace std::chrono_literals;
+  const auto handoff = read_handoff(write_handoff({f.root, moved, f.root / "art", games, {}}));
+  REQUIRE(finish_handoff(handoff, [] { return false; }, [] { return true; }, [] {}, 1s, 0ms, 1ms).synced);
+  auto saved = read_vdf(paths::read(f.target));
+  const auto &entries = member(saved, "shortcuts").children;
+  REQUIRE(entries.size() == 1);
+  CHECK(member(entries[0], "appname").value == std::string("Resident Evil 4 VR") + '\0');
+  CHECK(member(entries[0], "appid").value == id);
+  CHECK_FALSE(sync(f.root, moved, {}, games, [] { return true; }).pending);
+  CHECK_FALSE(sync(f.root, moved, {}, games, [] { return false; }).pending);
+  CHECK(paths::read(f.target) == write_vdf(saved));
+}
+TEST_CASE("Steam sync repairs an empty title from the game label") {
+  Fixture f;
+  const auto exe = f.root / "venture.exe";
+  const std::vector<Game> games{{"com.example.one", "One", ""}};
+  REQUIRE_FALSE(sync(f.root, exe, {}, games, [] { return false; }).pending);
+  auto doc = read_vdf(paths::read(f.target));
+  for (auto &field : doc.children.at(0).children.at(0).children)
+    if (field.key == "appname") field = vstring("AppName", "");
+  paths::atomic_write(f.target, write_vdf(doc));
+  CHECK(sync(f.root, exe, {}, games, [] { return true; }).pending_games == 1);
+  CHECK_FALSE(sync(f.root, exe, {}, games, [] { return false; }).pending);
+  auto saved = read_vdf(paths::read(f.target));
+  CHECK(member(saved.children.at(0).children.at(0), "appname").value == std::string("One") + '\0');
+}
 TEST_CASE("Steam sync while Steam runs asks for a restart only when its shortcuts differ") {
   Fixture f;
   const auto exe = f.root / "venture.exe";
@@ -419,9 +466,6 @@ TEST_CASE("Steam sync while Steam runs asks for a restart only when its shortcut
   auto removed = sync(f.root, exe, {}, {games[0]}, [] { return true; });
   CHECK(removed.pending);
   CHECK(removed.reason == "com.example.two is no longer installed but still has a shortcut");
-  auto renamed = sync(f.root, exe, {}, {games[0], {"com.example.two", "Renamed", ""}}, [] { return true; });
-  CHECK(renamed.pending);
-  CHECK(renamed.reason == "Renamed: its shortcut is named Two");
   auto moved = sync(f.root, f.root / "moved/venture.exe", {}, games, [] { return true; });
   CHECK(moved.pending);
   CHECK(moved.pending_games == 2);
@@ -483,6 +527,7 @@ TEST_CASE("A Steam restart handed to a helper syncs once Steam closes, then brin
   const auto exe = f.root / "Venture.AppImage";
   Handoff handoff{f.root, exe, f.root / "art", {{"com.example.one", "One", "111"}, {"com.example.two", "Two", ""}},
                   {{"WAYLAND_DISPLAY", "gamescope-0"}, {"LD_PRELOAD", "/overlay.so"}}};
+  handoff.games[0].art_directory = f.root / "game/.venture-cache/art";
   auto copy = read_handoff(write_handoff(handoff));
   CHECK(copy.root == handoff.root);
   CHECK(copy.executable == exe);
@@ -490,6 +535,8 @@ TEST_CASE("A Steam restart handed to a helper syncs once Steam closes, then brin
   REQUIRE(copy.games.size() == 2);
   CHECK(copy.games[0].package == "com.example.one");
   CHECK(copy.games[0].art_id == "111");
+  CHECK(copy.games[0].art_directory == handoff.games[0].art_directory);
+  CHECK(copy.games[1].art_directory.empty());
   CHECK(copy.games[1].name == "Two");
   // Only session variables; never Steam's overlay preload.
   REQUIRE(copy.environment.size() == 1);
@@ -561,8 +608,12 @@ struct FakeSteam {
     for (int i = 0; i < 4; ++i) id.value += char(next_id >> (8 * i));
     ++next_id;
     // Steam names it from the entry and keeps the entry's path.
+    const auto desktop = paths::read(paths::from_utf8(path));
+    const auto start = desktop.find("\nName=");
+    REQUIRE(start != std::string::npos);
+    const auto name = desktop.substr(start + 6, desktop.find('\n', start + 6) - start - 6);
     list.children.push_back(object(std::to_string(list.children.size()),
-                                   {id, vstring("AppName", "From entry"), vstring("Exe", "\"/usr/bin/env\""),
+                                   {id, vstring("AppName", name), vstring("Exe", "\"/usr/bin/env\""),
                                     vstring("StartDir", "\"/usr/bin\""), vstring("ShortcutPath", path),
                                     vstring("LaunchOptions", ""), object("tags", {})}));
     paths::atomic_write(target, write_vdf(doc));
@@ -601,6 +652,11 @@ TEST_CASE("Steam adds games while it runs through its own handler, and a later s
   // Each game is handed to Steam once per run.
   CHECK_FALSE(sync(f.root, exe, {}, games, [] { return true; }, &live).pending);
   CHECK(steam.urls.size() == 2);
+  // A user can rename the shortcut before Venture adopts it.
+  auto added = read_vdf(paths::read(f.target));
+  for (auto &field : added.children.at(0).children.at(0).children)
+    if (field.key == "AppName") field = vstring("AppName", "My One");
+  paths::atomic_write(f.target, write_vdf(added));
   // Steam closed: they become ordinary Venture shortcuts under Steam's ids.
   CHECK_FALSE(sync(f.root, exe, {}, games, [] { return false; }, &live).pending);
   auto doc = read_vdf(paths::read(f.target));
@@ -608,7 +664,7 @@ TEST_CASE("Steam adds games while it runs through its own handler, and a later s
   REQUIRE(list.children.size() == 2);
   const auto &one = list.children[0];
   CHECK(id_of(one) == 0x9000'0001);
-  CHECK(member(one, "appname").value == std::string("One") + '\0');
+  CHECK(member(one, "appname").value == std::string("My One") + '\0');
   CHECK(member(one, "exe").value == "\"" + paths::utf8(fs::absolute(exe)) + "\"" + '\0');
   CHECK(member(one, "LaunchOptions").value == std::string("--launch com.example.one") + '\0');
   CHECK(member(one, "ShortcutPath").value == std::string(1, '\0'));
@@ -620,7 +676,7 @@ TEST_CASE("Steam adds games while it runs through its own handler, and a later s
 TEST_CASE("Steam's live add replaces a shortcut whose program is gone and never starts Steam") {
   Fixture f;
   // An AppImage's mount from an earlier run, gone now.
-  CHECK_FALSE(sync(f.root, f.root / "tmp/.mount_old/usr/bin/venture", {}, {{"com.example.one", "One", ""}},
+  CHECK_FALSE(sync(f.root, f.root / "tmp/.mount_old/usr/bin/venture", {}, {{"com.example.one", "Custom One", ""}},
                    [] { return false; })
                   .pending);
   const auto exe = f.root / "Venture.AppImage";
@@ -644,6 +700,7 @@ TEST_CASE("Steam's live add replaces a shortcut whose program is gone and never 
   const auto &list = member(doc, "shortcuts");
   REQUIRE(list.children.size() == 1);
   CHECK(id_of(list.children[0]) == 0x9000'0001);
+  CHECK(member(list.children[0], "appname").value == std::string("Custom One") + '\0');
   // A Steam that does not take the file: the game waits for Steam to close.
   Fixture g;
   FakeSteam refusing{g.target, g.root / "addnonsteamgamefile"};

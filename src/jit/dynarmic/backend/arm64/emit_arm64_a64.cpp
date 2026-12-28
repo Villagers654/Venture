@@ -387,7 +387,7 @@ void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
     }
 
     if (ctx.conf.compact_block_links && ctx.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
-        const SharedLabel exit = GenSharedLabel();
+        const SharedLabel exit = ctx.GenSharedLabel();
         if (ctx.conf.enable_cycle_counting) {
             code.CMP(Xticks, 0);
             code.B(LE, *exit);
@@ -436,7 +436,7 @@ void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
     }
 
     if (ctx.conf.compact_block_links && ctx.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
-        EmitCompactBlockLink(code, ctx, terminal.next, GenSharedLabel());
+        EmitCompactBlockLink(code, ctx, terminal.next, ctx.GenSharedLabel());
         return;
     }
 
@@ -748,13 +748,14 @@ void EmitA64CheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::
 
     const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
 
-    code.LDAR(Xscratch0, Xhalt);
-    code.TST(Xscratch0, static_cast<u32>(HaltReason::MemoryAbort));
+    // Xhalt points to a u32 and only guarantees four-byte alignment.
+    code.LDAR(Wscratch0, Xhalt);
+    code.TST(Wscratch0, static_cast<u32>(HaltReason::MemoryAbort));
     code.B(EQ, end);
     if (ctx.conf.cold_memory_abort_state) {
         // Venture: the access's A64ColdSet* records follow it, so its exit is
         // emitted after the block's code, when they are known (as on x64).
-        SharedLabel abort = GenSharedLabel();
+        SharedLabel abort = ctx.GenSharedLabel();
         code.B(*abort);
         ctx.deferred_emits.emplace_back([&code, &ctx, inst, abort, current_location] {
             code.l(*abort);

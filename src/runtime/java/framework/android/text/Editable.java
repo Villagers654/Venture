@@ -1,5 +1,5 @@
 package android.text;
-public interface Editable extends Spannable, Appendable {
+public interface Editable extends Spannable, Appendable, GetChars {
   // AOSP android/text/Editable.java: a replaceable buffer factory, used by
   // AppCompat/Emoji to supply their own SpannableStringBuilder subclass.
   class Factory {
@@ -12,6 +12,7 @@ public interface Editable extends Spannable, Appendable {
   Editable replace(int start, int end, CharSequence source, int from, int to);
   Editable replace(int start, int end, CharSequence text);
   Editable insert(int where, CharSequence text);
+  Editable insert(int where, CharSequence text, int start, int end);
   Editable delete(int start, int end);
   Editable append(CharSequence text);
   Editable append(CharSequence text, int start, int end);

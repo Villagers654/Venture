@@ -319,7 +319,10 @@ void start_detached(const fs::path &executable, const std::vector<std::string> &
   std::wstring parameters;
   for (const auto &a : args) {
     if (!parameters.empty()) parameters += L' ';
-    parameters += quote_windows_arg(paths::from_utf8(a).wstring());
+    // NSIS recognizes /S and /UPDATE only outside quotes.
+    const auto arg = paths::from_utf8(a).wstring();
+    parameters += !arg.empty() && arg.find_first_of(L" \t\r\n\"") == std::wstring::npos
+                      ? arg : quote_windows_arg(arg);
   }
   if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", executable.c_str(),
                                               parameters.empty() ? nullptr : parameters.c_str(),

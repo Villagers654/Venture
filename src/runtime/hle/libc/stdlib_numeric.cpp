@@ -45,22 +45,40 @@ T parse_integer(const char* text, char** end, int base) {
   }
   if (!base) base = *p == '0' ? 8 : 10;
   auto start = p;
+  std::uint64_t value = 0;
+  auto result = [&] {
+    if (end && p != start) *end = const_cast<char*>(p);
+    return static_cast<T>(neg ? static_cast<U>(0 - static_cast<U>(value)) : static_cast<U>(value));
+  };
+  // Every decimal prefix this short fits, including the signed case. If
+  // there are more digits the normal overflow checks continue from here.
+  if (base == 10) {
+    for (int i = 0; i < std::numeric_limits<T>::digits10; ++i) {
+      const auto d = static_cast<unsigned>(*p - '0');
+      if (d >= 10) return result();
+      value = value * 10 + d;
+      ++p;
+    }
+  }
   constexpr std::uint64_t maximum = std::numeric_limits<T>::max();
-  std::uint64_t value = 0, limit = Signed && neg ? maximum + 1 : maximum;
+  const std::uint64_t limit = Signed && neg ? maximum + 1 : maximum;
+  const auto radix = static_cast<unsigned>(base);
+  // Divide once per field. The last allowed digit differs for INT_MIN.
+  const auto cutoff = limit / radix;
+  const auto last = limit % radix;
   bool overflow = false;
   for (int d; (d = digit(*p)) < base; ++p) {
-    if (value > (limit - static_cast<unsigned>(d)) / static_cast<unsigned>(base))
+    if (value > cutoff || (value == cutoff && static_cast<unsigned>(d) > last))
       overflow = true;
     else
-      value = value * base + d;
+      value = value * radix + d;
   }
-  if (p == start) return 0;
-  if (end) *end = const_cast<char*>(p);
   if (overflow) {
     set_error(err::kERANGE);
-    return Signed && neg ? std::numeric_limits<T>::min() : std::numeric_limits<T>::max();
+    value = limit;
+    if (!Signed) neg = false;
   }
-  return static_cast<T>(neg ? static_cast<U>(0 - static_cast<U>(value)) : static_cast<U>(value));
+  return result();
 }
 template <bool Signed>
 auto integer(const char* text, char** end, int base) -> std::conditional_t<Signed, std::int64_t, std::uint64_t> {

@@ -300,6 +300,9 @@ class Backend {
     std::atomic<unsigned> readers{0};
   };
   std::array<Slot, 64> slots_{};
+  // A snapshot narrows a device pull to its direction. Only the existing
+  // reader pin and a fresh pointer load authorize accessing a stream.
+  std::array<std::atomic<std::uint64_t>, 2> attached_{};
   std::mutex device_lock_;
   ma_context context_{};
   // A host without a usable microphone records silence, as a muted Quest

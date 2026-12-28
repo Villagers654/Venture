@@ -10,8 +10,10 @@
 #include <utf8proc.h>
 
 #include "hle/libc/libc_a.h"
+#include "hle/libc/memory_bound.h"
 #include "core/hle_runtime.h"
 #include "platform/memory.h"
+#include "platform/guarded_strings.h"
 namespace venture::hle::libc {
 [[noreturn]] void throw_memory_range_fault(GuestAddr address, bool write) {
   throw MemoryFault{address, write};
@@ -51,25 +53,50 @@ std::uint64_t bytes(std::uint64_t n, std::uint64_t width, const void* p) {
   if (n > UINT64_MAX / width) throw MemoryFault{h2g(p)};
   return n * width;
 }
-template <class C, bool CheckGuestWidth = true>
-std::uint64_t nlength(const C* s, std::uint64_t n) {
+// Scan in place inside a bounded, fault-contained host load. Only the
+// page which contains the next guest byte is required to be accessible.
+template <bool CheckGuestWidth>
+std::uint64_t byte_scan(const char* s, std::uint64_t n, unsigned char needle, bool& matched) {
   std::uint64_t i = 0;
   while (i < n) {
-    const auto address = h2g(s) + i * sizeof(C);
-    const auto page_left = kGuestPageSize - (address & (kGuestPageSize - 1));
-    std::array<C, 1024> block;
-    const auto count = std::min<std::uint64_t>({n-i, block.size(), std::max<std::uint64_t>(1, page_left / sizeof(C))});
-    if constexpr (CheckGuestWidth) check_memory_range(address, count*sizeof(C), false);
-    if (!platform::read_memory(address, block.data(), count*sizeof(C))) throw hle::MemoryFault{address};
-    if constexpr (std::is_same_v<C, char>) {
-      if (const auto* zero = static_cast<const char*>(std::memchr(block.data(), 0, count)))
-        return i + (zero - block.data());
-    } else {
-      for (std::uint64_t j = 0; j < count; ++j) if (!block[j]) return i+j;
+    const auto address = h2g(s) + i;
+    const auto left = kGuestPageSize - (address & (kGuestPageSize - 1));
+    const auto count = std::min(n - i, left);
+    // A page cannot straddle the 32-bit boundary. Only a subsequent
+    // iteration or a high host address needs the guest-width check.
+    if constexpr (CheckGuestWidth) {
+      if (address > UINT32_MAX) check_memory_range(address, count, false);
+    }
+    const auto result = platform::guarded_string(address, count, needle);
+    if (!result.valid) throw hle::MemoryFault{address};
+    if (result.offset < count) {
+      matched = result.matched;
+      return i + result.offset;
     }
     i += count;
   }
+  matched = false;
   return i;
+}
+template <class C, bool CheckGuestWidth = true>
+std::uint64_t nlength(const C* s, std::uint64_t n) {
+  if constexpr (std::is_same_v<C, char>) {
+    bool matched;
+    return byte_scan<CheckGuestWidth>(s, n, 0, matched);
+  } else {
+    std::uint64_t i = 0;
+    while (i < n) {
+      const auto address = h2g(s) + i * sizeof(C);
+      const auto page_left = kGuestPageSize - (address & (kGuestPageSize - 1));
+      std::array<C, 1024> block;
+      const auto count = std::min<std::uint64_t>({n-i, block.size(), std::max<std::uint64_t>(1, page_left / sizeof(C))});
+      if constexpr (CheckGuestWidth) check_memory_range(address, count*sizeof(C), false);
+      if (!platform::read_memory(address, block.data(), count*sizeof(C))) throw hle::MemoryFault{address};
+      for (std::uint64_t j = 0; j < count; ++j) if (!block[j]) return i+j;
+      i += count;
+    }
+    return i;
+  }
 }
 template <class C>
 std::uint64_t length(const C* s) { return nlength(s, UINT64_MAX / sizeof(C)); }
@@ -77,12 +104,13 @@ std::uint64_t length(const C* s) { return nlength(s, UINT64_MAX / sizeof(C)); }
 // that every page read holds the next element a byte-wise loop would load and a
 // fault reports that element. Comparisons and searches scan these blocks; the
 // first block is short because most comparisons end within a few elements.
-template <class C, std::size_t N>
+template <bool CheckGuestWidth = true, class C, std::size_t N>
 std::uint64_t page_block(const C* s, std::array<C, N>& block, std::uint64_t limit, std::size_t prefix = 0) {
   const auto address = h2g(s);
   const auto page_left = kGuestPageSize - (address & (kGuestPageSize - 1));
   const auto count = std::min<std::uint64_t>({limit, N - prefix, std::max<std::uint64_t>(1, page_left / sizeof(C))});
-  check_memory_range(address, count * sizeof(C), false);
+  if constexpr (CheckGuestWidth)
+    check_memory_range(address, count * sizeof(C), false);
   if (!platform::read_memory(address, block.data() + prefix, count * sizeof(C))) throw hle::MemoryFault{address};
   return count;
 }
@@ -124,27 +152,26 @@ C* ncat(C* d, const C* s, std::uint64_t n) {
   store(tail + len, C{});
   return d;
 }
-template <class C>
-int compare(const C* a, const C* b) {
-  using U = std::make_unsigned_t<C>;
-  std::array<C, 256> x, y;
-  for (auto limit = first_block;; limit = x.size()) {
-    const auto count = page_block(b, y, page_block(a, x, limit));
-    for (std::uint64_t i = 0; i < count; ++i)
-      if (x[i] != y[i] || !x[i]) return U(x[i]) > U(y[i]) ? 1 : U(x[i]) < U(y[i]) ? -1 : 0;
-    a += count;
-    b += count;
-  }
-}
-template <class C>
+template <class C, bool CheckGuestWidth = true>
 int ncompare(const C* a, const C* b, std::uint64_t n) {
   using U = std::make_unsigned_t<C>;
   std::array<C, 256> x, y;
   for (auto limit = first_block; n; limit = x.size()) {
-    const auto count = page_block(b, y, page_block(a, x, std::min(limit, n)));
-    for (std::uint64_t i = 0; i < count; ++i) {
-      if (x[i] != y[i]) return U(x[i]) > U(y[i]) ? 1 : -1;
-      if (!x[i]) return 0;
+    const auto left = page_block<CheckGuestWidth>(a, x, std::min(limit, n));
+    const auto count = page_block<CheckGuestWidth>(b, y, left);
+    if constexpr (std::is_same_v<C, char>) {
+      if (count > first_block) {
+        // Compare only checked bytes. Normalize the host CRT result and
+        // stop on a shared NUL even when n is much larger.
+        if (const int cmp = std::strncmp(x.data(), y.data(), count)) return cmp > 0 ? 1 : -1;
+        if (std::memchr(x.data(), 0, count)) return 0;
+      }
+    }
+    if (!std::is_same_v<C, char> || count <= first_block) {
+      for (std::uint64_t i = 0; i < count; ++i) {
+        if (x[i] != y[i]) return U(x[i]) > U(y[i]) ? 1 : -1;
+        if (!x[i]) return 0;
+      }
     }
     a += count;
     b += count;
@@ -152,8 +179,17 @@ int ncompare(const C* a, const C* b, std::uint64_t n) {
   }
   return 0;
 }
+template <class C>
+int compare(const C* a, const C* b) {
+  return ncompare(a, b, UINT64_MAX);
+}
 template <class C, bool Last, bool OrEnd = false>
 C* find_char(const C* s, C c) {
+  if constexpr (std::is_same_v<C, char> && !Last) {
+    bool matched;
+    const auto length = byte_scan<true>(s, UINT64_MAX, static_cast<unsigned char>(c), matched);
+    return matched || OrEnd ? const_cast<C*>(s + length) : nullptr;
+  }
   std::array<C, 1024 / sizeof(C) + 1> block;
   const auto first = load(s);
   if (!first) return OrEnd || !c ? const_cast<C*>(s) : nullptr;
@@ -354,13 +390,13 @@ char* strsep_impl(char** p, const char* delim) {
   if (load(end)) store(end, char{});
   return start;
 }
-int compare_folded_blocks(const char* a, const char* b, std::uint64_t n) {
+int casecompare(const char* a, const char* b, std::uint64_t n) {
   std::array<char, 256> x, y;
-  while (n) {
+  for (auto limit = first_block; n; limit = x.size()) {
     // Cap both reads at the nearer page end so the next block never
     // reads the same bytes again. Keep the left-to-right read order.
     const auto right = kGuestPageSize - (h2g(b) & (kGuestPageSize - 1));
-    const auto count = page_block(b, y, page_block(a, x, std::min<std::uint64_t>(n, right)));
+    const auto count = page_block(b, y, page_block(a, x, std::min<std::uint64_t>({n, right, limit})));
     if (count <= first_block) {
       for (std::size_t i = 0; i < count; ++i) {
         const auto l = lower(x[i]), r = lower(y[i]);
@@ -383,17 +419,6 @@ int compare_folded_blocks(const char* a, const char* b, std::uint64_t n) {
   }
   return 0;
 }
-int casecompare(const char* a, const char* b, std::uint64_t n) {
-  // Keep the scalar loop and its left-to-right reads for short comparisons.
-  // Only set up the block buffers after an equal, non-NUL prefix.
-  const auto prefix = std::min(n, first_block);
-  for (std::uint64_t i = 0; i < prefix; ++i) {
-    const auto x = lower(load(a + i)), y = lower(load(b + i));
-    if (!x || x != y) return x - y;
-  }
-  if (n == prefix) return 0;
-  return compare_folded_blocks(a + prefix, b + prefix, n - prefix);
-}
 int strcase(const char* a, const char* b) { return casecompare(a, b, UINT64_MAX); }
 int strcase_l(const char* a, const char* b, GuestAddr) { return strcase(a, b); }
 int strncase_l(const char* a, const char* b, std::uint64_t n, GuestAddr) { return casecompare(a, b, n); }
@@ -415,6 +440,16 @@ char* casesearch(const char* s, const char* sub) {
 char* chrnul(const char* s, int c) {
   return find_char<char, false, true>(s, static_cast<char>(c));
 }
+// Like the fixed memory transfers, these use just two AAPCS32 words.
+// Preserve the normal descriptor when tracing or using the A64 cursor.
+template<bool OrEnd>
+void find32(CallContext& ctx) {
+  const auto* regs = ctx.registers32();
+  auto word = [&](int i) { return regs ? regs[i] : static_cast<std::uint32_t>(ctx.cpu().x(i)); };
+  const auto* s = g2h<const char>(word(0));
+  const auto* match = find_char<char, false, OrEnd>(s, static_cast<char>(word(1)));
+  ctx.return_x(static_cast<std::uint32_t>(h2g(match)));
+}
 std::uint64_t lcopy(char* d, const char* s, std::uint64_t n) {
   auto len = length(s);
   if (n) {
@@ -427,22 +462,6 @@ std::uint64_t lcopy(char* d, const char* s, std::uint64_t n) {
 std::uint64_t lcat(char* d, const char* s, std::uint64_t n) {
   auto dn = nlength(d, n);
   return dn + (dn < n ? lcopy(d + dn, s, n - dn) : length(s));
-}
-template<GuestIsa Isa, platform::NativeMemoryOp Op>
-std::uint64_t memory_bound(void* d, const void* s, std::uint64_t n, int value = 0) {
-  if constexpr (Isa == GuestIsa::a32) {
-    check_memory_range32(h2g(d), n, Op != platform::NativeMemoryOp::compare);
-    if constexpr (Op != platform::NativeMemoryOp::fill) check_memory_range32(h2g(s), n, false);
-  }
-  platform::NativeMemoryFault fault;
-  bool ok; int comparison = 0;
-  if constexpr (Op == platform::NativeMemoryOp::copy) ok = platform::native_copy(h2g(d), h2g(s), n, fault);
-  if constexpr (Op == platform::NativeMemoryOp::move) ok = platform::native_move(h2g(d), h2g(s), n, fault);
-  if constexpr (Op == platform::NativeMemoryOp::fill) ok = platform::native_fill(h2g(d), value, n, fault);
-  if constexpr (Op == platform::NativeMemoryOp::compare) ok = platform::native_compare(h2g(d), h2g(s), n, comparison, fault);
-  if (!ok) throw MemoryFault{fault.address, fault.write, fault.bus};
-  if constexpr (Op == platform::NativeMemoryOp::compare) return static_cast<std::uint64_t>(static_cast<std::int64_t>(comparison));
-  else return h2g(d);
 }
 template<GuestIsa Isa> void* memcpy_bound(void* d, const void* s, std::uint64_t n) { return g2h<void>(memory_bound<Isa, platform::NativeMemoryOp::copy>(d, s, n)); }
 template<GuestIsa Isa> void* memmove_bound(void* d, const void* s, std::uint64_t n) { return g2h<void>(memory_bound<Isa, platform::NativeMemoryOp::move>(d, s, n)); }
@@ -670,6 +689,14 @@ char* strrchr_chk(const char* s, int c, std::uint64_t cap) {
 }  // namespace
 void register_strings(HleLibrary& lib) {
 #define B(name, fn) bind<&fn>(lib, name, Execution::InJit)
+  if (direct_transfers32()) {
+    a32::register_adapter("libc.so", "memcpy", transfer32<Transfer32::copy>);
+    a32::register_adapter("libc.so", "memmove", transfer32<Transfer32::move>);
+    a32::register_adapter("libc.so", "memset", transfer32<Transfer32::fill>);
+    a32::register_adapter("libc.so", "memcmp", transfer32<Transfer32::compare>);
+    a32::register_adapter("libc.so", "strchr", find32<false>);
+    a32::register_adapter("libc.so", "strchrnul", find32<true>);
+  }
   bind_cursors<&memcpy_bound<GuestIsa::a64>, &memcpy_bound<GuestIsa::a32>>(lib, "memcpy", Execution::InJit);
   bind_cursors<&memmove_bound<GuestIsa::a64>, &memmove_bound<GuestIsa::a32>>(lib, "memmove", Execution::InJit);
   bind_cursors<&memset_bound<GuestIsa::a64>, &memset_bound<GuestIsa::a32>>(lib, "memset", Execution::InJit);
@@ -710,7 +737,7 @@ void register_strings(HleLibrary& lib) {
   B(P "cat", cat<C>);          \
   B(P "ncat", ncat<C>);        \
   B(P "cmp", compare<C>);      \
-  B(P "ncmp", ncompare<C>);    \
+  bind_cursors<&ncompare<C, false>, &ncompare<C>>(lib, P "ncmp", Execution::InJit);    \
   B(P "chr", find<C>);         \
   B(P "rchr", rfind<C>);       \
   B(P "spn", span<C>);         \

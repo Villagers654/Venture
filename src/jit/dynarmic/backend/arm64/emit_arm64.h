@@ -124,6 +124,25 @@ struct BlockRelocation {
     std::ptrdiff_t unlinked_offset = 0;
 };
 
+// Operands stay on the IR add. A folded instruction only needs its
+// role, the add operand to read, and the scale of a folded index.
+struct AddressFold {
+    enum Kind : u8 { None, Add, Shift, Immediate, Indexed } kind = None;
+    u8 arg = 0;
+    u8 shift = 0;
+};
+
+// Owned by one address space. Reuse storage between blocks, including
+// each instruction's sorted list of users. BuildNextUses resets the
+// active prefix and bounds every lookup by the current instruction list.
+struct RegisterUses {
+    std::vector<const IR::Inst*> instructions;
+    std::vector<std::vector<u32>> positions;
+    std::vector<u32> remat;
+    std::vector<u8> defined;
+    std::vector<AddressFold> folds;
+};
+
 struct EmittedBlockInfo {
     CodePtr entry_point;
     std::size_t size;
@@ -249,7 +268,7 @@ struct EmitConfig {
     std::function<std::optional<u32>(u64)> read_code;
 };
 
-EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);
+EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, RegisterUses& uses, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);
 
 template<IR::Opcode op>
 void EmitIR(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);

@@ -36,7 +36,7 @@ struct VulkanDevice {
   VkCommandBuffer command{};
   std::uint32_t family = 0;
   explicit VulkanDevice(bool synchronization2 = false, bool window_surface = false, bool timeline_semaphore = false,
-                        bool maintenance4 = false, std::uint32_t api_version = 0) {
+                        bool maintenance4 = false, std::uint32_t api_version = 0, bool multiview = false) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = api_version ? api_version :
         (synchronization2 || maintenance4 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2);
@@ -55,7 +55,7 @@ struct VulkanDevice {
     std::vector<VkQueueFamilyProperties> families(count);
     vk_call("vkGetPhysicalDeviceQueueFamilyProperties", physical, &count, families.data());
     while (family < count && !(families[family].queueFlags &
-        (window_surface ? VK_QUEUE_GRAPHICS_BIT : VK_QUEUE_COMPUTE_BIT))) ++family;
+        ((window_surface || multiview) ? VK_QUEUE_GRAPHICS_BIT : VK_QUEUE_COMPUTE_BIT))) ++family;
     REQUIRE(family < count);
     float priority = 1;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -77,6 +77,12 @@ struct VulkanDevice {
       maintenance.maintenance4 = VK_TRUE;
       maintenance.pNext = const_cast<void*>(di.pNext);
       di.pNext = &maintenance;
+    }
+    VkPhysicalDeviceMultiviewFeatures views{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
+    if (multiview) {
+      views.multiview = VK_TRUE;
+      views.pNext = const_cast<void*>(di.pNext);
+      di.pNext = &views;
     }
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;

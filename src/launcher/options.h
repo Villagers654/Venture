@@ -15,6 +15,7 @@ struct Options {
   std::string language; // --language CODE: the interface language for this run (not saved)
   std::string launch_package;  // --launch: a package, or <package>@<folder> for a pinned version
   bool launch_requested = false, invalid_launch = false;
+  bool after_update = false;  // resume once without another update check
   bool automation = false;
   bool cli = false; // venture-cli: no window, its own log
   std::string smoke_view,
@@ -37,7 +38,8 @@ struct Options {
 };
 inline Options parse_options(const std::vector<std::string> &args) {
   Options out;
-  for (size_t i = 1; i < args.size(); ++i) {
+  out.after_update = args.size() >= 3 && args[1] == "--after-update";
+  for (size_t i = out.after_update ? 3 : 1; i < args.size(); ++i) {
     if (args[i].starts_with("--smoke-") || args[i] == "--screenshot" ||
         args[i] == "--headless") out.automation = true;
     if (args[i] == "--launch") {

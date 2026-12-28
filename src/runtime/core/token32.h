@@ -21,30 +21,45 @@ enum class TokenLifetime { local, global, weak };
 // Slot generations never wrap: a slot is retired after generation 4095.
 class Token32Registry {
   static constexpr std::uint32_t index_bits = 20, index_mask = (1u << index_bits) - 1;
+  // A scope never moves. Local entries link by one-based slot number so
+  // growing the registry cannot invalidate their neighbours. Zero ends a list.
+  struct Members {
+    std::thread::id thread = std::this_thread::get_id();
+    std::uint32_t first = 0, count = 0;
+  };
   struct Entry {
     std::uint16_t generation = 1;
     bool live = false;
-    std::type_index type{typeid(void)};
     TokenLifetime lifetime = TokenLifetime::global;
-    std::uint64_t scope = 0;
-    std::thread::id thread;
+    std::type_index type{typeid(void)};
+    Members* scope = nullptr;
+    std::uint32_t previous = 0, next = 0;
     std::shared_ptr<void> strong;
     std::weak_ptr<void> weak;
   };
   std::mutex mutex_;
   std::vector<Entry> entries_;
   std::vector<std::uint32_t> free_;
-  std::uint64_t next_scope_ = 1;
   Entry* find(std::uint32_t value, std::type_index type) {
     auto index = value & index_mask;
     if (!index || index > entries_.size()) return nullptr;
     auto& e = entries_[index - 1];
     if (!e.live || e.generation != value >> index_bits || e.type != type ||
-        (e.lifetime == TokenLifetime::local && e.thread != std::this_thread::get_id()))
+        (e.scope && e.scope->thread != std::this_thread::get_id()))
       return nullptr;
     return &e;
   }
   void retire(std::uint32_t index, Entry& e) {
+    if (e.scope) {
+      if (e.previous)
+        entries_[e.previous - 1].next = e.next;
+      else
+        e.scope->first = e.next;
+      if (e.next) entries_[e.next - 1].previous = e.previous;
+      --e.scope->count;
+      e.scope = nullptr;
+      e.previous = e.next = 0;
+    }
     e.live = false;
     e.weak.reset();
     if (e.generation < 4095) {
@@ -57,27 +72,24 @@ class Token32Registry {
   class Scope {
     friend class Token32Registry;
     Token32Registry& registry_;
-    std::uint64_t id_;
-    std::thread::id thread_ = std::this_thread::get_id();
+    mutable Members members_;
 
    public:
-    explicit Scope(Token32Registry& registry) : registry_(registry) {
-      std::lock_guard lock(registry_.mutex_);
-      if (!registry_.next_scope_) throw std::overflow_error("Token32 scope exhausted");
-      id_ = registry_.next_scope_++;
-    }
+    explicit Scope(Token32Registry& registry) : registry_(registry) {}
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
     ~Scope() {
       std::vector<std::shared_ptr<void>> released;
       {
         std::lock_guard lock(registry_.mutex_);
-        for (std::uint32_t i = 0; i < registry_.entries_.size(); ++i) {
-          auto& e = registry_.entries_[i];
-          if (e.live && e.lifetime == TokenLifetime::local && e.scope == id_) {
-            released.push_back(std::move(e.strong));
-            registry_.retire(i, e);
-          }
+        // Reentrant deleters must not insert into this closing scope.
+        members_.thread = {};
+        released.reserve(members_.count);
+        while (members_.first) {
+          const auto index = members_.first - 1;
+          auto& e = registry_.entries_[index];
+          released.push_back(std::move(e.strong));
+          registry_.retire(index, e);
         }
       }  // Object deleters may reenter the registry; never run them under its lock.
     }
@@ -88,10 +100,10 @@ class Token32Registry {
   Token32<T> insert(std::shared_ptr<T> object, TokenLifetime lifetime = TokenLifetime::global,
                     const Scope* scope = nullptr) {
     if (!object) return {};
-    if (lifetime == TokenLifetime::local &&
-        (!scope || &scope->registry_ != this || scope->thread_ != std::this_thread::get_id()))
-      throw std::invalid_argument("Token32 local reference needs this thread's scope");
     std::lock_guard lock(mutex_);
+    if (lifetime == TokenLifetime::local &&
+        (!scope || &scope->registry_ != this || scope->members_.thread != std::this_thread::get_id()))
+      throw std::invalid_argument("Token32 local reference needs this thread's scope");
     std::uint32_t index;
     if (!free_.empty()) {
       index = free_.back();
@@ -105,8 +117,13 @@ class Token32Registry {
     e.type = typeid(T);
     e.lifetime = lifetime;
     e.live = true;
-    e.scope = scope ? scope->id_ : 0;
-    e.thread = std::this_thread::get_id();
+    if (lifetime == TokenLifetime::local) {
+      e.scope = &scope->members_;
+      e.next = e.scope->first;
+      if (e.next) entries_[e.next - 1].previous = index + 1;
+      e.scope->first = index + 1;
+      ++e.scope->count;
+    }
     if (lifetime == TokenLifetime::weak)
       e.weak = object;
     else

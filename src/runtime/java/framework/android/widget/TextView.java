@@ -2,6 +2,8 @@ package android.widget;
 import android.view.inputmethod.EditorInfo;
 public class TextView extends android.view.View {
   private android.text.Editable text = new android.text.SpannableStringBuilder();
+  // One paragraph, measured lazily by EditText navigation only.
+  EditTextLines keyLines;
   private android.text.Editable.Factory editableFactory = android.text.Editable.Factory.getInstance();
   private CharSequence hint = "";
   private int hintColor;
@@ -47,6 +49,7 @@ public class TextView extends android.view.View {
     int before = text.length(), after = replacement.length();
     for (var watcher : watchers) watcher.beforeTextChanged(text, 0, before, after);
     text = replacement;
+    keyLines = null;
     for (var watcher : watchers) text.setSpan(watcher, 0, after, 18);
     for (var watcher : watchers) watcher.onTextChanged(text, 0, before, after);
     for (var watcher : watchers) watcher.afterTextChanged(text);
@@ -127,6 +130,7 @@ public class TextView extends android.view.View {
       info.imeOptions |= EditorInfo.IME_FLAG_NO_ENTER_ACTION;
     info.initialSelStart = android.text.Selection.getSelectionStart(text);
     info.initialSelEnd = android.text.Selection.getSelectionEnd(text);
+    info.setInitialSurroundingText(text);
     return new EditableInputConnection(this);
   }
   // AOSP EditableInputConnection: edits the view's own buffer, and an editor
@@ -139,7 +143,10 @@ public class TextView extends android.view.View {
     @Override public android.view.inputmethod.ExtractedText getExtractedText(
         android.view.inputmethod.ExtractedTextRequest request, int flags) {
       var out = new android.view.inputmethod.ExtractedText();
-      out.text = view.text.toString();
+      if (request != null && (request.flags & GET_TEXT_WITH_STYLES) != 0)
+        out.text = new android.text.SpannedString(new android.text.SpannableStringBuilder(view.text));
+      else out.text = view.text.toString();
+      out.hint = view.getHint();
       out.selectionStart = Math.max(0, view.getSelectionStart());
       out.selectionEnd = Math.max(0, view.getSelectionEnd());
       if (view.singleLine) out.flags |= android.view.inputmethod.ExtractedText.FLAG_SINGLE_LINE;
@@ -211,11 +218,22 @@ public class TextView extends android.view.View {
   public void setLineSpacing(float add, float mult) { lineSpacingExtra = add; lineSpacingMultiplier = mult; }
   public float getLineSpacingExtra() { return lineSpacingExtra; }
   public float getLineSpacingMultiplier() { return lineSpacingMultiplier; }
+  final android.graphics.Paint linePaint() {
+    var paint = new android.graphics.Paint();
+    paint.setTypeface(typeface);
+    paint.setTextSize(textSize);
+    return paint;
+  }
+  public int getLineHeight() {
+    int height = keyLines != null && keyLines.sameFont(this) ? keyLines.fontHeight() : linePaint().getFontMetricsInt(null);
+    return Math.round(height * lineSpacingMultiplier + lineSpacingExtra);
+  }
   public void setAllCaps(boolean allCaps) { this.allCaps = allCaps; }
   public boolean isAllCaps() { return allCaps; }
   public void setIncludeFontPadding(boolean include) { includeFontPadding = include; }
   public boolean getIncludeFontPadding() { return includeFontPadding; }
   public void setHorizontallyScrolling(boolean whether) { horizontallyScrolling = whether; }
+  public final boolean isHorizontallyScrollable() { return horizontallyScrolling; }
   public void setLines(int lines) { minLines = lines; setMaxLines(lines); }
   public void setMinLines(int lines) { minLines = lines; }
   public int getMinLines() { return minLines; }

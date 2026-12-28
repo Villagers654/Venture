@@ -1,6 +1,7 @@
 #include "core/api_result_trace.h"
 #include <doctest/doctest.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -18,8 +20,11 @@
 #include "android/native_window.h"
 #include "common/json.h"
 #include "hle/vulkan/timing.h"
+#include "hle/vulkan/bound_commands.h"
 
+#include "core/address_space.h"
 #include "core/hle_runtime.h"
+#include "platform/memory.h"
 #include "gfx/gpu_device.h"
 #include "hle/vulkan/callbacks.h"
 #include "hle/vulkan/internal.h"
@@ -58,11 +63,35 @@ struct Resolver {
   PFN_vkCmdPipelineBarrier barrier{};
   PFN_vkCmdSetViewport viewport{};
   PFN_vkGetPipelineCacheData cache_data{};
+  PFN_vkFreeCommandBuffers free_commands{};
+  PFN_vkDestroyCommandPool destroy_pool{};
+  VkCommandBuffer retiring{};
+  unsigned retirements{};
+  std::size_t expected_records{};
   const VkMemoryBarrier* expected{};
   const VkAllocationCallbacks* allocator{};
   unsigned calls{}, fence_calls{}, borrowed{}, cache_calls{}, query_calls{}, viewport_mxcsr{};
-  bool probe_fp = false, throw_fence = false;
+  bool probe_fp = false, throw_fence = false, count_mask_only = false, count_barriers_only = false;
   VkResult fence_result = VK_NOT_READY;
+  void check_retired() {
+    // An allocation on a different pool can get the same handle as soon
+    // as the host frees it, before Venture's outer call returns.
+    CHECK_THROWS_AS(venture::vulkan::command_device(retiring), std::runtime_error);
+    CHECK_THROWS_AS(venture::vulkan::command_pool(retiring), std::runtime_error);
+    CHECK(venture::vulkan::bound_command_count() == expected_records);
+    ++retirements;
+  }
+  static void VKAPI_CALL free_buffers(VkDevice device, VkCommandPool pool, std::uint32_t count,
+                                     const VkCommandBuffer* buffers) {
+    auto& self = *active;
+    self.check_retired();
+    self.free_commands(device, pool, count, buffers);
+  }
+  static void VKAPI_CALL destroy_commands(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* alloc) {
+    auto& self = *active;
+    self.check_retired();
+    self.destroy_pool(device, pool, alloc);
+  }
   static void VKAPI_CALL set_viewport(VkCommandBuffer command, std::uint32_t first,
       std::uint32_t count, const VkViewport* views) {
     auto& self = *active;
@@ -89,6 +118,7 @@ struct Resolver {
   static void VKAPI_CALL set_mask(VkCommandBuffer command, std::uint32_t value) {
     auto& self = *active;
     ++self.calls;
+    if (self.count_mask_only) return;
     // Force the same nested guest allocation that a recording driver is
     // permitted to make when this pool owns guest allocation callbacks.
     if (self.allocator) {
@@ -105,6 +135,7 @@ struct Resolver {
       std::uint32_t images, const VkImageMemoryBarrier* image) {
     auto& self = *active;
     if (memory == self.expected) ++self.borrowed;
+    if (self.count_barriers_only) return;
     self.barrier(command, src, dst, flags, memories, memory, buffers, buffer, images, image);
   }
   static VkResult VKAPI_CALL fence_status(VkDevice, VkFence) {
@@ -126,6 +157,14 @@ struct Resolver {
   static PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice device, const char* name) {
     auto& self = *active;
     auto function = self.gdpa(device, name);
+    if (self.retiring && std::strcmp(name, "vkFreeCommandBuffers") == 0) {
+      self.free_commands = reinterpret_cast<PFN_vkFreeCommandBuffers>(function);
+      return reinterpret_cast<PFN_vkVoidFunction>(free_buffers);
+    }
+    if (self.retiring && std::strcmp(name, "vkDestroyCommandPool") == 0) {
+      self.destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(function);
+      return reinterpret_cast<PFN_vkVoidFunction>(destroy_commands);
+    }
     if (std::strcmp(name, "vkCmdSetDeviceMask") == 0) {
       self.mask = reinterpret_cast<PFN_vkCmdSetDeviceMask>(function);
       return reinterpret_cast<PFN_vkVoidFunction>(set_mask);
@@ -194,6 +233,102 @@ TEST_CASE("Vulkan fixed-name device commands respect loader changes and dispatch
   CHECK(resolve(guest.device) == native);
 }
 
+TEST_CASE("Vulkan skips the in-JIT lookup for run-loop-only commands") {
+  using namespace venture;
+  test::VulkanDevice gpu;
+  const auto begin = vulkan::device_proc(gpu.device, "vkBeginCommandBuffer");
+  const auto idle = vulkan::device_proc(gpu.device, "vkQueueWaitIdle");
+  REQUIRE(begin);
+  REQUIRE(idle);
+  REQUIRE(test::vulkan_thunk_info(begin).try_handler);
+  REQUIRE_FALSE(test::vulkan_thunk_info(idle).try_handler);
+  gpu.begin();
+  PFN_vkVoidFunction audit{};
+  const bool begin_cached = vulkan::try_cached_layer_proc<vulkan::Layer::dispatch, "vkBeginCommandBuffer",
+                                                         vulkan::jit_dispatch_proc>(audit);
+  CHECK(begin_cached);
+  REQUIRE(test::vk_call("vkEndCommandBuffer", gpu.command) == VK_SUCCESS);
+  REQUIRE(test::vk_call("vkQueueWaitIdle", gpu.queue) == VK_SUCCESS);
+  const bool idle_cached = vulkan::try_cached_layer_proc<vulkan::Layer::dispatch, "vkQueueWaitIdle",
+                                                        vulkan::jit_dispatch_proc>(audit);
+  CHECK_FALSE(idle_cached);
+}
+
+TEST_CASE("Vulkan descriptor records follow live command buffers across pool turnover") {
+  using namespace venture;
+  const auto before = vulkan::bound_command_count();
+  const auto tracked = vulkan::bound_sets_proc("vkBeginCommandBuffer") ? 1u : 0u;
+  {
+    test::VulkanDevice gpu;
+    gpu.begin();
+    REQUIRE(test::vk_call("vkEndCommandBuffer", gpu.command) == VK_SUCCESS);
+    const auto retained = before + tracked;
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.queueFamilyIndex = gpu.family;
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 8;
+    std::array<VkCommandPool, 4> pools{};
+    std::array<std::array<VkCommandBuffer, 8>, 4> groups{};
+    // Allocate first so all handles are distinct, even on a driver which
+    // recycles the most recently released handle on every allocation.
+    for (unsigned i = 0; i < pools.size(); ++i) {
+      REQUIRE(test::vk_call("vkCreateCommandPool", gpu.device, &pi, nullptr, &pools[i]) == VK_SUCCESS);
+      ai.commandPool = pools[i];
+      REQUIRE(test::vk_call("vkAllocateCommandBuffers", gpu.device, &ai, groups[i].data()) == VK_SUCCESS);
+    }
+    CHECK(vulkan::bound_command_count() == retained);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    for (unsigned i = 0; i < pools.size(); ++i) {
+      for (auto command : groups[i]) {
+        REQUIRE(test::vk_call("vkBeginCommandBuffer", command, &bi) == VK_SUCCESS);
+        REQUIRE(test::vk_call("vkEndCommandBuffer", command) == VK_SUCCESS);
+      }
+      CHECK(vulkan::bound_command_count() == retained + 8 * tracked);
+      test::vk_call("vkFreeCommandBuffers", gpu.device, pools[i], 4u, groups[i].data());
+      CHECK(vulkan::bound_command_count() == retained + 4 * tracked);
+      test::vk_call("vkDestroyCommandPool", gpu.device, pools[i], nullptr);
+      CHECK(vulkan::bound_command_count() == retained);
+    }
+  }
+  CHECK(vulkan::bound_command_count() == before);
+}
+
+TEST_CASE("Vulkan retires command ownership before the host can reuse a handle") {
+  using namespace venture;
+  test::VulkanDevice gpu;
+  VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pi.queueFamilyIndex = gpu.family;
+  VkCommandPool pool{};
+  REQUIRE(test::vk_call("vkCreateCommandPool", gpu.device, &pi, nullptr, &pool) == VK_SUCCESS);
+  VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  ai.commandPool = pool;
+  ai.commandBufferCount = 2;
+  VkCommandBuffer commands[2]{};
+  REQUIRE(test::vk_call("vkAllocateCommandBuffers", gpu.device, &ai, commands) == VK_SUCCESS);
+  const auto before = vulkan::bound_command_count();
+  const auto per_buffer = vulkan::bound_sets_proc("vkBeginCommandBuffer") ? 1u : 0u;
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  for (auto command : commands) {
+    REQUIRE(test::vk_call("vkBeginCommandBuffer", command, &bi) == VK_SUCCESS);
+    REQUIRE(test::vk_call("vkEndCommandBuffer", command) == VK_SUCCESS);
+  }
+  CHECK(vulkan::bound_command_count() == before + 2 * per_buffer);
+  Resolver resolver;
+  resolver.expected_records = before + per_buffer;
+  resolver.retiring = commands[0];
+  REQUIRE(vulkan::command_device(commands[0]) == gpu.device);
+  test::vk_call("vkFreeCommandBuffers", gpu.device, pool, 1u, commands);
+  CHECK(resolver.retirements == 1);
+  resolver.expected_records = before;
+  resolver.retiring = commands[1];
+  REQUIRE(vulkan::command_device(commands[1]) == gpu.device);
+  CHECK(vulkan::command_pool(commands[1]) == pool);
+  test::vk_call("vkDestroyCommandPool", gpu.device, pool, nullptr);
+  CHECK(resolver.retirements == 2);
+  CHECK(vulkan::command_pool(gpu.command) == gpu.pool);
+}
+
 TEST_CASE("Vulkan fast forwarding admits warm scalar commands and declines interrupted or stale calls") {
   using namespace venture;
   Resolver resolver;
@@ -230,6 +365,306 @@ TEST_CASE("Vulkan fast forwarding admits warm scalar commands and declines inter
   CHECK(info.try_handler(ctx));
   CHECK(resolver.calls == 4);
   REQUIRE(test::vk_call("vkEndCommandBuffer", d.command) == VK_SUCCESS);
+}
+
+TEST_CASE("Vulkan command pool changes preserve layer lookups and retire command ownership") {
+  using namespace venture;
+  Resolver resolver;
+  test::VulkanDevice d;
+  const auto thunk = vulkan::device_proc(d.device, "vkCmdSetDeviceMask");
+  REQUIRE(thunk);
+  const auto& info = test::vulkan_thunk_info(thunk);
+  REQUIRE(info.try_handler);
+  test::FakeCpu cpu;
+  cpu.set_x(0, h2g(d.command));
+  cpu.set_x(1, 1);
+  hle::CallContext ctx(GuestThread::adopt_current(), cpu, info);
+  d.begin();
+  test::vk_call("vkCmdSetDeviceMask", d.command, 1u);
+  REQUIRE(info.try_handler(ctx));
+  const auto before = vulkan::forwarding_sample();
+  VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pi.queueFamilyIndex = d.family;
+  VkCommandPool pool{};
+  REQUIRE(test::vk_call("vkCreateCommandPool", d.device, &pi, nullptr, &pool) == VK_SUCCESS);
+  CHECK(info.try_handler(ctx));
+  REQUIRE(test::vk_call("vkEndCommandBuffer", d.command) == VK_SUCCESS);
+
+  VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  ai.commandPool = pool;
+  ai.commandBufferCount = 1;
+  VkCommandBuffer other{};
+  REQUIRE(test::vk_call("vkAllocateCommandBuffers", d.device, &ai, &other) == VK_SUCCESS);
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  REQUIRE(test::vk_call("vkBeginCommandBuffer", other, &bi) == VK_SUCCESS);
+  cpu.set_x(0, h2g(other));
+  test::vk_call("vkCmdSetDeviceMask", other, 1u);
+  REQUIRE(info.try_handler(ctx));
+  REQUIRE(test::vk_call("vkEndCommandBuffer", other) == VK_SUCCESS);
+  REQUIRE(vulkan::command_device(other) == d.device);
+
+  bool freed = false;
+  SUBCASE("explicit free") {
+    test::vk_call("vkFreeCommandBuffers", d.device, pool, 1u, &other);
+    freed = true;
+  }
+  SUBCASE("pool destruction") { test::vk_call("vkDestroyCommandPool", d.device, pool, nullptr); }
+  // A stale admission must not call the driver even if the handle would be
+  // reused by another pool. Count an erroneous call without passing it on.
+  resolver.count_mask_only = true;
+  const auto calls = resolver.calls;
+  CHECK_FALSE(info.try_handler(ctx));
+  CHECK(resolver.calls == calls);
+  CHECK_THROWS_AS(vulkan::command_device(other), std::runtime_error);
+  if (freed) test::vk_call("vkDestroyCommandPool", d.device, pool, nullptr);
+  const auto after = vulkan::forwarding_sample();
+  CHECK(after.layer_generation == before.layer_generation);
+  for (unsigned i = 0; i < after.lifetime_events.size(); ++i)
+    CHECK(after.lifetime_events[i] - before.lifetime_events[i] == (i == 1 ? unsigned(freed) : 1u));
+}
+
+TEST_CASE("Vulkan borrowed barriers admit whole batches and preserve submitted image layouts") {
+  using namespace venture;
+  Resolver resolver;
+  test::VulkanDevice d(true);
+  test::VulkanImage image(d, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 2, 2);
+  test::VulkanBuffer buffer(d, 64);
+  vulkan::track_layouts(image.image, 2, 2, VK_IMAGE_LAYOUT_UNDEFINED);
+  struct Untrack {
+    VkImage image;
+    ~Untrack() { vulkan::untrack_layouts(image); }
+  } untrack{image.image};
+  d.begin();
+  auto& thread = GuestThread::adopt_current();
+  const auto legacy = vulkan::device_proc(d.device, "vkCmdPipelineBarrier");
+  REQUIRE(legacy);
+  const auto& info = test::vulkan_thunk_info(legacy);
+  REQUIRE(info.try_handler);
+  VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  resolver.expected = &memory;
+  test::vk_call("vkCmdPipelineBarrier", d.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0u, 1u, &memory, 0u, nullptr, 0u, nullptr);
+  REQUIRE(resolver.borrowed == 1);
+  test::FakeCpu cpu;
+  cpu.set_x(0, h2g(d.command));
+  cpu.set_x(1, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+  cpu.set_x(2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+  cpu.set_x(4, 1);
+  cpu.set_x(5, h2g(&memory));
+  std::uint64_t stack[2]{};
+  cpu.use_stack(stack);
+  hle::CallContext ctx(thread, cpu, info);
+  REQUIRE(info.try_handler(ctx));
+  CHECK(resolver.borrowed == 2);
+  VkBufferMemoryBarrier buf{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  buf.buffer = buffer.buffer;
+  buf.size = VK_WHOLE_SIZE;
+  buf.srcQueueFamilyIndex = buf.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  cpu.set_x(6, 1);
+  cpu.set_x(7, h2g(&buf));
+  VkImageMemoryBarrier first{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  first.image = image.image;
+  first.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1};
+  first.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  first.srcQueueFamilyIndex = first.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  std::array batch{first, first};
+  batch[1].subresourceRange.baseArrayLayer = 1;
+  stack[0] = batch.size();
+  stack[1] = h2g(batch.data());
+  REQUIRE(info.try_handler(ctx));
+  CHECK(resolver.borrowed == 3);
+
+  // A rejected second barrier must not record a layout note for the first.
+  // Block invalid examples at the resolver too, even if admission regresses.
+  resolver.count_barriers_only = true;
+  batch[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+  batch[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  batch[1].image = VK_NULL_HANDLE;
+  CHECK_FALSE(info.try_handler(ctx));
+  batch[1].image = image.image;
+  batch[1].srcQueueFamilyIndex = d.family;
+  CHECK_FALSE(info.try_handler(ctx));
+  batch[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  batch[1].oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  CHECK_FALSE(info.try_handler(ctx));
+  batch[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+  batch[1].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  CHECK_FALSE(info.try_handler(ctx));
+  batch[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  VkBaseInStructure unknown{VK_STRUCTURE_TYPE_MAX_ENUM, nullptr};
+  batch[1].pNext = &unknown;
+  CHECK_FALSE(info.try_handler(ctx));
+  batch[1].pNext = nullptr;
+  memory.srcAccessMask = VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
+  CHECK_FALSE(info.try_handler(ctx));
+  memory.srcAccessMask = 0;
+  stack[1] = 0;
+  CHECK_FALSE(info.try_handler(ctx));
+  CHECK(resolver.borrowed == 3);
+  resolver.count_barriers_only = false;
+
+  // A synchronization2 transition overlaps both earlier layers at mip 1.
+  const auto sync = vulkan::device_proc(d.device, "vkCmdPipelineBarrier2");
+  REQUIRE(sync);
+  const auto& sync_info = test::vulkan_thunk_info(sync);
+  REQUIRE(sync_info.try_handler);
+  VkMemoryBarrier2 memory2{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+  memory2.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+  memory2.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep.memoryBarrierCount = 1;
+  dep.pMemoryBarriers = &memory2;
+  test::vk_call("vkCmdPipelineBarrier2", d.command, &dep);
+  cpu.set_x(1, h2g(&dep));
+  hle::CallContext ctx2(thread, cpu, sync_info);
+  CHECK(sync_info.try_handler(ctx2));
+  memory2.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT;
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  memory2.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+  VkImageMemoryBarrier2 transition{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+  transition.image = image.image;
+  transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, 2};
+  transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+  transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  transition.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  transition.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  dep.imageMemoryBarrierCount = 1;
+  dep.pImageMemoryBarriers = &transition;
+  dep.pNext = &unknown;
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  dep.pNext = nullptr;
+  REQUIRE(sync_info.try_handler(ctx2));
+
+  // The copying path skips the unknown node without mutating guest storage.
+  transition.subresourceRange.layerCount = 1;
+  transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  transition.pNext = &unknown;
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  sync_info.handler(ctx2);
+  CHECK(transition.pNext == &unknown);
+  CHECK(vulkan::tracked_layouts(image.image) == std::vector<VkImageLayout>(4, VK_IMAGE_LAYOUT_UNDEFINED));
+  d.submit();
+  CHECK(vulkan::tracked_layouts(image.image) == std::vector<VkImageLayout>{
+      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL});
+}
+
+TEST_CASE("Vulkan barrier admission declines malformed and partially readable batches") {
+  using namespace venture;
+  Resolver resolver;
+  test::VulkanDevice d(true);
+  d.begin();
+  const auto legacy = vulkan::device_proc(d.device, "vkCmdPipelineBarrier");
+  const auto sync = vulkan::device_proc(d.device, "vkCmdPipelineBarrier2");
+  REQUIRE(legacy);
+  REQUIRE(sync);
+  const auto& info = test::vulkan_thunk_info(legacy);
+  const auto& sync_info = test::vulkan_thunk_info(sync);
+  REQUIRE(info.try_handler);
+  REQUIRE(sync_info.try_handler);
+  test::vk_call("vkCmdPipelineBarrier", d.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0u, 0u, nullptr, 0u, nullptr, 0u, nullptr);
+  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  test::vk_call("vkCmdPipelineBarrier2", d.command, &dep);
+
+  constexpr GuestAddr size = 65536;
+  const auto base = platform::reserve(0, 2 * size, false);
+  REQUIRE(base);
+  struct Release {
+    GuestAddr base;
+    ~Release() { platform::release(base, 2 * size); }
+  } release{base};
+  REQUIRE(platform::commit(base, size, kProtRead | kProtWrite));
+  const auto guard = base + size;  // second half remains inaccessible
+  const auto prefix = guard - sizeof(VkBaseInStructure);
+  auto header = [&](VkStructureType type) {
+    const VkBaseInStructure node{type, nullptr};
+    std::memcpy(g2h(prefix), &node, sizeof(node));
+  };
+
+  auto& thread = GuestThread::adopt_current();
+  test::FakeCpu cpu;
+  cpu.set_x(0, h2g(d.command));
+  cpu.set_x(1, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+  cpu.set_x(2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+  hle::CallContext ctx(thread, cpu, info);
+  resolver.count_barriers_only = true;
+  cpu.set_sp(guard - 8);
+  CHECK_FALSE(info.try_handler(ctx));
+  std::uint64_t stack[]{0, guard};
+  cpu.use_stack(stack);
+  // Zero counts ignore pointers, including an inaccessible address.
+  REQUIRE(info.try_handler(ctx));
+  stack[0] = 1;
+  CHECK_FALSE(info.try_handler(ctx));
+  stack[1] = prefix;
+  header(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+  CHECK_FALSE(info.try_handler(ctx));
+  stack[0] = 0;
+  cpu.set_x(4, 1);
+  cpu.set_x(5, prefix);
+  header(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+  CHECK_FALSE(info.try_handler(ctx));
+  cpu.set_x(4, 0xffffffffu);
+  CHECK_FALSE(info.try_handler(ctx));
+  cpu.set_x(4, 1);
+  VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  const auto split = base + kGuestPageSize - sizeof(VkBaseInStructure);
+  std::memcpy(g2h(split), &memory, sizeof(memory));
+  cpu.set_x(5, split);
+  REQUIRE(info.try_handler(ctx));  // two readable pages
+  memory.sType = VK_STRUCTURE_TYPE_MAX_ENUM;
+  cpu.set_x(5, h2g(&memory));
+  CHECK_FALSE(info.try_handler(ctx));
+  memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  memory.pNext = g2h(guard);
+  CHECK_FALSE(info.try_handler(ctx));
+
+  hle::CallContext ctx2(thread, cpu, sync_info);
+  cpu.set_x(1, 0);
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  cpu.set_x(1, guard);
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  header(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+  cpu.set_x(1, prefix);
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  cpu.set_x(1, h2g(&dep));
+  dep.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+  dep.pNext = g2h(guard);
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  dep.pNext = nullptr;
+  dep.bufferMemoryBarrierCount = 1;
+  dep.pBufferMemoryBarriers = g2h<VkBufferMemoryBarrier2>(prefix);
+  header(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2);
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  dep.bufferMemoryBarrierCount = 0;
+  dep.imageMemoryBarrierCount = 1;
+  dep.pImageMemoryBarriers = g2h<VkImageMemoryBarrier2>(prefix);
+  header(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+  CHECK_FALSE(sync_info.try_handler(ctx2));
+  REQUIRE(test::vk_call("vkEndCommandBuffer", d.command) == VK_SUCCESS);
+}
+
+TEST_CASE("Vulkan borrowed barriers admit the synchronization2 extension spelling") {
+  using namespace venture;
+  test::VulkanDevice d(true, false, false, false, VK_API_VERSION_1_2);
+  d.begin();
+  const auto thunk = vulkan::device_proc(d.device, "vkCmdPipelineBarrier2KHR");
+  REQUIRE(thunk);
+  const auto& info = test::vulkan_thunk_info(thunk);
+  REQUIRE(info.try_handler);
+  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  test::vk_call("vkCmdPipelineBarrier2KHR", d.command, &dep);
+  test::FakeCpu cpu;
+  cpu.set_x(0, h2g(d.command));
+  cpu.set_x(1, h2g(&dep));
+  hle::CallContext ctx(GuestThread::adopt_current(), cpu, info);
+  CHECK(info.try_handler(ctx));
+  d.submit();
 }
 
 TEST_CASE("Vulkan native pointer-argument forwards isolate host FP state from guest FPCR and FPSR") {

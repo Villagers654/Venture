@@ -88,9 +88,10 @@ struct PortableReloc {
     bool operator==(const PortableReloc&) const = default;
 };
 
-/// A block link site (EmitPatchJg/Jz/Jmp/MovRcx); installation re-emits it.
+/// A block link site. For a direct conditional only the four-byte relative
+/// displacement changes. The two opcode bytes stay in the block's hot code.
 struct PortableLink {
-    enum class Type : u8 { Jg, Jz, Jmp, MovRcx };
+    enum class Type : u8 { Jg, Jz, Jmp, MovRcx, JccRel32 };
     u32 site = 0;  // hot offset
     Type type{};
     u64 target = 0;  // IR::LocationDescriptor value
@@ -98,7 +99,14 @@ struct PortableLink {
 };
 /// Bytes a compact link site occupies (EmitPatch* with EnsurePatchLocationSize).
 constexpr size_t LinkSiteSize(PortableLink::Type type) {
-    return type == PortableLink::Type::MovRcx ? 10 : type == PortableLink::Type::Jmp ? 5 : 6;
+    switch (type) {
+    case PortableLink::Type::JccRel32: return 4;
+    case PortableLink::Type::Jmp: return 5;
+    case PortableLink::Type::Jg:
+    case PortableLink::Type::Jz: return 6;
+    case PortableLink::Type::MovRcx: return 10;
+    }
+    return 0;
 }
 
 struct PortableFastmem {
@@ -117,12 +125,14 @@ struct PortableUnwind {
     std::vector<ABIPrologue::Operation> operations;
 };
 
-struct PortableBlock {
+struct PortableBlockMetadata {
     u64 descriptor = 0;
     u32 size = 0;  // the BlockDescriptor size (hot bytes from the entry point)
+    /// Length of an independently callable, stack-free prefix. The on-disk
+    /// hot bytes always include it, even when an installer can share it.
+    u32 leaf_size = 0;
     /// PortableCodeHash of the guest code in `ranges` when the block was captured.
     u64 code_hash = 0;
-    std::vector<u8> hot, cold;
     std::vector<PortableReloc> relocs;
     std::vector<PortableLink> links;
     std::vector<PortableFastmem> fastmem;
@@ -132,7 +142,20 @@ struct PortableBlock {
     std::vector<std::string> modules;
 };
 
-/// A hash of guest instruction words, fed one at a time in range order.
+/// Diagnostics and tools can keep or edit the code independently of the source.
+struct PortableBlock : PortableBlockMetadata {
+    std::vector<u8> hot, cold;
+};
+
+/// Only the metadata is owned. Consume the code before reusing the source
+/// record (install/exploration) or patching the compiled bytes (capture).
+struct PortableBlockView : PortableBlockMetadata {
+    std::span<const u8> hot, cold;
+};
+
+/// Seed with the state addressing convention before hashing the guest
+/// instruction words. A raw cache source can be shared by several JITs,
+/// independently of the runtime's on-disk configuration fingerprint.
 struct PortableCodeHash {
     u64 state = 0xcbf29ce484222325ull;
     void Add(u32 word) {
@@ -142,9 +165,13 @@ struct PortableCodeHash {
 };
 
 std::vector<u8> SerializePortableBlock(const PortableBlock& block);
+/// Overwrites the destination but keeps its allocation between captures.
+void SerializePortableBlock(const PortableBlock& block, std::vector<u8>& bytes);
+void SerializePortableBlock(const PortableBlockView& block, std::vector<u8>& bytes);
 std::optional<PortableBlock> DeserializePortableBlock(std::span<const u8> bytes);
-/// Reuses `block`'s storage (a JIT installs from one scratch block); false when invalid.
 bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlock& block);
+/// Reuses the metadata storage and borrows both code spans from bytes.
+bool DeserializePortableBlock(std::span<const u8> bytes, PortableBlockView& block);
 /// Bytes with every relocated or re-emitted field cleared, for comparing two
 /// captures of the same guest code.
 std::vector<u8> NormalizedPortableBytes(const PortableBlock& block, bool cold);
@@ -153,8 +180,6 @@ std::vector<u8> NormalizedPortableBytes(const PortableBlock& block, bool cold);
 std::string ComparePortableBlocks(std::span<const u8> expected, std::span<const u8> actual);
 /// Counts an outcome of capture or installation (diagnostics).
 void PortableStat(const char* outcome);
-/// Adds the duration of one install (or one translation, `installed` false).
-void PortableTime(bool installed, long long nanoseconds);
 /// "outcome count, ..." for every outcome so far.
 std::string PortableStatsReport();
 
@@ -184,6 +209,7 @@ public:
         u64 target;  // absolute address, or code offset for labels
     };
     std::vector<Event> events;
+    u32 leaf_size = 0;
     struct Svc {
         size_t site;
         u64 pc;

@@ -22,6 +22,7 @@
 #include <iostream>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cstring>
 #include <future>
 #include <map>
@@ -275,6 +276,71 @@ TEST_CASE("Region snapshot partial publishes match full publishes") {
     }
   }
 }
+TEST_CASE("Region snapshots invalidate page permissions on reuse and keep split pages exact") {
+  constexpr GuestAddr page = kGuestPageSize;
+  constexpr GuestAddr high = GuestAddr(1) << 40;
+  std::map<GuestAddr, MemoryRegion> regions;
+  RegionSnapshot snapshot;
+  CHECK_FALSE(snapshot.permitted(0, 1, kProtExec));
+  regions.emplace(0, MemoryRegion{0, page, kProtRead | kProtExec, "", 0});
+  regions.emplace(high, MemoryRegion{high, page, kProtWrite, "", 0});
+  for (unsigned i = 0; i < 32; ++i) {
+    // The address, old and new permissions, and later a gap all reuse tags.
+    regions.at(0).prot = i % 3 == 0 ? kProtNone : i % 3 == 1 ? kProtExec : kProtWrite;
+    snapshot.publish(regions);
+    for (auto p : {GuestAddr(0), high, GuestAddr(0)}) {
+      const auto prot = regions.at(p).prot;
+      for (unsigned pass = 0; pass < 2; ++pass) {
+        CHECK(snapshot.permitted(p, 1, kProtExec) == bool(prot & kProtExec));
+        CHECK(snapshot.accessible(p + 7, page - 7, false) == bool(prot & (kProtRead | kProtExec)));
+        CHECK(snapshot.accessible(p + 7, page - 7, true) == bool(prot & kProtWrite));
+        CHECK_FALSE(snapshot.permitted(p + page - 1, 2, kProtExec | kProtWrite));
+      }
+    }
+  }
+  regions.erase(0);
+  snapshot.publish(regions, 0, page);
+  CHECK_FALSE(snapshot.permitted(0, 1, kProtExec));
+  regions.emplace(0, MemoryRegion{0, 73, kProtRead, "", 0});
+  regions.emplace(73, MemoryRegion{73, page - 73, kProtWrite, "", 0});
+  snapshot.publish(regions, 0, page);
+  for (unsigned pass = 0; pass < 4; ++pass) {
+    CHECK(snapshot.accessible(72, 1, false));
+    CHECK_FALSE(snapshot.accessible(72, 2, false));
+    CHECK(snapshot.accessible(73, 1, true));
+    CHECK_FALSE(snapshot.accessible(72, 2, true));
+    CHECK(snapshot.permitted(0, page, kProtRead | kProtWrite));
+    CHECK_FALSE(snapshot.permitted(~GuestAddr{}, 1, kProtRead));
+  }
+}
+
+TEST_CASE("Readers observe completed permission publications across reused buffers") {
+  constexpr GuestAddr page = kGuestPageSize;
+  std::map<GuestAddr, MemoryRegion> regions;
+  regions.emplace(0, MemoryRegion{0, page, kProtRead, "", 0});
+  RegionSnapshot snapshot;
+  std::atomic<unsigned> wrong{};
+  std::barrier<> step(5);
+  std::vector<std::thread> readers;
+  for (unsigned i = 0; i < 4; ++i)
+    readers.emplace_back([&] {
+      for (unsigned round = 0; round < 256; ++round) {
+        step.arrive_and_wait();
+        const bool executable = round % 3 == 0;
+        for (unsigned repeat = 0; repeat < 32; ++repeat)
+          if (snapshot.permitted(0, 4, kProtExec) != executable) ++wrong;
+        step.arrive_and_wait();
+      }
+    });
+  for (unsigned round = 0; round < 256; ++round) {
+    regions.at(0).prot = round % 3 == 0 ? kProtExec : kProtRead;
+    snapshot.publish(regions, 0, page);
+    step.arrive_and_wait();
+    step.arrive_and_wait();
+  }
+  for (auto& reader : readers) reader.join();
+  CHECK(wrong.load() == 0);
+}
 TEST_CASE("Region snapshots are reclaimed while readers never pause") {
   // Translation threads check executability per fetched instruction, so the
   // reader count may never reach zero; replaced snapshots must still be freed,
@@ -306,11 +372,9 @@ TEST_CASE("Region snapshots are reclaimed while readers never pause") {
   stop.store(true);
   for (auto& r : readers) r.join();
   CHECK(wrong.load() == 0);
-  // Every publish ends grace periods unless a reader stays descheduled; the old
-  // single counter kept nearly all 4000 replaced copies here. Four readers on a
-  // two-core CI runner stay descheduled for a while (112 seen), so the bound only
-  // tells reclamation from none.
-  CHECK(most < 400);
+  // Each reader can pin only one retired buffer. The writer also keeps
+  // the map it just replaced as the next reusable buffer.
+  CHECK(most <= readers.size() + 1);
 }
 TEST_CASE("A32 private files preserve bytes and reject writable shared") {
   AddressSpace::FileReader reader = [](auto off, void* out, auto n) {
@@ -588,6 +652,31 @@ TEST_CASE("A32 JIT faults use arena permissions and live heap pages") {
   CHECK_FALSE(low32::query(h2g(data), 4, kProtRead));
   cpu.reset(); as.free(code);
 }
+TEST_CASE("A32 code fetch permission matches separate checks on either side of a page") {
+  auto& space = AddressSpace::get();
+  const auto p = space.allocate(8192, kProtRead | kProtWrite, "[query]");
+  REQUIRE(p != 0);
+  for (unsigned left = 0; left < 8; ++left) {
+    REQUIRE(space.protect(p, 4096, left) == 0);
+    for (unsigned right = 0; right < 8; ++right) {
+      REQUIRE(space.protect(p + 4096, 4096, right) == 0);
+      for (auto start : {p, p + 4094, p + 4096}) {
+        for (unsigned flags = 0; flags <= 8; ++flags) {
+          CAPTURE(left);
+          CAPTURE(right);
+          CAPTURE(flags);
+          CAPTURE(start);
+          const bool expected = flags > 0 && flags < 8 &&
+              (!(flags & kProtExec) || (low32::executable(start) && low32::executable(start + 3))) &&
+              (!(flags & kProtRead) || low32::accessible(start, 4, false)) &&
+              (!(flags & kProtWrite) || low32::accessible(start, 4, true));
+          CHECK(low32::query(start, 4, flags) == expected);
+        }
+      }
+    }
+  }
+  space.free(p);
+}
 TEST_CASE("Token32 typed, null, local, global, weak and generation lifetimes") {
   Token32Registry registry;
   auto object = std::make_shared<int>(42);
@@ -637,6 +726,97 @@ TEST_CASE("Token32 typed, null, local, global, weak and generation lifetimes") {
       }
     });
   for (auto& thread : threads) thread.join();
+}
+TEST_CASE("Token32 local frame retirement survives slot reuse and registry growth") {
+  Token32Registry registry, foreign;
+  auto value = std::make_shared<int>(42);
+  auto global = registry.insert(value);
+  Token32<int> retained, reused, inner, promoted;
+  std::shared_ptr<int> pin;
+  {
+    Token32Registry::Scope outer(registry);
+    CHECK_THROWS_AS(foreign.insert(value, TokenLifetime::local, &outer), std::invalid_argument);
+    CHECK_THROWS_AS(registry.insert(value, TokenLifetime::local), std::invalid_argument);
+    auto tail = registry.insert(value, TokenLifetime::local, &outer);
+    retained = registry.insert(value, TokenLifetime::local, &outer);
+    auto middle = registry.insert(value, TokenLifetime::local, &outer);
+    auto extra = registry.insert(value, TokenLifetime::local, &outer);
+    auto head = registry.insert(value, TokenLifetime::local, &outer);
+    CHECK_FALSE(std::async(std::launch::async, [&] {
+      if (registry.erase(retained)) return true;
+      try {
+        registry.insert(value, TokenLifetime::local, &outer);
+        return true;
+      } catch (const std::invalid_argument&) {
+        return false;
+      }
+    }).get());
+    {
+      Token32Registry::Scope nested(registry);
+      CHECK(registry.erase(middle));
+      inner = registry.insert(value, TokenLifetime::local, &nested);
+      CHECK(registry.erase(tail));
+      reused = registry.insert(value);
+      CHECK(registry.erase(head));
+      promoted = registry.insert(value, TokenLifetime::local, &outer);
+      for (unsigned i = 0; i < 1024; ++i) registry.insert(value, TokenLifetime::local, &nested);
+      CHECK_FALSE(registry.resolve(middle));
+      CHECK_FALSE(registry.resolve(head));
+      CHECK_FALSE(registry.resolve(tail));
+      pin = registry.resolve(inner);
+      REQUIRE(pin);
+    }
+    CHECK_FALSE(registry.resolve(inner));
+    CHECK(registry.resolve(promoted) == value);
+    CHECK(registry.resolve(retained) == value);
+    CHECK(registry.erase(extra));
+  }
+  CHECK_FALSE(registry.resolve(promoted));
+  CHECK_FALSE(registry.resolve(retained));
+  CHECK(registry.resolve(reused) == value);
+  CHECK(registry.resolve(global) == value);
+  CHECK(registry.erase(global));
+  CHECK(registry.erase(reused));
+  value.reset();
+  CHECK(*pin == 42);
+  CHECK(pin.use_count() == 1);
+}
+
+TEST_CASE("Token32 retires a whole frame before reentrant deletion and never wraps a slot") {
+  Token32Registry registry;
+  Token32<int> local, other, replacement;
+  bool stale = false, closing = false;
+  {
+    Token32Registry::Scope frame(registry);
+    auto value = std::shared_ptr<int>(new int(7), [&](int* p) {
+      delete p;
+      stale = !registry.resolve(local) && !registry.resolve(other);
+      auto next = std::make_shared<int>(8);
+      replacement = registry.insert(next);
+      try {
+        registry.insert(next, TokenLifetime::local, &frame);
+      } catch (const std::invalid_argument&) {
+        closing = true;
+      }
+    });
+    local = registry.insert(value, TokenLifetime::local, &frame);
+    other = registry.insert(std::make_shared<int>(9), TokenLifetime::local, &frame);
+  }
+  CHECK(stale);
+  CHECK(closing);
+  REQUIRE(registry.resolve(replacement));
+  CHECK(*registry.resolve(replacement) == 8);
+  auto value = std::make_shared<int>(1);
+  Token32<int> first;
+  for (unsigned i = 0; i < 4200; ++i) {
+    Token32Registry::Scope scope(registry);
+    auto token = registry.insert(value, TokenLifetime::local, &scope);
+    if (i == 0) first = token;
+    else REQUIRE_FALSE(registry.resolve(first));
+  }
+  CHECK_FALSE(registry.resolve(first));
+  CHECK_FALSE(registry.resolve(local));
+  CHECK_FALSE(registry.resolve(other));
 }
 TEST_CASE("A32 lock-free snapshots race mapping writers") {
   auto& as = AddressSpace::get();

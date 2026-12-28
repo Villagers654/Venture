@@ -8,6 +8,8 @@
 #include "core/process.h"
 #include "core/profile.h"
 #include <dynarmic/interface/profiling.h>
+#include <dynarmic/frontend/A32/a32_location_descriptor.h>
+#include <dynarmic/frontend/A64/a64_location_descriptor.h>
 #include "common/file_ops.h"
 #include <algorithm>
 #include <cctype>
@@ -23,6 +25,9 @@
 namespace venture {
 namespace {
 const std::size_t limit = [] { const auto* e = environment::getenv("VENTURE_JIT_PRETRANSLATE_LIMIT"); return e ? std::size_t(std::stoull(e)) : std::size_t(1) << 20; }();
+// A32 translates from scratch on each CPU. Bound both the active ring
+// and each file to one queue of recent hints. A64 can restore from disk.
+const std::size_t a32_limit = std::min<std::size_t>(limit, 4096);
 constexpr std::uintmax_t file_limit = 64 * 1024 * 1024;
 constexpr std::uintmax_t directory_limit = 512ull * 1024 * 1024;
 // Soon after a burst of new blocks (a level load), else twice a minute.
@@ -40,8 +45,9 @@ struct Module {
     return std::any_of(executable.begin(), executable.end(), [&](auto r) { return pc >= r.first && pc < r.second; });
   }
 };
-// A file's identity across runs: its name, size and first and last 64 KiB. A stale
-// hint costs nothing, since only cached blocks whose guest code matches are installed.
+// A file's identity across runs uses its name, size and first and last 64 KiB.
+// A stale hint can waste work. A64 checks portable blocks against guest
+// code and A32 compiles only from the current mapping.
 std::string identity(const std::filesystem::path& path) {
   static std::map<std::pair<std::filesystem::path, std::filesystem::file_time_type>, std::string> cache;
   static std::mutex cache_mutex;
@@ -156,6 +162,35 @@ std::filesystem::path directory() {
   const auto& cache = process_config().cache_dir;
   return cache.empty() ? cache : cache / "jit-block-lists";
 }
+std::vector<std::uint64_t> resolve(const Hints& hints, const std::vector<Module>& loaded, bool a32,
+                                   std::size_t budget, bool translate = false) {
+  std::vector<const Module*> by_index(hints.modules.size(), nullptr);
+  for (std::size_t i = 0; i < hints.modules.size(); ++i)
+    for (const auto& m : loaded) if (m.key == hints.modules[i]) by_index[i] = &m;
+  std::vector<std::uint64_t> descriptors;
+  descriptors.reserve(std::min(hints.rows.size(), budget));
+  for (const auto& row : hints.rows) {
+    if (descriptors.size() == budget) break;
+    const auto* m = by_index[row.module];
+    if (!m || (row.mode & mask(a32)) || m->base > mask(a32) || row.offset > mask(a32) - m->base) continue;
+    const auto pc = m->base + row.offset;
+    if (a32) {
+      // Idle ARMv7 translates live instructions. Only accept aligned ARM
+      // or Thumb PCs and known FPSCR bits. Let guest execution discover
+      // blocks inside IT sequences, single steps and unsupported modes.
+      constexpr auto modes = std::uint64_t(Dynarmic::A32::LocationDescriptor::FPSCR_MODE_MASK | 1u) << 32;
+      if ((row.mode & ~modes) || (pc & ((row.mode >> 32) & 1 ? 1u : 3u))) continue;
+    } else if (translate) {
+      // An A64 refresh can request a new translation. An idle install
+      // can only look up an existing portable block.
+      using Location = Dynarmic::A64::LocationDescriptor;
+      constexpr auto modes = std::uint64_t(Location::fpcr_mask) << Location::fpcr_shift;
+      if ((pc & 3) || (row.mode & ~modes)) continue;
+    }
+    if (m->contains(pc)) descriptors.push_back(pc | row.mode);
+  }
+  return descriptors;
+}
 // One background worker for loads and saves. Never destroyed, so process exit
 // never joins it; work still queued at exit is dropped (the hints are optional).
 struct Worker {
@@ -202,7 +237,53 @@ void JitBlockList::snapshot_observer_for_test(void (*observer)()) { snapshot_obs
 bool JitBlockList::enabled() {
   // On by default with the block cache; VENTURE_JIT_PRETRANSLATE=0 disables it.
   static const bool value = [] { const auto* e = environment::getenv("VENTURE_JIT_PRETRANSLATE"); return !e || std::string_view(e) != "0"; }();
-  return value;
+  return value && limit != 0;
+}
+std::vector<std::uint64_t> JitBlockList::refresh_hints(std::size_t budget, const std::function<bool()>& stop) {
+  namespace fs = std::filesystem;
+  const auto dir = directory();
+  if (!budget || !enabled() || dir.empty()) return {};
+  std::error_code error;
+  std::vector<std::pair<fs::file_time_type, fs::path>> files;
+  for (fs::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
+    if (stop()) return {};
+    std::error_code ec;
+    if (!paths::utf8(it->path().filename()).ends_with("-64.vhl") || it->is_symlink(ec) || !it->is_regular_file(ec)) continue;
+    const auto written = it->last_write_time(ec);
+    if (!ec) files.emplace_back(written, it->path());
+  }
+  if (files.empty()) return {};
+  std::sort(files.rbegin(), files.rend());
+  const auto loaded = modules(false);
+  std::vector<std::vector<std::uint64_t>> lists;
+  // Bound disk traffic even for many old thread names. Read one file at
+  // a time and retain at most a prefix of each resolved list.
+  std::uintmax_t remaining = 128 << 20;
+  for (const auto& [time, file] : files) {
+    if (stop()) return {};
+    if (lists.size() == 32) break;
+    const auto size = fs::file_size(file, error);
+    if (error || size > remaining || size > file_limit) continue;
+    remaining -= size;
+    auto descriptors = resolve(read(file), loaded, false, budget, true);
+    if (!descriptors.empty()) lists.push_back(std::move(descriptors));
+  }
+  // Interleave in recording order so a large render-thread history doesn't
+  // crowd out startup on other threads. No executable cache data is read.
+  std::vector<std::uint64_t> result;
+  std::unordered_set<std::uint64_t> seen;
+  for (std::size_t i = 0; result.size() < budget; ++i) {
+    if (i % 256 == 0 && stop()) return {};
+    bool any = false;
+    for (const auto& list : lists) {
+      if (i >= list.size()) continue;
+      any = true;
+      if (seen.insert(list[i]).second) result.push_back(list[i]);
+      if (result.size() == budget) break;
+    }
+    if (!any) break;
+  }
+  return result;
 }
 JitBlockList::Scope::Scope(JitBlockList* list) noexcept : previous(recording) { recording = list; }
 JitBlockList::Scope::~Scope() { recording = previous; }
@@ -214,20 +295,21 @@ void JitBlockList::compilation(const Dynarmic::CompileTiming& timing) noexcept {
 void JitBlockList::record(std::uint64_t descriptor) noexcept {
   if (!enabled()) return;
   try {
-    if (descriptors_.size() < limit) descriptors_.push_back(descriptor);
-    else { descriptors_[next_] = descriptor; next_ = (next_ + 1) % limit; }
+    const auto capacity = a32_ ? a32_limit : limit;
+    if (descriptors_.size() < capacity) descriptors_.push_back(descriptor);
+    else { descriptors_[next_] = descriptor; next_ = (next_ + 1) % capacity; }
     ++recorded_;
   } catch (...) {}
 }
-void JitBlockList::name(std::string_view thread_name, bool a32) noexcept {
-  if (!enabled()) return;
+bool JitBlockList::name(std::string_view thread_name, bool a32) noexcept {
+  if (!enabled()) return false;
   try {
     std::string stem;
     for (const char c : thread_name) stem += std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' ? c : '_';
     const auto dir = directory();
-    if (stem.empty() || dir.empty()) return;
+    if (stem.empty() || dir.empty()) return false;
     auto file = dir / (stem + (a32 ? "-32.vhl" : "-64.vhl"));
-    if (file == file_) return;
+    if (file == file_) return true;
     file_ = std::move(file);
     a32_ = a32;
     queued_.clear();
@@ -241,20 +323,13 @@ void JitBlockList::name(std::string_view thread_name, bool a32) noexcept {
         hints = read(file);
       }
       if (!hints.rows.empty()) {
-        const auto loaded = modules(a32);
-        std::vector<const Module*> by_index(hints.modules.size(), nullptr);
-        for (std::size_t i = 0; i < hints.modules.size(); ++i)
-          for (const auto& m : loaded) if (m.key == hints.modules[i]) by_index[i] = &m;
-        loading->descriptors.reserve(hints.rows.size());
-        for (const auto& row : hints.rows) {
-          const auto* m = by_index[row.module];
-          if (!m || (row.mode & mask(a32)) || row.offset > mask(a32) - m->base || !m->contains(m->base + row.offset)) continue;
-          loading->descriptors.push_back((m->base + row.offset) | row.mode);
-        }
+        const auto budget = a32 ? a32_limit : hints.rows.size();
+        loading->descriptors = resolve(hints, modules(a32), a32, budget);
       }
       loading->ready.store(true, std::memory_order_release);
     });
-  } catch (...) { file_.clear(); } // Optional cache failure must never reach guest code.
+    return true;
+  } catch (...) { file_.clear(); return false; } // Optional cache failure must never reach guest code.
 }
 bool JitBlockList::next_hint(std::uint64_t& descriptor) noexcept {
   if (queued_next_ >= queued_.size()) {
@@ -323,7 +398,8 @@ void JitBlockList::save() noexcept {
     rows.reserve(merged.rows.size() + fresh.size());
     for (const auto& row : merged.rows) if (!seen.count(row)) rows.push_back(row);
     rows.insert(rows.end(), fresh.begin(), fresh.end());
-    if (rows.size() > limit) rows.erase(rows.begin(), rows.end() - std::ptrdiff_t(limit));
+    const auto capacity = a32_ ? a32_limit : limit;
+    if (rows.size() > capacity) rows.erase(rows.begin(), rows.end() - std::ptrdiff_t(capacity));
     merged.rows = std::move(rows);
     const auto bytes = serialize(merged);
     if (bytes.size() > file_limit) return;

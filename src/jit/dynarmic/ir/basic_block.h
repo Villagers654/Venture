@@ -12,10 +12,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <boost/container/container_fwd.hpp>
 #include <boost/container/static_vector.hpp>
-#include <boost/container/stable_vector.hpp>
 #include "dynarmic/mcl/intrusive_list.hpp"
 #include "common/common_types.h"
 
@@ -145,8 +145,11 @@ public:
     boost::container::static_vector<Inst, 30> inlined_inst;
     /// List of instructions in this block.
     instruction_list_type instructions;
-    /// "Long/far" memory pool
-    boost::container::stable_vector<boost::container::static_vector<Inst, 32>> pooled_inst;
+    // Each slab has Inst's alignment and a stable address even when the
+    // index grows. Reuse the high-water allocation across translations.
+    using Slab = boost::container::static_vector<Inst, 32>;
+    std::vector<std::unique_ptr<Slab>> pooled_inst;
+    size_t pooled_count = 0;
     /// Block to execute next if `cond` did not pass.
     std::optional<LocationDescriptor> cond_failed = {};
     /// Description of the starting location of this block

@@ -15,8 +15,10 @@ TEST_CASE("account save roots isolate guest writes from shared host caches") {
   c.package = "com.example.game";
   c.account_key = "123456abcdef";
   c.data_dir = account_data_dir(root, c.account_key, c.package);
-  c.guest_cache_dir = c.data_dir / "cache";
-  c.cache_dir = root / "cache/com.example.game/1";
+  const auto cache = root / "games/com.example.game/1/.venture-cache";
+  c.cache_dir = cache / "runtime";
+  const auto user = cache / "users" / c.account_key;
+  c.guest_cache_dir = user / "cache";
   c.native_lib_dir = c.cache_dir / "lib/arm64-v8a";
   CHECK(resolve_guest_path(c.guest_data_dir() + "/cache/x") ==
         c.guest_cache_dir / "x");
@@ -24,6 +26,22 @@ TEST_CASE("account save roots isolate guest writes from shared host caches") {
         c.guest_cache_dir / "x");
   CHECK(host_path_to_guest(paths::utf8(c.guest_cache_dir / "x")) ==
         c.guest_data_dir() + "/cache/x");
+  CHECK(resolve_guest_path("/data/data/" + c.package + "/code_cache/shaders") == user / "code_cache/shaders");
+  CHECK(host_path_to_guest(paths::utf8(user / "code_cache/shaders")) == c.guest_data_dir() + "/code_cache/shaders");
+  CHECK(resolve_guest_path("/data/cache/download") == user / "volumes/data/cache/download");
+  CHECK(host_path_to_guest(paths::utf8(user / "volumes/data/cache")) == "/data/cache");
+  for (const auto* alias : {"/sdcard", "/storage/emulated/0", "/storage/self/primary", "/mnt/sdcard"}) {
+    const auto shared = std::string(alias) + "/Android/data/" + c.package;
+    CHECK(resolve_guest_path(shared + "/cache/pic") == user / "external-data/cache/pic");
+    CHECK(resolve_guest_path(shared + "/files/il2cpp/file") == user / "external-data/files/il2cpp/file");
+  }
+  CHECK(host_path_to_guest(paths::utf8(user / "external-data/cache/pic")) ==
+        "/storage/emulated/0/Android/data/" + c.package + "/cache/pic");
+  CHECK(host_path_to_guest(paths::utf8(user / "external-data/files/il2cpp/file")) ==
+        c.guest_external_files_dir() + "/il2cpp/file");
+  CHECK(resolve_guest_path(c.guest_data_dir() + "/cacheable/save") == c.data_dir / "cacheable/save");
+  CHECK(resolve_guest_path(c.guest_external_files_dir() + "/save") == c.data_dir / "external-data/files/save");
+  CHECK_FALSE(host_path_to_guest(paths::utf8(cache / "users/local/cache/x")).has_value());
   CHECK_FALSE(host_path_to_guest(paths::utf8(c.cache_dir / "java/app.jar"))
                   .has_value());
   CHECK(account_data_dir(root, "abcdef123456", c.package) != c.data_dir);

@@ -21,7 +21,7 @@ struct PrivateBufferMemory {
   void* mapped{};  // persistent mapping of the range, when requested
 };
 VkResult bind_private_buffer(VkDevice device, VkBuffer buffer, std::uint32_t memory_type, bool mapped,
-                             PrivateBufferMemory& out);
+                             VkDeviceSize alignment, PrivateBufferMemory& out);
 VkResult map_private_buffer(const std::shared_ptr<void>& allocation, void** out);
 void unmap_private_buffer(const std::shared_ptr<void>& allocation);
 VkResult flush_private_buffer(const std::shared_ptr<void>& allocation);

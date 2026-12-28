@@ -454,7 +454,7 @@ class PcImages {
   int begin_layer(const LayerHeader &header, const XrView *eyes) {
     submission_->mirror_layer = header.type == 1;
     submission_->projection = header.type == 1;
-    submission_->inhibit_srgb = (header.flags & inhibit_srgb_framebuffer) != 0;
+    submission_->inhibit_srgb = inhibit_srgb_write(header, state().srgb_front_buffer);
     submission_->mirror_eye = venture::xr::mirror_mode() == venture::xr::MirrorMode::off ? 0 : int(venture::xr::mirror_eye());
     submission_->mirror_fov = eyes[submission_->mirror_eye].fov;
     return submission_->mirror_eye;

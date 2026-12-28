@@ -19,6 +19,7 @@
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/constants.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/nzcv_util.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/common/fp/fpsr.h"
@@ -396,6 +397,43 @@ void FPAbs(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     code.andps(result, mask);
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+}
+
+// VMRS and MRS often test just the saturation flag. Reading live MXCSR
+// would serialize the FP pipeline. Prove that every use ignores the low
+// five exception bits before taking the software-only path.
+bool EmitX64::EmitMaskedFPSR(EmitContext& ctx, IR::Inst* inst, const NextUseTable& uses, u32 mode) {
+    u32 mask = 0;
+    const auto masked = [&](const IR::Inst& user) {
+        const auto op = user.GetOpcode();
+        if (op != IR::Opcode::And32 && op != IR::Opcode::And64)
+            return false;
+        const auto rhs = user.GetArg(1);
+        if (!rhs.IsImmediate())
+            return false;
+        mask |= op == IR::Opcode::And32 ? rhs.GetU32() : static_cast<u32>(rhs.GetU64());
+        return true;
+    };
+    const bool known = uses.AllUsersMatch(*inst, [&](const IR::Inst& user) {
+        return user.GetOpcode() == IR::Opcode::ZeroExtendWordToLong ? uses.AllUsersMatch(user, masked) : masked(user);
+    });
+    if (!known || (mask & 0xF000001F))
+        return false;  // Full read, dynamic mask, comparison or live exceptions.
+
+    const auto info = code.GetJitStateInfo();
+    const auto result = ctx.reg_alloc.ScratchGpr(code).cvt32();
+    code.xor_(result, result);
+    if (mask & (1u << 27)) {
+        code.cmp(dword[code.ABI_JIT_PTR + info.offsetof_fpsr_qc], 0);
+        code.setne(result.cvt8());
+        code.shl(result, 27);
+    }
+    if (mask & 0x80)
+        code.or_(result, dword[code.ABI_JIT_PTR + info.offsetof_fpsr_exc]);
+    if (mode & mask)
+        code.or_(result, mode & mask);
+    ctx.reg_alloc.DefineValue(code, inst, result);
+    return true;
 }
 
 void EmitX64::EmitFPAbs16(EmitContext& ctx, IR::Inst* inst) {
@@ -1258,10 +1296,55 @@ static void RecordRoundInputDenormal(BlockOfCode& code, std::optional<Xbyak::Reg
     code.L(normal);
 }
 
+void EmitRoundAway(BlockOfCode& code, size_t fsize, bool packed, u8 immediate, Xbyak::Xmm result,
+                   Xbyak::Xmm input, Xbyak::Xmm sign, Xbyak::Xmm delta) {
+    // Round to nearest-even first. Only a tie rounded toward zero needs
+    // correction. On those lanes (x - rounded) has x's sign and magnitude
+    // exactly 0.5. The subtraction is exact by Sterbenz, or subtracts zero.
+    const auto mask_sign = fsize == 32 ? code.BConst<32>(xword, 0x80000000u) : code.BConst<64>(xword, 0x8000000000000000ull);
+    const auto half = fsize == 32 ? code.BConst<32>(xword, 0x3f000000u) : code.BConst<64>(xword, 0x3fe0000000000000ull);
+    const auto one = fsize == 32 ? code.BConst<32>(xword, 0x3f800000u) : code.BConst<64>(xword, 0x3ff0000000000000ull);
+
+    code.movaps(sign, input);
+    if (packed)
+        FCODE(roundp)(result, input, immediate);
+    else
+        FCODE(rounds)(result, input, immediate);
+
+    // If x == rounded use 0 - rounded. It cannot equal a half and
+    // avoids Infinity - Infinity, which would spuriously raise IOC.
+    code.movaps(delta, result);
+    if (packed)
+        FCODE(cmpeqp)(delta, sign);
+    else
+        FCODE(cmpeqs)(delta, sign);
+    code.andnps(delta, sign);
+    code.andps(sign, mask_sign);
+    if (packed)
+        FCODE(subp)(delta, result);
+    else
+        FCODE(subs)(delta, result);
+    code.xorps(delta, sign);
+    if (packed)
+        FCODE(cmpeqp)(delta, half);
+    else
+        FCODE(cmpeqs)(delta, half);
+
+    // Add a signed one or a signed zero. In particular -0 + -0 is -0
+    // in every rounding mode. The addition cannot round or overflow.
+    code.andps(delta, one);
+    code.orps(delta, sign);
+    if (packed)
+        FCODE(addp)(result, delta);
+    else
+        FCODE(adds)(result, delta);
+}
+
 static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t fsize) {
     auto const rounding_mode = FP::RoundingMode(inst->GetArg(1).GetU8());
     bool const exact = inst->GetArg(2).GetU1();
-    auto const round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
+    const bool away = rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero;
+    const auto round_imm = ConvertRoundingModeToX64Immediate(away ? FP::RoundingMode::ToNearest_TieEven : rounding_mode);
     if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && round_imm) {
         // ARM non-exact rounding leaves IXC unchanged. ROUND bit 3 suppresses PE.
         // Venture: exact rounding (FRINTX) raises PE (FPSR.IXC) when the value changes.
@@ -1269,15 +1352,24 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
         // Venture: allocated here because FPTwoOp's NaN branch precedes the
         // callback, and a spill made there would happen on one path only.
         const std::optional<Xbyak::Reg64> denormal_temp = ctx.FPCR().FZ() ? std::optional{ctx.reg_alloc.ScratchGpr(code)} : std::nullopt;
-        fsize == 64
-            ? FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) {
+        const auto sign = away ? ctx.reg_alloc.ScratchXmm(code) : xmm0;
+        const auto delta = away ? ctx.reg_alloc.ScratchXmm(code) : xmm0;
+        const auto emit = [&](Xbyak::Xmm result) {
+            if (fsize == 64)
                 RecordRoundInputDenormal<64>(code, denormal_temp, result);
-                code.roundsd(result, result, immediate);
-            })
-            : FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) {
+            else
                 RecordRoundInputDenormal<32>(code, denormal_temp, result);
-                code.roundss(result, result, immediate);
-            });
+            if (away) {
+                EmitRoundAway(code, fsize, false, immediate, result, result, sign, delta);
+                // Keep the software result under Venture's relaxed NaN policy,
+                // where the wrapper skips the usual default-NaN fixup.
+                if (ctx.FPCR().DN() && ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN))
+                    fsize == 64 ? ForceToDefaultNaN<64>(code, result) : ForceToDefaultNaN<32>(code, result);
+            } else {
+                FCODE(rounds)(result, result, immediate);
+            }
+        };
+        fsize == 64 ? FPTwoOp<64>(code, ctx, inst, emit) : FPTwoOp<32>(code, ctx, inst, emit);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         // See EmitFPRoundThunk
@@ -1543,29 +1635,18 @@ void EmitX64::EmitFPSub64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
-    ctx.reg_alloc.ScratchGpr(code, HostLoc::RCX);  // shifting requires use of cl
-    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(code);
-
-    //               x64 flags    ARM flags
-    //               ZF  PF  CF     NZCV
-    // Unordered      1   1   1     0011
-    // Greater than   0   0   0     0010
-    // Less than      0   0   1     1000
-    // Equal          1   0   0     0110
-    //
-    // Thus we can take use ZF:CF as an index into an array like so:
-    //  x64      ARM      ARM as x64
-    // ZF:CF     NZCV     NZ-----C-------V
-    //   0       0010     0000000100000000 = 0x0100
-    //   1       1000     1000000000000000 = 0x8000
-    //   2       0110     0100000100000000 = 0x4100
-    //   3       0011     0000000100000001 = 0x0101
-
-    code.mov(nzcv, 0x0101'4100'8000'0100);
-    code.sete(cl);
-    code.rcl(cl, 5);  // cl = ZF:CF:0000
-    code.shr(nzcv, cl);
-
+    // UCOMIS/COMIS leave ZF:PF:CF = 000 (greater), 001 (less),
+    // 100 (equal) or 111 (unordered). MOV and CMOV keep these flags live.
+    // Unordered must override both less and equal, so test parity last.
+    const auto nzcv = ctx.reg_alloc.ScratchGpr(code);
+    const auto other = ctx.reg_alloc.ScratchGpr(code).cvt32();
+    code.mov(nzcv.cvt32(), NZCV::ToX64(0x20000000u));
+    code.mov(other, NZCV::ToX64(0x80000000u));
+    code.cmovb(nzcv.cvt32(), other);
+    code.mov(other, NZCV::ToX64(0x60000000u));
+    code.cmovz(nzcv.cvt32(), other);
+    code.mov(other, NZCV::ToX64(0x30000000u));
+    code.cmovp(nzcv.cvt32(), other);
     return nzcv;
 }
 

@@ -19,6 +19,7 @@
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/fast_dispatch_table.h"
 #include "dynarmic/backend/x64/portable_block.h"
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
@@ -82,35 +83,12 @@ public:
     // Venture: portable blocks (portable_block.h)
     bool PortableBlocksEnabled() const { return portable_enabled; }
     void ReserveBlocks(size_t count);
-    /// Installs a portable block captured by a compatible JIT; nullopt when it
-    /// cannot be installed here (the caller compiles instead).
-    std::optional<BlockDescriptor> InstallPortableBlock(const PortableBlock& block);
+    /// Installs a compatible portable block after a cache miss. The caller
+    /// verifies its descriptor matches the missing block and compiles on failure.
+    std::optional<BlockDescriptor> InstallPortableBlock(const PortableBlockView& block);
     void HashGuestCode(PortableCodeHash& hash, u64 begin, u64 end);
 
 //protected:
-    struct FastDispatchEntry {
-        u64 location_descriptor = 0xFFFF'FFFF'FFFF'FFFFull;
-        const void* code_ptr = nullptr;
-    };
-    static_assert(sizeof(FastDispatchEntry) == 0x10);
-    /// With OS pages, a zero tag is empty, so construction and clearing touch no
-    /// entry pages; the one entry location 0 hashes to holds ~0 instead. Without,
-    /// one heap array of empty (~0-tag) entries, cleared by filling as upstream.
-    class FastDispatchTable {
-    public:
-        FastDispatchTable(size_t bytes, bool pages);
-        ~FastDispatchTable();
-        FastDispatchTable(const FastDispatchTable&) = delete;
-        FastDispatchTable& operator=(const FastDispatchTable&) = delete;
-        /// Empties every entry at the same address.
-        void Reset();
-        FastDispatchEntry* data() const noexcept { return entries; }
-    private:
-        FastDispatchEntry* entries = nullptr;
-        size_t bytes = 0;
-        bool pages = false;
-    };
-
     void ClearFastDispatchTable();
     void SeedFastDispatchTable();
     void GenMemory128Accessors();
@@ -151,8 +129,9 @@ public:
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
     void EmitFastmemFallback(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label& abort, Xbyak::Label& end, Xbyak::Reg64 vaddr,
                              std::optional<s32> folded, std::optional<FoldedIndex> index, void (*wrapped_fn)(), const void* location, DoNotFastmemMarker marker);
-    void FoldMemoryAddresses(A64EmitContext& ctx) const;
-    void FoldScaledIndices(A64EmitContext& ctx) const;
+    void FoldMemoryAddresses(A64EmitContext& ctx);
+    void FoldScaledIndices(A64EmitContext& ctx);
+    void MarkScaledIndex(IR::Inst* inst);
     FakeCall FastmemCallback(u64 rip);
 
     // nzcv_exit_liveness
@@ -192,7 +171,14 @@ public:
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
     bool CompactBlockLinks() const { return conf.compact_block_links && code.HasColdRegion(); }
-    CodePtr UnlinkedExit(const IR::LocationDescriptor& target_desc);
+    // One lookup per outgoing edge. The patch node stays in the emitter,
+    // and a worker writing a fresh portable block needs only the exit.
+    struct PendingLink {
+        PatchInformation* info;
+        CodePtr exit;
+    };
+    PendingLink PrepareLink(const IR::LocationDescriptor& target_desc);
+    CodePtr EnsureUnlinkedExit(const IR::LocationDescriptor& target_desc, CodePtr& exit);
     CodePtr CompactLinkTarget(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr, CodePtr patch_location);
 
 //data
@@ -202,6 +188,8 @@ public:
     // marked live ([0] else, [1] then).
     bool terminal_host_flags = false;
     bool terminal_carry_inverted = false;
+    // Pending target for a search branch that returns to this block.
+    std::optional<Xbyak::Label> scan_repeat;
     std::array<bool, 2> exit_nzcv_live{};
     // Successor code each dead exit depends on (registered with the block's range).
     boost::container::small_vector<boost::icl::discrete_interval<u64>, 2> exit_nzcv_ranges;
@@ -218,13 +206,24 @@ public:
     // svc_return_link: the current block's pushed return location, when its
     // own PopRSBHint exit pops it.
     std::optional<IR::LocationDescriptor> known_return;
+    bool inline_svc_ret = false;
+    // A final SetPC may leave the exact value it published live at dispatch.
+    std::optional<Xbyak::Reg64> terminal_pc;
     // host_return_stack: the current block's call return location (BL, BLR).
     std::optional<IR::LocationDescriptor> host_call_return;
     bool host_return_stack = false;
     bool elide_forward_halt_polls = false;
+    std::optional<IR::LocationDescriptor> forward_condition;
+    void OrientForwardLink(IR::LocationDescriptor source, IR::LocationDescriptor taken,
+                           IR::LocationDescriptor sequential, CodePtr entry, size_t size);
+    std::optional<Xbyak::Label> loop_entry;
     const A64::UserConfig conf;
     RegAlloc reg_alloc; //reusable reg alloc
     NextUseTable next_uses;
+    // Reuse storage across blocks, including long load/store sequences.
+    boost::container::small_vector<const IR::Inst*, 16> folded_addresses;
+    boost::container::small_vector<EmitContext::IndexedAddress, 16> indexed_addresses;
+    boost::container::small_vector<const IR::Inst*, 8> scaled_indices;
     BlockRangeInformation<u64> block_ranges;
     u32 fast_dispatch_table_mask = 0;
     FastDispatchTable fast_dispatch_table;
@@ -241,9 +240,11 @@ public:
     size_t AllocDispatchSite();
     ::Common::unordered_map<u64, FastmemPatchInfo> fastmem_patch_info;
     void EmplaceFastmemPatch(u64 location, const FastmemPatchInfo& info) {
-        fastmem_patch_info.emplace(location, info);
-        if (active_capture)
+        if (active_capture) {
             RecordFastmemSite(location, info.resume_rip, info.callback, info.marker, info.recompile);
+            if (capture_only) return;
+        }
+        fastmem_patch_info.emplace(location, info);
     }
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;
@@ -269,18 +270,23 @@ public:
     // Venture: portable blocks
     bool portable_enabled = false;
     PortableCapture capture;
+    // Per-emitter scratch. The sink consumes its bytes before the next block.
+    PortableBlockView capture_record;
+    size_t capture_cold_body = 0;  // first cold byte after any initial unlinked exits
+    std::vector<u8> capture_bytes;
     std::array<const void*, size_t(PortableSymbol::Count)> portable_symbols{};
     std::array<u64, size_t(PortableObject::Count)> portable_objects{};
-    ::Common::unordered_map<u64, IR::LocationDescriptor> unlinked_exits;
+    // Only the current block needs the reverse mapping for serialization.
+    std::vector<std::pair<u64, IR::LocationDescriptor>> capture_exits;
     // InstallPortableBlock scratch, kept to avoid allocating per block.
     std::vector<u64> install_modules, install_svc;
     std::vector<std::pair<u64, u64>> install_slots;
     void InitPortableBlocks();
     void BeginCapture();
-    void FinishCapture(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, size_t size, size_t cold_begin, size_t cold_end,
-                       const std::vector<std::pair<u64, u64>>& ranges);
+    void EndCapture();
+    void FinishCapture(const IR::LocationDescriptor& descriptor, u64 last_pc, CodePtr entrypoint, size_t size, size_t cold_start);
     std::optional<PortableRef> ClassifyAddress(u64 address, size_t hot_begin, size_t hot_end, size_t cold_begin, size_t cold_end,
-                                               PortableBlock& block);
+                                               PortableBlockView& block);
 };
 
 }  // namespace Dynarmic::Backend::X64

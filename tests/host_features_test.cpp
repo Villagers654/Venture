@@ -30,7 +30,7 @@ TEST_CASE("host features: where games are the device's own apps, the PC's settin
   const auto device = device_app_features();
   for (auto f : kRuntimeOnly) CHECK_FALSE(shown(f, device));
   // Folders and drives, adb and the file manager are not there either.
-  for (auto f : {Feature::games_folder, Feature::install_location, Feature::install_ask, Feature::adb_location,
+  for (auto f : {Feature::games_folder, Feature::game_cache, Feature::install_location, Feature::install_ask, Feature::adb_location,
                  Feature::import_device, Feature::logs_folder})
     CHECK_FALSE(shown(f, device));
   // Picking a game's files (and folders) through the system's picker stays.
@@ -52,6 +52,7 @@ TEST_CASE("host features: each setting follows the feature it needs, not the pla
   HostFeatures one_folder;
   one_folder.library_folders = false;
   CHECK_FALSE(shown(Feature::games_folder, one_folder));
+  CHECK_FALSE(shown(Feature::game_cache, one_folder));
   CHECK_FALSE(shown(Feature::install_location, one_folder));
   CHECK(shown(Feature::install_ask, one_folder));  // still asks about Steam
 

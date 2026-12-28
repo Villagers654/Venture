@@ -27,6 +27,7 @@
 #include "android/native_window.h"
 #include "callbacks.h"
 #include "chain.h"
+#include "texture_companions.h"
 #include "common/log.h"
 #include "core/linker.h"
 #include "core/api_result_trace.h"
@@ -38,14 +39,18 @@
 #include "core/thread.h"
 #include "core/thread_runtime.h"
 #include "core/wait.h"
+#include "platform/memory.h"
 #include "gfx/foveation_vulkan.h"
 #include "gfx/multiview_resolve.h"
 #include "gfx/gpu_device.h"
 #include "gfx/pipeline_trace.h"
+#include "gfx/pipeline_library.h"
 #include "gfx/queue_sync.h"
 #include "gfx/shared_image.h"
 #include "gfx/vulkan_enumerate.h"
+#include "bound_commands.h"
 #include "fault_markers.h"
+#include "command_pool_reset.h"
 #include "internal.h"
 #include "timing.h"
 #include "external.h"
@@ -203,6 +208,7 @@ struct Instance {
 struct Device {
   bool density_maps = false;
   PFN_vkGetBufferDeviceAddress texture_buffer_address{};
+  bool texture_groups_32 = false;
   bool fault_enabled = false, fault_reported = false;
   // Vertex bindings a guest graphics command buffer starts with bound to VK_NULL_HANDLE.
   std::uint32_t null_vertex_bindings = 0;
@@ -213,6 +219,7 @@ struct Device {
   std::uint32_t version = VK_API_VERSION_1_0;
   PFN_vkGetInstanceProcAddr procedure_loader = nullptr;
   std::shared_ptr<const std::vector<PFN_vkVoidFunction>> procedures;
+  std::vector<VkQueueFamilyProperties> pool_families;  // immutable queueFlags from native creation
   std::map<std::uint32_t, std::uint32_t> shared_queues;  // family -> host queue count
 };
 std::recursive_mutex state_lock;
@@ -302,6 +309,19 @@ bool device_command(const Command& command) {
 bool device_entry_supported(const Command& command, const Device& device) {
   return command.version <= std::max(device.version, VK_API_VERSION_1_0);
 }
+// Command allocation and retirement change ownership, never which layers
+// intercept a command or which native functions a device exports. Keep those
+// caches warm. Buffers sharing a bucket can only cause extra ownership misses:
+// entries still match the full handle, loader and global dispatch generation.
+auto& command_epoch(GuestAddr handle) {
+  constexpr unsigned bits = 8;
+  static std::array<std::atomic<std::uint64_t>, 1u << bits> epochs{};
+  return epochs[(handle * 0x9e3779b97f4a7c15ULL) >> (64 - bits)];
+}
+std::uint64_t child_generation(Scope scope, GuestAddr handle) {
+  return scope == Scope::command_buffer ? command_epoch(handle).load(std::memory_order_acquire) : 0;
+}
+
 struct DispatchCache {
   Scope scope{};
   GuestAddr handle{};
@@ -309,18 +329,22 @@ struct DispatchCache {
   PFN_vkGetInstanceProcAddr loader{};
   std::shared_ptr<const std::vector<PFN_vkVoidFunction>> procedures;
   bool guest_callbacks = true;
+  std::uint64_t child_generation{};
 };
 // A handful of active command buffers/device queries per thread. Cold entries
 // are filled at the outer boundary only; table ownership is retained across
 // invalidation, avoiding reclamation races and per-call shared_ptr operations.
 DispatchCache& dispatch_cache(Scope scope, GuestAddr handle) {
-  auto& cache = thread_lifetime::local<std::array<DispatchCache, 4>, struct DispatchCaches>();
-  return cache[((handle >> 4) ^ (handle >> 16) ^ static_cast<unsigned>(scope)) % cache.size()];
+  // Interleaved device queries and allocations must not evict a recording
+  // buffer merely because its address happens to hash like the device's.
+  auto& cache = thread_lifetime::local<std::array<std::array<DispatchCache, 4>, 2>, struct DispatchCaches>();
+  auto& group = cache[scope == Scope::command_buffer];
+  return group[((handle >> 4) ^ (handle >> 16) ^ static_cast<unsigned>(scope)) % group.size()];
 }
 bool cache_current(const DispatchCache& cache, Scope scope, GuestAddr handle) {
   return cache.scope == scope && cache.handle == handle && cache.procedures &&
       cache.generation == layer_procedure_generation.load(std::memory_order_acquire) &&
-      cache.loader == loader();
+      cache.child_generation == child_generation(scope, handle) && cache.loader == loader();
 }
 void retain_device_allocator(VkDevice device, const VkAllocationCallbacks* allocator) {
   if (!allocator) return;
@@ -675,6 +699,7 @@ F host(H handle, const char* name) {
   return reinterpret_cast<F>(observed_host_proc(scope, h2g(handle), name));
 }
 const Command* find_command(std::string_view name);
+bool command_has_try_handler(std::size_t slot);
 PFN_vkVoidFunction override_proc(std::string_view name);
 PFN_vkVoidFunction dispatch_proc(Layer, std::string_view name) { return override_proc(name); }
 
@@ -693,6 +718,50 @@ VkCommandPool command_pool_of(deferred::Key command_buffer) {
   return it == command_pools.end() ? VK_NULL_HANDLE : it->second;
 }
 
+// These commands used to reach their first guest-memory read on the run
+// loop. Probe every page before attempting a borrowed JIT call. A span of
+// up to one guest page can straddle at most two pages. Larger batches and
+// any extension chain retain the original translation and fault boundary.
+bool readable_barrier_span(GuestAddr start, std::size_t bytes) {
+  if (!start || (start & 7) || start + bytes < start) return false;
+  std::uint32_t word;
+  if (!platform::guarded_load32(start, word)) return false;
+  return (start & (kGuestPageSize - 1)) + bytes <= kGuestPageSize ||
+      platform::guarded_load32(start + bytes - sizeof(word), word);
+}
+template <class T>
+bool flat_barriers(VkStructureType type, std::uint32_t count, const T* records) {
+  if (!count) return true;
+  if (count > kGuestPageSize / sizeof(T) || !readable_barrier_span(h2g(records), count * sizeof(T)))
+    return false;
+  for (std::uint32_t i = 0; i < count; ++i)
+    if (records[i].sType != type || records[i].pNext) return false;
+  return true;
+}
+bool flat_barriers(const VkDependencyInfo* info) {
+  return flat_barriers(VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 1, info) &&
+      flat_barriers(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, info->memoryBarrierCount, info->pMemoryBarriers) &&
+      flat_barriers(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, info->bufferMemoryBarrierCount,
+                    info->pBufferMemoryBarriers) &&
+      flat_barriers(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, info->imageMemoryBarrierCount,
+                    info->pImageMemoryBarriers);
+}
+
+// A driver failure in the JIT is delivered through the normal invocation.
+// The two specializations must see the same per-thread pending call.
+struct Pending {
+  bool active = false;
+  std::size_t slot{};
+  GuestAddr handle{};
+  VkResult result{};
+  bool native = false;
+  std::exception_ptr exception;
+};
+Pending& pending_state() { return thread_lifetime::local<Pending, struct PendingInvocation>(); }
+
+// The generated handler already knows which path it uses. In particular,
+// a JIT call cannot own translated input arrays or perform slow dispatch.
+template <bool Fast>
 class Invocation {
  public:
   void host_context(VkPhysicalDevice physical) { chain_.set_physical(physical); }
@@ -702,14 +771,14 @@ class Invocation {
   void density_stages(VkPipelineStageFlags& flags) { chain_.translate_stages(flags); }
   void density_stages(VkPipelineStageFlags2& flags) { chain_.translate_stages(flags); }
   void density_layout(VkImageLayout& layout) { chain_.translate_layout(layout); }
-  explicit Invocation(hle::CallContext& ctx, bool fast = false) : ctx_(ctx), cursor_(ctx), fast_(fast) {
-    if (forwarding_census_enabled) counters_ = forwarding_counters(ctx.thread(), !fast);
+  explicit Invocation(hle::CallContext& ctx) : ctx_(ctx), cursor_(ctx) {
+    if (forwarding_census_enabled) counters_ = forwarding_counters(ctx.thread(), !Fast);
   }
   ~Invocation() {
     if (counters_ && completed_) {
       counters_->sequence.fetch_add(1, std::memory_order_acq_rel);
       counters_->calls[slot_].fetch_add(1, std::memory_order_relaxed);
-      if (fast_) counters_->in_jit[slot_].fetch_add(1, std::memory_order_relaxed);
+      if (Fast) counters_->in_jit[slot_].fetch_add(1, std::memory_order_relaxed);
       counters_->sequence.fetch_add(1, std::memory_order_release);
     }
   }
@@ -751,14 +820,14 @@ class Invocation {
     } catch (const std::bad_alloc&) {
       error_ = VK_ERROR_OUT_OF_HOST_MEMORY;
     } catch (const std::exception& e) {
-      if (!fast_) log::error("vulkan", "argument translation: {}", e.what());
+      if constexpr (!Fast) log::error("vulkan", "argument translation: {}", e.what());
       error_ = VK_ERROR_INITIALIZATION_FAILED;
     }
   }
   template <class T, class N>
   void prepare_impl(T& arg, N count) {
     if constexpr (std::is_same_v<T, const VkAllocationCallbacks*>) {
-      if (fast_) { error_ = VK_ERROR_INITIALIZATION_FAILED; return; }
+      if constexpr (Fast) { error_ = VK_ERROR_INITIALIZATION_FAILED; return; }
       try {
         arg = translate_allocator(arg);
       } catch (...) {
@@ -777,18 +846,21 @@ class Invocation {
           }
           using S = std::remove_const_t<std::remove_pointer_t<T>>;
           if (!reference_forwarding && borrowable_array(arg, count)) return;
-          if (fast_) { error_ = VK_ERROR_INITIALIZATION_FAILED; return; }
-          auto data = std::shared_ptr<S[]>(new S[count]);
-          for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
-            auto* copy = static_cast<const S*>(chain_.translate(arg + i));
-            if (!copy) {
-              error_ = chain_.result();
-              return;
+          if constexpr (Fast) {
+            error_ = VK_ERROR_INITIALIZATION_FAILED;
+          } else {
+            auto data = std::shared_ptr<S[]>(new S[count]);
+            for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+              auto* copy = static_cast<const S*>(chain_.translate(arg + i));
+              if (!copy) {
+                error_ = chain_.result();
+                return;
+              }
+              data[i] = *copy;
             }
-            data[i] = *copy;
+            arg = data.get();
+            storage_.push_back(std::move(data));
           }
-          arg = data.get();
-          storage_.push_back(std::move(data));
         }
       } else {
         // Outputs are ABI-compatible and remain in guest memory. Vulkan's
@@ -813,10 +885,19 @@ class Invocation {
     using R = typename Signature<F>::Result;
     constexpr auto name = Name.value;
     slot_ = Slot;
-    if (fast_ && (error_ != VK_SUCCESS || !fast_function_)) return false;
+    if (Fast && (error_ != VK_SUCCESS || !fast_function_)) return false;
     // Calls a deferred recording takes or flushes run at the outer boundary.
-    if (fast_ && deferred::needs_slow_path<Name, F>(handle, args...)) return false;
-    const auto phase = fast_ ? api_result_trace::Phase::vulkan_fast :
+    if (Fast && deferred::needs_slow_path<Name, F>(handle, args...)) return false;
+    // Inspect image payloads only after the generated argument checks,
+    // translation requirements and deferred-recording gates have passed.
+    if constexpr (Fast && deferred::is<Name>("vkCmdPipelineBarrier")) {
+      const auto inputs = std::tie(args...);
+      if (std::get<8>(inputs) && !jit_barriers(std::get<8>(inputs), std::get<9>(inputs))) return false;
+    } else if constexpr (Fast && (deferred::is<Name>("vkCmdPipelineBarrier2") ||
+                                  deferred::is<Name>("vkCmdPipelineBarrier2KHR"))) {
+      if (!jit_barriers(std::get<1>(std::tie(args...)))) return false;
+    }
+    const auto phase = Fast ? api_result_trace::Phase::vulkan_fast :
         pending_state().active && pending_state().slot == Slot && pending_state().handle == handle ?
         api_result_trace::Phase::vulkan_delivery : api_result_trace::Phase::vulkan_slow;
     return api_result_trace::observe<std::is_same_v<R, VkResult>>(name, phase, [&](auto& trace) {
@@ -827,7 +908,7 @@ class Invocation {
   bool invoke_observed(Scope scope, GuestAddr handle, Observer& trace, A... args) {
     using R = typename Signature<F>::Result;
     constexpr auto name = Name.value;
-    if (fast_) {
+    if constexpr (Fast) {
       try {
         if constexpr (std::is_void_v<R>) reinterpret_cast<F>(fast_function_)(args...);
         else {
@@ -885,8 +966,9 @@ class Invocation {
     }
     try {
       auto fp = cached_layer_proc<Layer::dispatch, Name, dispatch_proc>();
-      // Warm the in-JIT admission slot; admission itself never resolves.
-      if (fp) cached_layer_proc<Layer::dispatch, Name, jit_dispatch_proc>();
+      // Only a generated try handler can read the admission slot. A
+      // run-loop-only override need not resolve the lower layers again.
+      if (fp && command_has_try_handler(Slot)) cached_layer_proc<Layer::dispatch, Name, jit_dispatch_proc>();
       if (!fp) fp = indexed_host_proc(scope, handle, Slot, name, true);
       if (!fp || error_ != VK_SUCCESS) {
         fail<R>(name, error_ != VK_SUCCESS ? error_ : VK_ERROR_EXTENSION_NOT_PRESENT, trace);
@@ -982,26 +1064,19 @@ class Invocation {
   ResultObservation observation_;
   hle::CallContext& ctx_;
   hle::ArgCursor cursor_;
-  Chain chain_;
+  std::conditional_t<Fast, TranslationContext, Chain> chain_;
   VkResult error_ = VK_SUCCESS;
-  std::vector<std::shared_ptr<void>> storage_;
-  bool fast_;
+  struct Borrowed {};
+  std::conditional_t<Fast, Borrowed, std::vector<std::shared_ptr<void>>> storage_;
   PFN_vkVoidFunction fast_function_{};
-  struct Pending {
-    bool active = false;
-    std::size_t slot{};
-    GuestAddr handle{};
-    VkResult result{};
-    bool native = false;
-    std::exception_ptr exception;
-  };
-  static Pending& pending_state() { return thread_lifetime::local<Pending, struct PendingInvocation>(); }
   ForwardingCounters* counters_{};
   std::size_t slot_{};
   bool completed_ = false;
 };
 
 #include "vk_commands.inc"
+
+bool command_has_try_handler(std::size_t slot) { return commands[slot].try_handler != nullptr; }
 
 const Command* find_command(std::string_view name) {
   auto it = std::lower_bound(std::begin(commands), std::end(commands), name,
@@ -1058,7 +1133,7 @@ PFN_vkVoidFunction indexed_host_proc(Scope scope, GuestAddr handle, std::size_t 
           }
         }
         cache = {scope, handle, layer_procedure_generation.load(std::memory_order_acquire),
-                 record.procedure_loader, record.procedures, callbacks};
+                 record.procedure_loader, record.procedures, callbacks, child_generation(scope, handle)};
       }
     }
     if (cache_current(cache, scope, handle)) {
@@ -1074,6 +1149,18 @@ PFN_vkVoidFunction observed_host_proc(Scope scope, GuestAddr handle, const char*
   auto native = host_proc(scope, handle, name, command);
   if (!native) return nullptr;
   return command && command->driver_observer ? command->driver_observer : native;
+}
+
+// Hand-written queue and pool handlers use the same device snapshots,
+// loader checks and result observers as generated commands. Only the
+// command's immutable table slot is looked up once per spelling.
+template <class F, ProcedureName Name, class H>
+F lifecycle_proc(H handle) {
+  static_assert(std::is_same_v<H, VkDevice> || std::is_same_v<H, VkQueue>);
+  constexpr Scope scope = std::is_same_v<H, VkDevice> ? Scope::device : Scope::queue;
+  static const auto* const command = find_command(Name.value);
+  if (!command) return host<F>(handle, Name.value);
+  return reinterpret_cast<F>(indexed_host_proc(scope, h2g(handle), command_slot(command), Name.value, true));
 }
 
 template <class T>
@@ -1503,6 +1590,23 @@ struct TextureAddressRequest {
     proc = nullptr;
   }
 };
+// With 32 invocations per group, LLPC for Navi 48 can keep the ASTC block
+// in one wave32 and use fewer scalar registers for BC7 and ETC2. Other GPU
+// families can use more vector registers. No subgroup feature is enabled,
+// and correct output does not depend on the driver's choice of wave size.
+bool prefer_small_texture_groups(VkPhysicalDevice physical, const VkPhysicalDeviceProperties& properties) {
+  if (properties.vendorID != 0x1002 || properties.deviceID != 0x7550 || properties.apiVersion < VK_API_VERSION_1_3)
+    return false;
+  auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+      raw_physical_proc(physical, "vkGetPhysicalDeviceProperties2"));
+  if (!query) return false;
+  VkPhysicalDeviceSubgroupSizeControlProperties sizes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+  VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &sizes};
+  VkPhysicalDeviceProperties2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+  query(physical, &info);
+  return driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && sizes.minSubgroupSize == 32 &&
+         (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+}
 VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                             const VkAllocationCallbacks* alloc, VkDevice* out, bool xr) {
   if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1602,6 +1706,7 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
   VkPhysicalDeviceFeatures native_features{};
   host<PFN_vkGetPhysicalDeviceFeatures>(physical, "vkGetPhysicalDeviceFeatures")(physical, &native_features);
   std::uint32_t family_count = 0;
+  const auto family_loader = loader();
   auto family_query = host<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(physical,
       "vkGetPhysicalDeviceQueueFamilyProperties");
   family_query(physical, &family_count, nullptr);
@@ -2023,7 +2128,19 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
   // Foveated rendering's shading-rate attachments (gfx/foveation_vulkan.h).
   gfx::foveation::DeviceAdditions foveated;
   gfx::foveation::add_to_device(loader(), host_instance, physical, copy, foveated);
-  auto r = f(physical, &foveated.info, alloc, out);
+  gfx::LibraryRequest library_request;
+  bool libraries = false;
+  if (gfx::pipeline_libraries_requested() && gfx::async_pipeline_extensions_allowed(unique_names) && query_features) {
+    auto library_properties = host<PFN_vkGetPhysicalDeviceProperties2>(physical,
+        instance_version >= VK_API_VERSION_1_1 ? "vkGetPhysicalDeviceProperties2" : "vkGetPhysicalDeviceProperties2KHR");
+    libraries = library_request.enable(physical, query_features, library_properties, host_extensions, foveated.info);
+  }
+  auto r = f(physical, libraries ? &library_request.info : &foveated.info, alloc, out);
+  if (libraries && r != VK_SUCCESS) {
+    log::warn("vulkan-device", "vkCreateDevice returned {} with shader libraries, retrying without them", int(r));
+    libraries = false;
+    r = f(physical, &foveated.info, alloc, out);
+  }
   if (priority.applied && r != VK_SUCCESS) {
     log::warn("vulkan-device", "Queue priority {}: vkCreateDevice returned {}; creating the device without it",
               gfx::queue_priority_name(priority.level), int(r));
@@ -2069,8 +2186,10 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       choose_sampled_input_reads(physical, *out, *info, gpu_probe_cache_directory());
       {
         std::lock_guard lock(state_lock);
-        devices[*out].null_vertex_bindings = null_vertex_bindings;
-        devices[*out].texture_buffer_address = texture_address;
+        auto& record = devices.at(*out);
+        record.null_vertex_bindings = null_vertex_bindings;
+        record.texture_buffer_address = texture_address;
+        if (record.procedure_loader == family_loader) record.pool_families = std::move(families);
         gfx::note_shared_image_device(*out, shared_images);
       }
       install_queue_facades(*out, *info, shared_queues);
@@ -2114,8 +2233,14 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
       log::info("vulkan-fault", "Host device fault diagnostics enabled={}", fault_enabled);
     VkPhysicalDeviceProperties properties{};
     host<PFN_vkGetPhysicalDeviceProperties>(physical, "vkGetPhysicalDeviceProperties")(physical, &properties);
+    const bool groups_32 = instance_version >= VK_API_VERSION_1_1 && prefer_small_texture_groups(physical, properties);
     std::uint32_t version;
-    { std::lock_guard lock(state_lock); version = devices.at(*out).version; }
+    {
+      std::lock_guard lock(state_lock);
+      auto& record = devices.at(*out);
+      version = record.version;
+      record.texture_groups_32 = groups_32;
+    }
     const bool feedback = unique_names.contains(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME) ||
         (properties.apiVersion >= VK_API_VERSION_1_3 && version >= VK_API_VERSION_1_3);
     auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(loader()(device_instance(*out), "vkGetDeviceProcAddr"));
@@ -2136,6 +2261,7 @@ VkResult create_device_impl(VkPhysicalDevice physical, const VkDeviceCreateInfo*
                                     foveated.added && !foveated.density && rates_read_next_layer(physical, *out, *info),
                                     foveated.density);
     gfx::multiview_resolve::register_device(*out, physical, loader(), device_instance(*out), gdpa, *info);
+    if (libraries) gfx::enable_pipeline_libraries(*out);
     invalidate_layer_procedures();
     if (trace) log::info("vulkan-device", "Guest device queue configured");
     prepare_texture_device(*out);
@@ -2282,7 +2408,8 @@ VkResult VKAPI_CALL queue_submit(VkQueue queue, std::uint32_t count, const VkSub
   note_breadcrumb_submits(queue, count, submits);
   fault_markers_submit(queue, count, submits);
   deferred_free_submitting(queue);
-  auto r = texture_submit(queue, count, submits, fence, host<PFN_vkQueueSubmit>(queue, "vkQueueSubmit"));
+  const auto submit = lifecycle_proc<PFN_vkQueueSubmit, "vkQueueSubmit">(queue);
+  auto r = texture_submit(queue, count, submits, fence, submit);
   if (r == VK_SUCCESS) sync_fd_submitted(queue, count, submits);
   if (r == VK_SUCCESS) deferred_free_submitted(queue);
   return r;
@@ -2300,8 +2427,8 @@ VkResult VKAPI_CALL queue_submit2(VkQueue queue, std::uint32_t count, const VkSu
   NoteGuestSubmission noted(queue, fence);
   note_breadcrumb_submits(queue, count, submits);
   fault_markers_submit(queue, count, submits);
-  auto fn = host<PFN_vkQueueSubmit2>(queue, "vkQueueSubmit2");
-  if (!fn) fn = host<PFN_vkQueueSubmit2>(queue, "vkQueueSubmit2KHR");
+  auto fn = lifecycle_proc<PFN_vkQueueSubmit2, "vkQueueSubmit2">(queue);
+  if (!fn) fn = lifecycle_proc<PFN_vkQueueSubmit2, "vkQueueSubmit2KHR">(queue);
   if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
   deferred_free_submitting(queue);
   auto r = texture_submit2(queue, count, submits, fence, fn);
@@ -2311,7 +2438,7 @@ VkResult VKAPI_CALL queue_submit2(VkQueue queue, std::uint32_t count, const VkSu
 }
 VkResult VKAPI_CALL queue_wait_idle(VkQueue queue) {
   if (auto facade = queue_facade(queue)) return facade->deferred->wait_idle(facade->deferred_index);
-  auto r = host<PFN_vkQueueWaitIdle>(queue, "vkQueueWaitIdle")(queue);
+  auto r = lifecycle_proc<PFN_vkQueueWaitIdle, "vkQueueWaitIdle">(queue)(queue);
   if (r == VK_SUCCESS) texture_queue_idle(queue);
   if (r == VK_SUCCESS) deferred_free_queue_idle(queue);
   return r;
@@ -2324,7 +2451,7 @@ VkResult VKAPI_CALL queue_bind_sparse(VkQueue queue, std::uint32_t count,
   texture_queue_uncertain(queue);
   // Sparse binding is queue work: later frees of the memory wait for it.
   deferred_free_submitting(queue);
-  return host<PFN_vkQueueBindSparse>(queue, "vkQueueBindSparse")(queue, count, binds, fence);
+  return lifecycle_proc<PFN_vkQueueBindSparse, "vkQueueBindSparse">(queue)(queue, count, binds, fence);
 }
 template<class F> F next_device(VkDevice device, const char* name) {
   if (auto next = next_proc(Layer::dispatch, name)) return reinterpret_cast<F>(next);
@@ -2416,83 +2543,108 @@ VkResult VKAPI_CALL device_wait_idle(VkDevice device) {
 }
 VkResult VKAPI_CALL allocate_commands(VkDevice device, const VkCommandBufferAllocateInfo* info,
                                       VkCommandBuffer* out) {
-  auto r = host<PFN_vkAllocateCommandBuffers>(device, "vkAllocateCommandBuffers")(device, info, out);
+  auto r = lifecycle_proc<PFN_vkAllocateCommandBuffers, "vkAllocateCommandBuffers">(device)(device, info, out);
   if (r == VK_SUCCESS) {
     std::lock_guard lock(state_lock);
     for (std::uint32_t i = 0; i < info->commandBufferCount; ++i) {
       children[h2g(out[i])] = device;
       command_pools[out[i]] = info->commandPool;
       pool_commands[info->commandPool].insert(out[i]);
+      command_epoch(h2g(out[i])).fetch_add(1, std::memory_order_release);
     }
     lifetime_events[0].fetch_add(1, std::memory_order_relaxed);
-    invalidate_layer_procedures();
   }
   return r;
 }
-VkResult VKAPI_CALL create_pool(VkDevice device, const VkCommandPoolCreateInfo* info,
-                                const VkAllocationCallbacks* alloc, VkCommandPool* out) {
-  auto r = host<PFN_vkCreateCommandPool>(device, "vkCreateCommandPool")(device, info, alloc, out);
-  if (r != VK_SUCCESS) return r;
-  auto physical = device_physical(device);
+VkQueueFlags pool_family_flags(VkDevice device, std::uint32_t family) {
+  const auto current_loader = loader();
+  VkPhysicalDevice physical{};
+  {
+    std::lock_guard lock(state_lock);
+    auto it = devices.find(device);
+    if (it == devices.end()) throw std::runtime_error("untracked Vulkan device");
+    const auto& record = it->second;
+    if (!reference_forwarding && record.procedure_loader == current_loader && family < record.pool_families.size())
+      return record.pool_families[family].queueFlags;
+    physical = record.physical;
+  }
+  // Adopted devices and a replaced interception layer use the original query.
   auto query = host<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(physical,
-                                                                  "vkGetPhysicalDeviceQueueFamilyProperties");
+                                                                 "vkGetPhysicalDeviceQueueFamilyProperties");
   std::uint32_t count = 0;
   query(physical, &count, nullptr);
   std::vector<VkQueueFamilyProperties> families(count);
   query(physical, &count, families.data());
+  return families.at(family).queueFlags;
+}
+VkResult VKAPI_CALL create_pool(VkDevice device, const VkCommandPoolCreateInfo* info,
+                                const VkAllocationCallbacks* alloc, VkCommandPool* out) {
+  auto r = lifecycle_proc<PFN_vkCreateCommandPool, "vkCreateCommandPool">(device)(device, info, alloc, out);
+  if (r != VK_SUCCESS) return r;
+  const auto flags = pool_family_flags(device, info->queueFamilyIndex);
   std::lock_guard lock(state_lock);
-  pool_flags[*out] = families.at(info->queueFamilyIndex).queueFlags;
+  pool_flags[*out] = flags;
   if (auto it = devices.find(device); it != devices.end() && it->second.null_vertex_bindings &&
       (pool_flags[*out] & VK_QUEUE_GRAPHICS_BIT))
     pool_null_vertex_bindings[*out] = it->second.null_vertex_bindings;
   pool_callbacks[*out] = {device, alloc != nullptr};
   lifetime_events[2].fetch_add(1, std::memory_order_relaxed);
-  invalidate_layer_procedures();
   return r;
 }
 void VKAPI_CALL free_commands(VkDevice device, VkCommandPool pool, std::uint32_t count,
                               const VkCommandBuffer* cmds) {
-  host<PFN_vkFreeCommandBuffers>(device, "vkFreeCommandBuffers")(device, pool, count, cmds);
+  // Another thread can allocate the same command handle from a different
+  // pool as soon as the driver releases it. Retire all records first, and
+  // keep state_lock out of both resource cleanup and the host call.
+  const auto free = host<PFN_vkFreeCommandBuffers>(device, "vkFreeCommandBuffers");
   for (std::uint32_t i = 0; i < count; ++i) {
     release_texture_commands(device, cmds[i]);
     release_render_commands(cmds[i]);
     fault_markers_free(cmds[i]);
   }
-  std::lock_guard lock(state_lock);
-  for (std::uint32_t i = 0; i < count; ++i) {
-    if (!cmds[i]) continue;
-    children.erase(h2g(cmds[i]));
-    command_pools.erase(cmds[i]);
-    if (auto owner = pool_commands.find(pool); owner != pool_commands.end()) owner->second.erase(cmds[i]);
+  release_bound_commands({cmds, count});
+  {
+    std::lock_guard lock(state_lock);
+    for (std::uint32_t i = 0; i < count; ++i) {
+      if (!cmds[i]) continue;
+      children.erase(h2g(cmds[i]));
+      command_pools.erase(cmds[i]);
+      command_epoch(h2g(cmds[i])).fetch_add(1, std::memory_order_release);
+      if (auto owner = pool_commands.find(pool); owner != pool_commands.end()) owner->second.erase(cmds[i]);
+    }
+    lifetime_events[1].fetch_add(1, std::memory_order_relaxed);
   }
-  lifetime_events[1].fetch_add(1, std::memory_order_relaxed);
-  invalidate_layer_procedures();
+  free(device, pool, count, cmds);
 }
 VkResult VKAPI_CALL reset_pool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags) {
-  auto r = host<PFN_vkResetCommandPool>(device, "vkResetCommandPool")(device, pool, flags);
+  auto r = lifecycle_proc<PFN_vkResetCommandPool, "vkResetCommandPool">(device)(device, pool, flags);
   if (r != VK_SUCCESS) return r;
   std::vector<VkCommandBuffer> commands;
   {
     std::lock_guard lock(state_lock);
-    if (auto owner = pool_commands.find(pool); owner != pool_commands.end())
-      commands.assign(owner->second.begin(), owner->second.end());
+    if (auto owner = pool_commands.find(pool); owner != pool_commands.end()) {
+      commands.reserve(owner->second.size());
+      for (auto command : owner->second) commands.push_back(command);
+    }
   }
-  for (auto command : commands) {
-    release_texture_commands(device, command);
-    release_render_commands(command);
+  if (!commands.empty()) {
+    release_texture_commands(device, commands);
+    release_render_commands(commands);
   }
   if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) trim_texture_pool(device, pool);
   return r;
 }
 void VKAPI_CALL trim_pool(VkDevice device, VkCommandPool pool, VkCommandPoolTrimFlags flags) {
-  auto fn = host<PFN_vkTrimCommandPool>(device, "vkTrimCommandPool");
-  if (!fn) fn = host<PFN_vkTrimCommandPool>(device, "vkTrimCommandPoolKHR");
+  auto fn = lifecycle_proc<PFN_vkTrimCommandPool, "vkTrimCommandPool">(device);
+  if (!fn) fn = lifecycle_proc<PFN_vkTrimCommandPool, "vkTrimCommandPoolKHR">(device);
   if (!fn) throw std::runtime_error("missing Vulkan command vkTrimCommandPool");
   fn(device, pool, flags);
   trim_texture_pool(device, pool);
 }
 void VKAPI_CALL destroy_pool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* alloc) {
-  host<PFN_vkDestroyCommandPool>(device, "vkDestroyCommandPool")(device, pool, alloc);
+  // As with free_commands, the driver can recycle the pool and all of
+  // its command handles before this call returns.
+  const auto destroy = host<PFN_vkDestroyCommandPool>(device, "vkDestroyCommandPool");
   std::vector<VkCommandBuffer> removed;
   {
     std::lock_guard lock(state_lock);
@@ -2504,18 +2656,20 @@ void VKAPI_CALL destroy_pool(VkDevice device, VkCommandPool pool, const VkAlloca
         removed.push_back(command);
         command_pools.erase(command);
         children.erase(h2g(command));
+        command_epoch(h2g(command)).fetch_add(1, std::memory_order_release);
       }
       pool_commands.erase(owner);
     }
     lifetime_events[3].fetch_add(1, std::memory_order_relaxed);
-    invalidate_layer_procedures();
   }
   for (auto command : removed) {
     release_texture_commands(device, command);
     release_render_commands(command);
     fault_markers_free(command);
   }
+  release_bound_commands(removed);
   trim_texture_pool(device, pool);
+  destroy(device, pool, alloc);
 }
 // The emulated Quest's Adreno is an integrated GPU, and a CPU implementation's
 // unified, host-visible memory matches that class; Unity never selects a
@@ -2785,6 +2939,7 @@ constexpr std::pair<Layer, PFN_vkVoidFunction (*)(std::string_view)> layer_chain
     {Layer::shader, shader_proc},
     {Layer::bound_sets, bound_sets_proc},
     {Layer::texture, texture_proc},
+    {Layer::pipeline_inputs, pipeline_input_proc},
     {Layer::pipeline, gfx::pipeline_proc},
     {Layer::deferred_free, deferred_free_proc},
     {Layer::descriptor_fill, descriptor_fill_proc},
@@ -2799,6 +2954,10 @@ constexpr std::pair<Layer, PFN_vkVoidFunction (*)(std::string_view)> layer_chain
 // blocking waits. Failures throw and are reported by the outer boundary
 // without replay, as for the native driver call.
 constexpr std::pair<Layer, std::string_view> jit_layer_functions[] = {
+    // Invocation admits only flat borrowed barriers with simple image
+    // transitions. Both layers still process and track the layouts.
+    {Layer::wsi, "vkCmdPipelineBarrier"},     {Layer::wsi, "vkCmdPipelineBarrier2"},
+    {Layer::texture, "vkCmdPipelineBarrier"}, {Layer::texture, "vkCmdPipelineBarrier2"},
     {Layer::render_area, "vkCmdBindPipeline"}, {Layer::render_area, "vkCmdSetScissor"},
     {Layer::texture, "vkCmdBindPipeline"},     {Layer::texture, "vkCmdBindDescriptorSets"},
     {Layer::texture, "vkCmdPushConstants"},    {Layer::texture, "vkUpdateDescriptorSets"},
@@ -3348,21 +3507,23 @@ PFN_vkVoidFunction raw_physical_proc(VkPhysicalDevice physical, const char* name
   return proc;
 }
 VkDevice command_device(VkCommandBuffer command) {
-  // Every children erase bumps the generation, so a warm entry is never stale.
+  // The device generation covers teardown. A freed buffer, including
+  // implicit retirement with its pool, changes its own bucket as well.
   struct Entry {
     VkCommandBuffer command{};
-    std::uint64_t generation{};
+    std::uint64_t generation{}, epoch{};
     VkDevice device{};
   };
   thread_local std::array<Entry, 8> cache;
   const auto key = reinterpret_cast<std::uintptr_t>(command);
   auto& entry = cache[((key >> 4) ^ (key >> 16)) % cache.size()];
   const auto generation = layer_procedure_generation.load(std::memory_order_acquire);
-  if (entry.command == command && entry.generation == generation) return entry.device;
+  const auto epoch = command_epoch(key).load(std::memory_order_acquire);
+  if (entry.command == command && entry.generation == generation && entry.epoch == epoch) return entry.device;
   std::lock_guard lock(state_lock);
   auto it = children.find(h2g(command));
   if (it == children.end()) throw std::runtime_error("untracked Vulkan command buffer");
-  entry = {command, generation, it->second};
+  entry = {command, generation, epoch, it->second};
   return it->second;
 }
 VkCommandPool command_pool(VkCommandBuffer command) {
@@ -3407,6 +3568,11 @@ PFN_vkGetBufferDeviceAddress texture_buffer_address(VkDevice device) {
   std::lock_guard lock(state_lock);
   auto it = devices.find(device);
   return it == devices.end() ? nullptr : it->second.texture_buffer_address;
+}
+bool texture_groups_32(VkDevice device) {
+  std::lock_guard lock(state_lock);
+  auto it = devices.find(device);
+  return it != devices.end() && it->second.texture_groups_32;
 }
 bool device_null_descriptor(VkDevice device) {
   std::lock_guard lock(state_lock);

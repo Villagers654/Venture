@@ -13,6 +13,7 @@
 #include "core/process_paths.h"
 #include "core/process_runtime.h"
 #include "core/signals.h"
+#include "core/thread_lifetime.h"
 #include "core/thread_runtime.h"
 #include "java/internal.h"
 #include "java/jni32.h"
@@ -25,12 +26,45 @@
 namespace venture::java {
 namespace {
 std::mutex method_mutex;
-// Keep in-flight calls and installed hooks valid if an ID is registered again.
-std::unordered_map<jmethodID, std::shared_ptr<const MethodInfo>> methods;
-std::unordered_set<jmethodID> path_methods;
+// IDs are registered for the process lifetime. unordered_map keeps the
+// address of each record stable across insertions and rehashes. Only the
+// metadata pointer needs the lock. Path and process rules can be learned
+// later, even during a Java call that re-enters guest code.
+struct MethodRecord {
+  std::shared_ptr<const MethodInfo> info;
+  std::atomic<std::uint64_t> revision{0};
+  std::atomic<bool> process_start{false}, path_constructor{false}, path_result{false};
+};
+std::unordered_map<jmethodID, MethodRecord> methods;
 std::unordered_set<jfieldID> path_fields;
-std::unordered_set<jmethodID> path_constructors;
-std::unordered_set<jmethodID> process_starts;
+
+struct CachedMethod {
+  jmethodID id = nullptr;
+  MethodRecord* record = nullptr;
+  std::uint64_t revision = 0;
+  std::shared_ptr<const MethodInfo> info;
+
+  bool matches(jmethodID key) const {
+    return id == key && record && revision == record->revision.load(std::memory_order_acquire);
+  }
+};
+
+CachedMethod& method_slot(jmethodID id) {
+  auto& cache = thread_lifetime::local<std::array<CachedMethod, 32>, struct RecentMethods>();
+  return cache[(reinterpret_cast<std::uintptr_t>(id) >> 3) % cache.size()];
+}
+
+const CachedMethod& lookup_method(jmethodID id) {
+  auto& slot = method_slot(id);
+  if (slot.matches(id)) return slot;
+  std::lock_guard lock(method_mutex);
+  auto found = methods.find(id);
+  if (found == methods.end())
+    throw std::invalid_argument("unknown jmethodID (not obtained through guest JNI)");
+  auto& record = found->second;
+  slot = {id, &record, record.revision.load(std::memory_order_relaxed), record.info};
+  return slot;
+}
 std::mutex utf_mutex;
 std::unordered_map<const char*, jstring> utf_strings;
 GuestAddr env_table = 0, vm_wrapper = 0;
@@ -66,7 +100,7 @@ void result(hle::CallContext& ctx, T v) {
         } else
           owner = static_cast<jclass>(jni32::object(static_cast<std::uint32_t>(ctx.x(1))));
         if (!env->ExceptionCheck())
-          jni32::retain_id_owner(static_cast<std::uint32_t>(bits), std::is_same_v<T, jmethodID>, owner);
+          jni32::retain_id_owner(env, static_cast<std::uint32_t>(bits), std::is_same_v<T, jmethodID>, owner);
         if (reflected && owner) env->DeleteLocalRef(owner);
       }
     }
@@ -96,7 +130,6 @@ void fixed(R(JNICALL* fn)(JNIEnv*, A...), JNIEnv* env, hle::CallContext& ctx) {
 }
 template <class R, class... A>
 void fixed32(R(JNICALL* fn)(JNIEnv*, A...), JNIEnv* env, hle::CallContext& ctx) {
-  if (jni32::special(env, ctx)) return;
   hle::a32::trace_enter(ctx);
   auto cursor = hle::a32::ArgCursor32::after_first_gpr(ctx.cpu());
   std::size_t index = 1;
@@ -106,6 +139,20 @@ void fixed32(R(JNICALL* fn)(JNIEnv*, A...), JNIEnv* env, hle::CallContext& ctx) 
   else
     result(ctx, std::apply([&](A... a) { return fn(env, a...); }, args));
   hle::a32::trace_leave(ctx);
+}
+// Most fixed JNI calls need only the standard A32 argument decoder. Keep
+// frame, reference, buffer and copy handling off those hot paths.
+template <jni32::AdapterSlot S, class Fn>
+void dispatch32(Fn fn, JNIEnv* env, hle::CallContext& ctx) {
+  using enum jni32::AdapterSlot;
+  if constexpr ((S >= PushLocalFrame && S <= DeleteLocalRef) || S == NewLocalRef ||
+                S == GetStringChars || S == ReleaseStringChars ||
+                (S >= GetBooleanArrayElements && S <= ReleaseDoubleArrayElements) ||
+                (S >= GetPrimitiveArrayCritical && S <= DeleteWeakGlobalRef) ||
+                S == NewDirectByteBuffer || S == GetDirectBufferAddress || S == GetObjectRefType)
+    jni32::special(S, env, ctx);
+  else
+    fixed32(fn, env, ctx);
 }
 // Java retains real host File objects for JDK I/O. Native Android engines also
 // parse paths before passing them to libc, so adapt path-valued API results at
@@ -339,7 +386,7 @@ T reference_arg(hle::CallContext& ctx, std::uint64_t value) {
 
 void special_GetStringUTFChars(JNIEnv* env, hle::CallContext& ctx) {
   // A32 guests pass Token32 references and receive low-memory copies (jni32).
-  if (ctx.cpu().isa() == GuestIsa::a32) { fixed32(env->functions->GetStringUTFChars, env, ctx); return; }
+  if (ctx.cpu().isa() == GuestIsa::a32) return jni32::special(jni32::AdapterSlot::GetStringUTFChars, env, ctx);
   auto string = g2h<_jstring>(ctx.x(1));
   if (!string) {
     // ART aborts here ("java_string == null"), so on a Quest the game got a
@@ -374,7 +421,7 @@ void special_GetStringUTFChars(JNIEnv* env, hle::CallContext& ctx) {
   ctx.return_x(h2g(chars));
 }
 void special_ReleaseStringUTFChars(JNIEnv* env, hle::CallContext& ctx) {
-  if (ctx.cpu().isa() == GuestIsa::a32) { fixed32(env->functions->ReleaseStringUTFChars, env, ctx); return; }
+  if (ctx.cpu().isa() == GuestIsa::a32) return jni32::special(jni32::AdapterSlot::ReleaseStringUTFChars, env, ctx);
   // ART android-12.1.0_r1 runtime/jni/jni_internal.cc ignores the jstring
   // argument and deletes the UTF copy. Unity 2020 passes a non-reference
   // argument during filename discovery. Keep a private global only to release
@@ -412,20 +459,25 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
   if constexpr (K == Kind::Nonvirtual) cls = reference_arg<jclass>(ctx, word());
   if constexpr (K == Kind::Static || K == Kind::Constructor) cls = static_cast<jclass>(receiver);
   auto mid = reference_arg<jmethodID>(ctx, word());
-  auto info = method_info(mid);
-  // Own the arguments through the JNI call, including redirects and re-entry.
+  const auto& cached = lookup_method(mid);
+  // A nested guest call can evict the cache slot. Snapshot the stable
+  // record and redirect, pinning the descriptor only if we need to read
+  // parameters. The arguments themselves belong to this call.
+  const auto& record = *cached.record;
+  const auto redirect = cached.info->redirect;
+  const auto count = cached.info->descriptor.parameters.size();
+  auto info = count ? cached.info : nullptr;
   std::array<jvalue, 8> local;
-  const auto count = info->descriptor.parameters.size();
   std::vector<jvalue> overflow(count > local.size() ? count : 0);
   auto args = overflow.empty() ? std::span(local).first(count) : std::span(overflow);
-  if constexpr (A32)
-    read_arguments32(info->descriptor, cursor, form, args);
-  else
-    read_arguments(info->descriptor, cursor, form, args);
+  if (info) {
+    if constexpr (A32)
+      read_arguments32(info->descriptor, cursor, form, args);
+    else
+      read_arguments(info->descriptor, cursor, form, args);
+  }
   if constexpr (K == Kind::Virtual && R == Return::Object) {
-    bool process_start;
-    { std::lock_guard lock(method_mutex); process_start = process_starts.contains(mid); }
-    if (process_start) {
+    if (record.process_start.load(std::memory_order_acquire)) {
       auto commands = find_class(env, "com/venture/runtime/ProcessCommands", current_loader());
       auto start = commands ? env->GetStaticMethodID(commands, "start", "(Ljava/lang/ProcessBuilder;)Ljava/lang/Process;") : nullptr;
       auto process = start ? env->CallStaticObjectMethod(commands, start, receiver) : nullptr;
@@ -434,12 +486,12 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
       return;
     }
   }
-  if (info->redirect == LoadRedirect::Reflection) {
+  if (redirect == LoadRedirect::Reflection) {
     if (args.size() < 2) throw std::out_of_range("missing JNI reflection arguments");
     result(ctx, invoke_reflective(env, receiver, args[0].l, static_cast<jobjectArray>(args[1].l)));
     return;
   }
-  if (info->redirect != LoadRedirect::None) {
+  if (redirect != LoadRedirect::None) {
     if constexpr (K != Kind::Static)
       if (!receiver) {
         throw_java(env, "java/lang/NullPointerException", "Runtime.load receiver");
@@ -457,7 +509,7 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
     if (!chars) return;
     std::string name(chars);
     env->ReleaseStringUTFChars(value, chars);
-    if (info->redirect == LoadRedirect::Library) {
+    if (redirect == LoadRedirect::Library) {
       if (name.empty() || name.find_first_of("/\\") != name.npos) {
         throw_java(env, "java/lang/UnsatisfiedLinkError", "invalid guest library name");
         return;
@@ -473,10 +525,8 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
     return;
   }
   if constexpr (K == Kind::Constructor) {
-    bool path_argument;
-    { std::lock_guard lock(method_mutex); path_argument = path_constructors.contains(mid); }
     jstring mapped = nullptr;
-    if (path_argument && !args.empty() && args[0].l) {
+    if (record.path_constructor.load(std::memory_order_acquire) && !args.empty() && args[0].l) {
       auto string = static_cast<jstring>(args[0].l);
       const auto* utf = env->GetStringUTFChars(string, nullptr);
       if (!utf) return;
@@ -510,9 +560,7 @@ void call(JNIEnv* env, hle::CallContext& ctx, ArgumentForm form) {
     else if constexpr (K == Kind::Nonvirtual) object = env->CallNonvirtualObjectMethodA(receiver, cls, mid, args.data());
     if (!object && !env->ExceptionCheck())
       note_null_result(env, K == Kind::Virtual ? nullptr : cls, receiver, mid, K == Kind::Static);
-    bool is_path;
-    { std::lock_guard lock(method_mutex); is_path = path_methods.contains(mid); }
-    result(ctx, is_path ? guest_path_result(env, object) : object);
+    result(ctx, record.path_result.load(std::memory_order_acquire) ? guest_path_result(env, object) : object);
   }
   CALL_RETURN(Boolean);
   CALL_RETURN(Byte);
@@ -637,10 +685,7 @@ void remember_process_start(JNIEnv* env, jmethodID mid, jclass cls, std::string_
                             std::string_view sig) {
   if (name != "start" || sig != "()Ljava/lang/Process;") return;
   auto type = env->FindClass("java/lang/ProcessBuilder");
-  if (type && env->IsSameObject(cls, type)) {
-    std::lock_guard lock(method_mutex);
-    process_starts.insert(mid);
-  }
+  if (type && env->IsSameObject(cls, type)) lookup_method(mid).record->process_start.store(true, std::memory_order_release);
   if (type) env->DeleteLocalRef(type);
 }
 // Native code may pass an Android path back to JDK file/ZIP constructors and
@@ -652,7 +697,7 @@ void remember_path_constructor(JNIEnv* env, jmethodID mid, jclass cls) {
     const bool matches = type && env->IsAssignableFrom(cls, type);
     if (type) env->DeleteLocalRef(type);
     else env->ExceptionClear();
-    if (matches) { std::lock_guard lock(method_mutex); path_constructors.insert(mid); break; }
+    if (matches) { lookup_method(mid).record->path_constructor.store(true, std::memory_order_release); break; }
   }
 }
 // File and Context getters that return host paths. Their results are mapped
@@ -664,7 +709,7 @@ void remember_path_method(JNIEnv* env, jmethodID mid, jclass cls, std::string_vi
       : (n == "getPackageCodePath" || n == "getPackageResourcePath") ? "android/content/Context" : nullptr;
   if (!owner) return;
   auto type = env->FindClass(owner);
-  if (type && env->IsAssignableFrom(cls, type)) { std::lock_guard lock(method_mutex); path_methods.insert(mid); }
+  if (type && env->IsAssignableFrom(cls, type)) lookup_method(mid).record->path_result.store(true, std::memory_order_release);
   if (type) env->DeleteLocalRef(type);
   else env->ExceptionClear();
 }
@@ -847,7 +892,7 @@ void global_reference(JNIEnv* env, hle::CallContext& ctx) {
     else if constexpr (Slot == 21 || Slot == 22 || Slot == 226 || Slot == 227) \
       guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { global_reference<Slot>(e, c); }); \
     else guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { fixed(e->functions->Name, e, c); }); }, \
-    [](hle::CallContext& c) { guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { fixed32(e->functions->Name, e, c); }); })},
+    [](hle::CallContext& c) { guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { dispatch32<jni32::AdapterSlot::Name>(e->functions->Name, e, c); }); })},
 #define JNI_SPECIAL(Slot, Name) \
   {Slot, #Name, [](hle::CallContext& c) { guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { special_##Name(e, c); }); }},
 #define JNI_CALL(Slot, Name, Mode, Result, Form)                                               \
@@ -866,7 +911,7 @@ static_assert(std::size(entries) == 229);
      if constexpr (Slot == 18)                                          \
        guest_fatal(c);                                                  \
      else                                                               \
-       guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { fixed32(e->functions->Name, e, c); }); \
+       guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { dispatch32<jni32::AdapterSlot::Name>(e->functions->Name, e, c); }); \
    }},
 #define JNI_SPECIAL(Slot, Name) \
   {Slot, #Name, [](hle::CallContext& c) { guard<pending_policy(#Name)>(c, [&](JNIEnv* e) { special_##Name(e, c); }); }},
@@ -947,16 +992,22 @@ std::span<const JniEntry> jni_entries() {
   return process_config().isa() == GuestIsa::a32 ? entries32 : entries;
 }
 void remember_method(jmethodID id, std::string_view signature, bool is_static, LoadRedirect redirect) {
+  auto& slot = method_slot(id);
+  const auto same = [&](const MethodInfo& info) {
+    return info.signature == signature && info.is_static == is_static && info.redirect == redirect;
+  };
+  if (slot.matches(id) && same(*slot.info)) return;
   auto info = std::make_shared<const MethodInfo>(std::string(signature), Descriptor::parse(signature), is_static, redirect);
   std::lock_guard lock(method_mutex);
-  methods.insert_or_assign(id, std::move(info));
+  auto& record = methods[id];
+  if (!record.info || !same(*record.info)) {
+    record.info = std::move(info);
+    record.revision.fetch_add(1, std::memory_order_release);
+  }
+  slot = {id, &record, record.revision.load(std::memory_order_relaxed), record.info};
 }
 std::shared_ptr<const MethodInfo> method_info(jmethodID id) {
-  std::lock_guard lock(method_mutex);
-  auto found = methods.find(id);
-  if (found == methods.end())
-    throw std::invalid_argument("unknown jmethodID (not obtained through guest JNI)");
-  return found->second;
+  return lookup_method(id).info;
 }
 GuestAddr guest_env(GuestThread& thread) {
   if (&thread != GuestThread::current())

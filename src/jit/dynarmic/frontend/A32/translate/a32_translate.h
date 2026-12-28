@@ -7,6 +7,8 @@
  */
 #pragma once
 
+#include <array>
+
 #include "common/common_types.h"
 
 #include "dynarmic/interface/A32/arch_version.h"
@@ -20,6 +22,22 @@ namespace Dynarmic::A32 {
 class LocationDescriptor;
 struct TranslateCallbacks;
 
+// A translation may fold one terminal call. Invalidate the caller when
+// any byte of the callee changes, including its return instruction.
+struct InlineCall {
+    // A bounded hint, never a code cache. Avoid duplicating a common
+    // callee at many sites. A collision only changes the folding choice.
+    struct Site {
+        u32 target = 0;
+        u32 caller = 0;
+    };
+    using History = std::array<Site, 256>;
+    TranslateCallbacks* callbacks;
+    History& history;
+    u32 address = 0;
+    u32 length = 0;
+};
+
 struct TranslationOptions {
     ArchVersion arch_version;
 
@@ -32,6 +50,10 @@ struct TranslationOptions {
     /// If this is false, we treat the instruction as a NOP.
     /// If this is true, we emit an ExceptionRaised instruction.
     bool hook_hint_instructions = true;
+
+    /// Retain the original block boundaries when tracking instruction ticks.
+    bool enable_cycle_counting = true;
+    InlineCall* inline_call = nullptr;
 };
 
 /**

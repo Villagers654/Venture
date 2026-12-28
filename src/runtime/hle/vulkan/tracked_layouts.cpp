@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "command_pool_reset.h"
 #include "internal.h"
 
 namespace venture::vulkan {
@@ -152,9 +153,13 @@ void note_executed_layouts(VkCommandBuffer primary, std::uint32_t count, const V
   }
 }
 void forget_command_layouts(VkCommandBuffer command) {
+  forget_command_layouts({&command, 1});
+}
+void forget_command_layouts(std::span<const VkCommandBuffer> commands) {
   if (!tracked_count.load(std::memory_order_acquire)) return;
   std::lock_guard lock(mutex);
-  notes.erase(command);
+  if (notes.empty()) return;
+  for (auto command : commands) notes.erase(command);
 }
 void submitted_layouts(std::uint32_t count, const VkSubmitInfo* submits) {
   if (!tracked_count.load(std::memory_order_acquire) || !submits) return;

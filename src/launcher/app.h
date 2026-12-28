@@ -5,6 +5,7 @@
 #include "launcher/core.h"
 #include "launcher/drives.h"
 #include "launcher/updater.h"
+#include "launcher/shortcut_update.h"
 #include "launcher/ui/chrome.h"
 #include <imgui.h>
 #include <atomic>
@@ -43,6 +44,7 @@ public:
   explicit App(Options options);
   ~App() override;
   int run();
+  update::Restart restart_after_update;
 
 private:
   void wake() override;
@@ -75,9 +77,10 @@ private:
   int version_choice_ = 0;
   bool import_steam_ = true, import_remember_ = false;
   std::string direct_app_;
+  ShortcutUpdate shortcut_update_;
   bool direct_started_ = false;
   std::string backdrop_; // game whose ambient art tints the game page
-  std::string search_, settings_games_, settings_adb_;
+  std::string search_, settings_games_, settings_cache_, settings_adb_;
   // Settings > Runtime color key: the hex field's text, and Custom chosen
   // although the color matches a preset.
   std::string settings_key_hex_;
@@ -311,7 +314,7 @@ private:
   std::string save_import_target_;
   std::string share_target_;
   void draw_share_folder();
-  enum class LocationUse { saves, share, games, adb, mods };
+  enum class LocationUse { saves, share, games, cache, adb, mods };
   struct LocationPick {
     std::string id;
     fs::path path;
@@ -319,6 +322,7 @@ private:
   };
   std::vector<LocationPick> location_picks_;
   void choose_location(const std::string &app_id, LocationUse use, const std::string &initial = {});
+  void set_cache_location(const fs::path &path);
   void set_mod_location(const std::string &app_id, const fs::path &path);
   // Mods: a dropped file goes to its game's mods (add_mod_file), else to the
   // import page; "Add mods" on a game's Mods tab picks files for that game.

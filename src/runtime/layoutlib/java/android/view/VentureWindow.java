@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.os.SystemClock;
 import com.venture.runtime.SystemKeyboard;
+import com.venture.runtime.layoutlib.HostContext;
 import com.venture.runtime.layoutlib.Panel;
 import com.venture.runtime.layoutlib.PanelHost;
 import java.nio.ByteBuffer;
@@ -153,6 +154,9 @@ public final class VentureWindow extends ViewRootImpl {
   private static android.app.Activity activityOf(Context context) {
     for (int depth = 0; context != null && depth < 32; ++depth) {
       if (context instanceof android.app.Activity activity) return activity;
+      // WindowManagerImpl keeps the component's base context.
+      if (context instanceof HostContext base)
+        return base.outerContext() instanceof android.app.Activity activity ? activity : null;
       if (!(context instanceof android.content.ContextWrapper wrapper)) return null;
       context = wrapper.getBaseContext();
     }

@@ -4,6 +4,7 @@ import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 
 // AOSP ColorDrawable: the base color, modulated by the drawable alpha, fills the bounds.
 public class ColorDrawable extends Drawable {
@@ -37,24 +38,42 @@ public class ColorDrawable extends Drawable {
     }
   }
   public void setColorFilter(ColorFilter filter) {
-    colorFilter = filter;
+    if (colorFilter != filter) {
+      colorFilter = filter;
+      invalidateSelf();
+    }
   }
   public ColorFilter getColorFilter() {
     return colorFilter;
   }
   public int getOpacity() {
-    if (colorFilter != null) return PixelFormat.TRANSLUCENT;
+    if (colorFilter != null || tintFilter() != null) return PixelFormat.TRANSLUCENT;
     return switch (useColor >>> 24) {
       case 255 -> PixelFormat.OPAQUE;
       case 0 -> PixelFormat.TRANSPARENT;
       default -> PixelFormat.TRANSLUCENT;
     };
   }
-  public void draw(Canvas canvas) {
-    if ((useColor >>> 24) != 0 || colorFilter != null) {
+  @Override
+  public void getOutline(android.graphics.Outline outline) {
+    outline.setRect(getBounds());
+    outline.setAlpha(getAlpha() / 255f);
+  }
+  @Override public ConstantState getConstantState() {
+    int base = baseColor, current = useColor;
+    return snapshot(() -> {
+      ColorDrawable d = new ColorDrawable(base);
+      d.useColor = current;
+      return d;
+    });
+  }
+  public void draw(Canvas canvas) { drawColor(canvas, getBounds()); }
+  final void drawColor(Canvas canvas, Rect area) {
+    ColorFilter filter = colorFilter != null ? colorFilter : tintFilter();
+    if ((useColor >>> 24) != 0 || filter != null) {
       paint.setColor(useColor);
-      paint.setColorFilter(colorFilter);
-      canvas.drawRect(getBounds(), paint);
+      paint.setColorFilter(filter);
+      canvas.drawRect(area, paint);
     }
   }
 }

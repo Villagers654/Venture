@@ -1,5 +1,6 @@
 #include "common/library/library.h"
 #include "common/environment.h"
+#include "common/game_cache.h"
 #include "common/injected_modules.h"
 #include "common/log.h"
 #include "common/saves_migration.h"
@@ -267,7 +268,7 @@ std::vector<meta::Game> load(const fs::path &file) {
     g.recent = number(r, "recent");
     g.trial_seconds = std::uint32_t(std::min<std::uint64_t>(number(r, "trialSeconds"), UINT32_MAX));
     g.trial_expires = number(r, "trialExpires");
-    // Artwork itself lives in cache/art/<id>.image. Never persist expiring
+    // Artwork itself lives in the game's or catalog's cache. Never persist expiring
     // signed URLs.
     games.push_back(std::move(g));
   }
@@ -327,17 +328,7 @@ void uninstall(const fs::path &library, const Install &install) {
   for (const auto &entry : fs::directory_iterator(target))
     if (entry.path().filename() != "plan.json") remove_tree(root, entry.path());
   remove_tree(root, target);
-  // The runtime's extracted libraries and converted Java for this version.
-  // Saves (the account data) stay.
-  const auto cache = paths::data_dir() / "cache";
-  const auto version = cache / paths::from_utf8(install.plan.package) / paths::from_utf8(install.plan.folder());
-  if (std::error_code ec; paths::safe_name(install.plan.package) && paths::safe_name(install.plan.folder()) &&
-      fs::is_directory(version, ec))
-    try {
-      remove_tree(cache, version);
-    } catch (const std::exception &error) {
-      log::warn("library", "Could not remove the cache of {}: {}", install.plan.package, error.what());
-    }
+  game_cache::uninstall(paths::data_dir(), install.plan.package, install.plan.folder());
 }
 namespace {
 std::vector<Install> own_versions(const std::vector<Install> &installs, std::string_view id) {
@@ -940,6 +931,7 @@ Settings Settings::load(const fs::path &data) {
   auto games = paths::from_utf8(str(j, "gamesDirectory"));
   if (games.is_absolute())
     s.games = games.lexically_normal();
+  s.cache = game_cache::location(j);
   if (auto adb = paths::from_utf8(str(j, "adbExecutable")); adb.is_absolute())
     s.adb = adb.lexically_normal();
   s.log_level = int(std::min<uint64_t>(4, number(j, "logLevel")));
@@ -997,6 +989,7 @@ Settings Settings::load(const fs::path &data) {
     s.key_color = color.starts_with('#') ? color.substr(1) : color;
   s.console = field(j, "launchWithConsole") == true;
   s.check_updates = field(j, "checkForUpdates") != false;
+  s.shortcut_updates = field(j, "shortcutUpdates") != false;
   s.dismissed_update = str(j, "dismissedUpdate");
   s.experimental_updates = str(j, "updateChannel") == "experimental";
   if (auto version = str(j, "lastRunVersion"); version.size() <= 64) s.last_run_version = version;
@@ -1069,6 +1062,7 @@ void Settings::save(const fs::path &data) const {
          {"passthroughKeyColor", key_color},
          {"launchWithConsole", console},
          {"checkForUpdates", check_updates},
+         {"shortcutUpdates", shortcut_updates},
          {"dismissedUpdate", dismissed_update},
          {"updateChannel", experimental_updates ? "experimental" : "stable"},
          {"lastRunVersion", last_run_version},
@@ -1126,6 +1120,11 @@ void Settings::save(const fs::path &data) const {
     if (!adb.is_absolute())
       throw std::runtime_error("Use an absolute path for adb.");
     j["adbExecutable"] = paths::utf8(adb);
+  }
+  if (!cache.empty()) {
+    if (!cache.is_absolute())
+      throw std::runtime_error("Use an absolute path for the game cache folder.");
+    j["cacheDirectory"] = paths::utf8(cache.lexically_normal());
   }
   paths::atomic_write(data / "settings.json", j.dump(2));
 }

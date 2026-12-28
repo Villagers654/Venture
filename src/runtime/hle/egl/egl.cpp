@@ -71,17 +71,19 @@ template <class R, class... A, R (*F)(A...)> struct Entry<F> {
     return F(args...);
   }
 };
-template <class T, class... A>
-auto host(const char* name, A... args) {
-  auto fn = angle_function<T>(name);
+// ANGLE keeps its modules loaded for the life of the process. Resolve
+// each named entry once, including the error query following every call.
+template <class T, detail::AngleName Name, class... A>
+auto host(A... args) {
+  auto fn = angle_function<T, Name>();
   using R = decltype(fn(args...));
   if (!fn) {
-    fail(EGL_BAD_ACCESS, name);
+    fail(EGL_BAD_ACCESS, Name.text);
     return R{};
   }
   auto result = fn(args...);
-  auto error = angle_function<PFNEGLGETERRORPROC>("eglGetError")();
-  if (error != EGL_SUCCESS) fail(error, name);
+  auto error = angle_function<PFNEGLGETERRORPROC, "eglGetError">()();
+  if (error != EGL_SUCCESS) fail(error, Name.text);
   return result;
 }
 bool valid_display(EGLDisplay d, bool require_init = true) {
@@ -201,7 +203,7 @@ std::vector<EGLint> narrow_attributes(const std::int64_t* input, bool& ok) {
 }
 void build_extensions(EGLDisplay d) {
   const char* raw =
-      host<PFNEGLQUERYSTRINGPROC>("eglQueryString", d, EGL_EXTENSIONS);
+      host<PFNEGLQUERYSTRINGPROC, "eglQueryString">(d, EGL_EXTENSIONS);
   extension_string.clear();
   constexpr const char* allowed[] = {"EGL_KHR_create_context",
                                      "EGL_KHR_surfaceless_context",
@@ -239,11 +241,10 @@ EGLBoolean guest_eglInitialize(EGLDisplay d, EGLint* major, EGLint* minor) {
   if (!valid_display(d, false)) return EGL_FALSE;
   if (!initialized) {
     EGLint count{};
-    if (!host<PFNEGLGETCONFIGSPROC>("eglGetConfigs", d, nullptr, 0, &count))
+    if (!host<PFNEGLGETCONFIGSPROC, "eglGetConfigs">(d, nullptr, 0, &count))
       return EGL_FALSE;
     std::vector<EGLConfig> all(static_cast<std::size_t>(count));
-    if (!host<PFNEGLGETCONFIGSPROC>("eglGetConfigs", d, all.data(), count,
-                                    &count))
+    if (!host<PFNEGLGETCONFIGSPROC, "eglGetConfigs">(d, all.data(), count, &count))
       return EGL_FALSE;
     configs.insert(all.begin(), all.begin() + count);
     build_extensions(d);
@@ -271,15 +272,15 @@ EGLBoolean guest_eglTerminate(EGLDisplay d) {
   // The backing display/device is process-owned and shared with XR. Destroy
   // guest resources individually; ANGLE supplies deferred current destruction.
   for (auto c : contexts) {
-    host<PFNEGLDESTROYCONTEXTPROC>("eglDestroyContext", d, c);
+    host<PFNEGLDESTROYCONTEXTPROC, "eglDestroyContext">(d, c);
     gles_context_destroyed(c);
   }
   for (const auto& [s, state] : surfaces)
-    host<PFNEGLDESTROYSURFACEPROC>("eglDestroySurface", d, s);
+    host<PFNEGLDESTROYSURFACEPROC, "eglDestroySurface">(d, s);
   for (auto s : syncs)
-    host<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR", d, s);
+    host<PFNEGLDESTROYSYNCKHRPROC, "eglDestroySyncKHR">(d, s);
   for (auto i : images)
-    host<PFNEGLDESTROYIMAGEKHRPROC>("eglDestroyImageKHR", d, i);
+    host<PFNEGLDESTROYIMAGEKHRPROC, "eglDestroyImageKHR">(d, i);
   contexts.clear();
   no_error_contexts.clear();
   surfaces.clear();
@@ -297,21 +298,20 @@ EGLBoolean guest_eglChooseConfig(EGLDisplay d, const EGLint* a,
   if (!valid_display(d)) return EGL_FALSE;
   std::vector<EGLint> translated;
   if (!attributes(a, translated, true)) return EGL_FALSE;
-  return host<PFNEGLCHOOSECONFIGPROC>("eglChooseConfig", d, translated.data(),
-                                      output, capacity, count);
+  return host<PFNEGLCHOOSECONFIGPROC, "eglChooseConfig">(d, translated.data(), output, capacity, count);
 }
 EGLBoolean guest_eglGetConfigs(EGLDisplay d, EGLConfig* out, EGLint capacity,
                                EGLint* count) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d)) return EGL_FALSE;
-  return host<PFNEGLGETCONFIGSPROC>("eglGetConfigs", d, out, capacity, count);
+  return host<PFNEGLGETCONFIGSPROC, "eglGetConfigs">(d, out, capacity, count);
 }
 EGLBoolean guest_eglGetConfigAttrib(EGLDisplay d, EGLConfig c, EGLint attr,
                                     EGLint* value) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_config(c)) return EGL_FALSE;
   auto ok =
-      host<PFNEGLGETCONFIGATTRIBPROC>("eglGetConfigAttrib", d, c, attr, value);
+      host<PFNEGLGETCONFIGATTRIBPROC, "eglGetConfigAttrib">(d, c, attr, value);
   if (ok && attr == EGL_SURFACE_TYPE && (*value & EGL_PBUFFER_BIT))
     *value |= EGL_WINDOW_BIT;
   return ok;
@@ -331,8 +331,7 @@ EGLContext guest_eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext share,
     fail(EGL_BAD_MATCH, "eglCreateContext no-error");
     return EGL_NO_CONTEXT;
   }
-  auto result = host<PFNEGLCREATECONTEXTPROC>("eglCreateContext", d, c, share,
-                                              translated.data());
+  auto result = host<PFNEGLCREATECONTEXTPROC, "eglCreateContext">(d, c, share, translated.data());
   if (result) {
     contexts.insert(result);
     if (request.no_error) no_error_contexts.insert(result);
@@ -346,9 +345,9 @@ EGLContext guest_eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext share,
       requested += std::format("{}{:#x}={:#x}", requested.empty() ? "" : " ", p[0], p[1]);
     const EGLint error = last_error;
     EGLint renderable = 0, config_id = 0;
-    host<PFNEGLGETCONFIGATTRIBPROC>("eglGetConfigAttrib", d, c, EGL_RENDERABLE_TYPE, &renderable);
-    host<PFNEGLGETCONFIGATTRIBPROC>("eglGetConfigAttrib", d, c, EGL_CONFIG_ID, &config_id);
-    const EGLenum api = host<PFNEGLQUERYAPIPROC>("eglQueryAPI");
+    host<PFNEGLGETCONFIGATTRIBPROC, "eglGetConfigAttrib">(d, c, EGL_RENDERABLE_TYPE, &renderable);
+    host<PFNEGLGETCONFIGATTRIBPROC, "eglGetConfigAttrib">(d, c, EGL_CONFIG_ID, &config_id);
+    const EGLenum api = host<PFNEGLQUERYAPIPROC, "eglQueryAPI">();
     last_error = error;  // the guest's eglGetError still reports the failure
     log::warn("egl", "eglCreateContext failed: error {:#x}; attributes [{}]; config {} renderable {:#x}; API {:#x}",
               error, requested, config_id, renderable, api);
@@ -358,7 +357,7 @@ EGLContext guest_eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext share,
 EGLBoolean guest_eglDestroyContext(EGLDisplay d, EGLContext c) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_context(c)) return EGL_FALSE;
-  auto ok = host<PFNEGLDESTROYCONTEXTPROC>("eglDestroyContext", d, c);
+  auto ok = host<PFNEGLDESTROYCONTEXTPROC, "eglDestroyContext">(d, c);
   if (ok) {
     contexts.erase(c);
     no_error_contexts.erase(c);
@@ -372,7 +371,7 @@ EGLSurface guest_eglCreatePbufferSurface(EGLDisplay d, EGLConfig c,
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_config(c)) return EGL_NO_SURFACE;
   auto result =
-      host<PFNEGLCREATEPBUFFERSURFACEPROC>("eglCreatePbufferSurface", d, c, a);
+      host<PFNEGLCREATEPBUFFERSURFACEPROC, "eglCreatePbufferSurface">(d, c, a);
   if (result) surfaces.emplace(result, std::make_shared<Surface>());
   return result;
 }
@@ -425,8 +424,7 @@ EGLSurface guest_eglCreateWindowSurface(EGLDisplay d, EGLConfig c,
   }
   translated.insert(translated.end(),
                     {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE});
-  auto s = host<PFNEGLCREATEPBUFFERSURFACEPROC>("eglCreatePbufferSurface", d, c,
-                                                translated.data());
+  auto s = host<PFNEGLCREATEPBUFFERSURFACEPROC, "eglCreatePbufferSurface">(d, c, translated.data());
   if (s) {
     auto state = std::make_shared<Surface>();
     android::acquire(native);
@@ -439,7 +437,7 @@ EGLSurface guest_eglCreateWindowSurface(EGLDisplay d, EGLConfig c,
 EGLBoolean guest_eglDestroySurface(EGLDisplay d, EGLSurface s) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_surface(s)) return EGL_FALSE;
-  auto ok = host<PFNEGLDESTROYSURFACEPROC>("eglDestroySurface", d, s);
+  auto ok = host<PFNEGLDESTROYSURFACEPROC, "eglDestroySurface">(d, s);
   if (ok) {
     surfaces.erase(s);
     if (process_config().isa() == GuestIsa::a32) a32::retire(a32::Handle::surface, s);
@@ -452,7 +450,7 @@ EGLBoolean guest_eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read,
   if (!valid_display(d) || (c && !valid_context(c)) ||
       (draw && !valid_surface(draw)) || (read && !valid_surface(read)))
     return EGL_FALSE;
-  auto ok = host<PFNEGLMAKECURRENTPROC>("eglMakeCurrent", d, draw, read, c);
+  auto ok = host<PFNEGLMAKECURRENTPROC, "eglMakeCurrent">(d, draw, read, c);
   if (ok) {
     current_draw() = draw ? surfaces.at(draw) : nullptr;
     current_read() = read ? surfaces.at(read) : nullptr;
@@ -461,13 +459,13 @@ EGLBoolean guest_eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read,
   return ok;
 }
 EGLContext guest_eglGetCurrentContext() {
-  return host<PFNEGLGETCURRENTCONTEXTPROC>("eglGetCurrentContext");
+  return host<PFNEGLGETCURRENTCONTEXTPROC, "eglGetCurrentContext">();
 }
 EGLDisplay guest_eglGetCurrentDisplay() {
-  return host<PFNEGLGETCURRENTDISPLAYPROC>("eglGetCurrentDisplay");
+  return host<PFNEGLGETCURRENTDISPLAYPROC, "eglGetCurrentDisplay">();
 }
 EGLSurface guest_eglGetCurrentSurface(EGLint which) {
-  return host<PFNEGLGETCURRENTSURFACEPROC>("eglGetCurrentSurface", which);
+  return host<PFNEGLGETCURRENTSURFACEPROC, "eglGetCurrentSurface">(which);
 }
 EGLBoolean guest_eglPresentationTimeANDROID(EGLDisplay d, EGLSurface s, EGLnsecsANDROID time) {
   std::lock_guard lock(state_lock);
@@ -491,17 +489,17 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
     auto read = guest_eglGetCurrentSurface(EGL_READ);
     if (!context || draw != s) { fail(EGL_BAD_ACCESS, "Surface producer context"); return EGL_FALSE; }
     EGLint width{}, height{}, version{};
-    host<PFNEGLQUERYSURFACEPROC>("eglQuerySurface", d, s, EGL_WIDTH, &width);
-    host<PFNEGLQUERYSURFACEPROC>("eglQuerySurface", d, s, EGL_HEIGHT, &height);
-    host<PFNEGLQUERYCONTEXTPROC>("eglQueryContext", d, context, EGL_CONTEXT_CLIENT_VERSION, &version);
+    host<PFNEGLQUERYSURFACEPROC, "eglQuerySurface">(d, s, EGL_WIDTH, &width);
+    host<PFNEGLQUERYSURFACEPROC, "eglQuerySurface">(d, s, EGL_HEIGHT, &height);
+    host<PFNEGLQUERYCONTEXTPROC, "eglQueryContext">(d, context, EGL_CONTEXT_CLIENT_VERSION, &version);
     if (width <= 0 || height <= 0 || std::uint64_t(width) * height > INT32_MAX / 4) {
       fail(EGL_BAD_ALLOC, "Surface producer dimensions"); return EGL_FALSE;
     }
     const auto start = av::enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (read != s && !host<PFNEGLMAKECURRENTPROC>("eglMakeCurrent", d, s, s, context)) return EGL_FALSE;
-    auto get = angle_function<PFNGLGETINTEGERVPROC>("glGetIntegerv");
-    auto bind = angle_function<PFNGLBINDFRAMEBUFFERPROC>("glBindFramebuffer");
-    auto pixel_store = angle_function<PFNGLPIXELSTOREIPROC>("glPixelStorei");
+    if (read != s && !host<PFNEGLMAKECURRENTPROC, "eglMakeCurrent">(d, s, s, context)) return EGL_FALSE;
+    auto get = angle_function<PFNGLGETINTEGERVPROC, "glGetIntegerv">();
+    auto bind = angle_function<PFNGLBINDFRAMEBUFFERPROC, "glBindFramebuffer">();
+    auto pixel_store = angle_function<PFNGLPIXELSTOREIPROC, "glPixelStorei">();
     preserve_gl_errors();
     GLint framebuffer{}, alignment{}, pbo{}, row_length{}, skip_rows{}, skip_pixels{}, default_read_buffer{};
     GLenum target = version >= 3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
@@ -509,7 +507,7 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
     bind(target, 0);
     if (version >= 3) {
       get(GL_READ_BUFFER, &default_read_buffer);
-      angle_function<PFNGLREADBUFFERPROC>("glReadBuffer")(GL_BACK);
+      angle_function<PFNGLREADBUFFERPROC, "glReadBuffer">()(GL_BACK);
     }
     std::shared_ptr<const SharedImage> image;
     std::vector<std::uint8_t> rgba;
@@ -519,7 +517,7 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
           android::window_consumer_extent(window) == std::pair{width, height}) {
         image = share_framebuffer(surface->framebuffer_pool, width, height);
         // Errors from a rejected internal import are not guest GL errors.
-        for (int i = 0; i < 8 && angle_function<PFNGLGETERRORPROC>("glGetError")() != GL_NO_ERROR; ++i) {}
+        for (int i = 0; i < 8 && angle_function<PFNGLGETERRORPROC, "glGetError">()() != GL_NO_ERROR; ++i) {}
       }
       if (!image) {
         rgba.resize(std::size_t(width) * height * 4);
@@ -527,24 +525,24 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
         if (version >= 3) {
           get(GL_PIXEL_PACK_BUFFER_BINDING, &pbo);
           get(GL_PACK_ROW_LENGTH, &row_length); get(GL_PACK_SKIP_ROWS, &skip_rows); get(GL_PACK_SKIP_PIXELS, &skip_pixels);
-          angle_function<PFNGLBINDBUFFERPROC>("glBindBuffer")(GL_PIXEL_PACK_BUFFER, 0);
+          angle_function<PFNGLBINDBUFFERPROC, "glBindBuffer">()(GL_PIXEL_PACK_BUFFER, 0);
           pixel_store(GL_PACK_ROW_LENGTH, 0); pixel_store(GL_PACK_SKIP_ROWS, 0); pixel_store(GL_PACK_SKIP_PIXELS, 0);
         }
         pixel_store(GL_PACK_ALIGNMENT, 1);
-        angle_function<PFNGLREADPIXELSPROC>("glReadPixels")(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-        error = angle_function<PFNGLGETERRORPROC>("glGetError")();
+        angle_function<PFNGLREADPIXELSPROC, "glReadPixels">()(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        error = angle_function<PFNGLGETERRORPROC, "glGetError">()();
         pixel_store(GL_PACK_ALIGNMENT, alignment);
         if (version >= 3) {
-          angle_function<PFNGLBINDBUFFERPROC>("glBindBuffer")(GL_PIXEL_PACK_BUFFER, pbo);
+          angle_function<PFNGLBINDBUFFERPROC, "glBindBuffer">()(GL_PIXEL_PACK_BUFFER, pbo);
           pixel_store(GL_PACK_ROW_LENGTH, row_length); pixel_store(GL_PACK_SKIP_ROWS, skip_rows); pixel_store(GL_PACK_SKIP_PIXELS, skip_pixels);
         }
       }
     } catch (const std::bad_alloc&) {
       error = GL_OUT_OF_MEMORY;
     }
-    if (version >= 3) angle_function<PFNGLREADBUFFERPROC>("glReadBuffer")(default_read_buffer);
+    if (version >= 3) angle_function<PFNGLREADBUFFERPROC, "glReadBuffer">()(default_read_buffer);
     bind(target, framebuffer);
-    if (read != s && !host<PFNEGLMAKECURRENTPROC>("eglMakeCurrent", d, draw, read, context)) return EGL_FALSE;
+    if (read != s && !host<PFNEGLMAKECURRENTPROC, "eglMakeCurrent">(d, draw, read, context)) return EGL_FALSE;
     // The XR Surface compositor samples GL rows bottom first and performs
     // its own flip. Pass ownership of those rows directly. ImageReader and
     // SurfaceTexture expect top-down Android buffers.
@@ -566,7 +564,7 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
                                              width, height, shared, elapsed.count()));
     }
   }
-  auto ok = host<PFNEGLSWAPBUFFERSPROC>("eglSwapBuffers", d, s);
+  auto ok = host<PFNEGLSWAPBUFFERSPROC, "eglSwapBuffers">(d, s);
   if (ok) {
     surface->timestamp_ns = std::numeric_limits<std::int64_t>::min();
     ++frames;
@@ -576,7 +574,7 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
 EGLBoolean guest_eglSwapInterval(EGLDisplay d, EGLint interval) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d)) return EGL_FALSE;
-  return host<PFNEGLSWAPINTERVALPROC>("eglSwapInterval", d, interval);
+  return host<PFNEGLSWAPINTERVALPROC, "eglSwapInterval">(d, interval);
 }
 EGLBoolean guest_eglQuerySurface(EGLDisplay d, EGLSurface s, EGLint attr,
                                  EGLint* value) {
@@ -587,7 +585,7 @@ EGLBoolean guest_eglQuerySurface(EGLDisplay d, EGLSurface s, EGLint attr,
     *value = surface->render_buffer;
     return EGL_TRUE;
   }
-  return host<PFNEGLQUERYSURFACEPROC>("eglQuerySurface", d, s, attr, value);
+  return host<PFNEGLQUERYSURFACEPROC, "eglQuerySurface">(d, s, attr, value);
 }
 EGLBoolean guest_eglQueryContext(EGLDisplay d, EGLContext c, EGLint attr,
                                  EGLint* value) {
@@ -597,7 +595,7 @@ EGLBoolean guest_eglQueryContext(EGLDisplay d, EGLContext c, EGLint attr,
     *value = EGL_CONTEXT_PRIORITY_MEDIUM_IMG;
     return EGL_TRUE;
   }
-  return host<PFNEGLQUERYCONTEXTPROC>("eglQueryContext", d, c, attr, value);
+  return host<PFNEGLQUERYCONTEXTPROC, "eglQueryContext">(d, c, attr, value);
 }
 const char* guest_eglQueryString(EGLDisplay d, EGLint name) {
   std::lock_guard lock(state_lock);
@@ -605,7 +603,7 @@ const char* guest_eglQueryString(EGLDisplay d, EGLint name) {
   if (!valid_display(d)) return nullptr;
   if (name == EGL_EXTENSIONS) return extension_string.c_str();
   if (name == EGL_VERSION) return "1.5 Venture (ANGLE Vulkan)";
-  return host<PFNEGLQUERYSTRINGPROC>("eglQueryString", d, name);
+  return host<PFNEGLQUERYSTRINGPROC, "eglQueryString">(d, name);
 }
 const char* query_string32(EGLDisplay d, EGLint name) {
   auto* text = guest_eglQueryString(d, name);
@@ -619,11 +617,11 @@ EGLBoolean guest_eglBindAPI(EGLenum api) {
     fail(EGL_BAD_PARAMETER, "eglBindAPI");
     return EGL_FALSE;
   }
-  return host<PFNEGLBINDAPIPROC>("eglBindAPI", api);
+  return host<PFNEGLBINDAPIPROC, "eglBindAPI">(api);
 }
-EGLenum guest_eglQueryAPI() { return host<PFNEGLQUERYAPIPROC>("eglQueryAPI"); }
+EGLenum guest_eglQueryAPI() { return host<PFNEGLQUERYAPIPROC, "eglQueryAPI">(); }
 EGLBoolean guest_eglReleaseThread() {
-  auto ok = host<PFNEGLRELEASETHREADPROC>("eglReleaseThread");
+  auto ok = host<PFNEGLRELEASETHREADPROC, "eglReleaseThread">();
   if (ok) {
     current_draw().reset();
     current_read().reset();
@@ -632,27 +630,27 @@ EGLBoolean guest_eglReleaseThread() {
   return ok;
 }
 EGLBoolean guest_eglWaitClient() {
-  return host<PFNEGLWAITCLIENTPROC>("eglWaitClient");
+  return host<PFNEGLWAITCLIENTPROC, "eglWaitClient">();
 }
-EGLBoolean guest_eglWaitGL() { return host<PFNEGLWAITGLPROC>("eglWaitGL"); }
+EGLBoolean guest_eglWaitGL() { return host<PFNEGLWAITGLPROC, "eglWaitGL">(); }
 EGLBoolean guest_eglWaitNative(EGLint engine) {
-  return host<PFNEGLWAITNATIVEPROC>("eglWaitNative", engine);
+  return host<PFNEGLWAITNATIVEPROC, "eglWaitNative">(engine);
 }
 EGLBoolean guest_eglSurfaceAttrib(EGLDisplay d, EGLSurface s, EGLint attr,
                                   EGLint value) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_surface(s)) return EGL_FALSE;
-  return host<PFNEGLSURFACEATTRIBPROC>("eglSurfaceAttrib", d, s, attr, value);
+  return host<PFNEGLSURFACEATTRIBPROC, "eglSurfaceAttrib">(d, s, attr, value);
 }
 EGLBoolean guest_eglBindTexImage(EGLDisplay d, EGLSurface s, EGLint buffer) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_surface(s)) return EGL_FALSE;
-  return host<PFNEGLBINDTEXIMAGEPROC>("eglBindTexImage", d, s, buffer);
+  return host<PFNEGLBINDTEXIMAGEPROC, "eglBindTexImage">(d, s, buffer);
 }
 EGLBoolean guest_eglReleaseTexImage(EGLDisplay d, EGLSurface s, EGLint buffer) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_surface(s)) return EGL_FALSE;
-  return host<PFNEGLRELEASETEXIMAGEPROC>("eglReleaseTexImage", d, s, buffer);
+  return host<PFNEGLRELEASETEXIMAGEPROC, "eglReleaseTexImage">(d, s, buffer);
 }
 EGLSyncKHR guest_eglCreateSyncKHR(EGLDisplay d, EGLenum type, const EGLint* a) {
   std::lock_guard lock(state_lock);
@@ -661,14 +659,14 @@ EGLSyncKHR guest_eglCreateSyncKHR(EGLDisplay d, EGLenum type, const EGLint* a) {
     fail(EGL_BAD_ATTRIBUTE, "eglCreateSyncKHR type");
     return EGL_NO_SYNC_KHR;
   }
-  auto result = host<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR", d, type, a);
+  auto result = host<PFNEGLCREATESYNCKHRPROC, "eglCreateSyncKHR">(d, type, a);
   if (result) syncs.insert(result);
   return result;
 }
 EGLBoolean guest_eglDestroySyncKHR(EGLDisplay d, EGLSyncKHR s) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_sync(s)) return EGL_FALSE;
-  auto ok = host<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR", d, s);
+  auto ok = host<PFNEGLDESTROYSYNCKHRPROC, "eglDestroySyncKHR">(d, s);
   if (ok) {
     syncs.erase(s);
     if (process_config().isa() == GuestIsa::a32) a32::retire(a32::Handle::egl_sync, s);
@@ -685,9 +683,8 @@ EGLint guest_eglClientWaitSyncKHR(EGLDisplay d, EGLSyncKHR s, EGLint flags,
   const auto start = std::chrono::steady_clock::now();
   auto remaining = timeout;
   for (;;) {
-    auto result = host<PFNEGLCLIENTWAITSYNCKHRPROC>(
-        "eglClientWaitSyncKHR", d, s, flags,
-        std::min<EGLTimeKHR>(remaining, 1000000));
+    auto result = host<PFNEGLCLIENTWAITSYNCKHRPROC, "eglClientWaitSyncKHR">(
+        d, s, flags, std::min<EGLTimeKHR>(remaining, 1000000));
     if (result != EGL_TIMEOUT_EXPIRED_KHR || remaining == 0) return result;
     flags = 0;
     if (auto* thread = GuestThread::current())
@@ -706,13 +703,12 @@ EGLBoolean guest_eglGetSyncAttribKHR(EGLDisplay d, EGLSyncKHR s, EGLint attr,
                                      EGLint* value) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_sync(s)) return EGL_FALSE;
-  return host<PFNEGLGETSYNCATTRIBKHRPROC>("eglGetSyncAttribKHR", d, s, attr,
-                                          value);
+  return host<PFNEGLGETSYNCATTRIBKHRPROC, "eglGetSyncAttribKHR">(d, s, attr, value);
 }
 EGLint guest_eglWaitSyncKHR(EGLDisplay d, EGLSyncKHR s, EGLint flags) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d) || !valid_sync(s)) return EGL_FALSE;
-  return host<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR", d, s, flags);
+  return host<PFNEGLWAITSYNCKHRPROC, "eglWaitSyncKHR">(d, s, flags);
 }
 EGLImageKHR guest_eglCreateImageKHR(EGLDisplay d, EGLContext c, EGLenum target,
                                     EGLClientBuffer buffer, const EGLint* a) {
@@ -728,8 +724,7 @@ EGLImageKHR guest_eglCreateImageKHR(EGLDisplay d, EGLContext c, EGLenum target,
     return EGL_NO_IMAGE_KHR;
   }
   if (!valid_context(c)) return EGL_NO_IMAGE_KHR;
-  auto result = host<PFNEGLCREATEIMAGEKHRPROC>("eglCreateImageKHR", d, c,
-                                               target, buffer, a);
+  auto result = host<PFNEGLCREATEIMAGEKHRPROC, "eglCreateImageKHR">(d, c, target, buffer, a);
   if (result) images.insert(result);
   return result;
 }
@@ -740,7 +735,7 @@ EGLBoolean guest_eglDestroyImageKHR(EGLDisplay d, EGLImageKHR image) {
     fail(EGL_BAD_PARAMETER, "image");
     return EGL_FALSE;
   }
-  auto ok = host<PFNEGLDESTROYIMAGEKHRPROC>("eglDestroyImageKHR", d, image);
+  auto ok = host<PFNEGLDESTROYIMAGEKHRPROC, "eglDestroyImageKHR">(d, image);
   if (ok) {
     images.erase(image);
     if (process_config().isa() == GuestIsa::a32) a32::retire(a32::Handle::image, image);

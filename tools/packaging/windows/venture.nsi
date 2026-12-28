@@ -123,6 +123,7 @@ UninstallIcon "${ICON}"
 ; 1 when Venture started this installer to update itself (/S /UPDATE): it waits
 ; for Venture to quit, then starts the new version.
 Var Update
+Var LaunchTarget
 Var Removal
 
 Function .onInit
@@ -134,6 +135,8 @@ Function .onInit
   ${GetOptions} $0 "/UPDATE" $1
   ${IfNot} ${Errors}
     StrCpy $Update 1
+    ${GetOptions} $0 "/LAUNCH=" $LaunchTarget
+    ClearErrors
   ${EndIf}
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
@@ -384,7 +387,12 @@ Section "Venture" SecMain
   ${EndIf}
 !endif
   ${If} $Update == 1
-    Exec '"$INSTDIR\venture.exe"'
+    ${If} $LaunchTarget == ""
+      Exec '"$INSTDIR\venture.exe"'
+    ${Else}
+      ; Setup already waited for the old process. Venture validates the target.
+      Exec '"$INSTDIR\venture.exe" --after-update 0 --launch "$LaunchTarget"'
+    ${EndIf}
   ${EndIf}
 SectionEnd
 

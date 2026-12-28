@@ -1,9 +1,9 @@
 package android.graphics;
-/** Shape outlines are recorded only: no shadow or clip renderer is installed. */
+/** A copied path or round rectangle, independent of its provider. */
 public final class Outline {
   private final Rect bounds = new Rect();
-  private float radius, alpha = 1;
-  private Path path;  // a convex path outline; null for empty and (round) rects
+  private float radius = Float.NEGATIVE_INFINITY, alpha;
+  private Path path;
   public Outline() {}
   public Outline(Outline src) { set(src); }
   public void set(Outline src) {
@@ -37,24 +37,45 @@ public final class Outline {
     }
     Path oval = new Path();
     oval.addOval(left, top, right, bottom, Path.Direction.CW);
-    setConvexPath(oval);
+    setPath(oval);
   }
   public void setOval(Rect rect) { setOval(rect.left, rect.top, rect.right, rect.bottom); }
-  public void setConvexPath(Path convexPath) {
-    if (convexPath.isEmpty()) {
+  public void setConvexPath(Path path) { setPath(path); }
+  public void setPath(Path path) {
+    if (path.isEmpty()) {
       setEmpty();
       return;
     }
-    RectF r = new RectF();
-    convexPath.computeBounds(r, false);
-    bounds.set((int) Math.floor(r.left), (int) Math.floor(r.top), (int) Math.ceil(r.right), (int) Math.ceil(r.bottom));
-    radius = 0;
-    path = new Path(convexPath);
+    bounds.setEmpty();
+    radius = Float.NEGATIVE_INFINITY;
+    this.path = new Path(path);
   }
-  public void setEmpty() { bounds.set(0, 0, 0, 0); radius = 0; path = null; }
+  public void offset(int dx, int dy) {
+    if (path != null) path.offset(dx, dy);
+    else if (!bounds.isEmpty()) bounds.offset(dx, dy);
+  }
+  public void setEmpty() {
+    bounds.setEmpty();
+    radius = Float.NEGATIVE_INFINITY;
+    path = null;
+  }
   public boolean isEmpty() { return path == null && bounds.isEmpty(); }
-  // Only rect and round rect outlines clip, as on Android.
-  public boolean canClip() { return path == null; }
+  // Android 13 added clipping for arbitrary path outlines.
+  public boolean canClip() { return path == null || android.os.Build.VERSION.SDK_INT >= 33; }
+
+  public void ventureClip(Canvas canvas) {
+    if (isEmpty() || !canClip()) return;
+    if (path != null) {
+      canvas.clipPath(path);
+    } else if (radius > 0) {
+      Path rounded = new Path();
+      rounded.addRoundRect(bounds.left, bounds.top, bounds.right, bounds.bottom,
+                           radius, radius, Path.Direction.CW);
+      canvas.clipPath(rounded);
+    } else {
+      canvas.clipRect(bounds);
+    }
+  }
   public void setAlpha(float alpha) { this.alpha = alpha; }
   public float getAlpha() { return alpha; }
   public float getRadius() { return radius; }

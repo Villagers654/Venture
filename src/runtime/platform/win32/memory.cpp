@@ -448,11 +448,6 @@ bool process_memory(ProcessMemory& out) {
   return false;
 }
 namespace {
-__attribute__((target("cx16"))) bool cas128(GuestAddr p, const void* value, const void* expected) {
-  unsigned __int128 v, e;
-  std::memcpy(&v, value, 16); std::memcpy(&e, expected, 16);
-  return __sync_bool_compare_and_swap(g2h<unsigned __int128>(p), e, v);
-}
 DWORD protection(std::uint32_t prot) {
   if (prot & kProtWrite) return PAGE_READWRITE;
   if (prot & (kProtRead | kProtExec)) return PAGE_READONLY;
@@ -657,24 +652,6 @@ bool memory_accessible(GuestAddr address, std::size_t size, bool write) {
   }
   return true;
 }
-bool compare_exchange(GuestAddr address, const void* value, void* expected, std::size_t size) {
-  MEMORY_BASIC_INFORMATION region{};
-  lazy_touch(address, size, true);
-  if ((address & (size - 1)) || !VirtualQuery(g2h(address), &region, sizeof(region)) ||
-      region.State != MEM_COMMIT || region.Protect != PAGE_READWRITE ||
-      address + size > h2g(region.BaseAddress) + region.RegionSize) return false;
-  // The JIT's fast path uses the same locked x86 compare/exchange semantics.
-  switch (size) {
-    case 1: return __atomic_compare_exchange_n(g2h<std::uint8_t>(address), static_cast<std::uint8_t*>(expected), *static_cast<const std::uint8_t*>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    case 2: return __atomic_compare_exchange_n(g2h<std::uint16_t>(address), static_cast<std::uint16_t*>(expected), *static_cast<const std::uint16_t*>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    case 4: return __atomic_compare_exchange_n(g2h<std::uint32_t>(address), static_cast<std::uint32_t*>(expected), *static_cast<const std::uint32_t*>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    case 8: return __atomic_compare_exchange_n(g2h<std::uint64_t>(address), static_cast<std::uint64_t*>(expected), *static_cast<const std::uint64_t*>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    case 16: {
-      return cas128(address, value, expected);
-    }
-    default: return false;
-  }
-}
 }
 
 // Microsoft x64 calling convention: rcx, rdx, r8, r9.
@@ -698,10 +675,10 @@ LONG CALLBACK guarded_fault(EXCEPTION_POINTERS* exception) {
                  exception->ExceptionRecord->ExceptionInformation[0] == 1,
                  exception->ExceptionRecord->ExceptionInformation[0] == 8))
     return EXCEPTION_CONTINUE_EXECUTION;
-  if ((code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR &&
-       code != EXCEPTION_GUARD_PAGE) ||
-      !guarded_ip(exception->ContextRecord->Rip))
-    return EXCEPTION_CONTINUE_SEARCH;
+  if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR &&
+      code != EXCEPTION_GUARD_PAGE) return EXCEPTION_CONTINUE_SEARCH;
+  const auto* recovery = guarded_recovery(exception->ContextRecord->Rip);
+  if (!recovery) return EXCEPTION_CONTINUE_SEARCH;
   if (code == EXCEPTION_GUARD_PAGE) {
     // The system disarmed the guard to report it; a guarded routine only
     // fails its access, so re-arm it for the page's owner (e.g. stack growth).
@@ -711,7 +688,7 @@ LONG CALLBACK guarded_fault(EXCEPTION_POINTERS* exception) {
     if (VirtualQuery(page, &region, sizeof(region)))
       VirtualProtect(page, 1, region.Protect | PAGE_GUARD, &old);
   }
-  exception->ContextRecord->Rip = reinterpret_cast<DWORD64>(venture_guarded_fault);
+  exception->ContextRecord->Rip = reinterpret_cast<DWORD64>(recovery);
   return EXCEPTION_CONTINUE_EXECUTION;
 }
 bool guarded_access_ready() {
@@ -719,7 +696,7 @@ bool guarded_access_ready() {
   return ready;
 }
 }
-bool guarded_access_ip(std::uintptr_t ip) { return guarded_ip(ip); }
+bool guarded_access_ip(std::uintptr_t ip) { return guarded_recovery(ip) != nullptr; }
 // Same result as ReadProcessMemory (false when any byte is unreadable,
 // including guard pages), without a system call per read.
 bool read_memory(GuestAddr address, void* out, std::size_t size) { return guarded_read(address, out, size); }

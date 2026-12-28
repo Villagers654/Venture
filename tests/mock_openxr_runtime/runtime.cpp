@@ -1634,6 +1634,7 @@ XrResult m_xrCreateSession(XrInstance, const XrSessionCreateInfo *info, XrSessio
   return XR_SUCCESS;
 }
 std::atomic<bool> fault_next_destroy_session{false};
+std::atomic<bool> fail_next_action_creation{false};
 XrResult m_xrDestroySession(XrSession s) {
   std::lock_guard lock(mutex);
   if (gated_end) ++destroys_during_end;
@@ -2507,6 +2508,7 @@ XrResult m_xrDestroyActionSet(XrActionSet h) {
   return action_sets.erase(h) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
 }
 XrResult m_xrCreateAction(XrActionSet parent, const XrActionCreateInfo *info, XrAction *out) {
+  if (fail_next_action_creation.exchange(false)) return XR_ERROR_OUT_OF_MEMORY;
   if (!action_sets.contains(parent)) return XR_ERROR_HANDLE_INVALID;
   if (attached_sets.contains(parent)) return XR_ERROR_ACTIONSETS_ALREADY_ATTACHED;
   if (info->countSubactionPaths && !info->subactionPaths) return XR_ERROR_VALIDATION_FAILURE;
@@ -2619,6 +2621,7 @@ ActionState source_state(XrPath path) {
 }
 XrResult m_xrSyncActions(XrSession s, const XrActionsSyncInfo *info) {
   TRACE_XR_CALL(xrSyncActions);
+  if (script.fail_sync) return XR_ERROR_RUNTIME_FAILURE;
   if (s != session) return XR_ERROR_HANDLE_INVALID;
   if (!running) return XR_ERROR_SESSION_NOT_RUNNING;
   if (session_state != XR_SESSION_STATE_FOCUSED) {
@@ -2814,6 +2817,11 @@ XrResult m_xrGetCurrentInteractionProfile(XrSession s, XrPath hand, XrInteractio
   return m_xrStringToPath(instance, current_profile().c_str(), &out->interactionProfile);
 }
 XrResult get_action_state(XrSession s, const XrActionStateGetInfo* info, XrActionType type, ActionState& out) {
+  ++stats.action_reads;
+  if (script.fail_next_action_read) {
+    script.fail_next_action_read = false;
+    return XR_ERROR_RUNTIME_FAILURE;
+  }
   if (s != session || !actions.contains(info->action)) return XR_ERROR_HANDLE_INVALID;
   const auto& action = actions.at(info->action);
   if (action.type != type) return XR_ERROR_ACTION_TYPE_MISMATCH;
@@ -3296,6 +3304,14 @@ extern "C" VENTURE_MOCK_EXPORT void ventureMockXrSetProfile(const char *profile)
   std::lock_guard lock(mock::mutex);
   mock::profile_override = profile ? profile : "";
   mock::profile_changed = true;
+}
+extern "C" VENTURE_MOCK_EXPORT void ventureMockXrFailNextActionCreation() {
+  mock::fail_next_action_creation.store(true);
+}
+extern "C" VENTURE_MOCK_EXPORT bool ventureMockXrHasAction(const char *name) {
+  for (const auto &[handle, action] : mock::actions)
+    if (action.name == name) return true;
+  return false;
 }
 extern "C" VENTURE_MOCK_EXPORT std::uint32_t ventureMockXrSuggestedBindings(const char *profile, char *out,
                                                                           std::uint32_t capacity) {

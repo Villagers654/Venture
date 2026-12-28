@@ -4,7 +4,11 @@
 
 // Each invocation decodes one 4x4 block. The UNORM and sRGB variants
 // share stored bytes. Sampling the host image handles the color space.
+#ifdef TEXTURE_GROUP_32
+layout(local_size_x=8, local_size_y=4) in;
+#else
 layout(local_size_x=8, local_size_y=8) in;
+#endif
 #ifdef TEXTURE_ADDRESS
 #include "texture_address.glsl"
 #else

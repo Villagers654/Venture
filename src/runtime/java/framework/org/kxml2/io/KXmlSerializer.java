@@ -28,7 +28,79 @@ public class KXmlSerializer implements XmlSerializer {
 
     //    static final String UNDEFINED = ":";
 
-    private Writer writer;
+    // Avoid a Writer call for every delimiter and character. Keep small
+    // documents cheap and drain large ones without retaining the document.
+    private static final class Output {
+        private Writer target;
+        private char[] buf = new char[128];
+        private int used;
+
+        void reset(Writer target) {
+            this.target = target;
+            used = 0;
+        }
+
+        private void drain() throws IOException {
+            if (used != 0) {
+                target.write(buf, 0, used);
+                used = 0;
+            }
+        }
+
+        private void full() throws IOException {
+            drain();
+            if (buf.length < 8192) buf = new char[buf.length * 2];
+        }
+
+        void write(char ch) throws IOException {
+            if (used == buf.length) full();
+            buf[used++] = ch;
+        }
+
+        void write(String s) throws IOException {
+            if (s.length() <= buf.length - used) {
+                s.getChars(0, s.length(), buf, used);
+                used += s.length();
+            } else {
+                write(s, 0, s.length());
+            }
+        }
+
+        void write(String s, int begin, int end) throws IOException {
+            while (begin < end) {
+                if (used == buf.length) full();
+                int count = Math.min(buf.length - used, end - begin);
+                s.getChars(begin, begin + count, buf, used);
+                begin += count;
+                used += count;
+            }
+        }
+
+        // A decimal reference takes at most 10 characters (&#1114111;).
+        void reference(int point) throws IOException {
+            if (buf.length - used < 10) full();
+            buf[used++] = '&';
+            buf[used++] = '#';
+            int start = used;
+            do {
+                buf[used++] = (char) ('0' + point % 10);
+                point /= 10;
+            } while (point != 0);
+            for (int i = start, j = used - 1; i < j; ++i, --j) {
+                char c = buf[i];
+                buf[i] = buf[j];
+                buf[j] = c;
+            }
+            buf[used++] = ';';
+        }
+
+        void flush() throws IOException {
+            drain();
+            target.flush();
+        }
+    }
+
+    private final Output writer = new Output();
 
     private boolean pending;
     private int auto;
@@ -51,7 +123,7 @@ public class KXmlSerializer implements XmlSerializer {
         pending = false;
 
         if (indent.length <= depth) {
-            boolean[] hlp = new boolean[depth + 4];
+            boolean[] hlp = new boolean[indent.length * 2];
             System.arraycopy(indent, 0, hlp, 0, depth);
             indent = hlp;
         }
@@ -74,7 +146,7 @@ public class KXmlSerializer implements XmlSerializer {
         }
 
         if (nspCounts.length <= depth + 1) {
-            int[] hlp = new int[depth + 8];
+            int[] hlp = new int[nspCounts.length * 2];
             System.arraycopy(nspCounts, 0, hlp, 0, depth + 1);
             nspCounts = hlp;
         }
@@ -85,55 +157,41 @@ public class KXmlSerializer implements XmlSerializer {
         writer.write(close ? " />" : ">");
     }
 
-    private final void writeEscaped(String s, int quot)
-        throws IOException {
-
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '\n':
-                case '\r':
-                case '\t':
-                    if(quot == -1)
-                        writer.write(c);
-                    else
-                        writer.write("&#"+((int) c)+';');
-                    break;
-                case '&' :
-                    writer.write("&amp;");
-                    break;
-                case '>' :
-                    writer.write("&gt;");
-                    break;
-                case '<' :
-                    writer.write("&lt;");
-                    break;
-                case '"' :
-                case '\'' :
-                    if (c == quot) {
-                        writer.write(
-                            c == '"' ? "&quot;" : "&apos;");
-                        break;
-                    }
-                default :
-                    //if(c < ' ')
-                    //	throw new IllegalArgumentException("Illegal control code:"+((int) c));
-
-                    if (c >= ' ' && c !='@' && (c < 127 || unicode))
-                        writer.write(c);
-                    else
-                        writer.write("&#" + ((int) c) + ";");
-
-            }
+    private static int supplementary(String s, int offset) {
+        char high = s.charAt(offset);
+        if (!Character.isHighSurrogate(high) || offset + 1 == s.length()
+                || !Character.isLowSurrogate(s.charAt(offset + 1))) {
+            throw new IllegalArgumentException("Invalid XML character at " + offset);
         }
+        return Character.toCodePoint(high, s.charAt(offset + 1));
     }
 
-    /*
-        private final void writeIndent() throws IOException {
-            writer.write("\r\n");
-            for (int i = 0; i < depth; i++)
-                writer.write(' ');
-        }*/
+    private static boolean valid(char c) {
+        return (c >= ' ' && c <= 0xfffd && !Character.isSurrogate(c))
+                || c == '\n' || c == '\r' || c == '\t';
+    }
+
+    private void writeEscaped(String s, int quote) throws IOException {
+        int start = 0;
+        for (int i = 0; i < s.length(); ++i) {
+            char c = s.charAt(i);
+            if (c >= ' ' && c != quote && c != '<' && c != '>' && c != '&'
+                    && (c < 127 || (unicode && valid(c)))) continue;
+
+            writer.write(s, start, i);
+            if (c == '&') writer.write("&amp;");
+            else if (c == '<') writer.write("&lt;");
+            else if (c == '>') writer.write("&gt;");
+            else if (c == quote) writer.write(c == '"' ? "&quot;" : "&apos;");
+            else if (!valid(c)) {
+                writer.reference(supplementary(s, i));
+                ++i;
+            } else if (c < ' ' && quote < 0) writer.write(c);
+            else writer.reference(c);
+            start = i + 1;
+        }
+        writer.write(s, start, s.length());
+    }
 
     public void docdecl(String dd) throws IOException {
         writer.write("<!DOCTYPE");
@@ -272,7 +330,7 @@ public class KXmlSerializer implements XmlSerializer {
         int pos = (nspCounts[depth + 1]++) << 1;
 
         if (nspStack.length < pos + 1) {
-            String[] hlp = new String[nspStack.length + 16];
+            String[] hlp = new String[nspStack.length * 2];
             System.arraycopy(nspStack, 0, hlp, 0, pos);
             nspStack = hlp;
         }
@@ -282,7 +340,8 @@ public class KXmlSerializer implements XmlSerializer {
     }
 
     public void setOutput(Writer writer) {
-        this.writer = writer;
+        this.writer.reset(writer);
+        encoding = null;
 
         // elementStack = new String[12]; //nsp/prefix/name
         //nspCounts = new int[4];
@@ -312,7 +371,7 @@ public class KXmlSerializer implements XmlSerializer {
                 : new OutputStreamWriter(os, encoding));
         this.encoding = encoding;
         if (encoding != null
-            && encoding.toLowerCase().startsWith("utf"))
+            && encoding.regionMatches(true, 0, "utf", 0, 3))
             unicode = true;
     }
 
@@ -324,7 +383,7 @@ public class KXmlSerializer implements XmlSerializer {
 
         if (encoding != null) {
             this.encoding = encoding;
-            if (encoding.toLowerCase().startsWith("utf"))
+            if (encoding.regionMatches(true, 0, "utf", 0, 3))
                 unicode = true;
         }
 
@@ -359,7 +418,7 @@ public class KXmlSerializer implements XmlSerializer {
         int esp = depth * 3;
 
         if (elementStack.length < esp + 3) {
-            String[] hlp = new String[elementStack.length + 12];
+            String[] hlp = new String[elementStack.length * 2];
             System.arraycopy(elementStack, 0, hlp, 0, esp);
             elementStack = hlp;
         }
@@ -526,7 +585,25 @@ public class KXmlSerializer implements XmlSerializer {
     public void cdsect(String data) throws IOException {
         check(false);
         writer.write("<![CDATA[");
-        writer.write(data);
+        int start = 0;
+        for (int i = 0; i < data.length(); ++i) {
+            char c = data.charAt(i);
+            if (c == '>' && i >= 2 && data.charAt(i - 1) == ']' && data.charAt(i - 2) == ']') {
+                // Keep the brackets in this section and the '>' in the next.
+                writer.write(data, start, i);
+                writer.write("]]><![CDATA[");
+                start = i;
+            } else if (!valid(c)) {
+                int point = supplementary(data, i);
+                writer.write(data, start, i);
+                writer.write("]]>");
+                writer.reference(point);
+                writer.write("<![CDATA[");
+                start = i + 2;
+                ++i;
+            }
+        }
+        writer.write(data, start, data.length());
         writer.write("]]>");
     }
 

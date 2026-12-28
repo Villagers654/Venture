@@ -228,6 +228,10 @@ TEST_CASE("core thread creation, join, exit unwind and TLS surplus") {
   auto detached = create_guest_thread(quick, 0, options);
   REQUIRE(detached != nullptr);
   CHECK(detach_guest_thread(detached->pthread_self) < 0);
+  // A filtered run can otherwise start process teardown while this guest
+  // is still executing. Detached handles disappear under the registry lock
+  // after the worker has detached its CPU and published completion.
+  REQUIRE(test::wait_until([&] { return detach_guest_thread(detached->pthread_self) == -err::kESRCH; }));
 }
 // An adopted host thread runs the game's thread-exit handlers from its adoption record's
 // thread_local destructor. A per-thread object an HLE call first creates after the adoption
@@ -240,8 +244,7 @@ struct ExitProbe {
 };
 ExitProbe& exit_probe() { return thread_lifetime::local<ExitProbe, struct AdoptedExitProbe>(); }
 std::atomic<bool> exit_probe_destroyed{false}, exit_probe_intact{false}, exit_handler_ran{false};
-// The handler is process-wide: another guest thread (the previous case's detached one) may
-// exit meanwhile, so only the probe thread's exit counts.
+// The handler is process-wide, so only the probe thread's exit counts.
 thread_local bool exit_probe_thread = false;
 }  // namespace
 TEST_CASE("per-thread objects first used after a thread's adoption outlive its guest thread-exit handlers") {

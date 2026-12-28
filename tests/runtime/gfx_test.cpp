@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <iterator>
 #include <bit>
 #include <cmath>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -12,8 +15,10 @@
 #include <fstream>
 #include <functional>
 #include <random>
+#include <semaphore>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <zlib.h>
 
@@ -44,6 +49,7 @@
 #include "common/paths.h"
 #include "xr/xr_images.h"
 #include "gfx_test_support.h"
+#include "fake_cpu.h"
 #include "hle/egl/egl.h"
 
 using namespace venture;
@@ -234,6 +240,192 @@ TEST_CASE("GLES framebuffer fetch reads the previous offscreen color") {
       "precision highp float; layout(location=0) inout vec4 color; void main(){color=color.grba;}", 0);
   CHECK(pixel == std::array<std::uint8_t, 4>{0, 255, 0, 255});
 }
+TEST_CASE("GLES buffer binding admission preserves validation and GPU write tracking") {
+  if (!have_angle()) return;
+  EglSession egl;
+  GLuint buffer{};
+  call("glGenBuffers", 1, &buffer);
+  call("glBindBuffer", GL_ARRAY_BUFFER, buffer);
+  call("glBufferData", GL_ARRAY_BUFFER, 128, 0, GL_DYNAMIC_DRAW);
+  auto state = gfx::current_gl_state();
+  REQUIRE(state);
+  REQUIRE(state->extensions_ready);
+  REQUIRE_FALSE(state->callback->guest_calls.load());
+  auto& thread = GuestThread::adopt_current();
+  for (const auto* name : {"glBindBuffer", "glBindBufferBase", "glBindBufferRange"}) {
+    CAPTURE(name);
+    const auto* info = test::graphics_function(name);
+    REQUIRE(info);
+    REQUIRE(info->execution == hle::Execution::InJitFp);
+    REQUIRE(info->try_handler);
+    test::FakeCpu cpu;
+    cpu.set_x(0, GL_UNIFORM_BUFFER);
+    const bool indexed = std::string_view(name) != "glBindBuffer";
+    cpu.set_x(indexed ? 2 : 1, buffer);
+    cpu.set_x(4, 128);
+    hle::CallContext ctx(thread, cpu, *info);
+    state->callback->guest_calls.store(true);
+    const bool callback = info->try_handler(ctx);
+    state->callback->guest_calls.store(false);
+    CHECK_FALSE(callback);
+    CHECK(info->try_handler(ctx));
+    GLint bound = 0;
+    call("glGetIntegerv", GL_UNIFORM_BUFFER_BINDING, &bound);
+    CHECK(bound == GLint(buffer));
+    CHECK(call("glGetError") == GL_NO_ERROR);
+    std::binary_semaphore held(0), release(0);
+    std::jthread owner([&] {
+      std::lock_guard lock(state->buffers32->lock);
+      held.release();
+      release.try_acquire_for(std::chrono::seconds(5));
+    });
+    held.acquire();
+    cpu.set_x(0, GL_UNIFORM_BUFFER);
+    CHECK(info->try_handler(ctx));
+    for (auto target : {GL_PIXEL_PACK_BUFFER, GL_TRANSFORM_FEEDBACK_BUFFER,
+                        GL_SHADER_STORAGE_BUFFER, GL_ATOMIC_COUNTER_BUFFER}) {
+      cpu.set_x(0, target);
+      CHECK_FALSE(info->try_handler(ctx));
+    }
+    release.release();
+    owner.join();
+    cpu.set_x(0, 0xdead);
+    CHECK(info->try_handler(ctx));
+    CHECK(call("glGetError") == GL_INVALID_ENUM);
+  }
+  CHECK_FALSE(state->buffers32->data.at(buffer).gpu_writable);
+  auto* info = test::graphics_function("glBindBuffer");
+  test::FakeCpu cpu;
+  cpu.set_x(0, GL_PIXEL_PACK_BUFFER);
+  cpu.set_x(1, buffer);
+  hle::CallContext ctx(thread, cpu, *info);
+  CHECK(info->try_handler(ctx));
+  CHECK(state->buffers32->data.at(buffer).gpu_writable);
+  CHECK(call("glGetError") == GL_NO_ERROR);
+  call("glDeleteBuffers", 1, &buffer);
+}
+
+TEST_CASE("GLES maps reuse successful store replacements and query uncertain bindings") {
+  if (!have_angle()) return;
+  EglSession egl;
+  GLuint buffer{};
+  call("glGenBuffers", 1, &buffer);
+  call("glBindBuffer", GL_ARRAY_BUFFER, buffer);
+  auto state = gfx::current_gl_state();
+  REQUIRE(state);
+  auto& group = *state->buffers32;
+  CHECK(state->buffer_storage == gfx::has_extension(state->extension_string, "GL_EXT_buffer_storage"));
+  const std::array<GLuint, 4> values{1, 2, 3, 4};
+  call("glBufferData", GL_ARRAY_BUFFER, sizeof(values), values.data(), GL_STREAM_DRAW);
+  REQUIRE(call("glGetError") == GL_NO_ERROR);
+  auto& record = group.data.at(buffer);
+  CHECK(record.size == sizeof(values));
+  CHECK(record.usage == GL_STREAM_DRAW);
+  call("glBufferData", GL_ARRAY_BUFFER, -1, 0, GL_DYNAMIC_DRAW);
+  CHECK(call("glGetError") == GL_INVALID_VALUE);
+  CHECK(record.size < 0);
+  auto* data = g2h<GLuint>(call("glMapBufferOES", GL_ARRAY_BUFFER, GL_WRITE_ONLY_OES));
+  REQUIRE(data);
+  CHECK(group.mappings.at(buffer)->length == sizeof(values));
+  data[0] = 99;
+  REQUIRE(call("glUnmapBufferOES", GL_ARRAY_BUFFER) == GL_TRUE);
+  CHECK(record.size == sizeof(values));
+  CHECK(record.usage == GL_STREAM_DRAW);
+  call("glBufferData", GL_ARRAY_BUFFER, 2 * sizeof(values), 0, GL_DYNAMIC_DRAW);
+  REQUIRE(call("glGetError") == GL_NO_ERROR);
+  CHECK(record.size == 2 * sizeof(values));
+  CHECK(record.usage == GL_DYNAMIC_DRAW);
+  REQUIRE(call("glMapBufferOES", GL_ARRAY_BUFFER, GL_WRITE_ONLY_OES));
+  CHECK(group.mappings.at(buffer)->length == 2 * sizeof(values));
+  CHECK(group.mappings.at(buffer)->emulated);
+  REQUIRE(call("glUnmapBufferOES", GL_ARRAY_BUFFER) == GL_TRUE);
+
+  state->callback->guest_calls.store(true);
+  call("glBufferData", GL_ARRAY_BUFFER, sizeof(values), values.data(), GL_DYNAMIC_DRAW);
+  state->callback->guest_calls.store(false);
+  CHECK(record.size < 0);
+  REQUIRE(call("glMapBufferOES", GL_ARRAY_BUFFER, GL_WRITE_ONLY_OES));
+  CHECK(group.mappings.at(buffer)->length == sizeof(values));
+  REQUIRE(call("glUnmapBufferOES", GL_ARRAY_BUFFER) == GL_TRUE);
+
+  // A deleted name retained by a second context can refer to two stores.
+  group.retired_buffer_names.insert(buffer);
+  call("glBufferData", GL_ARRAY_BUFFER, sizeof(values), values.data(), GL_STATIC_DRAW);
+  CHECK(record.size < 0);
+  REQUIRE(call("glMapBufferOES", GL_ARRAY_BUFFER, GL_WRITE_ONLY_OES));
+  CHECK_FALSE(group.mappings.at(buffer)->emulated);
+  CHECK(group.mappings.at(buffer)->length == sizeof(values));
+  REQUIRE(call("glUnmapBufferOES", GL_ARRAY_BUFFER) == GL_TRUE);
+  CHECK(call("glGetError") == GL_NO_ERROR);
+  call("glDeleteBuffers", 1, &buffer);
+}
+
+TEST_CASE("GLES maps keep immutable stores on native mappings") {
+  if (!have_angle()) return;
+  EglSession egl;
+  auto state = gfx::current_gl_state();
+  REQUIRE(state);
+  if (!state->buffer_storage) return;
+  GLuint buffer{};
+  call("glGenBuffers", 1, &buffer);
+  call("glBindBuffer", GL_ARRAY_BUFFER, buffer);
+  const std::array<GLuint, 4> values{1, 2, 3, 4};
+  call("glBufferStorageEXT", GL_ARRAY_BUFFER, sizeof(values), values.data(), GL_MAP_WRITE_BIT);
+  REQUIRE(call("glGetError") == GL_NO_ERROR);
+  for (int pass = 0; pass < 2; ++pass) {
+    REQUIRE(call("glMapBufferRange", GL_ARRAY_BUFFER, 0, sizeof(values), GL_MAP_WRITE_BIT));
+    CHECK_FALSE(state->buffers32->mappings.at(buffer)->emulated);
+    REQUIRE(call("glUnmapBuffer", GL_ARRAY_BUFFER) == GL_TRUE);
+  }
+  call("glBufferData", GL_ARRAY_BUFFER, 64, 0, GL_DYNAMIC_DRAW);
+  CHECK(call("glGetError") == GL_INVALID_OPERATION);
+  CHECK(state->buffers32->data.at(buffer).size < 0);
+  call("glDeleteBuffers", 1, &buffer);
+}
+
+TEST_CASE("GLES maps reuse a spare shadow across names and reset the entire mapping") {
+  if (!have_angle()) return;
+  EglSession egl;
+  auto state = gfx::current_gl_state();
+  REQUIRE(state);
+  auto& group = *state->buffers32;
+  GLuint names[2]{};
+  call("glGenBuffers", 2, names);
+  call("glBindBuffer", GL_ARRAY_BUFFER, names[0]);
+  call("glBufferData", GL_ARRAY_BUFFER, 1024, 0, GL_STREAM_DRAW);
+  auto address = call("glMapBufferRange", GL_ARRAY_BUFFER, 16, 128,
+                      GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+  REQUIRE(address);
+  std::memset(g2h(address), 0xff, 128);
+  REQUIRE(call("glUnmapBuffer", GL_ARRAY_BUFFER) == GL_TRUE);
+  CHECK(group.mappings.empty());
+  CHECK(group.emulated_maps.load() == 0);
+  CHECK(group.spare_bytes == 4096);
+  call("glBindBuffer", GL_ARRAY_BUFFER, names[1]);
+  call("glBufferData", GL_ARRAY_BUFFER, 64, 0, GL_DYNAMIC_DRAW);
+  auto again = call("glMapBufferRange", GL_ARRAY_BUFFER, 0, 64,
+                    GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+  REQUIRE(again == address);
+  CHECK(group.spare_bytes == 0);
+  CHECK(group.mappings.size() == 1);
+  const auto& mapping = *group.mappings.at(names[1]);
+  CHECK(mapping.offset == 0);
+  CHECK(mapping.length == 64);
+  CHECK(mapping.size == 64);
+  CHECK(mapping.usage == GL_DYNAMIC_DRAW);
+  CHECK(mapping.access == (GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
+  CHECK(mapping.host == nullptr);
+  CHECK(mapping.emulated);
+  CHECK(*g2h<std::uint8_t>(again) == 0);
+  CHECK(*g2h<std::uint8_t>(again + 63) == 0);
+  call("glBufferData", GL_ARRAY_BUFFER, 256, 0, GL_STATIC_DRAW);
+  CHECK(group.mappings.empty());
+  CHECK(group.emulated_maps.load() == 0);
+  CHECK(group.spare_bytes == 4096);
+  CHECK(call("glGetError") == GL_NO_ERROR);
+  call("glDeleteBuffers", 2, names);
+}
+
 TEST_CASE("GLES shadow maps preserve data and report mapping state with native validity fallback") {
   if (!have_angle()) return;
   EglSession egl;
@@ -306,10 +498,10 @@ TEST_CASE("GLES shadow maps preserve data and report mapping state with native v
   pointer = g2h<GLuint>(call("glMapBufferRange", GL_ARRAY_BUFFER, 0, 8, GL_MAP_READ_BIT));
   REQUIRE(pointer); CHECK(pointer[0] == 17); CHECK(pointer[1] == 71);
   CHECK(call("glUnmapBuffer", GL_ARRAY_BUFFER) == GL_TRUE);
-  // BufferData invalidates the cached size, and an invalidated whole map
+  // BufferData updates the cached size, and an invalidated whole map
   // uploads after orphaning while retaining the original usage hint.
   call("glBufferData", GL_ARRAY_BUFFER, 8, 0, GL_STREAM_DRAW);
-  CHECK(buffers.data.at(buffer).size == -1);
+  CHECK(buffers.data.at(buffer).size == 8);
   pointer = g2h<GLuint>(call("glMapBufferRange", GL_ARRAY_BUFFER, 0, 8,
       GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
   REQUIRE(pointer); REQUIRE(buffers.mappings.at(buffer)->emulated);
@@ -1190,6 +1382,420 @@ TEST_CASE("gfx BC7 encode keeps gradients close and cutout alpha exact") {
   std::error_code ec;
   std::filesystem::remove_all(cache, ec);
 }
+TEST_CASE("gfx ASTC to BC7 keeps partial block rows and array slices in order") {
+  auto check = [](unsigned format, unsigned w, unsigned h, unsigned layers) {
+    std::vector<std::uint8_t> blocks(gfx::astc_size(format, w, h, layers));
+    for (std::size_t i = 0; i < blocks.size() / 16; ++i) {
+      const auto block = constant_block(std::uint8_t(i), std::uint8_t(i >> 8),
+                                        std::uint8_t(i >> 16), i % 3 ? 255 : 0);
+      std::copy(block.begin(), block.end(), blocks.data() + i * 16);
+    }
+    const auto expected = gfx::encode_bc7(w, h, layers, gfx::decode_astc(format, w, h, layers, blocks));
+    CHECK(gfx::transcode_astc_bc7(format, w, h, layers, blocks) == expected);
+  };
+  // Just over 8 MiB of pixels. The 5x5 and 4x4 grids meet every 20 rows.
+  check(0x93B2, 2051, 1031, 1);
+  // A final partial batch of sRGB 6x6 layers.
+  check(0x93D4, 257, 259, 33);
+}
+TEST_CASE("gfx BC7 uniform blocks match edge padding and preserve isolated cutouts") {
+  std::array<std::uint8_t, 64> rgba{};
+  for (unsigned alpha = 0; alpha < 256; ++alpha) {
+    const std::array<std::uint8_t, 4> color{
+        std::uint8_t(255 - alpha), std::uint8_t(alpha * 37), 171, std::uint8_t(alpha)};
+    for (unsigned i = 0; i < 16; ++i)
+      std::copy(color.begin(), color.end(), rgba.data() + i * 4);
+    // A one-pixel block goes through the general edge-replication path.
+    CHECK(gfx::encode_bc7(4, 4, 1, rgba) == gfx::encode_bc7(1, 1, 1, color));
+  }
+  for (unsigned i = 0; i < 16; ++i) {
+    auto cutout = rgba;
+    cutout[4 * i + 3] = 0;
+    auto block = gfx::encode_bc7(4, 4, 1, cutout);
+    auto decoded = decode_bc7_mode6(block.data());
+    for (unsigned j = 0; j < 16; ++j) CHECK(decoded[4 * j + 3] == (i == j ? 0 : 255));
+  }
+}
+TEST_CASE("gfx ASTC upload queue observes completions and retries partial sweeps") {
+  const auto block = constant_block(31, 63, 127);
+  const auto before = gfx::astc_job_completions();
+  auto job = gfx::start_astc_job(0x93B0, 4, 4, 1, {block.begin(), block.end()}, {}, false);
+  REQUIRE(gfx::finish_astc_job(*job).size() == 64);
+  CHECK(gfx::astc_job_completions() > before);
+
+  // Share the completed image for accounting. Control readiness independently
+  // of worker timing to exercise out-of-order retirement and budget cuts.
+  gfx::TextureGroup group;
+  auto enqueue = [&](GLuint name, GLint level) {
+    gfx::PendingUpload u{};
+    u.texture = name;
+    u.level = level;
+    u.job = job;
+    group.enqueue(std::move(u));
+  };
+  enqueue(1, 0);
+  enqueue(2, 1);
+  enqueue(1, 2);
+  enqueue(3, 3);
+  CHECK(group.pending_bytes == 256);
+  std::array<bool, 7> ready{false, true, true, false, true, true, true};
+  std::vector<GLint> submitted;
+  std::uint64_t completed = 3;
+  unsigned probes = 0;
+  bool finish_during_scan = false;
+  auto sweep = [&](unsigned budget) {
+    group.drain_ready(completed, [&](const gfx::PendingUpload& u) {
+      ++probes;
+      const bool done = ready[u.level];
+      if (finish_during_scan && u.level == 3) {
+        ready[3] = true;
+        ++completed;
+        finish_during_scan = false;
+      }
+      return done;
+    }, [&](auto& it) {
+      gfx::PendingUpload u;
+      it = group.take(it, u);
+      submitted.push_back(u.level);
+      if (u.level == 5) enqueue(5, 6);  // A reentrant upload invalidates the iterator.
+      return --budget != 0;
+    });
+  };
+  sweep(8);
+  CHECK((submitted == std::vector<GLint>{1}));
+  CHECK(group.pending_textures.at(1) == 2);
+  const auto scanned = probes;
+  for (int i = 0; i < 100; ++i) sweep(8);
+  CHECK(probes == scanned);
+
+  enqueue(4, 4);  // Already finished when inserted, same completion count.
+  sweep(8);
+  CHECK((submitted == std::vector<GLint>{1, 4}));
+  ready[0] = true;
+  ++completed;
+  sweep(1);
+  CHECK((submitted == std::vector<GLint>{1, 4, 0}));
+  finish_during_scan = true;
+  sweep(8);  // No new completion at entry. The previous sweep ran out of time.
+  CHECK((submitted == std::vector<GLint>{1, 4, 0, 2}));
+  CHECK(group.pending_count.load() == 1);
+  CHECK(group.pending_bytes == 64);
+  sweep(8);
+  CHECK((submitted == std::vector<GLint>{1, 4, 0, 2, 3}));
+  enqueue(5, 5);
+  sweep(8);
+  CHECK(group.pending_count.load() == 1);
+  sweep(8);
+  CHECK((submitted == std::vector<GLint>{1, 4, 0, 2, 3, 5, 6}));
+  CHECK(group.pending.empty());
+  CHECK(group.pending_textures.empty());
+  CHECK(group.pending_bytes == 0);
+  CHECK(group.pending_count.load() == 0);
+}
+
+TEST_CASE("gfx ASTC upload queue checks sampling per context and per binding") {
+  const auto block = constant_block(31, 63, 127);
+  auto job = gfx::start_astc_job(0x93B0, 4, 4, 1, {block.begin(), block.end()}, {}, false);
+  REQUIRE(gfx::finish_astc_job(*job).size() == 64);
+  gfx::GlContextState first, second;
+  second.textures = first.textures;
+  auto& group = *first.textures;
+  auto queue = [&](GLuint name) {
+    gfx::PendingUpload u;
+    u.texture = name;
+    u.job = job;
+    group.enqueue(std::move(u));
+  };
+  auto sweep = [&](std::uint64_t completed) {
+    group.drain_ready(completed, [](const auto&) { return false; }, [](auto&) { return false; });
+  };
+  first.active_texture_unit = 7;
+  first.bind_texture_unit(2, 8);
+  second.bind_texture_unit(3, 9);
+  queue(9);
+  CHECK_FALSE(first.uploads_idle(false, 0));
+  sweep(0);
+  CHECK(first.uploads_idle(false, 0));  // A clear samples nothing.
+  CHECK_FALSE(first.uploads_idle(true, 0));
+  CHECK(first.pending_bindings().empty());
+  CHECK(first.uploads_idle(true, 0));
+  CHECK_FALSE(second.uploads_idle(true, 0));
+  CHECK(second.pending_bindings() == std::vector<GLuint>{9});
+  CHECK_FALSE(second.uploads_idle(true, 0));
+
+  first.bind_texture_unit(2, 8);
+  CHECK(first.uploads_idle(true, 0));
+  CHECK_FALSE(first.uploads_idle(true, 1));
+  sweep(1);
+  CHECK(first.uploads_idle(true, 1));
+  first.active_texture_unit = 0;
+  first.bind_texture_unit(0, 9);
+  CHECK_FALSE(first.uploads_idle(true, 1));
+  CHECK(first.pending_bindings() == std::vector<GLuint>{9});
+  first.bind_texture_unit(0, 0);
+  CHECK(first.pending_bindings().empty());
+  CHECK(first.uploads_idle(true, 1));
+
+  first.bind_texture_unit(0, 17);
+  CHECK(first.uploads_idle(true, 1));
+  first.bind_texture_unit(0, 9);
+  first.bind_texture_unit(1, 18);
+  CHECK_FALSE(first.uploads_idle(true, 1));
+  CHECK(first.pending_bindings() == std::vector<GLuint>{9});
+  first.bind_texture_unit(0, 0);
+  CHECK(first.pending_bindings().empty());
+  CHECK(first.uploads_idle(true, 1));
+
+  // Another context queues an upload for the texture on unit 7.
+  queue(8);
+  CHECK_FALSE(first.uploads_idle(false, 1));
+  sweep(1);
+  CHECK_FALSE(first.uploads_idle(true, 1));
+  CHECK(first.pending_bindings() == std::vector<GLuint>{8});
+  gfx::PendingUpload u;
+  group.take(std::prev(group.pending.end()), u);
+  CHECK(first.pending_bindings().empty());
+  CHECK(first.uploads_idle(true, 1));
+  CHECK_FALSE(second.uploads_idle(true, 1));
+  queue(8);  // Deletion followed by name reuse must also wake this context.
+  CHECK(first.pending_bindings() == std::vector<GLuint>{8});
+}
+
+TEST_CASE("gfx ASTC upload queue binding benchmark" * doctest::skip()) {
+  const auto block = constant_block(0, 32, 64);
+  auto job = gfx::start_astc_job(0x93B0, 4, 4, 1, {block.begin(), block.end()}, {}, false);
+  REQUIRE(gfx::finish_astc_job(*job).size() == 64);
+  const auto host = platform::profile_current_thread();
+  constexpr unsigned draws = 65536;
+  for (unsigned count : {1u, 8u, 32u}) {
+    gfx::GlContextState state;
+    auto& group = *state.textures;
+    for (unsigned i = 0; i < 64; ++i) {
+      gfx::PendingUpload u;
+      u.texture = i + 1;
+      u.job = job;
+      group.enqueue(std::move(u));
+    }
+    for (unsigned i = 0; i < count; ++i) {
+      state.active_texture_unit = i;
+      state.bind_texture_unit(0, 100 + i);
+    }
+    group.drain_ready(0, [](const auto&) { return false; }, [](auto&) { return false; });
+    for (unsigned period : {draws, 64u, 1u}) {
+      for (int sample = -1; sample < 7; ++sample) {
+        state.bind_texture_unit(0, 149);
+        REQUIRE(state.pending_bindings().empty());
+        unsigned checks = 0, pending = 0;
+        std::uint64_t begin{}, end{};
+        const bool timed = platform::profile_cpu_time(host, begin);
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < draws; ++i) {
+          if (!(i & (period - 1))) state.bind_texture_unit(0, 150 + ((i / period) & 1));
+          if (!state.uploads_idle(true, 0)) {
+            ++checks;
+            pending += !state.pending_bindings().empty();
+          }
+        }
+        const std::chrono::duration<double, std::nano> elapsed = std::chrono::steady_clock::now() - start;
+        const auto cpu = timed && platform::profile_cpu_time(host, end) && end >= begin ?
+            static_cast<double>(end - begin) / draws : -1.0;
+        REQUIRE(pending == 0);
+        REQUIRE(checks == 0);  // Each change binds one unrelated texture.
+        if (sample >= 0)
+          std::printf("ASTCBIND %u %u %d %u %u %.3f %.3f\n", count, period, sample, draws,
+                      checks, elapsed.count() / draws, cpu);
+      }
+    }
+  }
+}
+
+TEST_CASE("gfx ASTC upload queue polling benchmark" * doctest::skip()) {
+  const auto block = constant_block(0, 32, 64);
+  auto job = gfx::start_astc_job(0x93B0, 4, 4, 1, {block.begin(), block.end()}, {}, false);
+  REQUIRE(gfx::finish_astc_job(*job).size() == 64);
+  const auto host = platform::profile_current_thread();
+  // Independent unfinished textures. Vary how often another job completes.
+  std::atomic<bool> done{false};
+  std::atomic<std::uint64_t> completions{0};
+  for (unsigned count : {1u, 16u, 256u, 1024u}) {
+    gfx::TextureGroup group;
+    for (unsigned i = 0; i < count; ++i) {
+      gfx::PendingUpload u;
+      u.texture = i + 1;
+      u.job = job;
+      group.enqueue(std::move(u));
+    }
+    const unsigned draws = 262144 / count;
+    for (unsigned period : {draws, 64u, 1u}) {
+      for (int sample = -1; sample < 7; ++sample) {
+        std::uint64_t probes = 0, unexpected = 0;
+        std::uint64_t begin{}, end{};
+        const bool timed = platform::profile_cpu_time(host, begin);
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < draws; ++i) {
+          if (!(i & (period - 1))) completions.fetch_add(1, std::memory_order_release);
+          group.drain_ready(completions.load(std::memory_order_acquire), [&](const gfx::PendingUpload&) {
+            ++probes;
+            return done.load(std::memory_order_acquire);
+          }, [&](auto&) { ++unexpected; return false; });
+        }
+        const std::chrono::duration<double, std::nano> elapsed = std::chrono::steady_clock::now() - start;
+        const auto cpu = timed && platform::profile_cpu_time(host, end) && end >= begin ?
+            static_cast<double>(end - begin) / draws : -1.0;
+        REQUIRE(unexpected == 0);
+        REQUIRE(probes == std::uint64_t(count) * (draws / period));
+        REQUIRE(group.pending_count.load() == count);
+        if (sample >= 0)
+          std::printf("ASTCPOLL %u %u %d %u %llu %.3f %.3f\n", count, period, sample, draws,
+                      static_cast<unsigned long long>(probes), elapsed.count() / draws, cpu);
+      }
+    }
+  }
+}
+TEST_CASE("gfx ASTC jobs account for full blocks even at the end of a mip chain") {
+  const auto block = constant_block(37, 83, 171, 209);
+  for (unsigned w : {1u, 5u}) {
+    for (bool bc7 : {true, false}) {
+      // One ASTC 6x6 block produces either one or four BC7 blocks.
+      auto job = gfx::start_astc_job(0x93B4, w, w, 1, {block.begin(), block.end()}, {}, bc7);
+      const auto expected = bc7 ? gfx::transcode_astc_bc7(0x93B4, w, w, 1, block)
+                                : gfx::decode_astc(0x93B4, w, w, 1, block);
+      const auto bytes = std::max(block.size(), expected.size());
+      CHECK(gfx::astc_job_bytes(*job) == bytes);
+      CHECK(gfx::finish_astc_job(*job) == expected);
+      CHECK(gfx::astc_job_done(*job));
+      CHECK(gfx::astc_job_bytes(*job) == bytes);
+    }
+  }
+}
+TEST_CASE("gfx ASTC cache keeps job results alive and mutable reads independent") {
+  const auto cache = std::filesystem::temp_directory_path() /
+      ("Venture-gfx-jobs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto file = cache / "textures.vtx";
+  const auto block = constant_block(37, 83, 171, 209);
+  for (bool bc7 : {false, true}) {
+    constexpr unsigned w = 257, h = 129, f = 0x93B0;
+    std::vector<std::uint8_t> blocks(gfx::astc_size(f, w, h, 1));
+    for (std::size_t i = 0; i < blocks.size(); i += block.size())
+      std::copy(block.begin(), block.end(), blocks.data() + i);
+    auto decode = [&](const std::filesystem::path& directory) {
+      return bc7 ? gfx::transcode_astc_bc7(f, w, h, 1, blocks, directory)
+                 : gfx::decode_astc(f, w, h, 1, blocks, directory);
+    };
+    const auto expected = decode({});
+    auto start = [&] { return gfx::start_astc_job(f, w, h, 1, blocks, cache, bc7); };
+    const auto prior = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 4;
+    auto first = start(), second = start(), third = start();
+    CHECK(gfx::finish_astc_job(*first) == expected);
+    first.reset();
+    auto copy = decode(cache);
+    REQUIRE(copy == expected);
+    std::fill(copy.begin(), copy.end(), 0);
+    CHECK(gfx::finish_astc_job(*second) == expected);
+    CHECK(gfx::finish_astc_job(*third) == expected);
+    third.reset();
+    gfx::flush_texture_caches();
+    const auto size = std::filesystem::file_size(file);
+    // Concurrent completions must publish just one record.
+    CHECK(size > prior + expected.size());
+    CHECK(size < prior + 2 * expected.size());
+    CHECK(gfx::finish_astc_job(*second) == expected);
+    CHECK(decode(cache) == expected);
+    gfx::flush_texture_caches();
+    CHECK(std::filesystem::file_size(file) == size);
+  }
+  std::error_code ignored;
+  std::filesystem::remove_all(cache, ignored);
+}
+TEST_CASE("gfx ASTC cache shares uploads only while a caller holds them") {
+  const auto cache = std::filesystem::temp_directory_path() /
+      ("Venture-gfx-live-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto block = constant_block(120, 60, 170, 210);
+  auto upload = [&] { return gfx::prepare_astc_upload(0x93B0, 4, 4, 1, block, cache, false); };
+  auto first = upload();
+  gfx::flush_texture_caches();
+  std::weak_ptr<const std::vector<std::uint8_t>> lifetime = first;
+  const auto other = constant_block(78, 42, 19, 255);
+  auto neighbor = gfx::prepare_astc_upload(0x93B0, 4, 4, 1, other, cache, false);
+  gfx::flush_texture_caches();
+  CHECK((*neighbor)[0] == 78);
+  auto second = upload();
+  CHECK(first == second);
+  auto copy = gfx::decode_astc(0x93B0, 4, 4, 1, block, cache);
+  REQUIRE(copy == *first);
+  copy[0] = 0;
+  first.reset();
+  CHECK((*second)[0] == 120);
+  second.reset();
+  CHECK(lifetime.expired());
+  auto from_disk = upload();
+  CHECK((*from_disk)[0] == 120);
+  CHECK(upload() == from_disk);
+  CHECK(gfx::prepare_astc_upload(0x93B0, 4, 4, 1, other, cache, false) == neighbor);
+  gfx::flush_texture_caches();
+  std::error_code ignored;
+  std::filesystem::remove_all(cache, ignored);
+}
+TEST_CASE("gfx ASTC cache validates every chunk and recovers after a short read") {
+  const auto cache = std::filesystem::temp_directory_path() /
+      ("Venture-gfx-chunks-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto file = cache / "textures.vtx";
+  // Two complete 256 KiB chunks, a partial chunk and a non-word tail.
+  constexpr unsigned w = 513, h = 257, format = 0x93B0;
+  const auto block = constant_block(31, 61, 97, 151);
+  std::vector<std::uint8_t> blocks(gfx::astc_size(format, w, h, 1));
+  for (std::size_t i = 0; i < blocks.size(); i += block.size())
+    std::copy(block.begin(), block.end(), blocks.data() + i);
+  const auto expected = gfx::decode_astc(format, w, h, 1, blocks);
+  auto upload = [&] { return gfx::prepare_astc_upload(format, w, h, 1, blocks, cache, false); };
+  CHECK(*upload() == expected);
+  gfx::flush_texture_caches();
+  auto size = std::filesystem::file_size(file);
+  CHECK(gfx::decode_astc(format, w, h, 1, blocks, cache) == expected);
+  gfx::flush_texture_caches();
+  CHECK(std::filesystem::file_size(file) == size);
+  for (auto index : {0u, 256u * 1024, w * h * 4 - 1}) {
+    CAPTURE(index);
+    {
+      std::fstream edit(file, std::ios::binary | std::ios::in | std::ios::out);
+      edit.seekp(static_cast<std::streamoff>(size - expected.size() + index));
+      edit.put(0);
+      REQUIRE(edit.good());
+    }
+    CHECK(*upload() == expected);
+    gfx::flush_texture_caches();
+    REQUIRE(std::filesystem::file_size(file) > size);
+    size = std::filesystem::file_size(file);
+  }
+  // The lookup succeeds through the first chunk, then the second read
+  // ends early. The decoder must still receive room for the entire mip.
+  std::filesystem::resize_file(file, size - expected.size() + 256 * 1024 + 17);
+  CHECK(gfx::decode_astc(format, w, h, 1, blocks, cache) == expected);
+  gfx::flush_texture_caches();
+  std::error_code ignored;
+  std::filesystem::remove_all(cache, ignored);
+}
+TEST_CASE("gfx ASTC cache checks keys again after opening the pack") {
+  const auto cache = std::filesystem::temp_directory_path() /
+      ("Venture-gfx-keys-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto file = cache / "textures.vtx";
+  const auto block = constant_block(12, 40, 170, 210);
+  const auto expected = gfx::decode_astc(0x93B0, 4, 4, 1, block, cache);
+  gfx::flush_texture_caches();
+  const auto size = std::filesystem::file_size(file);
+  {
+    // Last byte of the stored key, leaving both header and data unchanged.
+    std::fstream edit(file, std::ios::binary | std::ios::in | std::ios::out);
+    edit.seekp(static_cast<std::streamoff>(size - expected.size() - 1));
+    edit.put('!');
+    REQUIRE(edit.good());
+  }
+  CHECK(gfx::decode_astc(0x93B0, 4, 4, 1, block, cache) == expected);
+  gfx::flush_texture_caches();
+  CHECK(std::filesystem::file_size(file) > size);
+  std::error_code ignored;
+  std::filesystem::remove_all(cache, ignored);
+}
 TEST_CASE("gfx ASTC fallback HLE uploads subuploads storage array and PBO") {
   if (!have_angle()) return;
   EglSession egl;
@@ -1298,7 +1904,10 @@ TEST_CASE("gfx ASTC fallback HLE uploads subuploads storage array and PBO") {
 TEST_CASE("gfx ASTC fallback uploads decoded in the background reach every later use") {
   if (!have_angle()) return;
   EglSession egl;
-  if (!gfx::current_gl_state()->astc_fallback) return;
+  if (!gfx::current_gl_state()->astc_fallback) {
+    MESSAGE("Native ASTC support bypasses deferred uploads");
+    return;
+  }
   const auto red = constant_block(255, 0, 0), green = constant_block(0, 255, 0), blue = constant_block(0, 0, 255);
   auto near = [](std::array<std::uint8_t, 4> a, std::array<std::uint8_t, 4> b) {
     for (int c = 0; c < 4; ++c)
@@ -1350,6 +1959,39 @@ TEST_CASE("gfx ASTC fallback uploads decoded in the background reach every later
   call("glCompressedTexImage2D", GL_TEXTURE_2D, 0, 0x93B0, 4, 4, 0, 16, blue.data());
   CHECK(call("glGetError") == GL_NO_ERROR);
   CHECK(near(sample_texture(c), {0, 0, 255, 255}));
+  // Simulate a completed sweep while an unrelated decode is still running.
+  // Exercise JIT admission before and after binding the pending texture.
+  call("glBindTexture", GL_TEXTURE_2D, a);
+  call("glCompressedTexSubImage2D", GL_TEXTURE_2D, 0, 0, 0, 4, 4, 0x93B0, 16, green.data());
+  call("glBindTexture", GL_TEXTURE_2D, c);
+  auto state = gfx::current_gl_state();
+  std::uint64_t swept;
+  {
+    std::lock_guard lock(group.lock);
+    REQUIRE(group.pending.size() == 1);
+    REQUIRE_FALSE(gfx::finish_astc_job(*group.pending.front().job).empty());
+    swept = gfx::astc_job_completions();
+    group.drain_ready(swept, [](const auto&) { return false; }, [](auto&) { return false; });
+    CHECK(state->pending_bindings().empty());
+    CHECK(state->uploads_idle(true, swept));
+  }
+  auto& thread = GuestThread::adopt_current();
+  const auto* info = test::graphics_function("glDrawArrays");
+  REQUIRE(info);
+  REQUIRE(info->try_handler);
+  test::FakeCpu cpu;
+  cpu.set_x(0, GL_TRIANGLES);
+  cpu.set_x(2, 3);
+  hle::CallContext ctx(thread, cpu, *info);
+  REQUIRE(info->try_handler(ctx));
+  call("glGetError");  // No program is bound.
+  if (gfx::astc_job_completions() == swept) CHECK(group.pending_count.load() == 1);
+  call("glBindTexture", GL_TEXTURE_2D, a);
+  cpu.set_x(0, GL_TRIANGLES);
+  REQUIRE(info->try_handler(ctx));
+  call("glGetError");
+  CHECK(group.pending_count.load() == 0);
+  CHECK(near(sample_texture(a), {0, 255, 0, 255}));
   // A texture bound on another unit is applied before a draw too.
   call("glBindTexture", GL_TEXTURE_2D, a);
   call("glCompressedTexSubImage2D", GL_TEXTURE_2D, 0, 0, 0, 4, 4, 0x93B0, 16, red.data());
@@ -2033,6 +2675,219 @@ TEST_CASE("gfx multisampled render-to-texture depth survives a render pass break
     for (auto shader : shaders) call("glDeleteShader", shader);
     CHECK(call("glGetError") == GL_NO_ERROR);
   }
+}
+
+namespace {
+// Only this isolated CTest changes the host resolver. Forward every call to
+// the real driver so invalid command-buffer reuse also reaches validation.
+struct BridgeCommands {
+  inline static BridgeCommands* active{};
+  PFN_vkGetInstanceProcAddr original;
+  PFN_vkGetDeviceProcAddr device;
+  PFN_vkBeginCommandBuffer begin;
+  PFN_vkQueueSubmit submit;
+  unsigned records = 0, one_time = 0, submissions = 0, last_count = 0;
+  static VkResult VKAPI_CALL on_begin(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info) {
+    ++active->records;
+    if (info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) ++active->one_time;
+    return active->begin(cmd, info);
+  }
+  static VkResult VKAPI_CALL on_submit(VkQueue queue, std::uint32_t count,
+                                       const VkSubmitInfo* info, VkFence fence) {
+    ++active->submissions;
+    active->last_count = count == 1 ? info->commandBufferCount : 0;
+    return active->submit(queue, count, info, fence);
+  }
+  static PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkBeginCommandBuffer") == 0)
+      return reinterpret_cast<PFN_vkVoidFunction>(on_begin);
+    if (std::strcmp(name, "vkQueueSubmit") == 0)
+      return reinterpret_cast<PFN_vkVoidFunction>(on_submit);
+    return active->device(device, name);
+  }
+  static PFN_vkVoidFunction VKAPI_CALL instance_proc(VkInstance instance, const char* name) {
+    if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
+      return reinterpret_cast<PFN_vkVoidFunction>(device_proc);
+    return active->original(instance, name);
+  }
+  BridgeCommands() {
+    auto& gpu = gfx::gpu_device();
+    original = gpu.get_instance_proc_addr;
+    device = reinterpret_cast<PFN_vkGetDeviceProcAddr>(original(gpu.instance, "vkGetDeviceProcAddr"));
+    begin = reinterpret_cast<PFN_vkBeginCommandBuffer>(device(gpu.device, "vkBeginCommandBuffer"));
+    submit = reinterpret_cast<PFN_vkQueueSubmit>(device(gpu.device, "vkQueueSubmit"));
+    active = this;
+    gpu.get_instance_proc_addr = instance_proc;
+  }
+  ~BridgeCommands() {
+    gfx::gpu_device().get_instance_proc_addr = original;
+    active = nullptr;
+  }
+};
+}  // namespace
+TEST_CASE("gfx XR bridge recording lifetime" * doctest::skip()) {
+  if (!have_angle()) return;
+  EglSession egl;
+  CopyTarget left(1), right(1);
+  const std::array images{left.image, right.image};
+  gfx::XrImageDescription desc;
+  desc.width = desc.height = 4;
+  desc.images = images;
+  std::string error;
+  auto bridge = gfx::XrImageBridge::create(desc, &error);
+  REQUIRE_MESSAGE(bridge, error);
+  BridgeCommands commands;
+  auto prepare = [&](unsigned index, unsigned value, bool attachment = false) {
+    REQUIRE_MESSAGE(bridge->acquire(index, &error), error);
+    std::uint64_t begin{}, end{};
+    if (bridge->take_gpu_span(index, begin, end)) {
+      CHECK(end >= begin);
+      CHECK_FALSE(bridge->take_gpu_span(index, begin, end));
+    }
+    if (attachment) {
+      // Switch from transfer writes to an attachment write on this image.
+      // ANGLE may release it in a different layout or keep GENERAL throughout.
+      GLuint frame{};
+      call("glGenFramebuffers", 1, &frame);
+      call("glBindFramebuffer", GL_FRAMEBUFFER, frame);
+      call("glFramebufferTexture2D", GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+           GL_TEXTURE_2D, bridge->textures()[index], 0);
+      call("glEnable", GL_SCISSOR_TEST);
+      for (unsigned row = 0; row < 4; ++row) {
+        call("glScissor", 0, row, 4, 1);
+        call("glClearColor", float(value + row) / 255.f, 0.f, 0.f, 1.f);
+        call("glClear", GL_COLOR_BUFFER_BIT);
+      }
+      call("glDisable", GL_SCISSOR_TEST);
+      call("glBindFramebuffer", GL_FRAMEBUFFER, 0);
+      call("glDeleteFramebuffers", 1, &frame);
+    } else {
+      std::array<std::uint8_t, 64> pixels{};
+      for (unsigned i = 0; i < 16; ++i) {
+        pixels[4 * i] = std::uint8_t(value + i / 4);
+        pixels[4 * i + 3] = 255;
+      }
+      call("glBindTexture", GL_TEXTURE_2D, bridge->textures()[index]);
+      call("glTexSubImage2D", GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    }
+    REQUIRE(call("glGetError") == GL_NO_ERROR);
+  };
+  for (unsigned frame = 0; frame < 6; ++frame) {
+    prepare(0, frame * 10, frame == 3);
+    const bool flip = frame >= 4;
+    const auto before = commands.records;
+    REQUIRE_MESSAGE(bridge->release(0, &error, flip), error);
+    // The first command used an undefined destination layout. Reversing
+    // rows later also requires a new blit, even for the same VkImage.
+    if (frame <= 1 || frame == 4) CHECK(commands.records == before + 1);
+    CHECK(commands.submissions == frame + 1);
+    CHECK(commands.one_time == 1);
+    auto bytes = left.read();
+    CHECK(bytes[0] == frame * 10 + (flip ? 3 : 0));
+    CHECK(bytes[48] == frame * 10 + (flip ? 0 : 3));
+  }
+  CHECK(commands.records < commands.submissions);
+  prepare(0, 61);
+  prepare(1, 72);
+  REQUIRE(gfx::XrImageBridge::begin_batch());
+  const bool first = bridge->release(0, &error, true);
+  const bool second = bridge->release(1, &error, false);
+  const bool early = bridge->acquire(0, &error);
+  const bool finished = gfx::XrImageBridge::end_batch(&error);
+  REQUIRE(first);
+  REQUIRE(second);
+  CHECK_FALSE(early);
+  REQUIRE_MESSAGE(finished, error);
+  CHECK(commands.submissions == 7);
+  CHECK(commands.last_count == 2);
+  CHECK(commands.one_time == 2);
+  CHECK(left.read()[0] == 64);
+  CHECK(right.read()[0] == 72);
+  REQUIRE(bridge->acquire(0, &error));
+  REQUIRE(bridge->acquire(1, &error));
+  CHECK(call("glGetError") == GL_NO_ERROR);
+}
+
+TEST_CASE("gfx XR bridge handoff replay" * doctest::skip()) {
+  if (!have_angle()) return;
+  EglSession egl;
+  REQUIRE(xr::install_angle_xr_images());
+  auto* provider = xr::xr_images();
+  const auto thread = platform::profile_current_thread();
+  // Use the real ANGLE provider and Vulkan queue. Change pixels between
+  // samples and read them back after each group, outside the timed loop.
+  auto run = [&](const char* label, unsigned layers, unsigned width, unsigned target_width,
+                 bool flip, unsigned frames, bool alternate = false, bool convert = false) {
+    CAPTURE(label);
+    xr::ImageDesc desc{GL_RGBA8, VK_FORMAT_R8G8B8A8_UNORM, width, width, layers, 1, 1, 1};
+    GLuint texture{}, fbo{};
+    REQUIRE(provider->create_ring(desc, {&texture, 1}) == XR_SUCCESS);
+    if (width != target_width) desc.host_width = desc.host_height = target_width;
+    if (convert) desc.host_format = VK_FORMAT_R8G8B8A8_SRGB;
+    CopyTarget target(layers, target_width, target_width, 1, convert ? desc.host_format : desc.vk_format);
+    call("glGenFramebuffers", 1, &fbo);
+    for (unsigned sample = 0; sample < 8; ++sample) {
+      call("glBindFramebuffer", GL_FRAMEBUFFER, fbo);
+      for (unsigned layer = 0; layer < layers; ++layer) {
+        if (layers == 1)
+          call("glFramebufferTexture2D", GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        else
+          call("glFramebufferTextureLayer", GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+        REQUIRE(call("glCheckFramebufferStatus", GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        call("glClearColor", sample % 2 ? .5f : .25f, 0.f, float(layer), 1.f);
+        call("glClear", GL_COLOR_BUFFER_BIT);
+        call("glEnable", GL_SCISSOR_TEST);
+        call("glScissor", 0, width / 2, width, width / 2);
+        call("glClearColor", 0.f, 1.f, float(layer), 1.f);
+        call("glClear", GL_COLOR_BUFFER_BIT);
+        call("glDisable", GL_SCISSOR_TEST);
+      }
+      call("glBindFramebuffer", GL_FRAMEBUFFER, 0);
+      REQUIRE(call("glGetError") == GL_NO_ERROR);
+      auto copy = [&](unsigned frame) {
+        return provider->copy_to_image(texture, target.image, desc, 0,
+                                       alternate ? (frame % 2) != 0 : flip);
+      };
+      REQUIRE(copy(0) == XR_SUCCESS);
+      XrResult result = XR_SUCCESS;
+      std::uint64_t begin{}, end{};
+      const bool timed = platform::profile_cpu_time(thread, begin);
+      const auto start = std::chrono::steady_clock::now();
+      for (unsigned i = 0; i < frames && result == XR_SUCCESS; ++i) result = copy(i);
+      const std::chrono::duration<double, std::nano> elapsed = std::chrono::steady_clock::now() - start;
+      const double cpu = timed && platform::profile_cpu_time(thread, end) && end >= begin ?
+          static_cast<double>(end - begin) / frames : -1.0;
+      REQUIRE(result == XR_SUCCESS);
+      const auto bytes = target.read();
+      const bool reversed = alternate ? ((frames - 1) % 2) != 0 : flip;
+      for (unsigned layer = 0; layer < layers; ++layer) {
+        for (unsigned row : {0u, target_width - 1}) {
+          const auto p = (layer * target_width + row) * target_width * 4;
+          const bool green = reversed ? row == 0 : row != 0;
+          const int red = sample % 2 ? (convert ? 188 : 128) : (convert ? 137 : 64);
+          CHECK(std::abs(int(bytes[p]) - (green ? 0 : red)) <= 2);
+          CHECK(bytes[p + 1] == (green ? 255 : 0));
+          CHECK(bytes[p + 2] == (layer ? 255 : 0));
+          CHECK(bytes[p + 3] == 255);
+        }
+      }
+      std::printf("XRBRIDGE %s %u %u %u %u %u %.3f %.3f\n", label, sample,
+                  layers, width, target_width, frames, elapsed.count() / frames, cpu);
+    }
+    REQUIRE(provider->release_images({&target.image, 1}) == XR_SUCCESS);
+    call("glDeleteFramebuffers", 1, &fbo);
+    provider->destroy_ring({&texture, 1});
+    CHECK(call("glGetError") == GL_NO_ERROR);
+  };
+  run("flip", 1, 48, 48, true, 32);
+  run("upright", 1, 48, 48, false, 32);
+  run("stereo", 2, 48, 48, true, 24);
+  run("stereo_upright", 2, 48, 48, false, 24);
+  run("alternate", 1, 48, 48, false, 32, true);
+  run("scale", 2, 144, 72, false, 16);
+  run("convert", 1, 48, 48, false, 24, false, true);
+  run("large", 1, 768, 768, false, 16);
+  run("large_stereo", 2, 512, 512, false, 16);
 }
 
 TEST_CASE("gfx VrApi preserves sRGB-encoded RGBA8 eyes through ANGLE") {

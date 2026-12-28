@@ -1253,7 +1253,7 @@ public:
     }
 
     U128 VectorGreaterEqualSigned(size_t esize, const U128& a, const U128& b) {
-        return VectorOr(VectorGreaterSigned(esize, a, b), VectorEqual(esize, a, b));
+        return VectorNot(VectorGreaterSigned(esize, b, a));
     }
 
     U128 VectorGreaterEqualUnsigned(size_t esize, const U128& a, const U128& b) {
@@ -1349,7 +1349,7 @@ public:
     }
 
     U128 VectorLessSigned(size_t esize, const U128& a, const U128& b) {
-        return VectorNot(VectorOr(VectorGreaterSigned(esize, a, b), VectorEqual(esize, a, b)));
+        return VectorGreaterSigned(esize, b, a);
     }
 
     U128 VectorLessUnsigned(size_t esize, const U128& a, const U128& b) {

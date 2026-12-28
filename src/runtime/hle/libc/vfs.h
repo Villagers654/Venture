@@ -1,6 +1,7 @@
 #include "common/environment.h"
 #pragma once
 #include "vfs_errno.h"
+#include "descriptor_set.h"
 #include "core/hle.h"
 #include "core/linker.h"
 #include "core/thread.h"
@@ -8,6 +9,7 @@
 #include "core/wait.h"
 #include "core/readiness.h"
 #include "libc_parts.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -91,6 +93,7 @@ inline constexpr int open_flags_to_guest(int flags) {
 static_assert(open_flags_to_guest(open_flags_from_guest(0740000 | 02000000 | 2)) == (0740000 | 02000000 | 2));
 static_assert(open_flags_from_guest(040000) == 0200000 && open_flags_from_guest(0100000) == 0400000);
 inline constexpr short poll_in = 1, poll_out = 4, poll_err = 8, poll_hup = 16, poll_nval = 32;
+inline constexpr short poll_rdhup = 0x2000;
 struct PollFd {
   std::int32_t fd;
   std::int16_t events, revents;
@@ -133,12 +136,25 @@ class File {
   std::atomic<std::uint64_t> read_epoch{0}, write_epoch{0};
   virtual std::uint64_t read_generation() const { return read_epoch.load(); }
   virtual std::uint64_t write_generation() const { return write_epoch.load(); }
+  // For leaf sources only. Every new edge, including close, must advance
+  // a generation and notify watch() subscribers without a polling deadline.
+  virtual bool tracks_all_edges() const { return false; }
+  struct EdgeState {
+    std::uint64_t read, write;
+    short ready;     // Complete mask to return.
+    short triggers;  // Which generations can trigger delivery of this mask.
+  };
+  virtual EdgeState edge_state(short events) {
+    auto read = read_generation(), write = write_generation();
+    auto mask = ready(events);
+    return {read, write, mask, mask};
+  }
   std::string path;
   virtual std::int64_t read(void*, std::uint64_t) { return -err::ebadf; }
-  // Complete a line through newline, capacity or EOF, advancing the shared
-  // offset. A short result without newline means EOF. Unsupported files keep
-  // stdio's byte-read fallback; snapshots can search their existing bytes.
-  virtual std::int64_t read_line(void*, std::uint64_t) { return -err::enotsup; }
+  // Stop at the delimiter, capacity or EOF and advance the shared offset.
+  // A short result without a delimiter means EOF. Other files use stdio's
+  // byte-read fallback. Snapshots can search their existing bytes.
+  virtual std::int64_t read_line(void*, std::uint64_t, unsigned char = '\n') { return -err::enotsup; }
   virtual std::int64_t write(const void*, std::uint64_t) { return -err::ebadf; }
   virtual std::int64_t pread(void*, std::uint64_t, std::int64_t) { return -err::espipe; }
   virtual std::int64_t pwrite(const void*, std::uint64_t, std::int64_t) { return -err::espipe; }
@@ -224,11 +240,22 @@ class FdTable {
  private:
   struct Entry {
     std::shared_ptr<File> file;
-    int flags;
+    int flags = 0;
     std::shared_ptr<ReadinessSource> closed;
   };
+  static constexpr unsigned page_size = 64;
+  using Page = std::array<Entry, page_size>;
+  // The mutex covers the page table and both bitmaps. A descriptor can
+  // be sparse, so enumerate only pages containing open entries.
   std::mutex mutex_;
-  std::map<int, Entry> fds_;
+  DescriptorSet available_ = DescriptorSet::full();
+  std::array<std::unique_ptr<Page>, DescriptorSet::limit / page_size> pages_{};
+  std::array<std::uint64_t, DescriptorSet::limit / (64 * page_size)> occupied_{};
+  std::unique_ptr<Page> spare_;
+  unsigned count_ = 0;
+  Entry* lookup(int fd);
+  void assign(int fd, std::shared_ptr<File> file, bool cloexec);
+  int allocate(std::shared_ptr<File> file, int minimum, bool cloexec);
 };
 std::int64_t fd_open(const char*, int flags, std::uint32_t mode = 0600, int dirfd = at_cwd);
 // A guest descriptor on a host file outside the guest's mounts that the

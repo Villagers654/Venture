@@ -4,6 +4,7 @@
 #include <map>
 #include <mutex>
 
+#include "common/environment.h"
 #include "core/linker.h"
 #include "gfx/angle.h"
 #include "core/process.h"
@@ -23,12 +24,39 @@ bool try_graphics(hle::CallContext& ctx) {
   ctx.info().handler(ctx);  // Preserve error capture, current lookup and A32 adapters.
   return true;
 }
+bool try_buffer_range(hle::CallContext& ctx) {
+  auto* state = current_gl_dispatch_state();
+  if (gl_dispatch_needs_run_loop(state)) return false;
+  // Only GPU-writable targets invalidate CPU mirrors. Their original
+  // handler takes the recursive share-group lock, whose owner may be
+  // allocating guest storage. Never wait for that owner inside the JIT.
+  std::unique_lock<std::recursive_mutex> lock;
+  if (state && state->buffers32 && gl_buffer_target_writable(static_cast<GLenum>(ctx.x(0)))) {
+    lock = std::unique_lock(state->buffers32->lock, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+  }
+  ctx.info().handler(ctx);
+  return true;
+}
+bool try_framebuffer_binding(hle::CallContext& ctx) {
+  // A void command with two 32-bit words on either ABI. Reuse the
+  // context checked for callbacks to invalidate the draw shortcut.
+  auto* state = current_gl_dispatch_state();
+  if (gl_dispatch_needs_run_loop(state)) return false;
+  if (state) state->draw_astc.reset();
+  reinterpret_cast<PFNGLBINDFRAMEBUFFERPROC>(ctx.user())(GLenum(ctx.x(0)), GLuint(ctx.x(1)));
+  return true;
+}
 bool try_query(hle::CallContext& ctx) {
   // QUERY_RESULT waits for GPU completion; availability queries do not.
   return ctx.x(1) != GL_QUERY_RESULT && try_graphics(ctx);
 }
-bool try_draw(hle::CallContext& ctx) {
-  return !gl_dispatch_needs_run_loop() && try_gl_draw_dispatch(ctx);
+bool try_egl_error(hle::CallContext& ctx) {
+  // No ANGLE entry or handle conversion. Consume just the calling
+  // thread's pending EGL error. The traced ILP32 path uses its adapter.
+  if (gl_dispatch_needs_run_loop()) return false;
+  ctx.return_x(static_cast<std::uint32_t>(egl_host_api().get_error()));
+  return true;
 }
 bool try_egl(hle::CallContext& ctx) {
   return !gl_dispatch_needs_run_loop() && try_egl_dispatch(ctx);
@@ -36,9 +64,18 @@ bool try_egl(hle::CallContext& ctx) {
 }  // namespace
 hle::Execution graphics_execution(std::string_view name, GuestIsa isa, GlCheck check) {
   if (name.starts_with("egl")) {
-    // Every ILP32 EGL adapter takes the lifecycle lock. Its slow owner may
-    // allocate guest handle/string storage and wait for this JIT to stop.
-    if (isa == GuestIsa::a32) return hle::Execution::RunLoop;
+    if (isa == GuestIsa::a32) {
+      // These queries return one word or fill an existing EGLint.
+      // Keep the ILP32 adapters for opaque tokens and the nonblocking
+      // lifecycle lock in try_egl. Strings and lists can allocate guest
+      // storage and must retain the outer dispatch boundary.
+      if (!environment::getenv("VENTURE_TRACE_A32_HLE") &&
+          (name == "eglGetError" || name == "eglQueryAPI" || name == "eglGetCurrentContext" ||
+           name == "eglGetCurrentDisplay" || name == "eglGetCurrentSurface" ||
+           name == "eglGetConfigAttrib" || name == "eglQueryContext" || name == "eglQuerySurface"))
+        return hle::Execution::InJitFp;
+      return hle::Execution::RunLoop;
+    }
     // Lifecycle/ownership changes and CPU/GPU waits retain the outer boundary.
     if (name.starts_with("eglGet") || name.starts_with("eglQuery") ||
         name == "eglChooseConfig" || name == "eglInitialize" ||
@@ -49,12 +86,24 @@ hle::Execution graphics_execution(std::string_view name, GuestIsa isa, GlCheck c
     }
     return hle::Execution::RunLoop;
   }
+  if (name == "glBindFramebuffer" && isa == GuestIsa::a32 && environment::getenv("VENTURE_TRACE_A32_HLE"))
+    return hle::Execution::RunLoop;
+  if (name == "glBindBufferRange") return hle::Execution::InJitFp;
+  if (gl_buffer_dispatch(name)) {
+    // Preserve ILP32 tracing for direct buffer binds and maps.
+    if (isa == GuestIsa::a32 && environment::getenv("VENTURE_TRACE_A32_HLE")) return hle::Execution::RunLoop;
+    return hle::Execution::InJitFp;
+  }
   // These helpers may materialize maps or take a shared map lock whose owner
   // allocates guest storage. Keep their existing implementation and gate boundary.
   if (buffer_gl_handler(name)) return hle::Execution::RunLoop;
   // Draw validation can use its existing framebuffer cache while holding only
   // uncontended share-group locks. Mapping/materialization still falls back.
   if (check == GlCheck::draw || check == GlCheck::clear) return hle::Execution::InJitFp;
+  // Attachment edits only invalidate this context's cached answers.
+  // Keep the generated adapters, including the fifth ILP32 stack word.
+  if (check == GlCheck::framebuffer_change && name == "glFramebufferTexture2D")
+    return hle::Execution::InJitFp;
   if (check != GlCheck::none) return hle::Execution::RunLoop;
   if (name == "glFinish" || name.starts_with("glClientWaitSync") ||
       name.starts_with("glWaitSync") || name.starts_with("glReadPixels") ||
@@ -69,20 +118,27 @@ hle::Execution graphics_execution(std::string_view name, GuestIsa isa, GlCheck c
   return hle::Execution::InJitFp;
 }
 void add_graphics_function(HleLibrary& library, std::string_view name,
-                           hle::Handler handler, void* host, GlCheck check) {
+                           hle::Handler handler, void* host, GlCheck check, hle::TryHandler forward) {
   std::lock_guard lock(registry_lock);
   auto [it, inserted] = addresses.try_emplace(std::string(name), 0);
   if (inserted) {
     if (process_config().isa() == GuestIsa::a32) {
       hle::FunctionInfo probe{handler, host, library.soname(), std::string(name)};
       hle::a32::prepare(probe);
+      if (!probe.a32_plain_words) forward = nullptr;
       if (probe.handler == hle::a32::diagnostic) unavailable32.emplace(name);
     }
     auto execution = unavailable32.contains(name) ? hle::Execution::RunLoop :
         graphics_execution(name, process_config().isa(), check);
-    const auto conditional = check == GlCheck::draw || check == GlCheck::clear ? try_draw :
+    const auto buffer = gl_buffer_dispatch(name);
+    const auto conditional = buffer ? buffer :
+        check == GlCheck::draw || check == GlCheck::clear ? gl_draw_dispatch(name) :
+        name == "glBindBufferRange" ? try_buffer_range :
+        name == "glBindFramebuffer" && host ? try_framebuffer_binding :
+        name == "glCheckFramebufferStatus" ? try_gl_framebuffer_status :
+        name == "eglGetError" ? try_egl_error :
         name.starts_with("egl") ? try_egl :
-        name.starts_with("glGetQueryObject") ? try_query : try_graphics;
+        name.starts_with("glGetQueryObject") ? try_query : forward ? forward : try_graphics;
     it->second = hle::make_thunk(library.soname(), name, handler, host, execution,
         execution == hle::Execution::RunLoop ? nullptr : conditional);
   }
@@ -95,7 +151,7 @@ void register_gles(HleLibrary& library) {
     if (auto host = angle_proc(cmd.name)) {
       auto special = special_gl_handler(cmd.name);
       add_graphics_function(library, cmd.name, special ? special : cmd.handler,
-                            host, cmd.check);
+                            host, cmd.check, special ? nullptr : cmd.forward);
     }
   }
 }

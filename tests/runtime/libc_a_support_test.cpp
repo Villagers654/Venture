@@ -52,9 +52,11 @@ std::uint64_t LibcFixture::invoke(const char* name, std::initializer_list<std::u
   if ((instructions[0] & 0xffe0001fu) != 0xd2800010u) {
     // A guest routine (guest_strings.cpp) runs in the JIT. GuestThread::call
     // restores FPCR/FPSR, so a probe sets them from the fixture (x6, x5),
-    // calls x7 and returns the routine's FPSR in x1.
-    static const auto probe = hle::code_stub(std::array<std::uint32_t, 7>{
-        0xa9bf7bfdu, 0xd51b4406u, 0xd51b4425u, 0xd63f00e0u, 0xd53b4421u, 0xa8c17bfdu, 0xd65f03c0u}, "libc fixture probe");
+    // calls x7 and packs the resulting FPSR and FPCR into x1.
+    static const auto probe = hle::code_stub(std::array<std::uint32_t, 9>{
+        0xa9bf7bfdu, 0xd51b4406u, 0xd51b4425u, 0xd63f00e0u,
+        0xd53b4421u, 0xd53b4402u, 0xaa028021u, // mrs x1,fpsr / mrs x2,fpcr / orr x1,x1,x2,lsl #32
+        0xa8c17bfdu, 0xd65f03c0u}, "libc fixture probe");
     if (args.size() > 5) throw std::invalid_argument("guest routine probe passes at most five integers");
     std::array<std::uint64_t, 8> integers{};
     for (i = 0; i < 5; ++i) integers[i] = cpu.x(i);
@@ -63,6 +65,7 @@ std::uint64_t LibcFixture::invoke(const char* name, std::initializer_list<std::u
     for (int v = 0; v < 8; ++v) doubles[v] = std::bit_cast<double>(cpu.v(v).lo);
     const auto result = thread.call(probe, GuestCallArgs{integers, doubles});
     cpu.set_v(0, result.v0);
+    cpu.set_fpcr(static_cast<std::uint32_t>(result.x1 >> 32));
     cpu.set_fpsr(static_cast<std::uint32_t>(result.x1));
     cpu.set_x(0, result.x0);
     return result.x0;

@@ -5,7 +5,6 @@
 #include <cctype>
 #include <chrono>
 #include <format>
-#include <fstream>
 
 namespace venture::paths {
 fs::path migrate_data_dir(const fs::path &current, const fs::path &legacy) {
@@ -217,35 +216,6 @@ fs::path game_dir(const fs::path &root, std::string_view package,
     throw std::runtime_error("Game path escapes the games directory.");
   return p;
 }
-#ifndef _WIN32
-std::string read(const fs::path &file, size_t limit) {
-  std::ifstream in(file, std::ios::binary);
-  if (!in)
-    throw std::runtime_error("Could not read local file.");
-  std::error_code ec;
-  const auto size = fs::file_size(file, ec);
-  if (!ec && size > limit)
-    throw std::runtime_error("Local file is too large.");
-  if (!ec && size > 0) {
-    std::string text(static_cast<size_t>(size), '\0');
-    if (!in.read(text.data(), std::streamsize(text.size())))
-      throw std::runtime_error("Could not read local file.");
-    return text;
-  }
-  // Kernel files (/proc/<pid>/comm, cmdline, stat) report no size and cannot
-  // seek to their end: read them to the end.
-  std::string text;
-  char buffer[16384];
-  while (in.read(buffer, sizeof buffer) || in.gcount() > 0) {
-    text.append(buffer, size_t(in.gcount()));
-    if (text.size() > limit)
-      throw std::runtime_error("Local file is too large.");
-  }
-  if (in.bad())
-    throw std::runtime_error("Could not read local file.");
-  return text;
-}
-#endif
 Json read_json(const fs::path &file) { return parse_json(read(file)); }
 std::string timestamp() {
   return std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(

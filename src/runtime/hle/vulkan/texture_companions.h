@@ -40,4 +40,8 @@ class CompanionFilter {
     return (words[i / 64].load(std::memory_order_acquire) & (1ULL << (i % 64))) != 0;
   }
 };
+
+// Admission only. Keep WSI and texture processing in the call chain.
+bool jit_barriers(std::uint32_t count, const VkImageMemoryBarrier* images);
+bool jit_barriers(const VkDependencyInfo* info);
 }  // namespace venture::vulkan

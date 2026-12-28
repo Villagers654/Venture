@@ -28,6 +28,7 @@
 // a bind takes no lock. VENTURE_VULKAN_UNBOUND_SETS=log only counts and logs,
 // =0 turns the layer off.
 #include "hle/vulkan/internal.h"
+#include "bound_commands.h"
 #include "common/environment.h"
 #include "common/log.h"
 
@@ -280,12 +281,13 @@ struct Command {
   Point points[2];                       // graphics, compute
   std::uint32_t venture_passes = 0;
   VkDevice device{};
-  VkCommandPool pool{};
+  Command* next_free{};
 };
 std::mutex commands_mutex;
 std::unordered_map<VkCommandBuffer, Command*> commands;
 std::deque<Command> command_storage;  // never shrinks: per-thread caches may still point at a record
-std::vector<Command*> free_records;
+// Recycling a command never needs to grow another container during retirement.
+Command* free_records = nullptr;
 
 std::atomic<std::uint64_t> hits{0}, guards{0};
 std::atomic<int> log_budget{64};
@@ -298,32 +300,45 @@ Point* point_of(Command& c, VkPipelineBindPoint point) {
   return nullptr;
 }
 void clear(Command& c) {
-  for (auto& p : c.points) p = Point{};
+  // A compatibility hash is read only for a bound set. A null fill
+  // installs its hash and sets the bound bit before marking the null.
+  for (auto& p : c.points) {
+    p.pipeline = nullptr;
+    p.sets.bound = p.watch = p.nulls = p.reported = 0;
+  }
   c.venture_passes = 0;
 }
 // Under commands_mutex.
-Command* record_for(VkCommandBuffer command) {
-  auto& slot = commands[command];
-  if (!slot) {
-    if (free_records.empty()) {
-      slot = &command_storage.emplace_back();
+Command* record_for(VkCommandBuffer command, VkDevice device) {
+  auto [it, inserted] = commands.try_emplace(command, nullptr);
+  auto& slot = it->second;
+  if (inserted) {
+    if (free_records) {
+      slot = free_records;
+      free_records = slot->next_free;
     } else {
-      slot = free_records.back();
-      free_records.pop_back();
+      try {
+        slot = &command_storage.emplace_back();
+      } catch (...) {
+        commands.erase(it);
+        throw;
+      }
     }
     clear(*slot);
-    slot->device = {};
-    slot->pool = {};
+    slot->device = device;
     slot->owner.store(command, std::memory_order_release);
   }
   return slot;
 }
 // Under commands_mutex.
 void release(std::unordered_map<VkCommandBuffer, Command*>::iterator it) {
-  it->second->owner.store(VK_NULL_HANDLE, std::memory_order_release);
-  free_records.push_back(it->second);
+  auto* slot = it->second;
+  slot->owner.store(VK_NULL_HANDLE, std::memory_order_release);
+  slot->next_free = free_records;
+  free_records = slot;
   commands.erase(it);
 }
+void hook_release();
 // The record of a command buffer. Only the thread recording it uses it, so a
 // per-thread cache entry holds while the record still belongs to that buffer.
 Command* find(VkCommandBuffer command, bool create) {
@@ -335,9 +350,16 @@ Command* find(VkCommandBuffer command, bool create) {
   thread_local std::uint32_t next = 0;
   for (const auto& e : cache)
     if (e.command == command && e.state->owner.load(std::memory_order_acquire) == command) return e.state;
+  // Resolve ownership outside commands_mutex. A device can be torn down
+  // without its guest explicitly releasing every command buffer.
+  VkDevice device{};
+  if (create) {
+    device = command_device(command);
+    hook_release();
+  }
   std::lock_guard lock(commands_mutex);
   Command* state = nullptr;
-  if (create) state = record_for(command);
+  if (create) state = record_for(command, device);
   else if (auto it = commands.find(command); it != commands.end()) state = it->second;
   if (state) cache[next++ % cache.size()] = {command, state};
   return state;
@@ -728,40 +750,6 @@ VkPipelineBindPoint template_point(VkDescriptorUpdateTemplate t) {
   return it == push_templates.end() ? VK_PIPELINE_BIND_POINT_MAX_ENUM : it->second;
 }
 
-VkResult VKAPI_CALL allocate_commands(VkDevice device, const VkCommandBufferAllocateInfo* info,
-                                      VkCommandBuffer* out) {
-  const auto result =
-      next_device<PFN_vkAllocateCommandBuffers, "vkAllocateCommandBuffers">(device)(device, info, out);
-  if (result != VK_SUCCESS || !info || !out) return result;
-  std::lock_guard lock(commands_mutex);
-  for (std::uint32_t i = 0; i < info->commandBufferCount; ++i) {
-    auto* state = record_for(out[i]);
-    clear(*state);
-    state->device = device;
-    state->pool = info->commandPool;
-  }
-  return result;
-}
-void VKAPI_CALL free_commands(VkDevice device, VkCommandPool pool, std::uint32_t count,
-                              const VkCommandBuffer* buffers) {
-  {
-    std::lock_guard lock(commands_mutex);
-    for (std::uint32_t i = 0; buffers && i < count; ++i)
-      if (auto it = buffers[i] ? commands.find(buffers[i]) : commands.end(); it != commands.end()) release(it);
-  }
-  next_device<PFN_vkFreeCommandBuffers, "vkFreeCommandBuffers">(device)(device, pool, count, buffers);
-}
-void VKAPI_CALL destroy_command_pool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* alloc) {
-  if (pool) {
-    std::lock_guard lock(commands_mutex);
-    for (auto it = commands.begin(); it != commands.end();) {
-      auto next = std::next(it);
-      if (it->second->pool == pool) release(it);
-      it = next;
-    }
-  }
-  next_device<PFN_vkDestroyCommandPool, "vkDestroyCommandPool">(device)(device, pool, alloc);
-}
 VkResult VKAPI_CALL begin(VkCommandBuffer command, const VkCommandBufferBeginInfo* info) {
   const auto result = next_command<PFN_vkBeginCommandBuffer, "vkBeginCommandBuffer">(command)(command, info);
   if (result == VK_SUCCESS) clear(*find(command, true));
@@ -861,6 +849,17 @@ void note_venture_compute_pass(VkCommandBuffer command) {
   if (mode() == Mode::off) return;
   if (auto* state = find(command, false)) ++state->venture_passes;
 }
+void release_bound_commands(std::span<const VkCommandBuffer> buffers) {
+  if (buffers.empty() || mode() == Mode::off) return;
+  std::lock_guard lock(commands_mutex);
+  if (commands.empty()) return;
+  for (auto command : buffers)
+    if (auto it = commands.find(command); it != commands.end()) release(it);
+}
+std::size_t bound_command_count() {
+  std::lock_guard lock(commands_mutex);
+  return commands.size();
+}
 std::vector<std::string> bound_sets_fault_notes() {
   if (mode() == Mode::off) return {"the unbound descriptor set check is off (VENTURE_VULKAN_UNBOUND_SETS=0)"};
   const auto h = hits.load(std::memory_order_relaxed);
@@ -886,9 +885,6 @@ PFN_vkVoidFunction bound_sets_proc(std::string_view name) {
   FN(vkDestroyPipeline, destroy_pipeline);
   FN(vkCreateDescriptorUpdateTemplate, create_template);
   FN(vkDestroyDescriptorUpdateTemplate, destroy_template);
-  FN(vkAllocateCommandBuffers, allocate_commands);
-  FN(vkFreeCommandBuffers, free_commands);
-  FN(vkDestroyCommandPool, destroy_command_pool);
   FN(vkBeginCommandBuffer, begin);
   FN(vkEndCommandBuffer, end);
   FN(vkCmdBindPipeline, bind_pipeline);

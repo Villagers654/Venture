@@ -49,7 +49,7 @@ public:
         return is_being_used_count > 0;
     }
     inline bool IsEmpty() const {
-        return is_being_used_count == 0 && values.empty();
+        return is_being_used_count == 0 && first_value == nullptr;
     }
     inline bool IsLastUse() const {
         return is_being_used_count == 0 && current_references == 1 && size_t(accumulated_uses) + 1 == size_t(total_uses);
@@ -74,21 +74,33 @@ public:
     /// True when ReleaseAll would change nothing.
     inline bool IsReleased() const noexcept {
         return current_references == 0 && is_being_used_count == 0 && !is_scratch && !is_set_last_use
-            && (total_uses != accumulated_uses || (total_uses == 0 && max_bit_width == 0 && values.empty()));
+            && (total_uses != accumulated_uses || (total_uses == 0 && max_bit_width == 0 && first_value == nullptr));
     }
     constexpr size_t GetMaxBitWidth() const noexcept { return 1 << max_bit_width; }
     void AddValue(HostLoc loc, IR::Inst* inst) noexcept;
-    /// Checks if the given instruction is in our values set
-    /// SAFETY: Const is casted away, irrelevant since this is only used for checking
+    void UpdateHints(HostLoc loc) noexcept {
+        for (auto* inst = first_value; inst; inst = inst->next_alias)
+            inst->host_location = static_cast<u32>(loc);
+    }
     [[nodiscard]] bool ContainsValue(const IR::Inst* inst) const noexcept {
-        return std::find(values.begin(), values.end(), inst) != values.end();
+        // The newest alias is usually consumed immediately, even when
+        // earlier aliases keep the location live for the rest of the block.
+        if (!last_value || last_value == inst)
+            return last_value != nullptr;
+        for (auto* current = first_value; current != last_value; current = current->next_alias)
+            if (current == inst)
+                return true;
+        return false;
     }
 #ifndef NDEBUG
     void EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const noexcept;
 #endif
 private:
-    boost::container::small_vector<IR::Inst*, 3> values; //24
-//non trivial
+    // Each instruction belongs to at most one live location. Preserve
+    // insertion order for spills that select the first rematerializable
+    // alias. Moves and exchanges transfer both ends together.
+    IR::Inst* first_value = nullptr;
+    IR::Inst* last_value = nullptr;
     // Block state, the total amount of uses for this particular arg
     uint16_t total_uses = 0; //2
     // Sometimes zeroed, accumulated (non referenced) uses
@@ -103,7 +115,7 @@ private:
     bool is_set_last_use : 1 = false; //1
     friend class RegAlloc;
 };
-//static_assert(sizeof(HostLocInfo) == 64);
+static_assert(sizeof(HostLocInfo) <= 32);
 
 struct Argument {
 public:
@@ -152,6 +164,31 @@ public:
     void Build(IR::Block& block);
     /// The instruction's position, if it was in the block when the table was built.
     std::optional<u32> Position(const IR::Inst* inst) const noexcept;
+    /// Check each distinct user once. The table omits cold-state records
+    /// and can include synthetic uses for folded addresses. Require the
+    /// matching instructions to account for every actual IR operand.
+    template<typename Predicate>
+    bool AllUsersMatch(const IR::Inst& value, Predicate matches) const {
+        const auto position = Position(&value);
+        if (!position || !value.UseCount())
+            return false;
+        const auto& list = uses[*position];
+        if (list.size() != value.UseCount())
+            return false;
+        u32 previous = no_use;
+        size_t operands = 0;
+        for (u32 at : list) {
+            if (at == previous)
+                continue;
+            previous = at;
+            const auto& user = *insts[at];
+            if (!matches(user))
+                return false;
+            for (size_t i = 0; i < user.NumArgs(); ++i)
+                operands += user.GetArg(i).GetInstIfPresent() == &value;
+        }
+        return operands == value.UseCount();
+    }
     /// The first use of the value at or after the position, or no_use.
     u32 NextUse(const IR::Inst* value, u32 position) const noexcept;
     /// Venture: the value is also used by user (an instruction that reads it in another's place).
@@ -321,6 +358,7 @@ public:
                 hostloc_info[word * 64 + std::countr_zero(bits)].ReleaseAll();
         }
     }
+    bool HasSpilled() const noexcept { return spilled; }
     inline void AssertNoMoreUses() noexcept {
         ASSERT(std::all_of(hostloc_info.begin(), hostloc_info.end(), [](const auto& i) noexcept { return i.IsEmpty(); }));
     }
@@ -332,6 +370,7 @@ public:
 #endif
 private:
     friend struct Argument;
+    bool spilled = false;
 
     HostLoc SelectARegister(std::bitset<32> desired_locations) const noexcept;
     inline bool IsPinned(HostLoc loc) const noexcept {

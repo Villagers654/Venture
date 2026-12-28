@@ -169,17 +169,42 @@ void census_hit(FunctionId id) {
   if (count.hits.fetch_add(1, std::memory_order_relaxed) == 0)
     count.first_ns.store(census_elapsed_ns(c), std::memory_order_release);
 }
-GuestAddr emit(Registry& r, std::span<const std::uint32_t> code) {
+// A32 B uses a signed word displacement from PC + 8. Retain the load for
+// interworking targets and for handlers outside the branch's 32 MiB reach.
+constexpr std::uint32_t direct_arm_branch(std::uint32_t load, std::uint32_t pc, std::uint32_t target) {
+  const auto delta = target - (pc + 8u);
+  if ((delta & 3u) || delta + 0x02000000u >= 0x04000000u) return load;
+  return (load & 0xf0000000u) | 0x0a000000u | ((delta >> 2) & 0x00ffffffu);
+}
+static_assert(direct_arm_branch(0xe51ff004, 0x10000000, 0x0e000008) == 0xea800000);
+static_assert(direct_arm_branch(0xe51ff004, 0x10000000, 0x0e000004) == 0xe51ff004);
+static_assert(direct_arm_branch(0x859ff000, 0x10000000, 0x12000004) == 0x8a7fffff);
+static_assert(direct_arm_branch(0x859ff000, 0x10000000, 0x12000008) == 0x859ff000);
+static_assert(direct_arm_branch(0xe51ff004, 0x10000000, 0x10000001) == 0xe51ff004);
+GuestAddr emit(Registry& r, std::span<const std::uint32_t> code, std::size_t arm_branch = std::dynamic_extent) {
   auto bytes = code.size_bytes();
-  if (bytes > 4096) throw std::runtime_error("HLE stub exceeds page size");
+  // Each allocation reserves the ELF header before its first instruction.
+  constexpr std::size_t header = 256;
+  if (bytes > 4096 - header) throw std::runtime_error("HLE stub exceeds page payload");
   if (r.used + bytes > 4096) {
     r.page = AddressSpace::get().allocate(4096, kProtRead | kProtWrite | kProtExec, kHleThunkRegion);
     if (!r.page) throw std::bad_alloc();
     // Reserve a readable ELF header at the module base for unwind discovery.
-    r.used = 256;
+    r.used = header;
   }
   auto p = r.page + r.used; r.used += align_up(bytes, 16);
   std::memcpy(g2h(p), code.data(), bytes);
+  if (arm_branch < code.size() && arm_branch + 1 < code.size()) {
+    // Only relocate an explicit PC-relative load of the final literal.
+    // Preserve the condition and all instruction offsets within the stub.
+    const auto load = code[arm_branch];
+    const auto distance = code.size() - arm_branch - 1;
+    const auto expected = distance == 1 ? 0x051ff004u : 0x059ff000u + (distance - 2) * 4;
+    if ((load & 0x0fffffffu) == expected && (load >> 28) != 15) {
+      const auto pc = p + arm_branch * 4;
+      *g2h<std::uint32_t>(pc) = direct_arm_branch(load, static_cast<std::uint32_t>(pc), code.back());
+    }
+  }
   cpu_backend().invalidate(p, bytes, InvalidationCause::code_patch);
   return p;
 }
@@ -315,6 +340,9 @@ GuestAddr make_thunk(std::string_view library, std::string_view name, Handler ha
 GuestAddr code_stub(std::span<const std::uint32_t> instructions, std::string_view) {
   auto& r = registry(); std::lock_guard lock(r.mutex); return emit(r, instructions);
 }
+GuestAddr arm_branch_stub(std::span<const std::uint32_t> instructions, std::string_view, std::size_t index) {
+  auto& r = registry(); std::lock_guard lock(r.mutex); return emit(r, instructions, index);
+}
 GuestAddr code_stub(GuestStub kind, std::string_view name, std::uint32_t argument) {
   process_engine();
   auto code = guest_entry_stub(process_config().isa(), kind, argument);
@@ -358,16 +386,25 @@ namespace {
 const bool trace_xr = venture::environment::getenv("VENTURE_TRACE_XR") != nullptr;
 const bool trace_audio = venture::environment::getenv("VENTURE_TRACE_AUDIO") != nullptr;
 const bool trace_gl = venture::environment::getenv("VENTURE_TRACE_GL") != nullptr;
-void invoke_handler(GuestThread& thread, FunctionId id, const FunctionInfo& f, Registers registers = {}) {
-  if (census_enabled) [[unlikely]] census_hit(id);
-  CallContext ctx(thread, thread.cpu(), f, registers);
+const bool trace_calls = trace_gl || trace_xr || trace_audio;
+
+// Publish even on the hot path. Signal delivery and the stall monitor can
+// inspect this slot independently of optional dispatch diagnostics.
+struct HostCall {
+  std::atomic<std::uint32_t>& slot;
+  std::uint32_t previous;
+  HostCall(GuestThread& thread, FunctionId id)
+      : slot(thread.host_call), previous(slot.load(std::memory_order_relaxed)) {
+    slot.store(id + 1, std::memory_order_relaxed);
+  }
+  ~HostCall() { slot.store(previous, std::memory_order_relaxed); }
+};
+
+void invoke_observed(GuestThread& thread, FunctionId id, const FunctionInfo& f, CallContext& ctx) {
+  if (census_enabled) census_hit(id);
   startup_diagnostics::HleScope startup_scope(thread, thread.cpu(), id);
   shutdown_trace::HleScope shutdown_call(thread, id);
-  struct HostCall {
-    std::atomic<std::uint32_t>& slot; std::uint32_t previous;
-    ~HostCall() { slot.store(previous, std::memory_order_relaxed); }
-  } host_call{thread.host_call, thread.host_call.load(std::memory_order_relaxed)};
-  thread.host_call.store(id + 1, std::memory_order_relaxed);
+  HostCall host_call(thread, id);
   static std::atomic<unsigned> gl_events{0};
   if (trace_gl && (f.name == "glViewport" || f.name == "glScissor" ||
                    f.name == "glBindFramebuffer" || f.name.starts_with("glFramebufferTexture") ||
@@ -383,6 +420,46 @@ void invoke_handler(GuestThread& thread, FunctionId id, const FunctionInfo& f, R
   f.handler(ctx);
   if (trace) log::info("hle-trace", "leave {}!{} result={:#x}", f.library, f.name, ctx.x(0));
 }
+
+bool observing() {
+  // The options are immutable after startup. Read them on first use since
+  // the profiler and diagnostics are initialized in separate translation units.
+  static const bool enabled = trace_calls || census_enabled || startup_diagnostics::enabled ||
+                              shutdown_trace::enabled || profile::enabled;
+  return enabled;
+}
+
+void invoke_plain(GuestThread& thread, const FunctionInfo& f, CallContext& ctx) {
+  HostCall host_call(thread, f.id);
+  f.handler(ctx);
+}
+
+void invoke_handler(GuestThread& thread, FunctionId id, const FunctionInfo& f) {
+  CallContext ctx(thread, thread.cpu(), f);
+  if (observing()) [[unlikely]] return invoke_observed(thread, id, f, ctx);
+  invoke_plain(thread, f, ctx);
+}
+
+bool dispatch_observed(GuestThread& thread, const FunctionInfo& f, CallContext& ctx) {
+  // Diagnostic tracing uses the original single entry/leave boundary.
+  if (f.try_handler && trace_calls) return false;
+  const auto id = f.id;
+  auto invoke = [&] {
+    if (f.try_handler) {
+      startup_diagnostics::HleScope startup_scope(thread, thread.cpu(), id);
+      shutdown_trace::HleScope shutdown_call(thread, id);
+      if (!f.try_handler(ctx)) return false;
+      if (census_enabled) census_hit(id);
+    } else invoke_observed(thread, id, f, ctx);
+    return true;
+  };
+  if (!profile::enabled) return invoke();
+  profile::Activity activity(id);
+  return invoke();
+}
+}
+void invoke_prepared(CallContext& ctx) {
+  invoke_plain(ctx.thread(), ctx.info(), ctx);
 }
 void deliver_memory_fault(GuestThread& thread, FunctionId id, const MemoryFault& fault) {
   const auto& f = function(id);
@@ -433,25 +510,14 @@ bool dispatch_in_jit(GuestThread& thread, FunctionId id) {
 }
 bool dispatch_registered_in_jit(GuestThread& thread, const FunctionInfo& f, Registers registers) {
   if (thread.interrupted.load()) return false;
-  const auto id = f.id;
-  // Diagnostic tracing uses the original single entry/leave boundary.
-  if (f.try_handler && (trace_gl || trace_xr || trace_audio)) return false;
-  auto invoke = [&] {
-    if (f.try_handler) {
-      startup_diagnostics::HleScope startup_scope(thread, thread.cpu(), id);
-      shutdown_trace::HleScope shutdown_call(thread, id);
-      CallContext ctx(thread, thread.cpu(), f, registers);
-      if (!f.try_handler(ctx)) return false;
-      if (census_enabled) [[unlikely]] census_hit(id);
-    } else invoke_handler(thread, id, f, registers);
-    return true;
-  };
-  bool completed;
+  CallContext ctx(thread, thread.cpu(), f, registers);
   try {
-    if (profile::enabled) { profile::Activity activity(id); completed = invoke(); }
-    else completed = invoke();
-  } catch (const std::exception& error) { note_escape(error, id); throw; }
-  if (!completed) return false;
+    if (observing()) [[unlikely]] {
+      if (!dispatch_observed(thread, f, ctx)) return false;
+    } else if (f.try_handler) {
+      if (!f.try_handler(ctx)) return false;
+    } else invoke_plain(thread, f, ctx);
+  } catch (const std::exception& error) { note_escape(error, f.id); throw; }
   // The unresolved-fault guard treats a completed HLE call as guest progress,
   // even when it no longer makes Run return to the thread loop.
   ++thread.cpu_exits;

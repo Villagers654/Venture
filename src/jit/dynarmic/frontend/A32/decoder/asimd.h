@@ -19,6 +19,7 @@
 #include "common/common_types.h"
 
 #include "dynarmic/frontend/decoder/decoder_detail.h"
+#include "dynarmic/frontend/decoder/index_table.h"
 #include "dynarmic/frontend/decoder/matcher.h"
 
 namespace Dynarmic::A32 {
@@ -28,13 +29,35 @@ using ASIMDMatcher = Decoder::Matcher<Visitor, u32>;
 
 template<typename V, typename ReturnType>
 static std::optional<ReturnType> DecodeASIMD(V& visitor, u32 instruction) noexcept {
+    // Ordinary ARM instructions need no walk through the ASIMD rules.
+    constexpr u32 common_mask = 0xf8000000u, common_value = 0xf0000000u;
+    if ((instruction & common_mask) != common_value)
+        return std::nullopt;
+
+    constexpr auto index = [](u32 word) { return ((word >> 8) & 0xf) | ((word >> 19) & 0x70) | ((word << 3) & 0x80); };
+    struct Handler {
+        ReturnType (*fn)(V&, u32);
+        u32 mask;
+        u32 expect;
+    };
+    static constexpr Handler rules[] = {
 #define INST(fn, name, bitstring) \
-    do { \
-        auto const [mask, expect] = DYNARMIC_DECODER_GET_MATCHER(ASIMDMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
-        if ((instruction & mask) == expect) return DYNARMIC_DECODER_GET_MATCHER_FUNCTION(ASIMDMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
-    } while (0);
+    [] { \
+        constexpr auto rule = DYNARMIC_DECODER_GET_MATCHER(ASIMDMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
+        static_assert((std::get<0>(rule) & common_mask) == common_mask && (std::get<1>(rule) & common_mask) == common_value); \
+        return Handler{[](V& visitor, u32 instruction) -> ReturnType { \
+            return DYNARMIC_DECODER_GET_MATCHER_FUNCTION(ASIMDMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
+        }, std::get<0>(rule), std::get<1>(rule)}; \
+    }(),
 #include "./asimd.inc"
 #undef INST
+    };
+    alignas(64) static constexpr auto table = Decoder::BuildIndexTable<256, rules, index>();
+    for (auto row : table[index(instruction)]) {
+        const auto& e = rules[row];
+        if ((instruction & e.mask) == e.expect)
+            return e.fn(visitor, instruction);
+    }
     return std::nullopt;
 }
 

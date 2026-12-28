@@ -1,42 +1,40 @@
 package android.animation;
 
-import android.os.Looper;
-import android.util.AndroidRuntimeException;
-import android.view.Choreographer;
-import java.util.ArrayList;
+import android.view.animation.AccelerateDecelerateInterpolator;
+import android.view.animation.LinearInterpolator;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.WeakHashMap;
 
-/**
- * AOSP frameworks/base/core/java/android/animation/ValueAnimator.java: a timed
- * fraction driven by the starting Looper thread's Choreographer frames (the
- * per-thread AnimationHandler), mapped through an interpolator onto evenly
- * spaced float or int keyframes. A single value animates from 0, as in
- * KeyframeSet.ofFloat/ofInt.
- */
+/** AOSP Android 16 ValueAnimator timing on the starting Looper's frame clock. */
 public class ValueAnimator extends Animator {
   public static final int RESTART = 1, REVERSE = 2, INFINITE = -1;
   private static long frameDelay = 10;
-  private static final TimeInterpolator DEFAULT_INTERPOLATOR =  // AccelerateDecelerateInterpolator
-      input -> (float) (Math.cos((input + 1) * Math.PI) / 2.0) + 0.5f;
+  private static final TimeInterpolator DEFAULT = new AccelerateDecelerateInterpolator();
+  private static final TimeInterpolator LINEAR = new LinearInterpolator();
+  private static final WeakHashMap<DurationScaleChangeListener, Boolean> SCALE_LISTENERS = new WeakHashMap<>();
 
   public interface AnimatorUpdateListener { void onAnimationUpdate(ValueAnimator animation); }
+  public interface DurationScaleChangeListener { void onChanged(float scale); }
 
-  private ArrayList<AnimatorUpdateListener> updateListeners = new ArrayList<>();
+  private static final AnimatorUpdateListener[] NO_LISTENERS = {};
+  private static final PropertyValuesHolder[] NO_VALUES = {};
+  private AnimatorUpdateListener[] updates = NO_LISTENERS;
+  private PropertyValuesHolder[] values = NO_VALUES;
+  // Plain numeric animators neither bind a property nor expose keyframes
+  // until the caller asks for them. These private arrays never change.
   private float[] floats;
   private int[] ints;
+  private Object number;
+  private boolean sampled;
+  private float sampleAt;
   private long duration = 300, startDelay;
   private int repeatCount, repeatMode = RESTART;
-  private TimeInterpolator interpolator = DEFAULT_INTERPOLATOR;
-  private Object value;
-  private float fraction;
-  private long playTime;
-  // Frame-clock state: startTime is the first frame's time minus the play time
-  // already consumed; -1 until the first frame after start or resume.
-  private long startTime = -1, delayStart = -1;
-  private boolean started, running, startNotified;
-  private float overallFraction;  // iterations played, clamped to [0, repeatCount + 1]
-  private Choreographer choreographer;
-  private AnimationHandler handler;  // the starting thread's
-  private Choreographer.FrameCallback frame = this::doFrame;
+  private TimeInterpolator interpolator = DEFAULT;
+  private float fraction, overall;
+  private long playTime, lastTime = -1, delayLeft;
+  private boolean started, running, seek, backwards, ending;
+  private int run;
 
   public ValueAnimator() {}
   public static ValueAnimator ofFloat(float... values) {
@@ -49,17 +47,80 @@ public class ValueAnimator extends Animator {
     a.setIntValues(values);
     return a;
   }
-  public void setFloatValues(float... values) {
-    if (values == null || values.length == 0) return;
-    floats = values.length == 1 ? new float[] {0, values[0]} : values.clone();
+  public static ValueAnimator ofArgb(int... values) {
+    var a = ofInt(values);
+    a.setEvaluator(ArgbEvaluator.INSTANCE);
+    return a;
+  }
+  public static ValueAnimator ofObject(TypeEvaluator evaluator, Object... values) {
+    var a = new ValueAnimator();
+    a.setObjectValues(values);
+    a.setEvaluator(evaluator);
+    return a;
+  }
+  public static ValueAnimator ofPropertyValuesHolder(PropertyValuesHolder... values) {
+    var a = new ValueAnimator();
+    a.setValues(values);
+    return a;
+  }
+  public void setFloatValues(float... data) {
+    if (data == null || data.length == 0) return;
+    if (values.length != 0) {
+      values[0].setFloatValues(data);
+      return;
+    }
+    floats = data.clone();
     ints = null;
+    number = null;
+    sampled = false;
   }
-  public void setIntValues(int... values) {
-    if (values == null || values.length == 0) return;
-    ints = values.length == 1 ? new int[] {0, values[0]} : values.clone();
+  public void setIntValues(int... data) {
+    if (data == null || data.length == 0) return;
+    if (values.length != 0) {
+      values[0].setIntValues(data);
+      return;
+    }
+    ints = data.clone();
     floats = null;
+    number = null;
+    sampled = false;
   }
-  public static boolean areAnimatorsEnabled() { return true; }  // duration scale 1
+  public void setObjectValues(Object... data) {
+    if (data == null || data.length == 0) return;
+    if (values.length == 0) setValues(PropertyValuesHolder.ofObject("", null, data));
+    else values[0].setObjectValues(data);
+  }
+  public void setEvaluator(TypeEvaluator evaluator) {
+    if (evaluator != null && getValues().length != 0) values[0].setEvaluator(evaluator);
+  }
+  public void setValues(PropertyValuesHolder... values) {
+    this.values = values;
+    floats = null;
+    ints = null;
+    number = null;
+    sampled = false;
+    for (var holder : values) holder.unbind();
+  }
+  public PropertyValuesHolder[] getValues() {
+    if (floats != null || ints != null) {
+      PropertyValuesHolder holder = floats != null
+          ? PropertyValuesHolder.ofFloat("", floats) : PropertyValuesHolder.ofInt("", ints);
+      if (sampled) holder.calculate(sampleAt, null);
+      setValues(holder);
+    }
+    return values;
+  }
+
+  // Venture runs at the platform's default duration scale. Keep registration
+  // weak so a listener cannot keep its activity alive.
+  public static boolean areAnimatorsEnabled() { return true; }
+  public static float getDurationScale() { return 1; }
+  public static synchronized boolean registerDurationScaleChangeListener(DurationScaleChangeListener l) {
+    return SCALE_LISTENERS.put(Objects.requireNonNull(l), Boolean.TRUE) == null;
+  }
+  public static synchronized boolean unregisterDurationScaleChangeListener(DurationScaleChangeListener l) {
+    return SCALE_LISTENERS.remove(l) != null;
+  }
   public static long getFrameDelay() { return frameDelay; }
   public static void setFrameDelay(long delay) { frameDelay = delay; }
 
@@ -70,175 +131,285 @@ public class ValueAnimator extends Animator {
   }
   @Override public long getDuration() { return duration; }
   @Override public long getTotalDuration() {
-    return repeatCount == INFINITE ? DURATION_INFINITE : startDelay + duration * (repeatCount + 1);
+    if (repeatCount == INFINITE) return DURATION_INFINITE;
+    long count = repeatCount + 1L;
+    if (duration > (Long.MAX_VALUE - startDelay) / count) return Long.MAX_VALUE;
+    return startDelay + duration * count;
   }
   @Override public long getStartDelay() { return startDelay; }
   @Override public void setStartDelay(long value) { startDelay = Math.max(0, value); }
-  public void setRepeatCount(int value) { repeatCount = value; }
+  public void setRepeatCount(int value) { repeatCount = Math.max(INFINITE, value); }
   public int getRepeatCount() { return repeatCount; }
   public void setRepeatMode(int value) { repeatMode = value; }
   public int getRepeatMode() { return repeatMode; }
-  @Override public void setInterpolator(TimeInterpolator value) {
-    interpolator = value != null ? value : input -> input;  // null means linear
-  }
+  @Override public void setInterpolator(TimeInterpolator value) { interpolator = value == null ? LINEAR : value; }
   @Override public TimeInterpolator getInterpolator() { return interpolator; }
-  public Object getAnimatedValue() { return value; }
+  public Object getAnimatedValue() {
+    if (values.length != 0) return values[0].animatedValue();
+    if (number == null && (floats != null || ints != null)) number = numericValue();
+    return number;
+  }
+  private Object numericValue() {
+    int count = floats != null ? floats.length : ints.length;
+    float t = sampleAt;
+    int i = 0;
+    if (count > 2) {
+      // Use the same rounded fractions as explicit, evenly spaced keyframes.
+      int last = count - 1;
+      float scaled = t * last;
+      i = Math.max(0, Math.min(last - 1, (int) scaled));
+      if ((last & (last - 1)) == 0) {
+        // A power-of-two interval has an exact binary representation.
+        t = scaled - i;
+      } else {
+        while (i > 0 && t < (float) i / last) --i;
+        while (i + 1 < last && t >= (float) (i + 1) / last) ++i;
+        float start = (float) i / last, end = (float) (i + 1) / last;
+        t = end == start ? 1 : (t - start) / (end - start);
+      }
+    }
+    if (floats != null) {
+      if (!sampled) return 0f;
+      if (count == 1) return 0f + t * floats[0];
+      return floats[i] + t * (floats[i + 1] - floats[i]);
+    }
+    if (!sampled) return 0;
+    if (count == 1) return (int) (t * ints[0]);
+    return ints[i] + (int) (t * (ints[i + 1] - ints[i]));
+  }
+  public Object getAnimatedValue(String propertyName) {
+    if (values.length == 0) return "".equals(propertyName) ? getAnimatedValue() : null;
+    for (int i = values.length - 1; i >= 0; --i) {
+      if (Objects.equals(values[i].getPropertyName(), propertyName)) return values[i].animatedValue();
+    }
+    return null;
+  }
   public float getAnimatedFraction() { return fraction; }
   public long getCurrentPlayTime() { return playTime; }
-  public void addUpdateListener(AnimatorUpdateListener listener) { updateListeners.add(listener); }
-  public void removeUpdateListener(AnimatorUpdateListener listener) { updateListeners.remove(listener); }
-  public void removeAllUpdateListeners() { updateListeners.clear(); }
+  public void setCurrentPlayTime(long time) { setCurrentFraction(duration == 0 ? 1 : (float) time / duration); }
+  public void setCurrentFraction(float value) {
+    overall = clampFraction(value);
+    playTime = (long) (duration * overall);
+    seek = !started;
+    lastTime = -1;
+    animateValue(iterationFraction(overall, backwards));
+  }
+
+  // Publish a new snapshot when listeners change.
+  public void addUpdateListener(AnimatorUpdateListener listener) {
+    int n = updates.length;
+    updates = Arrays.copyOf(updates, n + 1);
+    updates[n] = listener;
+  }
+  public void removeUpdateListener(AnimatorUpdateListener listener) {
+    for (int i = 0; i < updates.length; ++i) {
+      if (!Objects.equals(updates[i], listener)) continue;
+      var next = Arrays.copyOf(updates, updates.length - 1);
+      System.arraycopy(updates, i + 1, next, i, next.length - i);
+      updates = next;
+      break;
+    }
+  }
+  public void removeAllUpdateListeners() { updates = NO_LISTENERS; }
   @Override public boolean isRunning() { return running; }
   @Override public boolean isStarted() { return started; }
-
-  private static void requireLooper() {
-    if (Looper.myLooper() == null)
-      throw new AndroidRuntimeException("Animators may only be run on Looper threads");
-  }
-  @Override public void start() {
+  @Override public void start() { start(false); }
+  private void start(boolean reverse) {
     requireLooper();
-    if (started) cancelFrames();
+    int current = ++run;
+    clearPause();
+    backwards = reverse;
     started = true;
-    running = false;
-    startNotified = false;
-    overallFraction = 0;
-    playTime = 0;
-    startTime = -1;
-    choreographer = Choreographer.getInstance();
-    if (handler != null) handler.remove(this);
-    handler = AnimationHandler.getInstance();
-    handler.add(this);
-    if (startDelay == 0) {
+    running = ending = false;
+    lastTime = -1;
+    if (!seek) overall = 0;
+    else if (reverse && overall != 0)
+      overall = repeatCount == INFINITE ? 1 - overall % 1 : repeatCount + 1f - overall;
+    playTime = (long) (duration * overall);
+    delayLeft = seek || reverse ? 0 : startDelay;
+    seek = false;
+    requestFrames();
+    if (delayLeft == 0) {
       beginRunning();
-      animateValue(0);
-    } else {
-      delayStart = -1;
+      if (started && current == run) animateValue(iterationFraction(overall, backwards));
     }
-    choreographer.postFrameCallback(frame);
   }
   private void beginRunning() {
+    if (running) return;
     running = true;
-    if (startNotified) return;
-    startNotified = true;
-    var listeners = getListeners();
-    if (listeners != null)
-      for (var l : new ArrayList<>(listeners)) l.onAnimationStart(this, false);
+    Object target = target();
+    if (target != null) for (var holder : values) holder.prepare(target);
+    notifyStart(backwards);
   }
   @Override public void end() {
     requireLooper();
-    if (!running) {
-      started = true;
-      beginRunning();
-    }
-    boolean backward = repeatMode == REVERSE && repeatCount > 0 && repeatCount % 2 == 1;
-    animateValue(backward ? 0 : 1);
-    finish();
+    if (ending) return;
+    int current = run;
+    ending = started = true;
+    beginRunning();
+    if (run != current) return;
+    boolean reverseEnd = repeatMode == REVERSE && repeatCount > 0 && (repeatCount & 1) != 0;
+    animateValue(reverseEnd != backwards ? 0 : 1);
+    if (run == current) finish();
   }
   @Override public void cancel() {
     requireLooper();
-    if (!started && !running) return;
-    if (!startNotified) beginRunning();
-    var listeners = getListeners();
-    if (listeners != null)
-      for (var l : new ArrayList<>(listeners)) l.onAnimationCancel(this);
-    finish();
+    if (!started || ending) return;
+    int current = run;
+    ending = true;
+    beginRunning();
+    if (run != current) return;
+    notifyCancel();
+    if (run == current) finish();
+  }
+  public void reverse() {
+    if (!started) start(true);
+    else if (!running) {
+      backwards = !backwards;
+      end();
+    } else {
+      // Mirror the position within this iteration, retaining the current value.
+      int iteration = iteration(overall);
+      overall = iteration + 1 - (overall - iteration);
+      playTime = (long) (duration * overall);
+      lastTime = -1;
+      backwards = !backwards;
+    }
   }
   @Override public void pause() {
-    boolean wasPaused = isPaused();
     super.pause();
-    if (!wasPaused && isPaused()) startTime = -1;  // play time is kept; resume restarts the clock
+    if (isPaused()) lastTime = -1;
   }
   @Override public void resume() {
     boolean wasPaused = isPaused();
     super.resume();
-    // AOSP addAnimationCallback registers the animator with its AnimationHandler at
-    // most once; a paused start delay resumes too.
-    if (wasPaused && !isPaused() && started && choreographer != null) {
-      choreographer.removeFrameCallback(frame);
-      choreographer.postFrameCallback(frame);
-    }
-  }
-  private void cancelFrames() {
-    if (choreographer != null) choreographer.removeFrameCallback(frame);
+    if (wasPaused && !isPaused() && handler != null) handler.requestFrame();
   }
   private void finish() {
-    cancelFrames();
-    if (handler != null) handler.remove(this);
-    boolean notify = started || running;
-    started = running = false;
-    startNotified = false;
-    if (!notify) return;
-    var listeners = getListeners();
-    if (listeners != null)
-      for (var l : new ArrayList<>(listeners)) l.onAnimationEnd(this, false);
+    stopFrames();
+    boolean reverse = backwards;
+    started = running = ending = backwards = seek = false;
+    clearPause();
+    ++run;
+    notifyEnd(reverse);
   }
-  private void doFrame(long frameTimeNanos) {
+
+  @Override void doFrame(long now) {
     if (!started || isPaused()) return;
-    long now = frameTimeNanos / 1_000_000;
+    long elapsed = lastTime < 0 ? 0 : Math.max(0, now - lastTime);
+    lastTime = now;
     if (!running) {
-      if (delayStart < 0) delayStart = now;
-      if (now - delayStart < startDelay) {
-        choreographer.postFrameCallback(frame);
+      if (elapsed < delayLeft) {
+        delayLeft -= elapsed;
         return;
       }
+      elapsed -= delayLeft;
+      int current = run;
       beginRunning();
-      startTime = now;
+      if (!started || run != current) return;
     }
-    if (startTime < 0) startTime = now - playTime;
-    playTime = now - startTime;
-    // AOSP animateBasedOnTime: one onAnimationRepeat for a frame that enters a new
-    // iteration, done once the overall fraction reaches repeatCount + 1; a zero
-    // duration skips to the end regardless of the repeat count.
-    float overall = duration > 0 ? (float) playTime / duration : 1f;
-    boolean lastIterationFinished = repeatCount != INFINITE && overall >= repeatCount + 1;
-    boolean done = duration == 0 || lastIterationFinished;
-    if (!done && (int) overall > (int) overallFraction) {
-      var listeners = getListeners();
-      if (listeners != null)
-        for (var l : new ArrayList<>(listeners)) l.onAnimationRepeat(this);
+    long at = playTime > Long.MAX_VALUE - elapsed ? Long.MAX_VALUE : playTime + elapsed;
+    advance(at, duration == 0 || repeatCount != INFINITE && (float) at / duration >= repeatCount + 1f, backwards);
+  }
+
+  @Override void seekTo(long time) {
+    overall = clampFraction(duration == 0 ? 1 : (float) time / duration);
+    playTime = time;
+    animateValue(iterationFraction(overall, false));
+  }
+
+  @Override void resetBeforeStart() {
+    overall = 0;
+    playTime = 0;
+    animateValue(0);
+  }
+
+  // A set supplies an absolute position, negative during the start delay.
+  // The direction affects callbacks, not interpolation of this position.
+  @Override void drive(long at, boolean reverse, boolean done) {
+    int current = run;
+    backwards = reverse;
+    if (!started) {
+      started = true;
+      clearPause();
+      seek = false;
     }
-    overallFraction = clampFraction(overall);
-    animateValue(iterationFraction(overallFraction));
-    if (done) finish();
-    else if (started) choreographer.postFrameCallback(frame);
+    if (at < 0 || isPaused()) return;
+    if (!running) {
+      overall = duration == 0 ? 0 : (float) at / duration;
+      playTime = at;
+      beginRunning();
+    }
+    if (started && run == current) advance(at, done, false);
   }
-  private float clampFraction(float fraction) {
-    fraction = Math.max(0f, fraction);
-    return repeatCount == INFINITE ? fraction : Math.min(fraction, repeatCount + 1);
+  private void advance(long time, boolean done, boolean mirror) {
+    int current = run;
+    playTime = time;
+    float next = duration == 0 ? (backwards && !mirror ? 0 : 1) : (float) time / duration;
+    if (!done && (int) next != (int) overall) {
+      notifyRepeat();
+      if (run != current) return;
+    }
+    overall = clampFraction(next);
+    animateValue(iterationFraction(overall, mirror));
+    if (done && started && current == run) finish();
   }
-  // AOSP getCurrentIterationFraction: a positive whole overall fraction completes the
-  // previous iteration (fraction 1) rather than starting the next one at 0.
-  private float iterationFraction(float overall) {
-    int iteration = (int) Math.floor(overall);
-    if (overall == iteration && overall > 0) --iteration;
-    float current = overall - iteration;
-    return repeatMode == REVERSE && iteration % 2 == 1 ? 1f - current : current;
+  private float clampFraction(float f) {
+    f = Math.max(0, f);
+    return repeatCount == INFINITE ? f : Math.min(f, repeatCount + 1f);
   }
+  private int iteration(float f) {
+    int i = (int) f;
+    return f == i && i > 0 ? i - 1 : i;
+  }
+  private float iterationFraction(float f, boolean reverse) {
+    // A positive whole fraction is the end of the iteration just completed.
+    int index = iteration(f);
+    float local = f - index;
+    boolean odd = repeatMode == REVERSE && (index & 1) != 0;
+    return odd != reverse ? 1 - local : local;
+  }
+  Object target() { return null; }
   void animateValue(float linear) {
     fraction = interpolator.getInterpolation(linear);
-    value = valueAt(fraction);
-    for (var l : new ArrayList<>(updateListeners)) l.onAnimationUpdate(this);
-  }
-  private Object valueAt(float f) {
-    int count = floats != null ? floats.length : ints != null ? ints.length : 0;
-    if (count == 0) return null;
-    // Evenly spaced keyframes; fractions outside [0, 1] extrapolate the end intervals.
-    float scaled = f * (count - 1);
-    int i = Math.max(0, Math.min(count - 2, (int) Math.floor(scaled)));
-    float local = scaled - i;
-    if (floats != null) return floats[i] + local * (floats[i + 1] - floats[i]);
-    return ints[i] + (int) (local * (ints[i + 1] - ints[i]));
+    if (floats != null || ints != null) {
+      sampled = true;
+      sampleAt = fraction;
+      number = null;
+      for (var listener : updates) listener.onAnimationUpdate(this);
+      return;
+    }
+    int current = run;
+    var holders = values;
+    Object target = target();
+    PropertyValuesHolder previous = null;
+    for (var holder : holders) {
+      if (target != null) holder.prepare(target);
+      holder.calculate(fraction, previous);
+      previous = holder;
+    }
+    for (var listener : updates) listener.onAnimationUpdate(this);
+    if (target != null) {
+      for (var holder : holders) {
+        // A callback or a setter may have ended, restarted or retargeted
+        // this animation. Don't apply the rest of a superseded frame.
+        if (run != current || target != target() || holders != values) break;
+        holder.apply(target);
+      }
+    }
   }
   @Override public ValueAnimator clone() {
     var copy = (ValueAnimator) super.clone();
-    copy.updateListeners = new ArrayList<>(updateListeners);
-    copy.floats = floats == null ? null : floats.clone();
-    copy.ints = ints == null ? null : ints.clone();
-    copy.started = copy.running = copy.startNotified = false;
-    copy.startTime = copy.delayStart = -1;
-    copy.choreographer = null;
-    copy.handler = null;
-    copy.frame = copy::doFrame;
+    if (values.length != 0) copy.values = values.clone();
+    for (int i = 0; i < values.length; ++i) copy.values[i] = values[i].clone();
+    copy.started = copy.running = copy.ending = copy.backwards = copy.seek = false;
+    copy.lastTime = -1;
+    copy.playTime = copy.run = 0;
+    copy.fraction = copy.overall = 0;
     return copy;
+  }
+  @Override public String toString() {
+    return getClass().getSimpleName() + "@" + Integer.toHexString(System.identityHashCode(this))
+        + " " + (floats != null ? Arrays.toString(floats) : ints != null ? Arrays.toString(ints) : Arrays.toString(values));
   }
 }

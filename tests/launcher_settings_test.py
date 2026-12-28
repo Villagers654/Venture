@@ -23,6 +23,19 @@ with tempfile.TemporaryDirectory(prefix="venture-settings-cli-") as temporary:
     def run(*args):
         return command("settings", *args)
     assert run()["passthrough"] is True  # on by default
+    assert run()["cache-folder"] == "default"
+    cache = root / "Venture files"
+    run("set", "cache-folder", str(cache))
+    assert Path(run()["cache-folder"]) == cache
+    assert Path(json.loads((root / "settings.json").read_text())["cacheDirectory"]) == cache
+    assert (cache / ".venture-cache").is_dir()
+    assert not list((cache / ".venture-cache").iterdir())
+    rejected = subprocess.run([binary, "--offline", "--json", "settings", "set", "cache-folder",
+                               str(root / "settings.json")], env=env, capture_output=True, text=True, timeout=30)
+    assert rejected.returncode != 0 and Path(run()["cache-folder"]) == cache
+    run("set", "cache-folder", "default")
+    assert run()["cache-folder"] == "default"
+    assert "cacheDirectory" not in json.loads((root / "settings.json").read_text())
     frame = sys.platform == "linux" and platform.machine() == "aarch64"
     assert run()["mirror"] == ("off" if frame else "cropped") and run()["mirror-eye"] == "left"
     run("set", "mirror-eye", "right")

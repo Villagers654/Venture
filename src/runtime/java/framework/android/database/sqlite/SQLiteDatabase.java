@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
@@ -35,13 +36,18 @@ public final class SQLiteDatabase extends SQLiteClosable {
   private static final class Transaction {
     final Transaction parent;
     boolean marked, childFailed;
-    Transaction(Transaction parent) { this.parent = parent; }
+    final SQLiteTransactionListener listener;
+    Transaction(Transaction parent, SQLiteTransactionListener listener) {
+      this.parent = parent;
+      this.listener = listener;
+    }
   }
 
   private final String path;
   private final int flags;
   private final CursorFactory factory;
-  private final ReentrantLock connection = new ReentrantLock();
+  private final ReentrantLock connection = new ReentrantLock(true);
+  private final AtomicInteger waitingStatements = new AtomicInteger();
   private volatile long handle;
   private Transaction transaction;
   private volatile boolean writeAheadLogging;
@@ -334,8 +340,14 @@ public final class SQLiteDatabase extends SQLiteClosable {
     return rawQueryWithFactory(cursorFactory, sql, selectionArgs, editTable);
   }
 
-  public void beginTransaction() { begin("BEGIN EXCLUSIVE;"); }
-  public void beginTransactionNonExclusive() { begin("BEGIN IMMEDIATE;"); }
+  public void beginTransaction() { beginTransactionWithListener(null); }
+  public void beginTransactionNonExclusive() { beginTransactionWithListenerNonExclusive(null); }
+  public void beginTransactionWithListener(SQLiteTransactionListener listener) {
+    begin("BEGIN EXCLUSIVE;", listener);
+  }
+  public void beginTransactionWithListenerNonExclusive(SQLiteTransactionListener listener) {
+    begin("BEGIN IMMEDIATE;", listener);
+  }
   public void setTransactionSuccessful() {
     requireTransaction();
     if (transaction.marked)
@@ -348,12 +360,23 @@ public final class SQLiteDatabase extends SQLiteClosable {
     try {
       var top = transaction;
       boolean successful = top.marked && !top.childFailed;
-      transaction = top.parent;
-      if (transaction != null) {
-        if (!successful) transaction.childFailed = true;
-      } else {
-        allowSnapshot = false;
-        SQLiteNative.execute(open(), successful ? "COMMIT;" : "ROLLBACK;", null, SQLiteNative.RESULT_NONE);
+      // Run callbacks inside the transaction so a failed commit callback rolls back its writes.
+      try {
+        if (top.listener != null) {
+          if (successful) top.listener.onCommit();
+          else top.listener.onRollback();
+        }
+      } catch (RuntimeException | Error e) {
+        successful = false;
+        throw e;
+      } finally {
+        transaction = top.parent;
+        if (transaction != null) {
+          if (!successful) transaction.childFailed = true;
+        } else {
+          allowSnapshot = false;
+          SQLiteNative.execute(open(), successful ? "COMMIT;" : "ROLLBACK;", null, SQLiteNative.RESULT_NONE);
+        }
       }
     } finally {
       connection.unlock();  // releases the hold taken by begin()
@@ -373,14 +396,16 @@ public final class SQLiteDatabase extends SQLiteClosable {
       "(?i)\\b(?:changes|total_changes|last_insert_rowid)\\b[`'\"\\]]?\\s*(?:\\(|/\\*|--)"
       + "|\\b(?:temp(?:orary)?|sqlite_temp_master|sqlite_temp_schema|pragma_\\w+)\\b");
   private static final Pattern JOURNAL_CHANGE = Pattern.compile("(?i)^PRAGMA\\s+(?:main\\.)?journal_mode\\s*[=(]");
+  // ANALYZE and PRAGMA optimize can update planner statistics. Retire
+  // the old reader so the next transaction sees them on a new connection.
   private static final Pattern MAINTENANCE = Pattern.compile(
-      "(?i)^PRAGMA\\s+(?:main\\.)?(?:wal_checkpoint|auto_vacuum|incremental_vacuum)\\b");
+      "(?i)^(?:ANALYZE|PRAGMA\\s+(?:main\\.)?(?:wal_checkpoint|auto_vacuum|incremental_vacuum|optimize))\\b");
   // These PRAGMAs run on the primary and do not change the result of a plain SELECT.
   private static final Pattern READ_NEUTRAL_PRAGMA = Pattern.compile(
       "(?i)^PRAGMA\\s+(?:main\\.)?(?:journal_mode\\s*;?$|(?:user_version|schema_version|table_info|table_xinfo|"
       + "index_info|index_list|index_xinfo|foreign_keys|foreign_key_list|integrity_check|database_list|"
       + "page_size|max_page_count|page_count|synchronous|busy_timeout|cache_size|wal_autocheckpoint|"
-      + "journal_size_limit|quick_check|freelist_count|mmap_size)\\b)");
+      + "journal_size_limit|quick_check|freelist_count|mmap_size|analysis_limit)\\b)");
   private void retireReader() {
     allowSnapshot = false;
     synchronized (readerLock) {
@@ -408,6 +433,14 @@ public final class SQLiteDatabase extends SQLiteClosable {
     // the next transaction. Neither VACUUM nor a checkpoint adds private state.
     retireReader();
   }
+  // A stream of back-to-back transactions can otherwise starve a queued
+  // statement. Let short operations take a free connection immediately.
+  private void lockStatement() {
+    if (connection.tryLock()) return;
+    waitingStatements.incrementAndGet();
+    try { connection.lock(); }
+    finally { waitingStatements.decrementAndGet(); }
+  }
   // Both statement construction and execution need the same routing rule.
   private interface Read<T> { T run(long db); }
   private <T> T read(String sql, Read<T> operation) {
@@ -424,7 +457,7 @@ public final class SQLiteDatabase extends SQLiteClosable {
         }
       }
     }
-    connection.lock();
+    lockStatement();
     try {
       beforePrimary(sql);
       return operation.run(open());
@@ -435,7 +468,7 @@ public final class SQLiteDatabase extends SQLiteClosable {
   }
   long execute(String sql, Object[] args, int result) {
     if (executeSpecial(sql)) return 0;
-    connection.lock();
+    lockStatement();
     try {
       beforePrimary(sql);
       // execSQL rejects the result row even if SQLite already switched modes.
@@ -475,15 +508,28 @@ public final class SQLiteDatabase extends SQLiteClosable {
     }
     return true;
   }
-  private void begin(String sql) {
-    connection.lock();  // held until the matching endTransaction()
+  private void begin(String sql, SQLiteTransactionListener listener) {
+    // Use the fair queue when a statement is waiting. Contending writers
+    // can still start consecutive transactions if nobody needs a turn.
+    if (waitingStatements.get() != 0 || !connection.tryLock()) connection.lock();
     try {
       if (transaction == null) {
         SQLiteNative.execute(open(), sql, null, SQLiteNative.RESULT_NONE);
         allowSnapshot = writeAheadLogging && !primaryOnly;
       }
-      transaction = new Transaction(transaction);
-    } catch (RuntimeException e) {
+      if (listener != null) {
+        try {
+          listener.onBegin();
+        } catch (RuntimeException | Error e) {
+          if (transaction == null) {
+            allowSnapshot = false;
+            SQLiteNative.execute(open(), "ROLLBACK;", null, SQLiteNative.RESULT_NONE);
+          }
+          throw e;
+        }
+      }
+      transaction = new Transaction(transaction, listener);
+    } catch (RuntimeException | Error e) {
       connection.unlock();
       throw e;
     }

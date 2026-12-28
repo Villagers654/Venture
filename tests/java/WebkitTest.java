@@ -50,6 +50,7 @@ public final class WebkitTest {
       System.out.println("WebKit integration passed");
       return;
     }
+    devTools();
     webView();
     WebComponentTest.run();
     cookies();
@@ -57,6 +58,101 @@ public final class WebkitTest {
     helpers();
     check(!new android.media.AudioManager().isVolumeFixed(), "Quest media volume is adjustable");
     System.out.println("WebkitTest: " + checks + " checks passed");
+  }
+
+  private static android.net.LocalSocket devTools(String path, boolean upgrade) throws Exception {
+    var socket = new android.net.LocalSocket();
+    var address = new android.net.LocalSocketAddress("webview_devtools_remote_" + android.os.Process.myPid());
+    socket.connect(address);
+    check(socket.isConnected() && socket.getRemoteSocketAddress() == address, "debug socket connected");
+    var out = new java.io.DataOutputStream(socket.getOutputStream());
+    out.writeBytes("GET " + path + " HTTP/1.1\r\nHost: localhost\r\n");
+    if (upgrade) out.writeBytes("Connection: Upgrade\r\nUpgrade: websocket\r\n"
+        + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n");
+    out.writeBytes("\r\n");
+    return socket;
+  }
+
+  private static org.json.JSONArray pages() throws Exception {
+    try (var socket = devTools("/json/list", false)) {
+      String response = new String(socket.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+      check(response.startsWith("HTTP/1.1 200"), "page list response");
+      return new org.json.JSONArray(response.split("\r\n\r\n", 2)[1]);
+    }
+  }
+
+  private static void debugPage(WebView view) throws Exception {
+    WebView.setWebContentsDebuggingEnabled(true);
+    try {
+      var page = pages().getJSONObject(0);
+      check(page.getString("url").equals(onMain(view::getUrl)), "current page URL");
+      String path = java.net.URI.create(page.getString("webSocketDebuggerUrl")).getPath();
+      try (var socket = devTools(path, true)) {
+        var in = new java.io.DataInputStream(socket.getInputStream());
+        var headers = new StringBuilder();
+        while (!headers.toString().endsWith("\r\n\r\n")) headers.append((char) in.readUnsignedByte());
+        check(headers.toString().contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "WebSocket handshake");
+        check(!pages().getJSONObject(0).has("webSocketDebuggerUrl"), "attached page excluded from polling");
+        var out = socket.getOutputStream();
+        byte[] command = """
+            {"id":7,"method":"Runtime.evaluate","params":{"expression":"6 * 7"}}
+            """.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        out.write(0x81);
+        out.write(0x80 | command.length);
+        byte[] mask = {1, 2, 3, 4};
+        out.write(mask);
+        for (int i = 0; i < command.length; ++i) out.write(command[i] ^ mask[i % 4]);
+        out.flush();
+        check(in.readUnsignedByte() == 0x81, "text response");
+        String text = new String(in.readNBytes(in.readUnsignedByte()), java.nio.charset.StandardCharsets.UTF_8);
+        var response = new org.json.JSONObject(text);
+        check(response.getInt("id") == 7 && response.getJSONObject("result").getJSONObject("result")
+            .getInt("value") == 42, "evaluation routed to the selected WebView");
+        WebView.setWebContentsDebuggingEnabled(false);
+        check(in.read() == -1, "debugging disabled closes session");
+      }
+    } finally {
+      WebView.setWebContentsDebuggingEnabled(false);
+    }
+  }
+
+  private static void devTools() throws Exception {
+    var view = onMain(() -> {
+      var v = new WebView(new android.content.Context()) {
+        @Override public void evaluateJavascript(String script, ValueCallback<String> callback) {
+          callback.onReceiveValue(Looper.myLooper() == Looper.getMainLooper() && script.equals("6 * 7") ? "42" : "0");
+        }
+      };
+      v.loadUrl("about:blank");
+      return v;
+    });
+    debugPage(view);
+    onMain(() -> { view.destroy(); return null; });
+    WebView.setWebContentsDebuggingEnabled(true);
+    try {
+      check(pages().length() == 0, "destroyed page removed");
+      try (var idle = new android.net.LocalSocket()) {
+        idle.connect(new android.net.LocalSocketAddress("webview_devtools_remote"));
+        WebView.setWebContentsDebuggingEnabled(false);
+        check(idle.getInputStream().read() == -1, "disable closes idle discovery connections");
+      }
+      refused(new android.net.LocalSocketAddress("webview_devtools_remote_" + android.os.Process.myPid()));
+      WebView.setWebContentsDebuggingEnabled(true);
+      refused(new android.net.LocalSocketAddress("webview_devtools_remote_0"));
+      refused(new android.net.LocalSocketAddress("webview_devtools_remote",
+          android.net.LocalSocketAddress.Namespace.FILESYSTEM));
+    } finally {
+      WebView.setWebContentsDebuggingEnabled(false);
+    }
+  }
+
+  private static void refused(android.net.LocalSocketAddress address) throws Exception {
+    try (var socket = new android.net.LocalSocket()) {
+      socket.connect(address);
+      throw new AssertionError("unexpected connection to " + address.getName());
+    } catch (java.io.IOException expected) {
+      check("Connection refused".equals(expected.getMessage()), "refused " + address.getName());
+    }
   }
 
   // Opt-in integration test. Run twice with the same directory to exercise offline reuse.
@@ -85,6 +181,7 @@ public final class WebkitTest {
     try {
       check("\"answer42\"".equals(result.get(120, TimeUnit.SECONDS)), "JavaScript evaluated in loaded page");
       check("answer".equals(onMain(view::getTitle)), "title from WebKit");
+      debugPage(view);
       var bitmap = android.graphics.Bitmap.createBitmap(320, 240, android.graphics.Bitmap.Config.ARGB_8888);
       var canvas = new android.graphics.Canvas(bitmap);
       for (int i = 0; i < 100; i++) {

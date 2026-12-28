@@ -1,13 +1,21 @@
 #include "cpu/portable_cache.h"
+#include "cpu/cache_backlog.h"
 #include "cpu/jit_backend.h"
+#if VENTURE_JIT_PORTABLE_BLOCKS
+#include <dynarmic/backend/x64/shared_code.h>
+#endif
 #include "common/environment.h"
 #include "common/file_ops.h"
+#include "common/game_cache.h"
 #include "common/log.h"
 #include "common/paths.h"
 #include "core/linker.h"
 #include "core/process.h"
+#include "platform/cpu_affinity.h"
+#include "platform/thread_priority.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -17,12 +25,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <shared_mutex>
 #include <array>
 #include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
@@ -59,7 +69,7 @@ std::string stats_report() {
 #endif
 }
 
-constexpr char kMagic[4] = {'V', 'P', 'C', '5'};
+constexpr char kMagic[4] = {'V', 'P', 'C', '6'};
 // Records are LZ4-compressed against a dictionary: the first record of every file (this
 // descriptor), the first 64 KiB of blocks it stored. Blocks are a few hundred bytes, too
 // small to compress well alone (1.3x); with the dictionary they shrink 1.65x.
@@ -68,7 +78,7 @@ constexpr std::size_t kDictionarySize = 64 * 1024;
 // A mark (mark_explored): every block record before it has had its successors explored by
 // background translation, except the descriptors it lists (u64 each). The last one counts.
 constexpr std::uint64_t kExploredDescriptor = ~1ull;
-// One title's whole-library translation (cpu/pretranslate.cpp) fits; all titles share kTotalLimit.
+// One title's whole-library translation fits; titles in a library share kTotalLimit.
 constexpr std::uint64_t kFileLimit = 4ull * 1024 * 1024 * 1024;
 constexpr std::uint64_t kTotalLimit = 24ull * 1024 * 1024 * 1024;
 constexpr std::uint32_t kRecordLimit = 4 * 1024 * 1024;
@@ -117,17 +127,20 @@ std::uint64_t fingerprint() {
   h = fnv(h, &time, sizeof(time));
   // The options that change emitted code (cpu/dynarmic_backend.cpp).
   for (const char* name : {"VENTURE_HLE_THUNK_METADATA", "VENTURE_JIT_ADDRESS_FOLD", "VENTURE_JIT_ADJACENT_LINKS",
-                           "VENTURE_JIT_BLOCK_ALIGN", "VENTURE_JIT_BOUNDED_HALT",
+                           "VENTURE_JIT_BIASED_STATE", "VENTURE_JIT_BLOCK_ALIGN", "VENTURE_JIT_BOUNDED_HALT",
                            "VENTURE_JIT_COLD_ABORT_STATE", "VENTURE_JIT_COLD_REGION", "VENTURE_JIT_COMPACT_LINKS", "VENTURE_JIT_DEFER_IC", "VENTURE_JIT_DISABLED_HOST_FEATURES",
-                           "VENTURE_JIT_DISPATCH_BITS", "VENTURE_JIT_EXCLUSIVE_ELISION", "VENTURE_JIT_EXCLUSIVE_GENERATIONS", "VENTURE_JIT_FRAME_CHAIN",
+                           "VENTURE_JIT_DIRECT_CONDITIONS", "VENTURE_JIT_DISPATCH_BITS", "VENTURE_JIT_EXCLUSIVE_ELISION", "VENTURE_JIT_EXCLUSIVE_GENERATIONS", "VENTURE_JIT_FRAME_CHAIN",
                            "VENTURE_JIT_HOST_RETURNS", "VENTURE_JIT_INLINE_ATOMICS", "VENTURE_JIT_INLINE_DISPATCH", "VENTURE_JIT_INLINE_RSB_POP",
-                           "VENTURE_JIT_LOCKED_EXCLUSIVE_LOADS", "VENTURE_JIT_LOW_LANE_ALIAS", "VENTURE_JIT_NZCV_LIVENESS", "VENTURE_JIT_RECIP_ESTIMATE_CALL",
+                           "VENTURE_JIT_LOCKED_EXCLUSIVE_LOADS", "VENTURE_JIT_LOOP_LINKS", "VENTURE_JIT_LOW_LANE_ALIAS", "VENTURE_JIT_NZCV_LIVENESS", "VENTURE_JIT_RECIP_ESTIMATE_CALL",
                            "VENTURE_JIT_REDUCED_ERROR_FP", "VENTURE_JIT_SITE_CACHE", "VENTURE_JIT_SVC_RETURN_LINK", "VENTURE_PROFILE_OUTLINED_ATOMICS"}) {
     const auto* value = environment::getenv(name);
     h = fnv(h, name);
     h = fnv(h, value ? std::string_view(value) : std::string_view("unset"));
   }
 #if defined(__x86_64__) || defined(_M_X64)
+  // A scan opt-out must also bypass saved grouped loops.
+  if (const auto* scans = environment::getenv("VENTURE_JIT_SCAN_LOOPS"); scans && std::string_view(scans) == "0")
+    h = fnv(h, "VENTURE_JIT_SCAN_LOOPS=0");
   unsigned regs[4]{};
   // The default return path also depends on the CPU vendor (leaf 0).
   for (const unsigned leaf : {0x0u, 0x1u, 0x7u, 0x80000001u}) {
@@ -140,6 +153,9 @@ std::uint64_t fingerprint() {
   // The diagnostic mask is already in the option list above.
   const auto features = jit_backend::portable::GetHostFeatures();
   h = fnv(h, &features, sizeof(features));
+  // Explicitly disabling leaf calls must also disable previously folded blocks.
+  if (const auto* leaves = environment::getenv("VENTURE_JIT_INLINE_LEAVES"); leaves && std::string_view(leaves) == "0")
+    h = fnv(h, "VENTURE_JIT_INLINE_LEAVES=0");
   // Opt-in host returns also depend on the process shadow-stack policy.
   if (const auto* returns = environment::getenv("VENTURE_JIT_HOST_RETURNS"); returns && std::string_view(returns) == "1") {
     const bool shadow_stack = platform::user_shadow_stack_active();
@@ -224,6 +240,55 @@ struct Header {
 };
 static_assert(sizeof(Header) == 16);
 
+// VPC6 keeps one compact directory in front of each group of compressed
+// blocks. Opening a large cache visits the directories and skips all the
+// payloads. Each payload starts with its own four-byte check. This lets a
+// later install read both the check and the compressed data in one place.
+//
+// [Header: directory byte count and check][entries + sentinel][payloads]
+// Entries locate their payload relative to themselves. The next entry
+// locates its end, including for the last block. A live writer can index an
+// entry with one pointer. Reopening caches the payload offset and size in
+// the same eight bytes so no second directory lookup is needed.
+constexpr std::uint64_t kDirectoryDescriptor = ~2ull;
+constexpr std::size_t kGroupEntries = 2048;
+constexpr std::size_t kGroupData = 1 << 20;
+struct DirectoryEntry {
+  using Key = std::array<std::uint8_t, 8>;
+  Key key; // byte array to avoid padding between entries
+  std::uint32_t distance;
+  std::uint64_t descriptor() const { return std::bit_cast<std::uint64_t>(key); }
+};
+static_assert(sizeof(DirectoryEntry) == 12);
+
+struct Location {
+  std::uint32_t offset, size;
+};
+static_assert(sizeof(Location) == 8 && kFileLimit <= (std::uint64_t{1} << 32));
+
+DirectoryEntry read_entry(const std::uint8_t* record) {
+  DirectoryEntry entry;
+  std::memcpy(&entry, record, sizeof(entry));
+  return entry;
+}
+
+// Check the entire directory before publishing any entry. A process killed
+// during a write loses at most the incomplete final group on the next open.
+std::size_t group_size(const std::uint8_t* directory, std::size_t available, const Header& h) {
+  if (h.size > available || h.size < 2 * sizeof(DirectoryEntry) || h.size > (kGroupEntries + 1) * sizeof(DirectoryEntry) ||
+      h.size % sizeof(DirectoryEntry) || check(directory, h.size) != h.check)
+    return 0;
+  if (read_entry(directory).distance != h.size) return 0;
+  std::uint64_t end = h.size;
+  for (std::size_t i = sizeof(DirectoryEntry); i < h.size; i += sizeof(DirectoryEntry)) {
+    const auto next = i + std::uint64_t(read_entry(directory + i).distance);
+    if (next > available || next <= end + 8 || next - end > 8 + LZ4_COMPRESSBOUND(kRecordLimit))
+      return 0;
+    end = next;
+  }
+  return static_cast<std::size_t>(end);
+}
+
 // The OS reader-writer lock: a shared acquire is one atomic operation (libc++'s
 // std::shared_mutex takes a mutex for every reader).
 class RwLock {
@@ -246,12 +311,46 @@ class RwLock {
 #endif
 };
 
+// Atomic hints for stores since open(). The shard lock serializes
+// updates. Bits stay set from insertion through mapping, so a collision
+// only costs a locked lookup. A read-only session allocates nothing.
+struct StoreFilter {
+  // The top six hash bits select the shard. The next ten select a
+  // word, with two probes in that word. Each active shard uses 12 KiB.
+  std::array<std::atomic<std::uint64_t>, 1024> words{};
+  std::array<std::atomic<std::uint64_t>, 512> mapped{};
+
+  static std::uint64_t mask(std::uint64_t hash) {
+    return (std::uint64_t{1} << ((hash >> 42) & 63)) |
+           (std::uint64_t{1} << ((hash >> 27) & 63));
+  }
+  bool possible(std::uint64_t hash) const {
+    const auto wanted = mask(hash);
+    return (words[(hash >> 48) & 1023].load(std::memory_order_acquire) & wanted) == wanted;
+  }
+  void publish(std::uint64_t hash) {
+    auto& word = words[(hash >> 48) & 1023];
+    word.store(word.load(std::memory_order_relaxed) | mask(hash), std::memory_order_release);
+  }
+  // Only successfully mapped keys qualify. The written index never
+  // erases them. Zero is legal, so a zero tag cannot prove a hit.
+  bool known_mapped(std::uint64_t hash, std::uint64_t key) const {
+    return key && mapped[(hash >> 49) & 511].load(std::memory_order_acquire) == key;
+  }
+  void remember_mapped(std::uint64_t hash, std::uint64_t key) {
+    mapped[(hash >> 49) & 511].store(key, std::memory_order_release);
+  }
+};
+
 // Blocks stored this run, by descriptor. Every guest thread looks blocks up and
 // stores them, the background translators more often still: each shard has its own lock.
-struct Shard {
+struct alignas(64) Shard {
   RwLock lock;
+  std::unique_ptr<StoreFilter> hints;
+  std::atomic<const StoreFilter*> published{};
   // Stored, not yet taken by the writer; being written; written, in the views their batches mapped.
   std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> pending, in_flight;
+  std::size_t pending_bytes = 0;
   boost::unordered_flat_map<std::uint64_t, const std::uint8_t*> index;
   // The newest copy first: a recompile (changed guest code) replaces a written block. Under the lock.
   const std::vector<std::uint8_t>* unwritten(std::uint64_t descriptor) const {
@@ -261,22 +360,41 @@ struct Shard {
   }
 };
 constexpr std::size_t kShards = 64;
-std::size_t shard_of(std::uint64_t descriptor) { return (descriptor * 0x9e3779b97f4a7c15ull) >> 58; }
+std::uint64_t record_hash(std::uint64_t descriptor) { return descriptor * 0x9e3779b97f4a7c15ull; }
+std::size_t shard_of(std::uint64_t descriptor) { return record_hash(descriptor) >> 58; }
 static_assert(kShards == 64);
+
 } // namespace
 
 struct PortableBlockCache::Impl {
+  std::shared_ptr<Dynarmic::Backend::X64::SharedCode> shared_code;
+  void report_sharing() const {
+#if VENTURE_JIT_PORTABLE_BLOCKS
+    if (!shared_code) return;
+    const auto stats = shared_code->GetStats();
+    if (stats.bodies)
+      log::info("jit", "Shared {} code bodies, {} bytes committed. {} reuses of {} bytes",
+                stats.bodies, stats.committed, stats.reuses, stats.reused_bytes);
+#endif
+  }
   std::filesystem::path file;
-  // <cache>/<package>/<version>/jit-blocks of every title, when the directory is the default one.
-  std::filesystem::path titles;
   // The writer's state (end, writing) and flush(); the blocks are in the shards.
   std::mutex mutex;
   std::FILE* writer = nullptr;
   std::unique_ptr<FileLock> lock;
-  // Blocks present at startup: an immutable index into a mapped view, read without locks.
+  // Startup lookups stay lock-free. The index never grows after open().
+  // A replacement clears the old location's size under the shard lock.
+  // Zero is not a valid payload size. A racing reader may finish decoding
+  // the old immutable mapping, which still undergoes guest-code validation.
   const std::uint8_t* view = nullptr;
   std::uint64_t view_size = 0;
-  boost::unordered_flat_map<std::uint64_t, std::uint64_t> loaded;  // descriptor -> record offset
+  boost::unordered_flat_map<std::uint64_t, Location> loaded;
+  Location startup(std::uint64_t descriptor) {
+    if (!view) return {};
+    auto it = loaded.find(descriptor);
+    if (it == loaded.end()) return {};
+    return {it->second.offset, std::atomic_ref(it->second.size).load(std::memory_order_acquire)};
+  }
   // The file's last explored mark at startup: loaded records before it, bar its exceptions, are explored.
   std::uint64_t explored_end = 0;
   boost::unordered_flat_set<std::uint64_t> explored_exceptions;
@@ -290,9 +408,23 @@ struct PortableBlockCache::Impl {
   std::condition_variable changed;
   bool writing = false;
   bool write_failed = false;  // a write to the file failed; only the batch being written uses it
-  std::atomic<std::uint64_t> hits{0}, misses{0}, stores{0}, verified{0}, mismatched{0}, benign{0};
+  // Readers and background translators update these on every lookup.
+  // Keep independent workers off one another's cache lines and fold at
+  // report time. Atomic updates also cover collisions after thread churn.
+  struct alignas(64) Counts {
+    std::atomic<std::uint64_t> hits{}, misses{}, stores{};
+  };
+  std::array<Counts, 64> counts{};
+  static unsigned worker_index() noexcept {
+    static std::atomic<unsigned> next{};
+    thread_local const auto slot = next.fetch_add(1, std::memory_order_relaxed);
+    return slot;
+  }
+  Counts& local_counts() noexcept { return counts[worker_index() % counts.size()]; }
+  std::atomic<std::uint64_t> verified{0}, mismatched{0}, benign{0};
   // Raw bytes of the records in pending and in_flight, and stores dropped past kUnwrittenLimit.
-  std::atomic<std::uint64_t> unwritten{0}, dropped{0};
+  detail::CacheBacklog backlog;
+  std::atomic<std::uint64_t> dropped{0};
   // Verify mode: every stored block is translated again and compared.
   bool verify = false;
   std::mutex verify_mutex;
@@ -322,12 +454,30 @@ struct PortableBlockCache::Impl {
   std::uint32_t exclude = 0;
   std::uint64_t svc_mask = 0, svc_value = 0, mask = 0, value = 0;
   std::atomic<std::uint64_t> svc_installed{0};
-  // The file's dictionary: set by open() or by the first batch the writer stores, before
-  // any record that needs it is indexed, and never changed after.
-  std::vector<std::uint8_t> dictionary;
+  // Put small records immediately after the dictionary.
+  // LZ4 recognizes a contiguous prefix and avoids the external dictionary
+  // path for each match. Keep the prefix immutable and the output bounded.
+  static constexpr std::size_t kPrefixOutput = 16 * 1024;
+  struct alignas(64) Prefix {
+    std::atomic_flag busy{};
+    bool ready = false;
+    std::array<std::uint8_t, kDictionarySize + kPrefixOutput> bytes;
+  };
+  mutable std::array<Prefix, 4> prefixes;
+  std::span<const std::uint8_t> dictionary;
   bool has_dictionary = false;
-  LZ4_stream_t* dictionary_stream = nullptr;  // the writer's, loaded once
-  LZ4_stream_t* record_stream = nullptr;
+
+  // Called once, before the first record that uses this dictionary is published.
+  void set_dictionary(std::span<const std::uint8_t> bytes) {
+    auto& first = prefixes.front();
+    std::copy(bytes.begin(), bytes.end(), first.bytes.begin());
+    first.ready = true;
+    dictionary = {first.bytes.data(), bytes.size()};
+    has_dictionary = true;
+  }
+
+  LZ4_stream_t dictionary_stream, record_stream;
+  bool streams_ready = false;
 
   // A stored record ([u32 size][LZ4 data]) into `out`; false if it does not decode.
   bool decompress(const std::uint8_t* stored, std::size_t size, std::vector<std::uint8_t>& out) const {
@@ -335,29 +485,121 @@ struct PortableBlockCache::Impl {
     if (size < sizeof(raw)) return false;
     std::memcpy(&raw, stored, sizeof(raw));
     if (raw > kRecordLimit) return false;
+    const auto unpack = [&](std::uint8_t* dst, const std::uint8_t* dict, std::size_t capacity) {
+      return LZ4_decompress_safe_usingDict(reinterpret_cast<const char*>(stored + sizeof(raw)),
+          reinterpret_cast<char*>(dst), int(size - sizeof(raw)), int(capacity),
+          reinterpret_cast<const char*>(dict), int(dictionary.size())) == int(raw);
+    };
+    // Limit scratch space independently of guest thread count. Reuse a
+    // worker's preferred slot and copy the dictionary on first use only.
+    // The slot stays with the cache, including during a guest TLS destructor.
+    if (raw <= kPrefixOutput && !dictionary.empty()) {
+      auto& slot = prefixes[worker_index() % prefixes.size()];
+      if (!slot.busy.test(std::memory_order_relaxed) && !slot.busy.test_and_set(std::memory_order_acquire)) {
+        struct Release {
+          std::atomic_flag& flag;
+          ~Release() { flag.clear(std::memory_order_release); }
+        } release{slot.busy};
+        if (!slot.ready) {
+          std::copy(dictionary.begin(), dictionary.end(), slot.bytes.begin());
+          slot.ready = true;
+        }
+        auto* const dst = slot.bytes.data() + dictionary.size();
+        // Supply the whole bounded buffer so LZ4 can use its fast loop
+        // through the end of a small record. Still require the exact size.
+        if (!unpack(dst, slot.bytes.data(), kPrefixOutput)) return false;
+        out.assign(dst, dst + raw);
+        return true;
+      }
+    }
+    // A slot collision never blocks a guest thread.
     out.resize(raw);
-    const int n = LZ4_decompress_safe_usingDict(reinterpret_cast<const char*>(stored + sizeof(raw)), reinterpret_cast<char*>(out.data()),
-                                                int(size - sizeof(raw)), int(raw), reinterpret_cast<const char*>(dictionary.data()),
-                                                int(dictionary.size()));
-    return n == int(raw);
+    return unpack(out.data(), dictionary.data(), raw);
   }
 
-  // Writer: compresses one block against the dictionary into `out`.
-  void compress(const std::vector<std::uint8_t>& raw, std::vector<std::uint8_t>& out) {
-    if (!dictionary_stream) {
-      dictionary_stream = LZ4_createStream();
-      record_stream = LZ4_createStream();
-      LZ4_loadDict(dictionary_stream, reinterpret_cast<const char*>(dictionary.data()), int(dictionary.size()));
-    }
-    const std::uint32_t size = std::uint32_t(raw.size());
-    out.resize(sizeof(size) + std::size_t(LZ4_compressBound(int(size))));
-    std::memcpy(out.data(), &size, sizeof(size));
-    LZ4_resetStream_fast(record_stream);
-    LZ4_attach_dictionary(record_stream, dictionary_stream);
-    const int n = LZ4_compress_fast_continue(record_stream, reinterpret_cast<const char*>(raw.data()), reinterpret_cast<char*>(out.data() + sizeof(size)),
-                                             int(size), int(out.size() - sizeof(size)), 1);
-    out.resize(sizeof(size) + std::size_t(n > 0 ? n : 0));
+  bool decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& out) const {
+    if (size <= 8 || size > 8 + LZ4_COMPRESSBOUND(kRecordLimit)) return false;
+    std::uint32_t expected;
+    std::memcpy(&expected, data, sizeof(expected));
+    data += sizeof(expected);
+    size -= sizeof(expected);
+    return check(data, size) == expected && decompress(data, size, out);
   }
+
+  bool decode_written(const std::uint8_t* record, std::uint64_t descriptor, std::vector<std::uint8_t>& out) const {
+    const auto entry = read_entry(record);
+    const auto next = read_entry(record + sizeof(DirectoryEntry));
+    return entry.descriptor() == descriptor &&
+           decode(record + entry.distance, sizeof(DirectoryEntry) + next.distance - entry.distance, out);
+  }
+
+  // Compress a record against the read-only dictionary. Each encoder
+  // owns its stream and enough room for the largest possible output.
+  static std::size_t bound(std::size_t size) {
+    return sizeof(std::uint32_t) + std::size_t(LZ4_compressBound(int(size)));
+  }
+
+  std::uint32_t compress(LZ4_stream_t* stream, const std::vector<std::uint8_t>& raw, std::uint8_t* out) const {
+    const auto size = std::uint32_t(raw.size());
+    std::memcpy(out, &size, sizeof(size));
+    LZ4_resetStream_fast(stream);
+    LZ4_attach_dictionary(stream, &dictionary_stream);
+    const int n = LZ4_compress_fast_continue(stream, reinterpret_cast<const char*>(raw.data()),
+        reinterpret_cast<char*>(out + sizeof(size)), int(size), LZ4_compressBound(int(size)), 1);
+    return sizeof(size) + std::uint32_t(n > 0 ? n : 0);
+  }
+
+  // One slot for the next shard while the writer processes this one.
+  // The worker only reads immutable in-flight blocks. The writer retains
+  // all group, file and publication decisions, including the order.
+  struct Encoder {
+    static constexpr std::size_t kCapacity = 4u << 20;
+    struct Record { std::uint64_t key; std::uint32_t size, checksum; };
+    std::array<std::uint8_t, kCapacity> output;
+    std::array<Record, 8192> records;
+    std::binary_semaphore request{0}, ready{0};
+    const Shard* input = nullptr;
+    bool complete = false;
+    std::thread worker;
+
+    explicit Encoder(const Impl& cache) : worker([this, &cache] {
+      platform::lower_worker_thread_priority();
+      LZ4_stream_t stream;
+      LZ4_initStream(&stream, sizeof(stream));
+      for (;;) {
+        request.acquire();
+        if (!input) return;
+        std::size_t offset = 0, count = 0;
+        for (const auto& [key, raw] : input->in_flight) {
+          if (bound(raw.size()) > output.size() - offset) break;
+          auto* out = output.data() + offset;
+          const auto size = cache.compress(&stream, raw, out);
+          records[count++] = {key, size, check(out, size)};
+          offset += size;
+        }
+        complete = count == input->in_flight.size();
+        ready.release();
+      }
+    }) {}
+
+    void start(const Shard& shard) {
+      if (shard.in_flight.empty() || shard.in_flight.size() > records.size()) return;
+      input = &shard;
+      request.release();
+    }
+    bool take() {
+      if (!input) return false;
+      ready.acquire();
+      input = nullptr;
+      return complete;
+    }
+    ~Encoder() {
+      // Also join on a short write or a full cache before releasing the batch.
+      take();
+      request.release();
+      worker.join();
+    }
+  };
 
   void open() {
     const auto directory = file.parent_path();
@@ -374,38 +616,80 @@ struct PortableBlockCache::Impl {
         if (e.path().extension() == ".vpc" && e.path() != file) std::filesystem::remove(e.path(), ignored);
       }
     }
-    if (lock && !titles.empty()) trim_other_titles(kTotalLimit - std::min(kTotalLimit, kFileLimit));
+    if (lock && !environment::getenv("VENTURE_JIT_PTC_DIR"))
+      trim_other_titles(kTotalLimit - std::min(kTotalLimit, kFileLimit));
     std::uint64_t good = 0;
     std::error_code error;
     const auto size = std::filesystem::exists(file, error) ? std::filesystem::file_size(file, error) : 0;
     if (const auto* bytes = size >= 4 ? map_file(file, size) : nullptr) {
       if (!std::memcmp(bytes, kMagic, 4)) {
         good = 4;
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> directories;
+        std::size_t records = 0;
         Header h;
+#ifdef __linux__
+        // Directory reads are spaced too far apart for sequential kernel
+        // readahead on a cold file. Hint one window ahead while scanning,
+        // instead of faulting in every group then stalling on early installs.
+        constexpr std::uint64_t window = 4 << 20;
+        std::uint64_t requested = 0;
+#endif
         while (good + sizeof(h) <= size) {
+#ifdef __linux__
+          while (requested < size && requested < good + window) {
+            madvise(const_cast<std::uint8_t*>(bytes) + requested, std::min<std::uint64_t>(window, size - requested), MADV_WILLNEED);
+            requested += window;
+          }
+#endif
           std::memcpy(&h, bytes + good, sizeof(h));
-          if (h.size > kRecordLimit || good + sizeof(h) + h.size > size) break;  // a torn tail
+          const auto body = good + sizeof(h);
+          if (h.size > kRecordLimit || body + h.size > size) break;
           if (good == 4) {
-            // The dictionary first, or the file holds nothing usable.
-            if (h.descriptor != kDictionaryDescriptor || check(bytes + good + sizeof(h), h.size) != h.check) break;
-            dictionary.assign(bytes + good + sizeof(h), bytes + good + sizeof(h) + h.size);
-            has_dictionary = true;
+            if (h.descriptor != kDictionaryDescriptor || h.size > kDictionarySize || check(bytes + body, h.size) != h.check) break;
+            set_dictionary({bytes + body, h.size});
           } else if (h.descriptor == kExploredDescriptor) {
-            if (h.size % 8 == 0 && check(bytes + good + sizeof(h), h.size) == h.check) {
+            if (h.size % 8 == 0 && check(bytes + body, h.size) == h.check) {
               explored_end = good;
               explored_exceptions.clear();
               for (std::uint32_t i = 0; i < h.size; i += 8) {
                 std::uint64_t d;
-                std::memcpy(&d, bytes + good + sizeof(h) + i, 8);
+                std::memcpy(&d, bytes + body + i, 8);
                 explored_exceptions.insert(d);
               }
             }
+          } else if (h.descriptor == kDirectoryDescriptor) {
+            const auto group = group_size(bytes + body, size - body, h);
+            if (!group || body + group > kFileLimit) break;
+            const auto count = h.size / sizeof(DirectoryEntry) - 1;
+            directories.emplace_back(body, count);
+            records += count;
+            good = body + group;
+            continue;
           } else {
-            loaded.insert_or_assign(h.descriptor, good);
+            break;
           }
-          good += sizeof(h) + h.size;
+          good = body + h.size;
         }
-        if (!has_dictionary) loaded.clear();
+        // Visit the newest entry for each descriptor first, including
+        // replacements within a group. Its exploration status is final,
+        // so no second walk of the entire hash table is needed.
+        loaded.reserve(records);
+        if (lock && !explored_end) unmarked.reserve(records);
+        for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
+          const auto [at, count] = *it;
+          auto next = read_entry(bytes + at + count * sizeof(DirectoryEntry));
+          for (std::uint32_t i = count; i > 0; --i) {
+            const auto offset = at + (i - 1) * sizeof(DirectoryEntry);
+            const auto entry = read_entry(bytes + offset);
+            const auto key = entry.descriptor();
+            const Location location{std::uint32_t(offset + entry.distance),
+                                    std::uint32_t(sizeof(DirectoryEntry) + next.distance - entry.distance)};
+            if (loaded.try_emplace(key, location).second && lock &&
+                (location.offset >= explored_end || (!explored_exceptions.empty() && explored_exceptions.contains(key))))
+              unmarked.push_back(key);
+            next = entry;
+          }
+        }
       }
       if (good) {
         view = bytes;
@@ -440,9 +724,7 @@ struct PortableBlockCache::Impl {
     }
     end = good;
     end_published.store(end);
-    if (writer)
-      for (const auto& [descriptor, offset] : loaded)
-        if (offset >= explored_end || explored_exceptions.contains(descriptor)) unmarked.push_back(descriptor);
+    if (!writer || !view) unmarked.clear();
     log::info("jit", "Portable block cache: {} blocks ({} MB) in {}, {} explored", loaded.size(), end >> 20, paths::utf8(file.filename()),
               explored_end ? loaded.size() - std::min(loaded.size(), unmarked.size()) : 0);
     if (view && view_size) {
@@ -469,18 +751,17 @@ struct PortableBlockCache::Impl {
       std::vector<Entry> entries;
       std::uint64_t total = 0;
       std::error_code error;
-      for (const auto& package : std::filesystem::directory_iterator(titles, error)) {
-        if (!package.is_directory(error)) continue;
-        for (const auto& version : std::filesystem::directory_iterator(package.path(), error)) {
-          const auto blocks = version.path() / "jit-blocks";
-          if (blocks == file.parent_path() || !std::filesystem::is_directory(blocks, error)) continue;
-          for (const auto& e : std::filesystem::directory_iterator(blocks, error)) {
-            if (e.path().extension() != ".vpc") continue;
-            const auto size = e.file_size(error);
-            if (error) continue;
-            entries.push_back({e.path(), size, e.last_write_time(error)});
-            total += size;
-          }
+      const auto& config = process_config();
+      if (config.cache_dir.filename() != game_cache::runtime) return;
+      for (const auto& cache : game_cache::other_caches(config.cache_dir.parent_path(), config.package)) {
+        const auto blocks = cache / game_cache::runtime / "jit-blocks";
+        if (is_link(blocks.parent_path()) || !std::filesystem::is_directory(blocks, error) || is_link(blocks)) continue;
+        for (const auto& e : std::filesystem::directory_iterator(blocks, error)) {
+          if (e.path().extension() != ".vpc" || is_link(e.path()) || !e.is_regular_file(error)) continue;
+          const auto size = e.file_size(error);
+          if (error) continue;
+          entries.push_back({e.path(), size, e.last_write_time(error)});
+          total += size;
         }
       }
       if (total <= budget) return;
@@ -517,16 +798,15 @@ struct PortableBlockCache::Impl {
     held.unlock();
     // Each batch stays visible to lookups (in_flight) until its records are indexed.
     // Only this thread changes in_flight, so it reads them without the lock.
+    std::uint64_t batch_bytes = 0;
     bool any = false;
     for (auto& shard : shards) {
       std::unique_lock lock(shard.lock);
       shard.in_flight = std::move(shard.pending);
       shard.pending.clear();
+      batch_bytes += std::exchange(shard.pending_bytes, 0);
       any = any || !shard.in_flight.empty();
     }
-    std::uint64_t batch_bytes = 0;
-    for (const auto& shard : shards)
-      for (const auto& [descriptor, bytes] : shard.in_flight) batch_bytes += bytes.size();
     std::uint64_t offset = base;
     std::array<std::vector<std::pair<std::uint64_t, std::uint64_t>>, kShards> written;
     // After a failed write the file holds bytes past `end` that no record accounts for:
@@ -542,34 +822,102 @@ struct PortableBlockCache::Impl {
         }
       const Header h{kDictionaryDescriptor, std::uint32_t(sample.size()), check(sample.data(), sample.size())};
       if (std::fwrite(&h, sizeof(h), 1, writer) == 1 && std::fwrite(sample.data(), 1, sample.size(), writer) == sample.size()) {
-        dictionary = std::move(sample);
-        has_dictionary = true;
+        set_dictionary(sample);
         offset += sizeof(h) + dictionary.size();
       } else {
         write_failed = true;
       }
     }
     if (writable && has_dictionary && !write_failed) {
+      std::vector<std::uint8_t> stored, data;
+      std::vector<DirectoryEntry> entries;
+      const auto finish_group = [&] {
+        if (entries.empty()) return true;
+        // Stored offsets initially refer to the start of the data. Convert
+        // them to distances from the individual entries, including the end.
+        entries.push_back({{}, std::uint32_t(data.size())});
+        const auto size = std::uint32_t(entries.size() * sizeof(DirectoryEntry));
+        for (std::size_t i = 0; i < entries.size(); ++i)
+          entries[i].distance += std::uint32_t(size - i * sizeof(DirectoryEntry));
+        const Header h{kDirectoryDescriptor, size, check(reinterpret_cast<const std::uint8_t*>(entries.data()), size)};
+        if (std::fwrite(&h, sizeof(h), 1, writer) != 1 || std::fwrite(entries.data(), 1, size, writer) != size ||
+            std::fwrite(data.data(), 1, data.size(), writer) != data.size()) {
+          write_failed = true;
+          return false;
+        }
+        offset += sizeof(h);
+        for (std::size_t i = 0; i + 1 < entries.size(); ++i) {
+          const auto d = entries[i].descriptor();
+          written[shard_of(d)].emplace_back(d, offset + i * sizeof(DirectoryEntry));
+        }
+        offset += size + data.size();
+        entries.clear();
+        data.clear();
+        return true;
+      };
+      const auto append = [&](std::uint64_t descriptor, const std::uint8_t* bytes, std::size_t size, std::uint32_t checksum) {
+        if (entries.size() == kGroupEntries || data.size() + sizeof(checksum) + size > kGroupData) {
+          if (!finish_group()) return false;
+        }
+        const auto total = sizeof(Header) + (entries.size() + 2) * sizeof(DirectoryEntry)
+                         + data.size() + sizeof(checksum) + size;
+        if (size <= sizeof(std::uint32_t) || offset + total > kFileLimit) return false;
+        entries.push_back({std::bit_cast<DirectoryEntry::Key>(descriptor), std::uint32_t(data.size())});
+        const auto at = data.size();
+        data.resize(at + sizeof(checksum) + size);
+        std::memcpy(data.data() + at, &checksum, sizeof(checksum));
+        std::memcpy(data.data() + at + sizeof(checksum), bytes, size);
+        return true;
+      };
+      if (!streams_ready) {
+        LZ4_initStream(&dictionary_stream, sizeof(dictionary_stream));
+        LZ4_initStream(&record_stream, sizeof(record_stream));
+        LZ4_loadDict(&dictionary_stream, reinterpret_cast<const char*>(dictionary.data()), int(dictionary.size()));
+        streams_ready = true;
+      }
+      // Amortize one lower-priority worker over a large flush. The two
+      // streams share only the read-only dictionary loaded above.
+      std::unique_ptr<Encoder> helper;
+      if (batch_bytes >= (8u << 20) && platform::usable_cpu_count() >= 4) {
+        try { helper = std::make_unique<Encoder>(*this); }
+        catch (...) {}  // The writer can always run alone.
+      }
       bool full = false;
-      std::vector<std::uint8_t> stored;
+      static_assert(kShards % 2 == 0);
       for (std::size_t i = 0; i < kShards && !full; ++i) {
-        for (const auto& [descriptor, bytes] : shards[i].in_flight) {
-          compress(bytes, stored);
-          const Header h{descriptor, std::uint32_t(stored.size()), check(stored.data(), stored.size())};
-          if (stored.size() <= sizeof(std::uint32_t) || offset + sizeof(Header) + stored.size() > kFileLimit) {
+        // While writing an even shard, encode its odd neighbor. A
+        // skipped or oversized shard just takes the ordinary path.
+        if (helper && !(i & 1)) helper->start(shards[i + 1]);
+        const auto& batch = shards[i].in_flight;
+        if (helper && (i & 1) && helper->take()) {
+          const auto* bytes = helper->output.data();
+          for (std::size_t j = 0; j < batch.size(); ++j) {
+            const auto& record = helper->records[j];
+            if (!append(record.key, bytes, record.size, record.checksum)) {
+              full = true;
+              break;
+            }
+            bytes += record.size;
+          }
+          continue;
+        }
+        for (const auto& [descriptor, bytes] : batch) {
+          stored.resize(bound(bytes.size()));
+          const auto size = compress(&record_stream, bytes, stored.data());
+          if (!append(descriptor, stored.data(), size, check(stored.data(), size))) {
             full = true;
             break;
           }
-          if (std::fwrite(&h, sizeof(h), 1, writer) != 1 || std::fwrite(stored.data(), 1, stored.size(), writer) != stored.size()) {
-            full = write_failed = true;
-            break;
-          }
-          written[i].emplace_back(descriptor, offset);
-          offset += sizeof(h) + stored.size();
         }
       }
+      if (!write_failed) finish_group();
     }
-    if (writable) std::fflush(writer);
+    if (writable && std::fflush(writer) != 0) {
+      // Do not map a range the OS could not write.
+      write_failed = true;
+      offset = base;
+      for (auto& batch : written) batch.clear();
+    }
     // Unmapped records (no view) are translated again when they are next needed.
     // The records were just written, so their pages are in the OS file cache: an install reads
     // them without the disk, and only the pages installs read join the working set.
@@ -580,12 +928,20 @@ struct PortableBlockCache::Impl {
         // them under it stalled lookups on the shard for milliseconds.
         std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> done;
         std::unique_lock lock(shards[i].lock);
-        if (view)
-          for (const auto& [descriptor, at] : written[i]) shards[i].index.insert_or_assign(descriptor, view + (at - base));
+        if (view) {
+          auto& index = shards[i].index;
+          // Grow once for the first batch. Later batches can be entirely
+          // replacements, so don't reserve their full size again.
+          if (index.empty() && !written[i].empty()) index.reserve(written[i].size());
+          for (const auto& [descriptor, at] : written[i]) {
+            index.insert_or_assign(descriptor, view + (at - base));
+            shards[i].hints->remember_mapped(record_hash(descriptor), descriptor);
+          }
+        }
         done.swap(shards[i].in_flight);
       }
     }
-    unwritten.fetch_sub(batch_bytes, std::memory_order_relaxed);
+    backlog.replace(batch_bytes, 0);
     held.lock();
     for (const auto& batch : written)
       for (const auto& [descriptor, at] : batch) unmarked.push_back(descriptor);
@@ -610,15 +966,15 @@ struct PortableBlockCache::Impl {
       if (!explored(d)) exceptions.push_back(d);
     // No record became explored since the last mark: a new one would cover nothing more.
     if (exceptions.size() == unmarked.size()) return false;
-    if (exceptions.size() * 8 > kRecordLimit) return false;
+    if (exceptions.size() * 8 > kRecordLimit || end + sizeof(Header) + exceptions.size() * 8 > kFileLimit) return false;
     const Header h{kExploredDescriptor, std::uint32_t(exceptions.size() * 8),
                    check(reinterpret_cast<const std::uint8_t*>(exceptions.data()), exceptions.size() * 8)};
-    if (std::fwrite(&h, sizeof(h), 1, writer) != 1 || std::fwrite(exceptions.data(), 8, exceptions.size(), writer) != exceptions.size()) {
+    if (std::fwrite(&h, sizeof(h), 1, writer) != 1 ||
+        std::fwrite(exceptions.data(), 8, exceptions.size(), writer) != exceptions.size() || std::fflush(writer) != 0) {
       write_failed = true;
       end_published.store(std::max(end, kFileLimit), std::memory_order_relaxed);
       return false;
     }
-    std::fflush(writer);
     end += sizeof(h) + h.size;
     end_published.store(end, std::memory_order_relaxed);
     log::info("jit", "Portable block cache: explored through {} MB; {} of {} new records not yet", end >> 20, exceptions.size(), unmarked.size());
@@ -627,26 +983,35 @@ struct PortableBlockCache::Impl {
   }
 
   void run() {
-    std::unique_lock held(mutex);
     auto reported = std::chrono::steady_clock::now();
     std::uint64_t last = 0;
     for (;;) {
       // Batches back to back while a quarter of the unwritten limit or more waits.
-      if (unwritten.load(std::memory_order_relaxed) < kUnwrittenLimit / 4) changed.wait_for(held, std::chrono::milliseconds(500));
+      backlog.wait_for_batch();
+      std::unique_lock held(mutex);
       write_pending(held);
       if (const auto now = std::chrono::steady_clock::now(); now - reported > std::chrono::seconds(10)) {
         reported = now;
-        const auto h = hits.load(), m = misses.load(), s = stores.load();
+        std::uint64_t h = 0, m = 0, s = 0;
+        for (const auto& c : counts) {
+          h += c.hits.load(std::memory_order_relaxed);
+          m += c.misses.load(std::memory_order_relaxed);
+          s += c.stores.load(std::memory_order_relaxed);
+        }
         if (h + m + s != last) {
           last = h + m + s;
           log::info("jit", "Portable block cache: {} found, {} missed, {} stored, {} MB, {} verified, {} differ, {} benign; {}", h, m, s, end >> 20, verified.load(),
                     mismatched.load(), benign.load(), stats_report());
+          report_sharing();
           // Memory its indexes and unwritten records hold (flat maps: bucket_count 16-byte slots).
-          std::uint64_t index_bytes = loaded.bucket_count() * 16 + explored_exceptions.bucket_count() * 8 + unmarked.capacity() * 8, unwritten_held = 0;
+          std::uint64_t index_bytes = loaded.bucket_count() * 16 +
+                                      explored_exceptions.bucket_count() * 8 + unmarked.capacity() * 8;
+          std::uint64_t unwritten_held = 0;
           std::size_t records = 0;
           for (auto& shard : shards) {
             std::shared_lock lock(shard.lock);
             index_bytes += shard.index.bucket_count() * 16;
+            if (shard.hints) index_bytes += sizeof(StoreFilter);
             for (const auto* map : {&shard.pending, &shard.in_flight}) {
               records += map->size();
               unwritten_held += map->bucket_count() * 8;
@@ -678,9 +1043,16 @@ PortableBlockCache* PortableBlockCache::get() {
       char name[32];
       std::snprintf(name, sizeof(name), "%016llx.vpc", static_cast<unsigned long long>(fingerprint()));
       auto* impl = new Impl;
+#if VENTURE_JIT_PORTABLE_BLOCKS
+      if (const auto* opt = environment::getenv("VENTURE_JIT_SHARE_CODE"); !opt || std::string_view(opt) != "0") {
+        try {
+          impl->shared_code = std::make_shared<jit_backend::portable::SharedCode>();
+        } catch (const std::bad_alloc&) {
+          // Private portable installs remain available even without a pool.
+        }
+      }
+#endif
       impl->file = directory / name;
-      if (auto titles = directory.parent_path().parent_path().parent_path(); !environment::getenv("VENTURE_JIT_PTC_DIR") && titles.filename() == "cache")
-        impl->titles = std::move(titles);
       if (const auto* verify = environment::getenv("VENTURE_JIT_PTC_VERIFY")) impl->verify = std::string_view(verify) == "1";
       if (const auto* exclude = environment::getenv("VENTURE_JIT_PTC_EXCLUDE")) impl->exclude = std::uint32_t(std::strtoul(exclude, nullptr, 0));
       if (const auto* mask = environment::getenv("VENTURE_JIT_PTC_SVC_MASK")) impl->svc_mask = std::strtoull(mask, nullptr, 0);
@@ -698,6 +1070,10 @@ PortableBlockCache* PortableBlockCache::get() {
   return instance;
 }
 
+std::shared_ptr<Dynarmic::Backend::X64::SharedCode> PortableBlockCache::shared_code() const noexcept {
+  return impl_->shared_code;
+}
+
 void PortableBlockCache::store(std::uint64_t descriptor, const std::uint8_t* data, std::size_t size) noexcept {
   if (impl_->verify) [[unlikely]] {
     if (std::vector<std::uint8_t> expected; impl_->take_verify_expected(descriptor, expected)) {
@@ -710,67 +1086,49 @@ void PortableBlockCache::store(std::uint64_t descriptor, const std::uint8_t* dat
     if (impl_->end_published.load(std::memory_order_relaxed) >= kFileLimit) return;
     // A first launch's background translation outran the writer by 2.3M records (934 MiB
     // at 13 s in AC Nexus): past the limit the record is dropped instead of held.
-    const auto before = impl_->unwritten.load(std::memory_order_relaxed);
+    const auto before = impl_->backlog.bytes();
     if (before + size > kUnwrittenLimit) {
       impl_->dropped.fetch_add(1, std::memory_order_relaxed);
-      impl_->changed.notify_all();
       return;
     }
     std::vector<std::uint8_t> bytes(data, data + size);
     auto& shard = impl_->shard(descriptor);
     {
       std::unique_lock lock(shard.lock);
+      if (!shard.hints) {
+        shard.hints = std::make_unique<StoreFilter>();
+        shard.published.store(shard.hints.get(), std::memory_order_release);
+      }
       // A recompile of a stored block (its guest code changed) replaces it.
-      auto [it, inserted] = shard.pending.try_emplace(descriptor);
-      const std::size_t replaced = inserted ? 0 : it->second.size();
-      it->second = std::move(bytes);
-      impl_->unwritten.fetch_add(size - replaced, std::memory_order_relaxed);
+      auto [it, inserted] = shard.pending.try_emplace(descriptor, std::move(bytes));
+      // Free a replaced record outside the lock.
+      if (!inserted) it->second.swap(bytes);
+      const std::size_t replaced = inserted ? 0 : bytes.size();
+      if (inserted) {
+        // Publish before hiding the startup entry. A reader that sees
+        // the cleared size must also see the replacement's bits.
+        shard.hints->publish(record_hash(descriptor));
+        if (impl_->view) {
+          auto old = impl_->loaded.find(descriptor);
+          if (old != impl_->loaded.end())
+            std::atomic_ref(old->second.size).store(0, std::memory_order_release);
+        }
+      }
+      shard.pending_bytes = shard.pending_bytes - replaced + size;
+      impl_->backlog.replace(replaced, size);
     }
-    impl_->stores.fetch_add(1, std::memory_order_relaxed);
-    // A quarter of the limit waiting: the writer starts now instead of at its next half-second tick.
-    if (before < kUnwrittenLimit / 4 && before + size >= kUnwrittenLimit / 4) impl_->changed.notify_all();
+    impl_->local_counts().stores.fetch_add(1, std::memory_order_relaxed);
   } catch (...) {}
 }
 
 std::pair<const std::uint8_t*, std::size_t> PortableBlockCache::find(std::uint64_t descriptor, std::vector<std::uint8_t>& buffer) noexcept {
   try {
-    const std::uint8_t* data = nullptr;
-    std::size_t size = 0;
-    if (const auto it = impl_->loaded.find(descriptor); it != impl_->loaded.end() && impl_->view) {
-      Header h;
-      std::memcpy(&h, impl_->view + it->second, sizeof(h));
-      if (check(impl_->view + it->second + sizeof(h), h.size) == h.check && impl_->decompress(impl_->view + it->second + sizeof(h), h.size, buffer)) {
-        data = buffer.data();
-        size = buffer.size();
-      }
-    } else {
-      const std::uint8_t* record = nullptr;
-      {
-        auto& shard = impl_->shard(descriptor);
-        std::shared_lock lock(shard.lock);
-        // Written records first: nearly every hit is one. A recompile still in pending
-        // loses to its older record, which the install then rejects by the guest code hash.
-        if (const auto written = shard.index.find(descriptor); written != shard.index.end()) {
-          record = written->second;
-        } else if (const auto* bytes = shard.unwritten(descriptor)) {
-          buffer = *bytes;
-          data = buffer.data();
-          size = buffer.size();
-        }
-      }
-      if (record) {
-        Header h;
-        std::memcpy(&h, record, sizeof(h));
-        if (h.descriptor == descriptor && check(record + sizeof(h), h.size) == h.check && impl_->decompress(record + sizeof(h), h.size, buffer)) {
-          data = buffer.data();
-          size = buffer.size();
-        }
-      }
-    }
-    if (!data) {
-      impl_->misses.fetch_add(1, std::memory_order_relaxed);
+    if (!copy(descriptor, buffer) || !buffer.data()) {
+      impl_->local_counts().misses.fetch_add(1, std::memory_order_relaxed);
       return {nullptr, 0};
     }
+    const auto* data = buffer.data();
+    const auto size = buffer.size();
     const std::span<const std::uint8_t> bytes{data, size};
 #if VENTURE_JIT_PORTABLE_BLOCKS
     namespace portable = jit_backend::portable;
@@ -808,7 +1166,7 @@ std::pair<const std::uint8_t*, std::size_t> PortableBlockCache::find(std::uint64
       }
     }
 #endif
-    impl_->hits.fetch_add(1, std::memory_order_relaxed);
+    impl_->local_counts().hits.fetch_add(1, std::memory_order_relaxed);
     if (impl_->verify) {
       // The translation that follows on this thread stores the same descriptor: store() compares.
       std::lock_guard lock(impl_->verify_mutex);
@@ -826,16 +1184,20 @@ bool PortableBlockCache::accepting() const noexcept {
 }
 
 bool PortableBlockCache::contains(std::uint64_t descriptor) noexcept {
-  if (impl_->view && impl_->loaded.contains(descriptor)) return true;
+  if (impl_->startup(descriptor).size) return true;
   auto& shard = impl_->shard(descriptor);
+  const auto* filter = shard.published.load(std::memory_order_acquire);
+  const auto hash = record_hash(descriptor);
+  if (!filter || !filter->possible(hash)) return false;
+  if (filter->known_mapped(hash, descriptor)) return true;
   std::shared_lock lock(shard.lock);
   return shard.index.contains(descriptor) || shard.unwritten(descriptor);
 }
 
 bool PortableBlockCache::explored(std::uint64_t descriptor) const noexcept {
   if (!impl_->explored_end) return false;
-  const auto it = impl_->loaded.find(descriptor);
-  return it != impl_->loaded.end() && it->second < impl_->explored_end && !impl_->explored_exceptions.contains(descriptor);
+  const auto record = impl_->startup(descriptor);
+  return record.size && record.offset < impl_->explored_end && !impl_->explored_exceptions.contains(descriptor);
 }
 
 bool PortableBlockCache::mark_explored(const std::function<bool(std::uint64_t)>& explored) noexcept {
@@ -846,34 +1208,38 @@ bool PortableBlockCache::mark_explored(const std::function<bool(std::uint64_t)>&
   }
 }
 
-bool PortableBlockCache::copy(std::uint64_t descriptor, std::vector<std::uint8_t>& out) noexcept {
+PortableBlockCache::CopyResult PortableBlockCache::try_copy(std::uint64_t descriptor, std::vector<std::uint8_t>& out) noexcept {
   try {
+    if (const auto record = impl_->startup(descriptor); record.size)
+      return impl_->decode(impl_->view + record.offset, record.size, out) ? CopyResult::copied : CopyResult::invalid;
+    auto& shard = impl_->shard(descriptor);
+    const auto* filter = shard.published.load(std::memory_order_acquire);
+    if (!filter || !filter->possible(record_hash(descriptor))) return CopyResult::missing;
     const std::uint8_t* record = nullptr;
-    if (const auto it = impl_->loaded.find(descriptor); it != impl_->loaded.end() && impl_->view) record = impl_->view + it->second;
-    if (!record) {
-      auto& shard = impl_->shard(descriptor);
+    {
       std::shared_lock lock(shard.lock);
       if (const auto* bytes = shard.unwritten(descriptor)) {
         out = *bytes;
-        return true;
+        return CopyResult::copied;
       }
       if (const auto it = shard.index.find(descriptor); it != shard.index.end()) record = it->second;
     }
-    if (!record) return false;
-    Header h;
-    std::memcpy(&h, record, sizeof(h));
-    return check(record + sizeof(h), h.size) == h.check && impl_->decompress(record + sizeof(h), h.size, out);
+    if (!record) return CopyResult::missing;
+    return impl_->decode_written(record, descriptor, out) ? CopyResult::copied : CopyResult::invalid;
   } catch (...) {
-    return false;
+    return CopyResult::invalid;
   }
 }
 
-std::uint64_t PortableBlockCache::unwritten_bytes() const noexcept { return impl_->unwritten.load(std::memory_order_relaxed); }
+std::uint64_t PortableBlockCache::unwritten_bytes() const noexcept { return impl_->backlog.bytes(); }
+
+void PortableBlockCache::wait_for_writer() { impl_->backlog.wait_for_room(); }
 
 void PortableBlockCache::flush() noexcept {
   try {
     std::unique_lock held(impl_->mutex);
     impl_->write_pending(held);
+    impl_->report_sharing();
   } catch (...) {}
 }
 } // namespace venture

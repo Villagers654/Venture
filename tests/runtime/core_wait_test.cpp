@@ -2,15 +2,20 @@
 #include "core/thread_runtime.h"
 #include "core/wait.h"
 #include "platform/timed_wait.h"
+#include "platform/thread_priority.h"
+#include "common/environment.h"
 #include "core/error.h"
 #include "core/futex_metrics.h"
 #include "core/signals.h"
 #include "core/hle_runtime.h"
 #include "wait_test_support.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
-#include <algorithm>
+#include <climits>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 #include "../async_wait.h"
@@ -168,4 +173,92 @@ TEST_CASE("Timed waits of a few milliseconds end near their deadline, and a noti
   CHECK(venture::platform::steady_ns() - begin < 1'000'000'000);
   lock.unlock();
   notifier.join();
+}
+
+TEST_CASE("core futex sequence notification benchmark preserves the low bits and wraps") {
+  // No parked guest is needed to exercise the wake ordering and empty bucket lookup.
+  const bool observed = environment::getenv("VENTURE_TRACE_FUTEX") || environment::getenv("VENTURE_PROFILE");
+  const unsigned iterations = observed ? 16 : 500000;
+  auto sample = [&](const char* name, auto notify) {
+    std::uint32_t sequence = UINT32_MAX - 1;
+    REQUIRE(notify(sequence) == 0);
+    CHECK(sequence == 2);
+    int woke = 0;
+    const auto start = std::chrono::steady_clock::now();
+    const auto cpu = platform::thread_cpu_time_ns();
+    for (unsigned i = 0; i != iterations; ++i) woke += notify(sequence);
+    const auto end_cpu = platform::thread_cpu_time_ns();
+    const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+    const auto per_call = cpu >= 0 && end_cpu >= cpu ? double(end_cpu - cpu) / iterations : -1.0;
+    std::printf("Futex %s iterations=%u ns_per_call=%.3f cpu_ns_per_call=%.3f\n", name, iterations, ns / iterations, per_call);
+    CHECK(sequence == 2 + iterations * 4);
+    CHECK(woke == 0);
+  };
+  sample("separate", [](std::uint32_t& sequence) {
+    std::atomic_ref(sequence).fetch_add(4, std::memory_order_release);
+    return futex_wake(h2g(&sequence), 1, sync_census::WakeSource::condition);
+  });
+  sample("combined", [](std::uint32_t& sequence) {
+    return futex_advance_and_wake(sequence, 4, 1, sync_census::WakeSource::condition);
+  });
+}
+
+TEST_CASE("core futex sequence notification races enrollment without losing wakes") {
+  GuestThread waiting(170);
+  std::uint32_t word = 2;
+  constexpr unsigned rounds = 256;
+  std::barrier phase(2);
+  std::array<int, rounds> results{}, wakes{};
+  std::jthread worker([&] {
+    for (unsigned i = 0; i < rounds; ++i) {
+      phase.arrive_and_wait();
+      if (i % 3 == 1) std::this_thread::yield();
+      results[i] = futex_wait(waiting, h2g(&word), 2 + 4 * i, monotonic_ns() + test::hang_timeout_ns);
+      phase.arrive_and_wait();
+    }
+  });
+  for (unsigned i = 0; i < rounds; ++i) {
+    phase.arrive_and_wait();
+    if (i % 3 == 2) std::this_thread::yield();
+    wakes[i] = futex_advance_and_wake(word, 4, 1, sync_census::WakeSource::condition);
+    phase.arrive_and_wait();
+  }
+  worker.join();
+  CHECK(word == 2 + 4 * rounds);
+  for (unsigned i = 0; i < rounds; ++i) {
+    CAPTURE(i);
+    CHECK((results[i] == 0 || results[i] == -err::kEAGAIN));
+    CHECK(wakes[i] == (results[i] == 0 ? 1 : 0));
+  }
+}
+
+TEST_CASE("core futex sequence wake respects the quota before a broadcast") {
+  std::uint32_t word = 7;
+  CHECK(futex_advance_and_wake(word, 1, -1, sync_census::WakeSource::rwlock) == -err::kEINVAL);
+  REQUIRE(word == 7);
+  std::array<int, 4> results{};
+  std::array<std::jthread, 4> workers;
+  for (unsigned i = 0; i < workers.size(); ++i) workers[i] = std::jthread([&, i] {
+    GuestThread waiting(171 + i);
+    results[i] = futex_wait(waiting, h2g(&word), 7, monotonic_ns() + test::hang_timeout_ns, 1u << i);
+  });
+  auto waiting = [&] {
+    auto snapshot = futex_wait_snapshot();
+    return std::count_if(snapshot.begin(), snapshot.end(), [&](const auto& w) { return w.address == h2g(&word) && !w.woken; });
+  };
+  CHECK(test::wait_until([&] { return waiting() == 4; }));
+  CHECK(futex_wake(h2g(&word), 1, 16) == 0);
+  const auto& census = sync_census::wakes[static_cast<unsigned>(sync_census::WakeSource::rwlock)];
+  const auto calls = census.calls.load(), threads = census.threads.load(), empty = census.empty.load();
+  CHECK(futex_advance_and_wake(word, 1, 1, sync_census::WakeSource::rwlock) == 1);
+  CHECK(waiting() == 3);
+  CHECK(futex_advance_and_wake(word, 1, INT_MAX, sync_census::WakeSource::rwlock) == 3);
+  for (auto& worker : workers) worker.join();
+  for (int result : results) CHECK(result == 0);
+  CHECK(word == 9);
+  if (sync_census::enabled) {
+    CHECK(census.calls.load() == calls + 2);
+    CHECK(census.threads.load() == threads + 4);
+    CHECK(census.empty.load() == empty);
+  }
 }

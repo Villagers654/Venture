@@ -85,7 +85,11 @@ SparseImageBindings sparse_image_bindings(const VkImageCreateInfo& image,
 struct DecodeRegion {
   TextureFormat format;
   std::uint32_t width{}, height{}, row_blocks{}, source_word{};
+  // Direct image output only. Buffer output starts at the beginning of scratch.
+  VkOffset2D image_offset{};
 };
+// Decode whole source blocks and, for BC7, whole destination blocks too.
+VkRect2D decode_window(TextureFormat format, bool bc7, VkExtent3D mip, VkOffset3D at, VkExtent3D changed);
 struct DecodeResources;
 // An optional BC7 output records both passes with the same descriptor set.
 std::shared_ptr<DecodeResources> record_decode(VkDevice device, VkCommandBuffer command, VkBuffer source,

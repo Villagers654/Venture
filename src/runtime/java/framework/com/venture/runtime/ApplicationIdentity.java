@@ -31,8 +31,10 @@ public final class ApplicationIdentity {
       byte[] data = null;
       if (resource != null) try (var input = zip.getInputStream(resource)) { data = input.readAllBytes(); }
       var table = new ResourceTable(data);
-      return label(BinaryResources.xml(manifest), id -> table.resolve(id,
-          new android.content.res.Configuration(), new android.util.DisplayMetrics())).getBytes(StandardCharsets.UTF_8);
+      var display = new android.util.DisplayMetrics();
+      var profile = DeviceConfiguration.create(display);
+      return label(BinaryResources.xml(manifest), id -> table.resolve(id, profile, display))
+          .getBytes(StandardCharsets.UTF_8);
     }
   }
 }

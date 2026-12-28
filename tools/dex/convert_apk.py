@@ -50,7 +50,7 @@ def build_tools():
 
 
 def _build_tools():
-    sources = sorted(filesystem_path(ROOT / "tools/dex/rewriter").glob("*.java"))
+    sources = sorted(filesystem_path(ROOT / "tools/dex/rewriter").rglob("*.java"))
     sources += sorted(filesystem_path(ROOT / "src/runtime/java/bridge").rglob("*.java"))
     digest = hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest()
     output = filesystem_path(DEPS / "dex-tools" / digest)

@@ -5,6 +5,13 @@
 #include "core/linker_runtime.h"
 #include "core/process_runtime.h"
 #include "core/address_space.h"
+#include "core/low_address_space.h"
+#include "core/thread_api.h"
+#include "core/wait.h"
+#include "cpu/a32_backend.h"
+#include "cpu/block_list.h"
+#include <dynarmic/interface/profiling.h>
+#include <cstdio>
 #include "java/elf_exports.h"
 #include "hle/registry.h"
 #include "platform/memory.h"
@@ -14,6 +21,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <thread>
 #include <map>
 #include <set>
 
@@ -96,6 +104,190 @@ TEST_CASE("A32 low reservation precedes C++ constructors") {
   CHECK(reserved_before_constructors);
 }
 #endif
+TEST_CASE("A32 worker history precompiles mapped ARM and Thumb code while idle" * doctest::skip()) {
+  Inspection inspect;
+  // Use a unique file even when the normal, disabled and zero-limit tests
+  // run together. The identity is unchanged between the two guest CPUs.
+  const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  Fixture f("liba32-history-" + suffix + ".so");
+  f.dynamic = {{5, 0x400}, {6, 0x500}, {11, sizeof(elf::Sym32)}, {4, 0x700}};
+  // Two straight-line blocks longer than the idle instruction budget.
+  for (unsigned i = 0; i < 68; ++i) {
+    f.put<std::uint32_t>(0x800 + i * 4, i ? 0xe2800001 : 0xe3a00000);
+    f.put<std::uint16_t>(0x920 + i * 2, i ? 0x3001 : 0x2000);
+  }
+  f.put<std::uint32_t>(0x910, 0xef000000 | kSvcReturnToHost);
+  f.put<std::uint16_t>(0x9a8, 0xdf19);
+  constexpr unsigned count = 96;
+  for (unsigned i = 0; i < count; ++i) {
+    if (i & 1) f.put(0xd00 + i * 8, std::array<std::uint16_t, 2>{std::uint16_t(0x2000 + i), 0xdf19});
+    else f.put(0xd00 + i * 8, std::array<std::uint32_t, 2>{0xe3a00000 + i, 0xef000000 | kSvcReturnToHost});
+  }
+  f.write();
+  auto* lib = Linker::get().open(f.path.string(), kRtldNow, nullptr);
+  INFO(Linker::get().take_error());
+  REQUIRE(lib);
+  const auto base = lib->load_bias + 0xd00;
+  auto directory = std::filesystem::current_path() / ("history-" + suffix);
+  process_config().cache_dir = directory;
+  const auto file = directory / "jit-block-lists/Render_worker-32.vhl";
+  auto backend = make_a32_backend({1, low32::query, false, true, 0});
+  auto start = [&] {
+    auto cpu = backend->create_cpu();
+    cpu->set_thread_name("Render worker");
+    JitBlockList::flush();
+    return cpu;
+  };
+  using Clock = std::chrono::steady_clock;
+  auto enter = [&](Cpu& cpu) {
+    const auto begin = Clock::now();
+    for (unsigned i = 0; i < count; ++i) {
+      cpu.set_pc(base + i * 8 + (i & 1));
+      if (cpu.run() != CpuExit::Svc || cpu.x(0) != i) throw std::runtime_error("wrong history result");
+    }
+    return std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
+  };
+  // Both arms run in an already threaded process as the runtime does.
+  // Otherwise only the hints arm changes libc's single-thread fast paths.
+  std::thread([] {}).join();
+  auto first = start();
+  const auto before = Dynarmic::GetCompileTotals().blocks;
+  const auto cold = enter(*first);
+  const auto compiled = Dynarmic::GetCompileTotals().blocks - before;
+  REQUIRE(compiled == count);
+  auto history = first->detach_jit_hints();
+  // Odd and half-aligned ARM PCs, big endian, single-step and a partial
+  // Thumb IT state must never make it to speculative translation.
+  for (const auto extra : {1ull, 2ull, 2ull << 32, 4ull << 32, 0x801ull << 32})
+    history.record(base | extra);
+  JitBlockList::retire(std::move(history));
+  backend->retire_cpu(std::move(first));
+  JitBlockList::flush();
+  const bool enabled = JitBlockList::enabled();
+  CHECK(std::filesystem::exists(file) == enabled);
+
+  auto next = start();
+  const auto ready = Dynarmic::GetCompileTotals().blocks;
+  next->idle([] { return true; });
+  CHECK(Dynarmic::GetCompileTotals().blocks == ready);
+  CHECK(next->has_idle_work() == enabled);
+  const auto idle_begin = Clock::now();
+  unsigned slices = 0;
+  while (next->has_idle_work() && slices < 128) {
+    const auto was = Dynarmic::GetCompileTotals().blocks;
+    next->idle([&] { return !slices && Dynarmic::GetCompileTotals().blocks > was; });
+    const auto n = Dynarmic::GetCompileTotals().blocks - was;
+    CHECK(n <= (slices ? 64u : 1u));
+    ++slices;
+  }
+  CHECK_FALSE(next->has_idle_work());
+  const auto idle_us = std::chrono::duration<double, std::micro>(Clock::now() - idle_begin).count();
+  const auto warmed = Dynarmic::GetCompileTotals().blocks;
+  CHECK(warmed - ready == (enabled ? count : 0));
+  const auto repeat = enter(*next);
+  const auto misses = Dynarmic::GetCompileTotals().blocks - warmed;
+  CHECK(misses == (enabled ? 0 : count));
+  std::printf("A32HISTORY enabled=%d blocks=%u slices=%u misses=%llu cold_us=%.3f idle_us=%.3f repeat_us=%.3f\n",
+              int(enabled), count, slices, static_cast<unsigned long long>(misses), cold, idle_us, repeat);
+
+  // Use the actual worker name, timed sleep and detach paths as well.
+  GuestThread guest(1987);
+  guest.attach_to_current_host_thread();
+  REQUIRE(threads::set_name(guest.pthread_self, "Render worker") == 0);
+  JitBlockList::flush();
+  CHECK(guest.cpu().has_idle_work() == enabled);
+  const auto sleeping = Dynarmic::GetCompileTotals().blocks;
+  CHECK(sleep_until(guest, monotonic_ns() + 20'000'000) == 0);
+  const auto prepared = Dynarmic::GetCompileTotals().blocks - sleeping;
+  CHECK((prepared > 0) == enabled);
+  CHECK(prepared <= 64);
+  guest.detach_from_current_host_thread();
+  JitBlockList::flush();
+
+  // A pool checkout may reuse translated code, but must never resume a
+  // previous worker's hint queue or write a previous name's history.
+  auto pooled = make_a32_backend({1, low32::query, false, true, 1});
+  auto worker = pooled->create_cpu();
+  auto* original = worker.get();
+  worker->set_thread_name("Render worker");
+  JitBlockList::flush();
+  CHECK(worker->has_idle_work() == enabled);
+  pooled->retire_cpu(std::move(worker));
+  worker = pooled->create_cpu();
+  CHECK(worker.get() == original);
+  CHECK_FALSE(worker->has_idle_work());
+  worker->set_thread_name("Render worker");
+  JitBlockList::flush();
+  CHECK(worker->has_idle_work() == enabled);
+  worker->request_halt();
+  CHECK_FALSE(worker->has_idle_work());
+  const auto halted = Dynarmic::GetCompileTotals().blocks;
+  worker->idle([] { return false; });
+  CHECK(Dynarmic::GetCompileTotals().blocks == halted);
+  pooled->retire_cpu(std::move(worker));
+
+  // Bound retained descriptors, including across a merge with older rows.
+  if (enabled) {
+    auto descriptor = [&](unsigned i) {
+      const auto slot = i % count;
+      const auto mode = i / count;
+      const auto fpscr = ((mode & 7u) << 16) | ((mode >> 3) << 20);
+      return (base + slot * 8) | (std::uint64_t(fpscr | (slot & 1)) << 32);
+    };
+    for (unsigned batch = 0; batch < 2; ++batch) {
+      JitBlockList list;
+      REQUIRE(list.name("Limit worker", true));
+      JitBlockList::flush();
+      const unsigned begin = batch ? 5000 : 0;
+      for (unsigned i = begin; i < 5000 + batch; ++i) list.record(descriptor(i));
+      list.save();
+    }
+    JitBlockList loaded;
+    REQUIRE(loaded.name("Limit worker", true));
+    JitBlockList::flush();
+    std::uint64_t hint = 0;
+    REQUIRE(loaded.pending_hint_count() == 4096);
+    for (unsigned i = 5001 - 4096; i < 5001; ++i) {
+      REQUIRE(loaded.next_hint(hint));
+      REQUIRE(hint == descriptor(i));
+    }
+    CHECK_FALSE(loaded.next_hint(hint));
+  }
+
+  // The installed code is still subject to live edits.
+  *g2h<std::uint32_t>(base) = 0xe3a000f9;
+  backend->invalidate(base, 1);
+  next->set_pc(base);
+  CHECK(next->run() == CpuExit::Svc);
+  CHECK(next->x(0) == 249);
+  backend->retire_cpu(std::move(next));
+
+  // Returning from a prepared prefix must execute the whole tail. One
+  // translation per entry remains on demand, even after idle work.
+  JitBlockList long_blocks;
+  long_blocks.name("Long worker", true);
+  JitBlockList::flush();
+  long_blocks.record(lib->load_bias + 0x800);
+  long_blocks.record((lib->load_bias + 0x920) | (1ull << 32));
+  long_blocks.save();
+  auto bounded = backend->create_cpu();
+  bounded->set_thread_name("Long worker");
+  JitBlockList::flush();
+  const auto prepared_before = Dynarmic::GetCompileTotals().blocks;
+  for (unsigned i = 0; i < 8 && bounded->has_idle_work(); ++i) bounded->idle([] { return false; });
+  const auto prepared_after = Dynarmic::GetCompileTotals().blocks;
+  REQUIRE(prepared_after - prepared_before == (enabled ? 2 : 0));
+  for (const auto pc : {lib->load_bias + 0x800, lib->load_bias + 0x921}) {
+    bounded->set_pc(pc);
+    REQUIRE(bounded->run() == CpuExit::Svc);
+    CHECK(bounded->x(0) == 67);
+  }
+  CHECK(Dynarmic::GetCompileTotals().blocks - prepared_after == 2);
+  backend->retire_cpu(std::move(bounded));
+  JitBlockList::flush();
+  std::filesystem::remove_all(directory);
+}
+
 TEST_CASE("ELF32 ARM relocation addends, four-byte writes, versions and exidx") {
   Inspection inspect;
   auto provider = std::make_shared<HleLibrary>("liba32-fixture-hle.so");

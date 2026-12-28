@@ -18,6 +18,7 @@
 #include "common/common_types.h"
 
 #include "dynarmic/backend/arm64/abi.h"
+#include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/emit_context.h"
 #include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/verbose_debugging_output.h"
@@ -153,9 +154,14 @@ std::optional<HostLoc> RegAlloc::UseInPlace(const IR::Value& value) {
     return location;
 }
 
+bool RegAlloc::InTable(const IR::Inst* inst) const {
+    const u32 at = inst->GetEmitPosition();
+    return at < table.instructions.size() && table.instructions[at] == inst;
+}
+
 void RegAlloc::MarkRematerializable(const IR::Inst* inst, u32 offset, bool word) {
     if (InTable(inst)) {
-        remat_by_position[inst->GetEmitPosition()] = (offset + 1) | (word ? u32(1) << 31 : 0);
+        table.remat[inst->GetEmitPosition()] = (offset + 1) | (word ? u32(1) << 31 : 0);
     }
 }
 
@@ -163,7 +169,7 @@ u32 RegAlloc::RematCode(const HostLocInfo& info) const {
     if (info.values.size() != 1 || !InTable(info.values[0])) {
         return 0;
     }
-    return remat_by_position[info.values[0]->GetEmitPosition()];
+    return table.remat[info.values[0]->GetEmitPosition()];
 }
 
 std::optional<RegAlloc::Remat> RegAlloc::SpillRematerialization(int spill_index) const {
@@ -191,22 +197,22 @@ void RegAlloc::LoadSpill(oaknut::XReg reg, int spill_index, bool word) {
 }
 
 std::optional<u32> RegAlloc::LastUse(const IR::Inst* inst) const {
-    if (!InTable(inst) || next_use_positions[inst->GetEmitPosition()].empty()) {
+    if (!InTable(inst) || table.positions[inst->GetEmitPosition()].empty()) {
         return std::nullopt;
     }
-    return next_use_positions[inst->GetEmitPosition()].back();
+    return table.positions[inst->GetEmitPosition()].back();
 }
 
 bool RegAlloc::WasValueDefined(IR::Inst* inst) const {
     if (InTable(inst)) {
-        return defined_by_position[inst->GetEmitPosition()] != 0;
+        return table.defined[inst->GetEmitPosition()] != 0;
     }
     return defined_insts.count(inst) > 0;
 }
 
 void RegAlloc::MarkDefined(const IR::Inst* inst) {
     if (InTable(inst)) {
-        defined_by_position[inst->GetEmitPosition()] = 1;
+        table.defined[inst->GetEmitPosition()] = 1;
     } else {
         defined_insts.insert(inst);
     }
@@ -525,23 +531,26 @@ template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Gpr>(const IR::Value&
 template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Fpr>(const IR::Value&, const IR::Inst*);
 template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Flags>(const IR::Value&, const IR::Inst*);
 
-int RegAlloc::AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const {
+int RegAlloc::AllocateRegister(const std::array<HostLocInfo, 32>& regs, std::span<const int> order) const {
     const auto empty = std::find_if(order.begin(), order.end(), [&](int i) { return regs[i].IsCompletelyEmpty(); });
     if (empty != order.end()) {
         return *empty;
     }
 
-    std::vector<int> candidates;
-    std::copy_if(order.begin(), order.end(), std::back_inserter(candidates), [&](int i) { return regs[i].MaybeAllocatable(); });
-    ASSERT(!candidates.empty());
+    // The static allocation orders contain at most one entry per register.
+    std::array<int, 32> candidates;
+    ASSERT(order.size() <= candidates.size());
+    const auto end = std::copy_if(order.begin(), order.end(), candidates.begin(), [&](int i) { return regs[i].MaybeAllocatable(); });
+    const auto count = static_cast<std::size_t>(end - candidates.begin());
+    ASSERT(count);
 
-    if (next_use_insts.empty()) {
-        return candidates[alloc_candidate_index++ % candidates.size()];
+    if (table.instructions.empty()) {
+        return candidates[alloc_candidate_index++ % count];
     }
     // Venture: evict the register needed furthest ahead (Belady), as on x64.
     int selected = candidates[0];
     u32 selected_next_use = NextUse(regs[selected]);
-    for (std::size_t i = 1; i < candidates.size() && selected_next_use != no_use; i++) {
+    for (std::size_t i = 1; i < count && selected_next_use != no_use; i++) {
         const u32 next_use = NextUse(regs[candidates[i]]);
         if (next_use > selected_next_use) {
             selected = candidates[i];
@@ -552,19 +561,19 @@ int RegAlloc::AllocateRegister(const std::array<HostLocInfo, 32>& regs, const st
 }
 
 void RegAlloc::BuildNextUses(IR::Block& block) {
-    next_use_insts.clear();
+    table.instructions.clear();
     u32 position = 0;
     for (auto& inst : block.instructions) {
         inst.SetEmitPosition(position++);
-        next_use_insts.push_back(&inst);
+        table.instructions.push_back(&inst);
     }
-    defined_by_position.assign(position, 0);
-    remat_by_position.assign(position, 0);
-    if (next_use_positions.size() < position) {
-        next_use_positions.resize(position);
+    table.defined.assign(position, 0);
+    table.remat.assign(position, 0);
+    if (table.positions.size() < position) {
+        table.positions.resize(position);
     }
     for (u32 i = 0; i < position; i++) {
-        next_use_positions[i].clear();
+        table.positions[i].clear();
     }
     for (auto& inst : block.instructions) {
         for (std::size_t i = 0; i < inst.NumArgs(); i++) {
@@ -574,8 +583,8 @@ void RegAlloc::BuildNextUses(IR::Block& block) {
             }
             const IR::Inst* const value = arg.GetInstRecursive();
             const u32 at = value->GetEmitPosition();
-            if (at < next_use_insts.size() && next_use_insts[at] == value) {
-                next_use_positions[at].push_back(inst.GetEmitPosition());
+            if (at < table.instructions.size() && table.instructions[at] == value) {
+                table.positions[at].push_back(inst.GetEmitPosition());
             }
         }
     }
@@ -584,10 +593,10 @@ void RegAlloc::BuildNextUses(IR::Block& block) {
 
 void RegAlloc::AddUse(const IR::Inst* value, const IR::Inst* user) {
     const u32 at = value->GetEmitPosition();
-    if (at >= next_use_insts.size() || next_use_insts[at] != value) {
+    if (at >= table.instructions.size() || table.instructions[at] != value) {
         return;
     }
-    auto& uses = next_use_positions[at];
+    auto& uses = table.positions[at];
     uses.insert(std::upper_bound(uses.begin(), uses.end(), user->GetEmitPosition()), user->GetEmitPosition());
 }
 
@@ -595,10 +604,10 @@ u32 RegAlloc::NextUse(const HostLocInfo& info) const {
     u32 next = no_use;
     for (const IR::Inst* value : info.values) {
         const u32 at = value->GetEmitPosition();
-        if (at >= next_use_insts.size() || next_use_insts[at] != value) {
+        if (at >= table.instructions.size() || table.instructions[at] != value) {
             return 0;  // unknown: keep it
         }
-        const auto& uses = next_use_positions[at];
+        const auto& uses = table.positions[at];
         const auto use = std::lower_bound(uses.begin(), uses.end(), current_position);
         if (use != uses.end()) {
             next = std::min(next, *use);

@@ -18,6 +18,11 @@ void register_pipeline_device(VkDevice device, PFN_vkGetDeviceProcAddr loader,
 // background creation does not translate.
 bool async_pipeline_extensions_allowed(const std::set<std::string_view>& enabled);
 void release_pipeline_device(VkDevice device);
+// Only guest graphics pipelines can link shader libraries. Enable just
+// after successful negotiation, before handing the device to the guest.
+bool pipeline_libraries_requested();
+void enable_pipeline_libraries(VkDevice device);
+bool pipeline_libraries_enabled(VkDevice device);
 // True while a guest pipeline created in the background is not ready yet.
 bool pipeline_pending(VkPipeline pipeline) noexcept;
 // A command buffer binds it: workers create it before pipelines nothing

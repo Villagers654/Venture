@@ -1,4 +1,5 @@
 #include "vfs_net.h"
+#include "descriptor_set.h"
 #include "core/thread_lifetime.h"
 #include "abi32.h"
 #include "libc_a.h"
@@ -11,7 +12,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
+#include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 
 namespace venture::hle::libc {
 namespace {
@@ -67,26 +72,55 @@ int lookup_interruptible(const char* node, const char* service, int family, int 
   return r;
 }
 struct PipeState {
+  static constexpr std::size_t capacity = 65536;
+  static constexpr std::size_t atomic_write = 4096;
   std::mutex mutex;
   std::deque<unsigned char> bytes;
   bool reader = true, writer = true;
+  // A local stream returns write credit when a queued send is consumed.
+  // A single outstanding send needs no separate length bookkeeping.
+  bool stream = false;
+  bool writable(std::size_t freed = 0) const {
+    return capacity - bytes.size() + freed >= (stream ? 1 : atomic_write);
+  }
+  std::unique_ptr<std::deque<unsigned>> sends;
+  void queue_send(unsigned count) {
+    if (!stream || bytes.empty()) return;
+    if (!sends) sends = std::make_unique<std::deque<unsigned>>();
+    if (sends->empty()) sends->push_back(static_cast<unsigned>(bytes.size()));
+    sends->push_back(count);
+  }
+  bool release_space(std::size_t count) {
+    // Report pipe space only once an entire atomic write would fit.
+    if (!stream) return !writable() && writable(count);
+    const bool full = !writable();
+    if (!sends || sends->empty()) return full || count == bytes.size();
+    bool released = full;
+    while (count >= sends->front()) {
+      count -= sends->front();
+      sends->pop_front();
+      released = true;
+      if (sends->empty()) return true;
+    }
+    sends->front() -= static_cast<unsigned>(count);
+    return released;
+  }
   std::atomic<std::uint64_t> read_epoch{0}, write_epoch{0};
   std::int64_t read_ready_ns = -1, write_ready_ns = -1;
   ReadinessSource readiness;
 };
 class PipeFile final : public File {
+  friend class LocalSocket;
   int advise(std::int64_t, std::int64_t, int) override { return -err::espipe; }
  public:
   bool epoll_supported() const override { return true; }
+  bool tracks_all_edges() const override { return true; }
   PipeFile(std::shared_ptr<PipeState> state, bool write)
       : state_(std::move(state)), writer_(write) {
     flags = write ? 1 : 0;
   }
-  ~PipeFile() override {
-    std::lock_guard lock(state_->mutex);
-    (writer_ ? state_->writer : state_->reader) = false;
-    state_->readiness.notify(poll_in | poll_out | poll_err | poll_hup);
-  }
+  // A duplex stream closes its two halves together in ~LocalSocket.
+  ~PipeFile() override { if (!state_->stream) end(); }
   int watch(ReadinessWaitSet& wait, short events) override { wait.add(state_->readiness, events); return 0; }
   std::int64_t read(void* p, std::uint64_t n) override { return read_impl(p, n, false); }
   std::int64_t read_impl(void* p, std::uint64_t n, bool peek) {
@@ -96,26 +130,21 @@ class PipeFile final : public File {
     for (;;) {
       {
         std::lock_guard lock(state_->mutex);
-        if (!state_->reader) return 0;
+        // Local read shutdown stops new writes. As in Linux AF_UNIX,
+        // previously queued bytes remain readable (including peeks) until EOF.
         if (!state_->bytes.empty()) {
           if (sync_census::enabled) trace.readiness(state_->read_ready_ns);
           n = std::min<std::uint64_t>(n, state_->bytes.size());
-          if (peek) {
-            for (std::uint64_t i = 0; i < n; ++i)
-              static_cast<unsigned char*>(p)[i] = state_->bytes[i];
-            return n;
-          }
-          for (std::uint64_t i = 0; i < n; ++i) {
-            static_cast<unsigned char*>(p)[i] = state_->bytes.front();
-            state_->bytes.pop_front();
-          }
-          ++state_->write_epoch;
+          std::copy_n(state_->bytes.begin(), n, static_cast<unsigned char*>(p));
+          if (peek) return n;
+          const auto writable = state_->release_space(n);
+          state_->bytes.erase(state_->bytes.begin(), state_->bytes.begin() + n);
+          if (writable) ++state_->write_epoch;
           if (sync_census::enabled) state_->write_ready_ns = monotonic_ns();
-          if (state_->bytes.empty()) ++state_->read_epoch;
           state_->readiness.notify(poll_out);
           return n;
         }
-        if (!state_->writer) return 0;
+        if (!state_->reader || !state_->writer) return 0;
       }
       if (flags.load() & o_nonblock) return -err::eagain;
       const auto begin = sync_census::enabled ? monotonic_ns() : 0;
@@ -129,23 +158,26 @@ class PipeFile final : public File {
     if (!writer_) return -err::ebadf;
     if (!n) return 0;
     sync_census::IoScope trace(sync_census::IoSource::pipe_write, (sync_census::enabled && GuestThread::current() ? GuestThread::current()->tid() : 0));
-    ReadinessWaitSet wait;
-    bool subscribed = false;
+    std::optional<ReadinessWaitSet> wait;
     for (;;) {
-      const auto sequence = wait.sequence();
+      const auto sequence = wait ? wait->sequence() : 0;
       bool broken = false;
       {
         std::lock_guard lock(state_->mutex);
         if (!state_->reader || !state_->writer)
           broken = true;
         else {
-          auto room = 65536 - state_->bytes.size();
-          if (room && (n > 4096 || room >= n)) {
+          auto room = PipeState::capacity - state_->bytes.size();
+          // Only pipes promise atomic small writes. A stream reporting OUT
+          // must be able to make progress even with one byte of room.
+          if (room && (state_->stream || n > PipeState::atomic_write || room >= n)) {
             if (sync_census::enabled) trace.readiness(state_->write_ready_ns);
             auto count = std::min<std::uint64_t>(room, n);
             auto* b = static_cast<const unsigned char*>(p);
             if (sync_census::enabled && state_->bytes.empty()) state_->read_ready_ns = monotonic_ns();
-            state_->bytes.insert(state_->bytes.end(), b, b + count);
+            state_->queue_send(static_cast<unsigned>(count));
+            if (count == 1) state_->bytes.push_back(*b);
+            else state_->bytes.insert(state_->bytes.end(), b, b + count);
             ++state_->read_epoch;
             state_->readiness.notify(poll_in);
             return count;
@@ -157,22 +189,43 @@ class PipeFile final : public File {
         return -err::epipe;
       }
       if (flags.load() & o_nonblock) return -err::eagain;
-      if (!subscribed) {
-        wait.add(state_->readiness, poll_out);
-        subscribed = true;
+      if (!wait) {
+        wait.emplace().add(state_->readiness, poll_out);
         continue; // Recheck the complete atomic-write predicate after registration.
       }
       const auto begin = sync_census::enabled ? monotonic_ns() : 0;
-      int r = wait.wait(*GuestThread::current(), sequence, INT64_MAX);
+      int r = wait->wait(*GuestThread::current(), sequence, INT64_MAX);
       if (sync_census::enabled) trace.slept(begin, monotonic_ns());
       if (r) return r;
     }
   }
+  short ready_locked(short e) const {
+    if (writer_)
+      return (!state_->reader ? poll_err : 0) | (state_->writable() ? e & poll_out : 0);
+    return (!state_->writer ? poll_hup : 0) | (!state_->bytes.empty() ? e & poll_in : 0);
+  }
   short ready(short e) override {
     std::lock_guard lock(state_->mutex);
-    if (writer_)
-      return (!state_->reader ? poll_err : 0) | ((state_->bytes.size() < 65536) ? e & poll_out : 0);
-    return (!state_->writer ? poll_hup : 0) | (!state_->bytes.empty() ? e & poll_in : 0);
+    return ready_locked(e);
+  }
+  EdgeState edge_state(short e) override {
+    std::lock_guard lock(state_->mutex);
+    auto mask = ready_locked(e);
+    return {read_generation(), write_generation(), mask, mask};
+  }
+  struct StreamState {
+    std::uint64_t generation;
+    short ready;
+    bool closed;
+  };
+  StreamState stream_state_locked(short events) {
+    const bool closed = !state_->reader || !state_->writer;
+    if (writer_) {
+      short out = closed || state_->writable() ? events & poll_out : 0;
+      return {write_generation(), out, closed};
+    }
+    short in = closed ? events & (poll_in | poll_rdhup) : ready_locked(events);
+    return {read_generation(), in, closed};
   }
   std::int64_t readiness_time(short events) override {
     std::lock_guard lock(state_->mutex);
@@ -185,11 +238,11 @@ class PipeFile final : public File {
   std::uint64_t read_generation() const override { return state_->read_epoch.load(); }
   std::uint64_t write_generation() const override { return state_->write_epoch.load(); }
   void end() {
-    std::lock_guard lock(state_->mutex);
-    (writer_ ? state_->writer : state_->reader) = false;
-    ++state_->read_epoch;
-    ++state_->write_epoch;
-    state_->readiness.notify(poll_in | poll_out | poll_err | poll_hup);
+    {
+      std::lock_guard lock(state_->mutex);
+      end_locked();
+    }
+    notify_end();
   }
   int stat(Stat* s) override {
     *s = {};
@@ -198,6 +251,13 @@ class PipeFile final : public File {
   }
 
  private:
+  void end_locked() {
+    // A final close after shutdown is itself a state-change notification.
+    (writer_ ? state_->writer : state_->reader) = false;
+    ++state_->read_epoch;
+    ++state_->write_epoch;
+  }
+  void notify_end() { state_->readiness.notify(poll_in | poll_out | poll_err | poll_hup); }
   std::shared_ptr<PipeState> state_;
   bool writer_;
 };
@@ -222,6 +282,7 @@ int pipe2_fn(int* fds, int flags) {
 int pipe_fn(int* fds) { return pipe2_fn(fds, 0); }
 class EventFd final : public File {
  public:
+  bool tracks_all_edges() const override { return true; }
   bool readiness_notifications() const override { return true; }
   bool epoll_supported() const override { return true; }
   EventFd(std::uint64_t value, bool semaphore) : value_(value), semaphore_(semaphore) { flags = 2; }
@@ -231,13 +292,12 @@ class EventFd final : public File {
     for (;;) {
       {
         std::lock_guard lock(mutex);
-        if (value_) {
+        if (auto current = value_.load(std::memory_order_relaxed)) {
           if (sync_census::enabled) trace.readiness(read_ready_ns);
-          auto value = semaphore_ ? 1 : value_;
-          value_ -= value;
+          auto value = semaphore_ ? 1 : current;
+          value_.store(current - value, std::memory_order_release);
           ++write_epoch;
           if (sync_census::enabled) write_ready_ns = monotonic_ns();
-          if (!value_) ++read_epoch;
           readiness.notify(poll_out);
           std::memcpy(p, &value, 8);
           return 8;
@@ -256,38 +316,44 @@ class EventFd final : public File {
     std::memcpy(&value, p, 8);
     if (value == UINT64_MAX) return -err::einval;
     sync_census::IoScope trace(sync_census::IoSource::eventfd_write, (sync_census::enabled && GuestThread::current() ? GuestThread::current()->tid() : 0));
-    ReadinessWaitSet wait;
-    bool subscribed = false;
+    std::optional<ReadinessWaitSet> wait;
     for (;;) {
-      const auto sequence = wait.sequence();
+      const auto sequence = wait ? wait->sequence() : 0;
       {
         std::lock_guard lock(mutex);
-        if (value < UINT64_MAX - value_) {
+        auto current = value_.load(std::memory_order_relaxed);
+        if (value < UINT64_MAX - current) {
           if (sync_census::enabled) {
             trace.readiness(write_ready_ns);
-            if (!value_ && value) read_ready_ns = monotonic_ns();
+            if (!current && value) read_ready_ns = monotonic_ns();
           }
-          value_ += value;
+          value_.store(current + value, std::memory_order_release);
           ++read_epoch;
           readiness.notify(poll_in);
           return 8;
         }
       }
       if (flags.load() & o_nonblock) return -err::eagain;
-      if (!subscribed) {
-        wait.add(readiness, poll_out);
-        subscribed = true;
+      if (!wait) {
+        wait.emplace().add(readiness, poll_out);
         continue; // POLLOUT alone need not leave room for this entire value.
       }
       const auto begin = sync_census::enabled ? monotonic_ns() : 0;
-      int r = wait.wait(*GuestThread::current(), sequence, INT64_MAX);
+      int r = wait->wait(*GuestThread::current(), sequence, INT64_MAX);
       if (sync_census::enabled) trace.slept(begin, monotonic_ns());
       if (r) return r;
     }
   }
   short ready(short e) override {
+    // A level check needs only the current count. Keep updates and edge
+    // snapshots serialized so both generations stay paired with the count.
+    auto value = value_.load(std::memory_order_acquire);
+    return (value ? e & poll_in : 0) | (value < UINT64_MAX - 1 ? e & poll_out : 0);
+  }
+  EdgeState edge_state(short events) override {
     std::lock_guard lock(mutex);
-    return (value_ ? e & poll_in : 0) | (value_ < UINT64_MAX - 1 ? e & poll_out : 0);
+    // Even a write of zero wakes read subscribers, which then resample.
+    return {read_generation(), write_generation(), ready(events), events};
   }
   std::int64_t readiness_time(short events) override {
     std::lock_guard lock(mutex);
@@ -295,7 +361,7 @@ class EventFd final : public File {
   }
 
  private:
-  std::uint64_t value_;
+  std::atomic<std::uint64_t> value_;
   bool semaphore_;
 };
 int inotify_init1_fn(int flags) {
@@ -432,8 +498,35 @@ class Epoll final : public File {
   int watch(ReadinessWaitSet& wait, short events) override {
     wait.add(readiness, events);
     std::lock_guard lock(mutex);
-    for (auto& [key, w] : watches) if (!w.disabled) if (auto file = w.file.lock())
-      if (auto status = file->watch(wait, static_cast<short>(w.event.events))) return status;
+    if (watches.size() >= 64) prepare(true);
+    if (index) {
+      int status = 0;
+      candidates({-1, 0}, [&](auto it) {
+        auto& w = it->second;
+        if (!w.indexed && !w.disabled) {
+          if (auto f = w.file.lock()) status = f->watch(wait, static_cast<short>(w.event.events));
+        }
+        return status != 0;
+      });
+      return status;
+    }
+    if (local) return 0;
+    // Reuse subscriptions only for sampled, fully notified local edges.
+    // Timers, host sockets and other dynamic sources need per-wait setup.
+    const auto reusable = [](const auto& item) { return item.second.disabled || item.second.tracked; };
+    if (watches.size() > 1 && std::all_of(watches.begin(), watches.end(), reusable)) {
+      relay.pending.store(true);
+      local.emplace(relay);
+    }
+    for (auto& [key, w] : watches) {
+      if (w.disabled) continue;
+      auto file = w.file.lock();
+      if (!file) continue;
+      if (auto status = file->watch(local ? *local : wait, static_cast<short>(w.event.events))) {
+        local.reset();
+        return status;
+      }
+    }
     return 0;
   }
   struct Watch {
@@ -441,30 +534,175 @@ class Epoll final : public File {
     EpollEvent event;
     std::uint32_t last = 0;
     bool disabled = false;
+    bool tracked = false;
+    bool indexed = false;
     std::uint64_t read_generation = 0, write_generation = 0;
   };
   using Key = std::pair<int, std::uintptr_t>;
   std::map<Key, Watch> watches;
   std::atomic<std::uint64_t> changes{0};
+  ReadinessRelay relay{readiness, poll_in};
+  std::optional<ReadinessWaitSet> local;
+  void changed() {
+    local.reset();
+    ++changes;
+    readiness.notify(poll_in);
+  }
+  // A producer may hold the leaf lock. Never call a source while holding
+  // the incoming lock. New arrivals during a scan remain for the next one.
+  struct Index {
+    DescriptorSet active, incoming;
+    bool dense = false;
+    int next = 0;
+    std::mutex mutex;
+    ReadinessRelay relay;
+    ReadinessWaitSet subscriptions;
+    explicit Index(ReadinessSource& output)
+        : relay{output, poll_in, true, [this](unsigned fd) noexcept {
+            std::lock_guard lock(mutex);
+            incoming.set(fd);
+          }}, subscriptions(relay) {}
+    void collect() {
+      std::lock_guard lock(mutex);
+      active.merge(incoming);
+    }
+    void forget(int fd) {
+      subscriptions.replace(fd);
+      active.reset(fd);
+      std::lock_guard lock(mutex);
+      incoming.reset(fd);
+    }
+  };
+
+  using Entry = std::map<Key, Watch>::iterator;
+  std::unique_ptr<Index> index;
+  unsigned sparse_scans = 0;
+
+  // Register only fully signalled local leaves. Timers and other dynamic
+  // sources stay active and keep their per-wait subscriptions.
+  void subscribe(Entry it) {
+    auto fd = it->first.first;
+    auto& w = it->second;
+    const auto next = std::next(it);
+    index->active.set(fd);
+    // One readiness bit represents the number, not the open file. A dup
+    // can keep the old file alive across reuse. Keep both keys active.
+    if (next != watches.end() && next->first.first == fd) {
+      do {
+        it->second.indexed = false;
+        ++it;
+      } while (it != watches.end() && it->first.first == fd);
+      return;
+    }
+    w.indexed = false;
+    if (auto f = w.file.lock(); f && f->tracks_all_edges()) {
+      if (w.disabled) index->subscriptions.add(f->readiness, 0);
+      else if (f->watch(index->subscriptions, static_cast<short>(w.event.events))) return;
+      w.indexed = true;
+    }
+  }
+  void refresh(int fd) {
+    if (!index) return;
+    index->forget(fd);
+    auto first = watches.lower_bound({fd, 0});
+    if (first != watches.end() && first->first.first == fd) subscribe(first);
+  }
+  void erase(Entry it) {
+    const auto fd = it->first.first;
+    const bool sole = it->second.indexed;
+    watches.erase(it);
+    if (index && sole) index->forget(fd);
+    else refresh(fd);
+    changed();
+  }
+  // Spread subscription setup over several sparse scans. Before a blocking
+  // wait we need to subscribe to every remaining source anyway.
+  void prepare(bool blocking = false) {
+    if (!index) {
+      if (watches.size() < 64 || sparse_scans < (blocking ? 1u : 2u)) return;
+      local.reset();
+      index = std::make_unique<Index>(readiness);
+      for (auto& [key, w] : watches) {
+        w.indexed = false;
+        index->active.set(key.first);
+      }
+    } else if (watches.size() < 16) {
+      index.reset();
+      sparse_scans = 0;
+      changed();
+      return;
+    }
+    if (index->next == DescriptorSet::limit) return;
+    auto budget = blocking ? watches.size() : std::max<std::size_t>(32, (watches.size() + 7) / 8);
+    auto it = watches.lower_bound({index->next, 0});
+    while (it != watches.end() && budget) {
+      --budget;
+      int fd = it->first.first;
+      index->subscriptions.replace(fd);
+      subscribe(it);
+      do ++it; while (it != watches.end() && it->first.first == fd);
+    }
+    index->next = it == watches.end() ? DescriptorSet::limit : it->first.first;
+  }
+  template<class Visit>
+  void candidates(Key start, Visit visit) {
+    index->collect();
+    auto walk = [&](Entry it, const Key& last) {
+      while (it != watches.end() && it->first <= last) {
+        int fd = it->first.first;
+        if (!index->active.test(fd)) {
+          int next = index->active.next(fd + 1);
+          if (next > last.first) break;
+          it = watches.lower_bound({next, 0});
+          continue;
+        }
+        if (visit(it++)) return true;
+      }
+      return false;
+    };
+    int first = index->active.next(start.first < 0 ? 0 : start.first);
+    if (first < DescriptorSet::limit) {
+      auto it = first == start.first ? watches.upper_bound(start) : watches.lower_bound({first, 0});
+      if (walk(it, {DescriptorSet::limit - 1, UINTPTR_MAX})) return;
+    }
+    if (start.first >= 0) {
+      first = index->active.next(0);
+      if (first <= start.first) walk(watches.lower_bound({first, 0}), start);
+    }
+  }
   Key cursor{-1, 0};
   static std::uint32_t pending(Watch& w, File& f, bool consume) {
-    auto current = static_cast<std::uint32_t>(f.ready(w.event.events & 0xffff));
-    auto read = f.read_generation(), write = f.write_generation();
-    auto available = current;
-    if (w.event.events & 0x80000000u) {
-      available = current & ~w.last;
-      if (read != w.read_generation) available |= current & poll_in;
-      if (write != w.write_generation) available |= current & poll_out;
-    }
+    if (!(w.event.events & 0x80000000u)) return f.ready(w.event.events & 0xffff);
+    if (w.tracked && f.read_generation() == w.read_generation &&
+        f.write_generation() == w.write_generation) return 0;
+    const auto state = f.edge_state(w.event.events & 0xffff);
+    const auto current = static_cast<std::uint32_t>(state.ready);
+    const bool due = (current & ~w.last) ||
+                     (state.read != w.read_generation && (state.triggers & poll_in)) ||
+                     (state.write != w.write_generation && (state.triggers & poll_out));
     if (consume) {
+      w.tracked = f.tracks_all_edges();
       w.last = current;
-      w.read_generation = read;
-      w.write_generation = write;
+      w.read_generation = state.read;
+      w.write_generation = state.write;
     }
-    return available;
+    // A new edge selects the descriptor. Linux reports all of its current
+    // readiness bits, including those that were ready on the preceding call.
+    return due ? current : 0;
   }
   short ready(short e) override {
     std::lock_guard lock(mutex);
+    if (index) {
+      bool found = false;
+      candidates({-1, 0}, [&](Entry it) {
+        auto& w = it->second;
+        auto f = w.file.lock();
+        found = f && !w.disabled && pending(w, *f, false);
+        return found;
+      });
+      return found ? e & poll_in : 0;
+    }
+    if (local && !relay.pending.load()) return 0;
     for (auto& [fd, w] : watches)
       if (auto f = w.file.lock(); f && !w.disabled && pending(w, *f, false)) return e & poll_in;
     return 0;
@@ -489,62 +727,111 @@ int epoll_ctl_fn(int epfd, int op, int fd, const EpollEvent* e) {
   Epoll::Key key{fd, reinterpret_cast<std::uintptr_t>(f.get())};
   auto i = ep->watches.find(key);
   if (i != ep->watches.end() && i->second.file.expired()) {
-    ep->watches.erase(i);
-    ++ep->changes;
+    ep->erase(i);
     i = ep->watches.end();
   }
   if (op == 2) {
     if (i == ep->watches.end()) return failure(err::enoent);
-    ep->watches.erase(i);
-    ++ep->changes;
-    ep->readiness.notify(poll_in);
+    ep->erase(i);
     return 0;
   }
   if (op != 1 && op != 3) return failure(err::einval);
   if (!e) return failure(err::efault);
   if (op == 1 && i != ep->watches.end()) return failure(err::eexist);
   if (op == 3 && i == ep->watches.end()) return failure(err::enoent);
-  ep->watches[key] = {f, *e, 0, false, f->read_generation(), f->write_generation()};
-  ++ep->changes;
-  ep->readiness.notify(poll_in);
+  if (op == 3 && ep->index && i->second.indexed && !i->second.disabled &&
+      static_cast<short>(i->second.event.events) == static_cast<short>(e->events)) {
+    i->second = {f, *e};
+    i->second.indexed = true;
+    ep->index->active.set(fd);
+  } else {
+    if (op == 3) i->second = {f, *e};
+    else ep->watches.emplace(key, Epoll::Watch{f, *e});
+    ep->refresh(fd);
+  }
+  ep->changed();
   return 0;
+}
+std::int64_t poll_deadline(int timeout) {
+  if (timeout < 0) return INT64_MAX;
+  if (!timeout && !sync_census::enabled) return 0;
+  return monotonic_ns() + timeout * 1000000ll;
 }
 int epoll_wait_fn(int epfd, EpollEvent* out, int max, int timeout) {
   if (max <= 0 || !out) return failure(err::einval);
   auto ep = std::dynamic_pointer_cast<Epoll>(FdTable::get().file(epfd));
   if (!ep) return failure(FdTable::get().file(epfd) ? err::einval : err::ebadf);
-  auto end = timeout < 0 ? INT64_MAX : monotonic_ns() + timeout * 1000000ll;
+  const auto end = poll_deadline(timeout);
   sync_census::IoScope trace(sync_census::IoSource::epoll, (sync_census::enabled && GuestThread::current() ? GuestThread::current()->tid() : 0), end == INT64_MAX ? -1 : end);
   auto scan = [&] {
     int count = 0;
     {
       std::lock_guard lock(ep->mutex);
-      if (std::erase_if(ep->watches, [](const auto& item) { return item.second.file.expired(); })) ++ep->changes;
-      auto it = ep->watches.upper_bound(ep->cursor);
-      for (std::size_t visited = 0; visited < ep->watches.size(); ++visited) {
-        if (it == ep->watches.end()) it = ep->watches.begin();
-        auto& [key, w] = *it++;
+      if (ep->index || ep->watches.size() >= 64) ep->prepare();
+      auto deliver = [&](Epoll::Entry here, bool indexed) {
+        auto& [key, w] = *here;
         auto f = w.file.lock();
-        if (!f || w.disabled) continue;
-        auto ready = Epoll::pending(w, *f, true);
-        if (ready) {
-          if (sync_census::enabled && !count) trace.readiness(f->readiness_time(ready));
-          ep->cursor = key;
-          out[count++] = {static_cast<std::uint32_t>(ready), 0, w.event.data};
-          if (w.event.events & 0x40000000u) {
-            w.disabled = true; ++ep->changes;
-            ep->readiness.notify(poll_in);
-          }
-          if (count == max) break;
+        if (!f) {
+          ep->erase(here);
+          return false;
         }
+        auto ready = w.disabled ? 0 : Epoll::pending(w, *f, true);
+        if (indexed && w.indexed && (!ready || (w.event.events & 0x80000000u)))
+          ep->index->active.reset(key.first);
+        if (!ready) return false;
+        if (sync_census::enabled && !count) trace.readiness(f->readiness_time(ready));
+        ep->cursor = key;
+        out[count++] = {ready, 0, w.event.data};
+        if (w.event.events & 0x40000000u) {
+          w.disabled = true;
+          ep->refresh(key.first);
+          ep->changed();
+        }
+        return count == max;
+      };
+      if (ep->watches.size() == 1) {
+        deliver(ep->watches.begin(), false);
+        return count;
+      }
+      // When most watches are ready it is cheaper to walk the map once.
+      // Keep subscriptions live during dense scans. A later sparse scan
+      // will recheck any stale bits and collect all new arrivals.
+      if (ep->index && !ep->index->dense) {
+        ep->candidates(ep->cursor, [&](auto it) { return deliver(it, true); });
+        ep->index->dense = count > int(ep->watches.size() / 2);
+        return count;
+      }
+      // Clear before scanning so a concurrent notification stays pending.
+      if (ep->local && !ep->relay.pending.exchange(false)) return 0;
+      auto it = ep->watches.upper_bound(ep->cursor);
+      auto left = ep->watches.size();
+      while (left) {
+        if (it == ep->watches.end()) it = ep->watches.begin();
+        const auto here = it;
+        if (--left) ++it;
+        if (deliver(here, false)) {
+          if (ep->local && left) ep->relay.pending.store(true);
+          break;
+        }
+      }
+      if (ep->index) {
+        if (count * 8u < ep->watches.size() - left) ep->index->dense = false;
+      } else if (ep->watches.size() >= 64) {
+        ep->sparse_scans = !left && count < int(ep->watches.size() / 8) ? ep->sparse_scans + 1 : 0;
       }
     }
     return count;
   };
+  if (!timeout) {
+    const int count = scan();
+    if (!count) trace.timeout();
+    return count;
+  }
   ReadinessWaitSet wait;
   std::uint64_t registered = UINT64_MAX;
   for (;;) {
-    if (FdTable::get().file(epfd) != ep) return failure(err::ebadf);
+    // The first scan already holds the descriptor just looked up above.
+    if (registered != UINT64_MAX && FdTable::get().file(epfd) != ep) return failure(err::ebadf);
     auto count = scan();
     if (count || monotonic_ns() >= end) {
       if (!count) trace.timeout();
@@ -555,6 +842,8 @@ int epoll_wait_fn(int epfd, EpollEvent* out, int max, int timeout) {
     else wait.reset_limits();
     const auto sequence = wait.sequence();
     if (const auto status = FdTable::get().watch(epfd, poll_in, wait)) return result(status);
+    // The descriptor may have been closed and reused during registration.
+    if (FdTable::get().file(epfd) != ep) return failure(err::ebadf);
     registered = changes;
     count = scan();
     if (count) return count;
@@ -1058,6 +1347,7 @@ std::uint32_t swap32(std::uint32_t v) { return std::byteswap(v); }
 // endpoint lifetimes are open-file-description lifetimes, including dup().
 class LocalSocket final : public SocketFile {
  public:
+  bool tracks_all_edges() const override { return true; }
   int watch(ReadinessWaitSet& wait, short events) override {
     read_.watch(wait, events & poll_in);
     write_.watch(wait, events & poll_out);
@@ -1069,6 +1359,7 @@ class LocalSocket final : public SocketFile {
     read_.flags = o_nonblock;
     write_.flags = 1 | o_nonblock;
   }
+  ~LocalSocket() override { end_both(); }
   int bind(const void*, std::uint32_t) override { return -err::einval; }
   int connect(const void*, std::uint32_t) override { return -err::eisconn; }
   int listen(int) override { return -err::einval; }
@@ -1107,8 +1398,9 @@ class LocalSocket final : public SocketFile {
   }
   int shutdown(int how) override {
     if (how < 0 || how > 2) return -err::einval;
-    if (how != 1) read_.end();
-    if (how != 0) write_.end();
+    if (how == 2) end_both();
+    else if (how == 0) read_.end();
+    else write_.end();
     return 0;
   }
   int option(bool set, int level, int option, void* value, std::uint32_t* size) override {
@@ -1126,12 +1418,32 @@ class LocalSocket final : public SocketFile {
     *size = 2;
     return 0;
   }
-  short ready(short e) override { return read_.ready(e & poll_in) | write_.ready(e & poll_out); }
+  short ready(short events) override { return edge_state(events).ready; }
+  EdgeState edge_state(short events) override {
+    std::scoped_lock lock(read_.state_->mutex, write_.state_->mutex);
+    auto input = read_.stream_state_locked(events);
+    auto output = write_.stream_state_locked(events);
+    short mask = input.ready | output.ready | (input.closed && output.closed ? poll_hup : 0);
+    // A state change wakes both directions even if only one is requested.
+    short triggers = (input.closed ? poll_in : input.ready) | (output.closed ? poll_out : output.ready);
+    return {input.generation, output.generation, mask, triggers};
+  }
   std::int64_t available() override { return read_.available(); }
   std::uint64_t read_generation() const override { return read_.read_generation(); }
   std::uint64_t write_generation() const override { return write_.write_generation(); }
 
  private:
+  void end_both() {
+    // Match edge_state's snapshot. A waiter must never see an intermediate
+    // half-close followed by a second edge for the same full close.
+    {
+      std::scoped_lock lock(read_.state_->mutex, write_.state_->mutex);
+      read_.end_locked();
+      write_.end_locked();
+    }
+    read_.notify_end();
+    write_.notify_end();
+  }
   PipeFile read_, write_;
 };
 int socketpair_fn(int domain, int type, int protocol, int* out) {
@@ -1140,6 +1452,7 @@ int socketpair_fn(int domain, int type, int protocol, int* out) {
   if (type & ~(0xf | o_cloexec | o_nonblock)) return failure(err::einval);
   if (!out) return failure(err::efault);
   auto a = std::make_shared<PipeState>(), b = std::make_shared<PipeState>();
+  a->stream = b->stream = true;
   auto first = std::make_shared<LocalSocket>(a, b), second = std::make_shared<LocalSocket>(b, a);
   first->flags = second->flags = 2 | (type & o_nonblock);
   int x = FdTable::get().insert(first, 0, type & o_cloexec);
@@ -1451,7 +1764,7 @@ GuestAddr cmsg_next_fn(const Message* m, GuestAddr current) {
 int fd_poll(PollFd* f, std::uint64_t n, int timeout, sync_census::IoSource source) {
   if (n > 32768) return -err::einval;
   if (n && !f) return -err::efault;
-  auto end = timeout < 0 ? INT64_MAX : monotonic_ns() + timeout * 1000000ll;
+  const auto end = poll_deadline(timeout);
   sync_census::IoScope trace(source, (sync_census::enabled && GuestThread::current() ? GuestThread::current()->tid() : 0), end == INT64_MAX ? -1 : end);
   auto scan = [&] {
     int ready = 0;
@@ -1470,7 +1783,7 @@ int fd_poll(PollFd* f, std::uint64_t n, int timeout, sync_census::IoSource sourc
   ReadinessWaitSet wait;
   for (;;) {
     auto ready = scan();
-    if (ready || monotonic_ns() >= end) {
+    if (ready || !timeout || monotonic_ns() >= end) {
       if (!ready) trace.timeout();
       return ready;
     }

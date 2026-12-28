@@ -8,6 +8,7 @@
 
 #include <array>
 #include <bit>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -738,6 +739,24 @@ void EmitX64::EmitFPVectorEqual64(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(code, inst, a);
 }
 
+static bool UseF16CForVectorConversion(BlockOfCode& code, EmitContext& ctx, bool fpcr_controlled) {
+    // A64 conversion ignores FZ16 (FPUnpackCV / FPRoundCV). Keep A32's
+    // feature checks and the software path for alternative half formats.
+    return code.HasHostFeature(HostFeature::F16C) && !ctx.FPCR().AHP() && (fpcr_controlled || !ctx.FPCR().FZ16());
+}
+
+// F16C implies AVX. An unordered comparison both catches signaling NaNs
+// before narrowing (setting IOC) and avoids a masked default-NaN load.
+static void DefaultNaNForHalfConversion(BlockOfCode& code, EmitContext& ctx, bool fpcr_controlled, Xbyak::Xmm value) {
+    if (!fpcr_controlled) {
+        // A32 ASIMD uses the existing standard FPSCR path.
+        ForceToDefaultNaN<32>(code, ctx.FPCR(false), value);
+    } else if (ctx.FPCR().DN()) {
+        code.vcmpunordps(xmm0, value, value);
+        code.vblendvps(value, value, GetNaNVector<32>(code), xmm0);
+    }
+}
+
 template<FP::RoundingMode rounding_mode>
 static void EmitFPVectorFromHalf32Thunk(VectorArray<u32>& output, const VectorArray<u16>& input, FP::FPCR fpcr, FP::FPSR& fpsr) {
     for (size_t i = 0; i < output.size(); ++i)
@@ -748,14 +767,14 @@ void EmitX64::EmitFPVectorFromHalf32(EmitContext& ctx, IR::Inst* inst) {
     const auto rounding_mode = FP::RoundingMode(inst->GetArg(1).GetU8());
     const bool fpcr_controlled = inst->GetArg(2).GetU1();
 
-    if (code.HasHostFeature(HostFeature::F16C) && !ctx.FPCR().AHP() && !ctx.FPCR().FZ16()) {
+    if (UseF16CForVectorConversion(code, ctx, fpcr_controlled)) {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
         const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(code, args[0]);
 
         code.vcvtph2ps(result, value);
-        ForceToDefaultNaN<32>(code, ctx.FPCR(fpcr_controlled), result);
+        DefaultNaNForHalfConversion(code, ctx, fpcr_controlled, result);
 
         ctx.reg_alloc.DefineValue(code, inst, result);
     } else {
@@ -1207,204 +1226,122 @@ static void EmitFPVectorMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::I
     const bool fpcr_controlled = inst->GetArg(2).GetU1();
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-    const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseScratchXmm(code, args[1]);
-    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
-    const Xbyak::Xmm intermediate_result = ctx.reg_alloc.ScratchXmm(code);
-
-    const Xbyak::Xmm tmp1 = xmm0;
-    const Xbyak::Xmm tmp2 = ctx.reg_alloc.ScratchXmm(code);
-    const Xbyak::Xmm nan_any = ctx.reg_alloc.ScratchXmm(code);
-    const Xbyak::Xmm clean_a = ctx.reg_alloc.ScratchXmm(code);
-
-    // x86 max/min raise MXCSR.IE for a quiet NaN, and FMAXNM/FMINNM raise IOC
-    // only for a signalling one (as the quiet compares below do): max/min see
-    // zeros in lanes with a NaN, and those lanes take op2, which is the result
-    // wherever the op1 select below does not apply.
-    // NaN requirements:
-    // op1     op2      result
-    // SNaN    anything op1
-    // !SNaN   SNaN     op2
-    // QNaN    !NaN     op2
-    // !NaN    QNaN     op1
-    // QNaN    QNaN     op1
-
-    if (code.HasHostFeature(HostFeature::AVX)) {
+    const auto fpcr = ctx.FPCR(fpcr_controlled);
+    if (code.HasHostFeature(HostFeature::AVX512_OrthoFloat)) {
+        // VRANGE selects numbers over quiet NaNs, quiets signalling NaNs in
+        // operand order and breaks signed-zero ties in the requested direction.
+        const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+        const Xbyak::Xmm rhs = ctx.reg_alloc.UseXmm(code, args[1]);
         MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
-            using FPT = mcl::unsigned_integer_of_size<fsize>;
-
-            // result = xmm_a == SNaN || xmm_b == QNaN
-            {
-                // evaluate xmm_b == QNaN
-                FCODE(vcmpunordp)(tmp1, xmm_b, xmm_b);
-                ICODE(vpsll)(tmp2, xmm_b, static_cast<u8>(fsize - FP::FPInfo<FPT>::explicit_mantissa_width));
-                {
-                    code.vpsrad(tmp2, tmp2, 31);
-                    if constexpr (fsize == 64) {
-                        code.vpshufd(tmp2, tmp2, 0b11110101);
-                    }
-                }
-                code.vandps(result, tmp1, tmp2);
-
-                // evaluate xmm_a == SNaN
-                FCODE(vcmpunordp)(tmp1, xmm_a, xmm_a);
-                ICODE(vpsll)(tmp2, xmm_a, static_cast<u8>(fsize - FP::FPInfo<FPT>::explicit_mantissa_width));
-                {
-                    code.vpsrad(tmp2, tmp2, 31);
-                    if constexpr (fsize == 64) {
-                        code.vpshufd(tmp2, tmp2, 0b11110101);
-                    }
-                }
-                code.vandnps(tmp2, tmp2, tmp1);
-
-                code.vorps(result, tmp2);
+            if (fpcr.FZ()) {
+                const auto temp = ctx.reg_alloc.ScratchXmm(code);
+                HandleMinMaxInputDenormals<fsize>(code, ctx, xmm_a, rhs, temp, [] {});
             }
-
-            // Denormalization quiets SNaNs, therefore should happen after SNaN detection!
-            DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {xmm_a, xmm_b}, tmp1);
-
-            // intermediate result = max/min(xmm_a, xmm_b), op2 where either is NaN
-            {
-                const Xbyak::Xmm eq_mask = tmp1;
-                const Xbyak::Xmm eq = tmp2;
-
-                FCODE(vcmpunordp)(nan_any, xmm_a, xmm_b);
-                code.vandnps(clean_a, nan_any, xmm_a);
-                code.vandnps(intermediate_result, nan_any, xmm_b);
-                FCODE(vcmpeqp)(eq_mask, clean_a, intermediate_result);
-
-                if constexpr (is_max) {
-                    code.vandps(eq, clean_a, intermediate_result);
-                    FCODE(vmaxp)(intermediate_result, clean_a, intermediate_result);
-                } else {
-                    code.vorps(eq, clean_a, intermediate_result);
-                    FCODE(vminp)(intermediate_result, clean_a, intermediate_result);
-                }
-
-                code.blendvps(intermediate_result, eq);  // eq_mask is in xmm0
-                code.vblendvps(intermediate_result, intermediate_result, xmm_b, nan_any);
-            }
-
-            {
-                code.vblendvps(result, intermediate_result, xmm_a, result);
-            }
-
-            if (ctx.FPCR(fpcr_controlled).DN()) {
-                const Xbyak::Xmm ord_mask = tmp1;
-
-                FCODE(vcmpunordp)(ord_mask, result, result);
-                code.blendvps(result, GetNaNVector<fsize>(code));  // ord_mask is in xmm0
-            } else {
-                const Xbyak::Xmm nan_mask = tmp1;
-
-                FCODE(vcmpunordp)(nan_mask, result, result);
-                code.vandps(nan_mask, nan_mask, GetVectorOf<fsize, FP::FPInfo<FPT>::mantissa_msb>(code));
-                code.vorps(result, result, nan_mask);
-            }
+            constexpr auto select = is_max ? FpRangeSelect::Max : FpRangeSelect::Min;
+            FCODE(vrangep)(xmm_a, xmm_a, rhs, FpRangeLUT(select, FpRangeSign::Preserve));
+            ForceToDefaultNaN<fsize>(code, fpcr, xmm_a);
         });
-
-        ctx.reg_alloc.DefineValue(code, inst, result);
+        ctx.reg_alloc.DefineValue(code, inst, xmm_a);
         return;
     }
 
+    const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
+    const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
+    const Xbyak::Xmm nan_a = xmm0;
+    const Xbyak::Xmm nan_b = ctx.reg_alloc.ScratchXmm(code);
+    const Xbyak::Xmm unordered = ctx.reg_alloc.ScratchXmm(code);
+    const Xbyak::Xmm selected = ctx.reg_alloc.ScratchXmm(code);
+    const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm(code);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+
     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+        if (fpcr.FZ()) {
+            HandleMinMaxInputDenormals<fsize>(code, ctx, xmm_a, xmm_b, tmp, [] {});
+        }
+
+        // If either input is a NaN, select A exactly when A is signalling
+        // or B is quiet. Move the quiet bit to the sign position for BLENDV.
         using FPT = mcl::unsigned_integer_of_size<fsize>;
+        constexpr u8 shift = fsize - FP::FPInfo<FPT>::explicit_mantissa_width;
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            FCODE(vcmpunordp)(nan_a, xmm_a, xmm_a);
+            FCODE(vcmpunordp)(nan_b, xmm_b, xmm_b);
+            code.vorps(unordered, nan_a, nan_b);
+            ICODE(vpsll)(result, xmm_a, shift);
+            ICODE(vpsll)(tmp, xmm_b, shift);
+            code.vandnps(result, result, nan_a);
+            code.vandps(tmp, tmp, nan_b);
+            code.vorps(result, result, tmp);
+            FCODE(vblendvp)(selected, xmm_b, xmm_a, result);
 
-        // result = xmm_a == SNaN || xmm_b == QNaN
-        {
-            // evaluate xmm_b == QNaN
-            code.xorps(tmp1, tmp1);
-            FCODE(cmpunordp)(tmp1, xmm_b);
-            code.movaps(tmp2, xmm_b);
-            ICODE(psll)(tmp2, static_cast<int>(fsize - FP::FPInfo<FPT>::explicit_mantissa_width));
-            {
-                code.psrad(tmp2, 31);
-                if constexpr (fsize == 64) {
-                    code.pshufd(tmp2, tmp2, 0b11110101);
-                }
-            }
-            code.andps(tmp1, tmp2);
-
-            code.movaps(result, tmp1);
-
-            // evaluate xmm_a == SNaN
-            code.xorps(tmp1, tmp1);
-            FCODE(cmpunordp)(tmp1, xmm_a);
-            code.movaps(tmp2, xmm_a);
-            ICODE(psll)(tmp2, static_cast<int>(fsize - FP::FPInfo<FPT>::explicit_mantissa_width));
-            {
-                code.psrad(tmp2, 31);
-                if constexpr (fsize == 64) {
-                    code.pshufd(tmp2, tmp2, 0b11110101);
-                }
-            }
-            code.andnps(tmp2, tmp1);
-
-            code.orps(result, tmp2);
-        }
-
-        // Denormalization quiets SNaNs, therefore should happen after SNaN detection!
-        DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {xmm_a, xmm_b}, tmp1);
-
-        // intermediate result = max/min(xmm_a, xmm_b), op2 where either is NaN
-        {
-            const Xbyak::Xmm eq_mask = tmp1;
-            const Xbyak::Xmm eq = tmp2;
-
-            code.movaps(nan_any, xmm_a);
-            FCODE(cmpunordp)(nan_any, xmm_b);
-            code.movaps(clean_a, nan_any);
-            code.andnps(clean_a, xmm_a);
-            code.movaps(intermediate_result, nan_any);
-            code.andnps(intermediate_result, xmm_b);  // op2 without NaNs
-
-            code.movaps(eq_mask, clean_a);
-            FCODE(cmpneqp)(eq_mask, intermediate_result);
-
-            code.movaps(eq, clean_a);
+            // On a tie both comparisons are false. AND for maximum
+            // and OR for minimum preserve the appropriate zero sign.
+            FCODE(vcmpp)(nan_a, xmm_a, xmm_b, Cmp::GreaterThan_OQ);
+            FCODE(vcmpp)(nan_b, xmm_b, xmm_a, Cmp::GreaterThan_OQ);
             if constexpr (is_max) {
-                code.andps(eq, intermediate_result);
-                FCODE(maxp)(clean_a, intermediate_result);
+                code.vorps(nan_a, nan_a, xmm_b);
+                code.vorps(nan_b, nan_b, xmm_a);
+                code.vandps(result, nan_a, nan_b);
             } else {
-                code.orps(eq, intermediate_result);
-                FCODE(minp)(clean_a, intermediate_result);
+                code.vandnps(nan_a, nan_a, xmm_a);
+                code.vandnps(nan_b, nan_b, xmm_b);
+                code.vorps(result, nan_a, nan_b);
             }
-
-            code.andps(clean_a, eq_mask);
-            code.andnps(eq_mask, eq);
-            code.orps(clean_a, eq_mask);
-
-            code.movaps(intermediate_result, xmm_b);
-            code.andps(intermediate_result, nan_any);
-            code.andnps(nan_any, clean_a);
-            code.orps(intermediate_result, nan_any);
-        }
-
-        {
-            code.andps(xmm_a, result);
-            code.andnps(result, intermediate_result);
-            code.orps(result, xmm_a);
-        }
-
-        if (ctx.FPCR(fpcr_controlled).DN()) {
-            const Xbyak::Xmm ord_mask = tmp1;
-
-            code.xorps(ord_mask, ord_mask);
-            FCODE(cmpordp)(ord_mask, result);
-
-            code.andps(result, ord_mask);
-            code.andnps(ord_mask, GetNaNVector<fsize>(code));
-            code.orps(result, ord_mask);
+            FCODE(vblendvp)(result, result, selected, unordered);
         } else {
-            const Xbyak::Xmm nan_mask = tmp1;
+            code.movaps(nan_a, xmm_a);
+            code.movaps(nan_b, xmm_b);
+            FCODE(cmpunordp)(nan_a, xmm_a);
+            FCODE(cmpunordp)(nan_b, xmm_b);
+            code.movaps(unordered, nan_a);
+            code.orps(unordered, nan_b);
+            code.movaps(result, xmm_a);
+            code.movaps(tmp, xmm_b);
+            ICODE(psll)(result, shift);
+            ICODE(psll)(tmp, shift);
+            code.andnps(result, nan_a);
+            code.andps(tmp, nan_b);
+            code.orps(result, tmp);
+            code.psrad(result, 31);
+            if constexpr (fsize == 64) {
+                code.pshufd(result, result, 0b11'11'01'01);
+            }
+            code.movaps(selected, xmm_a);
+            code.andps(selected, result);
+            code.andnps(result, xmm_b);
+            code.orps(selected, result);
+            code.andps(selected, unordered);
 
-            code.xorps(nan_mask, nan_mask);
-            FCODE(cmpunordp)(nan_mask, result);
-            code.andps(nan_mask, GetVectorOf<fsize, FP::FPInfo<FPT>::mantissa_msb>(code));
-            code.orps(result, nan_mask);
+            // Clear unordered lanes first. SSE MIN/MAX raise invalid even
+            // for quiet NaNs. Combining both orders resolves signed zeros.
+            code.movaps(result, unordered);
+            code.andnps(result, xmm_a);
+            code.andnps(unordered, xmm_b);
+            code.movaps(tmp, result);
+            if constexpr (is_max) {
+                FCODE(maxp)(result, unordered);
+                FCODE(maxp)(unordered, tmp);
+                code.andps(result, unordered);
+            } else {
+                FCODE(minp)(result, unordered);
+                FCODE(minp)(unordered, tmp);
+                code.orps(result, unordered);
+            }
+            code.orps(result, selected);
         }
-    });
 
+        // Adding the correctly signed zero quiets any selected SNaN, flushes
+        // denormals under DAZ and leaves both signs of zero unchanged.
+        if (fpcr.FZ() || !fpcr.DN()) {
+            if (fpcr.RMode() == FP::RoundingMode::TowardsMinusInfinity) {
+                code.xorps(tmp, tmp);
+                FCODE(addp)(result, tmp);
+            } else {
+                FCODE(addp)(result, GetNegativeZeroVector<fsize>(code));
+            }
+        }
+        ForceToDefaultNaN<fsize>(code, fpcr, result);
+    });
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
@@ -1448,14 +1385,17 @@ void EmitX64::EmitFPVectorMul64(EmitContext& ctx, IR::Inst* inst) {
     EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulpd);
 }
 
-template<typename FPT, bool needs_rounding_correction, bool needs_nan_correction>
+template<typename FPT, bool needs_rounding_correction, bool needs_nan_correction, bool subtract>
 static void EmitFPVectorMulAddFallback(VectorArray<FPT>& result, const VectorArray<FPT>& addend, const VectorArray<FPT>& op1, const VectorArray<FPT>& op2, FP::FPCR fpcr, FP::FPSR& fpsr) {
     for (size_t i = 0; i < result.size(); i++) {
+        // The hardware subtract consumed the original multiplier. Restore
+        // the IR operand for exact rounding and NaN payload/sign correction.
+        const FPT lhs = subtract ? op1[i] ^ FP::FPInfo<FPT>::sign_mask : op1[i];
         if constexpr (needs_rounding_correction) {
             constexpr FPT non_sign_mask = FP::FPInfo<FPT>::exponent_mask | FP::FPInfo<FPT>::mantissa_mask;
             constexpr FPT smallest_normal_number = FP::FPValue<FPT, false, FP::FPInfo<FPT>::exponent_min, 1>();
             if ((result[i] & non_sign_mask) == smallest_normal_number) {
-                result[i] = FP::FPMulAdd<FPT>(addend[i], op1[i], op2[i], fpcr, fpsr);
+                result[i] = FP::FPMulAdd<FPT>(addend[i], lhs, op2[i], fpcr, fpsr);
                 continue;
             }
         }
@@ -1465,14 +1405,14 @@ static void EmitFPVectorMulAddFallback(VectorArray<FPT>& result, const VectorArr
                 constexpr auto denormal = [](FPT value) {
                     return (value & FP::FPInfo<FPT>::exponent_mask) == 0 && (value & FP::FPInfo<FPT>::mantissa_mask) != 0;
                 };
-                if (fpcr.FZ() && (denormal(addend[i]) || denormal(op1[i]) || denormal(op2[i]))) {
+                if (fpcr.FZ() && (denormal(addend[i]) || denormal(lhs) || denormal(op2[i]))) {
                     FP::FPProcessException(FP::FPExc::InputDenorm, fpcr, fpsr);
                 }
-                if (FP::IsQNaN(addend[i]) && ((FP::IsZero(op1[i], fpcr) && FP::IsInf(op2[i])) || (FP::IsInf(op1[i]) && FP::IsZero(op2[i], fpcr)))) {
+                if (FP::IsQNaN(addend[i]) && ((FP::IsZero(lhs, fpcr) && FP::IsInf(op2[i])) || (FP::IsInf(lhs) && FP::IsZero(op2[i], fpcr)))) {
                     // x64 FMA raises no Invalid when the addend is a QNaN; FPMulAdd does.
                     FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
                     result[i] = FP::FPInfo<FPT>::DefaultNaN();
-                } else if (auto r = FP::ProcessNaNs(addend[i], op1[i], op2[i])) {
+                } else if (auto r = FP::ProcessNaNs(addend[i], lhs, op2[i])) {
                     result[i] = *r;
                 } else {
                     result[i] = FP::FPInfo<FPT>::DefaultNaN();
@@ -1480,6 +1420,25 @@ static void EmitFPVectorMulAddFallback(VectorArray<FPT>& result, const VectorArr
             }
         }
     }
+}
+
+template<typename FPT, bool rounding, bool nan>
+static auto MulAddCorrection(bool subtract) {
+    return subtract ? EmitFPVectorMulAddFallback<FPT, rounding, nan, true> : EmitFPVectorMulAddFallback<FPT, rounding, nan, false>;
+}
+
+// FMLS translates as MulAdd(accumulator, Neg(lhs), rhs). Alias just that
+// single-use Neg with its original value and consume the sign in VFNMADD.
+template<size_t fsize>
+static bool FoldProductNegation(BlockOfCode& code, EmitContext& ctx, IR::Inst* neg) {
+    if (fsize == 16 || neg->GetOpcode() != (fsize == 32 ? IR::Opcode::FPVectorNeg32 : IR::Opcode::FPVectorNeg64) ||
+        neg->UseCount() != 1 || !code.HasHostFeature(HostFeature::AVX | HostFeature::FMA)) {
+        return false;
+    }
+    const auto next = std::next(IR::Block::iterator{*neg});
+    return next != ctx.block.instructions.end() &&
+           next->GetOpcode() == (fsize == 32 ? IR::Opcode::FPVectorMulAdd32 : IR::Opcode::FPVectorMulAdd64) &&
+           !next->GetArg(1).IsImmediate() && next->GetArg(1).GetInst() == neg;
 }
 
 template<size_t fsize>
@@ -1493,6 +1452,15 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     };
 
     if constexpr (fsize != 16) {
+        const auto lhs = inst->GetArg(1);
+        const bool subtract = !lhs.IsImmediate() && FoldProductNegation<fsize>(code, ctx, lhs.GetInst());
+        const auto emit_fma = [&](Xbyak::Xmm result, Xbyak::Xmm b, Xbyak::Xmm c) {
+            if (subtract) {
+                FCODE(vfnmadd231p)(result, b, c);
+            } else {
+                FCODE(vfmadd231p)(result, b, c);
+            }
+        };
         const bool fpcr_controlled = inst->GetArg(3).GetU1();
         const bool needs_rounding_correction = ctx.FPCR(fpcr_controlled).FZ();
         const bool needs_nan_correction = !(ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN));
@@ -1505,7 +1473,7 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
             const Xbyak::Xmm xmm_c = ctx.reg_alloc.UseXmm(code, args[2]);
 
             MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
-                FCODE(vfmadd231p)(result, xmm_b, xmm_c);
+                emit_fma(result, xmm_b, xmm_c);
                 ForceToDefaultNaN<fsize>(code, ctx.FPCR(fpcr_controlled), result);
             });
 
@@ -1526,7 +1494,7 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
             MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
                 code.movaps(result, xmm_a);
-                FCODE(vfmadd231p)(result, xmm_b, xmm_c);
+                emit_fma(result, xmm_b, xmm_c);
 
                 if (needs_rounding_correction && needs_nan_correction) {
                     code.vandps(tmp, result, GetNonSignMaskVector<fsize>(code));
@@ -1548,11 +1516,11 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                 code.lea(rsp, ptr[rsp - 8]);
                 ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                 if (needs_rounding_correction && needs_nan_correction) {
-                    EmitFourOpFallbackWithoutRegAlloc<LoadPreviousResult::Yes>(code, ctx, result, xmm_a, xmm_b, xmm_c, EmitFPVectorMulAddFallback<FPT, true, true>, fpcr_controlled);
+                    EmitFourOpFallbackWithoutRegAlloc<LoadPreviousResult::Yes>(code, ctx, result, xmm_a, xmm_b, xmm_c, MulAddCorrection<FPT, true, true>(subtract), fpcr_controlled);
                 } else if (needs_rounding_correction) {
-                    EmitFourOpFallbackWithoutRegAlloc<LoadPreviousResult::Yes>(code, ctx, result, xmm_a, xmm_b, xmm_c, EmitFPVectorMulAddFallback<FPT, true, false>, fpcr_controlled);
+                    EmitFourOpFallbackWithoutRegAlloc<LoadPreviousResult::Yes>(code, ctx, result, xmm_a, xmm_b, xmm_c, MulAddCorrection<FPT, true, false>(subtract), fpcr_controlled);
                 } else if (needs_nan_correction) {
-                    EmitFourOpFallbackWithoutRegAlloc<LoadPreviousResult::Yes>(code, ctx, result, xmm_a, xmm_b, xmm_c, EmitFPVectorMulAddFallback<FPT, false, true>, fpcr_controlled);
+                    EmitFourOpFallbackWithoutRegAlloc<LoadPreviousResult::Yes>(code, ctx, result, xmm_a, xmm_b, xmm_c, MulAddCorrection<FPT, false, true>(subtract), fpcr_controlled);
                 }
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                 code.add(rsp, 8);
@@ -1665,6 +1633,11 @@ void FPVectorNeg(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     constexpr FPT sign_mask = FP::FPInfo<FPT>::sign_mask;
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (FoldProductNegation<fsize>(code, ctx, inst)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
 
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const Xbyak::Address mask = code.BConst<fsize>(xword, sign_mask);
@@ -1969,8 +1942,9 @@ void EmitFPVectorRoundInt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     const bool exact = inst->GetArg(2).GetU1();
 
     if constexpr (fsize != 16) {
-        if (code.HasHostFeature(HostFeature::SSE41) && rounding != FP::RoundingMode::ToNearest_TieAwayFromZero) {
-            const auto round_imm = ConvertRoundingModeToX64Immediate(rounding);
+        if (code.HasHostFeature(HostFeature::SSE41)) {
+            const bool away = rounding == FP::RoundingMode::ToNearest_TieAwayFromZero;
+            const auto round_imm = ConvertRoundingModeToX64Immediate(away ? FP::RoundingMode::ToNearest_TieEven : rounding);
             EmitTwoOpVectorOperation<fsize, DefaultIndexer, 3>(code, ctx, inst, [&](const Xbyak::Xmm& result, const Xbyak::Xmm& xmm_a) {
                 if (ctx.FPCR(inst->GetArg(3).GetU1()).FZ()) {
                     // A32 standard FPCR and A64 FZ require IDC for a nonzero
@@ -1992,7 +1966,18 @@ void EmitFPVectorRoundInt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                 // Non-exact ARM rounds preserve IXC, including a pre-existing IXC:
                 // ROUND bit 3 suppresses PE. Venture: exact rounds (FRINTX) leave
                 // it clear, so PE (FPSR.IXC) is raised exactly when a lane changes.
-                FCODE(roundp)(result, xmm_a, static_cast<u8>(*round_imm | (exact ? 0 : 0b1000)));
+                const auto immediate = static_cast<u8>(*round_imm | (exact ? 0 : 0b1000));
+                if (away) {
+                    const auto sign = ctx.reg_alloc.ScratchXmm(code);
+                    const auto delta = ctx.reg_alloc.ScratchXmm(code);
+                    EmitRoundAway(code, fsize, true, immediate, result, xmm_a, sign, delta);
+                    // Preserve default NaNs even under the runtime's relaxed
+                    // policy. In particular A32 SIMD uses the standard FPSCR.
+                    if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN))
+                        ForceToDefaultNaN<fsize>(code, ctx.FPCR(inst->GetArg(3).GetU1()), result);
+                } else {
+                    FCODE(roundp)(result, xmm_a, immediate);
+                }
             });
             return;
         }
@@ -2373,13 +2358,43 @@ void EmitX64::EmitFPVectorToHalf32(EmitContext& ctx, IR::Inst* inst) {
     const auto rounding_mode = FP::RoundingMode(inst->GetArg(1).GetU8());
     const bool fpcr_controlled = inst->GetArg(2).GetU1();
 
-    if (code.HasHostFeature(HostFeature::F16C) && !ctx.FPCR().AHP() && !ctx.FPCR().FZ16()) {
+    if (UseF16CForVectorConversion(code, ctx, fpcr_controlled)) {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         const auto round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
 
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
-        ForceToDefaultNaN<32>(code, ctx.FPCR(fpcr_controlled), result);
+        if (fpcr_controlled) {
+            const auto exc = code.dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc];
+            if (ctx.FPCR().FZ()) {
+                // DAZ makes both zero and subnormal compare equal to zero.
+                // Nonzero magnitude bits distinguish inputs that raise IDC.
+                Xbyak::Label normal;
+                code.vcmpeqps(xmm0, result, code.Const(xword, u64(0)));
+                code.vandps(xmm0, xmm0, result);
+                code.vptest(xmm0, GetNonSignMaskVector<32>(code));
+                code.jz(normal);
+                code.or_(exc, u32(0x80));
+                code.L(normal);
+            }
+
+            // ARM detects tininess before rounding. F16C can miss UFC when
+            // a value strictly between the largest half subnormal and the
+            // smallest normal rounds up to the normal. Strip signs and bias
+            // the open interval to INT_MIN for one signed comparison.
+            constexpr u32 first = (0x387fc000u + 1) << 1;
+            constexpr u32 last = (0x38800000u - 1) << 1;
+            Xbyak::Label outside;
+            code.vpslld(xmm0, result, 1);
+            code.vpaddd(xmm0, xmm0, GetVectorOf<32, 0x80000000u - first>(code));
+            code.vpcmpgtd(xmm0, xmm0, GetVectorOf<32, 0x80000000u + last - first>(code));
+            code.vptest(xmm0, GetVectorOf<32, 0xffffffffu>(code));
+            code.jc(outside);
+            code.or_(exc, u32(0x8));
+            code.L(outside);
+        }
+
+        DefaultNaNForHalfConversion(code, ctx, fpcr_controlled, result);
         code.vcvtps2ph(result, result, u8(*round_imm));
 
         ctx.reg_alloc.DefineValue(code, inst, result);

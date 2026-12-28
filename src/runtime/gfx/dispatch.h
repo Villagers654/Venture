@@ -4,6 +4,7 @@
 #include <tuple>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #include "core/hle.h"
 
@@ -81,7 +82,39 @@ struct Command {
   const char* name;
   hle::Handler handler;
   GlCheck check = GlCheck::none;
+  hle::TryHandler forward = nullptr;
 };
+
+bool gl_dispatch_needs_run_loop();
+// Only ordinary generated commands whose arguments fit both guest
+// register ABIs. Keep the callback check and issue every driver call.
+template <class R, class... A>
+constexpr hle::TryHandler word_forward(R (*)(A...)) {
+  if constexpr (std::is_void_v<R> && sizeof...(A) <= 4 &&
+                ((std::is_integral_v<A> && sizeof(A) <= 4) && ...)) {
+    return [](hle::CallContext& ctx) {
+      if (gl_dispatch_needs_run_loop()) return false;
+      const auto invoke = [&]<class Word, std::size_t... I>(const Word* words, std::index_sequence<I...>) {
+        reinterpret_cast<R (*)(A...)>(ctx.user())(static_cast<A>(words[I])...);
+      };
+      if (const auto* words = ctx.registers32())
+        invoke(words, std::index_sequence_for<A...>{});
+      else if (const auto* wide = ctx.registers64())
+        invoke(wide, std::index_sequence_for<A...>{});
+      else
+        ctx.info().handler(ctx);
+      return true;
+    };
+  }
+  return nullptr;
+}
+
+template <class Signature, GlCheck Check = GlCheck::none>
+Command command(const char* name) {
+  return {name, dynamic_thunk<Signature, Check>(), Check,
+          Check == GlCheck::none ? word_forward(static_cast<Signature*>(nullptr)) : nullptr};
+}
+
 struct Extension {
   const char* name;
   std::span<const char* const> commands;
@@ -94,7 +127,8 @@ void register_graphics_libraries();
 void register_egl(HleLibrary& library);
 void register_gles(HleLibrary& library);
 void add_graphics_function(HleLibrary& library, std::string_view name,
-                           hle::Handler handler, void* host = nullptr, GlCheck check = GlCheck::none);
+                           hle::Handler handler, void* host = nullptr, GlCheck check = GlCheck::none,
+                           hle::TryHandler forward = nullptr);
 bool gl_extension_supported(std::string_view name);
 hle::Handler special_gl_handler(std::string_view name);
 bool blocked_gl_command(std::string_view name);

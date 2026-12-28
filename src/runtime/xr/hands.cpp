@@ -95,6 +95,37 @@ const HandModel &hand_model(bool left) {
   static const HandModel l = make_model(true), r = make_model(false);
   return left ? l : r;
 }
+namespace {
+// Each pose describes one phalanx in wrist space. Its position is the
+// offset to the next joint, along the bone's local -Z axis.
+using Finger = std::array<XrPosef, 3>;
+
+XrQuaternionf pitch(float bend) {
+  return {std::sin(bend / 2), 0, 0, std::cos(bend / 2)};
+}
+XrPosef bone(XrQuaternionf q, float length = 0.025f) {
+  return {q, rotate(q, {0, 0, -length})};
+}
+struct Pinch {
+  Finger thumb, index;
+};
+Pinch pinch_pose(bool left, float amount) {
+  const auto thumb = pitch(-amount * 0.66f);
+  Pinch pose;
+  for (int k = 0; k < 3; ++k) {
+    constexpr float index[]{0.35f, 0.94f, 1.44f};
+    constexpr float oppose[]{0.38f, 0.056f, -0.43f};
+    const float spread = (left ? -1.f : 1.f) * std::lerp(std::atan2(0.012f, 0.025f), oppose[k], amount);
+    const XrQuaternionf yaw{0, std::sin(spread / 2), 0, std::cos(spread / 2)};
+    pose.thumb[k] = bone(multiply(yaw, thumb), std::hypot(0.012f, 0.025f));
+    pose.index[k] = bone(pitch(-amount * index[k]));
+  }
+  return pose;
+}
+Finger grasp_pose(float amount) {
+  return {bone(pitch(-amount * 0.85f)), bone(pitch(-amount * 1.78f)), bone(pitch(-amount * 2.55f))};
+}
+} // namespace
 void controller_hand_joints(bool left, const XrSpaceLocation &grip, float trigger, float squeeze,
                             XrHandJointLocationsEXT &out) {
   constexpr auto valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
@@ -102,41 +133,56 @@ void controller_hand_joints(bool left, const XrSpaceLocation &grip, float trigge
   if (!out.jointLocations || out.jointCount != XR_HAND_JOINT_COUNT_EXT || (grip.locationFlags & valid) != valid)
     return;
   const auto &model = hand_model(left);
-  auto joints = model.joints;
   const auto pressure = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f; };
   const auto pinch = pressure(trigger), curl = pressure(squeeze);
-  // Joint orientations point down their bone along -Z. Keep the original
-  // lengths while bending the three phalanges from the knuckle to the tip.
-  const auto pitch = [](float bend) {
-    return XrQuaternionf{std::sin(bend / 2), 0, 0, std::cos(bend / 2)};
-  };
-  const auto segment = [&](int j, XrQuaternionf q, XrVector3f offset) {
-    joints[j].orientation = q;
-    const auto p = joints[j].position;
-    joints[j + 1] = {q, {p.x + offset.x, p.y + offset.y, p.z + offset.z}};
-  };
-  const auto thumb = pitch(-pinch * 0.66f);
-  for (int k = 0; k < 3; ++k) {
-    constexpr float index[]{0.35f, 0.94f, 1.44f};
-    constexpr float grasp[]{0.85f, 1.78f, 2.55f};
-    constexpr float oppose[]{0.38f, 0.056f, -0.43f};
-    const float spread = (left ? -1.f : 1.f) * std::lerp(std::atan2(0.012f, 0.025f), oppose[k], pinch);
-    const XrQuaternionf yaw{0, std::sin(spread / 2), 0, std::cos(spread / 2)};
-    const auto opposed = multiply(yaw, thumb);
-    segment(XR_HAND_JOINT_THUMB_METACARPAL_EXT + k, opposed,
-            rotate(opposed, {0, 0, -std::hypot(0.012f, 0.025f)}));
-    const auto pointing = pitch(-pinch * index[k]);
-    segment(XR_HAND_JOINT_INDEX_PROXIMAL_EXT + k, pointing, rotate(pointing, {0, 0, -0.025f}));
-    // The middle, ring and little fingers have the same bend and bone lengths.
-    const auto curled = pitch(-curl * grasp[k]);
-    const auto offset = rotate(curled, {0, 0, -0.025f});
-    for (int start : {XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT, XR_HAND_JOINT_RING_PROXIMAL_EXT,
-                      XR_HAND_JOINT_LITTLE_PROXIMAL_EXT})
-      segment(start + k, curled, offset);
-  }
   const auto wrist = compose(grip.pose, {{0, 0, 0, 1}, {0, 0, 0.04f}});
-  for (std::size_t j = 0; j < joints.size(); ++j)
-    out.jointLocations[j] = {grip.locationFlags, compose(wrist, joints[j]), model.radii[j]};
+  const auto put = [&](int j, XrQuaternionf orientation, XrVector3f position) {
+    const auto p = rotate(wrist.orientation, position);
+    out.jointLocations[j] = {grip.locationFlags,
+                             {orientation, {wrist.position.x + p.x, wrist.position.y + p.y,
+                                            wrist.position.z + p.z}},
+                             model.radii[j]};
+  };
+  const auto palm = multiply(wrist.orientation, model.joints[XR_HAND_JOINT_PALM_EXT].orientation);
+  for (int i : {XR_HAND_JOINT_PALM_EXT, XR_HAND_JOINT_WRIST_EXT, XR_HAND_JOINT_INDEX_METACARPAL_EXT,
+                XR_HAND_JOINT_MIDDLE_METACARPAL_EXT, XR_HAND_JOINT_RING_METACARPAL_EXT,
+                XR_HAND_JOINT_LITTLE_METACARPAL_EXT})
+    put(i, palm, model.joints[i].position);
+
+  const auto place = [&](const Finger &finger, auto starts) {
+    // The three grasping fingers bend alike but keep their own knuckles.
+    std::array<XrQuaternionf, 3> directions;
+    for (int k = 0; k < 3; ++k)
+      directions[k] = multiply(wrist.orientation, finger[k].orientation);
+    for (int start : starts) {
+      auto p = model.joints[start].position;
+      for (int k = 0; k < 3; ++k) {
+        put(start + k, directions[k], p);
+        const auto d = finger[k].position;
+        p = {p.x + d.x, p.y + d.y, p.z + d.z};
+      }
+      put(start + 3, directions.back(), p);
+    }
+  };
+  // Precompute only the two endpoints for each independent control.
+  // The wrist and every intermediate pressure remain fully continuous.
+  static const Pinch open[]{pinch_pose(false, 0), pinch_pose(true, 0)};
+  static const Pinch closed[]{pinch_pose(false, 1), pinch_pose(true, 1)};
+  static const Finger relaxed = grasp_pose(0), clenched = grasp_pose(1);
+  const auto press = [&](const Pinch &pose) {
+    place(pose.thumb, std::array{XR_HAND_JOINT_THUMB_METACARPAL_EXT});
+    place(pose.index, std::array{XR_HAND_JOINT_INDEX_PROXIMAL_EXT});
+  };
+  if (pinch == 0 || pinch == 1)
+    press(pinch == 0 ? open[left] : closed[left]);
+  else
+    press(pinch_pose(left, pinch));
+  const auto grasp = std::array{XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT, XR_HAND_JOINT_RING_PROXIMAL_EXT,
+                                XR_HAND_JOINT_LITTLE_PROXIMAL_EXT};
+  if (curl == 0 || curl == 1)
+    place(curl == 0 ? relaxed : clenched, grasp);
+  else
+    place(grasp_pose(curl), grasp);
   out.isActive = XR_TRUE;
 }
 void hand_aim(const XrHandJointLocationsEXT &joints, std::array<bool, 4> &pinching,

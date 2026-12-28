@@ -39,8 +39,10 @@ struct A64JitState {
 
     std::array<u64, 31> reg{};
     u64 sp = 0;
-    u64 pc = 0;
+    // Keep flags and the poll immediately after SP, within disp8 of R15.
     u32 cpsr_nzcv = 0;
+    volatile u32 halt_reason = 0;
+    u64 pc = 0;
     u32 fpsr_exc = 0;
     u32 fpsr_qc = 0;
     u32 fpcr = 0;
@@ -50,7 +52,6 @@ struct A64JitState {
     // For internal use (See: BlockOfCode::RunCode)
     u32 guest_MXCSR = 0x00001f80;
     u32 asimd_MXCSR = 0x00009fc0;
-    volatile u32 halt_reason = 0;
 
     // Exclusive state
     u8 exclusive_state = 0;
@@ -81,6 +82,13 @@ struct A64JitState {
         rsb_codeptrs.fill(0);
         // Entries name host code that an invalidation may have released.
         hrs_sp = hrs_base;
+    }
+
+    static constexpr u32 FPCR_MASK = 0x07C89F00;
+    static constexpr u32 MxcsrControl(u32 value) {
+        constexpr std::array<u32, 4> rounding{0x0000, 0x4000, 0x2000, 0x6000};
+        const u32 flush = (value & (1u << 24)) ? 0x8040 : 0;  // FTZ and DAZ
+        return 0x1F80 | rounding[(value >> 22) & 3] | flush;
     }
 
     u32 GetFpcr() const;

@@ -276,6 +276,14 @@ struct UserConfig {
     // Translation-only immutable metadata for an exact registered thunk.
     std::function<const void*(VAddr, std::uint32_t)> svc_lookup;
     std::optional<std::uint32_t> svc_fp_transfer;
+    // x64 may fold the BX LR following a known ARM import if the client
+    // needs no translation hooks on that return instruction.
+    bool svc_inline_bx = false;
+
+    /// x64: fold direct ARM/Thumb calls to short integer leaves ending
+    /// in BX LR. Requires side-effect-free speculative code reads and
+    /// translation hooks that do not alter these instructions.
+    bool inline_leaf_calls = false;
 
     /// This option relates to the CPSR.E flag. Enabling this option disables modification
     /// of CPSR.E by the emulated program, forcing it to 0.

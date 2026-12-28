@@ -496,7 +496,7 @@ static XrResult draw_layer(const LayerHeader &header, const XrView *eyes, LayerS
   // its top in Vulkan (see the native cylinder above).
   const float up = state().init.graphics_api != vulkan_api ? 1.f : -1.f;
   DrawnLayer layer;
-  layer.inhibit_srgb = (header.flags & inhibit_srgb_framebuffer) != 0;
+  layer.inhibit_srgb = inhibit_srgb_write(header, state().srgb_front_buffer);
   layer.space = head_locked ? state().view : state().app;
   auto finite = [](const Matrix &m) {
     for (const auto &row : m.m)

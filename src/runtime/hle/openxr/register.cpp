@@ -3,31 +3,20 @@
 #include "core/hle.h"
 #include "core/linker.h"
 #include "core/process.h"
-#include "hle/openxr/state.h"
+#include "hle/openxr/controller_layer.h"
 #include "xr/marshal.h"
 
 namespace venture::hle::openxr {
 namespace {
-bool try_action_state(hle::CallContext& ctx) {
-  // Lifecycle owners can await guest invalidation while holding this lock.
-  // These selected reads have no guest callbacks, ownership changes or waits.
-  std::unique_lock lock(state().mutex, std::try_to_lock);
-  if (!lock.owns_lock()) return false;
-  ctx.info().handler(ctx); // Retain the existing validation and host forwarding.
-  return true;
-}
 const std::map<std::string, GuestAddr> &thunks() {
   static const auto functions = [] {
     std::map<std::string, GuestAddr> result;
     if (process_config().isa() == GuestIsa::a32) register_a32_adapters();
 #define VENTURE_XR_COMMAND(name, ext, manual)                                                           \
   {                                                                                              \
-    const bool action_read = process_config().isa() == GuestIsa::a64 &&                            \
-        (std::string_view(#name) == "xrGetActionStateBoolean" ||                                    \
-         std::string_view(#name) == "xrGetActionStateFloat");                                      \
-    result[#name] = hle::make_thunk("libopenxr_loader.so", #name, wrap_xr<&guest::name>(), nullptr,    \
-        action_read ? hle::Execution::InJitFp : hle::Execution::RunLoop,                            \
-        action_read ? try_action_state : nullptr);                                                \
+    const auto read = process_config().isa() == GuestIsa::a64 ? controls::action_reader(#name) : nullptr; \
+    result[#name] = hle::make_thunk("libopenxr_loader.so", #name, wrap_xr<&guest::name>(), nullptr,         \
+        read ? hle::Execution::InJitFp : hle::Execution::RunLoop, read);                                   \
   }
 #include "hle/openxr/generated/commands.inc"
     VENTURE_XR_COMMAND(xrSetAndroidApplicationThreadKHR, "", true)

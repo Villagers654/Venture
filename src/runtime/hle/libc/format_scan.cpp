@@ -1,15 +1,32 @@
 #include <utf8proc.h>
 
+#include <algorithm>
 #include <array>
+#include <climits>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "hle/libc/libc_a.h"
 namespace venture::hle::libc {
 namespace {
 bool ws(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
-void store_integer(void* out, const std::string& length, std::uint64_t value) {
+unsigned decimal(const char*& p) {
+  std::uint64_t value = 0;
+  while (*p >= '0' && *p <= '9') {
+    value = std::min<std::uint64_t>(INT_MAX, value * 10 + *p - '0');
+    ++p;
+  }
+  return static_cast<unsigned>(value);
+}
+bool length_modifier(char c) {
+  return c == 'h' || c == 'l' || c == 'j' || c == 'z' || c == 't' || c == 'L' || c == 'q';
+}
+bool integer_conversion(char c) {
+  return c == 'd' || c == 'i' || c == 'o' || c == 'u' || c == 'x' || c == 'X' || c == 'p';
+}
+void store_integer(void* out, std::string_view length, std::uint64_t value) {
   if (length == "hh")
     *static_cast<std::uint8_t*>(out) = static_cast<std::uint8_t>(value);
   else if (length == "h")
@@ -23,18 +40,27 @@ template <class Cursor>
 int scan(const char* input, const char* format, Cursor args) {
   const char* start = input;
   int assigned = 0;
-  std::vector<void*> pointers;
+  // Keep previously read arguments for positional conversions without
+  // allocating for the common case of just a few destinations.
+  std::array<void*, 8> pointers;
+  std::vector<void*> extra;
+  unsigned fetched = 0;
   auto destination = [&](unsigned pos) -> void* {
     if (pos > 4096) {
       set_error(err::kEINVAL);
       return nullptr;
     }
-    while (pointers.size() < pos) pointers.push_back(args.template next<void*>());
-    return pointers[pos - 1];
+    while (fetched < pos) {
+      auto pointer = args.template next<void*>();
+      if (fetched < pointers.size()) pointers[fetched] = pointer;
+      else extra.push_back(pointer);
+      ++fetched;
+    }
+    return pos <= pointers.size() ? pointers[pos - 1] : extra[pos - pointers.size() - 1];
   };
   unsigned sequential = 1;
   auto fail = [&](bool eof) { return eof && !assigned ? -1 : assigned; };
-  auto store = [&](void* out, std::string length, std::uint64_t bits) {
+  auto store = [&](void* out, std::string_view length, std::uint64_t bits) {
     if constexpr (is_a32_cursor<Cursor>) {
       auto bytes = length == "hh" ? 1u : length == "h" ? 2u :
           length == "ll" || length == "q" || length == "j" ? 8u : 4u;
@@ -47,6 +73,7 @@ int scan(const char* input, const char* format, Cursor args) {
       a32::write_bytes(h2g(out), &word, 4);
     } else *static_cast<void**>(out) = pointer;
   };
+  std::string field;
   while (*format) {
     if (ws(*format)) {
       while (ws(*format)) ++format;
@@ -66,37 +93,33 @@ int scan(const char* input, const char* format, Cursor args) {
       ++format;
       continue;
     }
-    auto before = format;
+    const auto before = format;
     unsigned pos = 0;
-    while (*format >= '0' && *format <= '9') {
-      pos = std::min(100000u, pos * 10 + *format - '0');
-      ++format;
-    }
-    if (*format == '$')
-      ++format;
-    else {
-      format = before;
-      pos = 0;
-    }
-    bool suppress = *format == '*';
-    if (suppress) ++format;
-    std::uint64_t width = 0;
-    while (*format >= '0' && *format <= '9') {
-      width = std::min<std::uint64_t>(INT_MAX, width * 10 + *format - '0');
-      ++format;
+    bool suppress = false;
+    std::uint64_t width = decimal(format);
+    if (*format == '$' || (format == before && *format == '*')) {
+      if (*format == '$') {
+        pos = static_cast<unsigned>(width);
+        ++format;
+      }
+      suppress = *format == '*';
+      if (suppress) ++format;
+      width = decimal(format);
     }
     bool alloc = *format == 'm';
     if (alloc) ++format;
-    std::string length;
-    if (*format && std::strchr("hljztLq", *format)) {
-      length += *format++;
-      if ((length == "h" && *format == 'h') || (length == "l" && *format == 'l')) length += *format++;
+    const char* modifier = format;
+    if (length_modifier(*format)) {
+      ++format;
+      if ((*modifier == 'h' || *modifier == 'l') && *format == *modifier) ++format;
     }
+    const std::string_view length(modifier, format);
     char conversion = *format++;
     if (!conversion) return assigned;
-    std::array<bool, 256> accepted{};
+    std::array<bool, 256> accepted;
     bool inverse = false;
     if (conversion == '[') {
+      accepted.fill(false);
       if (*format == '^') {
         inverse = true;
         ++format;
@@ -137,13 +160,12 @@ int scan(const char* input, const char* format, Cursor args) {
     if (conversion != 'c' && conversion != '[')
       while (ws(*input)) ++input;
     if (!*input) return fail(true);
-    if (!width) width = conversion == 'c' ? 1 : UINT64_MAX;
     if (conversion == 'c' || conversion == 's' || conversion == '[') {
-      std::vector<char> bytes;
+      if (!width) width = conversion == 'c' ? 1 : UINT64_MAX;
       std::vector<std::uint32_t> wide;
       auto p = input;
       std::uint64_t count = 0;
-      while (*p && count < width) {
+      while (count < width && *p) {
         if (conversion == 's' && ws(*p)) break;
         if (conversion == '[' && (accepted[static_cast<unsigned char>(*p)] == inverse)) break;
         if (length == "l") {
@@ -153,10 +175,10 @@ int scan(const char* input, const char* format, Cursor args) {
             set_error(err::kEILSEQ);
             return fail(true);
           }
-          wide.push_back(static_cast<std::uint32_t>(cp));
+          if (!suppress) wide.push_back(static_cast<std::uint32_t>(cp));
           p += n;
         } else
-          bytes.push_back(*p++);
+          ++p;
         ++count;
       }
       // bionic accepts a short final %c field when at least one byte was read.
@@ -172,49 +194,58 @@ int scan(const char* input, const char* format, Cursor args) {
           }
           std::memcpy(d, wide.data(), wide.size() * 4);
         } else {
-          if (conversion != 'c') bytes.push_back(0);
           auto d = out;
           if (alloc) {
-            d = allocate(bytes.size());
+            d = allocate(count + (conversion != 'c'));
             if (!d) return fail(false);
-            store_pointer(out, d);
           }
-          std::memcpy(d, bytes.data(), bytes.size());
+          std::memmove(d, input, count);
+          if (conversion != 'c') static_cast<char*>(d)[count] = 0;
+          if (alloc) store_pointer(out, d);
         }
         ++assigned;
       }
       input = p;
       continue;
     }
-    std::string field;
-    auto p = input;
-    while (*p && !ws(*p) && field.size() < width) field.push_back(*p++);
+    // The number parsers stop at the first nonmatching character. Copying
+    // through whitespace here made walking a comma-separated list quadratic.
+    // Only a width that cuts the field short needs a temporary terminator.
+    const char* number = input;
+    if (width) {
+      std::size_t n = 0;
+      while (n < width && input[n] && !ws(input[n])) ++n;
+      if (n == width) {
+        field.assign(input, n);
+        number = field.c_str();
+      }
+    }
     char* end = nullptr;
-    if (std::strchr("diouxXp", conversion)) {
+    if (integer_conversion(conversion)) {
       int base = conversion == 'i'                                             ? 0
                  : conversion == 'o'                                           ? 8
                  : conversion == 'x' || conversion == 'X' || conversion == 'p' ? 16
                                                                                : 10;
       std::uint64_t value = conversion == 'd' || conversion == 'i'
-                                ? static_cast<std::uint64_t>(parse_signed(field.c_str(), &end, base))
-                                : parse_unsigned(field.c_str(), &end, base);
-      if (end == field.c_str()) return fail(false);
+                                ? static_cast<std::uint64_t>(parse_signed(number, &end, base))
+                                : parse_unsigned(number, &end, base);
+      if (end == number) return fail(false);
       if (!suppress) {
         store(out, conversion == 'p' ? "l" : length, value);
         ++assigned;
       }
     } else if (std::strchr("fFeEgGaA", conversion)) {
       if (length == "L" && !is_a32_cursor<Cursor>) {
-        auto value = parse_quad(field.c_str(), &end);
-        if (end == field.c_str()) return fail(false);
+        auto value = parse_quad(number, &end);
+        if (end == number) return fail(false);
         if (!suppress) std::memcpy(out, &value, 16);
       } else if (length == "l" || (is_a32_cursor<Cursor> && length == "L")) {
-        auto value = parse_double(field.c_str(), &end);
-        if (end == field.c_str()) return fail(false);
+        auto value = parse_double(number, &end);
+        if (end == number) return fail(false);
         if (!suppress) *static_cast<double*>(out) = value;
       } else {
-        auto value = parse_float(field.c_str(), &end);
-        if (end == field.c_str()) return fail(false);
+        auto value = parse_float(number, &end);
+        if (end == number) return fail(false);
         if (!suppress) *static_cast<float*>(out) = value;
       }
       if (!suppress) ++assigned;
@@ -222,7 +253,7 @@ int scan(const char* input, const char* format, Cursor args) {
       set_error(err::kEINVAL);
       return assigned;
     }
-    input += end - field.c_str();
+    input += end - number;
   }
   return assigned;
 }

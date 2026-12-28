@@ -227,7 +227,11 @@ public:
     }
     void EnsurePatchLocationSize(CodePtr begin, size_t size);
 
-    static const Xbyak::Reg64 ABI_JIT_PTR;
+    // Use the complete address expression for every memory operand, including
+    // cached register spills. Pass the original state pointer to host code.
+    static const Xbyak::Reg64 ABI_JIT_REG; // Only A32 uses the register directly.
+    const Xbyak::RegExp ABI_JIT_PTR;
+    void LoadJitStatePointer(const Xbyak::Reg64& dest);
     // ABI registers
 #ifdef _WIN32
     static const Xbyak::Reg64 ABI_RETURN;

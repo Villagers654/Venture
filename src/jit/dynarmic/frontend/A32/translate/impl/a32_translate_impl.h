@@ -105,6 +105,10 @@ struct TranslatorVisitor final {
     bool arm_DSB(Imm<4> option);
     bool arm_ISB(Imm<4> option);
 
+    bool DecodeArmCore(u32 instruction);
+    bool DecodeThumbCore(u16 instruction);
+    bool BranchWithLink(LocationDescriptor target);
+
     // Branch instructions
     bool arm_B(Cond cond, Imm<24> imm24);
     bool arm_BL(Cond cond, Imm<24> imm24);

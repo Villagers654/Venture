@@ -3,8 +3,6 @@ package com.venture.dex;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
-import java.util.jar.*;
-import java.util.zip.ZipOutputStream;
 import com.googlecode.d2j.Method;
 import com.googlecode.d2j.dex.*;
 import com.googlecode.d2j.node.*;
@@ -31,7 +29,7 @@ public final class Convert {
         System.out.printf(Locale.ROOT, "phases superinit=%.6f%n", (System.nanoTime()-started)/1e9);
         for (var output : outputs) output.write((input, jar) -> convert(input, jar, superInit));
     }
-    private static void convert(ConvertOutput.Input input, ZipOutputStream jar, ConvertSuperInit superInit) throws Exception {
+    private static void convert(ConvertOutput.Input input, ConvertOutput.Entries jar, ConvertSuperInit superInit) throws Exception {
         long started = System.nanoTime();
         DexFileNode dex = new DexFileNode();
         new DexFileReader(input.dex()).accept(dex, DexFileReader.KEEP_ALL_METHODS);
@@ -71,8 +69,7 @@ public final class Convert {
                         super.visitEnd();
                         try {
                             long start = System.nanoTime();
-                            JarEntry entry = new JarEntry(owner + ".class"); entry.setTime(0);
-                            jar.putNextEntry(entry); jar.write(writer.toByteArray()); jar.closeEntry();
+                            jar.write(owner + ".class", writer.toByteArray());
                             writing[0] += System.nanoTime() - start;
                         } catch (IOException e) { throw new UncheckedIOException(e); }
                     }
@@ -94,6 +91,8 @@ public final class Convert {
                 };
             });
         }
+        // write measures producer time (including waiting for space). The
+        // output may still be draining when the next input starts.
         System.out.printf(Locale.ROOT, "phases parse=%.6f translate=%.6f write=%.6f%n",
             (parsed-started)/1e9, (System.nanoTime()-parsed-writing[0])/1e9, writing[0]/1e9);
     }

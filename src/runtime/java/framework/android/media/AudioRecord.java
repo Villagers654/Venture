@@ -73,14 +73,28 @@ public class AudioRecord implements AudioRouting {
   public AudioRecordingConfiguration getActiveRecordingConfiguration() {
     return recordingState == RECORDSTATE_RECORDING ? new AudioRecordingConfiguration(this) : null;
   }
-  private AudioDeviceInfo preferredDevice;
+  // The native stream follows Venture's single logical input. Match its ID
+  // because each inventory query constructs fresh AudioDeviceInfo objects.
+  private static AudioDeviceInfo currentInput() {
+    for (var device : com.venture.runtime.RuntimeEnvironment.host().audioDevices())
+      if (device.isSource()) return device;
+    return null;
+  }
+  private volatile AudioDeviceInfo preferredDevice;
   @Override public boolean setPreferredDevice(AudioDeviceInfo device) {
-    if (!(device == null)) return false;
+    if (handle == 0) return false;
+    if (device != null) {
+      if (!device.isSource()) return false;
+      var input = currentInput();
+      if (input == null || device.getId() != input.getId()) return false;
+    }
     preferredDevice = device;
     return true;
   }
   @Override public AudioDeviceInfo getPreferredDevice() { return preferredDevice; }
-  @Override public AudioDeviceInfo getRoutedDevice() { return null; }
+  @Override public AudioDeviceInfo getRoutedDevice() {
+    return recordingState == RECORDSTATE_RECORDING ? currentInput() : null;
+  }
   @Override public void addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener, android.os.Handler handler) {}
   @Override public void removeOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener) {}
 

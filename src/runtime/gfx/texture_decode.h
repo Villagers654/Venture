@@ -30,6 +30,13 @@ std::vector<std::uint8_t> transcode_astc_bc7(
     std::uint32_t format, std::uint32_t width, std::uint32_t height,
     std::uint32_t layers, std::span<const std::uint8_t> blocks,
     const std::filesystem::path& cache_directory = {});
+// GL uploads and the background cache writer can share these immutable
+// bytes. The synchronous vector APIs above still return independent storage.
+using AstcUpload = std::shared_ptr<const std::vector<std::uint8_t>>;
+AstcUpload prepare_astc_upload(
+    std::uint32_t format, std::uint32_t width, std::uint32_t height,
+    std::uint32_t layers, std::span<const std::uint8_t> blocks,
+    const std::filesystem::path& cache_directory, bool bc7);
 // Waits until every texture stored so far is in its cache directory's pack file.
 void flush_texture_caches();
 // transcode_astc_bc7 (or decode_astc) of a copied ASTC image on a background
@@ -40,6 +47,8 @@ std::shared_ptr<TextureJob> start_astc_job(
     std::uint32_t layers, std::vector<std::uint8_t> blocks,
     std::filesystem::path cache_directory, bool bc7);
 bool astc_job_done(const TextureJob& job) noexcept;
+// Process-wide hint for opportunistic uploads. Take a snapshot before a scan.
+std::uint64_t astc_job_completions() noexcept;
 // A job not started yet never runs.
 void cancel_astc_job(TextureJob& job) noexcept;
 // The output, waiting for it (or producing it here when no thread has started

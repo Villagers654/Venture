@@ -7,9 +7,11 @@ package android.util;
 public class DisplayMetrics {
   public static final int DENSITY_DEFAULT = 160, DENSITY_MEDIUM = 160, DENSITY_HIGH = 240,
                           DENSITY_XHIGH = 320;
+  public static final int DENSITY_DEVICE_STABLE = DENSITY_XHIGH;
   private static volatile int defaultWidth = 1920, defaultHeight = 1080;
-  public int widthPixels = defaultWidth, heightPixels = defaultHeight, densityDpi = 320;
-  public float density = 2, scaledDensity = 2, xdpi = 320, ydpi = 320;
+  public int widthPixels = defaultWidth, heightPixels = defaultHeight, densityDpi = DENSITY_DEVICE_STABLE;
+  public float density = (float) DENSITY_DEVICE_STABLE / DENSITY_DEFAULT, scaledDensity = density;
+  public float xdpi = DENSITY_DEVICE_STABLE, ydpi = DENSITY_DEVICE_STABLE;
   public static void ventureSetDisplaySize(int width, int height) {
     if (width <= 0 || height <= 0) throw new IllegalArgumentException("Invalid display size");
     defaultWidth = width;

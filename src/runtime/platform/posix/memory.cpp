@@ -1,8 +1,11 @@
 #include "platform/memory.h"
+#include "platform/guarded_strings.h"
+#include "platform/posix/arm64_memory_fault.h"
 #include "platform/process_info.h"
 #include "core/address_space.h"
 #include "core/error.h"
 #include <cctype>
+#include <charconv>
 #include <cerrno>
 #include <dirent.h>
 #include <sys/mman.h>
@@ -11,6 +14,9 @@
 #include <sys/uio.h>
 #if defined(__linux__)
 #include <sys/auxv.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #endif
 #include <unistd.h>
 #include <algorithm>
@@ -318,14 +324,6 @@ bool process_resident_memory(ProcessResidentMemory& out) {
   return true;
 }
 namespace {
-#if defined(__x86_64__)
-__attribute__((target("cx16")))
-#endif
-bool cas128(GuestAddr p, const void* value, const void* expected) {
-  unsigned __int128 v, e;
-  std::memcpy(&v, value, 16); std::memcpy(&e, expected, 16);
-  return __sync_bool_compare_and_swap(g2h<unsigned __int128>(p), e, v);
-}
 std::atomic<bool> guest_code_executable{false};
 int protection(std::uint32_t p) {
   return ((p & (kProtRead | kProtExec)) ? PROT_READ : 0) | ((p & kProtWrite) ? PROT_WRITE : 0) |
@@ -376,11 +374,6 @@ int sync_shared_file(GuestAddr address, std::uint64_t size, bool synchronous) {
 #else
 #define VENTURE_POSIX_GUARDED 0
 #endif
-#if VENTURE_POSIX_GUARDED
-namespace {
-bool guarded_access_ready();
-}
-#endif
 [[gnu::cold]] static bool read_via_kernel(GuestAddr address, void* out, std::size_t size) {
   iovec local{out, size}, remote{g2h(address), size};
   return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
@@ -401,48 +394,62 @@ std::uint64_t host_user_address_limit() {
   }();
   return limit;
 }
+#if defined(PROCMAP_QUERY)
+namespace {
+// Linux 6.11 can find a mapping by address. Open the current process
+// for each check. A cached descriptor could refer to a parent after
+// fork, and cached permissions would miss a native mprotect.
+std::optional<bool> query_permissions(int fd, GuestAddr cursor, GuestAddr limit, bool write) {
+  const std::uint64_t required = PROCMAP_QUERY_VMA_READABLE | (write ? PROCMAP_QUERY_VMA_WRITABLE : 0);
+  while (cursor < limit) {
+    procmap_query query{};
+    query.size = sizeof(query);
+    query.query_addr = cursor;
+    if (ioctl(fd, PROCMAP_QUERY, &query) < 0) {
+      if (errno == ENOENT) return false;  // no mapping covers this byte
+      return std::nullopt;
+    }
+    if (query.vma_start > cursor || query.vma_end <= cursor || (query.vma_flags & required) != required)
+      return false;
+    cursor = query.vma_end;
+  }
+  return true;
+}
+}  // namespace
+#endif
 bool memory_accessible(GuestAddr address, std::size_t size, bool write) {
-  if (address + size < address) return false;
+  if (!size) return true;
+  const auto limit = address + size;
+  if (limit < address) return false;
+#if defined(PROCMAP_QUERY)
+  static std::atomic<bool> supported{true};
+  if (supported.load(std::memory_order_relaxed)) {
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      const auto result = query_permissions(fd, address, limit, write);
+      const auto error = errno;
+      close(fd);
+      if (result.has_value()) return *result;
+      if (error == ENOTTY) supported.store(false, std::memory_order_relaxed);
+    }
+  }
+#endif
+  // Older headers and kernels, emulated ioctls and restricted environments.
   std::ifstream maps("/proc/self/maps");
   std::string line;
   auto cursor = address;
-  while (std::getline(maps, line) && cursor < address + size) {
-    unsigned long long start{}, end{};
-    char permissions[5]{};
-    if (std::sscanf(line.c_str(), "%llx-%llx %4s", &start, &end, permissions) != 3) continue;
+  while (cursor < limit && std::getline(maps, line)) {
+    const auto* last = line.data() + line.size();
+    GuestAddr start, end;
+    const auto lo = std::from_chars(line.data(), last, start, 16);
+    if (lo.ec != std::errc{} || lo.ptr == last || *lo.ptr != '-') continue;
     if (start > cursor) return false;
-    if (cursor >= start && cursor < end) {
-      if (permissions[0] != 'r' || (write && permissions[1] != 'w')) return false;
-      cursor = end;
-    }
+    const auto hi = std::from_chars(lo.ptr + 1, last, end, 16);
+    if (hi.ec != std::errc{} || cursor >= end) continue;
+    if (last - hi.ptr < 3 || hi.ptr[0] != ' ' || hi.ptr[1] != 'r' || (write && hi.ptr[2] != 'w')) return false;
+    cursor = end;
   }
-  return cursor >= address + size;
-}
-bool compare_exchange(GuestAddr address, const void* value, void* expected, std::size_t size) {
-  if (address & (size - 1)) return false;
-#if defined(__linux__) && defined(__aarch64__)
-  // The translator's every exclusive store comes here on arm64: one guarded
-  // CAS instead of reading /proc/self/maps first. A fault reports false and
-  // leaves expected alone.
-  if (size <= 8 && guarded_access_ready()) {
-    std::uint64_t want = 0, next = 0, seen = 0;
-    std::memcpy(&want, expected, size);
-    std::memcpy(&next, value, size);
-    if (!atomic_rmw(address, static_cast<unsigned>(size), AtomicRmw::compare_exchange, want, next, seen)) return false;
-    std::memcpy(expected, &seen, size);
-    return seen == want;
-  }
-#endif
-  // Callback path is used only after fastmem faults. Never dereference a bad address.
-  if (!memory_accessible(address, size, true)) return false;
-  switch (size) {
-    case 1: return __atomic_compare_exchange_n(g2h<std::uint8_t>(address), static_cast<std::uint8_t*>(expected), *static_cast<const std::uint8_t*>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    case 2: return __atomic_compare_exchange_n(g2h<std::uint16_t>(address), static_cast<std::uint16_t*>(expected), *static_cast<const std::uint16_t*>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    case 4: return __atomic_compare_exchange_n(g2h<std::uint32_t>(address), static_cast<std::uint32_t*>(expected), *static_cast<const std::uint32_t*>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    case 8: return __atomic_compare_exchange_n(g2h<std::uint64_t>(address), static_cast<std::uint64_t*>(expected), *static_cast<const std::uint64_t*>(value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    case 16: return cas128(address, value, expected);
-    default: return false;
-  }
+  return cursor >= limit;
 }
 }
 
@@ -494,26 +501,48 @@ std::uint64_t fault_esr(mcontext_t& machine) {
 void guarded_fault(int signal, siginfo_t* info, void* raw_context) {
   auto& machine = static_cast<ucontext_t*>(raw_context)->uc_mcontext;
 #if defined(__aarch64__)
-  if (guarded_ip(static_cast<std::uintptr_t>(machine.pc))) {
-    machine.pc = reinterpret_cast<std::uintptr_t>(venture_guarded_fault);
-    return;
-  }
-  const auto esr = fault_esr(machine);
-  const auto exception_class = (esr >> 26) & 0x3f;
-  const bool write = (exception_class == 0x24 || exception_class == 0x25) && ((esr >> 6) & 1);
-  const bool execute = exception_class == 0x20 || exception_class == 0x21;
+  auto& pc = machine.pc;
+  auto& status = machine.regs[0];
+  auto& address = machine.regs[1];
 #else
-  auto& rip = machine.gregs[REG_RIP];
-  if (guarded_ip(static_cast<std::uintptr_t>(rip))) {
-    rip = reinterpret_cast<greg_t>(venture_guarded_fault);
-    return;
+  auto& pc = machine.gregs[REG_RIP];
+  auto& status = machine.gregs[REG_RAX];
+  auto& address = machine.gregs[REG_RDX];
+#endif
+  const auto ip = static_cast<std::uintptr_t>(pc);
+  if (const auto* recovery = guarded_recovery(ip)) {
+    if (recovery != venture_guarded_fault || ip < reinterpret_cast<std::uintptr_t>(venture_guarded_transfer)) {
+      pc = reinterpret_cast<std::uintptr_t>(recovery);
+      return;
+    }
+    // The final leaf returns both fault details without a per-thread scope.
+    // Keep user-generated signals on the existing handler chain.
+    if (info->si_code > 0) {
+      status = signal == SIGBUS ? GuardedReadResult::bus : 0;
+      address = h2g(info->si_addr);
+      pc = reinterpret_cast<std::uintptr_t>(venture_guarded_resume);
+      return;
+    }
   }
+#if defined(__aarch64__)
+  const auto esr = fault_esr(machine);
+#else
   const bool write = (machine.gregs[REG_ERR] & 2) != 0;
   const bool execute = (machine.gregs[REG_ERR] & 16) != 0;
 #endif
   if (auto* scope = native_memory_scope.load(std::memory_order_acquire); scope && info->si_code > 0) {
-    if (!execute && native_fault_matches(scope->call, h2g(info->si_addr), write)) {
-      scope->fault_address = h2g(info->si_addr); scope->fault_write = write;
+    const auto fault_address = h2g(info->si_addr);
+#if defined(__aarch64__)
+    const auto access = detail::arm64_memory_access(esr, machine.pc, fault_address,
+        native_fault_matches(scope->call, fault_address, false),
+        native_fault_matches(scope->call, fault_address, true));
+    const bool write = access == detail::Arm64MemoryAccess::write;
+    const bool matched = access != detail::Arm64MemoryAccess::unrelated;
+#else
+    const bool matched = !execute && native_fault_matches(scope->call, fault_address, write);
+#endif
+    if (matched) {
+      scope->fault_address = fault_address; scope->fault_write = write;
       scope->fault_bus = signal == SIGBUS;
       // sigsetjmp(..., 0) avoids a mask-query syscall on every successful CRT
       // call. Restore the interrupted mask only on this fault path.
@@ -568,17 +597,37 @@ bool native_memory(NativeMemoryOp op, GuestAddr destination, GuestAddr source, s
   native_memory_scope.store(scope.previous, std::memory_order_release);
   result = scope.call.result; return true;
 }
-bool guarded_access_ip(std::uintptr_t ip) { return guarded_ip(ip); }
+bool guarded_access_ip(std::uintptr_t ip) { return guarded_recovery(ip) != nullptr; }
 }
 #else
 namespace venture::platform {
 bool guarded_access_ip(std::uintptr_t) { return false; }
+StringScan guarded_string(GuestAddr address, std::size_t count, unsigned char needle) {
+  if (count > kGuestPageSize - (address & (kGuestPageSize - 1)) || address + count < address) return {};
+  for (std::uint32_t i = 0; i < count; ++i) {
+    unsigned char byte;
+    if (!read_memory(address + i, &byte, 1)) return {};
+    if (byte == needle || !byte) return {i, byte == needle, true};
+  }
+  return {std::uint32_t(count), false, true};
+}
 bool native_memory(NativeMemoryOp, GuestAddr, GuestAddr source, std::size_t, int,
                    std::uint64_t&, NativeMemoryFault& fault, bool) {
   fault = {source, false}; return false;
 }
 // Hosts without the guarded routines check the mapping first; a racing unmap
 // remains fatal there.
+#if defined(__x86_64__)
+__attribute__((target("cx16")))
+#endif
+bool compare_exchange_pair(GuestAddr address, const AtomicPair& expected, const AtomicPair& desired,
+                           AtomicPair& old) {
+  if ((address & 15) || !memory_accessible(address, 16, true)) return false;
+  using Wide = unsigned __int128;
+  old = std::bit_cast<AtomicPair>(__sync_val_compare_and_swap(
+      g2h<Wide>(address), std::bit_cast<Wide>(expected), std::bit_cast<Wide>(desired)));
+  return true;
+}
 bool atomic_rmw(GuestAddr address, unsigned size, AtomicRmw op, std::uint64_t value,
                 std::uint64_t desired, std::uint64_t& old) {
   if ((size != 1 && size != 2 && size != 4 && size != 8) || (address & (size - 1)) ||
@@ -604,6 +653,13 @@ bool atomic_rmw(GuestAddr address, unsigned size, AtomicRmw op, std::uint64_t va
     default: return apply(g2h<std::uint64_t>(address));
   }
 }
+bool guarded_load_words(GuestAddr address, std::uint32_t* out, std::size_t count) {
+  if (!count) return true;
+  if ((address & 3) || count > (kGuestPageSize - (address & (kGuestPageSize - 1))) / 4) return false;
+  for (std::size_t i = 0; i < count; ++i)
+    if (!guarded_load32(address + 4 * i, out[i])) return false;
+  return true;
+}
 bool guarded_load32(GuestAddr address, std::uint32_t& value) {
   return read_memory(address, &value, sizeof(value));
 }
@@ -625,15 +681,77 @@ bool write_memory(GuestAddr address, const void* data, std::size_t size) {
   return write_via_kernel(address, data, size);
 }
 
+#if VENTURE_POSIX_GUARDED
+// The x86-64 leaf uses 64-byte SSE2 blocks. The ARM64 leaf moves one
+// eight-byte word at a time. Keep the tuned CRT for longer ranges.
+#if defined(__x86_64__)
+static constexpr std::size_t short_copy_limit = 512, staging_limit = 192;
+#else
+static constexpr std::size_t short_copy_limit = 64, staging_limit = 64;
+#endif
+static bool disjoint(GuestAddr d, GuestAddr s, std::size_t n) {
+  return (d > s ? d - s : s - d) >= n;
+}
+static bool store_short(GuestAddr d, const void* s, std::size_t n, NativeMemoryFault& f) {
+  const auto result = venture_guarded_transfer(g2h(d), s, n);
+  // Source and destination are disjoint and the leaf never accesses beyond
+  // either range. Only a store can fault inside the destination.
+  if (!result) f = {result.address, result.address - d < n, result.status == GuardedReadResult::bus};
+  return result;
+}
+// Keep the stack buffer and startup checks out of the large CRT path.
+template<NativeMemoryOp Op>
+[[gnu::noinline]] static bool transfer_short(GuestAddr d, GuestAddr s, std::size_t n, int value, NativeMemoryFault& f) {
+  // Keep the usual host-width checks on the fast path. Wider or wrapping
+  // ranges still go through native_ranges_valid and the platform mapping query.
+  if (std::max(d, s) <= host_user_address_limit() - n && guarded_access_ready()) {
+    if constexpr (Op == NativeMemoryOp::fill) {
+      if (!static_cast<unsigned char>(value)) {
+        alignas(64) static constexpr unsigned char zeros[short_copy_limit]{};
+        return store_short(d, zeros, n, f);
+      }
+    } else if (disjoint(d, s, n)) {
+      return store_short(d, g2h(s), n, f);
+    }
+    if (n <= staging_limit) {
+      alignas(16) unsigned char bytes[staging_limit];
+      if constexpr (Op == NativeMemoryOp::fill) {
+        std::memset(bytes, value, sizeof bytes);
+      } else {
+        // The guarded leaf copies forward. Read overlaps fully before storing.
+        const auto read = venture_guarded_transfer(bytes, g2h(s), n);
+        if (!read) {
+          f = {read.address, false, read.status == GuardedReadResult::bus};
+          return false;
+        }
+      }
+      return store_short(d, bytes, n, f);
+    }
+  }
+  std::uint64_t result;
+  return native_memory(Op, d, s, n, value, result, f);
+}
+#endif
 bool native_copy(GuestAddr d, GuestAddr s, std::size_t n, NativeMemoryFault& f) {
+#if VENTURE_POSIX_GUARDED
+  if (n <= short_copy_limit) return transfer_short<NativeMemoryOp::copy>(d, s, n, 0, f);
+#endif
   std::uint64_t result;
   return native_memory(NativeMemoryOp::copy, d, s, n, 0, result, f);
 }
 bool native_move(GuestAddr d, GuestAddr s, std::size_t n, NativeMemoryFault& f) {
+#if VENTURE_POSIX_GUARDED
+  if (n <= staging_limit || (n <= short_copy_limit && disjoint(d, s, n)))
+    return transfer_short<NativeMemoryOp::move>(d, s, n, 0, f);
+#endif
   std::uint64_t result;
   return native_memory(NativeMemoryOp::move, d, s, n, 0, result, f);
 }
 bool native_fill(GuestAddr d, int v, std::size_t n, NativeMemoryFault& f) {
+#if VENTURE_POSIX_GUARDED
+  if (n <= staging_limit || (n <= short_copy_limit && !static_cast<unsigned char>(v)))
+    return transfer_short<NativeMemoryOp::fill>(d, 0, n, v, f);
+#endif
   std::uint64_t result;
   return native_memory(NativeMemoryOp::fill, d, 0, n, v, result, f);
 }

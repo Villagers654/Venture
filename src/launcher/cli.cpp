@@ -101,6 +101,7 @@ Accounts
 Settings
   settings                       Show settings
   settings set KEY VALUE         games-folder PATH | runtime PATH|default |
+                                 cache-folder PATH|default |
                                  adb PATH|auto | log-level trace|debug|info|warn|error |
                                  console on|off | add-to-steam on|off |
                                  add-new-to-steam on|off | passthrough on|off |
@@ -1311,6 +1312,8 @@ int Cli::settings_cmd(const Args &args) {
     };
     if (key == "games-folder")
       next.games = fs::absolute(paths::from_utf8(value)).lexically_normal();
+    else if (key == "cache-folder")
+      next.cache = value == "default" ? fs::path{} : fs::absolute(paths::from_utf8(value)).lexically_normal();
     else if (key == "adb")
       next.adb = value == "auto" ? fs::path{} : fs::absolute(paths::from_utf8(value)).lexically_normal();
     else if (key == "log-level") {
@@ -1376,6 +1379,7 @@ int Cli::settings_cmd(const Args &args) {
     throw UsageError(std::format("Unknown settings command \"{}\".", sub));
   }
   Json out{{"games-folder", paths::utf8(settings_.games)},
+           {"cache-folder", settings_.cache.empty() ? "default" : paths::utf8(settings_.cache)},
            {"runtime", settings_.runtime_override() ? paths::utf8(settings_.runtime) + " (VENTURE_RUNTIME)" : "default"},
            {"adb", settings_.adb.empty() ? "auto" : paths::utf8(settings_.adb)},
            {"log-level", std::string(kLevels[std::clamp(settings_.log_level, 0, 4)])},

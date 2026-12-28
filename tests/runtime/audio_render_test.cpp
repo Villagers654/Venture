@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <vector>
 #include <future>
 #include <iostream>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 
 #include "audio/audio.h"
@@ -67,6 +69,239 @@ GuestAddr open(bool input, int format, int rate, int channels) {
   return stream;
 }
 }  // namespace
+namespace {
+auto mix_stream(audio::Direction direction, int channels, int capacity, int rate = 48000) {
+  audio::Config config;
+  config.direction = direction;
+  config.format = audio::Format::f32;
+  config.channels = channels;
+  config.rate = rate;
+  config.capacity = capacity;
+  config.callback_frames = 1;
+  config.burst_frames = (capacity + 1) / 2;
+  std::int32_t result = 0;
+  auto stream = audio::Stream::create(config, &result);
+  REQUIRE(result == 0);
+  REQUIRE(stream);
+  return stream;
+}
+}  // namespace
+
+TEST_CASE("audio mixer: sparse slots, reused directions and the final slot") {
+  setup();
+  auto& backend = audio::Backend::get();
+  constexpr auto playback = audio::Direction::output;
+  constexpr auto capture = audio::Direction::input;
+  std::array<std::shared_ptr<audio::Stream>, 64> streams;
+  for (auto& stream : streams) stream = mix_stream(playback, 2, 17);
+  CHECK_FALSE(backend.output_active());
+  auto& high = streams.back();
+  REQUIRE(high->start() == 0);
+  CHECK(backend.output_active());
+  std::array<float, 34> signal{}, output{};
+  for (unsigned i = 0; i < signal.size(); ++i) signal[i] = (int(i) - 17) / 32.f;
+  REQUIRE(high->write(signal.data(), 17) == 17);
+  backend.process(playback, output.data(), nullptr, 17);
+  CHECK(output == signal);
+  CHECK(high->frames_read.load() == 17);
+  REQUIRE(high->close() == 0);
+  CHECK_FALSE(backend.output_active());
+  high = mix_stream(capture, 2, 17);
+  REQUIRE(high->start() == 0);
+  for (unsigned i = 0; i < 63; ++i) {
+    if (i != 0 && i != 31 && i != 32 && i != 62) {
+      REQUIRE(streams[i]->close() == 0);
+      continue;
+    }
+    streams[i]->gain_left.store(.25f);
+    streams[i]->gain_right.store(.125f);
+    REQUIRE(streams[i]->start() == 0);
+    REQUIRE(streams[i]->write(signal.data(), 17) == 17);
+  }
+  CHECK(backend.output_active());
+  backend.process(playback, output.data(), nullptr, 17);
+  for (unsigned i = 0; i < output.size(); ++i)
+    CHECK(output[i] == signal[i] * (i % 2 ? .5f : 1.f));
+  CHECK(high->frames_written.load() == 0);
+  backend.process(capture, nullptr, signal.data(), 17);
+  output.fill(0);
+  REQUIRE(high->read(output.data(), 17) == 17);
+  CHECK(output == signal);
+  for (auto& stream : streams) stream->close();
+  CHECK_FALSE(backend.output_active());
+}
+
+TEST_CASE("audio mixer: 48 kHz output wraps, mixes with gain and counts short pulls") {
+  setup();
+  auto& backend = audio::Backend::get();
+  for (int channels : {1, 2}) {
+    CAPTURE(channels);
+    auto stream = mix_stream(audio::Direction::output, channels, 2053);
+    stream->gain_left.store(.75f);
+    stream->gain_right.store(.5f);
+    REQUIRE(stream->start() == 0);
+    std::vector<float> input(2053 * channels), output(2 * 2055);
+    for (unsigned i = 0; i < input.size(); ++i) input[i] = (int(i % 97) - 48) / 64.f;
+    for (unsigned frames : {7u, 2053u, 1025u, 2u, 2053u}) {
+      REQUIRE(stream->write(input.data(), frames) == frames);
+      std::fill(output.begin(), output.end(), 42.f);
+      backend.process(audio::Direction::output, output.data(), nullptr, frames);
+      for (unsigned i = 0; i < frames; ++i) {
+        REQUIRE(output[2 * i] == input[channels * i] * .75f);
+        REQUIRE(output[2 * i + 1] == input[channels * i + channels - 1] * .5f);
+      }
+      CHECK(output[2 * frames] == 42.f);
+      CHECK(stream->ring.readable() == 0);
+      CHECK(stream->xruns.load() == 0);
+    }
+    REQUIRE(stream->write(input.data(), 1) == 1);
+    backend.process(audio::Direction::output, output.data(), nullptr, 17);
+    CHECK(stream->missing_frames.load() == 16);
+    CHECK(stream->xruns.load() == 1);
+    CHECK(std::all_of(output.begin() + 2, output.begin() + 34, [](float v) { return v == 0; }));
+    CHECK(stream->frames_written.load() == stream->frames_read.load());
+    stream->close();
+  }
+}
+
+TEST_CASE("audio mixer: clipping, peak, audible count and energy match a scalar mix") {
+  setup();
+  auto& backend = audio::Backend::get();
+  constexpr auto playback = audio::Direction::output;
+  auto check = [&](unsigned frames, bool silent) {
+    CAPTURE(frames);
+    auto before = backend.mixer_stats();
+    const auto energy_before = mix_energy();
+    auto stream = mix_stream(playback, 2, 513);
+    stream->gain_left.store(.75f);
+    stream->gain_right.store(1.25f);
+    REQUIRE(stream->start() == 0);
+    alignas(16) std::array<float, 1028> storage;
+    storage.fill(42.f);
+    auto* output = storage.data() + 1;
+    std::array<float, 1026> source{};
+    if (!silent) {
+      for (unsigned i = 0; i < source.size(); ++i)
+        if (i % 7) source[i] = (int(i * 613 % 1009) - 504) / 317.f;
+    }
+    REQUIRE(stream->write(source.data(), frames) == frames);
+    backend.process(playback, output, nullptr, frames);
+    CHECK(output[-1] == 42.f);
+    CHECK(output[2 * frames] == 42.f);
+    double energy = 0;
+    for (unsigned i = 0; i < 2 * frames; ++i) {
+      const auto v = std::clamp(source[i] * (i % 2 ? 1.25f : .75f), -1.f, 1.f);
+      REQUIRE(output[i] == v);
+      energy += double(v) * v;
+      before.peak = std::max(before.peak, std::abs(v));
+      before.non_silent_samples += std::abs(v) > 0;
+    }
+    const auto after = backend.mixer_stats();
+    CHECK(after.output_frames == before.output_frames + frames);
+    CHECK(after.non_silent_samples == before.non_silent_samples);
+    CHECK(after.peak == before.peak);
+    CHECK(mix_energy() == energy_before + energy);
+    REQUIRE(stream->close() == 0);
+  };
+  for (unsigned frames : {1u, 2u, 3u, 16u, 17u, 513u}) {
+    check(frames, false);
+    check(frames, true);
+  }
+}
+
+TEST_CASE("audio mixer: a device pull can race stream teardown and slot reuse") {
+  setup();
+  auto& backend = audio::Backend::get();
+  constexpr auto playback = audio::Direction::output;
+  std::atomic<unsigned> pulls{0};
+  std::atomic<bool> bad_sample{false};
+  std::jthread device([&](std::stop_token stop) {
+    std::array<float, 14> output{};
+    while (!stop.stop_requested()) {
+      backend.process(playback, output.data(), nullptr, 7);
+      for (unsigned i = 0; i < output.size(); i += 2) {
+        if ((output[i] != .25f && output[i] != 0) || output[i] != -output[i + 1])
+          bad_sample.store(true);
+      }
+      backend.output_active();
+      pulls.fetch_add(1);
+      std::this_thread::yield();
+    }
+  });
+  std::array<float, 62> signal{};
+  for (unsigned i = 0; i < signal.size(); ++i) signal[i] = i % 2 ? -.25f : .25f;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (unsigned i = 0; i < 128; ++i) {
+    auto stream = mix_stream(playback, 2, 31);
+    REQUIRE(stream->write(signal.data(), 31) == 31);
+    REQUIRE(stream->start() == 0);
+    while (stream->frames_read.load() == 0 && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    REQUIRE(stream->frames_read.load() > 0);
+    stream->write(signal.data(), 31);
+    REQUIRE(stream->close() == 0);
+    CHECK_FALSE(backend.output_active());
+  }
+  device.request_stop();
+  device.join();
+  CHECK(pulls.load() >= 128);
+  CHECK_FALSE(bad_sample.load());
+}
+
+TEST_CASE("audio mixer: benchmark device pulls" * doctest::skip()) {
+  setup();
+  auto& backend = audio::Backend::get();
+  constexpr unsigned pulls = 8;
+  const auto run = [&](audio::Direction direction, unsigned voices, int channels, unsigned frames) {
+    const bool output = direction == audio::Direction::output;
+    const unsigned total = pulls * frames;
+    std::vector<float> samples(total * 2, 1.f / 128), mixed(samples.size()), recovered(samples.size());
+    std::vector<std::shared_ptr<audio::Stream>> streams;
+    for (unsigned i = 0; i < voices; ++i) {
+      auto stream = mix_stream(direction, channels, int(total));
+      REQUIRE(stream->start() == 0);
+      streams.emplace_back(std::move(stream));
+    }
+    const unsigned batches = voices < 8 ? 160 : voices < 64 ? 40 : 12;
+    std::int64_t cpu = 0;
+    double time = 0;
+    for (unsigned batch = 0; batch <= batches; ++batch) {
+      if (output) for (const auto& s : streams) REQUIRE(s->write(samples.data(), total) == total);
+      const auto begin = std::chrono::steady_clock::now();
+      const auto before = platform::thread_cpu_time_ns();
+      for (unsigned i = 0; i < total; i += frames)
+        backend.process(direction, output ? mixed.data() + 2 * i : nullptr,
+                        output ? nullptr : samples.data() + 2 * i, frames);
+      const auto after = platform::thread_cpu_time_ns();
+      const auto elapsed = std::chrono::steady_clock::now() - begin;
+      if (batch) {
+        cpu = before >= 0 && after >= before && cpu >= 0 ? cpu + after - before : -1;
+        time += std::chrono::duration<double, std::nano>(elapsed).count();
+      }
+      if (output) {
+        REQUIRE(std::all_of(mixed.begin(), mixed.end(), [&](float y) { return y == float(voices) / 128; }));
+      } else for (const auto& s : streams) {
+        REQUIRE(s->read(recovered.data(), total) == total);
+        REQUIRE(recovered == samples);
+      }
+    }
+    for (auto& stream : streams) {
+      REQUIRE(stream->frames_read.load() == std::int64_t(batches + 1) * total);
+      REQUIRE(stream->frames_written.load() == stream->frames_read.load());
+      REQUIRE(stream->xruns.load() == 0);
+      stream->close();
+    }
+    const auto count = batches * pulls;
+    std::printf("MIXER %s %u %d %u %u %.3f %.3f\n", output ? "out" : "in", voices, channels,
+                frames, count, time / count, cpu < 0 ? -1. : double(cpu) / count);
+  };
+  for (unsigned frames : {64u, 240u, 480u}) {
+    for (unsigned voices : {0u, 1u, 4u, 16u, 64u}) run(audio::Direction::output, voices, 2, frames);
+    run(audio::Direction::output, 4, 1, frames);
+    run(audio::Direction::input, 1, 2, frames);
+  }
+}
+
 TEST_CASE("audio render: AAudio stop plays queued PCM before STOPPED and restarts monotonically") {
   setup();
   const auto stream = open(false, 2, 48000, 2);

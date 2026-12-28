@@ -169,7 +169,8 @@ std::uint32_t property_serial32(std::uint32_t token) {
   return p ? p->host->serial : 0;
 }
 int api_level() {
-  auto p = property_find("ro.build.version.sdk");
+  // The property map is immutable after first use, including overrides.
+  static const auto* p = property_find("ro.build.version.sdk");
   return p ? static_cast<int>(parse_signed(p->value.c_str(), nullptr, 10)) : process_config().sdk_level;
 }
 std::uint64_t stack_guard = 0;
@@ -340,13 +341,13 @@ void register_misc(HleLibrary& lib) {
   B("__system_property_read_callback", property_callback);
   B("__system_property_foreach", property_foreach);
   B("__system_property_serial", property_serial);
-  B("android_get_device_api_level", api_level);
-  B("__android_get_device_api_level", api_level);
+  bind<&api_level>(lib, "android_get_device_api_level", Execution::InJit);
+  bind<&api_level>(lib, "__android_get_device_api_level", Execution::InJit);
   B("__stack_chk_fail", stack_fail);
   B("__assert", assert_impl);
   B("__assert2", assert2_impl);
   B("android_set_abort_message", abort_message_impl);
-  B("__errno", error_location);
+  bind<&error_location>(lib, "__errno", Execution::InJit);
   B("__libc_current_sigrtmin", sigrtmin);
   B("__libc_current_sigrtmax", sigrtmax);
   B("getprogname", getprogname_impl);

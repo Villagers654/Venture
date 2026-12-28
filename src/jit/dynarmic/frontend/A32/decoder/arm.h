@@ -29,7 +29,7 @@ using ArmMatcher = Decoder::Matcher<Visitor, u32>;
 
 template<typename V, typename ReturnType>
 static std::optional<ReturnType> DecodeArm(V& visitor, u32 instruction) noexcept {
-    auto const make_fast_index = [](u32 a) {
+    constexpr auto make_fast_index = [](u32 a) {
         return ((a >> 4) & 0x00F) | ((a >> 16) & 0xFF0);
     };
     struct Handler {
@@ -48,10 +48,12 @@ static std::optional<ReturnType> DecodeArm(V& visitor, u32 instruction) noexcept
 #include "./arm.inc"
 #undef INST
     };
-    alignas(64) static const auto table = Decoder::BuildIndexTable<0x1000>(rules, make_fast_index);
-    for (auto const& e : table[make_fast_index(instruction)])
+    alignas(64) static constexpr auto table = Decoder::BuildIndexTable<0x1000, rules, make_fast_index>();
+    for (auto row : table[make_fast_index(instruction)]) {
+        const auto& e = rules[row];
         if ((instruction & e.mask) == e.expect)
             return e.fn(visitor, instruction);
+    }
     return std::nullopt;
 }
 

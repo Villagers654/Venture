@@ -14,8 +14,9 @@ namespace Dynarmic::Backend::X64 {
 
 struct JitStateInfo {
     template<typename JitStateType>
-    JitStateInfo(const JitStateType&)
-            : offsetof_guest_MXCSR(offsetof(JitStateType, guest_MXCSR))
+    JitStateInfo(const JitStateType&, size_t bias = 0)
+            : state_bias(bias)
+            , offsetof_guest_MXCSR(offsetof(JitStateType, guest_MXCSR))
             , offsetof_asimd_MXCSR(offsetof(JitStateType, asimd_MXCSR))
             , offsetof_rsb_ptr(offsetof(JitStateType, rsb_ptr))
             , rsb_ptr_mask(JitStateType::RSB_PTR_MASK)
@@ -26,6 +27,7 @@ struct JitStateInfo {
             , offsetof_fpsr_qc(offsetof(JitStateType, fpsr_qc))
             , offsetof_halt_reason(offsetof(JitStateType, halt_reason)) {}
 
+    const size_t state_bias;
     const size_t offsetof_guest_MXCSR;
     const size_t offsetof_asimd_MXCSR;
     const size_t offsetof_rsb_ptr;

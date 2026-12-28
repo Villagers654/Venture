@@ -277,6 +277,19 @@ public:
         return remove(iterator(node));
     }
 
+    /// Discard all nodes when their owning storage is about to be reset.
+    /// No node or iterator into the old list may be used afterwards.
+    void reset()
+    {
+        if (root.use_count() != 1) {
+            // Moved-from list or another list sharing this sentinel.
+            root = std::make_shared<intrusive_list_sentinel<T>>();
+        } else {
+            root->next = root.get();
+            root->prev = root.get();
+        }
+    }
+
     /**
      * Is this list empty?
      * @returns true if there are no nodes in this list.

@@ -8,7 +8,8 @@ layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer Sourc
 #endif
 layout(buffer_reference, std430, buffer_reference_align=4) writeonly buffer Destination { uint words[]; };
 
-// AddressPush in texture.cpp. Input addresses point at the start of this mip.
+// AddressPush in texture.cpp. Input starts at the first updated block. Rows
+// retain the complete compressed mip's pitch, including on a clipped edge.
 layout(push_constant, std430) uniform Params {
     uint width, height, format, rowBlocks, footprint, outputModeOrLayer;
 #ifdef BC7_OUTPUT

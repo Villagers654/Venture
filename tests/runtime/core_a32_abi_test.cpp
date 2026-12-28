@@ -1,4 +1,7 @@
 #include <doctest/doctest.h>
+#include <chrono>
+#include <cstdio>
+#include <string_view>
 #include "core/a32_abi.h"
 #include "core/thread.h"
 #include "core/error.h"
@@ -31,6 +34,71 @@ double mixed(std::int32_t i, std::uint64_t q, float f, double d, std::uint64_t s
   CHECK(d == -3.5); CHECK(size == 0xfedcba98); return f + d;
 }
 }
+TEST_CASE("A32 translation fetch benchmark" * doctest::skip()) {
+  test::LowMemory32 memory(false, true);
+  static thread_local unsigned reads;
+  auto count_code = [](GuestAddr p, std::uint64_t n, std::uint32_t prot) noexcept {
+    if (prot & kProtExec) ++reads;
+    return low32::query(p, n, prot);
+  };
+  auto backend = make_a32_backend({1, count_code});
+  constexpr unsigned blocks = 512, stride = 128;
+  static_assert(blocks * stride <= 65536);
+  for (const std::string_view kind : {"arm", "thumb16", "thumb32", "thumb32_odd", "neon"}) {
+    const bool neon = kind == "neon";
+    const bool arm = kind == "arm" || neon;
+    const unsigned offset = kind == "thumb32_odd" ? 2 : 0;
+    for (unsigned i = 0; i < blocks; ++i) {
+      const auto p = memory.address + i * stride + offset;
+      if (arm) {
+        auto* out = g2h<std::uint32_t>(p);
+        if (neon) {
+          *out++ = 0xf3000150;  // veor q0,q0,q0
+          for (int j = 0; j < 13; ++j) *out++ = 0xf2000842;  // vadd.i8 q0,q0,q1
+          *out++ = 0xeed00b10;  // vmov.u8 r0,d0[0]
+        } else {
+          *out++ = 0xe3a00000;  // mov r0,#0
+          for (int j = 0; j < 14; ++j) *out++ = 0xe2800001;  // add r0,#1
+        }
+        *out = 0xef000000 | kSvcReturnToHost;
+      } else {
+        auto* out = g2h<std::uint16_t>(p);
+        if (kind == "thumb16") {
+          *out++ = 0x2000;  // movs r0,#0
+          for (int j = 0; j < 14; ++j) *out++ = 0x3001;  // adds r0,#1
+        } else {
+          *out++ = 0xf04f; *out++ = 0;  // mov.w r0,#0
+          for (int j = 0; j < 14; ++j) {
+            *out++ = 0xf100; *out++ = 1;  // add.w r0,r0,#1
+          }
+        }
+        *out = 0xdf19;  // svc #25
+      }
+    }
+    auto cpu = backend->create_cpu();
+    if (neon) {
+      cpu->set_v(2, {0x0101010101010101, 0});
+      cpu->set_v(3, {0x0202020202020202, 0});
+    }
+    const unsigned expected = neon ? 13 : 14;
+    reads = 0;
+    unsigned completed = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < blocks; ++i) {
+      cpu->set_pc((memory.address + i * stride + offset) | !arm);
+      if (cpu->run() == CpuExit::Svc && cpu->x(0) == expected) ++completed;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const double ns = std::chrono::duration<double, std::nano>(elapsed).count() / blocks;
+    std::printf("A32FETCH case=%s blocks=%u queries=%u ns=%.2f\n", kind.data(), blocks, reads, ns);
+    CHECK(completed == blocks);
+    if (neon) {
+      CHECK(cpu->v(0).lo == 0x0d0d0d0d0d0d0d0d);
+      CHECK(cpu->v(1).lo == 0x1a1a1a1a1a1a1a1a);
+    }
+  }
+}
+
 TEST_CASE("AAPCS32 NDK compiler oracle: ARM and Thumb callers") {
   test::LowMemory32 memory(true);
   for (const auto& image : compiler_images) for (bool direct : {false, true}) {

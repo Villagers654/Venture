@@ -196,6 +196,7 @@ bool emulated_density_maps(VkPhysicalDevice physical);
 inline constexpr VkExtent2D emulated_density_texel_min{8, 8}, emulated_density_texel_max{32, 32};
 std::uint32_t device_api_version(VkDevice device);
 PFN_vkGetBufferDeviceAddress texture_buffer_address(VkDevice device);
+bool texture_groups_32(VkDevice device);
 VkInstance device_instance(VkDevice device);
 bool command_supports_compute(VkCommandBuffer command);
 // The queue flags of the family of the command buffer's pool (0: unknown).
@@ -208,7 +209,8 @@ std::uint32_t command_null_vertex_bindings(VkCommandBuffer command);
 // The pass-through layers between the guest's dispatch and the host, top first.
 // A layer forwards a command it intercepts to the next layer below it that also
 // intercepts it, else to the host, so every layer sees every call it hooks.
-enum class Layer { dispatch, breadcrumbs, render_check, render_area, multiview, hardware_buffer, sync_fd, external, wsi, shader, bound_sets, texture, pipeline, deferred_free, descriptor_fill, multiview_resolve, foveation };
+enum class Layer { dispatch, breadcrumbs, render_check, render_area, multiview, hardware_buffer, sync_fd, external, wsi, shader, bound_sets, texture, pipeline_inputs, pipeline, deferred_free, descriptor_fill, multiview_resolve, foveation };
+PFN_vkVoidFunction pipeline_input_proc(std::string_view name);
 // Whether the device has nullDescriptor enabled (VENTURE_VULKAN_NULL_DESCRIPTORS).
 bool device_null_descriptor(VkDevice device);
 // New descriptor sets start with null descriptors (descriptor_fill.cpp).
@@ -377,10 +379,12 @@ enum class SubpassInputProbe { own_layer, other_layer, unavailable };
 // with subpassLoad and reads back what view 1 got. Uses a graphics queue the
 // device was created with (queues[0] of a family without create flags) before
 // anything else submits to it. Never throws: unavailable on any failure.
-// Writes the elapsed time to `milliseconds` when given.
+// Writes the elapsed time to `milliseconds` when given. Keep startup
+// bounded to one second. Explicit readback tests can request a longer wait.
 SubpassInputProbe probe_subpass_inputs(VkPhysicalDevice physical, VkDevice device,
                                        std::span<const VkDeviceQueueCreateInfo> queues,
-                                       double* milliseconds = nullptr);
+                                       double* milliseconds = nullptr, PFN_vkCreateGraphicsPipelines create = nullptr,
+                                       std::uint64_t wait_ns = 1'000'000'000);
 // The probe's file in `directory`, one per driver: vendor, device and driver version.
 std::filesystem::path subpass_input_probe_file(const std::filesystem::path& directory, std::uint32_t vendor_id,
                                                std::uint32_t device_id, std::uint32_t driver_version);
@@ -499,6 +503,8 @@ void release_texture_commands(VkDevice device, VkCommandBuffer command);
 // Tests: released command buffers of the device whose passes may still run.
 std::size_t texture_commands_retiring(VkDevice device);
 void trim_texture_pool(VkDevice device, VkCommandPool pool);
+// Returns only bytes of idle private scratch handed back to its allocator.
+std::uint64_t trim_idle_decode_buffers(VkDevice device, VkDeviceSize keep);
 void texture_extensions(VkPhysicalDevice physical, std::vector<VkExtensionProperties>& extensions);
 void guest_texture_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures& features);
 VkResult host_texture_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures& requested);

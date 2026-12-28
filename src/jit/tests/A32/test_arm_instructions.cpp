@@ -577,6 +577,36 @@ TEST_CASE("arm: PackedAbsDiffSumS8", "[arm][A32]") {
     REQUIRE(jit.Cpsr() == 0xb0000010);
 }
 
+TEST_CASE("arm: vpaddl and vcge with signed extremes and equal lanes", "[arm][A32]") {
+    ArmTestEnv test_env;
+    A32::Jit jit{GetUserConfig(&test_env)};
+    test_env.code_mem = {
+        0xf3b02240,  // vpaddl.s8 q1, q0
+        0xf3b44240,  // vpaddl.s16 q2, q0
+        0xf3b062c0,  // vpaddl.u8 q3, q0
+        0xf2008352,  // vcge.s8 q4, q0, q1
+        0xf210a352,  // vcge.s16 q5, q0, q1
+        0xf220c352,  // vcge.s32 q6, q0, q1
+        0xeafffffe,  // b +#0
+    };
+    constexpr std::array<u32, 28> expected{
+        0x80808080, 0x7fff7fff, 0x80fffe7f, 0,           // Q0 input
+        0xff00ff00, 0x007e007e, 0xff7f007d, 0,           // Q1 signed pairs
+        0xffff0100, 0x0000fffe, 0xffff7f7e, 0,           // Q2
+        0x01000100, 0x017e017e, 0x017f017d, 0,           // Q3 unsigned pairs
+        0x00000000, 0xff00ff00, 0x000000ff, 0xffffffff,  // Q4 signed masks
+        0x00000000, 0xffffffff, 0x00000000, 0xffffffff,  // Q5
+        0x00000000, 0xffffffff, 0x00000000, 0xffffffff,  // Q6
+    };
+    std::copy_n(expected.begin(), 4, jit.ExtRegs().begin());
+    jit.SetCpsr(0x000001d0);
+    test_env.ticks_left = 7;
+    CheckedRun([&]() { jit.Run(); });
+    for (size_t i = 0; i < expected.size(); ++i) {
+        REQUIRE(jit.ExtRegs()[i] == expected[i]);
+    }
+}
+
 TEST_CASE("arm: vclt.f32 with zero", "[arm][A32]") {
     ArmTestEnv test_env;
     A32::Jit jit{GetUserConfig(&test_env)};
@@ -661,6 +691,29 @@ TEST_CASE("arm: vaddhn, vraddhn, vsubhn, vrsubhn", "[arm][A32]") {
     REQUIRE(jit.ExtRegs()[7] == 0x7fff8081);
     REQUIRE(jit.ExtRegs()[8] == 0x7fff0001);
     REQUIRE(jit.ExtRegs()[9] == 0x00008001);
+}
+
+TEST_CASE("arm: VMAXNM and VMINNM use the ASIMD default NaN and flush modes", "[arm][A32]") {
+    ArmTestEnv env;
+    A32::Jit jit{GetUserConfig(&env)};
+    env.code_mem = {
+        0xf3004f52,  // vmaxnm.f32 q2, q0, q1
+        0xf3206f52,  // vminnm.f32 q3, q0, q1
+        0xeafffffe,  // b +#0
+    };
+    constexpr std::array<u32, 16> expected{
+        0x00000000, 0x7f800012, 0x7fc00034, 0x80000001,  // Q0
+        0x80000000, 0x3f800000, 0xc0000000, 0x00000000,  // Q1
+        0x00000000, 0x7fc00000, 0xc0000000, 0x00000000,  // Q2
+        0x80000000, 0x7fc00000, 0xc0000000, 0x80000000,  // Q3
+    };
+    std::copy_n(expected.begin(), 8, jit.ExtRegs().begin());
+    jit.SetCpsr(0x000001d0);
+    jit.SetFpscr(0);
+    env.ticks_left = 3;
+    CheckedRun([&]() { jit.Run(); });
+    CHECK(std::equal(expected.begin(), expected.end(), jit.ExtRegs().begin()));
+    CHECK((jit.Fpscr() & 0x9f) == 0x81);  // IDC and IOC
 }
 
 TEST_CASE("arm: vcvt.s16.f64", "[arm][A32]") {
@@ -810,6 +863,126 @@ TEST_CASE("arm: vmsr, vcmp, vmrs", "[arm][A32]") {
     CheckedRun([&]() { jit.Run(); });
 }
 
+TEST_CASE("arm: overlapping VFP and NEON registers preserve every lane", "[arm][A32][a32-aliases]") {
+    static constexpr u32 operations[] = {
+        0xee002a10,  // vmov s0,r2
+        0xee003a90,  // vmov s1,r3
+        0xee014a90,  // vmov s3,r4
+        0xec432b10,  // vmov d0,r2,r3
+        0xec476b11,  // vmov d1,r6,r7
+        0xec554b11,  // vmov r4,r5,d1
+        0xee116a10,  // vmov r6,s2
+        0xee103a90,  // vmov r3,s1
+        0xee0e4a90,  // vmov s29,r4
+        0xee0f6a90,  // vmov s31,r6
+        0xeeb01b40,  // vmov.f64 d1,d0
+        0xeeb00b41,  // vmov.f64 d0,d1
+        0xf3010110,  // veor d0,d1,d0
+        0xf2221112,  // vorr d1,d2,d2
+        0xf2000842,  // vadd.i8 q0,q0,q1
+        0xf3002154,  // veor q1,q0,q2
+        0xf210182f,  // vadd.i16 d1,d0,d31
+        0xf2b20840,  // vext.8 q0,q1,q0,#8
+        0xf200e84e,  // vadd.i8 q7,q0,q7
+        0xf30e0152,  // veor q0,q7,q1
+        0xeef0fb4f,  // vmov.f64 d31,d15
+        0xeeb0eb6e,  // vmov.f64 d14,d30
+        0xf25ee8ce,  // vadd.i16 q15,q15,q7
+        0xf34ee1bf,  // veor d30,d30,d31
+        0xec587b3f,  // vmov r7,r8,d31
+        0xec484b3f,  // vmov d31,r4,r8
+        0xed891b01,  // vstr d1, [r9,#4]
+        0xed991a02,  // vldr s2, [r9,#8]
+        0xedc90a02,  // vstr s1, [r9,#8]
+        0xed990b01,  // vldr d0, [r9,#4]
+    };
+
+    ArmTestEnv env, reference_env;
+    auto config = GetUserConfig(&env);
+    config.optimizations |= OptimizationFlag::GetSetElimination;
+    config.check_halt_on_memory_access = true;
+    A32::Jit jit{config};
+    config.callbacks = &reference_env;
+    config.optimizations &= ~OptimizationFlag::GetSetElimination;
+    A32::Jit reference{config};
+
+    u32 state = 0x26371d24;
+    auto next = [&] {
+        state = state * 1664525u + 1013904223u;
+        return state;
+    };
+
+    for (size_t sample = 0; sample < 96; ++sample) {
+        CAPTURE(sample);
+        const auto start = env.code_mem.size();
+        for (size_t i = 0; i < 32; ++i) {
+            env.code_mem.push_back(operations[sample ? (next() >> 8) % std::size(operations) : i % std::size(operations)]);
+        }
+        env.code_mem.push_back(0xeafffffe);  // b .
+        reference_env.code_mem = env.code_mem;
+        env.modified_memory.clear();
+        reference_env.modified_memory.clear();
+        for (u32& value : jit.Regs()) value = next();
+        for (u32& value : jit.ExtRegs()) value = next();
+        jit.Regs()[9] = 0x10000;
+        jit.Regs()[15] = u32(start * sizeof(u32));
+        reference.Regs() = jit.Regs();
+        reference.ExtRegs() = jit.ExtRegs();
+        jit.SetCpsr(0x10);
+        reference.SetCpsr(0x10);
+        jit.SetFpscr(0);
+        reference.SetFpscr(0);
+        env.ticks_left = reference_env.ticks_left = env.code_mem.size() - start;
+        CheckedRun([&]() { reference.Run(); });
+        CheckedRun([&]() { jit.Run(); });
+        REQUIRE(jit.Regs() == reference.Regs());
+        REQUIRE(jit.ExtRegs() == reference.ExtRegs());
+        REQUIRE(jit.Cpsr() == reference.Cpsr());
+        REQUIRE(jit.Fpscr() == reference.Fpscr());
+        REQUIRE(env.modified_memory == reference_env.modified_memory);
+    }
+}
+
+TEST_CASE("arm: VCMP and VCMPE preserve all four floating point outcomes", "[arm][A32]") {
+    struct Pair {
+        u64 a, b;
+        u32 flags;
+        bool nan = false, snan = false;
+    };
+    for (bool wide : {false, true}) {
+        const u64 one = wide ? 0x3ff0000000000000ull : 0x3f800000;
+        const u64 sign = wide ? 1ull << 63 : 1ull << 31;
+        const u64 inf = wide ? 0x7ff0000000000000ull : 0x7f800000;
+        const u64 quiet = inf | (wide ? 1ull << 51 : 1ull << 22);
+        for (bool signal : {false, true}) {
+            ArmTestEnv test_env;
+            A32::Jit jit{GetUserConfig(&test_env)};
+            test_env.code_mem = {
+                (wide ? 0xeeb40b41u : 0xeeb40a60u) | (signal ? 0x80u : 0u),  // vcmp(e) d0,d1 or s0,s1
+                0xeef13a10,  // vmrs r3, fpscr
+                0xeef1fa10,  // vmrs apsr_nzcv, fpscr
+                0xeafffffe,  // b +#0
+            };
+            for (Pair p : {Pair{0, sign, 6}, Pair{one, 0, 2}, Pair{0, one, 8},
+                           Pair{quiet, one, 3, true}, Pair{one, inf | 1, 3, true, true}}) {
+                jit.Regs() = {};
+                jit.ExtRegs()[0] = u32(p.a);
+                jit.ExtRegs()[1] = wide ? u32(p.a >> 32) : u32(p.b);
+                jit.ExtRegs()[2] = u32(p.b);
+                jit.ExtRegs()[3] = u32(p.b >> 32);
+                jit.SetFpscr(0x10);  // Preserve a previous inexact exception.
+                jit.SetCpsr(0x000001d0);
+                test_env.ticks_left = test_env.code_mem.size();
+                CheckedRun([&]() { jit.Run(); });
+                const u32 fpscr = p.flags << 28 | 0x10u | u32(p.snan || (signal && p.nan));
+                REQUIRE(jit.Regs()[3] == fpscr);
+                REQUIRE(jit.Fpscr() == fpscr);
+                REQUIRE((jit.Cpsr() >> 28) == p.flags);
+            }
+        }
+    }
+}
+
 TEST_CASE("arm: sdiv maximally", "[arm][A32]") {
     ArmTestEnv test_env;
     A32::Jit jit{GetUserConfig(&test_env)};
@@ -827,6 +1000,33 @@ TEST_CASE("arm: sdiv maximally", "[arm][A32]") {
     CheckedRun([&]() { jit.Run(); });
 
     REQUIRE(jit.Regs()[2] == 0x80000000);
+}
+
+TEST_CASE("arm: VFMS and VFMA preserve cancellation, smallest normals and signed zeros", "[arm][A32]") {
+    ArmTestEnv env;
+    A32::Jit jit{GetUserConfig(&env)};
+    env.code_mem = {
+        0xf2220c54,  // vfms.f32 q0, q1, q2
+        0xf2026c54,  // vfma.f32 q3, q1, q2
+        0xeafffffe,  // b +#0
+    };
+    constexpr std::array<u32, 16> input{
+        0x3f800000, 0x01000000, 0x80000000, 0x40400000,
+        0x3f800001, 0x00800000, 0x00000000, 0x7fc00012,
+        0x3f7ffffe, 0x3f800000, 0x3f800000, 0x3f800000,
+        0xbf800000, 0x81000000, 0x00000000, 0x40400000,
+    };
+    std::copy(input.begin(), input.end(), jit.ExtRegs().begin());
+    jit.SetCpsr(0x000001d0);
+    jit.SetFpscr(0);
+    env.ticks_left = 3;
+    CheckedRun([&]() { jit.Run(); });
+    constexpr std::array<u32, 4> sub{0x28800000, 0x00800000, 0x80000000, 0x7fc00000};
+    constexpr std::array<u32, 4> add{0xa8800000, 0x80800000, 0x00000000, 0x7fc00000};
+    CHECK(std::equal(sub.begin(), sub.end(), jit.ExtRegs().begin()));
+    CHECK(std::equal(add.begin(), add.end(), jit.ExtRegs().begin() + 12));
+    CHECK(std::equal(input.begin() + 4, input.begin() + 12, jit.ExtRegs().begin() + 4));
+    CHECK((jit.Fpscr() & 0x9f) == 0);
 }
 
 TEST_CASE("arm: tbl", "[arm][A32]") {

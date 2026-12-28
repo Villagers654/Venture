@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <initializer_list>
 
 #include "dynarmic/mcl/intrusive_list.hpp"
 #include "common/common_types.h"
@@ -29,6 +30,18 @@ constexpr size_t max_arg_count = 4;
 class Inst final : public mcl::intrusive_list_node<Inst> {
 public:
     explicit Inst(Opcode op) : op(op) {}
+
+    // A new instruction has no previous arguments to release.
+    Inst(Opcode opcode, std::initializer_list<Value> values) : Inst(opcode) {
+        DEBUG_ASSERT(values.size() == NumArgs());
+        size_t index = 0;
+        for (const auto& value : values) {
+            DEBUG_ASSERT(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)));
+            if (value.GetInstIfPresent())
+                Use(value);
+            args[index++] = value;
+        }
+    }
 
     /// @brief Determines if all arguments of this instruction are immediates.
     bool AreAllArgsImmediates() const;
@@ -92,6 +105,15 @@ public:
     Inst* next_pseudoop = nullptr; //8 (14)
     unsigned use_count = 0; //4 (0)
     unsigned name = 0; //4 (4)
+    // x64 allocation hint in the padding before args. A location may move
+    // or expire, so always check the slot before using it.
+    u32 host_location = 0;
+    // x64 add or shift fold. Only a hint, checked against the active
+    // table before use. An Add and a LogicalShiftLeft take distinct roles.
+    u32 fold_index = ~u32{0};
+    // x64 register aliases, linked only while emitting this block.
+    // AddValue always starts a new tail and overwrites the previous link.
+    Inst* next_alias = nullptr;
     alignas(64) std::array<Value, max_arg_count> args; //16 * 4 = 64 (1 cache line)
 };
 // Venture: Inst::emit_position lives in the padding after op; keep the layout from growing.

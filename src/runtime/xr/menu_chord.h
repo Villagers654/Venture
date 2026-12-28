@@ -1,6 +1,7 @@
 #pragma once
 #include "xr/api.h"
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <vector>
 namespace venture::xr {
@@ -32,6 +33,8 @@ struct MenuChord {
     return now - since >= threshold;
   }
 };
+// Tests can supply a decoded right Sense report without a physical controller.
+void override_sense_options(std::optional<bool> down);
 bool menu_chord_enabled();
 // VENTURE_MENU_CHORD=stick-clicks: the chord on every profile, whether or not it has a menu.
 bool menu_chord_forced();

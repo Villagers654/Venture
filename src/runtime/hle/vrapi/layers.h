@@ -6,6 +6,11 @@
 namespace venture::hle::vrapi {
 // VRAPI_FRAME_LAYER_FLAG_INHIBIT_SRGB_FRAMEBUFFER (VrApi_Types.h).
 inline constexpr std::uint32_t inhibit_srgb_framebuffer = 1u << 8;
+// VrApi encodes on write only for an sRGB front buffer, and a layer
+// can disable that conversion. Otherwise preserve UNORM display bytes.
+inline bool inhibit_srgb_write(const LayerHeader &header, bool srgb_front_buffer) {
+  return !srgb_front_buffer || (header.flags & inhibit_srgb_framebuffer) != 0;
+}
 #ifdef __ANDROID__
 // The GLES backend can apply a missing color transform to a private copy
 // of the projection. The guest's image must stay unchanged across submits.

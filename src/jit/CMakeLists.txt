@@ -92,6 +92,7 @@ if(VENTURE_BUILD_TESTS)
     tests/decoder_tests.cpp
     tests/A32/test_arm_instructions.cpp tests/A32/test_thumb_instructions.cpp
     tests/A32/test_coprocessor.cpp tests/A32/test_svc.cpp
+    tests/A32/conditional_branches.cpp
     tests/A64/a64.cpp tests/A64/fibonacci.cpp tests/A64/fp_min_max.cpp
     tests/A64/misaligned_page_table.cpp tests/A64/test_invalidation.cpp
     tests/A64/real_world.cpp tests/A64/translate_any.cpp ${backend_tests})

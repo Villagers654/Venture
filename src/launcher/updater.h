@@ -4,6 +4,7 @@
 #include "common/library/library.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -88,7 +89,11 @@ fs::path fetch(const Asset &file, const Asset &sums, const fs::path &folder, std
 // old ones at the next start. An APK installs over the running app, which Android
 // restarts; it blocks until the user answers Android's confirmation, so it runs off
 // the UI thread.
-void apply(Method method, const fs::path &file, bool unattended = true);
+// A shortcut update forwards the original --launch target only to the new process.
+// Run a returned restart action after launcher shutdown to keep Steam's process alive.
+using Restart = std::function<void()>;
+[[nodiscard]] Restart apply(Method method, const fs::path &file, bool unattended = true,
+                            const std::string &launch = {});
 // Swaps the release layout `staged` (a folder holding release-files.json) into
 // `root`, the folder of the running copy; files of the old release that the new
 // one lacks are renamed aside too. Restores every file on failure. Exposed for tests.

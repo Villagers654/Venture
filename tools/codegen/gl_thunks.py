@@ -99,8 +99,7 @@ def generate(gl_path, egl_path, output, a32_output=None):
         if unknown:
             raise ValueError(f'{name}: unmapped XML types {unknown}')
         check = gl_check(name)
-        lines.append(f'  {{"{name}", dynamic_thunk<{signature}' + (f', GlCheck::{check}' if check else '') +
-                     '>()' + (f', GlCheck::{check}' if check else '') + '},')
+        lines.append(f'  command<{signature}' + (f', GlCheck::{check}' if check else '') + f'>("{name}"),')
     lines += ['};']
     for i, (name, names) in enumerate(sorted(exts.items())):
         if names:

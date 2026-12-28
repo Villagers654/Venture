@@ -2,11 +2,15 @@
 #include "common/environment.h"
 #include "core/address_space.h"
 #include "core/thread_runtime.h"
+#include "cpu/jit_backend.h"
 #include "cpu/portable_cache.h"
 #include "cpu/pretranslate.h"
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace venture;
 namespace {
@@ -44,13 +48,42 @@ TEST_CASE("background translation caches the callees and return sites of execute
     CHECK(first.call(code.address, {0}) == 7);
   }
   // A64 descriptors are the PC with the default FPCR mode bits (zero).
-  CHECK(eventually([&] { return cache->contains(code.address + 0x08) && cache->contains(code.address + 0x20) && cache->contains(code.address + 0x0c); }));
+  const auto* policy = environment::getenv("VENTURE_JIT_INLINE_LEAVES");
+  const auto* bounded = environment::getenv("VENTURE_JIT_BOUNDED_HALT");
+  if ((policy && std::string_view(policy) == "0") || (bounded && std::string_view(bounded) != "1")) {
+    CHECK(eventually([&] {
+      return cache->contains(code.address + 0x08) && cache->contains(code.address + 0x20) && cache->contains(code.address + 0x0c);
+    }));
+  } else {
+    // With leaf folding the return site and callee must both be covered
+    // by the one cached caller, even though this path has not run yet.
+    std::vector<std::uint8_t> bytes;
+    REQUIRE(eventually([&] { return cache->copy(code.address + 0x08, bytes); }));
+    const auto caller = jit_backend::portable::DeserializePortableBlock(bytes);
+    REQUIRE(caller);
+    const auto covers = [&](GuestAddr offset) {
+      const auto pc = code.address + offset;
+      return std::ranges::any_of(caller->ranges, [pc](const auto& r) { return r.first <= pc && pc + 3 <= r.second; });
+    };
+    CHECK(covers(0x08));
+    CHECK(covers(0x0c));
+    CHECK(covers(0x20));
+    CHECK(covers(0x24));
+  }
   // Another guest thread installs those blocks and runs them correctly.
   std::thread([&] {
     GuestThread second(31); second.attach_to_current_host_thread();
     CHECK(second.call(code.address, {1}) == 42);
     CHECK(second.call(code.address, {0}) == 7);
   }).join();
+  // Drain active workers before unmapping the code. A retiring guest can
+  // still flush a short batch after this point.
+  pretranslate::reached(code.address);
+  REQUIRE(pretranslate::has_pending_reached());
+  pretranslate::finish();
+  pretranslate::flush_reached();
+  CHECK_FALSE(pretranslate::has_pending_reached());
+  pretranslate::finish();
 }
 
 namespace {

@@ -19,6 +19,7 @@ public class Context {
                              CONNECTIVITY_SERVICE = "connectivity",
                              TELEPHONY_SERVICE = "phone", CLIPBOARD_SERVICE = "clipboard",
                              BATTERY_SERVICE = "batterymanager", DISPLAY_SERVICE = "display";
+  public static final String APP_OPS_SERVICE = "appops";
   public static final String LOCATION_SERVICE = "location", BLUETOOTH_SERVICE = "bluetooth", SHORTCUT_SERVICE = "shortcut", ACCOUNT_SERVICE = "account";
   public static final String SENSOR_SERVICE = "sensor", LAYOUT_INFLATER_SERVICE = "layout_inflater",
       UI_MODE_SERVICE = "uimode", CAMERA_SERVICE = "camera";
@@ -108,7 +109,7 @@ public class Context {
   }
   // AOSP ContextImpl: code_cache is a sibling of cache in the app data dir.
   public File getCodeCacheDir() {
-    return RuntimeEnvironment.directory(new File(getDataDir(), "code_cache"));
+    return RuntimeEnvironment.directory(RuntimeEnvironment.get().codeCache);
   }
   public File getObbDir() {
     return RuntimeEnvironment.get().obb;
@@ -117,6 +118,7 @@ public class Context {
     return new File[] {getObbDir()};
   }
   public File getExternalFilesDir(String type) {
+    if ("il2cpp".equals(type)) return RuntimeEnvironment.directory(RuntimeEnvironment.get().unityCache);
     File root = RuntimeEnvironment.directory(RuntimeEnvironment.get().external);
     return type == null ? root : RuntimeEnvironment.directory(child(root, type));
   }
@@ -124,7 +126,10 @@ public class Context {
     return new File[] {getExternalFilesDir(t)};
   }
   public File getExternalCacheDir() {
-    return RuntimeEnvironment.directory(new File(RuntimeEnvironment.get().data, "external-data/cache"));
+    return RuntimeEnvironment.directory(RuntimeEnvironment.get().externalCache);
+  }
+  public File[] getExternalCacheDirs() {
+    return new File[] {getExternalCacheDir()};
   }
   public File getDataDir() {
     return RuntimeEnvironment.directory(RuntimeEnvironment.get().data);
@@ -219,14 +224,15 @@ public class Context {
     return resolver;
   }
   public Context createConfigurationContext(Configuration override) {
-    Context parent = this;
-    Configuration merged = new Configuration(getResources().getConfiguration());
-    merged.updateFrom(override);
-    DisplayMetricsHolder holder = new DisplayMetricsHolder(getResources().getDisplayMetrics());
-    Resources scoped = new Resources(getAssets(), holder.metrics, merged);
+    return configuredContext(this, override);
+  }
+  private static Context configuredContext(Context parent, Configuration override) {
+    Resources scoped = parent.getResources().ventureOverride(override);
     return new ContextWrapper(parent) {
-      public Resources getResources() {
-        return scoped;
+      @Override public Resources getResources() { return scoped; }
+      @Override public AssetManager getAssets() { return scoped.getAssets(); }
+      @Override public Context createConfigurationContext(Configuration delta) {
+        return configuredContext(this, delta);
       }
     };
   }
@@ -254,12 +260,6 @@ public class Context {
       };
     }
     throw new android.content.pm.PackageManager.NameNotFoundException(packageName);
-  }
-  private static final class DisplayMetricsHolder {
-    final android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
-    DisplayMetricsHolder(android.util.DisplayMetrics source) {
-      metrics.setTo(source);
-    }
   }
   public SharedPreferences getSharedPreferences(String name, int mode) {
     if (mode != 0 && mode != 4)
@@ -303,6 +303,7 @@ public class Context {
       case NSD_SERVICE -> new android.net.nsd.NsdManager();
       case ACCESSIBILITY_SERVICE -> new android.view.accessibility.AccessibilityManager();
       case KEYGUARD_SERVICE -> new android.app.KeyguardManager();
+      case APP_OPS_SERVICE -> new android.app.AppOpsManager(this);
       case USAGE_STATS_SERVICE -> new android.app.usage.UsageStatsManager();
       case DEVICE_POLICY_SERVICE -> new android.app.admin.DevicePolicyManager();
       case BIOMETRIC_SERVICE -> new android.hardware.biometrics.BiometricManager();
@@ -349,6 +350,7 @@ public class Context {
       java.util.Map.entry(android.net.nsd.NsdManager.class, NSD_SERVICE),
       java.util.Map.entry(android.view.accessibility.AccessibilityManager.class, ACCESSIBILITY_SERVICE),
       java.util.Map.entry(android.app.KeyguardManager.class, KEYGUARD_SERVICE),
+      java.util.Map.entry(android.app.AppOpsManager.class, APP_OPS_SERVICE),
       java.util.Map.entry(android.app.usage.UsageStatsManager.class, USAGE_STATS_SERVICE),
       java.util.Map.entry(android.app.admin.DevicePolicyManager.class, DEVICE_POLICY_SERVICE),
       java.util.Map.entry(android.hardware.biometrics.BiometricManager.class, BIOMETRIC_SERVICE),
@@ -564,6 +566,9 @@ public class Context {
   // A local service runs in this process either way.
   public ComponentName startForegroundService(Intent intent) {
     return startService(intent);
+  }
+  public final android.content.res.ColorStateList getColorStateList(int id) {
+    return getResources().getColorStateList(id, getTheme());
   }
   public final int getColor(int id) {
     return getResources().getColor(id, getTheme());

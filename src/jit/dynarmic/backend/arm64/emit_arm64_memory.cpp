@@ -461,7 +461,7 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
-    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
     EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
@@ -508,7 +508,7 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
-    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
     EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
@@ -589,6 +589,8 @@ std::pair<oaknut::XReg, oaknut::XReg> FastmemEmitVAddrLookup(oaknut::CodeGenerat
 // shift emit nothing: each aliases its first operand, and the access reads the
 // index itself. The fallback computes the address into Xscratch0.
 void FoldA64Addresses(EmitContext& ctx) {
+    auto& folds = ctx.uses.folds;
+    folds.clear();
     const auto& conf = ctx.conf;
     if (!conf.is_a64 || !conf.HasOptimization(OptimizationFlag::AddressFolding) || conf.very_verbose_debugging_output ||
         !conf.fastmem_pointer || *conf.fastmem_pointer != 0 || conf.fastmem_address_space_bits != 64) {
@@ -641,63 +643,82 @@ void FoldA64Addresses(EmitContext& ctx) {
             continue;
         }
         const u8 size_log2 = static_cast<u8>(std::countr_zero(bytes));
-        EmitContext::FoldedAddress folded;
+        AddressFold folded;
         if (add->GetArg(1).IsImmediate()) {
             const s64 imm = static_cast<s64>(add->GetArg(1).GetU64());
             const bool scaled = imm >= 0 && imm % s64(bytes) == 0 && imm / s64(bytes) < 4096;
             if (!scaled && (imm < -256 || imm > 255)) {
                 continue;
             }
-            folded.imm = imm;
+            folded.kind = AddressFold::Immediate;
         } else {
             if (add->GetArg(0).GetInst() == add->GetArg(1).GetInst()) {
                 continue;
             }
-            folded.index = add->GetArg(1);
+            folded = {AddressFold::Indexed, 1};
             for (const std::size_t k : {std::size_t(1), std::size_t(0)}) {
                 IR::Inst* const lsl = add->GetArg(k).GetInst();
                 if (size_log2 != 0 && lsl->GetOpcode() == IR::Opcode::LogicalShiftLeft64 && lsl->UseCount() == 1 &&
                     !lsl->GetArg(0).IsImmediate() && lsl->GetArg(1).IsImmediate() && lsl->GetArg(1).GetU8() == size_log2 &&
                     !lsl->HasAssociatedPseudoOperation()) {
-                    folded.base_arg = 1 - k;
-                    folded.index = add->GetArg(k);
-                    folded.shift = size_log2;
-                    folded.shift_inst = lsl;
+                    folded = {AddressFold::Indexed, static_cast<u8>(k), size_log2};
                     break;
                 }
             }
         }
-        ctx.folded_accesses.emplace(&inst, folded);
-        ctx.folded_adds.emplace(add, &inst);
-        if (folded.shift_inst) {
-            ctx.folded_shifts.insert(folded.shift_inst);
-        }
-        if (folded.index) {
-            ctx.reg_alloc.AddUse(folded.index->GetInst(), &inst);
-        }
+        const auto valid = [&](const IR::Inst* value) {
+            const u32 pos = value->GetEmitPosition();
+            return pos < ctx.uses.instructions.size() && ctx.uses.instructions[pos] == value;
+        };
+        const auto* shift = folded.shift ? add->GetArg(folded.arg).GetInst() : nullptr;
+        if (!valid(add) || (shift && !valid(shift)))
+            continue;
+        // Size the table only if this block actually folds an address.
+        if (folds.empty())
+            folds.resize(ctx.uses.instructions.size());
+        folds[inst.GetEmitPosition()] = folded;
+        const auto base_arg = folded.kind == AddressFold::Immediate ? 0 : 1 - folded.arg;
+        folds[add->GetEmitPosition()] = {AddressFold::Add, static_cast<u8>(base_arg)};
+        if (shift)
+            folds[shift->GetEmitPosition()] = {AddressFold::Shift};
+        if (folded.kind == AddressFold::Indexed)
+            ctx.reg_alloc.AddUse(add->GetArg(folded.arg).GetInst(), &inst);
     }
 }
 
 bool EmitFoldedAddressAlias(EmitContext& ctx, IR::Inst* inst) {
-    if (ctx.folded_shifts.contains(inst)) {
+    if (ctx.uses.folds.empty())
+        return false;
+    const auto fold = ctx.uses.folds[inst->GetEmitPosition()];
+    if (fold.kind == AddressFold::Shift) {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         ctx.reg_alloc.DefineAsExisting(inst, args[0]);
         return true;
     }
-    const auto it = ctx.folded_adds.find(inst);
-    if (it == ctx.folded_adds.end()) {
+    if (fold.kind != AddressFold::Add)
         return false;
-    }
-    auto base = ctx.reg_alloc.UseArgument(inst->GetArg(ctx.folded_accesses.at(it->second).base_arg));
+    auto base = ctx.reg_alloc.UseArgument(inst->GetArg(fold.arg));
     ctx.reg_alloc.DefineAsExisting(inst, base);
     return true;
 }
 
 namespace {
 
-const EmitContext::FoldedAddress* FoldedAddressOf(EmitContext& ctx, const IR::Inst* inst) {
-    const auto it = ctx.folded_accesses.find(inst);
-    return it == ctx.folded_accesses.end() ? nullptr : &it->second;
+struct FoldedAddress {
+    std::optional<s64> imm;
+    std::optional<IR::Value> index;
+    u8 shift;
+};
+
+std::optional<FoldedAddress> FoldedAddressOf(EmitContext& ctx, const IR::Inst* inst) {
+    if (ctx.uses.folds.empty())
+        return std::nullopt;
+    const auto fold = ctx.uses.folds[inst->GetEmitPosition()];
+    if (fold.kind == AddressFold::Immediate)
+        return FoldedAddress{static_cast<s64>(inst->GetArg(1).GetInst()->GetArg(1).GetU64()), std::nullopt, 0};
+    if (fold.kind == AddressFold::Indexed)
+        return FoldedAddress{std::nullopt, inst->GetArg(1).GetInst()->GetArg(fold.arg), fold.shift};
+    return std::nullopt;
 }
 
 // A folded access's address, from its base register (and index register).
@@ -861,7 +882,7 @@ CodePtr EmitFoldedStr(oaknut::CodeGenerator& code, int value_idx, oaknut::XReg X
 template<std::size_t bitsize>
 void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const auto* const folded = FoldedAddressOf(ctx, inst);
+    const auto folded = FoldedAddressOf(ctx, inst);
     Argument index_arg = folded && folded->index ? ctx.reg_alloc.UseArgument(*folded->index) : Argument{};
     std::optional<RAReg<oaknut::XReg>> Xindex;
     if (folded && folded->index) {
@@ -882,7 +903,7 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
-    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
     std::optional<FoldedOperand> folded_op;
     if (folded) {
@@ -938,7 +959,7 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
 template<std::size_t bitsize>
 void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const auto* const folded = FoldedAddressOf(ctx, inst);
+    const auto folded = FoldedAddressOf(ctx, inst);
     Argument index_arg = folded && folded->index ? ctx.reg_alloc.UseArgument(*folded->index) : Argument{};
     std::optional<RAReg<oaknut::XReg>> Xindex;
     if (folded && folded->index) {
@@ -959,7 +980,7 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
-    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
     std::optional<FoldedOperand> folded_op;
     if (folded) {
@@ -1061,8 +1082,9 @@ void EmitExclusiveCheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx
         return;
     }
     oaknut::Label resume;
-    code.LDAR(Xscratch0, Xhalt);
-    code.TST(Xscratch0, static_cast<u32>(HaltReason::MemoryAbort));
+    // Xhalt points to a u32 and only guarantees four-byte alignment.
+    code.LDAR(Wscratch0, Xhalt);
+    code.TST(Wscratch0, static_cast<u32>(HaltReason::MemoryAbort));
     code.B(EQ, resume);
     EmitExclusiveMonitorUnlock(code, ctx);
     ctx.conf.emit_check_memory_abort(code, ctx, inst, resume);
@@ -1248,7 +1270,7 @@ void InlineEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
         code.STR(Xscratch1, Xscratch0, slot.generation_offset);
     }
 
-    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
     if (const auto marker = ShouldFastmem(ctx, inst)) {
         const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
         const auto fastmem_location = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
@@ -1305,7 +1327,7 @@ void InlineEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
     const bool elide = ctx.conf.elide_unchanged_exclusive_stores && !ordered && ExclusivePairIsAdjacent(ctx.block, inst);
     const auto Xvalue = Rvalue->toX();
     const auto Xstatus = Wstatus->toX();
-    SharedLabel end = GenSharedLabel();
+    SharedLabel end = ctx.GenSharedLabel();
 
     EmitExclusiveMonitorLock(code, ctx);
     code.MOV(Wstatus, 1);
@@ -1379,7 +1401,7 @@ void InlineEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
 
     if (const auto marker = ShouldFastmem(ctx, inst)) {
         // Compare-exchange the recorded value: Xscratch1 = expected, Xscratch2 = host address.
-        SharedLabel fallback = GenSharedLabel();
+        SharedLabel fallback = ctx.GenSharedLabel();
         oaknut::Label retry, failed;
         EmitSlotLoad<bitsize>(code, Xscratch1, Xscratch0, slot.value_offset);
         const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
@@ -1492,7 +1514,7 @@ void InlineEmitExclusiveReadMemory128(oaknut::CodeGenerator& code, EmitContext& 
     const auto slot = GetExclusiveSlot(ctx);
     EmitRecordExclusive(code, ctx, *Xaddr, slot);
 
-    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
     const auto emit_fallback_call = [&code, &ctx, inst, Xaddr = *Xaddr, Qvalue = *Qvalue, ordered, end] {
         code.MOV(Xscratch0, Xaddr);
         EmitRelocation(code, ctx, LinkTarget::WrappedReadMemory128);
@@ -1560,7 +1582,7 @@ void InlineEmitExclusiveWriteMemory128(oaknut::CodeGenerator& code, EmitContext&
     const bool elide = ctx.conf.elide_unchanged_exclusive_stores && !ordered && ExclusivePairIsAdjacent(ctx.block, inst);
     const auto Xstatus = Wstatus->toX();
     const auto Vhigh = oaknut::VRegSelector{Qvalue->index()}.D()[1];
-    SharedLabel end = GenSharedLabel();
+    SharedLabel end = ctx.GenSharedLabel();
 
     EmitExclusiveMonitorLock(code, ctx);
     code.MOV(Wstatus, 1);
@@ -1633,7 +1655,7 @@ void InlineEmitExclusiveWriteMemory128(oaknut::CodeGenerator& code, EmitContext&
 
     if (const auto marker = ShouldFastmem(ctx, inst)) {
         // Compare-exchange the recorded pair.
-        SharedLabel fallback = GenSharedLabel();
+        SharedLabel fallback = ctx.GenSharedLabel();
         oaknut::Label retry, failed;
         EmitPairAddress(code, ctx, *Xaddr, fallback);
         code.l(retry);
@@ -1721,7 +1743,7 @@ bool EmitInlineAtomicMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
     const oaknut::XReg value = *Xvalue, addr = *Xaddr, result = *Xresult;
     const oaknut::XReg desired = compare_and_swap ? **Xdesired : value;  // value: unused
 
-    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
     if constexpr (bitsize > 8) {
         code.TST(addr, bitsize / 8 - 1);
         code.B(NE, *fallback);
@@ -1957,7 +1979,7 @@ bool EmitInlineCompareAndSwap128(oaknut::CodeGenerator& code, EmitContext& ctx, 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.PrepareForCall({}, args[1], args[2], args[3]);
 
-    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
     code.TST(X1, 15);
     code.B(NE, *fallback);
     const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<128>(code, ctx, X1, fallback);

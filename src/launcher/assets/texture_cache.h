@@ -9,14 +9,14 @@
 namespace venture::launcher {
 class TextureCache {
 public:
-  TextureCache(SDL_Renderer *renderer, fs::path data,
-               std::function<void()> wake);
+  TextureCache(SDL_Renderer *renderer, std::function<void()> wake);
   ~TextureCache();
   // Mark a cached cover in use, or check for room before looking up its listing.
   bool can_request(std::string_view id);
   // `store_id` names the store listing of an import keyed by its package (a
   // store link): its cover is fetched from there and cached under game.id.
-  void request(const meta::Game &game, bool allow_network = true, std::string_view store_id = {});
+  void request(const meta::Game &game, const fs::path &directory, bool allow_network = true,
+               std::string_view store_id = {});
   // Drops a game's cover so the next request loads it again (its art changed).
   void forget(std::string_view id);
   // Aspect of the level that would be drawn, before upload. The caller
@@ -37,9 +37,8 @@ public:
 private:
   using Texture = std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)>;
   struct Cover;
-  void load_full(const std::string &id, std::weak_ptr<Cover> target);
+  void load_full(const std::string &id, const std::shared_ptr<Cover> &cover);
   SDL_Renderer *renderer_;
-  fs::path directory_;
   std::map<std::string, std::shared_ptr<Cover>, std::less<>> covers_;
   // A miss stays requested until refresh. Forget removes that marker even
   // for an in-flight read, so its stale completion can be discarded.

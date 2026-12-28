@@ -1,13 +1,17 @@
 #include "gfx/pipeline_trace.h"
 #include "platform/cpu_affinity.h"
 #include "gfx/anisotropy.h"
+#include "gfx/pipeline_library.h"
 #include "gfx/foveation_vulkan.h"
 #include "gfx/multiview_resolve.h"
 #include "core/thread_lifetime.h"
 #include "gfx/spirv_precision.h"
+#include "gfx/pipeline_history.h"
+#include "core/memory_pressure.h"
 #include "common/environment.h"
 #include "common/log.h"
 #include "common/paths.h"
+#include "common/process.h"
 #include "core/process.h"
 #include "core/profile.h"
 #include "core/wait.h"
@@ -49,6 +53,8 @@ struct PersistentCache {
   PFN_vkMergePipelineCaches merge{};
   VkPipelineCache cache{};
   std::filesystem::path file;
+  std::shared_ptr<PipelineHistory> history;
+  std::atomic<bool> closing{};
   // Creation shares the cache; merging into it and destroying it are
   // externally synchronized commands and take it exclusively.
   std::shared_mutex use;
@@ -77,6 +83,7 @@ struct Device {
   bool async;  // guest graphics pipelines may be created in the background
   profile::PipelineSource source;
   std::shared_ptr<PersistentCache> persistent;
+  std::shared_ptr<GraphicsLibraries> libraries{};
 };
 struct State {
   std::mutex mutex;
@@ -89,9 +96,17 @@ struct State {
 State& state() { static auto* s = new State; return *s; }
 
 constexpr std::size_t kCacheLimit = 256u << 20;
+bool has_cache_header(std::string_view bytes) {
+  // Check only the standard prefix. The opaque payload belongs to the driver.
+  if (bytes.size() < sizeof(VkPipelineCacheHeaderVersionOne)) return false;
+  std::uint32_t prefix[2];  // headerSize, headerVersion
+  std::memcpy(prefix, bytes.data(), sizeof(prefix));
+  return prefix[0] == sizeof(VkPipelineCacheHeaderVersionOne) && prefix[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE;
+}
 void save(PersistentCache& p) {
   std::lock_guard write(p.write);
   if (!p.dirty.exchange(false)) return;
+  if (p.history) p.history->save();
   std::string bytes;
   {
     std::shared_lock use(p.use);
@@ -110,18 +125,33 @@ void save(PersistentCache& p) {
       return;
     }
   }
-  auto temporary = p.file;
-  temporary += ".tmp";
+  if (!has_cache_header(bytes)) return;
+  // p.write serializes one device only. A shared temporary would let another
+  // saver truncate or publish a file that is still open for writing.
+  static std::atomic<std::uint64_t> sequence{};
+  std::filesystem::path temporary;
+  bool created = false;
   try {
     std::filesystem::create_directories(p.file.parent_path());
-    {
-      std::ofstream out(paths::io_path(temporary), std::ios::binary | std::ios::trunc);
-      out.write(bytes.data(), std::streamsize(bytes.size()));
-      out.flush();
-      if (!out) throw std::runtime_error("short write");
+    // An interrupted process can leave an exclusive temporary behind.
+    // A later launch with the same PID must still be able to save.
+    std::ofstream out;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+      temporary = p.file;
+      temporary += std::format(".{}.{}.tmp", current_process_id(), sequence.fetch_add(1, std::memory_order_relaxed));
+      out.open(paths::io_path(temporary), std::ios::binary | std::ios::noreplace);
+      if (out) break;
+      std::error_code error;
+      if (!std::filesystem::exists(paths::io_path(temporary), error)) return;
     }
+    if (!out) return;
+    created = true;
+    out.write(bytes.data(), std::streamsize(bytes.size()));
+    out.close();
+    if (!out) throw std::runtime_error("short write");
     paths::replace_file(temporary, p.file);
   } catch (...) {
+    if (!created) return;
     std::error_code ignored;
     std::filesystem::remove(temporary, ignored);
   }
@@ -166,9 +196,13 @@ std::shared_ptr<PersistentCache> open_persistent(VkDevice d, PFN_vkGetDeviceProc
   p->merge = reinterpret_cast<PFN_vkMergePipelineCaches>(raw(d, "vkMergePipelineCaches"));
   if (!p->data || !p->destroy || !p->merge) return nullptr;
   p->file = directory / (source == profile::PipelineSource::angle ? "vk-pipeline-cache-gles.bin" : "vk-pipeline-cache.bin");
+  const auto* predict = environment::getenv("VENTURE_VK_PIPELINE_HISTORY");
+  if (source == profile::PipelineSource::guest && (!predict || std::string_view(predict) != "0")) {
+    try { p->history = std::make_shared<PipelineHistory>(directory); } catch (...) {}
+  }
   std::string bytes;
-  std::error_code error;
-  if (std::filesystem::exists(p->file, error)) try { bytes = paths::read(p->file, kCacheLimit); } catch (...) {}
+  try { bytes = paths::read(p->file, kCacheLimit); } catch (...) {}
+  if (!has_cache_header(bytes)) bytes.clear();
   // The driver checks the header (vendor, device, pipelineCacheUUID) and
   // starts empty on data from another driver or GPU.
   VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, bytes.size(), bytes.data()};
@@ -249,7 +283,14 @@ std::vector<profile::PipelineFeedback> create_traced(const Device& d, profile::P
   {
     profile::Activity activity(profile::pipeline_create);
     start = monotonic_ns();
-    result = fn(handle, cache, count, copies.empty() ? infos : copies.data(), allocator, out);
+    bool linked = false;
+    if constexpr (std::is_same_v<Info, VkGraphicsPipelineCreateInfo>) {
+      if (d.libraries && source == profile::PipelineSource::async && count == 1 && infos && out && !allocator)
+        linked = d.libraries->link(cache, *infos, *out);
+    }
+    // No application feedback is accepted by the async path. Leave our
+    // synthetic feedback invalid on links and measure the entire operation.
+    result = linked ? VK_SUCCESS : fn(handle, cache, count, copies.empty() ? infos : copies.data(), allocator, out);
     duration = static_cast<std::uint64_t>(monotonic_ns() - start);
   }
   if (use.owns_lock()) use.unlock();
@@ -553,10 +594,12 @@ struct Job {
   std::shared_ptr<const Device> device;
   std::unique_ptr<GraphicsCopy> graphics;
   std::unique_ptr<ComputeCopy> compute;
+  std::optional<PipelineHistory::Recipe> recipe;
   const std::vector<Ref>& refs() const { return graphics ? graphics->refs : compute->refs; }
 };
 struct Proxy {
   std::atomic<std::uint32_t> state{free_slot};
+  std::atomic<std::int64_t> waiting_since{0};  // first blocking bind/flush, never a speculative request
   std::atomic<VkPipeline> real{VK_NULL_HANDLE};
   bool destroy_requested = false;  // under Async::mutex
   std::unique_ptr<Job> job;        // until it runs
@@ -573,11 +616,14 @@ struct Async {
   // Creations a thread waits for go first. Entries may be stale (started,
   // or the slot reused): a worker claims only a proxy still queued.
   std::deque<Proxy*> urgent;
+  std::deque<std::unique_ptr<Job>> predictions;
+  bool predicting = false;
   Proxy* free_list = nullptr;
   std::size_t used = 0;
   unsigned workers = 0;
-  std::map<Ref, std::size_t> pending_refs;  // objects pending creations read
-  std::map<Ref, std::vector<std::function<void()>>> deferred_destroys;
+  using DeviceRef = std::pair<VkDevice, Ref>;  // handles can alias across devices
+  std::map<DeviceRef, std::size_t> pending_refs;  // objects pending creations read
+  std::map<DeviceRef, std::vector<std::function<void()>>> deferred_destroys;
   std::map<VkDevice, std::size_t> pending_per_device;
   std::condition_variable drained;
   std::uint64_t submitted = 0, inline_runs = 0, waits = 0, synchronous = 0;
@@ -601,9 +647,10 @@ void release_proxy(Async& a, Proxy& p) {
   a.free_list = &p;
 }
 // Under Async::mutex. Returns the destroys that were waiting for these objects.
-std::vector<std::function<void()>> release_refs(Async& a, const std::vector<Ref>& refs) {
+std::vector<std::function<void()>> release_refs(Async& a, VkDevice device, const std::vector<Ref>& refs) {
   std::vector<std::function<void()>> ready;
-  for (const auto& ref : refs) {
+  for (const auto& input : refs) {
+    const Async::DeviceRef ref{device, input};
     auto it = a.pending_refs.find(ref);
     if (it == a.pending_refs.end() || --it->second) continue;
     a.pending_refs.erase(it);
@@ -623,6 +670,90 @@ void finished_on_device(Async& a, VkDevice d) {
     a.drained.notify_all();
   }
 }
+// The application gets priority over guesses. A queued prediction has no
+// guest proxy, and can be abandoned even when compilation has already begun.
+// Pin the selected live modules under the same lock as deferred destruction.
+void predict(Async& a, const Job& source) noexcept {
+  if (!source.recipe || a.predictions.size() >= 4 || !source.device->destroy_pipeline ||
+      source.device->persistent->closing || memory_pressure::level() != memory_pressure::Level::normal) return;
+  try {
+    auto& history = *source.device->persistent->history;
+    auto candidate = history.predict(*source.recipe);
+    if (!candidate) return;
+    auto job = std::make_unique<Job>();
+    job->device = source.device;
+    job->recipe = std::move(candidate->recipe);
+    if (source.graphics) {
+      auto info = source.graphics->info;
+      VkPipelineShaderStageCreateInfo stages[]{info.pStages[0], info.pStages[1]};
+      stages[0].module = candidate->first;
+      stages[1].module = candidate->second;
+      info.pStages = stages;
+      info.basePipelineHandle = VK_NULL_HANDLE;
+      job->graphics = copy_graphics(info);
+      if (!job->graphics) return;
+    } else {
+      auto info = source.compute->info;
+      info.stage.module = candidate->first;
+      info.basePipelineHandle = VK_NULL_HANDLE;
+      job->compute = copy_compute(info);
+      if (!job->compute) return;
+    }
+    const auto device = source.device->handle;
+    // Allocate map nodes before incrementing anything. No incomplete job
+    // may keep a guest destroy or device drain waiting.
+    for (const auto& ref : job->refs()) a.pending_refs.try_emplace(Async::DeviceRef{device, ref}, 0);
+    a.predictions.push_back(std::move(job));
+    for (const auto& ref : a.predictions.back()->refs()) ++a.pending_refs.at({device, ref});
+    ++a.pending_per_device.at(device);
+    a.work.notify_one();
+  } catch (...) {}
+}
+
+VkResult compile(const Job& job, VkPipeline& pipeline, profile::PipelineSource source) {
+  const auto& d = *job.device;
+  VkResult result{};
+  if (job.graphics) {
+    auto info = job.graphics->info;
+    foveation::PipelineStorage foveated;
+    foveation::patch_pipelines(d.handle, {&info, 1}, foveated);
+    create_traced(d, source, d.graphics, d.handle, VK_NULL_HANDLE, 1, &info, nullptr,
+                  &pipeline, result);
+  } else {
+    create_traced(d, source, d.compute, d.handle, VK_NULL_HANDLE, 1, &job.compute->info,
+                  nullptr, &pipeline, result);
+  }
+  return result;
+}
+void run_prediction(Job& job) {
+  auto& a = async_state();
+  const auto& d = *job.device;
+  auto& cache = *d.persistent;
+  VkPipeline pipeline{};
+  try {
+    if (!cache.closing && memory_pressure::level() == memory_pressure::Level::normal && cache.history->wanted(*job.recipe)) {
+      // Stay outside the real async request path. A speculative compile
+      // must never own a shader-library build that a bind could wait on.
+      if (compile(job, pipeline, profile::PipelineSource::prediction) == VK_SUCCESS && cache.history->publish(*job.recipe, pipeline))
+        pipeline = VK_NULL_HANDLE;  // one future real request can take ownership
+    }
+  } catch (...) {}
+  if (pipeline) d.destroy_pipeline(d.handle, pipeline, nullptr);
+  std::vector<std::function<void()>> destroys;
+  {
+    std::lock_guard lock(a.mutex);
+    destroys = release_refs(a, d.handle, job.refs());
+  }
+  for (auto& f : destroys) f();
+  std::lock_guard lock(a.mutex);
+  finished_on_device(a, d.handle);
+  a.predicting = false;
+  a.work.notify_one();
+}
+void blocking(Proxy& p) {
+  std::int64_t first = 0;
+  p.waiting_since.compare_exchange_strong(first, monotonic_ns(), std::memory_order_relaxed);
+}
 // Creates the pipeline of a proxy this thread claimed (state running).
 void run(Proxy& p, const char* trace_kind, const char* via = nullptr) {
   auto& a = async_state();
@@ -635,17 +766,10 @@ void run(Proxy& p, const char* trace_kind, const char* via = nullptr) {
   VkResult result = VK_ERROR_INITIALIZATION_FAILED;
   const auto start = monotonic_ns();
   try {
-    auto& d = *job->device;
-    if (job->graphics) {
-      auto info = job->graphics->info;
-      foveation::PipelineStorage foveated;
-      foveation::patch_pipelines(d.handle, {&info, 1}, foveated);
-      create_traced(d, profile::PipelineSource::async, d.graphics, d.handle, VK_NULL_HANDLE, 1, &info, nullptr,
-                    &pipeline, result);
-    } else if (job->compute) {
-      create_traced(d, profile::PipelineSource::async, d.compute, d.handle, VK_NULL_HANDLE, 1, &job->compute->info,
-                    nullptr, &pipeline, result);
-    }
+    // Never wait on a prediction. If it hasn't finished, request the
+    // original pipeline now and discard any late speculative result.
+    if (job->recipe) try { pipeline = job->device->persistent->history->take(*job->recipe); } catch (...) {}
+    result = pipeline ? VK_SUCCESS : compile(*job, pipeline, profile::PipelineSource::async);
   } catch (...) {
     result = VK_ERROR_OUT_OF_HOST_MEMORY;
   }
@@ -656,13 +780,20 @@ void run(Proxy& p, const char* trace_kind, const char* via = nullptr) {
     log::error("vulkan", "Background pipeline creation failed ({}); draws with it are skipped", static_cast<int>(result));
     pipeline = VK_NULL_HANDLE;
   }
+  if (const auto began = p.waiting_since.load(std::memory_order_relaxed); began && pipeline && job->recipe) {
+    try {
+      auto& cache = *job->device->persistent;
+      if (cache.history->delayed(*job->recipe, static_cast<std::uint64_t>(monotonic_ns() - began))) changed(cache);
+    } catch (...) {}
+  }
   std::vector<std::function<void()>> destroys;
   bool destroy_now = false;
   {
     std::lock_guard lock(a.mutex);
+    if (pipeline && !p.destroy_requested) predict(a, *job);
     p.real.store(pipeline, std::memory_order_relaxed);
     p.state.store(pipeline ? done : failed, std::memory_order_release);
-    destroys = release_refs(a, job->refs());
+    destroys = release_refs(a, job->device->handle, job->refs());
     destroy_now = p.destroy_requested;
     if (destroy_now) release_proxy(a, p);
   }
@@ -680,14 +811,22 @@ void worker() {
   // a thread that does wait creates the pipelines itself at its own priority.
   platform::lower_worker_thread_priority();
   for (;;) {
-    Proxy* p;
+    Proxy* p = nullptr;
+    std::unique_ptr<Job> prediction;
     {
       std::unique_lock lock(a.mutex);
-      a.work.wait(lock, [&] { return !a.queue.empty() || !a.urgent.empty(); });
+      a.work.wait(lock, [&] { return !a.queue.empty() || !a.urgent.empty() || (!a.predicting && !a.predictions.empty()); });
       auto& from = a.urgent.empty() ? a.queue : a.urgent;
-      p = from.front();
-      from.pop_front();
+      if (from.empty()) {
+        prediction = std::move(a.predictions.front());
+        a.predictions.pop_front();
+        a.predicting = true;
+      } else {
+        p = from.front();
+        from.pop_front();
+      }
     }
+    if (prediction) { run_prediction(*prediction); continue; }
     auto expected = std::uint32_t(queued);
     if (p->state.compare_exchange_strong(expected, running, std::memory_order_acq_rel)) run(*p, nullptr);
   }
@@ -698,6 +837,7 @@ VkPipeline resolve(VkPipeline pipeline, const char* via) {
   auto& p = proxy(pipeline);
   auto s = p.state.load(std::memory_order_acquire);
   if (s == done) return p.real.load(std::memory_order_relaxed);
+  if ((s == queued || s == running) && (std::string_view(via) == "bind" || std::string_view(via) == "flush")) blocking(p);
   if (s == queued) {
     auto expected = std::uint32_t(queued);
     if (p.state.compare_exchange_strong(expected, running, std::memory_order_acq_rel)) {
@@ -717,6 +857,12 @@ VkPipeline resolve(VkPipeline pipeline, const char* via) {
 }
 bool enqueue_jobs(const std::shared_ptr<const Device>& d, std::vector<Job>& jobs, VkPipeline* out) {
   const auto count = jobs.size();
+  if (d->persistent && d->persistent->history) {
+    auto& history = *d->persistent->history;
+    for (auto& job : jobs) try {
+      job.recipe = job.graphics ? history.describe(job.graphics->info) : history.describe(job.compute->info);
+    } catch (...) {}
+  }
   auto& a = async_state();
   std::lock_guard lock(a.mutex);
   if (a.used + count > kProxies && !a.free_list) return false;
@@ -742,9 +888,10 @@ bool enqueue_jobs(const std::shared_ptr<const Device>& d, std::vector<Job>& jobs
   }
   for (std::size_t i = 0; i < count; ++i) {
     auto& p = *taken[i];
-    for (const auto& ref : jobs[i].refs()) ++a.pending_refs[ref];
+    for (const auto& ref : jobs[i].refs()) ++a.pending_refs[{d->handle, ref}];
     p.job = std::make_unique<Job>(std::move(jobs[i]));
     p.destroy_requested = false;
+    p.waiting_since.store(0, std::memory_order_relaxed);
     p.state.store(queued, std::memory_order_release);
     a.queue.push_back(&p);
     ++a.pending_per_device[d->handle];
@@ -802,10 +949,11 @@ template<class Fn, class Handle>
 bool defer_destroy(RefType type, Handle object, Fn fn, VkDevice d, const VkAllocationCallbacks* allocator) {
   if (!object) return false;
   auto& a = async_state();
-  const Ref ref{type, reinterpret_cast<std::uint64_t>(object)};
+  const Async::DeviceRef ref{d, {type, reinterpret_cast<std::uint64_t>(object)}};
   {
     std::lock_guard lock(a.mutex);
-    if (!a.pending_refs.contains(ref)) return false;
+    const auto pending = a.pending_refs.find(ref);
+    if (pending == a.pending_refs.end() || pending->second == 0) return false;
     if (!allocator) {
       a.deferred_destroys[ref].push_back([=] { fn(d, object, nullptr); });
       return true;
@@ -952,7 +1100,7 @@ void VKAPI_CALL destroy_pipeline(VkDevice handle, VkPipeline pipeline, const VkA
           std::erase(a.queue, &p);
           std::vector<std::function<void()>> destroys;
           const VkDevice owner = p.job ? p.job->device->handle : VK_NULL_HANDLE;
-          if (p.job) destroys = release_refs(a, p.job->refs());
+          if (p.job) destroys = release_refs(a, owner, p.job->refs());
           release_proxy(a, p);
           // Run outside the lock below.
           if (!destroys.empty()) {
@@ -983,8 +1131,11 @@ void VKAPI_CALL destroy_pipeline(VkDevice handle, VkPipeline pipeline, const VkA
   void VKAPI_CALL name(VkDevice handle, Handle object, const VkAllocationCallbacks* allocator) {      \
     const auto d = device(handle);                                                                   \
     if (!d || !d->member) return;                                                                    \
-    if (defer_destroy(type, object, d->member, handle, allocator)) return;                           \
-    d->member(handle, object, allocator);                                                            \
+    const auto destroy = [d](VkDevice h, Handle value, const VkAllocationCallbacks* alloc) {          \
+      if (d->libraries && value) d->libraries->forget(reinterpret_cast<std::uintptr_t>(value));       \
+      d->member(h, value, alloc);                                                                     \
+    };                                                                                               \
+    if (!defer_destroy(type, object, destroy, handle, allocator)) destroy(handle, object, allocator);   \
   }
 VENTURE_DEFERRED_DESTROY(destroy_module, VkShaderModule, RefType::shader_module, destroy_module)
 VENTURE_DEFERRED_DESTROY(destroy_layout, VkPipelineLayout, RefType::pipeline_layout, destroy_layout)
@@ -1090,9 +1241,13 @@ void await_pipelines(std::span<const VkPipeline> pipelines) {
   {
     auto& a = async_state();
     std::lock_guard lock(a.mutex);
-    for (const auto pipeline : pipelines)
-      if (is_proxy(pipeline) && proxy(pipeline).state.load(std::memory_order_acquire) == queued)
-        a.urgent.push_back(&proxy(pipeline));
+    for (const auto pipeline : pipelines) {
+      if (!is_proxy(pipeline)) continue;
+      auto& p = proxy(pipeline);
+      const auto s = p.state.load(std::memory_order_acquire);
+      if (s == queued || s == running) blocking(p);
+      if (s == queued) a.urgent.push_back(&p);
+    }
     a.work.notify_all();
   }
   // From the end: workers take the list from its start.
@@ -1114,6 +1269,33 @@ PFN_vkGetInstanceProcAddr wrap_pipeline_loader(PFN_vkGetInstanceProcAddr raw) {
   return gipa;
 }
 PFN_vkGetInstanceProcAddr unwrap_pipeline_loader(PFN_vkGetInstanceProcAddr fn) { return fn == gipa ? state().loader.load() : fn; }
+bool pipeline_libraries_requested() {
+  const auto* e = environment::getenv("VENTURE_VK_PIPELINE_LIBRARIES");
+  return (!e || std::string_view(e) != "0") && async_enabled();
+}
+bool pipeline_libraries_enabled(VkDevice handle) {
+  const auto d = device(handle);
+  return d && d->libraries;
+}
+void enable_pipeline_libraries(VkDevice d) {
+  if (!async_enabled()) return;
+  try {
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    const auto it = s.devices.find(d);
+    if (it == s.devices.end()) return;
+    const auto& current = *it->second;
+    if (current.libraries || !current.async || !current.graphics || !current.destroy_pipeline) return;
+    // Keep published device snapshots immutable. Preserve the device's
+    // existing cache, including any driver-specific policy for private passes.
+    auto entry = std::make_shared<Device>(current);
+    entry->libraries = std::make_shared<GraphicsLibraries>(d, entry->graphics, entry->destroy_pipeline);
+    it->second = std::move(entry);
+  } catch (const std::bad_alloc&) {
+    return; // Optional acceleration. Keep the original device entry.
+  }
+  log::info("vulkan", "Guest Vulkan shader libraries enabled");
+}
 bool async_pipeline_extensions_allowed(const std::set<std::string_view>& enabled) {
   // Extensions whose commands or structures take pipelines this layer does
   // not translate from proxies.
@@ -1157,12 +1339,23 @@ void register_pipeline_device(VkDevice d, PFN_vkGetDeviceProcAddr raw, bool feed
   if (entry->async && async_enabled()) log::info("vulkan", "Guest graphics pipelines are created in the background");
   auto& s = state(); std::lock_guard lock(s.mutex); s.devices[d] = std::move(entry);
 }
+std::shared_ptr<PipelineHistory> pipeline_history(VkDevice handle) {
+  const auto d = device(handle);
+  return d && d->async && async_enabled() && d->persistent ? d->persistent->history : nullptr;
+}
 void release_pipeline_device(VkDevice d) {
+  if (const auto active = device(d); active && active->persistent) active->persistent->closing = true;
   drain(d);
   std::shared_ptr<const Device> entry;
   {
     auto& s = state(); std::lock_guard lock(s.mutex);
     if (const auto it = s.devices.find(d); it != s.devices.end()) { entry = std::move(it->second); s.devices.erase(it); }
+  }
+  if (entry && entry->libraries) {
+    entry->libraries->clear();
+    const auto stats = entry->libraries->stats();
+    log::info("vulkan", "Shader libraries: {} built, {} reused, {} pipelines linked, {} rejected",
+              stats.built, stats.reused, stats.linked, stats.rejected);
   }
   if (entry && entry->async) {
     auto& a = async_state(); std::lock_guard lock(a.mutex);
@@ -1172,6 +1365,12 @@ void release_pipeline_device(VkDevice d) {
   if (entry && entry->persistent) {
     auto& p = *entry->persistent;
     save(p);
+    if (p.history) {
+      std::lock_guard write(p.write);
+      p.history->close(d, entry->destroy_pipeline);
+      const auto stats = p.history->stats();
+      log::info("vulkan", "Pipeline predictions: {} queued, {} built, {} used", stats.queued, stats.built, stats.used);
+    }
     std::unique_lock use(p.use);
     if (p.alive) p.destroy(p.device, p.cache, nullptr);
     p.alive = false;

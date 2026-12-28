@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include <array>
 #include <map>
 #include <optional>
 #include <set>
@@ -20,8 +19,10 @@
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a32_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/fast_dispatch_table.h"
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
+#include "dynarmic/frontend/A32/translate/a32_translate.h"
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/ir/terminal.h"
@@ -43,6 +44,13 @@ struct A32EmitContext final : public EmitContext {
     }
 
     const A32::UserConfig& conf;
+    // An engaged null records a lookup miss. An SVC always ends the block.
+    std::optional<const void*> resolved_svc;
+    struct BranchTarget {
+        Xbyak::Reg32 pc, upper;
+        bool pop;
+    };
+    std::optional<BranchTarget> live_target;
 };
 
 class A32EmitX64 final : public EmitX64 {
@@ -54,7 +62,7 @@ public:
      * Emit host machine code for a basic block with intermediate representation `block`.
      * @note block is modified.
      */
-    BlockDescriptor Emit(IR::Block& block);
+    BlockDescriptor Emit(IR::Block& block, const A32::InlineCall& call);
 
     void ClearCache() override;
     void MarkProfileLink(IR::LocationDescriptor source, IR::LocationDescriptor target);
@@ -66,17 +74,13 @@ public:
 //protected:
     void EmitCondPrelude(const A32EmitContext& ctx);
 
-    struct FastDispatchEntry {
-        u64 location_descriptor = 0xFFFF'FFFF'FFFF'FFFFull;
-        const void* code_ptr = nullptr;
-    };
-    static_assert(sizeof(FastDispatchEntry) == 0x10);
-    static constexpr u64 fast_dispatch_table_mask = 0xFFFF0;
-    static constexpr size_t fast_dispatch_table_size = 0x10000;
+    static constexpr size_t fast_dispatch_table_size = 1u << 16;
     void ClearFastDispatchTable();
     void GenFastmemFallbacks();
     void (*FastmemFallback(FallbackKind kind, const FallbackKey& key))();
     void GenTerminalHandlers();
+    void EmitLocationDescriptor();
+    void EmitFastLookup(std::optional<u32> bx_mode = std::nullopt);
 
     // Microinstruction emitters
 #define OPCODE(...)
@@ -137,7 +141,7 @@ public:
     RegAlloc reg_alloc; //reusable reg alloc
     NextUseTable next_uses;
     BlockRangeInformation<u32> block_ranges;
-    std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;
+    std::optional<FastDispatchTable> fast_dispatch_table;
     ::Common::unordered_map<u64, FastmemPatchInfo> fastmem_patch_info;
     void EmplaceFastmemPatch(u64 location, const FastmemPatchInfo& info) { fastmem_patch_info.emplace(location, info); }
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
@@ -148,8 +152,9 @@ public:
     void (*memory_read_128)() = nullptr;   // Dummy
     void (*memory_write_128)() = nullptr;  // Dummy
     const void* terminal_handler_pop_rsb_hint;
+    const void* terminal_handler_pop_with_key;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
-    FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
+    const void* terminal_handler_lookup_miss = nullptr;
     A32::Jit* jit_interface;
 };
 

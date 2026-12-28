@@ -82,7 +82,10 @@ FPUnpacked FusedMulAdd(FPUnpacked addend, FPUnpacked op1, FPUnpacked op2) {
     }
 
     if (result.upper == 0) {
-        return FPUnpacked{result_sign, result_exponent, result.lower};
+        // A near cancellation can leave the entire result in the low word.
+        // Its binary point is still at twice the unpacked precision.
+        constexpr int correction = product_point_position - normalized_point_position;
+        return FPUnpacked{result_sign, result_exponent - correction, result.lower};
     }
 
     const int required_shift = normalized_point_position - mcl::bit::highest_set_bit(result.upper);

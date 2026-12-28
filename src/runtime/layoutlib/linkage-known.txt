@@ -20,7 +20,6 @@ android.app.ActivityManager.checkComponentPermission (Ljava/lang/String;IIZ)I
 android.app.ActivityManager.getCurrentUser ()I
 android.app.ActivityManager.getLauncherLargeIconDensity ()I
 android.app.ActivityManager.getLauncherLargeIconSizeInner (Landroid/content/Context;)I
-android.app.ActivityManager.getService ()Landroid/app/IActivityManager;
 android.app.ActivityManager.getTaskService ()Landroid/app/IActivityTaskManager;
 android.app.ActivityManager.getUidImportance (I)I
 android.app.ActivityManager.isActivityStartAllowedOnDisplay (Landroid/content/Context;ILandroid/content/Intent;)Z

@@ -321,10 +321,11 @@ void remove_cached_obb_aliases(const fs::path& data, std::string_view package) {
   if (!paths::safe_package(package))
     throw std::runtime_error("Invalid game package.");
   const auto cache = data / "cache" / paths::from_utf8(package);
-  if (fs::exists(cache) && !is_link(cache) && paths::within(data, cache))
+  if (fs::is_directory(cache) && !is_link(cache.parent_path()) && !is_link(cache) && paths::within(data, cache))
     for (const auto& version : fs::directory_iterator(cache)) {
       const auto view = version.path() / "obb";
-      if (version.is_directory() && !is_link(version.path()) && fs::exists(view))
+      if (version.is_directory() && !is_link(version.path()) && paths::version_folder(paths::utf8(version.path().filename())) &&
+          !fs::exists(version.path() / "plan.json") && fs::exists(view))
         remove_tree(cache, view);
     }
 }

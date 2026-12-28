@@ -42,10 +42,12 @@
 # Plain data and exception classes in the kept packages come from layoutlib:
 # AOSP's versions are complete and need no host service.
 layoutlib ^android/accounts/(Account|AccountsException|AuthenticatorException|OperationCanceledException)$
-layoutlib ^android/database/(SQLException|Observable|DataSetObserver|CursorIndexOutOfBoundsException|StaleDataException)$
+layoutlib ^android/database/(CharArrayBuffer|CursorWrapper|ContentObservable|SQLException|Observable|DataSetObserver|CursorIndexOutOfBoundsException|StaleDataException)$
 layoutlib ^android/database/sqlite/SQLite\w*Exception$
 layoutlib ^android/location/Location$
 layoutlib ^android/net/(Uri|LinkProperties)$
+# Layoutlib uses MediaStore methods beyond the classic address constants.
+layoutlib ^android/provider/(MediaStore|BaseColumns)$
 layoutlib ^android/net/wifi/SupplicantState$
 layoutlib ^android/net/http/SslError$
 layoutlib ^android/system/ErrnoException$
@@ -53,8 +55,21 @@ layoutlib ^android/security/keystore/(KeyExpiredException|KeyNotYetValidExceptio
 layoutlib ^android/hardware/usb/(UsbAccessory|UsbConfiguration|UsbDevice|UsbEndpoint|UsbInterface)$
 layoutlib ^android/hardware/camera2/CameraAccessException$
 layoutlib ^android/media/(MediaCryptoException|MediaDrmException|NotProvisionedException)$
+# PlayerBase and PlayerProxy need the full playback configuration and its parcel creator.
+layoutlib ^android/media/AudioPlaybackConfiguration$
 layoutlib ^android/media/midi/(MidiDeviceInfo|MidiDeviceStatus)$
 layoutlib ^android/telephony/TelephonyDisplayInfo$
 
-# Venture-only classes the classic framework's own views use.
+# Helpers for the classic renderer and data classes. The corresponding
+# public API already comes from layoutlib. Compiling a helper against
+# AOSP's class can fail even when no 2D code uses it.
+omit ^android/content/res/AssetFileChannel$
+omit ^android/graphics/(BitmapBuffers|BitmapComposite|BitmapStorage|CanvasClip|ConvexCoverage|PixelBlend)$
+omit ^android/graphics/(Gradient|PathData|PathGeometry|RegionCurves|RegionRaster|RegionSpans|ShaderPaint|StrokeCache|TextAdvances|TextWidths)$
+omit ^android/graphics/drawable/(DrawableAttrs|VectorPaint|VectorPicture|VectorScene)$
+# Layoutlib supplies the progress selector in com.android.internal.graphics.drawable.
+omit ^android/graphics/drawable/AnimationScaleListDrawable$
+omit ^android/os/(BundleValues|PersistableBundleXml)$
+omit ^android/text/SpanTable$
+omit ^android/widget/(DrawableTint|EditTextLines|ProgressDrawables|ScrollPhysics)$
 omit ^android/view/QuestWindowInsetsController$

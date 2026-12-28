@@ -3,26 +3,34 @@
 #include "common/controls.h"
 #include "common/environment.h"
 #include "common/log.h"
+#include "core/guest_storage.h"
+#include "core/hle_runtime.h"
+#include "core/thread.h"
 #include "core/wait.h"
+#include "platform/profile.h"
 #include "../mock_openxr_runtime/control.h"
 #include "hle/openxr/openxr.h"
 #include "hle/openxr/state.h"
 #include "hle/vrapi/state.h"
 #include "hle/vrapi/vrapi.h"
+#include "platform/thread_priority.h"
 #include "xr/bindings.h"
 #include "xr/host_xr.h"
 #include "xr/haptic_sequence.h"
 #include "xr/grip_toggle.h"
 #include "xr/menu_chord.h"
+#include "xr/sense_options.h"
 #include "xr_images_fixture.h"
 #include "xr_menu_binding_fixture.h"
 #include <doctest/doctest.h>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <string>
 #include <set>
@@ -786,9 +794,9 @@ struct OpenXrGame {
     REQUIRE(xg::xrStringToPath(instance, text, &out) == XR_SUCCESS);
     return out;
   }
-  XrAction action(const char* name) {
+  XrAction action(const char* name, XrActionType type = XR_ACTION_TYPE_BOOLEAN_INPUT) {
     XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
-    ai.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
+    ai.actionType = type;
     ai.countSubactionPaths = 2;
     ai.subactionPaths = hands;
     std::strcpy(ai.actionName, name);
@@ -832,6 +840,173 @@ struct OpenXrGame {
   }
 };
 }  // namespace
+
+TEST_CASE("OpenXR stick and pose reads validate handles and defer to a busy lifecycle owner") {
+  using namespace venture;
+  namespace ox = venture::hle::openxr;
+  ScopedControls defaults("");
+  constexpr auto profile = "/interaction_profiles/oculus/touch_controller";
+  OpenXrGame game(profile);
+  const auto stick = game.action("stick", XR_ACTION_TYPE_VECTOR2F_INPUT);
+  const auto pose = game.action("aim", XR_ACTION_TYPE_POSE_INPUT);
+  REQUIRE(game.suggest(profile, {{stick, game.path("/user/hand/left/input/thumbstick")},
+                                 {pose, game.path("/user/hand/left/input/aim/pose")}}) == XR_SUCCESS);
+  XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, stick, game.hands[0]};
+  XrActionStateVector2f axes{XR_TYPE_ACTION_STATE_VECTOR2F};
+  XrActionStatePose active_pose{XR_TYPE_ACTION_STATE_POSE};
+  const auto get_stick = ox::command_thunk("xrGetActionStateVector2f");
+  const auto get_pose = ox::command_thunk("xrGetActionStatePose");
+  REQUIRE(get_stick != 0);
+  REQUIRE(get_pose != 0);
+  auto& cpu = GuestThread::adopt_current().cpu();
+  const auto enter = [&](GuestAddr entry, void* output) {
+    cpu.set_x(0, h2g(game.session));
+    cpu.set_x(1, h2g(&info));
+    cpu.set_x(2, h2g(output));
+    cpu.set_lr(hle::return_to_host_trampoline());
+    cpu.set_pc(entry);
+    REQUIRE(cpu.run() == CpuExit::Svc);
+  };
+  const auto read = [&](GuestAddr entry, void* output) {
+    enter(entry, output);
+    REQUIRE(cpu.svc_immediate() == kSvcReturnToHost);
+    return static_cast<XrResult>(std::int32_t(cpu.x(0)));
+  };
+  CHECK(read(get_stick, &axes) == XR_ERROR_ACTIONSET_NOT_ATTACHED);
+  game.start();
+  MockXrScript script{};
+  script.left.thumbstick = {0.25f, 0.75f};
+  ventureMockXrSetScript(&script);
+  XrActiveActionSet active{game.set, XR_NULL_PATH};
+  XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO, nullptr, 1, &active};
+  REQUIRE(xg::xrSyncActions(game.session, &sync) == XR_SUCCESS);
+  REQUIRE(read(get_stick, &axes) == XR_SUCCESS);
+  CHECK(axes.isActive);
+  CHECK(axes.currentState.x == doctest::Approx(0.25f));
+  CHECK(axes.currentState.y == doctest::Approx(0.75f));
+  CHECK(read(get_pose, &active_pose) == XR_ERROR_ACTION_TYPE_MISMATCH);
+  CHECK(read(get_pose, &axes) == XR_ERROR_VALIDATION_FAILURE);
+  info.subactionPath = game.path("/user/head");
+  CHECK(read(get_stick, &axes) == XR_ERROR_PATH_UNSUPPORTED);
+  info.subactionPath = game.hands[0];
+  info.action = pose;
+  REQUIRE(read(get_pose, &active_pose) == XR_SUCCESS);
+  CHECK(active_pose.isActive);
+  {
+    std::promise<void> locked, done;
+    auto release = done.get_future();
+    std::jthread owner([&] {
+      std::lock_guard lock(ox::state().mutex);
+      locked.set_value();
+      release.wait_for(std::chrono::seconds(5));
+    });
+    locked.get_future().wait();
+    for (const auto entry : {get_stick, get_pose}) {
+      enter(entry, &active_pose);
+      CHECK(cpu.svc_immediate() == kSvcHleCallFastFp);
+      CHECK(cpu.x(0) == h2g(game.session));
+      CHECK(cpu.x(1) == h2g(&info));
+      CHECK(cpu.x(2) == h2g(&active_pose));
+    }
+    done.set_value();
+  }
+  REQUIRE(xg::xrDestroyAction(pose) == XR_SUCCESS);
+  CHECK(read(get_pose, &active_pose) == XR_ERROR_HANDLE_INVALID);
+  info.action = stick;
+  REQUIRE(read(get_stick, &axes) == XR_SUCCESS);
+}
+
+// Exercise the real guest ABI, validation, state lookup and JIT re-entry.
+// Each row names a function and the three arguments of xrGetActionState*.
+TEST_CASE("A64 OpenXR action reads through guest imports" * doctest::skip()) {
+  using namespace venture;
+  ScopedControls defaults("");
+  constexpr auto profile = "/interaction_profiles/oculus/touch_controller";
+  OpenXrGame game(profile);
+  struct Row { XrSession session; XrActionStateGetInfo* info; void* result; GuestAddr fn; };
+  static_assert(sizeof(Row) == 32);
+  struct Results {
+    XrActionStateBoolean button{XR_TYPE_ACTION_STATE_BOOLEAN};
+    XrActionStateFloat trigger{XR_TYPE_ACTION_STATE_FLOAT};
+    XrActionStateVector2f stick{XR_TYPE_ACTION_STATE_VECTOR2F};
+    XrActionStatePose pose{XR_TYPE_ACTION_STATE_POSE};
+  };
+  constexpr std::size_t count = 64;
+  std::array<XrActionStateGetInfo, count> queries{};
+  std::array<Results, count> results{};
+  std::array<Row, count> rows{};
+  const char* names[]{"xrGetActionStateBoolean", "xrGetActionStateFloat", "xrGetActionStateVector2f", "xrGetActionStatePose"};
+  constexpr XrActionType types[]{XR_ACTION_TYPE_BOOLEAN_INPUT, XR_ACTION_TYPE_FLOAT_INPUT,
+                                 XR_ACTION_TYPE_VECTOR2F_INPUT, XR_ACTION_TYPE_POSE_INPUT};
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto kind = i / 16;
+    const auto name = "input_" + std::to_string(i);
+    const auto action = game.action(name.c_str(), types[kind]);
+    const XrPath hand = i % 4 == 3 ? XR_NULL_PATH : game.hands[i % 2];
+    queries[i] = {XR_TYPE_ACTION_STATE_GET_INFO, nullptr, action, hand};
+    PFN_xrVoidFunction fn{};
+    REQUIRE(xg::xrGetInstanceProcAddr(game.instance, names[kind], &fn) == XR_SUCCESS);
+    void* out[]{&results[i].button, &results[i].trigger, &results[i].stick, &results[i].pose};
+    rows[i] = {game.session, &queries[i], out[kind], reinterpret_cast<GuestAddr>(fn)};
+  }
+  REQUIRE(game.suggest(profile, {{queries[0].action, game.path("/user/hand/left/input/x/click")},
+                                  {queries[16].action, game.path("/user/hand/left/input/trigger/value")},
+                                  {queries[32].action, game.path("/user/hand/left/input/thumbstick")},
+                                  {queries[48].action, game.path("/user/hand/left/input/grip/pose")}}) == XR_SUCCESS);
+  game.start();
+  MockXrScript script{};
+  script.left.primary = true;
+  script.left.trigger = .75f;
+  script.left.thumbstick = {.5f, -.5f};
+  ventureMockXrSetScript(&script);
+  XrActiveActionSet active{game.set, XR_NULL_PATH};
+  XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO, nullptr, 1, &active};
+  REQUIRE(xg::xrSyncActions(game.session, &sync) == XR_SUCCESS);
+
+  constexpr std::uint32_t loop[]{
+      0xa9be53f3, 0xa9017bf5,             // save x19, x20, x21, lr
+      0xaa0003f3, 0xaa0103f4, 0xaa0203f5, // x19 = iterations, x20 = table, x21 = mask
+      0x8a150269, 0x8b091689,             // x9 = &table[x19 & mask]
+      0xa9400520, 0xa9414122, 0xd63f0200, // ldp x0,x1; ldp x2,x16; blr x16
+      0x35000060, 0xf1000673, 0x54ffff21, // cbnz w0, done; subs x19,x19,#1; b.ne loop
+      0xa9417bf5, 0xa8c253f3, 0xd65f03c0, // restore and return the first error or XR_SUCCESS
+  };
+  const auto entry = hle::code_stub(loop, "OpenXR action reads");
+  GuestStorage table;
+  const auto address = table.resize(sizeof(rows));
+  std::memcpy(g2h(address), rows.data(), sizeof(rows));
+  auto& thread = GuestThread::adopt_current();
+  const auto host = platform::profile_current_thread();
+  const auto replay = [&](const char* name, std::size_t first, std::size_t length) {
+    for (int sample = -1; sample < 7; ++sample) {
+      const std::array<std::uint64_t, 3> args{sample < 0 ? 256u : 65536u, address + first * sizeof(Row), length - 1};
+      std::uint64_t start{}, end{};
+      const bool timed = platform::profile_cpu_time(host, start);
+      const auto begin = std::chrono::steady_clock::now();
+      const auto result = thread.call(entry, {args, {}});
+      const std::chrono::duration<double, std::nano> elapsed = std::chrono::steady_clock::now() - begin;
+      const auto cpu = timed && platform::profile_cpu_time(host, end) && end >= start ?
+          static_cast<double>(end - start) / args[0] : -1.0;
+      REQUIRE(result.x0 == XR_SUCCESS);
+      if (sample >= 0)
+        std::printf("XRREAD %s %d %llu %.3f %.3f\n", name, sample, static_cast<unsigned long long>(args[0]),
+                    elapsed.count() / args[0], cpu);
+    }
+  };
+  replay("single", 0, 1);
+  replay("buttons", 0, 16);
+  replay("triggers", 16, 16);
+  replay("sticks", 32, 16);
+  replay("poses", 48, 16);
+  replay("mixed", 0, 64);
+  CHECK(results[0].button.isActive);
+  CHECK(results[0].button.currentState);
+  CHECK(results[16].trigger.currentState == doctest::Approx(.75f));
+  CHECK(results[32].stick.currentState.x == doctest::Approx(.5f));
+  CHECK(results[32].stick.currentState.y == doctest::Approx(-.5f));
+  CHECK(results[48].pose.isActive);
+  CHECK_FALSE(results[1].button.isActive);
+}
 
 TEST_CASE("Without XR_EXT_dpad_binding an OpenXR game gets A/B and X/Y from a WMR controller's trackpad halves") {
   // #159: H3VR2 (OpenXR) on Windows Mixed Reality's own runtime, by default
@@ -908,12 +1083,19 @@ TEST_CASE("Touch Pro and Touch Plus rows give an OpenXR game those sensors from 
   };
   const XrAction near_thumb = game.action("near_thumb"), near_trigger = game.action("near_trigger");
   const XrAction curl = float_action("curl"), stylus = float_action("stylus");
+  CHECK(ventureMockXrHasAction("trigger"));
+  CHECK_FALSE(ventureMockXrHasAction("plus_trigger_curl"));
+  CHECK_FALSE(ventureMockXrHasAction("pro_stylus_force"));
   REQUIRE(game.suggest("/interaction_profiles/meta/touch_controller_plus",
                        {{near_thumb, game.path("/user/hand/right/input/thumb_meta/proximity_meta")},
                         {curl, game.path("/user/hand/right/input/trigger/curl_meta")}}) == XR_SUCCESS);
+  CHECK(ventureMockXrHasAction("plus_trigger_curl"));
+  CHECK_FALSE(ventureMockXrHasAction("pro_stylus_force"));
   REQUIRE(game.suggest("/interaction_profiles/facebook/touch_controller_pro",
                        {{near_trigger, game.path("/user/hand/right/input/trigger/proximity_fb")},
                         {stylus, game.path("/user/hand/right/input/stylus_fb/force")}}) == XR_SUCCESS);
+  CHECK(ventureMockXrHasAction("pro_stylus_force"));
+  CHECK_FALSE(ventureMockXrHasAction("plus_trigger_force"));
   game.start();
   auto value = [&](XrAction a) {
     XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, a, XR_NULL_PATH};
@@ -1122,6 +1304,170 @@ TEST_CASE("Probe: the host runtime accepts the bindings of every controller prof
     CHECK(result == XR_SUCCESS);
   }
   ::xrDestroyActionSet(set);
+}
+
+TEST_CASE("OpenXR reports an auxiliary action creation failure and accepts a retry") {
+  constexpr auto touch = "/interaction_profiles/oculus/touch_controller";
+  Config config;
+  config[touch].rows[1][int(Quest::stick_up)] = Inputs{"/input/b/click"};
+  ScopedControls controls(encode(config));
+  OpenXrGame game(touch);
+  const auto a = game.action("a");
+  const auto button = game.path("/user/hand/right/input/a/click");
+  CHECK_FALSE(ventureMockXrHasAction("thumbstick_up"));
+  ventureMockXrFailNextActionCreation();
+  CHECK(game.suggest(touch, {{a, button}}) == XR_ERROR_OUT_OF_MEMORY);
+  REQUIRE(game.suggest(touch, {{a, button}}) == XR_SUCCESS);
+  CHECK(ventureMockXrHasAction("thumbstick_up"));
+  game.start();
+  MockXrScript script{};
+  press(script.right, "/input/a/click");
+  CHECK(game.pressed(a, script));
+}
+
+TEST_CASE("OpenXR sync refreshes priorities, active hands and action state on the same profile") {
+  ScopedControls defaults("");
+  constexpr auto touch = "/interaction_profiles/oculus/touch_controller";
+  OpenXrGame game(touch);
+  const auto low = game.action("low");
+  XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+  std::strcpy(set_info.actionSetName, "overlay");
+  std::strcpy(set_info.localizedActionSetName, "Overlay");
+  set_info.priority = 1;
+  XrActionSet overlay{};
+  REQUIRE(xg::xrCreateActionSet(game.instance, &set_info, &overlay) == XR_SUCCESS);
+  XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+  std::strcpy(ai.actionName, "high");
+  std::strcpy(ai.localizedActionName, "High");
+  ai.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
+  ai.countSubactionPaths = 2;
+  ai.subactionPaths = game.hands;
+  XrAction high{};
+  REQUIRE(xg::xrCreateAction(overlay, &ai, &high) == XR_SUCCESS);
+  const auto x = game.path("/user/hand/left/input/x/click");
+  const auto a = game.path("/user/hand/right/input/a/click");
+  REQUIRE(game.suggest(touch, {{low, x}, {low, a}, {high, a}}) == XR_SUCCESS);
+  XrActionSet sets[]{game.set, overlay};
+  XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, nullptr, 2, sets};
+  REQUIRE(xg::xrAttachSessionActionSets(game.session, &attach) == XR_SUCCESS);
+  game.poll();
+  XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO, nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+  REQUIRE(xg::xrBeginSession(game.session, &begin) == XR_SUCCESS);
+  game.poll();
+  MockXrScript script{};
+  press(script.left, "/input/x/click");
+  press(script.right, "/input/a/click");
+  ventureMockXrSetScript(&script);
+  XrActiveActionSet active[]{{game.set, XR_NULL_PATH}, {overlay, game.hands[1]}};
+  auto sync = [&](std::uint32_t count) {
+    XrActionsSyncInfo info{XR_TYPE_ACTIONS_SYNC_INFO, nullptr, count, active};
+    REQUIRE(xg::xrSyncActions(game.session, &info) == XR_SUCCESS);
+  };
+  auto value = [&](XrAction action, int hand) {
+    XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, action, game.hands[hand]};
+    XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+    REQUIRE(xg::xrGetActionStateBoolean(game.session, &get, &state) == XR_SUCCESS);
+    return state;
+  };
+  sync(1);
+  CHECK(value(low, 0).currentState);
+  CHECK(value(low, 1).currentState);
+  CHECK_FALSE(value(high, 1).isActive);
+  sync(2);
+  CHECK(value(low, 0).currentState);
+  CHECK_FALSE(value(low, 1).isActive);
+  CHECK(value(high, 1).currentState);
+  active[1].subactionPath = game.hands[0];
+  sync(2);
+  CHECK_FALSE(value(high, 1).isActive);
+  CHECK(value(low, 1).currentState);
+  CHECK_FALSE(value(low, 1).changedSinceLastSync);
+  press(script.right, "/input/a/click", 0);
+  ventureMockXrSetScript(&script);
+  sync(1);
+  const auto released = value(low, 1);
+  CHECK(released.isActive);
+  CHECK_FALSE(released.currentState);
+  CHECK(released.changedSinceLastSync);
+  sync(1);
+  CHECK_FALSE(value(low, 1).changedSinceLastSync);
+  CHECK(value(low, 1).lastChangeTime == released.lastChangeTime);
+  sync(0);
+  CHECK_FALSE(value(low, 0).isActive);
+  CHECK(value(low, 1).lastChangeTime == 0);
+  REQUIRE(xg::xrDestroyAction(high) == XR_SUCCESS);
+  REQUIRE(xg::xrDestroyActionSet(overlay) == XR_SUCCESS);
+  sync(1);
+  CHECK(value(low, 0).currentState);
+  CHECK(value(low, 1).isActive);
+}
+
+TEST_CASE("OpenXR action sync replay" * doctest::skip()) {
+  ScopedControls defaults("");
+  constexpr auto touch = "/interaction_profiles/oculus/touch_controller";
+  for (int count : {8, 64}) {
+    OpenXrGame game(touch);
+    struct Binding { XrActionType type; const char* path; };
+    constexpr Binding inputs[]{
+        {XR_ACTION_TYPE_FLOAT_INPUT, "/input/trigger/value"},
+        {XR_ACTION_TYPE_VECTOR2F_INPUT, "/input/thumbstick"},
+        {XR_ACTION_TYPE_BOOLEAN_INPUT, "/input/thumbstick/click"},
+        {XR_ACTION_TYPE_POSE_INPUT, "/input/aim/pose"},
+    };
+    XrAction trigger{};
+    std::vector<XrActionSuggestedBinding> bindings;
+    for (int i = 0; i < count; ++i) {
+      const auto spec = inputs[i % 4];
+      XrActionCreateInfo create{XR_TYPE_ACTION_CREATE_INFO};
+      create.actionType = spec.type;
+      create.countSubactionPaths = 2;
+      create.subactionPaths = game.hands;
+      std::snprintf(create.actionName, sizeof(create.actionName), "sync_%d", i);
+      std::strcpy(create.localizedActionName, create.actionName);
+      XrAction action{};
+      REQUIRE(xg::xrCreateAction(game.set, &create, &action) == XR_SUCCESS);
+      if (!i) trigger = action;
+      for (const auto* root : {"/user/hand/left", "/user/hand/right"})
+        bindings.push_back({action, game.path((std::string(root) + spec.path).c_str())});
+    }
+    REQUIRE(game.suggest(touch, bindings) == XR_SUCCESS);
+    game.start();
+    MockXrScript script{};
+    script.left.trigger = 0.75f;
+    script.right.trigger = 0.25f;
+    ventureMockXrSetScript(&script);
+    XrActiveActionSet active{game.set, XR_NULL_PATH};
+    XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO, nullptr, 1, &active};
+    auto run = [&](const char* mode, bool alternate) {
+      constexpr int iterations = 1024;
+      for (int sample = -1; sample < 7; ++sample) {
+        XrResult result = XR_SUCCESS;
+        const auto start = std::chrono::steady_clock::now();
+        const auto cpu = venture::platform::thread_cpu_time_ns();
+        for (int i = 0; i < iterations; ++i) {
+          if (alternate) active.subactionPath = game.hands[i % 2];
+          result = xg::xrSyncActions(game.session, &sync);
+          if (result != XR_SUCCESS) break;
+        }
+        const auto end = venture::platform::thread_cpu_time_ns();
+        const std::chrono::duration<double, std::nano> elapsed = std::chrono::steady_clock::now() - start;
+        REQUIRE(result == XR_SUCCESS);
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, trigger, XR_NULL_PATH};
+        XrActionStateFloat state{XR_TYPE_ACTION_STATE_FLOAT};
+        REQUIRE(xg::xrGetActionStateFloat(game.session, &get, &state) == XR_SUCCESS);
+        CHECK(bool(state.isActive) == bool(sync.countActiveActionSets));
+        if (state.isActive) CHECK(state.currentState == doctest::Approx(alternate ? 0.25f : 0.75f));
+        if (sample >= 0)
+          std::printf("XRSYNC %s%d %d %d %.3f %.3f\n", mode, count, sample, iterations, elapsed.count() / iterations,
+                      cpu >= 0 && end >= cpu ? double(end - cpu) / iterations : -1.0);
+      }
+    };
+    run("both", false);
+    run("alternate", true);
+    active.subactionPath = XR_NULL_PATH;
+    sync.countActiveActionSets = 0;
+    run("inactive", false);
+  }
 }
 
 TEST_CASE("A grip latch flips once per press, whatever the game reads per sync") {
@@ -1862,6 +2208,147 @@ TEST_CASE("A runtime that reports Touch for Touch Plus controllers: the report a
   CAPTURE(json);
   CHECK(json.find("\"left\":\"/interaction_profiles/meta/touch_controller_plus\"") != std::string::npos);
   CHECK(json.find("\"right\":\"/interaction_profiles/meta/touch_controller_plus\"") != std::string::npos);
+}
+
+TEST_CASE("SteamVR Touch bindings follow Sense controllers identified after action set attachment") {
+  venture::test::ScopedMenuMode automatic("");
+  ScopedModels models({"", ""});
+  Config config;
+  auto& sense = config[std::string(kSenseProfilePath)];
+  sense.rows[0][int(Quest::primary)] = Inputs{"/input/triangle_mndx/click"};
+  sense.rows[0][int(Quest::secondary)] = Inputs{"/input/square_mndx/click"};
+  sense.menu = {MenuMode::button, "/user/hand/right/input/circle_mndx/click", {}, 0};
+  ScopedControls controls(encode(config));
+  OpenXrGame game(kTouchProfilePath.data());
+  bool remap = false;
+  SUBCASE("SteamVR identifies the Sense controllers after attach") { remap = true; }
+  SUBCASE("A known Touch controller keeps its bindings") {
+    venture::xr::override_controller_models(std::array<std::string, 2>{"oculus_quest2_controller_left", ""});
+  }
+  SUBCASE("Unidentified controllers keep Touch bindings") {}
+  const auto x = game.action("x"), y = game.action("y"), menu = game.action("menu");
+  REQUIRE(game.suggest(kTouchProfilePath.data(), {{x, game.path("/user/hand/left/input/x/click")},
+                                                 {y, game.path("/user/hand/left/input/y/click")},
+                                                 {menu, game.path("/user/hand/left/input/menu/click")}}) == XR_SUCCESS);
+  game.start();
+  if (remap)
+    venture::xr::override_controller_models(std::array<std::string, 2>{"playstation_vr2_sense_left", "playstation_vr2_sense_right"});
+  MockXrScript script{};
+  press(script.left, "/input/x/click");
+  press(script.right, "/input/b/click");
+  CHECK(game.pressed(x, script) == !remap);
+  CHECK(game.pressed(y, script) == remap);
+  CHECK(game.pressed(menu, script) == remap);
+  CHECK_FALSE(game.pressed(menu, MockXrScript{}));
+}
+
+TEST_CASE("VrApi switches late Touch variants per hand and caches only within one sync") {
+  venture::test::ScopedMenuMode automatic("");
+  ScopedModels models({"", ""});
+  SUBCASE("Initially unidentified") {}
+  SUBCASE("Initially identified as ordinary Touch") {
+    venture::xr::override_controller_models(std::array<std::string, 2>{"oculus_quest2_controller_left",
+                                                                     "oculus_quest2_controller_right"});
+  }
+  Config config;
+  config[std::string(kTouchPlusProfilePath)].rows[0][int(Quest::primary)] = Inputs{"/input/y/click"};
+  config[std::string(kTouchProProfilePath)].rows[1][int(Quest::primary)] = Inputs{"/input/b/click"};
+  ScopedControls controls(encode(config));
+  VrApiGame game(kTouchProfilePath.data());
+  MockXrScript script{};
+  press(script.left, "/input/y/click");
+  press(script.right, "/input/b/click");
+  CHECK_FALSE(sees(game.read(script, 0), Quest::primary, 0));
+  venture::xr::override_controller_models(std::array<std::string, 2>{"oculus_quest_plus_controller_left",
+                                                                   "oculus_quest_pro_controller_right"});
+  vr::state().input.profiles_stale = true;
+  CHECK(sees(game.read(script, 0), Quest::primary, 0));
+  const auto reads = ventureMockXrStats().action_reads;
+  vr::abi::RemoteState repeated{};
+  repeated.header.type = 4;
+  REQUIRE(vg::vrapi_GetCurrentInputState(game.mobile, 1, &repeated.header) == vr::abi::success);
+  CHECK(sees(repeated, Quest::primary, 0));
+  CHECK(ventureMockXrStats().action_reads == reads);
+  CHECK(sees(game.read(script, 1), Quest::primary, 1));
+  venture::xr::override_controller_models(std::array<std::string, 2>{"oculus_quest2_controller_left", ""});
+  vr::state().input.profiles_stale = true;
+  CHECK_FALSE(sees(game.read(script, 0), Quest::primary, 0));
+  CHECK_FALSE(sees(game.read(script, 1), Quest::primary, 1));
+}
+
+TEST_CASE("VrApi applies saved Sense remaps only on the identified hand after attachment") {
+  venture::test::ScopedMenuMode automatic("");
+  ScopedModels models({"", ""});
+  Config config;
+  auto& sense = config[std::string(kSenseProfilePath)];
+  sense.rows[0][int(Quest::primary)] = Inputs{"/input/triangle_mndx/click"};
+  sense.rows[1][int(Quest::primary)] = Inputs{"/input/circle_mndx/click"};
+  ScopedControls controls(encode(config));
+  VrApiGame game(kTouchProfilePath.data());
+  MockXrScript script{};
+  press(script.left, "/input/y/click");
+  press(script.right, "/input/b/click");
+  CHECK_FALSE(sees(game.read(script, 0), Quest::primary, 0));
+  venture::xr::override_controller_models(std::array<std::string, 2>{"playstation_vr2_sense_left", "oculus_quest2_controller_right"});
+  vr::state().input.profiles_stale = true;
+  CHECK(sees(game.read(script, 0), Quest::primary, 0));
+  CHECK_FALSE(sees(game.read(script, 1), Quest::primary, 1));
+}
+
+TEST_CASE("A late Sense Options press replaces the stick shortcut until physical reports stop") {
+  venture::test::ScopedMenuMode automatic("");
+  ScopedModels models({"", ""});
+  Config config;
+  config[std::string(kSenseProfilePath)].menu = {MenuMode::button, "/user/hand/right/input/options_mndx/click", {}, 0};
+  ScopedControls controls(encode(config));
+  OpenXrGame game(kTouchProfilePath.data());
+  const auto menu = game.action("menu"), stick = game.action("stick");
+  REQUIRE(game.suggest(kTouchProfilePath.data(), {{menu, game.path("/user/hand/left/input/menu/click")},
+                                                 {stick, game.path("/user/hand/left/input/thumbstick/click")},
+                                                 {stick, game.path("/user/hand/right/input/thumbstick/click")}}) == XR_SUCCESS);
+  game.start();
+  venture::xr::override_controller_models(std::array<std::string, 2>{"playstation_vr2_sense_left", "playstation_vr2_sense_right"});
+  struct Reset {
+    ~Reset() { venture::xr::override_sense_options(std::nullopt); }
+  } reset;
+  std::array<unsigned char, 78> report{0x31};
+  auto options = [&](bool down) {
+    report[10] = down ? 2 : 0;
+    venture::xr::override_sense_options(venture::xr::sense_options_button(report));
+    return game.pressed(menu, MockXrScript{});
+  };
+  CHECK_FALSE(options(false));
+  CHECK(options(true));
+  CHECK_FALSE(options(false));
+  CHECK(options(true));
+  CHECK_FALSE(options(false));
+  MockXrScript clicks{};
+  press(clicks.left, "/input/thumbstick/click");
+  press(clicks.right, "/input/thumbstick/click");
+  CHECK_FALSE(game.pressed(menu, clicks));
+  CHECK(game.pressed(stick, clicks));
+  venture::xr::override_sense_options(std::nullopt);
+  CHECK_FALSE(game.pressed(menu, MockXrScript{}));
+  CHECK(game.pressed(menu, clicks));
+}
+
+TEST_CASE("Right Sense Options reports distinguish release from missing or malformed input") {
+  using venture::xr::sense_options_button;
+  std::array<unsigned char, 78> bluetooth{0x31};
+  bluetooth[9] = 0xff;
+  bluetooth[10] = 0xfd;  // Other buttons, including the PS button.
+  CHECK(sense_options_button(bluetooth) == false);
+  bluetooth[10] |= 2;
+  CHECK(sense_options_button(bluetooth) == true);
+  CHECK_FALSE(sense_options_button(std::span(bluetooth).first(64)).has_value());
+  bluetooth[0] = 0x01;
+  CHECK_FALSE(sense_options_button(bluetooth).has_value());
+  std::array<unsigned char, 64> usb{0x01};
+  usb[9] = 2;
+  CHECK(sense_options_button(usb) == true);
+  usb[9] = 0;
+  CHECK(sense_options_button(usb) == false);
+  CHECK_FALSE(sense_options_button({}).has_value());
 }
 
 TEST_CASE("Only a Sense Options menu button behind Touch uses the OpenVR right menu") {

@@ -3,7 +3,6 @@ package com.venture.runtime;
 import android.app.Application;
 import android.content.pm.*;
 import android.content.res.*;
-import android.util.DisplayMetrics;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.Objects;
@@ -13,10 +12,17 @@ public final class RuntimeEnvironment {
   private static volatile RuntimeEnvironment current;
   public final PackageModel manifest;
   public final File apk, data, cache, obb, nativeLib, external;
+  public final File codeCache, externalCache, downloadCache, unityCache;
+  // Some Android paths are read-only aliases for JNI. Java must not turn
+  // arbitrary paths under /system, /data or the app's code into writable files.
+  private record Mount(File host, String guest, boolean fromGuest) {
+    Mount(File host, String guest) { this(host, guest, true); }
+  }
+  private final Mount[] mounts;
   private final String guestNativeLib;
   // The APK's classes converted for the host JVM; empty for a native-only APK.
   public final String classesJar;
-  public final AssetManager assets = new AssetManager();
+  public final AssetManager assets;
   public final Resources resources;
   public final PackageManager packageManager;
   public ClassLoader loader;
@@ -47,23 +53,49 @@ public final class RuntimeEnvironment {
     apk = new File(args[1]).getAbsoluteFile();
     data = new File(args[2]).getAbsoluteFile();
     cache = new File(args[3]).getAbsoluteFile();
+    File accountCache = cache.getParentFile();
+    codeCache = new File(accountCache, "code_cache");
+    externalCache = new File(accountCache, "external-data/cache");
+    downloadCache = new File(accountCache, "volumes/data/cache");
+    unityCache = new File(accountCache, "external-data/files/il2cpp");
     obb = new File(args[4]).getAbsoluteFile();
     nativeLib = new File(args[5]).getAbsoluteFile();
     external = new File(data, "external-data/files");
     android.os.Build.VERSION.SDK_INT = Integer.parseInt(args[6]);
     android.os.Build.VERSION.SDK = args[6];
-    manifest = new PackageModel(
-        Objects.requireNonNull(host.readAsset("AndroidManifest.xml"), "Missing manifest"), host.readAsset("resources.arsc"));
+    // The manifest and app contexts use the same parsed resource table.
+    byte[] binary = Objects.requireNonNull(host.readAsset("AndroidManifest.xml"), "Missing manifest");
+    var table = new ResourceTable(host.readAsset("resources.arsc"));
+    manifest = new PackageModel(BinaryResources.manifest(binary),
+        id -> ((id >>> 24) == 1 ? SystemAssets.table() : table).nonConfigurationValue(id));
     if (!manifest.info.packageName.equals(args[0]))
       throw new IllegalArgumentException("APK package differs from ProcessConfig");
     guestNativeLib = "/data/app/" + args[0] +
         (android.os.Build.CPU_ABI.equals("armeabi-v7a") ? "/lib/arm" : "/lib/arm64");
+    String app = "/data/user/0/" + args[0], storage = "/storage/emulated/0";
+    String shared = storage + "/Android/data/" + args[0];
+    // More specific mounts precede their parents in both directions.
+    mounts = new Mount[] {
+        new Mount(apk, "/data/app/" + args[0] + "/base.apk", false),
+        new Mount(nativeLib, guestNativeLib, false),
+        new Mount(obb, storage + "/Android/obb/" + args[0]),
+        new Mount(cache, app + "/cache"),
+        new Mount(codeCache, app + "/code_cache"),
+        new Mount(downloadCache, "/data/cache"),
+        new Mount(externalCache, shared + "/cache"),
+        new Mount(unityCache, shared + "/files/il2cpp"),
+        new Mount(external.getParentFile(), shared),
+        new Mount(new File(data, "external"), storage),
+        new Mount(new File(data, "volumes/data"), "/data", false),
+        new Mount(new File(data, "volumes/system"), "/system", false),
+        new Mount(data, app)};
     ApplicationInfo info = manifest.info.applicationInfo;
     info.sourceDir = apk.toString();
     info.publicSourceDir = info.sourceDir;
     info.dataDir = data.toString();
     info.nativeLibraryDir = nativeLib.toString();
-    resources = new Resources(assets, new DisplayMetrics(), new Configuration());
+    resources = Components.newResources(table);
+    assets = resources.getAssets();
     packageManager = new PackageManager(manifest);
     // A native-only APK (no classes.dex) passes the APK itself: it has no classes
     // to load, and its NativeActivity comes from the framework.
@@ -97,7 +129,7 @@ public final class RuntimeEnvironment {
       Files.createDirectories(env.cache.toPath());
       var cache = env.cache.toPath();
       if (!Files.isDirectory(cache, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-          || !cache.toRealPath().equals(env.data.toPath().toRealPath().resolve("cache")))
+          || !cache.toRealPath().equals(cache.getParent().toRealPath().resolve("cache")))
         throw new java.io.IOException("Refusing redirected certificate cache");
       var temporary = Files.createTempFile(cache, "venture-ca-", ".tmp");
       int count;
@@ -139,12 +171,7 @@ public final class RuntimeEnvironment {
       m.xdpi = m.ydpi = density;
       e.refreshRate = refresh;
       e.hostVsync = vsync;
-      var c = e.resources.getConfiguration();
-      c.densityDpi = density;
-      c.screenWidthDp = Math.round(width / m.density);
-      c.screenHeightDp = Math.round(height / m.density);
-      c.smallestScreenWidthDp = Math.min(c.screenWidthDp, c.screenHeightDp);
-      c.orientation = width >= height ? 2 : 1;
+      DeviceConfiguration.updateDisplay(e.resources.getConfiguration(), m);
       android.hardware.display.DisplayManager.ventureDisplayChanged();
     };
     var main = android.os.Looper.getMainLooper();
@@ -176,16 +203,48 @@ public final class RuntimeEnvironment {
   }
   public static String toGuestPath(String path) {
     RuntimeEnvironment e = get();
-    return map(path, new File[] {e.apk, e.nativeLib, e.obb, new File(e.data, "external-data"), e.cache, new File(e.data, "external"), new File(e.data, "volumes/data"), new File(e.data, "volumes/system"), e.data},
-        new String[] {"/data/app/" + e.manifest.info.packageName + "/base.apk",
-            e.guestNativeLibDir(),
-            "/storage/emulated/0/Android/obb/" + e.manifest.info.packageName,
-            "/storage/emulated/0/Android/data/" + e.manifest.info.packageName,
-            "/data/user/0/" + e.manifest.info.packageName + "/cache",
-            "/storage/emulated/0",
-            "/data",
-            "/system",
-            "/data/user/0/" + e.manifest.info.packageName});
+    var p = new File(path).toPath().toAbsolutePath().normalize();
+    for (Mount mount : e.mounts) {
+      var root = mount.host.toPath().normalize();
+      if (!p.startsWith(root) || (mount.host == e.apk && !p.equals(root))) continue;
+      String tail = root.relativize(p).toString().replace('\\', '/');
+      return mount.guest + (tail.isEmpty() ? "" : "/" + tail);
+    }
+    throw new IllegalArgumentException("Path is outside this application");
+  }
+  private static boolean under(String path, String root) {
+    return path.startsWith(root) && (path.length() == root.length() || path.charAt(root.length()) == '/');
+  }
+  private static String guestPath(String path) {
+    // Resolve ".." in the Android namespace before choosing the backing drive.
+    if (File.separatorChar == '\\') path = path.replace('\\', '/');
+    if (path.contains("/.") || path.contains("//")) {
+      var parts = new java.util.ArrayDeque<String>();
+      for (String part : path.split("/")) {
+        if (part.isEmpty() || part.equals(".")) continue;
+        if (part.equals("..")) parts.pollLast();
+        else parts.addLast(part);
+      }
+      path = "/" + String.join("/", parts);
+    }
+    if (under(path, "/data/data")) return "/data/user/0" + path.substring("/data/data".length());
+    for (String alias : new String[] {"/sdcard", "/storage/self/primary", "/mnt/sdcard"})
+      if (under(path, alias)) return "/storage/emulated/0" + path.substring(alias.length());
+    return path;
+  }
+  // File(Context.getDataDir(), "cache") and paths built from a host-backed
+  // storage directory must cross the same mount boundaries as Android paths.
+  // Project the parent first so ".." can also leave a detached cache.
+  private String androidPath(String path) {
+    if (!path.startsWith(data.getPath()) && !path.startsWith(cache.getParent())) return path;
+    String local = new File(path).getPath();
+    for (Mount mount : mounts) {
+      if (!mount.fromGuest) continue;
+      String root = mount.host.getPath();
+      if (local.equals(root) || local.startsWith(root + File.separator))
+        return mount.guest + local.substring(root.length()).replace(File.separatorChar, '/');
+    }
+    return path;
   }
   /**
    * The host path of an Android absolute path under one of this application's mounts
@@ -193,25 +252,20 @@ public final class RuntimeEnvironment {
    * these or receive them from native code, while java.io here opens host paths.
    */
   public static String toHostPath(String path) {
-    if (path == null || !path.startsWith("/") || path.startsWith("//")) return path;
+    if (path == null) return null;
+    RuntimeEnvironment e = current;
+    if (e != null) path = e.androidPath(path);
+    if (!path.startsWith("/") || path.startsWith("//")) return path;
     // /system/fonts files are installed host fonts (hle/libc/system_fonts.h).
     if (path.startsWith("/system/fonts/")) {
       String font = GuestFiles.systemFont(path);
       if (font != null) return font;
     }
-    RuntimeEnvironment e = current;
     if (e == null) return path;
-    String pkg = e.manifest.info.packageName;
-    String[] guests = {"/storage/emulated/0/Android/obb/" + pkg, "/storage/emulated/0/Android/data/" + pkg,
-        "/data/user/0/" + pkg + "/cache", "/data/data/" + pkg + "/cache", "/data/user/0/" + pkg, "/data/data/" + pkg,
-        "/sdcard/Android/obb/" + pkg, "/sdcard/Android/data/" + pkg, "/storage/emulated/0", "/sdcard"};
-    File[] hosts = {e.obb, new File(e.data, "external-data"), e.cache, e.cache, e.data, e.data,
-        e.obb, new File(e.data, "external-data"), new File(e.data, "external"), new File(e.data, "external")};
-    for (int i = 0; i < guests.length; i++) {
-      String root = guests[i];
-      if (path.startsWith(root) && (path.length() == root.length() || path.charAt(root.length()) == '/'))
-        return hosts[i].getPath() + hostName(path.substring(root.length())).replace('/', File.separatorChar);
-    }
+    String guest = guestPath(path);
+    for (Mount mount : e.mounts)
+      if (mount.fromGuest && under(guest, mount.guest))
+        return mount.host.getPath() + hostName(guest.substring(mount.guest.length())).replace('/', File.separatorChar);
     return path;
   }
   /**
@@ -233,19 +287,6 @@ public final class RuntimeEnvironment {
   }
   public String guestNativeLibDir() {
     return guestNativeLib;
-  }
-  private static String map(String path, File[] roots, String[] targets) {
-    java.nio.file.Path p = new File(path).toPath().toAbsolutePath().normalize();
-    for (int i = 0; i < roots.length; i++) {
-      var root = roots[i].toPath().toAbsolutePath().normalize();
-      if (p.startsWith(root)) {
-        if (i == 0 && !p.equals(root))
-          continue; // APK is a file, not a mount directory.
-        String tail = root.relativize(p).toString().replace('\\', '/');
-        return targets[i] + (tail.isEmpty() ? "" : "/" + tail);
-      }
-    }
-    throw new IllegalArgumentException("Path is outside this application");
   }
   public static void trace(String operation) {
     if (Boolean.getBoolean("venture.trace.framework"))

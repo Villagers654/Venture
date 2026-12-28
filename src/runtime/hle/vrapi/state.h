@@ -1,6 +1,7 @@
 #pragma once
 #include "hle/vrapi/vrapi.h"
 #include "xr/math.h"
+#include "xr/bindings.h"
 #include "xr/session.h"
 #include "xr/xr_images.h"
 #include <deque>
@@ -48,17 +49,29 @@ struct Ring {
       TextureWrap::clamp_edge, TextureWrap::clamp_edge, {0, 0, 0, 0}, 1};
 };
 struct Input {
+  LateBindings late;
   XrActionSet set{};
   XrPath hands[2]{};
   XrSpace grip[2]{}, aim[2]{};
-  XrAction grip_action{}, aim_action{}, trigger{}, squeeze{}, stick{}, a{}, b{}, click{}, menu{},
-      haptic{};
-  XrAction touch_trigger{}, touch_stick{}, touch_a{}, touch_b{}, touch_rest{};
+  // VrApi owns the handles and reads them only with the two hand paths.
+  // The VrApi state mutex protects each raw host state through its input sync.
+  template<class T> struct Action {
+    XrAction handle{};
+    std::uint64_t sampled[2]{};
+    T value[2]{};
+    operator XrAction() const { return handle; }
+  };
+  std::uint64_t snapshot = 0;
+  Action<XrActionStatePose> grip_action;
+  XrAction aim_action{}, haptic{};
+  Action<XrActionStateFloat> trigger, squeeze;
+  Action<XrActionStateVector2f> stick, pad;
+  Action<XrActionStateBoolean> a, b, click, menu, touch_trigger, touch_stick, touch_a, touch_b, touch_rest;
   // The player's buttons for the stick's directions (controls::push_stick).
-  XrAction stick_up{}, stick_down{}, stick_left{}, stick_right{};
-  XrAction other_stick_up{}, other_stick_down{}, other_stick_left{}, other_stick_right{};
+  Action<XrActionStateBoolean> stick_up, stick_down, stick_left, stick_right;
+  Action<XrActionStateBoolean> other_stick_up, other_stick_down, other_stick_left, other_stick_right;
   // Without XR_EXT_dpad_binding: the pad and its press, split into halves here.
-  XrAction pad{}, pad_press{};
+  Action<XrActionStateBoolean> pad_press;
   // Each hand's host profile (its offset and halves), refreshed when the host
   // reports a change; the grip and aim spaces carry that controller's offset.
   XrPath profiles[2]{};
@@ -72,6 +85,7 @@ struct State {
   std::recursive_mutex mutex;
   bool initialized = false;
   Init init{};
+  bool srgb_front_buffer = false;
   Mobile *mobile{};
   std::uintptr_t generation = 0x51500000;
   XrSpace local{}, stage{}, view{}, app{};

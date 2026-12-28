@@ -7,8 +7,8 @@ import android.graphics.ColorFilter;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
-import android.graphics.PorterDuff;
-import android.graphics.PorterDuffColorFilter;
+import android.graphics.BlendMode;
+import android.graphics.BlendModeColorFilter;
 import android.graphics.Rect;
 import android.graphics.Shader;
 import android.graphics.drawable.shapes.Shape;
@@ -17,7 +17,7 @@ import android.graphics.drawable.shapes.Shape;
 // resized to the bounds, with its Paint; without a shape it fills the bounds.
 public class ShapeDrawable extends Drawable {
   private ShapeState mShapeState;
-  private PorterDuffColorFilter mTintFilter;
+  private BlendModeColorFilter mTintFilter;
   private boolean mMutated;
   public ShapeDrawable() {
     this(new ShapeState(), null);
@@ -102,25 +102,23 @@ public class ShapeDrawable extends Drawable {
     final Paint paint = state.mPaint;
     final int prevAlpha = paint.getAlpha();
     paint.setAlpha(modulateAlpha(prevAlpha, state.mAlpha));
-    if (paint.getAlpha() != 0) {
-      final boolean clearColorFilter;
-      if (mTintFilter != null && paint.getColorFilter() == null) {
-        paint.setColorFilter(mTintFilter);
-        clearColorFilter = true;
+    boolean tinted = mTintFilter != null && paint.getColorFilter() == null;
+    if (tinted) paint.setColorFilter(mTintFilter);
+    int save = 0;
+    try {
+      if (paint.getAlpha() == 0 && paint.getColorFilter() == null) return;
+      if (state.mShape == null) {
+        canvas.drawRect(r, paint);
       } else {
-        clearColorFilter = false;
-      }
-      if (state.mShape != null) {
-        final int count = canvas.save();
+        save = canvas.save();
         canvas.translate(r.left, r.top);
         onDraw(state.mShape, canvas, paint);
-        canvas.restoreToCount(count);
-      } else {
-        canvas.drawRect(r, paint);
       }
-      if (clearColorFilter) paint.setColorFilter(null);
+    } finally {
+      if (save != 0) canvas.restoreToCount(save);
+      if (tinted) paint.setColorFilter(null);
+      paint.setAlpha(prevAlpha);
     }
-    paint.setAlpha(prevAlpha);
   }
   @Override
   public int getChangingConfigurations() {
@@ -142,7 +140,7 @@ public class ShapeDrawable extends Drawable {
     invalidateSelf();
   }
   @Override
-  public void setTintMode(PorterDuff.Mode tintMode) {
+  public void setTintBlendMode(BlendMode tintMode) {
     mShapeState.mTintMode = tintMode;
     mTintFilter = updateTintFilter(mTintFilter, mShapeState.mTint, tintMode);
     invalidateSelf();
@@ -234,7 +232,7 @@ public class ShapeDrawable extends Drawable {
     int mChangingConfigurations;
     Shape mShape;
     ColorStateList mTint;
-    PorterDuff.Mode mTintMode = DEFAULT_TINT_MODE;
+    BlendMode mTintMode = DEFAULT_TINT_MODE;
     Rect mPadding;
     int mIntrinsicWidth;
     int mIntrinsicHeight;

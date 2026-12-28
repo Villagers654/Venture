@@ -93,8 +93,8 @@ class AngleImages final : public XrImages {
     return first;
   }
   static PFNGLCOPYIMAGESUBDATAPROC copy_image() {
-    auto copy = reinterpret_cast<PFNGLCOPYIMAGESUBDATAPROC>(gfx::angle_proc("glCopyImageSubDataEXT"));
-    return copy ? copy : reinterpret_cast<PFNGLCOPYIMAGESUBDATAPROC>(gfx::angle_proc("glCopyImageSubData"));
+    auto copy = gfx::angle_function<PFNGLCOPYIMAGESUBDATAPROC, "glCopyImageSubDataEXT">();
+    return copy ? copy : gfx::angle_function<PFNGLCOPYIMAGESUBDATAPROC, "glCopyImageSubData">();
   }
   // EXT_external_objects layout of a Vulkan layout, for glAcquireTexturesANGLE.
   static GLenum gl_layout(VkImageLayout layout) {
@@ -597,10 +597,7 @@ public:
     // producer's sync in the current context before the GPU-side image copy.
     auto sync_result = wait_producer_sync(fence);
     if (XR_FAILED(sync_result)) return sync_result;
-    auto copy =
-        reinterpret_cast<PFNGLCOPYIMAGESUBDATAPROC>(gfx::angle_proc("glCopyImageSubDataEXT"));
-    if (!copy)
-      copy = gfx::angle_function<PFNGLCOPYIMAGESUBDATAPROC>("glCopyImageSubData");
+    auto copy = copy_image();
     if (!copy)
       return XR_ERROR_FEATURE_UNSUPPORTED;
     std::string diagnostic;

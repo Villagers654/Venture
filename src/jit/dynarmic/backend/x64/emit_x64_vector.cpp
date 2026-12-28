@@ -84,8 +84,6 @@ static Xbyak::Xmm BroadcastConstant(BlockOfCode& code, EmitContext& ctx, u64 rep
     return result;
 }
 
-#define ICODE(NAME) [&](auto... args) { if (esize == 32) code.NAME##d(args...); else code.NAME##q(args...); }
-
 template<typename Function>
 static void EmitVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -3945,58 +3943,33 @@ void EmitX64::EmitVectorReduceAdd8(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(code, inst, data);
 }
 
+// Replicate the sum in every dword. Two ordinary shuffles and adds avoid
+// multi-uop horizontal adds on common x86 CPUs and work on SSE2 as well.
+static void SumDwords(BlockOfCode& code, Xbyak::Xmm data) {
+    code.pshufd(xmm0, data, 0b01'00'11'10);
+    code.paddd(data, xmm0);
+    code.pshufd(xmm0, data, 0b10'11'00'01);
+    code.paddd(data, xmm0);
+}
+
 void EmitX64::EmitVectorReduceAdd16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
     auto const data = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-    auto const temp = xmm0;
 
-    if (code.HasHostFeature(HostFeature::SSSE3)) {
-        code.pxor(temp, temp);
-        code.phaddw(data, xmm0);
-        code.phaddw(data, xmm0);
-        code.phaddw(data, xmm0);
-    } else {
-        // Add upper elements to lower elements
-        code.pshufd(temp, data, 0b00'01'10'11);
-        code.paddw(data, temp);
-
-        // Add pairs of 16-bit values into 32-bit lanes
-        code.movdqa(temp, code.Const(xword, 0x0001000100010001, 0x0001000100010001));
-        code.pmaddwd(data, temp);
-
-        // Sum adjacent 32-bit lanes
-        code.pshufd(temp, data, 0b10'11'00'01);
-        code.paddd(data, temp);
-        // Zero-extend lower 16-bits
-        code.pslldq(data, 14);
-        code.psrldq(data, 14);
-    }
-
+    // Fold adjacent pairs into signed dwords. Their low 16 sum bits
+    // are independent of the sign extension, including modular overflow.
+    code.pmaddwd(data, code.BConst<16>(xword, 1));
+    SumDwords(code, data);
+    code.pand(data, code.Const(xword, 0xffff, 0));
     ctx.reg_alloc.DefineValue(code, inst, data);
 }
 
 void EmitX64::EmitVectorReduceAdd32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
     auto const data = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-    auto const temp = xmm0;
 
-    // Add upper elements to lower elements(reversed)
-    code.pshufd(temp, data, 0b00'01'10'11);
-    code.paddd(data, temp);
-
-    // Sum adjacent 32-bit lanes
-    if (code.HasHostFeature(HostFeature::SSSE3)) {
-        code.phaddd(data, data);
-    } else {
-        code.pshufd(temp, data, 0b10'11'00'01);
-        code.paddd(data, temp);
-    }
-
-    // shift upper-most result into lower-most lane
+    SumDwords(code, data);
     code.psrldq(data, 12);
-
     ctx.reg_alloc.DefineValue(code, inst, data);
 }
 
@@ -4159,112 +4132,184 @@ static void RoundingShiftLeft(VectorArray<T>& out, const VectorArray<T>& lhs, co
     }
 }
 
-template<size_t esize>
-static void EmitUnsignedRoundingShiftLeft(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
-    static_assert(esize == 32 || esize == 64);
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
-    auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
-
-    // positive values of b are left shifts, while negative values are (positive) rounding right shifts
-    // only the lowest byte of each element is read as the shift amount
-    // conveniently, the behavior of bit shifts greater than element width is the same in NEON and SSE/AVX - filled with zeros
-    auto const shift_amount = ctx.reg_alloc.ScratchXmm(code);
-    code.vpabsb(shift_amount, b);
-    code.vpand(shift_amount, shift_amount, code.BConst<esize>(xword, 0xFF));
-
-    // if b is positive, do a normal left shift
-    auto const left_shift = ctx.reg_alloc.ScratchXmm(code);
-    ICODE(vpsllv)(left_shift, a, shift_amount);
-
-    // if b is negative, compute the rounding right shift
-    // ARM documentation describes it as:
-    // res = (a + (1 << (b - 1))) >> b
-    // however, this may result in overflow if implemented directly as described
-    // as such, it is more convenient and correct to implement the operation as:
-    // tmp = (a >> (b - 1)) & 1
-    // res = (a >> b) + tmp
-    // to add the value of the last bit to be shifted off to the result of the right shift
-    auto const right_shift = ctx.reg_alloc.ScratchXmm(code);
-    code.vmovdqa(xmm0, code.BConst<esize>(xword, 1));
-
-    // find value of last bit to be shifted off
-    ICODE(vpsub)(right_shift, shift_amount, xmm0);
-    ICODE(vpsrlv)(right_shift, a, right_shift);
-    code.vpand(right_shift, right_shift, xmm0);
-    // compute standard right shift
-    ICODE(vpsrlv)(xmm0, a, shift_amount);
-    // combine results
-    ICODE(vpadd)(right_shift, xmm0, right_shift);
-
-    // blend based on the sign bit of the lowest byte of each element of b
-    // using the sse forms of pblendv over avx because they have considerably better latency & throughput on intel processors
-    // note that this uses xmm0 as an implicit argument
-    ICODE(vpsll)(xmm0, b, u8(esize - 8));
-    if constexpr (esize == 32) {
-        code.blendvps(left_shift, right_shift);
+// The low count byte c is the left shift distance, or 256-n for a right
+// shift by n. Its complement in that byte is then n-1. Only one direction
+// can contribute because the other distance is at least 128.
+// For right shifts keep the last discarded bit in y = data >> (n-1),
+// then round using ceil(y/2) = y - floor(y/2). Even a sign-filled -1
+// rounds to zero. Both count and mask are scratch registers.
+template<size_t esize, bool is_signed>
+static void EmitRoundingShiftLanes(BlockOfCode& code, const Xbyak::Xmm& data, const Xbyak::Xmm& count,
+                                   const Xbyak::Xmm& mask, const Xbyak::Xmm& result, const Xbyak::Xmm& right) {
+    code.vpxor(right, count, mask);
+    if constexpr (esize == 16) {
+        code.vpsllvw(result, data, count);
+        if constexpr (is_signed) {
+            code.vpsravw(right, data, right);
+            code.vpsraw(count, right, 1);
+        } else {
+            code.vpsrlvw(right, data, right);
+            code.vpsrlw(count, right, 1);
+        }
+        code.vpsubw(right, right, count);
+    } else if constexpr (esize == 32) {
+        code.vpsllvd(result, data, count);
+        if constexpr (is_signed) {
+            code.vpsravd(right, data, right);
+            code.vpsrad(count, right, 1);
+        } else {
+            code.vpsrlvd(right, data, right);
+            code.vpsrld(count, right, 1);
+        }
+        code.vpsubd(right, right, count);
     } else {
-        code.blendvpd(left_shift, right_shift);
+        static_assert(esize == 64);
+        code.vpsllvq(result, data, count);
+        if constexpr (!is_signed) {
+            code.vpsrlvq(right, data, right);
+            code.vpsrlq(count, right, 1);
+            code.vpsubq(right, right, count);
+        } else if (code.HasHostFeature(HostFeature::AVX512_Ortho)) {
+            code.vpsravq(right, data, right);
+            code.vpsraq(count, right, 1);
+            code.vpsubq(right, right, count);
+        } else {
+            // AVX2 has no arithmetic qword shift. For negative data,
+            // ~y = (~data) >> (n-1) and ceil(y/2) = -ceil((~y)/2).
+            code.vpxor(count, count, count);
+            code.vpcmpgtq(count, count, data);
+            code.vpxor(mask, data, count);
+            code.vpsrlvq(right, mask, right);
+            code.vpsrlq(mask, right, 1);
+            code.vpsubq(right, right, mask);
+            code.vpxor(right, right, count);
+            code.vpsubq(right, right, count);
+        }
+    }
+    code.vpor(result, result, right);
+}
+
+template<typename T>
+static void EmitRoundingShiftLeft(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    constexpr size_t esize = mcl::bitsizeof<T>;
+    constexpr bool is_signed = std::is_signed_v<T>;
+    if (!code.HasHostFeature(HostFeature::AVX2)) {
+        EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<T>& result, const VectorArray<T>& lhs,
+                                                   const VectorArray<std::make_signed_t<T>>& rhs) {
+            RoundingShiftLeft(result, lhs, rhs);
+        });
+        return;
     }
 
-    ctx.reg_alloc.DefineValue(code, inst, left_shift);
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto data = ctx.reg_alloc.UseXmm(code, args[0]);
+    const auto shifts = ctx.reg_alloc.UseXmm(code, args[1]);
+    const auto count = ctx.reg_alloc.ScratchXmm(code);
+    const auto mask = ctx.reg_alloc.ScratchXmm(code);
+    const auto result = ctx.reg_alloc.ScratchXmm(code);
+    const auto right = ctx.reg_alloc.ScratchXmm(code);
+
+    if constexpr (esize >= 32) {
+        code.vmovdqa(mask, code.BConst<esize>(xword, 0xff));
+        code.vpand(count, shifts, mask);
+        EmitRoundingShiftLanes<esize, is_signed>(code, data, count, mask, result, right);
+    } else if (code.HasHostFeature(HostFeature::AVX512_Ortho | HostFeature::AVX512BW)) {
+        if constexpr (esize == 16) {
+            code.vmovdqa(mask, code.BConst<16>(xword, 0xff));
+            code.vpand(count, shifts, mask);
+            EmitRoundingShiftLanes<16, is_signed>(code, data, count, mask, result, right);
+        } else {
+            const auto wide = ctx.reg_alloc.ScratchXmm(code).cvt256();
+            if constexpr (is_signed)
+                code.vpmovsxbw(wide, data);
+            else
+                code.vpmovzxbw(wide, data);
+            code.vpmovzxbw(count.cvt256(), shifts);
+            code.vpcmpeqw(mask.cvt256(), mask.cvt256(), mask.cvt256());
+            code.vpsrlw(mask.cvt256(), mask.cvt256(), 8);
+            EmitRoundingShiftLanes<16, is_signed>(code, wide, count.cvt256(), mask.cvt256(), result.cvt256(), right.cvt256());
+            code.vpmovwb(result, result.cvt256());
+            code.vzeroupper();
+        }
+    } else {
+        // AVX2 shifts dwords. Widen eight lanes at a time, then truncate
+        // the wrapping left shifts before packing the results back together.
+        const auto wide = ctx.reg_alloc.ScratchXmm(code).cvt256();
+        const auto amounts = count.cvt256();
+        const auto low_byte = mask.cvt256();
+        const auto low = result.cvt256();
+        const auto tmp = right.cvt256();
+        code.vpcmpeqd(low_byte, low_byte, low_byte);
+        code.vpsrld(low_byte, low_byte, 24);
+        if constexpr (esize == 16) {
+            if constexpr (is_signed)
+                code.vpmovsxwd(wide, data);
+            else
+                code.vpmovzxwd(wide, data);
+            code.vpmovzxwd(amounts, shifts);
+            code.vpand(amounts, amounts, low_byte);
+            EmitRoundingShiftLanes<32, is_signed>(code, wide, amounts, low_byte, low, tmp);
+            code.vpslld(low, low, 16);
+            code.vpsrad(low, low, 16);
+            code.vextracti128(right, low, 1);
+            code.vpackssdw(result, result, right);
+        } else {
+            const auto high = ctx.reg_alloc.ScratchXmm(code).cvt256();
+            const auto shift_bytes = [&](const Xbyak::Xmm& values, const Xbyak::Xmm& counts, const Xbyak::Ymm& out) {
+                if constexpr (is_signed)
+                    code.vpmovsxbd(wide, values);
+                else
+                    code.vpmovzxbd(wide, values);
+                code.vpmovzxbd(amounts, counts);
+                EmitRoundingShiftLanes<32, is_signed>(code, wide, amounts, low_byte, out, tmp);
+                code.vpand(out, out, low_byte);
+            };
+            shift_bytes(data, shifts, low);
+            code.vpsrldq(wide.cvt128(), data, 8);
+            code.vpsrldq(count, shifts, 8);
+            shift_bytes(wide.cvt128(), count, high);
+            // PACKUSDW works within 128-bit halves. Swap the middle
+            // qwords to put the lanes back in guest order.
+            code.vpackusdw(low, low, high);
+            code.vpermq(low, low, 0xd8);
+            code.vextracti128(right, low, 1);
+            code.vpackuswb(result, result, right);
+        }
+        code.vzeroupper();
+    }
+    ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftS8(EmitContext& ctx, IR::Inst* inst) {
-    EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<s8>& result, const VectorArray<s8>& lhs, const VectorArray<s8>& rhs) {
-        RoundingShiftLeft(result, lhs, rhs);
-    });
+    EmitRoundingShiftLeft<s8>(code, ctx, inst);
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftS16(EmitContext& ctx, IR::Inst* inst) {
-    EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<s16>& result, const VectorArray<s16>& lhs, const VectorArray<s16>& rhs) {
-        RoundingShiftLeft(result, lhs, rhs);
-    });
+    EmitRoundingShiftLeft<s16>(code, ctx, inst);
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftS32(EmitContext& ctx, IR::Inst* inst) {
-    EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<s32>& result, const VectorArray<s32>& lhs, const VectorArray<s32>& rhs) {
-        RoundingShiftLeft(result, lhs, rhs);
-    });
+    EmitRoundingShiftLeft<s32>(code, ctx, inst);
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftS64(EmitContext& ctx, IR::Inst* inst) {
-    EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<s64>& result, const VectorArray<s64>& lhs, const VectorArray<s64>& rhs) {
-        RoundingShiftLeft(result, lhs, rhs);
-    });
+    EmitRoundingShiftLeft<s64>(code, ctx, inst);
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftU8(EmitContext& ctx, IR::Inst* inst) {
-    EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<u8>& result, const VectorArray<u8>& lhs, const VectorArray<s8>& rhs) {
-        RoundingShiftLeft(result, lhs, rhs);
-    });
+    EmitRoundingShiftLeft<u8>(code, ctx, inst);
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftU16(EmitContext& ctx, IR::Inst* inst) {
-    EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<u16>& result, const VectorArray<u16>& lhs, const VectorArray<s16>& rhs) {
-        RoundingShiftLeft(result, lhs, rhs);
-    });
+    EmitRoundingShiftLeft<u16>(code, ctx, inst);
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftU32(EmitContext& ctx, IR::Inst* inst) {
-    if (code.HasHostFeature(HostFeature::AVX2)) {
-        EmitUnsignedRoundingShiftLeft<32>(code, ctx, inst);
-    } else {
-        EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<u32>& result, const VectorArray<u32>& lhs, const VectorArray<s32>& rhs) {
-            RoundingShiftLeft(result, lhs, rhs);
-        });
-    }
+    EmitRoundingShiftLeft<u32>(code, ctx, inst);
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftU64(EmitContext& ctx, IR::Inst* inst) {
-    if (code.HasHostFeature(HostFeature::AVX2)) {
-        EmitUnsignedRoundingShiftLeft<64>(code, ctx, inst);
-    } else {
-        EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<u64>& result, const VectorArray<u64>& lhs, const VectorArray<s64>& rhs) {
-            RoundingShiftLeft(result, lhs, rhs);
-        });
-    }
+    EmitRoundingShiftLeft<u64>(code, ctx, inst);
 }
 
 void EmitX64::EmitVectorSignExtend8(EmitContext& ctx, IR::Inst* inst) {
@@ -5039,133 +5084,162 @@ void EmitX64::EmitVectorSignedSaturatedDoublingMultiplyLong32(EmitContext& ctx, 
     ctx.reg_alloc.DefineValue(code, inst, x);
 }
 
-static void EmitVectorSignedSaturatedNarrowToSigned(size_t original_esize, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+static void EmitNarrowSigned(size_t width, bool signed_result, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
-    auto const dest = ctx.reg_alloc.ScratchXmm(code);
-    auto const reconstructed = ctx.reg_alloc.ScratchXmm(code);
-    auto const sign = ctx.reg_alloc.ScratchXmm(code);
+    const auto src = ctx.reg_alloc.UseXmm(code, args[0]);
+    const auto dest = ctx.reg_alloc.ScratchXmm(code);
+    const auto restored = ctx.reg_alloc.ScratchXmm(code);
+    const auto bit = ctx.reg_alloc.ScratchGpr(code).cvt32();
 
+    // Pack against zero, then widen the result for a single saturation
+    // check. SSE2 can sign-extend by duplicating the lane and shifting.
     code.movdqa(dest, src);
     code.pxor(xmm0, xmm0);
-
-    switch (original_esize) {
-    case 16:
-        code.packsswb(dest, xmm0);
-        code.movdqa(sign, src);
-        code.psraw(sign, 15);
-        code.packsswb(sign, sign);
-        code.movdqa(reconstructed, dest);
-        code.punpcklbw(reconstructed, sign);
-        break;
-    case 32:
+    if (width == 16) {
+        if (signed_result) {
+            code.packsswb(dest, xmm0);
+        } else {
+            code.packuswb(dest, xmm0);
+        }
+        if (!signed_result) {
+            code.movdqa(restored, dest);
+            code.punpcklbw(restored, xmm0);
+        } else if (code.HasHostFeature(HostFeature::SSE41)) {
+            code.pmovsxbw(restored, dest);
+        } else {
+            code.movdqa(restored, dest);
+            code.punpcklbw(restored, dest);
+            code.psraw(restored, 8);
+        }
+    } else if (!signed_result) {
+        ASSERT(code.HasHostFeature(HostFeature::SSE41));
+        code.packusdw(dest, xmm0);
+        code.pmovzxwd(restored, dest);
+    } else {
         code.packssdw(dest, xmm0);
-        code.movdqa(reconstructed, dest);
-        code.movdqa(sign, dest);
-        code.psraw(sign, 15);
-        code.punpcklwd(reconstructed, sign);
-        break;
-    default:
-        UNREACHABLE();
+        if (code.HasHostFeature(HostFeature::SSE41)) {
+            code.pmovsxwd(restored, dest);
+        } else {
+            code.movdqa(restored, dest);
+            code.punpcklwd(restored, dest);
+            code.psrad(restored, 16);
+        }
     }
-
-    const Xbyak::Reg32 bit = ctx.reg_alloc.ScratchGpr(code).cvt32();
-    code.pcmpeqd(reconstructed, src);
-    code.movmskps(bit, reconstructed);
+    code.pcmpeqd(restored, src);
+    code.movmskps(bit, restored);
     code.xor_(bit, 0b1111);
     code.or_(code.dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
-
     ctx.reg_alloc.DefineValue(code, inst, dest);
 }
 
 void EmitX64::EmitVectorSignedSaturatedNarrowToSigned16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorSignedSaturatedNarrowToSigned(16, code, ctx, inst);
+    EmitNarrowSigned(16, true, code, ctx, inst);
 }
 
 void EmitX64::EmitVectorSignedSaturatedNarrowToSigned32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorSignedSaturatedNarrowToSigned(32, code, ctx, inst);
+    EmitNarrowSigned(32, true, code, ctx, inst);
 }
 
-void EmitX64::EmitVectorSignedSaturatedNarrowToSigned64(EmitContext& ctx, IR::Inst* inst) {
-    EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<s32>& result, const VectorArray<s64>& a) {
-        result = {};
-        bool qc_flag = false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            const s64 saturated = std::clamp<s64>(a[i], -s64(0x80000000), s64(0x7FFFFFFF));
-            result[i] = static_cast<s32>(saturated);
-            qc_flag |= saturated != a[i];
-        }
-        return qc_flag;
-    });
-}
+enum class NarrowMode { Unsigned, Signed, SignedToUnsigned };
 
-static void EmitVectorSignedSaturatedNarrowToUnsigned(size_t original_esize, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+static void EmitSaturatedNarrow64(NarrowMode mode, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
-    auto const dest = ctx.reg_alloc.ScratchXmm(code);
-    auto const reconstructed = ctx.reg_alloc.ScratchXmm(code);
+    const auto src = ctx.reg_alloc.UseXmm(code, args[0]);
+    const auto lo = ctx.reg_alloc.ScratchXmm(code);
+    const auto hi = ctx.reg_alloc.ScratchXmm(code);
+    const auto fits = ctx.reg_alloc.ScratchXmm(code);
+    const auto bit = ctx.reg_alloc.ScratchGpr(code).cvt32();
 
-    code.movdqa(dest, src);
-    code.pxor(xmm0, xmm0);
-
-    switch (original_esize) {
-    case 16:
-        code.packuswb(dest, xmm0);
-        code.movdqa(reconstructed, dest);
-        code.punpcklbw(reconstructed, xmm0);
-        break;
-    case 32:
-        ASSERT(code.HasHostFeature(HostFeature::SSE41));
-        code.packusdw(dest, xmm0);  // SSE4.1
-        code.movdqa(reconstructed, dest);
-        code.punpcklwd(reconstructed, xmm0);
-        break;
-    default:
-        UNREACHABLE();
+    // Group low and high dwords. A signed result fits if the high
+    // dword is the low dword's sign extension. An unsigned one needs zero.
+    code.pshufd(lo, src, 0b10001000);
+    code.pshufd(hi, src, 0b11011101);
+    if (mode == NarrowMode::Signed) {
+        code.movdqa(fits, lo);
+        code.psrad(fits, 31);
+    } else {
+        code.pxor(fits, fits);
     }
-
-    const Xbyak::Reg32 bit = ctx.reg_alloc.ScratchGpr(code).cvt32();
-    code.pcmpeqd(reconstructed, src);
-    code.movmskps(bit, reconstructed);
+    code.pcmpeqd(fits, hi);
+    code.movmskps(bit, fits);
     code.xor_(bit, 0b1111);
     code.or_(code.dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
 
-    ctx.reg_alloc.DefineValue(code, inst, dest);
+    if (mode == NarrowMode::Unsigned) {
+        code.pcmpeqd(hi, hi);
+    } else if (mode == NarrowMode::SignedToUnsigned) {
+        // A negative input clamps to zero, a positive overflow to UINT32_MAX.
+        code.pxor(xmm0, xmm0);
+        code.pcmpgtd(hi, xmm0);
+    } else {
+        code.psrad(hi, 31);
+        code.pxor(hi, code.Const(xword, 0x7fffffff7fffffff, 0x7fffffff7fffffff));
+    }
+    code.pand(lo, fits);
+    code.pandn(fits, hi);
+    code.por(lo, fits);
+    code.movq(lo, lo);
+    ctx.reg_alloc.DefineValue(code, inst, lo);
+}
+
+// PACKUS treats the input as signed. Set all bits in overflowing lanes
+// before truncating, including values with the source sign bit set.
+static void EmitNarrowUnsigned(size_t width, bool signed_input, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    auto x = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    const auto overflow = ctx.reg_alloc.ScratchXmm(code);
+    const auto bit = ctx.reg_alloc.ScratchGpr(code).cvt32();
+    code.pxor(xmm0, xmm0);
+    code.movdqa(overflow, x);
+    if (width == 16) {
+        code.psrlw(overflow, 8);
+        code.pcmpgtw(overflow, xmm0);
+        code.por(x, overflow);
+        code.pand(x, code.Const(xword, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff));
+        code.packuswb(x, xmm0);
+    } else {
+        if (signed_input) {
+            const auto negative = ctx.reg_alloc.ScratchXmm(code);
+            code.movdqa(negative, x);
+            code.psrad(negative, 31);
+            code.psrad(overflow, 16);
+            code.pcmpgtd(overflow, xmm0);
+            code.por(x, overflow);
+            code.por(overflow, negative);
+            code.pandn(negative, x);
+            x = negative;
+        } else {
+            code.psrld(overflow, 16);
+            code.pcmpgtd(overflow, xmm0);
+            code.por(x, overflow);
+        }
+        code.pslld(x, 16);
+        code.psrad(x, 16);
+        code.packssdw(x, xmm0);
+    }
+    code.pmovmskb(bit, overflow);
+    code.or_(code.dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    ctx.reg_alloc.DefineValue(code, inst, x);
+}
+
+void EmitX64::EmitVectorSignedSaturatedNarrowToSigned64(EmitContext& ctx, IR::Inst* inst) {
+    EmitSaturatedNarrow64(NarrowMode::Signed, code, ctx, inst);
 }
 
 void EmitX64::EmitVectorSignedSaturatedNarrowToUnsigned16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorSignedSaturatedNarrowToUnsigned(16, code, ctx, inst);
+    EmitNarrowSigned(16, false, code, ctx, inst);
 }
 
 void EmitX64::EmitVectorSignedSaturatedNarrowToUnsigned32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorSignedSaturatedNarrowToUnsigned(32, code, ctx, inst);
+        EmitNarrowSigned(32, false, code, ctx, inst);
         return;
     }
-
-    EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u16>& result, const VectorArray<s32>& a) {
-        result = {};
-        bool qc_flag = false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            const s32 saturated = std::clamp<s32>(a[i], 0, 0xFFFF);
-            result[i] = static_cast<u16>(saturated);
-            qc_flag |= saturated != a[i];
-        }
-        return qc_flag;
-    });
+    EmitNarrowUnsigned(32, true, code, ctx, inst);
 }
 
 void EmitX64::EmitVectorSignedSaturatedNarrowToUnsigned64(EmitContext& ctx, IR::Inst* inst) {
-    EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u32>& result, const VectorArray<s64>& a) {
-        result = {};
-        bool qc_flag = false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            const s64 saturated = std::clamp<s64>(a[i], 0, 0xFFFFFFFF);
-            result[i] = static_cast<u32>(saturated);
-            qc_flag |= saturated != a[i];
-        }
-        return qc_flag;
-    });
+    EmitSaturatedNarrow64(NarrowMode::SignedToUnsigned, code, ctx, inst);
 }
 
 static void EmitVectorSignedSaturatedNeg(size_t esize, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
@@ -6296,42 +6370,15 @@ void EmitX64::EmitVectorUnsignedSaturatedAccumulateSigned64(EmitContext& ctx, IR
 }
 
 void EmitX64::EmitVectorUnsignedSaturatedNarrow16(EmitContext& ctx, IR::Inst* inst) {
-    EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u8>& result, const VectorArray<u16>& a) {
-        result = {};
-        bool qc_flag = false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            const u16 saturated = std::clamp<u16>(a[i], 0, 0xFF);
-            result[i] = static_cast<u8>(saturated);
-            qc_flag |= saturated != a[i];
-        }
-        return qc_flag;
-    });
+    EmitNarrowUnsigned(16, false, code, ctx, inst);
 }
 
 void EmitX64::EmitVectorUnsignedSaturatedNarrow32(EmitContext& ctx, IR::Inst* inst) {
-    EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u16>& result, const VectorArray<u32>& a) {
-        result = {};
-        bool qc_flag = false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            const u32 saturated = std::clamp<u32>(a[i], 0, 0xFFFF);
-            result[i] = static_cast<u16>(saturated);
-            qc_flag |= saturated != a[i];
-        }
-        return qc_flag;
-    });
+    EmitNarrowUnsigned(32, false, code, ctx, inst);
 }
 
 void EmitX64::EmitVectorUnsignedSaturatedNarrow64(EmitContext& ctx, IR::Inst* inst) {
-    EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u32>& result, const VectorArray<u64>& a) {
-        result = {};
-        bool qc_flag = false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            const u64 saturated = std::clamp<u64>(a[i], 0, 0xFFFFFFFF);
-            result[i] = static_cast<u32>(saturated);
-            qc_flag |= saturated != a[i];
-        }
-        return qc_flag;
-    });
+    EmitSaturatedNarrow64(NarrowMode::Unsigned, code, ctx, inst);
 }
 
 template<typename T, typename S = std::make_signed_t<T>>
@@ -6450,6 +6497,15 @@ bool IsUpperZeroVector(BlockOfCode& code, const EmitContext& ctx, const IR::Valu
     case IR::Opcode::VectorNarrow16:      // packs against zeros (or VPMOV*)
     case IR::Opcode::VectorNarrow32:
     case IR::Opcode::VectorNarrow64:
+    case IR::Opcode::VectorSignedSaturatedNarrowToSigned64:
+    case IR::Opcode::VectorSignedSaturatedNarrowToUnsigned32:
+    case IR::Opcode::VectorSignedSaturatedNarrowToUnsigned64:
+    case IR::Opcode::VectorUnsignedSaturatedNarrow16:
+    case IR::Opcode::VectorUnsignedSaturatedNarrow32:
+    case IR::Opcode::VectorUnsignedSaturatedNarrow64:
+    case IR::Opcode::VectorSignedSaturatedNarrowToSigned16:
+    case IR::Opcode::VectorSignedSaturatedNarrowToSigned32:
+    case IR::Opcode::VectorSignedSaturatedNarrowToUnsigned16:
         return true;
     case IR::Opcode::VectorBitwiseSelect:
         return operand(1) && operand(2);
@@ -6603,5 +6659,3 @@ void EmitX64::EmitZeroVector(EmitContext& ctx, IR::Inst* inst) {
 }
 
 }  // namespace Dynarmic::Backend::X64
-
-#undef ICODE

@@ -35,23 +35,39 @@ class ReadinessSource {
   std::uint32_t interests() const;
 };
 
+// A set of leaf subscriptions can signal a common source without parking
+// a thread. The output must outlive the set and never feed back into it.
+struct ReadinessRelay {
+  ReadinessSource& output;
+  std::uint32_t events;
+  std::atomic<bool> pending{true};
+  // An indexed relay can tag leaf subscriptions. The callback runs under
+  // the input queue lock and may only record a tag, never call a source.
+  std::function<void(unsigned)> mark{};
+};
+
 class ReadinessWaitSet {
   struct Impl;
   alignas(4) std::uint32_t owned_word_ = 0;
   GuestAddr word_;
   std::atomic<bool> parked_{false};
+  ReadinessRelay* relay_ = nullptr;
   std::unique_ptr<Impl> impl_;
   std::int64_t deadline_ = INT64_MAX;
   std::int64_t fallback_ns_ = 0;
-  void notify();
+  void notify(unsigned tag);
   friend class ReadinessQueue;
  public:
   explicit ReadinessWaitSet(GuestAddr control_word = 0);
+  explicit ReadinessWaitSet(ReadinessRelay& relay);
   ~ReadinessWaitSet();
   ReadinessWaitSet(const ReadinessWaitSet&) = delete;
   ReadinessWaitSet& operator=(const ReadinessWaitSet&) = delete;
   std::uint32_t sequence() const;
   void add(ReadinessSource&, std::uint32_t events);
+  // Remove the previous subscriptions for this tag. Subsequent add()
+  // calls belong to it until the next replacement.
+  void replace(unsigned tag);
   void clear();
   void reset_limits();
   void deadline(std::int64_t ns);

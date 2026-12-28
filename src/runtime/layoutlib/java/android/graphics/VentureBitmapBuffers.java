@@ -4,11 +4,16 @@ import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.ShortBuffer;
+import java.util.concurrent.atomic.AtomicReference;
 
 // Layoutlib stores ARGB_8888 in BGRA order. Android's public buffer copies
 // expose RGBA bytes, including when the caller supplies a typed buffer.
 public final class VentureBitmapBuffers {
   private VentureBitmapBuffers() {}
+  // Typed output and read-only sources need scratch space. Keep just
+  // one buffer between calls, with exclusive ownership during each copy.
+  private static final int MAX_RETAINED = 16 << 20;
+  private static final AtomicReference<ByteBuffer> spare = new AtomicReference<>();
 
   private static boolean convert(Bitmap image, Buffer buffer) {
     return !image.isRecycled() && image.getConfig() == Bitmap.Config.ARGB_8888 &&
@@ -36,12 +41,14 @@ public final class VentureBitmapBuffers {
   }
 
   private static void swap(ByteBuffer bytes, int stride, int width, int height) {
+    // A slice reads big-endian words regardless of the caller's order.
+    // BGRA -> RGBA, with row padding and the final byte unchanged.
+    var pixels = bytes.slice();
     for (int y = 0; y < height; ++y) {
-      int start = bytes.position() + y * stride;
+      int start = y * stride;
       for (int i = start; i < start + width * 4; i += 4) {
-        byte first = bytes.get(i);
-        bytes.put(i, bytes.get(i + 2));
-        bytes.put(i + 2, first);
+        int bgra = pixels.getInt(i);
+        pixels.putInt(i, (bgra & 0xff00ff) | Integer.rotateLeft(bgra & 0xff00ff00, 16));
       }
     }
   }
@@ -50,7 +57,12 @@ public final class VentureBitmapBuffers {
     int size = image.getByteCount();
     int unit = buffer instanceof IntBuffer ? 4 : buffer instanceof ShortBuffer ? 2 : 1;
     if (buffer.remaining() < size / unit) throw new RuntimeException("Buffer not large enough for pixels");
-    return ByteBuffer.allocateDirect(size);
+    var raw = size <= MAX_RETAINED ? spare.getAndSet(null) : null;
+    if (raw == null || raw.capacity() < size) return ByteBuffer.allocateDirect(size);
+    return raw.clear().limit(size);
+  }
+  private static void release(ByteBuffer raw) {
+    if (raw.capacity() <= MAX_RETAINED) spare.compareAndSet(null, raw);
   }
 
   static void copyPixelsToBuffer(Bitmap image, Buffer dst) {
@@ -66,10 +78,14 @@ public final class VentureBitmapBuffers {
       return;
     }
     ByteBuffer raw = staging(image, dst);
-    image.ventureRawPixelsToBuffer(raw);
-    swap(image, raw.flip());
-    if (dst instanceof IntBuffer ints) ints.put(raw.order(ints.order()).asIntBuffer());
-    else if (dst instanceof ShortBuffer shorts) shorts.put(raw.order(shorts.order()).asShortBuffer());
+    try {
+      image.ventureRawPixelsToBuffer(raw);
+      swap(image, raw.flip());
+      if (dst instanceof IntBuffer ints) ints.put(raw.order(ints.order()).asIntBuffer());
+      else if (dst instanceof ShortBuffer shorts) shorts.put(raw.order(shorts.order()).asShortBuffer());
+    } finally {
+      release(raw);
+    }
   }
 
   static void copyPixelsFromBuffer(Bitmap image, Buffer src) {
@@ -79,18 +95,22 @@ public final class VentureBitmapBuffers {
     }
     // The source may be shared or read-only. Advance it only after success.
     ByteBuffer raw = staging(image, src);
-    int count = raw.capacity();
-    if (src instanceof ByteBuffer bytes) {
-      raw.put(0, bytes, bytes.position(), count);
-    } else if (src instanceof IntBuffer ints) {
-      count /= 4;
-      raw.order(ints.order()).asIntBuffer().put(0, ints, ints.position(), count);
-    } else if (src instanceof ShortBuffer shorts) {
-      count /= 2;
-      raw.order(shorts.order()).asShortBuffer().put(0, shorts, shorts.position(), count);
+    try {
+      int count = raw.remaining();
+      if (src instanceof ByteBuffer bytes) {
+        raw.put(0, bytes, bytes.position(), count);
+      } else if (src instanceof IntBuffer ints) {
+        count /= 4;
+        raw.order(ints.order()).asIntBuffer().put(0, ints, ints.position(), count);
+      } else if (src instanceof ShortBuffer shorts) {
+        count /= 2;
+        raw.order(shorts.order()).asShortBuffer().put(0, shorts, shorts.position(), count);
+      }
+      swap(image, raw);
+      image.ventureRawPixelsFromBuffer(raw);
+      src.position(src.position() + count);
+    } finally {
+      release(raw);
     }
-    swap(image, raw);
-    image.ventureRawPixelsFromBuffer(raw);
-    src.position(src.position() + count);
   }
 }

@@ -9,11 +9,17 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
   public boolean isInMultiWindowMode() { return false; }
   public boolean isInPictureInPictureMode() { return false; }
   public static final int RESULT_CANCELED = 0, RESULT_OK = -1, RESULT_FIRST_USER = 1;
-  private Activity resultCaller;
-  private int resultRequest = -1, resultCode = RESULT_CANCELED;
+  private int resultCode = RESULT_CANCELED;
   private Intent resultData;
-  public String getCallingPackage() { return resultCaller == null ? null : resultCaller.getPackageName(); }
-  public ComponentName getCallingActivity() { return resultCaller == null ? null : resultCaller.getComponentName(); }
+  public String getCallingPackage() {
+    ComponentName caller = getCallingActivity();
+    return caller == null ? null : caller.getPackageName();
+  }
+  public ComponentName getCallingActivity() { return AppMain.callingActivity(this); }
+  @Override public void startActivity(Intent intent) { startActivityForResult(intent, -1); }
+  @Override public void startActivity(Intent intent, Bundle options) {
+    startActivityForResult(intent, -1, options);
+  }
   public void startActivityForResult(Intent intent, int request) {
     AppMain.startActivityForResult(this, intent, request);
   }
@@ -22,15 +28,13 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
   public void startActivityForResult(Intent intent, int request, Bundle options) {
     startActivityForResult(intent, request);
   }
-  public void setResult(int code) { setResult(code, null); }
-  public void setResult(int code, Intent data) { resultCode = code; resultData = data; }
-  public final void ventureSetResultCaller(Activity caller, int request) {
-    if (request >= 0) { resultCaller = caller; resultRequest = request; }
+  public void finishActivity(int requestCode) {
+    AppMain.finishSubActivity(this, null, requestCode);
   }
-  public final void ventureDeliverResult() {
-    Activity caller = resultCaller; resultCaller = null;
-    if (caller != null && !caller.isDestroyed())
-      caller.onActivityResult(resultRequest, resultCode, resultData == null ? null : new Intent(resultData));
+  public void setResult(int code) { setResult(code, null); }
+  public synchronized void setResult(int code, Intent data) { resultCode = code; resultData = data; }
+  public final void ventureResult(int request, int code, Intent data) {
+    onActivityResult(request, code, data);
   }
   public void overridePendingTransition(int enter, int exit) {
     android.util.Log.w("Activity", "Window transition animations unavailable");
@@ -61,11 +65,12 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
   private final Window window = new Window(this);
   private final FragmentManager fragments = new FragmentManager(this);
   public FragmentManager getFragmentManager() { return fragments; }
-  // AppMain currently creates a fresh task; it does not recreate an activity
-  // for a configuration change, so there is no previous retained instance.
-  public Object getLastNonConfigurationInstance() { return null; }
+  private boolean changingConfigurations;
+  private Object retained;
+  public void recreate() { AppMain.recreateActivity(this); }
+  public Object getLastNonConfigurationInstance() { return retained; }
   public Object onRetainNonConfigurationInstance() { return null; }
-  public boolean isChangingConfigurations() { return false; }
+  public boolean isChangingConfigurations() { return changingConfigurations; }
   public int getChangingConfigurations() { return 0; }
   private final java.util.List<Application.ActivityLifecycleCallbacks> callbacks =
       new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -97,6 +102,10 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
     super(null);
   }
   public final void ventureAttach(android.content.Context context) {
+    ventureAttach(context, null);
+  }
+  public final void ventureAttach(android.content.Context context, Object previous) {
+    retained = previous;
     attachBaseContext(new com.venture.runtime.ComponentContext(context, this));
   }
   // AOSP Activity.mCalled: every base lifecycle method sets it, so the
@@ -123,6 +132,10 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
   protected void onPostCreate(Bundle state) { mCalled = true; }
   protected void onPostResume() { mCalled = true; }
   protected void onSaveInstanceState(Bundle state) {}
+  protected void onRestoreInstanceState(Bundle state) { mCalled = true; }
+  public void onRestoreInstanceState(Bundle state, PersistableBundle persistentState) {
+    if (state != null) onRestoreInstanceState(state);
+  }
   // AOSP Activity.java: the persistent-state overload also runs the ordinary hook.
   public void onSaveInstanceState(Bundle state, android.os.PersistableBundle persistentState) {
     onSaveInstanceState(state);
@@ -232,42 +245,72 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
     return destroyed;
   }
   public void finish() {
-    if (!AppMain.MENU_QUIT) {
-      if (!getMainLooper().isCurrentThread()) {
-        new Handler(getMainLooper()).post(this::finish);
-        return;
-      }
-      if (!finished) { finished = true; performFinish(); }
+    if (!AppMain.MENU_QUIT && !getMainLooper().isCurrentThread()) {
+      new Handler(getMainLooper()).post(this::finish);
       return;
     }
-    synchronized (this) {
-      if (finished) return;
-      finished = true;
-    }
-    // AOSP Activity.finish requests ActivityClient.finishActivity; destruction
-    // arrives later through ActivityThread. Never run application destruction
-    // reentrantly inside the callback that requested finish, even on main.
-    if (AppMain.QUIT_DIAGNOSTICS) AppMain.quitLog("Activity finish requested activity=" + getClass().getName());
-    new Handler(getMainLooper()).post(this::performFinish);
+    beginFinish(false);
   }
-  private void performFinish() {
-    if (!destroyed) {
-      try {
-        performStop();
-        if (created) {
-          fragments.destroy();
-          for (var c : lifecycleCallbacks()) c.onActivityPreDestroyed(this);
-          if (AppMain.QUIT_DIAGNOSTICS) AppMain.quitLog("Activity onDestroy begin activity=" + getClass().getName());
-          AppMain.quitStage(this, 4);
-          onDestroy();
-          if (AppMain.QUIT_DIAGNOSTICS) AppMain.quitLog("Activity onDestroy returned activity=" + getClass().getName());
-          for (var c : lifecycleCallbacks()) c.onActivityDestroyed(this);
-          for (var c : lifecycleCallbacks()) c.onActivityPostDestroyed(this);
-        }
-      } finally { LocalServices.removeContextRegistrations(this); }
-      destroyed = true;
-      AppMain.activityFinished(this);
+  public final void ventureCancel() { beginFinish(true); }
+  private void beginFinish(boolean canceled) {
+    int code;
+    Intent data;
+    synchronized (this) {
+      if (finished || destroyed) return;
+      finished = true;
+      // Activity.finish submits the result now, before application code in
+      // onPause or onDestroy can change it.
+      code = canceled ? RESULT_CANCELED : resultCode;
+      data = canceled || resultData == null ? null : new Intent(resultData);
     }
+    if (AppMain.QUIT_DIAGNOSTICS) AppMain.quitLog("Activity finish requested activity=" + getClass().getName());
+    if (AppMain.MENU_QUIT || AppMain.deferFinish()) {
+      // Do not reenter a lifecycle callback or overtake a launch it queued.
+      new Handler(getMainLooper()).post(() -> performFinish(code, data));
+    } else performFinish(code, data);
+  }
+  private void performFinish(int code, Intent data) {
+    performStop();
+    destroy();
+    AppMain.activityFinished(this, code, data);
+  }
+  private void destroy() {
+    if (destroyed) return;
+    try {
+      if (created) for (var c : lifecycleCallbacks()) c.onActivityPreDestroyed(this);
+      destroyed = true;
+      if (created) {
+        fragments.destroy();
+        if (AppMain.QUIT_DIAGNOSTICS) AppMain.quitLog("Activity onDestroy begin activity=" + getClass().getName());
+        AppMain.quitStage(this, 4);
+        onDestroy();
+        if (AppMain.QUIT_DIAGNOSTICS) AppMain.quitLog("Activity onDestroy returned activity=" + getClass().getName());
+        for (var c : lifecycleCallbacks()) c.onActivityDestroyed(this);
+        for (var c : lifecycleCallbacks()) c.onActivityPostDestroyed(this);
+      }
+    } finally { LocalServices.removeContextRegistrations(this); }
+  }
+  private void saveState(Bundle out) {
+    for (var c : lifecycleCallbacks()) c.onActivityPreSaveInstanceState(this, out);
+    onSaveInstanceState(out);
+    for (var c : lifecycleCallbacks()) c.onActivitySaveInstanceState(this, out);
+    for (var c : lifecycleCallbacks()) c.onActivityPostSaveInstanceState(this, out);
+  }
+  public final Object ventureRetain(Bundle state) {
+    changingConfigurations = true;
+    performPause();
+    if (finished) return null;
+    // ActivityThread.callActivityOnStop saves before onStop for old
+    // targets and after onStop starting with Android P.
+    boolean modern = getApplicationInfo().targetSdkVersion >= 28;
+    if (!modern) saveState(state);
+    performStop();
+    if (finished) return null;
+    if (modern) saveState(state);
+    if (finished) return null;
+    Object value = onRetainNonConfigurationInstance();
+    if (!finished) destroy();
+    return value;
   }
   public void onBackPressed() {
     finish();
@@ -344,32 +387,41 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
     return false;
   }
   public final void performLaunch() {
+    ventureCreate(null);
+    performResume();
+  }
+  public final void ventureCreate(Bundle state) {
     if (created || finished)
       throw new IllegalStateException("Activity already launched");
     created = true;
-    for (var c : lifecycleCallbacks()) c.onActivityPreCreated(this, null);
-    onCreate(null);
+    for (var c : lifecycleCallbacks()) c.onActivityPreCreated(this, state);
+    onCreate(state);
     fragments.dispatch(1);
-    for (var c : lifecycleCallbacks()) c.onActivityCreated(this, null);
-    for (var c : lifecycleCallbacks()) c.onActivityPostCreated(this, null);
-    if (!finished)
-      performResume();
+    for (var c : lifecycleCallbacks()) c.onActivityCreated(this, state);
+    for (var c : lifecycleCallbacks()) c.onActivityPostCreated(this, state);
+    start(state);
   }
-  public final void performResume() {
-    if (finished || resumed)
-      return;
-    if (!started) {
-      started = true;
-      for (var c : lifecycleCallbacks()) c.onActivityPreStarted(this);
-      onStart();
-      fragments.dispatch(2);
-      for (var c : lifecycleCallbacks()) c.onActivityStarted(this);
-      for (var c : lifecycleCallbacks()) c.onActivityPostStarted(this);
-    }
-    if (!postCreated) {
+  private void start(Bundle state) {
+    if (started || finished || destroyed) return;
+    if (postCreated) onRestart();
+    if (finished) return;
+    started = true;
+    for (var c : lifecycleCallbacks()) c.onActivityPreStarted(this);
+    onStart();
+    fragments.dispatch(2);
+    for (var c : lifecycleCallbacks()) c.onActivityStarted(this);
+    for (var c : lifecycleCallbacks()) c.onActivityPostStarted(this);
+    if (!postCreated && !finished) {
       postCreated = true;
-      onPostCreate(null);
+      if (state != null) onRestoreInstanceState(state);
+      if (!finished) onPostCreate(state);
     }
+  }
+  public final void ventureRestart() { start(null); }
+  public final void performResume() {
+    if (finished || resumed || destroyed) return;
+    start(null);
+    if (finished) return;
     resumed = true;
     focusedActivity = this;
     com.venture.runtime.Gamepads.start(Activity::deliverGamepad);
@@ -379,13 +431,40 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
     for (var c : lifecycleCallbacks()) c.onActivityResumed(this);
     for (var c : lifecycleCallbacks()) c.onActivityPostResumed(this);
     onPostResume();
+    scheduleWindow(true);
+  }
+  private boolean visible = true;
+  public void setVisible(boolean visible) {
+    if (this.visible == visible) return;
+    this.visible = visible;
+    window.getDecorView().setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+    if (!started || finished) return;
+    if (visible) scheduleWindow(resumed);
+    else {
+      ++windowGeneration;
+      if (windowFocused) {
+        windowFocused = false;
+        onWindowFocusChanged(false);
+      }
+    }
+    AppMain.visibilityChanged(this);
+  }
+  public final boolean ventureVisible() {
+    return visible && window.getDecorView().getVisibility() == View.VISIBLE;
+  }
+  public final void ventureShowPaused() {
+    if (started && !finished && !window.getDecorView().isAttachedToWindow())
+      scheduleWindow(false);
+  }
+  private void scheduleWindow(boolean focus) {
     // AOSP 12L ViewRootImpl.scheduleTraversals uses Choreographer, and
     // windowFocusChanged posts a separate main-Looper message. Surface/focus
     // callbacks must not run inside the Activity's resume transaction.
     int generation = ++windowGeneration;
     Choreographer.getInstance().postFrameCallback(time -> {
-      if (!resumed || finished || generation != windowGeneration) return;
-      window.attach();
+      if (!started || finished || generation != windowGeneration || !ventureVisible()) return;
+      if (!window.getDecorView().isAttachedToWindow()) window.attach();
+      if (!focus) return;
       new Handler(Looper.getMainLooper()).post(() -> {
         if (!resumed || finished || generation != windowGeneration) return;
         windowFocused = true;
@@ -420,6 +499,7 @@ public class Activity extends ContextWrapper implements KeyEvent.Callback, Windo
   public final void performStop() {
     performPause();
     if (started) {
+      ++windowGeneration;
       started = false;
       fragments.dispatch(1);
       for (var c : lifecycleCallbacks()) c.onActivityPreStopped(this);

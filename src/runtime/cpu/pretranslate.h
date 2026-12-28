@@ -20,7 +20,9 @@ void reached(std::uint64_t descriptor) noexcept;
 bool has_pending_reached() noexcept;
 // The calling thread's batch of reached blocks goes to the workers now (it is about to wait).
 void flush_reached() noexcept;
-// Process exit: workers finish their current block and stop.
+// Normal exit on the main thread: join workers before tearing down the runtime.
+void finish() noexcept;
+// Terminal exit can hold arbitrary locks. Signal the workers and wait only briefly.
 void stop() noexcept;
 
 // Before a game's first launch (venture-runtime --prepare), with its libraries loaded and no
@@ -35,6 +37,13 @@ struct PrepareResult {
   bool complete = false, limited = false;
 };
 bool prepare(bool (*stop)(void*), void* context, std::uint64_t block_limit, PrepareResult& result) noexcept;
+
+// After a runtime update, rebuild just the early blocks recorded by game
+// threads. No successor scan, so none are marked explored in the block cache.
+struct RefreshResult {
+  std::uint64_t hints = 0, translated = 0, cached = 0, failed = 0;
+};
+bool refresh(bool (*stop)(void*), void* context, std::uint64_t block_limit, RefreshResult& result) noexcept;
 
 namespace detail {
 // The function entries in the unwind information of PT_GNU_EH_FRAME [hdr, hdr + size)

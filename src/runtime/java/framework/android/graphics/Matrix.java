@@ -8,71 +8,138 @@ import java.awt.geom.AffineTransform;
 public class Matrix {
   public static final int MSCALE_X = 0, MSKEW_X = 1, MTRANS_X = 2, MSKEW_Y = 3, MSCALE_Y = 4,
       MTRANS_Y = 5, MPERSP_0 = 6, MPERSP_1 = 7, MPERSP_2 = 8;
+  public static final Matrix IDENTITY_MATRIX = new Matrix();
   private final AffineTransform transform = new AffineTransform();
   public Matrix() {}
   public Matrix(Matrix source) {
     if (source != null) set(source);
   }
   AffineTransform transform() {
+    // Package clients also use this accessor for output parameters.
+    return this == IDENTITY_MATRIX ? new AffineTransform() : transform;
+  }
+  private AffineTransform writable() {
+    if (this == IDENTITY_MATRIX) throw new IllegalStateException("Matrix can not be modified");
     return transform;
   }
+  public boolean isAffine() { return true; }
   public boolean isIdentity() {
     return transform.isIdentity();
   }
   public void reset() {
-    transform.setToIdentity();
+    writable().setToIdentity();
   }
   public void set(Matrix source) {
     if (source == null) reset();
-    else transform.setTransform(source.transform);
+    else writable().setTransform(source.transform);
   }
   public void setTranslate(float dx, float dy) {
-    transform.setToTranslation(dx, dy);
+    writable().setToTranslation(dx, dy);
   }
   public void setScale(float sx, float sy) {
-    transform.setToScale(sx, sy);
+    writable().setToScale(sx, sy);
   }
   public void setScale(float sx, float sy, float px, float py) {
-    transform.setToTranslation(px, py);
-    transform.scale(sx, sy);
-    transform.translate(-px, -py);
+    // Skia rounds each pivot product to float before subtracting it.
+    // Extra precision can move a rounded-out edge by a whole pixel.
+    writable().setTransform(sx, 0, 0, sy, px - sx * px, py - sy * py);
   }
   public void setRotate(float degrees) {
-    transform.setToRotation(Math.toRadians(degrees));
+    writable().setToRotation(Math.toRadians(degrees));
   }
   public void setRotate(float degrees, float px, float py) {
-    transform.setToRotation(Math.toRadians(degrees), px, py);
+    writable().setToRotation(Math.toRadians(degrees), px, py);
+  }
+  public void setSinCos(float sin, float cos) {
+    writable().setTransform(cos, sin, -sin, cos, 0, 0);
+  }
+  public void setSinCos(float sin, float cos, float px, float py) {
+    writable().setTransform(cos, sin, -sin, cos, px * (1 - cos) + py * sin, py * (1 - cos) - px * sin);
+  }
+  public void setSkew(float kx, float ky) {
+    writable().setToShear(kx, ky);
+  }
+  public void setSkew(float kx, float ky, float px, float py) {
+    writable().setTransform(1, ky, kx, 1, -kx * py, -ky * px);
+  }
+  public boolean setConcat(Matrix a, Matrix b) {
+    if (a == null || b == null) throw new NullPointerException();
+    // Save the right operand if it is also the destination.
+    AffineTransform right = b == this ? new AffineTransform(transform) : b.transform;
+    writable().setTransform(a.transform);
+    writable().concatenate(right);
+    return true;
   }
   public boolean preTranslate(float dx, float dy) {
-    transform.translate(dx, dy);
+    writable().translate(dx, dy);
     return true;
   }
   public boolean preScale(float sx, float sy) {
-    transform.scale(sx, sy);
+    writable().scale(sx, sy);
+    return true;
+  }
+  public boolean preScale(float sx, float sy, float px, float py) {
+    var current = writable();
+    current.translate(px - sx * px, py - sy * py);
+    current.scale(sx, sy);
+    return true;
+  }
+  public boolean preRotate(float degrees, float px, float py) {
+    writable().rotate(Math.toRadians(degrees), px, py);
+    return true;
+  }
+  public boolean preSkew(float kx, float ky) {
+    writable().shear(kx, ky);
+    return true;
+  }
+  public boolean preSkew(float kx, float ky, float px, float py) {
+    var current = writable();
+    current.translate(-kx * py, -ky * px);
+    current.shear(kx, ky);
     return true;
   }
   public boolean preRotate(float degrees) {
-    transform.rotate(Math.toRadians(degrees));
+    writable().rotate(Math.toRadians(degrees));
     return true;
   }
   public boolean preConcat(Matrix other) {
-    transform.concatenate(other.transform);
+    writable().concatenate(other.transform);
     return true;
   }
   public boolean postTranslate(float dx, float dy) {
-    transform.preConcatenate(AffineTransform.getTranslateInstance(dx, dy));
+    var m = writable();
+    if (dx == 0 && dy == 0) return true;
+    // A left translation changes only the last column.
+    m.setTransform(m.getScaleX(), m.getShearY(), m.getShearX(), m.getScaleY(),
+        m.getTranslateX() + dx, m.getTranslateY() + dy);
     return true;
   }
   public boolean postScale(float sx, float sy) {
-    transform.preConcatenate(AffineTransform.getScaleInstance(sx, sy));
+    writable().preConcatenate(AffineTransform.getScaleInstance(sx, sy));
+    return true;
+  }
+  public boolean postScale(float sx, float sy, float px, float py) {
+    writable().preConcatenate(new AffineTransform(sx, 0, 0, sy, px - sx * px, py - sy * py));
+    return true;
+  }
+  public boolean postRotate(float degrees, float px, float py) {
+    writable().preConcatenate(AffineTransform.getRotateInstance(Math.toRadians(degrees), px, py));
+    return true;
+  }
+  public boolean postSkew(float kx, float ky) {
+    writable().preConcatenate(AffineTransform.getShearInstance(kx, ky));
+    return true;
+  }
+  public boolean postSkew(float kx, float ky, float px, float py) {
+    writable().preConcatenate(new AffineTransform(1, ky, kx, 1, -kx * py, -ky * px));
     return true;
   }
   public boolean postRotate(float degrees) {
-    transform.preConcatenate(AffineTransform.getRotateInstance(Math.toRadians(degrees)));
+    writable().preConcatenate(AffineTransform.getRotateInstance(Math.toRadians(degrees)));
     return true;
   }
   public boolean postConcat(Matrix other) {
-    transform.preConcatenate(other.transform);
+    writable().preConcatenate(other.transform);
     return true;
   }
   // The nine values in Android's row-major order; the perspective row of the
@@ -91,7 +158,7 @@ public class Matrix {
   }
   public void setValues(float[] values) {
     if (values.length < 9) throw new ArrayIndexOutOfBoundsException();
-    transform.setTransform(values[MSCALE_X], values[MSKEW_Y], values[MSKEW_X], values[MSCALE_Y],
+    writable().setTransform(values[MSCALE_X], values[MSKEW_Y], values[MSKEW_X], values[MSCALE_Y],
         values[MTRANS_X], values[MTRANS_Y]);
   }
   public void mapPoints(float[] points) {
@@ -105,6 +172,51 @@ public class Matrix {
         || srcEnd > src.length || dstEnd > dst.length) {
       throw new ArrayIndexOutOfBoundsException();
     }
+  }
+  // The Java2D backend represents affine transforms. Report failure without
+  // changing the current matrix if a fourth point requires perspective.
+  public boolean setPolyToPoly(float[] src, int from, float[] dst, int to, int count) {
+    if (count > 4) throw new IllegalArgumentException("At most four points");
+    checkArrays(dst, to, src, from, count);
+    AffineTransform result = writable();
+    if (count == 0) {
+      result.setToIdentity();
+      return true;
+    }
+    double x = src[from], y = src[from + 1], u = dst[to], v = dst[to + 1];
+    if (count == 1) {
+      result.setToTranslation(u - x, v - y);
+      return true;
+    }
+    // Solve on edge vectors relative to the first pair. With just one
+    // edge use a rotation and uniform scale. Two edges also determine skew.
+    double ex = src[from + 2] - x, ey = src[from + 3] - y;
+    double eu = dst[to + 2] - u, ev = dst[to + 3] - v;
+    double a, b, c, d;
+    if (count == 2) {
+      double lengthSquared = ex * ex + ey * ey;
+      if (lengthSquared == 0) return false;
+      a = d = (ex * eu + ey * ev) / lengthSquared;
+      b = (ex * ev - ey * eu) / lengthSquared;
+      c = -b;
+    } else {
+      double fx = src[from + 4] - x, fy = src[from + 5] - y;
+      double fu = dst[to + 4] - u, fv = dst[to + 5] - v;
+      double det = ex * fy - ey * fx;
+      if (det == 0) return false;
+      a = (eu * fy - fu * ey) / det;
+      b = (ev * fy - fv * ey) / det;
+      c = (fu * ex - eu * fx) / det;
+      d = (fv * ex - ev * fx) / det;
+    }
+    double tx = u - a * x - c * y, ty = v - b * x - d * y;
+    if (count == 4) {
+      double gx = src[from + 6], gy = src[from + 7];
+      if ((float) (a * gx + c * gy + tx) != dst[to + 6]
+          || (float) (b * gx + d * gy + ty) != dst[to + 7]) return false;
+    }
+    result.setTransform(a, b, c, d, tx, ty);
+    return true;
   }
   public void mapPoints(float[] dst, float[] src) {
     if (dst.length != src.length) throw new ArrayIndexOutOfBoundsException();
@@ -150,6 +262,12 @@ public class Matrix {
       }
     }
   }
+  public float mapRadius(float radius) {
+    // Skia takes the geometric mean of the lengths of the two transformed radii.
+    double x = Math.hypot(transform.getScaleX(), transform.getShearY());
+    double y = Math.hypot(transform.getShearX(), transform.getScaleY());
+    return (float) (Math.abs(radius) * Math.sqrt(x * y));
+  }
   // How setRectToRect fits a source rectangle into a destination (Thumper
   // loads the enum with its views).
   public enum ScaleToFit { FILL, START, CENTER, END }
@@ -163,7 +281,7 @@ public class Matrix {
       return false;
     }
     if (dst.isEmpty()) {
-      transform.setTransform(0, 0, 0, 0, 0, 0);
+      writable().setTransform(0, 0, 0, 0, 0, 0);
       return true;
     }
     float sx = dst.width() / src.width(), sy = dst.height() / src.height();
@@ -178,7 +296,7 @@ public class Matrix {
       tx += dx;
       ty += dy;
     }
-    transform.setTransform(sx, 0, 0, sy, tx, ty);
+    writable().setTransform(sx, 0, 0, sy, tx, ty);
     return true;
   }
   // Used only for a synchronous AffineTransform call on a plain Matrix.
@@ -272,12 +390,20 @@ public class Matrix {
   public boolean invert(Matrix inverse) {
     try {
       AffineTransform inverted = transform.createInverse();
-      if (inverse != null) inverse.transform.setTransform(inverted);
+      if (inverse != null) inverse.writable().setTransform(inverted);
       return true;
     } catch (java.awt.geom.NoninvertibleTransformException e) {
       return false;
     }
   }
+  public final void dump(java.io.PrintWriter out) { out.print(toShortString()); }
+  public String toShortString() {
+    float[] v = new float[9];
+    getValues(v);
+    return "[" + v[0] + ", " + v[1] + ", " + v[2] + "][" + v[3] + ", " + v[4] + ", " + v[5]
+        + "][" + v[6] + ", " + v[7] + ", " + v[8] + "]";
+  }
+  @Override public String toString() { return "Matrix{" + toShortString() + "}"; }
   @Override public boolean equals(Object o) {
     return o instanceof Matrix m && m.transform.equals(transform);
   }

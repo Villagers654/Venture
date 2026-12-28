@@ -27,6 +27,8 @@ bool shown(Feature feature, const HostFeatures& host) {
     case Feature::games_folder:
     case Feature::install_location:
       return host.library_folders;
+    case Feature::game_cache:
+      return host.library_folders && host.runtime;
     case Feature::adb_location:
     case Feature::import_device:
       return host.adb;

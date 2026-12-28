@@ -4,6 +4,11 @@
 #include "core/linker.h"
 #include "core/process_runtime.h"
 #include "core/thread_runtime.h"
+#include "cpu/portable_cache.h"
+#include "cpu/pretranslate.h"
+#ifdef VENTURE_TEST_SHARED_CODE
+#include <dynarmic/backend/x64/shared_code.h>
+#endif
 #include "hle/registry.h"
 #include <cstdlib>
 #include <filesystem>
@@ -28,6 +33,20 @@ int main(int argc, char** argv) {
     std::memset(g2h<void>(address), 0, 32);
     auto status = thread.call(fn, {std::stoul(argv[2]), address});
     shutdown_guest_threads();
+    if (process_config().isa() == GuestIsa::a64) {
+      // Match the runtime's exit order before the local thread and loader
+      // go away. The optional warm run must see completed translations.
+      pretranslate::stop();
+      if (auto* cache = PortableBlockCache::get()) {
+        cache->flush();
+#ifdef VENTURE_TEST_SHARED_CODE
+        if (auto pool = cache->shared_code()) {
+          const auto stats = pool->GetStats();
+          std::cout << "SHARED " << stats.bodies << ' ' << stats.reuses << ' ' << stats.reused_bytes << '\n';
+        }
+#endif
+      }
+    }
     auto* words = g2h<std::uint32_t>(address);
     std::cout << "RESULT " << status;
     for (int i = 0; i < 8; ++i) std::cout << ' ' << words[i];

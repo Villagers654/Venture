@@ -242,7 +242,8 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
 
 void A32AddressSpace::GenerateIR(IR::Block& ir_block, IR::LocationDescriptor descriptor) const {
     ir_block.Reset(descriptor);
-    A32::Translate(ir_block, A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
+    A32::Translate(ir_block, A32::LocationDescriptor{descriptor}, conf.callbacks,
+                   {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.enable_cycle_counting});
     // Venture: without the SHA2 instructions the SHA256 opcodes become plain
     // IR, as on x64 without SHA-NI.
     Optimization::Optimize(ir_block, conf, {.sha256 = !HasHostFeature(HostFeatures(conf.disabled_host_features), HostFeature::SHA256)});

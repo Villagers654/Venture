@@ -6,6 +6,7 @@
 #include <vulkan/vulkan_android.h>
 
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -81,6 +82,29 @@ TEST_CASE("Vulkan registry has core 1.4, aliases and filters unsafe native ABIs"
   auto thunk = library->find_symbol("vkCreateInstance");
   CHECK(thunk != 0);
   CHECK(test::vulkan_thunk_info(thunk).handler == vulkan::command_handler("vkCreateInstance"));
+}
+
+TEST_CASE("Vulkan chain borrowing rejects unknown, unsupported and density extension nodes") {
+  std::array<VkMemoryBarrier2, 2> memory{{
+      {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2}, {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2}}};
+  VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  info.memoryBarrierCount = memory.size();
+  info.pMemoryBarriers = memory.data();
+  REQUIRE(vulkan::borrowable_chain(&info));
+  VkBaseInStructure unknown{VK_STRUCTURE_TYPE_MAX_ENUM, nullptr};
+  memory.back().pNext = &unknown;
+  CHECK_FALSE(vulkan::borrowable_chain(&info));
+  VkImportMemoryHostPointerInfoEXT host{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+  memory.back().pNext = &host;
+  CHECK_FALSE(vulkan::borrowable_chain(&info));
+  VkPhysicalDeviceFragmentDensityMapFeaturesEXT density{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+  VkPhysicalDeviceFragmentDensityMap2FeaturesEXT density2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT};
+  CHECK_FALSE(vulkan::borrowable_chain(&density));
+  CHECK_FALSE(vulkan::borrowable_chain(&density2));
+  memory.back().pNext = nullptr;
+  CHECK(vulkan::borrowable_chain(&info));
 }
 
 TEST_CASE("Vulkan chain copies preserve links, keep Android buffer nodes and reject host memory and cycles") {
@@ -427,6 +451,104 @@ bool same(const VkRect2D& a, const VkRect2D& b) {
          a.extent.height == b.extent.height;
 }
 }  // namespace
+
+TEST_CASE("Vulkan guest render passes explicitly resolve both multiview eyes") {
+  // Exercise the entire guest layer chain even on drivers with working resolves.
+  struct ForceResolve {
+    const char* previous = environment::getenv("VENTURE_MULTIVIEW_RESOLVE");
+    static void set(const char* value) {
+#ifdef _WIN32
+      _putenv_s("VENTURE_MULTIVIEW_RESOLVE", value ? value : "");
+#else
+      if (value) setenv("VENTURE_MULTIVIEW_RESOLVE", value, 1);
+      else unsetenv("VENTURE_MULTIVIEW_RESOLVE");
+#endif
+      environment::refresh();
+    }
+    ForceResolve() { set("explicit"); }
+    ~ForceResolve() { set(previous); }
+  } force;
+  ScissorHooks hooks;
+  test::VulkanDevice gpu(false, false, false, false, VK_API_VERSION_1_2, true);
+  constexpr auto format = VK_FORMAT_R8G8B8A8_UNORM;
+  constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  test::VulkanImage color(gpu, format, 16, 16, 1, 2, 0, nullptr, 1, usage, VK_SAMPLE_COUNT_4_BIT);
+  test::VulkanImage target(gpu, format, 16, 16, 1, 2, 0, nullptr, 1, usage);
+  test::VulkanBuffer pixels(gpu, 8);
+  VkImageView views[2]{};
+  VkAttachmentDescription attachments[2]{};
+  for (unsigned i = 0; i < 2; ++i) {
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = i ? target.image : color.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    vi.format = format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2};
+    REQUIRE(call("vkCreateImageView", gpu.device, &vi, nullptr, &views[i]) == VK_SUCCESS);
+    auto& a = attachments[i];
+    a.format = format;
+    a.samples = i ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT;
+    a.loadOp = i ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a.storeOp = i ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    a.initialLayout = i ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+  }
+  const VkAttachmentReference source{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+  const VkAttachmentReference destination{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+  VkSubpassDescription subpass{};
+  subpass.colorAttachmentCount = 1;
+  subpass.pColorAttachments = &source;
+  subpass.pResolveAttachments = &destination;
+  const std::uint32_t mask = 3;
+  VkRenderPassMultiviewCreateInfo mv{VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO};
+  mv.subpassCount = 1;
+  mv.pViewMasks = &mask;
+  VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, &mv};
+  rp.attachmentCount = 2;
+  rp.pAttachments = attachments;
+  rp.subpassCount = 1;
+  rp.pSubpasses = &subpass;
+  VkRenderPass pass{};
+  REQUIRE(call("vkCreateRenderPass", gpu.device, &rp, nullptr, &pass) == VK_SUCCESS);
+  VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+  fi.renderPass = pass;
+  fi.attachmentCount = 2;
+  fi.pAttachments = views;
+  fi.width = fi.height = 16;
+  fi.layers = 1;
+  VkFramebuffer framebuffer{};
+  REQUIRE(call("vkCreateFramebuffer", gpu.device, &fi, nullptr, &framebuffer) == VK_SUCCESS);
+
+  gpu.begin();
+  target.transition();
+  VkClearValue red{};
+  red.color.float32[0] = 1;
+  VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+  begin.renderPass = pass;
+  begin.framebuffer = framebuffer;
+  begin.renderArea.extent = {16, 16};
+  begin.clearValueCount = 1;
+  begin.pClearValues = &red;
+  call("vkCmdBeginRenderPass", gpu.command, &begin, VK_SUBPASS_CONTENTS_INLINE);
+  call("vkCmdEndRenderPass", gpu.command);
+  // A native resolve on the test driver could also give two red pixels.
+  CHECK(std::any_of(hooks.barriers.begin(), hooks.barriers.end(), [&](const auto& b) {
+    return b.image == target.image && b.newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+           b.subresourceRange.layerCount == 2;
+  }));
+  VkBufferImageCopy copy{};
+  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+  copy.imageExtent = {1, 1, 1};
+  call("vkCmdCopyImageToBuffer", gpu.command, target.image, VK_IMAGE_LAYOUT_GENERAL, pixels.buffer, 1u, &copy);
+  gpu.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+              VK_ACCESS_HOST_READ_BIT);
+  gpu.submit();
+  const auto* bytes = static_cast<const std::uint8_t*>(pixels.mapped);
+  CHECK(bytes[0] == 255);
+  CHECK(bytes[4] == 255);
+  call("vkDestroyFramebuffer", gpu.device, framebuffer, nullptr);
+  call("vkDestroyRenderPass", gpu.device, pass, nullptr);
+  for (auto view : views) call("vkDestroyImageView", gpu.device, view, nullptr);
+}
 
 TEST_CASE("Vulkan clamps dynamic scissors to the open render pass instance's render area") {
   // Fragments outside the render area are undefined; a tiler drops them, a
@@ -1277,8 +1399,22 @@ TEST_CASE("Vulkan Android hardware buffers share GPU payloads through allocation
   VkExportMemoryAllocateInfo export_info{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicated, ahb_type};
   VkMemoryAllocateInfo export_allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &export_info, 0,
                                          static_cast<std::uint32_t>(std::countr_zero(requirements.memoryTypeBits))};
+  SUBCASE("Android export at the head") {}
+  SUBCASE("Android export after the dedicated allocation") {
+    export_info.pNext = nullptr;
+    dedicated.pNext = &export_info;
+    export_allocation.pNext = &dedicated;
+  }
+  const auto* original_head = export_allocation.pNext;
+  const auto* original_export_next = export_info.pNext;
+  const auto* original_dedicated_next = dedicated.pNext;
   VkDeviceMemory exported_memory{};
   REQUIRE(call("vkAllocateMemory", device, &export_allocation, nullptr, &exported_memory) == VK_SUCCESS);
+  CHECK(export_allocation.pNext == original_head);
+  CHECK(export_allocation.allocationSize == 0);
+  CHECK(export_info.handleTypes == ahb_type);
+  CHECK(export_info.pNext == original_export_next);
+  CHECK(dedicated.pNext == original_dedicated_next);
   REQUIRE(call("vkBindImageMemory", device, exported_image, exported_memory, VkDeviceSize{0}) == VK_SUCCESS);
   VkMemoryGetAndroidHardwareBufferInfoANDROID get{VK_STRUCTURE_TYPE_MEMORY_GET_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
                                                   nullptr, exported_memory};
@@ -2125,7 +2261,7 @@ TEST_CASE("Vulkan command buffers stay tracked per pool through free, reset and 
 }
 
 TEST_CASE("Vulkan guest memory frees wait for the work submitted before them") {
-  test::VulkanDevice gpu;
+  test::VulkanDevice gpu(false, false, true);
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bi.size = 4096; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VkBuffer buffer{};
@@ -2142,32 +2278,52 @@ TEST_CASE("Vulkan guest memory frees wait for the work submitted before them") {
   CHECK(vulkan::deferred_free_pending(gpu.device) == 0);
   REQUIRE(call("vkAllocateMemory", gpu.device, &allocation, nullptr, &busy) == VK_SUCCESS);
   REQUIRE(call("vkBindBufferMemory", gpu.device, buffer, busy, 0ull) == VK_SUCCESS);
-  // Work that writes the memory, held on the GPU until the host sets an event.
-  VkEventCreateInfo ei{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
-  VkEvent event{};
-  REQUIRE(call("vkCreateEvent", gpu.device, &ei, nullptr, &event) == VK_SUCCESS);
+  // Hold the queue on a timeline value. The host can signal it after
+  // submission even on drivers that immediately make the work pending.
+  VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
+                                 VK_SEMAPHORE_TYPE_TIMELINE, 0};
+  VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+  VkSemaphore gate{};
+  REQUIRE(call("vkCreateSemaphore", gpu.device, &create, nullptr, &gate) == VK_SUCCESS);
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   REQUIRE(call("vkBeginCommandBuffer", gpu.command, &begin) == VK_SUCCESS);
-  call("vkCmdWaitEvents", gpu.command, 1u, &event, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-       0u, nullptr, 0u, nullptr, 0u, nullptr);
   call("vkCmdFillBuffer", gpu.command, buffer, 0ull, 4096ull, 0x5eedU);
   REQUIRE(call("vkEndCommandBuffer", gpu.command) == VK_SUCCESS);
-  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  const std::uint64_t one = 1;
+  const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+  timeline.waitSemaphoreValueCount = 1;
+  timeline.pWaitSemaphoreValues = &one;
+  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline};
+  submit.waitSemaphoreCount = 1;
+  submit.pWaitSemaphores = &gate;
+  submit.pWaitDstStageMask = &stage;
   submit.commandBufferCount = 1; submit.pCommandBuffers = &gpu.command;
   REQUIRE(call("vkQueueSubmit", gpu.queue, 1u, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
   call("vkFreeMemory", gpu.device, busy, nullptr);
   CHECK(vulkan::deferred_free_pending(gpu.device) == 1);
-  bool range_released = false;
+  std::atomic<bool> range_released = false;
   vulkan::defer_gpu_release(gpu.device, [&] { range_released = true; });
-  CHECK_FALSE(range_released);
+  CHECK_FALSE(range_released.load());
   CHECK(vulkan::deferred_free_pending(gpu.device) == 2);
-  REQUIRE(call("vkSetEvent", gpu.device, event) == VK_SUCCESS);
-  // The next submission to the queue fences the earlier work; completion frees.
-  REQUIRE(call("vkQueueSubmit", gpu.queue, 0u, nullptr, VK_NULL_HANDLE) == VK_SUCCESS);
-  REQUIRE(call("vkQueueWaitIdle", gpu.queue) == VK_SUCCESS);
+  VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, gate, one};
+  SUBCASE("queue completion") {
+    REQUIRE(call("vkSignalSemaphore", gpu.device, &signal) == VK_SUCCESS);
+    REQUIRE(call("vkQueueSubmit", gpu.queue, 0u, nullptr, VK_NULL_HANDLE) == VK_SUCCESS);
+    REQUIRE(call("vkQueueWaitIdle", gpu.queue) == VK_SUCCESS);
+  }
+  SUBCASE("private fence still pending at teardown") {
+    // Isolate the deferred-free hook. The guest cannot see or wait for
+    // its private submission. The other queues must remain accessible.
+    auto retire = std::async(std::launch::async, [&] { vulkan::release_deferred_free_device(gpu.device); });
+    CHECK(test::wait_until([&] { return vulkan::deferred_free_pending(gpu.device) == 0; }));
+    CHECK_FALSE(range_released.load());
+    REQUIRE(call("vkSignalSemaphore", gpu.device, &signal) == VK_SUCCESS);
+    retire.get();
+  }
   CHECK(vulkan::deferred_free_pending(gpu.device) == 0);
-  CHECK(range_released);
-  call("vkDestroyEvent", gpu.device, event, nullptr);
+  CHECK(range_released.load());
+  call("vkDestroySemaphore", gpu.device, gate, nullptr);
   call("vkDestroyBuffer", gpu.device, buffer, nullptr);
 }
 TEST_CASE("Vulkan device fault addresses are matched to live, unbound or no reported GPU ranges") {

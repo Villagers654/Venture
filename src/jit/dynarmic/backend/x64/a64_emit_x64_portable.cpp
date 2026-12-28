@@ -17,6 +17,7 @@
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/block_of_code.h"
+#include "dynarmic/backend/x64/shared_code.h"
 #include "dynarmic/backend/exclusive_monitor_friend.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/exclusive_monitor.h"
@@ -45,9 +46,16 @@ s64 ReadDisplacement(const u8* p, size_t size) {
 
 }  // namespace
 
-void EmitX64::RecordLinkSite(u8 type, const IR::LocationDescriptor& target) {
+void EmitX64::RecordLinkSite(PortableLink::Type type, const IR::LocationDescriptor& target) {
+    auto* info = capture_only && active_capture ? nullptr : &patch_information[target];
+    RecordLinkSite(type, target, code.getSize(), info);
+}
+
+void EmitX64::RecordLinkSite(PortableLink::Type type, const IR::LocationDescriptor& target, size_t offset, PatchInformation* info) {
     if (active_capture)
-        active_capture->links.push_back({size_t(code.getCurr<const u8*>() - code.getCode()), static_cast<PortableLink::Type>(type), target.Value()});
+        active_capture->links.push_back({offset, type, target.Value()});
+    if (info)
+        info->Add(offset, type);
 }
 
 void EmitX64::RecordFastmemSite(u64 location, u64 resume, u64 callback, const std::tuple<IR::LocationDescriptor, unsigned>& marker, bool recompile) {
@@ -124,6 +132,17 @@ void A64EmitX64::InitPortableBlocks() {
 
 void A64EmitX64::BeginCapture() {
     capture.Reset();
+    capture_cold_body = code.ColdInsertionOffset();
+    // Reset even after a rejected capture. Metadata retains its storage.
+    // Both code spans are replaced before serializing the next block.
+    capture_exits.clear();
+    capture_record.ranges.clear();
+    capture_record.relocs.clear();
+    capture_record.links.clear();
+    capture_record.fastmem.clear();
+    capture_record.unwind.clear();
+    capture_record.constants.clear();
+    capture_record.modules.clear();
     active_capture = &capture;
     code.relocObserver_ = &capture;
     code.unwind_observer = [this](const void* begin, const void* end, const ABIPrologue& prologue, bool inherits) {
@@ -132,12 +151,14 @@ void A64EmitX64::BeginCapture() {
 }
 
 std::optional<PortableRef> A64EmitX64::ClassifyAddress(u64 address, size_t hot_begin, size_t hot_end, size_t cold_begin, size_t cold_end,
-                                                       PortableBlock& block) {
+                                                       PortableBlockView& block) {
     const u64 base = reinterpret_cast<u64>(code.getCode());
     if (address >= base && address < base + code.GetTotalCodeSize()) {
         const size_t offset = size_t(address - base);
-        if (const auto it = unlinked_exits.find(address); it != unlinked_exits.end())
-            return PortableRef{PortableRefKind::UnlinkedExit, 0, it->second.Value()};
+        for (const auto& [stub, target] : capture_exits) {
+            if (address == stub)
+                return PortableRef{PortableRefKind::UnlinkedExit, 0, target.Value()};
+        }
         if (offset >= hot_begin && offset < hot_end)
             return PortableRef{PortableRefKind::Hot, 0, offset - hot_begin};
         if (offset >= cold_begin && offset < cold_end)
@@ -201,6 +222,25 @@ std::optional<PortableRef> A64EmitX64::ClassifyAddress(u64 address, size_t hot_b
 }
 
 namespace {
+// The prefix is position independent. All patched sites must remain in
+// the private tail, with no references back into the moved instructions.
+bool HasShareableLeaf(const PortableBlockView& block) {
+    if (block.leaf_size < SharedCode::min_body || block.leaf_size > SharedCode::max_body ||
+        block.leaf_size >= block.size || block.size != block.hot.size() ||
+        !block.fastmem.empty() || !block.unwind.empty())
+        return false;
+    for (const auto& link : block.links) {
+        if (link.site < block.leaf_size || link.type == PortableLink::Type::MovRcx)
+            return false;
+    }
+    for (const auto& r : block.relocs) {
+        if ((!r.cold && r.site < block.leaf_size) ||
+            (r.target.kind != PortableRefKind::UnlinkedExit && r.target.kind != PortableRefKind::Symbol))
+            return false;
+    }
+    return true;
+}
+
 // Diagnostics: VENTURE_JIT_DUMP_BLOCK=<descriptor> writes that block's code as emitted
 // and as installed to VENTURE_JIT_DUMP_DIR, for comparing the two.
 bool DumpWanted(u64 descriptor) {
@@ -222,7 +262,7 @@ void DumpBlock(u64 descriptor, const char* tag, const u8* hot, size_t hot_size, 
     }
 }
 // Diagnostics: each relocation's site, kind and the 32 bytes at its target, from the code as it stands.
-std::string DescribeTargets(const PortableBlock& block, const u8* hot, const u8* cold) {
+std::string DescribeTargets(const PortableBlockView& block, const u8* hot, const u8* cold) {
     std::string notes;
     char line[256];
     for (const auto& r : block.relocs) {
@@ -252,11 +292,16 @@ std::string DescribeTargets(const PortableBlock& block, const u8* hot, const u8*
 }
 }  // namespace
 
-void A64EmitX64::FinishCapture(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, size_t size, size_t cold_begin, size_t cold_end,
-                               const std::vector<std::pair<u64, u64>>& ranges) {
+void A64EmitX64::EndCapture() {
     active_capture = nullptr;
     code.relocObserver_ = nullptr;
     code.unwind_observer = nullptr;
+}
+
+void A64EmitX64::FinishCapture(const IR::LocationDescriptor& descriptor, u64 last_pc, CodePtr entrypoint, size_t size, size_t cold_start) {
+    EndCapture();
+    const size_t cold_begin = capture_cold_body;
+    const size_t cold_end = code.ColdInsertionOffset();
     if (capture.failure)
         return PortableStat(capture.failure);
     // Counted by kind, not by value: one key per value grew the periodic cache report
@@ -265,25 +310,40 @@ void A64EmitX64::FinishCapture(const IR::LocationDescriptor& descriptor, CodePtr
         PortableStat((value >> 40) < 0xf ? "raw imm" : "raw imm high");
     const u8* const base = code.getCode();
     const size_t hot_begin = static_cast<const u8*>(entrypoint) - base, hot_end = hot_begin + size;
-    PortableBlock block;
+    auto& block = capture_record;
+    block.ranges.emplace_back(A64::LocationDescriptor{descriptor}.PC(), last_pc);
+    for (const auto& successor : exit_nzcv_ranges)
+        block.ranges.emplace_back(boost::icl::first(successor), boost::icl::last(successor));
+    for (const auto& [begin, end] : inlined_code)
+        block.ranges.emplace_back(begin, end - 1);
     block.descriptor = descriptor.Value();
     block.size = static_cast<u32>(size);
-    block.hot.assign(base + hot_begin, base + hot_end);
-    block.cold.assign(base + cold_begin, base + cold_end);
-    block.ranges = ranges;
+    block.leaf_size = capture.leaf_size;
+    block.hot = {base + hot_begin, size};
+    block.cold = {base + cold_begin, cold_end - cold_begin};
     {
-        // Hash the words as they are now, and keep the record only if they are the ones translated.
-        std::sort(code_reads.begin(), code_reads.end());
+        // Most decodes read consecutive words. Inlined calls and NZCV probes
+        // can visit other addresses. Sort only if necessary, then walk each
+        // range linearly, verifying all observations of a repeated PC.
+        if (!std::is_sorted(code_reads.begin(), code_reads.end()))
+            std::sort(code_reads.begin(), code_reads.end());
         PortableCodeHash hash;
+        hash.Add(static_cast<u32>(code.GetJitStateInfo().state_bias));
         u32 words[256];
-        for (const auto& [begin, end] : ranges) {
-            for (u64 pc = begin & ~u64(3); pc <= end;) {
+        for (const auto& [begin, end] : block.ranges) {
+            const u64 first = begin & ~u64(3);
+            auto read = code_reads.begin();
+            if (read != code_reads.end() && read->first < first)
+                read = std::lower_bound(read, code_reads.end(), std::pair<u64, u32>{first, 0});
+            for (u64 pc = first; pc <= end;) {
                 const size_t n = std::min<u64>(std::size(words), (end - pc) / 4 + 1);
                 conf.callbacks->MemoryReadCodeWords(pc, words, n);
                 for (size_t i = 0; i < n; ++i, pc += 4) {
-                    const auto read = std::lower_bound(code_reads.begin(), code_reads.end(), std::pair<u64, u32>{pc, 0});
-                    if (read != code_reads.end() && read->first == pc && read->second != words[i])
-                        return PortableStat("code changed during translation");
+                    while (read != code_reads.end() && read->first <= pc) {
+                        if (read->first == pc && read->second != words[i])
+                            return PortableStat("code changed during translation");
+                        ++read;
+                    }
                     hash.Add(words[i]);
                 }
             }
@@ -302,23 +362,33 @@ void A64EmitX64::FinishCapture(const IR::LocationDescriptor& descriptor, CodePtr
         }
         return false;
     };
-    std::vector<std::pair<size_t, size_t>> link_ranges;
     for (const auto& link : capture.links) {
         if (link.site < hot_begin || link.site + LinkSiteSize(link.type) > hot_end)
             return PortableStat("capture line 225");
         block.links.push_back({static_cast<u32>(link.site - hot_begin), link.type, link.target});
-        link_ranges.emplace_back(link.site, link.site + LinkSiteSize(link.type));
     }
     const auto in_link = [&](size_t site) {
-        return std::any_of(link_ranges.begin(), link_ranges.end(), [&](const auto& r) { return site >= r.first && site < r.second; });
+        return std::any_of(capture.links.begin(), capture.links.end(), [&](const auto& link) {
+            return site >= link.site && site < link.site + LinkSiteSize(link.type);
+        });
     };
     const auto add = [&](size_t site, bool cold, u8 n, s32 addend, const PortableRef& target) {
         block.relocs.push_back({static_cast<u32>(site - (cold ? cold_begin : hot_begin)), cold, n, addend, target});
     };
     for (const auto& e : capture.events) {
+        if (e.site >= cold_start && e.site < cold_begin)
+            continue;  // references inside the omitted exit stubs
         bool cold;
         if (!part_of(e.site, cold))
             return PortableStat("capture line 238");  // a reference outside the block (a patch of an older one)
+        if (block.leaf_size) {
+            // Includes delayed label fixups and same-part branches that
+            // won't be represented in the serialized relocation list.
+            const auto label = e.type == PortableCapture::Event::Type::Label || e.type == PortableCapture::Event::Type::LabelAddress;
+            const u64 offset = label ? e.target : e.target - reinterpret_cast<u64>(base);
+            if (e.site - hot_begin < block.leaf_size || offset - hot_begin < block.leaf_size)
+                block.leaf_size = 0;
+        }
         if (in_link(e.site))
             continue;
         switch (e.type) {
@@ -384,11 +454,13 @@ void A64EmitX64::FinishCapture(const IR::LocationDescriptor& descriptor, CodePtr
             return PortableStat("capture line 301");
         block.unwind.push_back({static_cast<u32>(b - hot_begin), static_cast<u32>(en - hot_begin), u.inherits_run_frame, u.prologue.operations});
     }
+    if (block.leaf_size && !HasShareableLeaf(block))
+        block.leaf_size = 0;
     if (DumpWanted(block.descriptor))
         DumpBlock(block.descriptor, "fresh", base + hot_begin, size, base + cold_begin, cold_end - cold_begin, DescribeTargets(block, base + hot_begin, base + cold_begin));
-    const auto bytes = SerializePortableBlock(block);
+    SerializePortableBlock(block, capture_bytes);
     PortableStat("captured");
-    conf.portable_block_sink(block.descriptor, bytes.data(), bytes.size());
+    conf.portable_block_sink(block.descriptor, capture_bytes.data(), capture_bytes.size());
 }
 
 void A64EmitX64::HashGuestCode(PortableCodeHash& hash, u64 begin, u64 end) {
@@ -402,12 +474,10 @@ void A64EmitX64::HashGuestCode(PortableCodeHash& hash, u64 begin, u64 end) {
     }
 }
 
-std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const PortableBlock& block) {
+std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const PortableBlockView& block) {
     if (!portable_enabled)
         return PortableStat("install line 310"), std::nullopt;
     const IR::LocationDescriptor descriptor{block.descriptor};
-    if (const auto existing = GetBasicBlock(descriptor))
-        return existing;
     for (const auto& f : block.fastmem) {
         if (do_not_fastmem.contains(DoNotFastmemMarker{IR::LocationDescriptor{f.marker_descriptor}, f.marker_index}))
             return PortableStat("install line 316"), std::nullopt;
@@ -415,6 +485,7 @@ std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const P
     // The guest code must be what the block was translated from.
     {
         PortableCodeHash hash;
+        hash.Add(static_cast<u32>(code.GetJitStateInfo().state_bias));
         for (const auto& [begin, end] : block.ranges) {
             if (end < begin || end - begin > 64 * 1024)
                 return PortableStat("install line 323"), std::nullopt;
@@ -460,11 +531,34 @@ std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const P
     SCOPE_EXIT { code.DisableWriting(); };
     code.align(conf.block_alignment);
     const u8* const hot = code.getCurr<const u8*>();
-    code.AppendBytes(block.hot);
-    code.SwitchToColdCode();
-    const u8* const cold = code.getCurr<const u8*>();
-    code.AppendBytes(block.cold);
-    code.SwitchToHotCode();
+    size_t skipped = 0;
+    // With no other JIT, a private copy avoids a pool allocation and call
+    // that cannot yet save a second copy. Already shared code remains live.
+    if (conf.shared_code && block.leaf_size && conf.shared_code->HasPeer() &&
+        !DumpWanted(block.descriptor) && HasShareableLeaf(block)) {
+        if (const void* shared = conf.shared_code->Intern(block.descriptor, block.hot.first(block.leaf_size))) {
+            // RAX is scratch at a block entry. MOV, CALL and RET preserve
+            // FLAGS, including a compare used by a conditional terminal.
+            code.EnsureMemoryCommitted(12);
+            const auto delta = reinterpret_cast<s64>(shared) - reinterpret_cast<s64>(hot) - 5;
+            if (delta == s32(delta)) {
+                code.call(shared);
+            } else {
+                code.mov(code.rax, reinterpret_cast<u64>(shared));
+                code.call(code.rax);
+            }
+            skipped = block.leaf_size - size_t(code.getCurr<const u8*>() - hot);
+            code.AppendBytes(block.hot.subspan(block.leaf_size));
+        }
+    }
+    if (!skipped)
+        code.AppendBytes(block.hot);
+    const u8* const cold = code.getCode() + code.ColdInsertionOffset();
+    if (!block.cold.empty()) {
+        code.SwitchToColdCode();
+        code.AppendBytes(block.cold);
+        code.SwitchToHotCode();
+    }
 
     auto& slots = install_slots;
     slots.clear();
@@ -496,13 +590,13 @@ std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const P
             return reinterpret_cast<u64>(dispatch_sites->data() + it->second) + (ref.value & 0xff);
         }
         case PortableRefKind::Svc: return svc[index];
-        case PortableRefKind::UnlinkedExit: return reinterpret_cast<u64>(UnlinkedExit(IR::LocationDescriptor{ref.value}));
+        case PortableRefKind::UnlinkedExit: return reinterpret_cast<u64>(PrepareLink(IR::LocationDescriptor{ref.value}).exit);
         }
         return 0;
     };
     for (size_t i = 0; i < block.relocs.size(); ++i) {
         const auto& r = block.relocs[i];
-        const u8* site = (r.cold ? cold : hot) + r.site;
+        const u8* site = r.cold ? cold + r.site : hot + (r.site - skipped);
         const u64 target = resolve(r.target, i);
         u8* writable = code.GetWritablePointer(site);
         if (r.size == 8) {
@@ -523,30 +617,14 @@ std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const P
     const CodePtr save = code.getCurr();
     for (const auto& link : block.links) {
         const IR::LocationDescriptor target{link.target};
-        const CodePtr site = hot + link.site;
+        const CodePtr site = hot + (link.site - skipped);
         const auto target_block = GetBasicBlock(target);
         auto& info = patch_information[target];
         if (link.type != PortableLink::Type::MovRcx && !info.unlinked_exit)
-            UnlinkedExit(target);  // finds the same entry: no insertion, `info` stays valid
+            EnsureUnlinkedExit(target, info.unlinked_exit);
         code.SetCodePtr(site);
-        switch (link.type) {
-        case PortableLink::Type::Jg:
-            info.jg.push_back(site);
-            EmitPatchJg(target, target_block ? target_block->entrypoint : nullptr);
-            break;
-        case PortableLink::Type::Jz:
-            info.jz.push_back(site);
-            EmitPatchJz(target, target_block ? target_block->entrypoint : nullptr);
-            break;
-        case PortableLink::Type::Jmp:
-            info.jmp.push_back(site);
-            EmitPatchJmp(target, target_block ? target_block->entrypoint : nullptr);
-            break;
-        case PortableLink::Type::MovRcx:
-            info.mov_rcx.push_back(site);
-            EmitPatchMovRcx(target_block ? target_block->entrypoint : nullptr);
-            break;
-        }
+        info.Add(code.getSize(), link.type);
+        EmitPatch(link.type, target, target_block ? target_block->entrypoint : nullptr);
     }
     code.SetCodePtr(save);
     for (const auto& f : block.fastmem) {
@@ -560,7 +638,7 @@ std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const P
     }
     for (const auto& [begin, end] : block.ranges)
         block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(begin, end), descriptor);
-    PortableStat("installed");
+    // The caller counts successful installs in CompileTimingScope.
     if (DumpWanted(block.descriptor)) {
         std::string notes;
         char line[160];
@@ -576,7 +654,13 @@ std::optional<EmitX64::BlockDescriptor> A64EmitX64::InstallPortableBlock(const P
         }
         DumpBlock(block.descriptor, "installed", hot, block.hot.size(), cold, block.cold.size(), notes);
     }
-    const auto registered = RegisterBlock(descriptor, hot, block.size);
+    if (block.links.size() >= 2) {
+        const auto& branch = block.links[block.links.size() - 2];
+        const auto& next = block.links.back();
+        if (branch.type == PortableLink::Type::JccRel32 && next.type == PortableLink::Type::Jmp)
+            OrientForwardLink(descriptor, IR::LocationDescriptor{branch.target}, IR::LocationDescriptor{next.target}, hot, block.size - skipped);
+    }
+    const auto registered = RegisterBlock(descriptor, hot, block.size - skipped);
     if (DumpWanted(block.descriptor))
         DumpBlock(block.descriptor, "registered", hot, block.hot.size(), cold, block.cold.size(), DescribeTargets(block, hot, cold));
     return registered;

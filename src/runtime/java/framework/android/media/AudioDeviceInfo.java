@@ -21,13 +21,19 @@ public final class AudioDeviceInfo {
   public boolean isSource() { return input; }
   public boolean isSink() { return !input; }
   public CharSequence getProductName() { return name; }
-  // The portable backend exposes default routing but not physical connector type.
-  public int getType() { return TYPE_UNKNOWN; }
+  // Games select the logical headset mic by type before opening a stream.
+  // Its backing PC endpoint may be USB, wireless or a streaming device.
+  public int getType() { return input ? TYPE_BUILTIN_MIC : TYPE_UNKNOWN; }
   public String getAddress() { return ""; }
   public int[] getChannelCounts() { return new int[]{1, 2}; }
   public int[] getChannelMasks() { return input ? new int[]{16, 12} : new int[]{4, 12}; }
   public int[] getChannelIndexMasks() { return new int[]{1, 3}; }
-  public int[] getEncodings() { return new int[]{2, 3, 4, 21, 22}; }
+  public int[] getEncodings() {
+    // AudioRecord and its native bridge accept only these three PCM encodings.
+    if (input) return new int[]{AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_8BIT,
+        AudioFormat.ENCODING_PCM_FLOAT};
+    return new int[]{2, 3, 4, 21, 22};
+  }
   // Quest's device profiles: the speaker runs at 48 kHz only, the microphone up
   // to 48 kHz; Venture's 48 kHz mixer resamples to whatever the host endpoint
   // runs at. Engines open their output at the last (highest) listed rate: Meta

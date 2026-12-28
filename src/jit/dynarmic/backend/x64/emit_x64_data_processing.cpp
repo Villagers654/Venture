@@ -1248,7 +1248,8 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
         return;
     }
 
-    const Xbyak::Reg64 nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
+    const bool direct_select = inst == ctx.select_compare;
+    const Xbyak::Reg64 nzcv = DoNZCV(code, ctx.reg_alloc, direct_select ? nullptr : nzcv_inst);
     const Xbyak::Reg result = (is_cmp ? ctx.reg_alloc.UseGpr(code, args[0]) : ctx.reg_alloc.UseScratchGpr(code, args[0])).changeBit(bitsize);
     const Xbyak::Reg8 carry = DoCarry(code, ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr(code).cvt8() : Xbyak::Reg8{-1};
@@ -1321,9 +1322,15 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
         if (invert_output_carry) {
             code.cmc();
         }
-        code.lahf();
-        code.seto(code.al);
-        ctx.reg_alloc.DefineValue(code, nzcv_inst, nzcv);
+        if (direct_select) {
+            // The only consumer reads FLAGS. Share the CMP operand's location
+            // for the pseudo-operation's lifetime, as for a fused FP select.
+            ctx.reg_alloc.DefineValue(code, nzcv_inst, result);
+        } else {
+            code.lahf();
+            code.seto(code.al);
+            ctx.reg_alloc.DefineValue(code, nzcv_inst, nzcv);
+        }
     }
     if (carry_inst) {
         if (invert_output_carry) {
@@ -1486,6 +1493,16 @@ void EmitX64::EmitSignedDiv64(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(code, inst, rax);
 }
 
+// AND, ANDN and TEST set N and Z for the selected operand width and clear
+// C and V. DoNZCV reserved RAX and cleared AL. LAHF snapshots N/Z/C while
+// leaving the host flags intact for a following select or branch.
+static void SaveLogicalNZCV(BlockOfCode& code, EmitContext& ctx, IR::Inst* nzcv_inst, Xbyak::Reg64 nzcv) {
+    if (nzcv_inst) {
+        code.lahf();
+        ctx.reg_alloc.DefineValue(code, nzcv_inst, nzcv);
+    }
+}
+
 void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
@@ -1506,20 +1523,25 @@ void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
     }
 
     PreferDyingFirstOperand(ctx, args);
-    const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(code, args[0]).cvt32();
+    const auto nzcv_inst = inst->HasAssociatedPseudoOperation() ? inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp) : nullptr;
+    const auto nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
+    const bool flags_only = nzcv_inst && inst->UseCount() == 1;
+    const Xbyak::Reg32 result = (flags_only ? ctx.reg_alloc.UseGpr(code, args[0]) : ctx.reg_alloc.UseScratchGpr(code, args[0])).cvt32();
 
     if (args[1].IsImmediate()) {
         const u32 op_arg = args[1].GetImmediateU32();
 
-        code.and_(result, op_arg);
+        flags_only ? code.test(result, op_arg) : code.and_(result, op_arg);
     } else {
         OpArg op_arg = ctx.reg_alloc.UseOpArg(code, args[1]);
         op_arg.setBit(32);
 
-        code.and_(result, *op_arg);
+        flags_only ? code.test(*op_arg, result) : code.and_(result, *op_arg);
     }
 
-    ctx.reg_alloc.DefineValue(code, inst, result);
+    SaveLogicalNZCV(code, ctx, nzcv_inst, nzcv);
+    if (!flags_only)
+        ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
@@ -1545,7 +1567,10 @@ void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
     }
 
     PreferDyingFirstOperand(ctx, args);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
+    const auto nzcv_inst = inst->HasAssociatedPseudoOperation() ? inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp) : nullptr;
+    const auto nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
+    const bool flags_only = nzcv_inst && inst->UseCount() == 1;
+    const Xbyak::Reg64 result = flags_only ? ctx.reg_alloc.UseGpr(code, args[0]) : ctx.reg_alloc.UseScratchGpr(code, args[0]);
 
     if (args[1].IsImmediate() && args[1].GetImmediateU64() <= 0xffffffff && !inst->HasAssociatedPseudoOperation()) {
         // Venture: a mask within the low word is a 32-bit AND, which clears the
@@ -1559,7 +1584,7 @@ void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
     } else if (args[1].FitsInImmediateS32()) {
         const u32 op_arg = u32(args[1].GetImmediateS32());
 
-        code.and_(result, op_arg);
+        flags_only ? code.test(result, op_arg) : code.and_(result, op_arg);
     } else if (args[1].IsImmediate() && !inst->HasAssociatedPseudoOperation() && std::popcount(~args[1].GetImmediateU64()) == 1) {
         // Venture: a mask clearing one bit is BTR, without a register for the immediate.
         code.btr(result, u8(std::countr_zero(~args[1].GetImmediateU64())));
@@ -1572,20 +1597,25 @@ void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
         OpArg op_arg = ctx.reg_alloc.UseOpArg(code, args[1]);
         op_arg.setBit(64);
 
-        code.and_(result, *op_arg);
+        flags_only ? code.test(*op_arg, result) : code.and_(result, *op_arg);
     }
 
-    ctx.reg_alloc.DefineValue(code, inst, result);
+    SaveLogicalNZCV(code, ctx, nzcv_inst, nzcv);
+    if (!flags_only)
+        ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitAndNot32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto nzcv_inst = inst->HasAssociatedPseudoOperation() ? inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp) : nullptr;
+    const auto nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
 
     if (!args[0].IsImmediate() && !args[1].IsImmediate() && code.HasHostFeature(HostFeature::BMI1)) {
         Xbyak::Reg32 op_a = ctx.reg_alloc.UseGpr(code, args[0]).cvt32();
         Xbyak::Reg32 op_b = ctx.reg_alloc.UseGpr(code, args[1]).cvt32();
         Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr(code).cvt32();
         code.andn(result, op_b, op_a);
+        SaveLogicalNZCV(code, ctx, nzcv_inst, nzcv);
         ctx.reg_alloc.DefineValue(code, inst, result);
         return;
     }
@@ -1608,17 +1638,21 @@ void EmitX64::EmitAndNot32(EmitContext& ctx, IR::Inst* inst) {
         code.and_(result, *op_arg);
     }
 
+    SaveLogicalNZCV(code, ctx, nzcv_inst, nzcv);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitAndNot64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto nzcv_inst = inst->HasAssociatedPseudoOperation() ? inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp) : nullptr;
+    const auto nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
 
     if (!args[0].IsImmediate() && !args[1].IsImmediate() && code.HasHostFeature(HostFeature::BMI1)) {
         Xbyak::Reg64 op_a = ctx.reg_alloc.UseGpr(code, args[0]);
         Xbyak::Reg64 op_b = ctx.reg_alloc.UseGpr(code, args[1]);
         Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr(code);
         code.andn(result, op_b, op_a);
+        SaveLogicalNZCV(code, ctx, nzcv_inst, nzcv);
         ctx.reg_alloc.DefineValue(code, inst, result);
         return;
     }
@@ -1641,6 +1675,7 @@ void EmitX64::EmitAndNot64(EmitContext& ctx, IR::Inst* inst) {
         code.and_(result, *op_arg);
     }
 
+    SaveLogicalNZCV(code, ctx, nzcv_inst, nzcv);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 

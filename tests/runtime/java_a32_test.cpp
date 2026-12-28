@@ -101,6 +101,53 @@ GuestCallResult ndk(const char* name, const CallBuilder32& args) {
   return GuestThread::adopt_current().call32(fn, args);
 }
 }  // namespace
+TEST_CASE("A32 JNI IDs cache successful class pins and retry failed ones") {
+  struct Probe : JNIEnv {
+    unsigned attempts = 0, live = 0;
+  } env{};
+  JNINativeInterface_ functions{};
+  functions.NewGlobalRef = [](JNIEnv* e, jobject obj) -> jobject {
+    auto& probe = *static_cast<Probe*>(e);
+    if (++probe.attempts == 1) return nullptr;
+    ++probe.live;
+    return obj;
+  };
+  functions.DeleteGlobalRef = [](JNIEnv* e, jobject) { --static_cast<Probe*>(e)->live; };
+  env.functions = &functions;
+  // Use stable, opaque stand-ins. These IDs intentionally share host bits,
+  // and the two method IDs map to the same reverse cache slot.
+  static std::uint64_t ids[65];
+  auto cls = reinterpret_cast<jclass>(&ids[1]);
+  auto method = reinterpret_cast<jmethodID>(&ids[0]);
+  auto other = reinterpret_cast<jmethodID>(&ids[64]);
+  auto field = reinterpret_cast<jfieldID>(&ids[0]);
+  const auto m = jni32::method(method);
+  const auto f = jni32::field(field);
+  CHECK(m != f);
+  CHECK(jni32::method(other) != m);
+  CHECK(jni32::method(method) == m);
+  CHECK(jni32::field(field) == f);
+  CHECK(jni32::method(m) == method);
+  CHECK(jni32::field(f) == field);
+  CHECK_THROWS_AS(jni32::method(f), std::invalid_argument);
+  jni32::retain_id_owner(&env, m, true, cls);  // allocation failed
+  jni32::retain_id_owner(&env, m, true, cls);
+  jni32::retain_id_owner(&env, m, true, cls);
+  CHECK(env.attempts == 2);
+  jni32::retain_id_owner(&env, f, false, cls);
+  jni32::retain_id_owner(&env, f, false, cls);
+  CHECK(env.attempts == 3);
+  CHECK(env.live == 2);
+  // A second thread sees the same registry. Any provisional global it
+  // creates for an already-pinned ID must be released.
+  std::thread second([&] {
+    jni32::retain_id_owner(&env, m, true, cls);
+    jni32::retain_id_owner(&env, m, true, cls);
+  });
+  second.join();
+  CHECK(env.live == 2);
+}
+
 TEST_CASE("A32 JNI tables, refs and every invocation family use tokens") {
   auto* env = start();
   auto& thread = GuestThread::adopt_current();
@@ -174,6 +221,39 @@ TEST_CASE("A32 JNI tables, refs and every invocation family use tokens") {
                        : result.x0) == row.bits);
           }
         }
+  // Repeated resolution must still reject a different token type and
+  // generation, including after a local reference is explicitly deleted.
+  auto method = method_id(cls, "lng", "()J");
+  const auto resolved = jni32::method(method);
+  REQUIRE(resolved);
+  CHECK(jni32::method(method) == resolved);
+  CHECK_THROWS_AS(jni32::field(method), std::invalid_argument);
+  CHECK_THROWS_AS(jni32::object(method), std::invalid_argument);
+  CHECK_THROWS_AS(jni32::method(std::uint32_t{0}), std::invalid_argument);
+  const auto cached = jni32::reference(env->NewLocalRef(jni32::object(obj)));
+  REQUIRE(jni32::object(cached));
+  CHECK_THROWS_AS(jni32::delete_reference(cached, JNIGlobalRefType), std::invalid_argument);
+  CHECK(jni32::object(cached));
+  jni32::delete_reference(cached, JNILocalRefType);
+  auto replacement = jni32::reference(env->NewLocalRef(jni32::object(obj)));
+  CHECK(replacement != cached);
+  CHECK_THROWS_AS(jni32::object(cached), std::invalid_argument);
+  CHECK(jni32::object(replacement));
+  jni32::delete_reference(replacement, JNILocalRefType);
+  {
+    // Deleting the global token during a nested call must leave the
+    // outer pin valid while preventing any new resolution.
+    auto token = jni32::reference(env->NewGlobalRef(jni32::object(obj)), JNIGlobalRefType);
+    jni32::PinScope outer;
+    const auto pinned = jni32::object(token);
+    {
+      jni32::PinScope inner;
+      CHECK(jni32::object(token) == pinned);
+      jni32::delete_reference(token, JNIGlobalRefType);
+    }
+    CHECK_THROWS_AS(jni32::object(token), std::invalid_argument);
+    CHECK(env->IsSameObject(pinned, jni32::object(obj)));
+  }
   auto global = invoke("NewGlobalRef", args({obj})).x0;
   auto weak = invoke("NewWeakGlobalRef", args({obj})).x0;
   CHECK(invoke("GetObjectRefType", args({global})).x0 == JNIGlobalRefType);
@@ -200,6 +280,24 @@ TEST_CASE("A32 JNI tables, refs and every invocation family use tokens") {
     CHECK(*out.at<std::uint32_t>() == guest_env(adopted));
     CHECK(*out.at<std::uint32_t>(4) == 0xdeadbeef);
     CHECK_THROWS_AS(jni32::object(obj), std::invalid_argument);
+    CHECK(invoke("IsSameObject", args({global, weak})).x0 == JNI_TRUE);
+    const auto mine = static_cast<std::uint32_t>(invoke("NewLocalRef", args({global})).x0);
+    CHECK(jni32::object(mine));
+    auto stale_guard = std::make_unique<jni32::PinScope>();
+    CHECK(jni32::object(global));
+    CHECK(detach_host() == JNI_OK);
+    guest_env(adopted);
+    CHECK_THROWS_AS(jni32::object(mine), std::invalid_argument);
+    {
+      auto* current = host_env();
+      const auto temp = jni32::reference(current->NewGlobalRef(jni32::object(global)), JNIGlobalRefType);
+      jni32::PinScope replacement_guard;
+      auto pinned = jni32::object(temp);
+      stale_guard.reset();
+      jni32::delete_reference(temp, JNIGlobalRefType);
+      CHECK_THROWS_AS(jni32::object(temp), std::invalid_argument);
+      CHECK(current->IsSameObject(pinned, jni32::object(global)));
+    }
     CHECK(invoke("IsSameObject", args({global, weak})).x0 == JNI_TRUE);
     CHECK(detach_host() == JNI_OK);
   });
@@ -248,10 +346,65 @@ TEST_CASE("A32 JNI copied buffers honor commit abort and object jvalue padding")
   CHECK(std::string(g2h<char>(text)) == "hello");
   CHECK(text <= UINT32_MAX);
   invoke("ReleaseStringUTFChars", args({string, text}));
+  // One page can change copy family. A shorter value must not expose a
+  // previous array's tail. Trim shared mappings only after final release.
+  auto page = invoke("NewByteArray", args({kGuestPageSize})).x0;
+  auto full = invoke("GetByteArrayElements", args({page, 0})).x0;
+  REQUIRE(full == text);
+  std::memset(g2h(full), 0x5a, kGuestPageSize);
+  invoke("ReleaseByteArrayElements", args({page, full, JNI_ABORT}));
+  auto bigger = invoke("NewByteArray", args({kGuestPageSize + 1})).x0;
+  auto large = invoke("GetByteArrayElements", args({bigger, 0})).x0;
+  REQUIRE(large);
+  CHECK(large != full);
+  invoke("ReleaseByteArrayElements", args({bigger, large, JNI_ABORT}));
+  auto again = invoke("GetByteArrayElements", args({bigger, 0})).x0;
+  REQUIRE(again == large);
+  g2h<jbyte>(again)[kGuestPageSize] = 123;
+  invoke("ReleaseByteArrayElements", args({bigger, again, JNI_COMMIT}));
+  CHECK(jni32::trim_copies() == 0);
+  CHECK(g2h<jbyte>(again)[kGuestPageSize] == 123);
+  auto concurrent = invoke("GetByteArrayElements", args({bigger, 0})).x0;
+  REQUIRE(concurrent);
+  CHECK(concurrent != again);
+  CHECK(g2h<jbyte>(concurrent)[kGuestPageSize] == 123);
+  invoke("ReleaseByteArrayElements", args({bigger, concurrent, JNI_ABORT}));
+  // The pressure monitor is a non-Java thread. Discard the idle page pair
+  // while the first buffer is still checked out after JNI_COMMIT.
+  std::uint64_t released = 0;
+  std::thread trim([&] { released = jni32::trim_copies(); });
+  trim.join();
+  CHECK(released == 2 * kGuestPageSize);
+  CHECK(g2h<jbyte>(again)[kGuestPageSize] == 123);
+  invoke("ReleaseByteArrayElements", args({bigger, again, JNI_ABORT}));
+  CHECK(jni32::trim_copies() == 2 * kGuestPageSize);
+  CHECK_FALSE(AddressSpace::get().is_guest_accessible(large, 1, false));
+  CHECK_FALSE(AddressSpace::get().is_guest_accessible(concurrent, 1, false));
+  auto oversize = invoke("NewByteArray", args({65537})).x0;
+  auto uncached = invoke("GetByteArrayElements", args({oversize, 0})).x0;
+  REQUIRE(uncached);
+  invoke("ReleaseByteArrayElements", args({oversize, uncached, JNI_ABORT}));
+  CHECK_FALSE(AddressSpace::get().is_guest_accessible(uncached, 1, false));
+  invoke("DeleteLocalRef", args({oversize}));
+  auto short_text = invoke("GetStringUTFChars", args({string, 0})).x0;
+  REQUIRE(short_text == full);
+  CHECK(std::string(g2h<char>(short_text)) == "hello");
+  CHECK(g2h<jbyte>(short_text)[kGuestPageSize - 1] == 0);
+  invoke("ReleaseStringUTFChars", args({string, short_text}));
+  auto empty = invoke("NewByteArray", args({0})).x0;
+  auto zero = invoke("GetByteArrayElements", args({empty, 0})).x0;
+  REQUIRE(zero);
+  invoke("ReleaseByteArrayElements", args({empty, zero, JNI_ABORT}));
+  for (auto token : {page, bigger, empty}) invoke("DeleteLocalRef", args({token}));
   auto array = invoke("NewIntArray", args({3})).x0;
   auto copy = invoke("GetIntArrayElements", args({array, 0})).x0;
   g2h<jint>(copy)[1] = 42;
   invoke("ReleaseIntArrayElements", args({array, copy, JNI_COMMIT}));
+  auto nested = invoke("GetStringChars", args({string, 0})).x0;
+  REQUIRE(nested);
+  CHECK(nested != copy);
+  CHECK(g2h<jint>(copy)[1] == 42);
+  invoke("ReleaseStringChars", args({string, nested}));
   jint check[3]{};
   env->GetIntArrayRegion(static_cast<jintArray>(jni32::object(array)), 0, 3, check);
   CHECK(check[1] == 42);
@@ -271,6 +424,9 @@ TEST_CASE("A32 JNI copied buffers honor commit abort and object jvalue padding")
     g2h<jint>(shared_copy)[0] = 73;
     invoke("ReleaseIntArrayElements", args({global_array, shared_copy, 0}));
     CHECK_FALSE(host_env()->ExceptionCheck());
+    CHECK(AddressSpace::get().is_guest_accessible(shared_copy, 1, false));
+    CHECK(detach_host() == JNI_OK);
+    CHECK_FALSE(AddressSpace::get().is_guest_accessible(shared_copy, 1, false));
   });
   releaser.join();
   invoke("DeleteGlobalRef", args({global_array}));

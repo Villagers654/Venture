@@ -6,16 +6,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
-// AOSP LocalSocket: an AF_UNIX socket. No local service of a Quest listens in
-// Venture's process (Vuplex WebView probes one from a background task, and On
-// Target VR Darts stopped on the missing class), so connect fails as it does on
-// Android when nothing is bound to the name: IOException, connection refused.
+// Only explicitly supported in-process Android services are reachable.
 public class LocalSocket implements Closeable {
   public static final int SOCKET_DGRAM = 1;
   public static final int SOCKET_STREAM = 2;
   public static final int SOCKET_SEQPACKET = 3;
   private final int type;
-  private boolean closed;
+  private boolean closed, inputShutdown, outputShutdown;
+  private LocalSocketAddress remote;
+  private InputStream input;
+  private OutputStream output;
   private int timeout, receiveBufferSize = 65536, sendBufferSize = 65536;
   public LocalSocket() {
     this(SOCKET_STREAM);
@@ -27,7 +27,14 @@ public class LocalSocket implements Closeable {
   }
   public void connect(LocalSocketAddress endpoint) throws IOException {
     if (closed) throw new IOException("socket closed");
-    throw new IOException("Connection refused");
+    if (remote != null) throw new IOException("already connected");
+    if (type != SOCKET_STREAM || endpoint == null ||
+        endpoint.getNamespace() != LocalSocketAddress.Namespace.ABSTRACT)
+      throw new IOException("Connection refused");
+    var connection = android.webkit.WebViewDevTools.connect(endpoint.getName());
+    input = connection.input();
+    output = connection.output();
+    remote = endpoint;
   }
   public void connect(LocalSocketAddress endpoint, int timeout) throws IOException {
     connect(endpoint);
@@ -40,23 +47,33 @@ public class LocalSocket implements Closeable {
     return null;
   }
   public LocalSocketAddress getRemoteSocketAddress() {
-    return null;
+    return remote;
   }
   public InputStream getInputStream() throws IOException {
-    throw new IOException("socket not connected");
+    if (closed) throw new IOException("socket closed");
+    if (remote == null) throw new IOException("socket not connected");
+    return input;
   }
   public OutputStream getOutputStream() throws IOException {
-    throw new IOException("socket not connected");
+    if (closed) throw new IOException("socket closed");
+    if (remote == null) throw new IOException("socket not connected");
+    return output;
   }
   @Override
   public void close() throws IOException {
+    if (closed) return;
     closed = true;
+    if (remote != null) {
+      try { output.close(); } finally { input.close(); }
+    }
   }
   public void shutdownInput() throws IOException {
-    throw new IOException("socket not connected");
+    getInputStream().close();
+    inputShutdown = true;
   }
   public void shutdownOutput() throws IOException {
-    throw new IOException("socket not connected");
+    getOutputStream().close();
+    outputShutdown = true;
   }
   public void setReceiveBufferSize(int size) throws IOException {
     receiveBufferSize = size;
@@ -77,19 +94,19 @@ public class LocalSocket implements Closeable {
     return sendBufferSize;
   }
   public boolean isBound() {
-    return false;
+    return remote != null;
   }
   public boolean isClosed() {
     return closed;
   }
   public boolean isConnected() {
-    return false;
+    return remote != null;
   }
   public boolean isInputShutdown() {
-    return false;
+    return inputShutdown;
   }
   public boolean isOutputShutdown() {
-    return false;
+    return outputShutdown;
   }
   public FileDescriptor getFileDescriptor() {
     return null;

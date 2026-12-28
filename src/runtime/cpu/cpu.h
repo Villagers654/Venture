@@ -18,7 +18,7 @@
 
 namespace venture {
 class GuestThread;
-namespace hle { struct FunctionInfo; class Registers; }
+namespace hle { struct FunctionInfo; class Registers; class CallContext; }
 
 struct Vec128 {
   std::uint64_t lo = 0;
@@ -149,7 +149,28 @@ class Cpu {
   bool dispatch_hle_in_jit();
   bool dispatch_hle_in_jit(const hle::FunctionInfo&, hle::Registers);
   bool has_hle_exception() const { return bool(hle_exception_); }
+  // A backend can keep the translator after its GuestThread is destroyed.
+  void unbind_thread() noexcept {
+    hle_thread_ = nullptr;
+    hle_exception_ = nullptr;
+  }
+
+  // The A64 JIT keeps its architectural state at one address for this CPU's
+  // lifetime. Only an audited callback borrowing the same GPRs may use it.
+  void bind_hle_a64(const std::uint64_t* x, const std::uint64_t& sp, std::array<std::uint64_t, 64>& vectors) {
+    hle_a64_ = {x, &sp, vectors.data()};
+  }
  private:
+  friend class hle::CallContext;
+  struct A64Frame {
+    const std::uint64_t* x = nullptr;
+    const std::uint64_t* sp = nullptr;
+    std::uint64_t* vectors = nullptr;
+  };
+  const A64Frame* hle_frame(const std::uint64_t* x) const {
+    return x && hle_a64_.x == x ? &hle_a64_ : nullptr;
+  }
+  A64Frame hle_a64_;
   GuestThread* hle_thread_ = nullptr;
   std::exception_ptr hle_exception_;
 };

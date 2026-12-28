@@ -393,6 +393,16 @@ TEST_CASE("APKs and archives are read through miniz from files and memory") {
   CHECK_THROWS(archive.extract(*dex, [](auto) {}, stop.get_token()));
 }
 
+TEST_CASE("a folder import ignores APKs inside the game's cache") {
+  Directory d;
+  apk(d.root / "game.apk", "com.example.game", 7);
+  fs::create_directories(d.root / ".venture-cache");
+  apk(d.root / ".venture-cache/previous.apk", "com.example.older", 1);
+  const auto found = import::open_local(d.root);
+  REQUIRE(found.size() == 1);
+  CHECK(found.front()->manifest.package == "com.example.game");
+}
+
 TEST_CASE("loose import streams small and resumed expansion files and detects a changed size") {
   Directory d;
   const auto game = d.root / "game.apk";

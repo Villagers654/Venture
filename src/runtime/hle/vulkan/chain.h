@@ -28,12 +28,11 @@ VkFormat take_guest_depth_format(VkFormat host);
 // Tests: substitute even where the host attaches D24 (when it attaches D32).
 void force_depth_alias(bool forced);
 
-class Chain {
+// Scalar rewrites also apply to borrowed inputs. Keep their context
+// separate so in-JIT calls never construct or destroy ownership vectors.
+class TranslationContext {
  public:
-  Chain();
-  // Deferred queue calls outlive Invocation: also own ABI-identical leaf
-  // arrays that ordinary synchronous translation is allowed to borrow.
-  void retain_input_arrays() { retain_arrays_ = true; }
+  TranslationContext();
   void set_physical(VkPhysicalDevice physical) { physical_ = physical; device_ = VK_NULL_HANDLE; command_ = VK_NULL_HANDLE; density_.reset(); }
   void set_device(VkDevice device) { device_ = device; command_ = VK_NULL_HANDLE; physical_ = VK_NULL_HANDLE; density_.reset(); }
   void set_command(VkCommandBuffer command) { command_ = command; device_ = VK_NULL_HANDLE; physical_ = VK_NULL_HANDLE; density_.reset(); }
@@ -41,6 +40,24 @@ class Chain {
   void translate_stages(VkPipelineStageFlags& flags);
   void translate_stages(VkPipelineStageFlags2& flags);
   void translate_layout(VkImageLayout& layout) { density_layout(layout); }
+
+ protected:
+  VkDevice device_{};
+  VkCommandBuffer command_{};
+  VkPhysicalDevice physical_{};
+  std::optional<bool> density_;
+  void depth_format(VkFormat& value);
+  bool density_enabled();
+  void density_layout(VkImageLayout& value);
+  void density_stages(VkPipelineStageFlags& value);
+  void density_stages(VkPipelineStageFlags2& value);
+};
+
+class Chain : public TranslationContext {
+ public:
+  // Deferred queue calls outlive Invocation: also own ABI-identical leaf
+  // arrays that ordinary synchronous translation is allowed to borrow.
+  void retain_input_arrays() { retain_arrays_ = true; }
   const void* translate(const void* next);
   VkResult result() const { return result_; }
 
@@ -53,14 +70,7 @@ class Chain {
   VkResult result_ = VK_SUCCESS;
   bool retain_arrays_ = false;
   unsigned depth_ = 0;
-  VkDevice device_{};
-  VkCommandBuffer command_{};
-  VkPhysicalDevice physical_{};
-  std::optional<bool> density_;
-  void depth_format(VkFormat& value);
-  bool density_enabled();
   bool subsampled_kept();
-  void density_layout(VkImageLayout& value);
   void density_usage(VkImageUsageFlags& value);
   void density_usage(VkImageUsageFlags2KHR& value);
   void density_flags(VkImageCreateFlags& value);
@@ -68,8 +78,6 @@ class Chain {
   void density_sampler_flags(VkSamplerCreateFlags& value);
   void density_pipeline_flags(VkPipelineCreateFlags& value);
   void density_pipeline_flags(VkPipelineCreateFlags2& value);
-  void density_stages(VkPipelineStageFlags& value);
-  void density_stages(VkPipelineStageFlags2& value);
   void density_access(VkAccessFlags& value);
   void density_access(VkAccessFlags2& value);
   void translate_members(VkBaseOutStructure* base);

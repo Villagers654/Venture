@@ -1,4 +1,5 @@
 #include "xr/guest_images.h"
+#include "xr/image_commands.h"
 #include "common/log.h"
 #include "core/wait.h"
 #include "hle/vulkan/internal.h"
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -19,7 +21,14 @@ void checked(VkResult result, const char *operation) {
     throw std::runtime_error(operation);
 }
 } // namespace
-struct GuestImages::Impl {
+struct GuestImages::Impl : ImageCommands {
+  using ImageCommands::ImageCommands;
+
+  const PFN_vkGetFenceStatus vkGetFenceStatus = fn<PFN_vkGetFenceStatus>("vkGetFenceStatus");
+  const PFN_vkCmdBlitImage vkCmdBlitImage = fn<PFN_vkCmdBlitImage>("vkCmdBlitImage");
+  const PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties =
+      fn<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
+
   inline static std::mutex registry_mutex;
   inline static std::set<Impl *> registry;
   static void release_device(VkDevice device) {
@@ -29,8 +38,6 @@ struct GuestImages::Impl {
         impl->release();
   }
   std::mutex mutex;
-  XrGraphicsBindingVulkanKHR binding;
-  PFN_vkGetInstanceProcAddr get;
   XrSwapchainCreateInfo info;
   VkQueue queue{};
   VkCommandPool pool{};
@@ -65,11 +72,34 @@ struct GuestImages::Impl {
   std::vector<std::uint8_t> slot_owned;
   std::vector<StagedImage> staged;
   std::uint64_t bytes = 0;
-  template <class T> T fn(const char *name) const {
-    return reinterpret_cast<T>(get(binding.instance, name));
+
+  // Format features are fixed for this binding's physical device. Only
+  // blits need them. Keep the source and last distinct target under mutex.
+  struct Features {
+    VkFormat format;
+    VkFormatFeatureFlags flags;
+  };
+  std::optional<Features> source_features, target_features;
+  VkFormatFeatureFlags features(VkFormat format) {
+    auto &entry = format == VkFormat(info.format) ? source_features : target_features;
+    if (!entry || entry->format != format) {
+      VkFormatProperties properties{};
+      vkGetPhysicalDeviceFormatProperties(binding.physicalDevice, format, &properties);
+      entry = Features{format, properties.optimalTilingFeatures};
+    }
+    return entry->flags;
   }
-  void begin(const XrGraphicsBindingVulkanKHR &, PFN_vkGetInstanceProcAddr, const XrSwapchainCreateInfo &,
-             bool staged, std::uint32_t count);
+  std::optional<VkFilter> blit_filter(VkFormat target, bool scaled) {
+    const auto source = features(VkFormat(info.format));
+    if (!(source & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+        !(features(target) & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+      return std::nullopt;
+    // Scale color linearly where supported. Keep depth and 1:1 conversions exact.
+    return scaled && aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+                   (source & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+               ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+  }
+  void begin(const XrSwapchainCreateInfo &, bool staged, std::uint32_t count);
   void make_pass(Pass &pass) {
     VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
                                    VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
@@ -104,7 +134,7 @@ struct GuestImages::Impl {
     if (!binding.device)
       return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     if (slot.pass.pending &&
-        fn<PFN_vkGetFenceStatus>("vkGetFenceStatus")(binding.device, slot.pass.fence) == VK_NOT_READY) {
+        vkGetFenceStatus(binding.device, slot.pass.fence) == VK_NOT_READY) {
       if (!slot.extra.command) make_pass(slot.extra);
       const auto result = wait(slot, slot.extra, XR_INFINITE_DURATION);
       if (result != XR_SUCCESS) return result;
@@ -122,8 +152,7 @@ struct GuestImages::Impl {
     if (!pass.pending)
       return XR_SUCCESS;
     const auto start = pass.timed ? monotonic_ns() : 0;
-    const auto result = fn<PFN_vkWaitForFences>("vkWaitForFences")(
-        binding.device, 1, &pass.fence, VK_TRUE, std::uint64_t(timeout));
+    const auto result = vkWaitForFences(binding.device, 1, &pass.fence, VK_TRUE, std::uint64_t(timeout));
     if (result == VK_TIMEOUT)
       return XR_TIMEOUT_EXPIRED;
     if (result != VK_SUCCESS)
@@ -133,7 +162,7 @@ struct GuestImages::Impl {
       std::uint64_t ticks[2]{};
       const auto index = std::uint32_t(&slot - slots.data());
       pass.sample.wait_ns = monotonic_ns() - start;
-      if (fn<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(
+      if (vkGetQueryPoolResults(
               binding.device, queries, 2 * index, 2, sizeof(ticks), ticks,
               sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         pass.sample.vk_begin_ns =
@@ -184,13 +213,9 @@ struct GuestImages::Impl {
     binding.device = VK_NULL_HANDLE;
   }
 };
-void GuestImages::Impl::begin(const XrGraphicsBindingVulkanKHR &binding_, PFN_vkGetInstanceProcAddr get_,
-                              const XrSwapchainCreateInfo &info_, bool staged, std::uint32_t count) {
+void GuestImages::Impl::begin(const XrSwapchainCreateInfo &info_, bool staged, std::uint32_t count) {
   auto &s = *this;
-  const auto &binding = binding_;
   const auto &info = info_;
-  s.binding = binding;
-  s.get = get_;
   s.info = info;
   s.info.next = nullptr;
   s.staged_mode = staged;
@@ -251,9 +276,9 @@ void GuestImages::Impl::begin(const XrGraphicsBindingVulkanKHR &binding_, PFN_vk
 GuestImages::GuestImages(const XrGraphicsBindingVulkanKHR &binding,
                          PFN_vkGetInstanceProcAddr get,
                          const XrSwapchainCreateInfo &info, bool staged)
-    : impl_(std::make_unique<Impl>()) {
+    : impl_(std::make_unique<Impl>(binding, get)) {
   auto &s = *impl_;
-  s.begin(binding, get, info, staged, info.createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT ? 1u : 3u);
+  s.begin(info, staged, info.createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT ? 1u : 3u);
   VkPhysicalDeviceMemoryProperties memory{};
   s.fn<PFN_vkGetPhysicalDeviceMemoryProperties>(
       "vkGetPhysicalDeviceMemoryProperties")(binding.physicalDevice, &memory);
@@ -342,9 +367,7 @@ GuestImages::GuestImages(const XrGraphicsBindingVulkanKHR &binding,
                 binding.device, slot.image, slot.memory, 0),
             "Guest image binding");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    checked(s.fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(slot.pass.command,
-                                                                   &begin),
-            "Guest initialization begin");
+    checked(s.vkBeginCommandBuffer(slot.pass.command, &begin), "Guest initialization begin");
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.image = slot.image;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -354,21 +377,18 @@ GuestImages::GuestImages(const XrGraphicsBindingVulkanKHR &binding,
     barrier.dstAccessMask =
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.subresourceRange = {s.aspects, 0, info.mipCount, 0, ci.arrayLayers};
-    s.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
+    s.vkCmdPipelineBarrier(
         slot.pass.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
         &barrier);
-    checked(s.fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(slot.pass.command),
-            "Guest initialization end");
+    checked(s.vkEndCommandBuffer(slot.pass.command), "Guest initialization end");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &slot.pass.command;
     HostQueueLock queue(session().uses_shared_gpu);
     if (!queue)
       throw XR_ERROR_RUNTIME_FAILURE;
-    checked(s.fn<PFN_vkQueueSubmit>("vkQueueSubmit")(s.queue, 1, &submit,
-                                                     slot.pass.fence),
-            "Guest initialization submit");
+    checked(s.vkQueueSubmit(s.queue, 1, &submit, slot.pass.fence), "Guest initialization submit");
     slot.pass.pending = true;
     s.exposed.push_back(
         {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, slot.image});
@@ -379,10 +399,10 @@ GuestImages::GuestImages(const XrGraphicsBindingVulkanKHR &binding,
 }
 GuestImages::GuestImages(const XrGraphicsBindingVulkanKHR &binding, PFN_vkGetInstanceProcAddr get,
                          const XrSwapchainCreateInfo &info, std::span<const VkImage> external, bool sampled)
-    : impl_(std::make_unique<Impl>()) {
+    : impl_(std::make_unique<Impl>(binding, get)) {
   auto &s = *impl_;
   s.external = true;
-  s.begin(binding, get, info, false, std::uint32_t(external.size()));
+  s.begin(info, false, std::uint32_t(external.size()));
   s.sampled = sampled && s.aspects == VK_IMAGE_ASPECT_COLOR_BIT;
   s.slot_owned.assign(external.size(), 0);
   for (std::size_t i = 0; i < external.size(); ++i) {
@@ -418,9 +438,8 @@ XrResult GuestImages::initialize(std::uint32_t index) {
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.subresourceRange = {s.aspects, 0, s.info.mipCount, 0, s.info.arraySize * s.info.faceCount};
-    s.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
-                                                           nullptr, 1, &barrier);
+    s.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           0, 0, nullptr, 0, nullptr, 1, &barrier);
     return XR_SUCCESS;
   });
 }
@@ -452,30 +471,28 @@ XrResult GuestImages::submit(std::uint32_t index, const Commands &commands) {
   const bool timed = s.queries && &pass == &slot.pass;
   const auto start = timed ? monotonic_ns() : 0;
   try {
-    checked(s.fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(pass.command, 0), "Guest pass reset");
+    checked(s.vkResetCommandBuffer(pass.command, 0), "Guest pass reset");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    checked(s.fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(pass.command, &bi), "Guest pass begin");
+    checked(s.vkBeginCommandBuffer(pass.command, &bi), "Guest pass begin");
     if (timed) {
-      s.fn<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(pass.command, s.queries, 2 * index, 2);
-      s.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(pass.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                                           s.queries, 2 * index);
+      s.vkCmdResetQueryPool(pass.command, s.queries, 2 * index, 2);
+      s.vkCmdWriteTimestamp(pass.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries, 2 * index);
     }
     result = commands(pass.command, slot.image, s.layout);
     if (timed)
-      s.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(pass.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                                           s.queries, 2 * index + 1);
+      s.vkCmdWriteTimestamp(pass.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, 2 * index + 1);
     // Ended either way, so the next reset starts from the executable state.
-    checked(s.fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(pass.command), "Guest pass end");
+    checked(s.vkEndCommandBuffer(pass.command), "Guest pass end");
     if (result != XR_SUCCESS)
       return result;
-    checked(s.fn<PFN_vkResetFences>("vkResetFences")(s.binding.device, 1, &pass.fence), "Guest pass fence reset");
+    checked(s.vkResetFences(s.binding.device, 1, &pass.fence), "Guest pass fence reset");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &pass.command;
     HostQueueLock lock(session().uses_shared_gpu);
     if (!lock)
       return XR_ERROR_RUNTIME_FAILURE;
-    checked(s.fn<PFN_vkQueueSubmit>("vkQueueSubmit")(s.queue, 1, &submit, pass.fence), "Guest pass submit");
+    checked(s.vkQueueSubmit(s.queue, 1, &submit, pass.fence), "Guest pass submit");
     pass.pending = true;
     if (timed) {
       pass.timed = true;
@@ -520,19 +537,12 @@ XrResult GuestImages::copy(std::uint32_t index, VkImage target,
   const bool timed = s.queries && &pass == &slot.pass;
   const auto start = timed ? monotonic_ns() : 0;
   try {
-    checked(
-        s.fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(pass.command, 0),
-        "Guest copy reset");
+    checked(s.vkResetCommandBuffer(pass.command, 0), "Guest copy reset");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    checked(s.fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(pass.command,
-                                                                   &bi),
-            "Guest copy begin");
+    checked(s.vkBeginCommandBuffer(pass.command, &bi), "Guest copy begin");
     if (timed) {
-      s.fn<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(
-          pass.command, s.queries, 2 * index, 2);
-      s.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(
-          pass.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries,
-          2 * index);
+      s.vkCmdResetQueryPool(pass.command, s.queries, 2 * index, 2);
+      s.vkCmdWriteTimestamp(pass.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries, 2 * index);
     }
     // The host chain has a single level (see prepare_swapchains); copy the base.
     constexpr std::uint32_t host_mips = 1;
@@ -549,18 +559,9 @@ XrResult GuestImages::copy(std::uint32_t index, VkImage target,
               : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
       b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
       b.subresourceRange = {s.aspects, 0, levels, 0, count};
-      s.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
+      s.vkCmdPipelineBarrier(
           pass.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    };
-    const auto blittable = [&] {
-      VkFormatProperties source_properties{}, target_properties{};
-      const auto properties = s.fn<PFN_vkGetPhysicalDeviceFormatProperties>(
-          "vkGetPhysicalDeviceFormatProperties");
-      properties(s.binding.physicalDevice, VkFormat(s.info.format), &source_properties);
-      properties(s.binding.physicalDevice, format, &target_properties);
-      return (source_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-             (target_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
     };
     if (s.staged_mode) {
       // Provider staging: one 2D image per layer, GLES rows (row 0 at the
@@ -570,14 +571,8 @@ XrResult GuestImages::copy(std::uint32_t index, VkImage target,
           staged.layouts.size() != layer_count || s.info.sampleCount != 1 ||
           s.aspects != VK_IMAGE_ASPECT_COLOR_BIT)
         return XR_ERROR_RUNTIME_FAILURE;
-      if (!blittable())
-        return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
-      VkFormatProperties source_properties{};
-      s.fn<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(
-          s.binding.physicalDevice, VkFormat(s.info.format), &source_properties);
-      const auto filter = scaled && (source_properties.optimalTilingFeatures &
-                                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
-                              ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+      const auto filter = s.blit_filter(format, scaled);
+      if (!filter) return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
       barrier(target, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, host_mips, copied_layers);
       for (std::uint32_t layer = 0; layer < copied_layers; ++layer) {
@@ -592,9 +587,9 @@ XrResult GuestImages::copy(std::uint32_t index, VkImage target,
                                     : blit.srcOffsets[1];
         if (!flip_rows)
           std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
-        s.fn<PFN_vkCmdBlitImage>("vkCmdBlitImage")(
+        s.vkCmdBlitImage(
             pass.command, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, *filter);
         if (staged.idle_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
           barrier(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staged.idle_layout, 1, 1);
       }
@@ -621,7 +616,7 @@ XrResult GuestImages::copy(std::uint32_t index, VkImage target,
             copy.extent = {std::max(1u, s.info.width >> mip),
                            std::max(1u, s.info.height >> mip), 1};
           }
-          s.fn<PFN_vkCmdCopyImage>("vkCmdCopyImage")(
+          s.vkCmdCopyImage(
               pass.command, slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
               target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
               std::uint32_t(regions.size()), regions.data());
@@ -634,19 +629,8 @@ XrResult GuestImages::copy(std::uint32_t index, VkImage target,
       if (s.info.sampleCount != 1 ||
           (s.aspects != VK_IMAGE_ASPECT_COLOR_BIT && format != VkFormat(s.info.format)))
         return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
-      if (!blittable())
-        return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
-      VkFormatProperties source_properties{};
-      s.fn<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(
-          s.binding.physicalDevice, VkFormat(s.info.format), &source_properties);
-      // Downscaling filters linearly where the format allows it; a 1:1
-      // conversion stays exact.
-      const auto filter =
-          scaled && s.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
-                  (source_properties.optimalTilingFeatures &
-                   VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
-              ? VK_FILTER_LINEAR
-              : VK_FILTER_NEAREST;
+      const auto filter = s.blit_filter(format, scaled);
+      if (!filter) return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
       for (std::uint32_t mip = 0; mip < host_mips; ++mip) {
         VkImageBlit blit{};
         blit.srcSubresource = {s.aspects, mip, first_layer, copied_layers};
@@ -659,32 +643,25 @@ XrResult GuestImages::copy(std::uint32_t index, VkImage target,
                    : blit.srcOffsets[1];
         if (flip_rows)
           std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
-        s.fn<PFN_vkCmdBlitImage>("vkCmdBlitImage")(
+        s.vkCmdBlitImage(
             pass.command, slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
+            target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, *filter);
       }
     }
     barrier(slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.layout, s.info.mipCount, layer_count);
     barrier(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, s.layout, host_mips, copied_layers);
     }
     if (timed)
-      s.fn<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(
-          pass.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries,
-          2 * index + 1);
-    checked(s.fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(pass.command),
-            "Guest copy end");
-    checked(s.fn<PFN_vkResetFences>("vkResetFences")(s.binding.device, 1,
-                                                     &pass.fence),
-            "Guest copy fence reset");
+      s.vkCmdWriteTimestamp(pass.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, 2 * index + 1);
+    checked(s.vkEndCommandBuffer(pass.command), "Guest copy end");
+    checked(s.vkResetFences(s.binding.device, 1, &pass.fence), "Guest copy fence reset");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &pass.command;
     HostQueueLock lock(session().uses_shared_gpu);
     if (!lock)
       return XR_ERROR_RUNTIME_FAILURE;
-    checked(s.fn<PFN_vkQueueSubmit>("vkQueueSubmit")(s.queue, 1, &submit,
-                                                     pass.fence),
-            "Guest copy submit");
+    checked(s.vkQueueSubmit(s.queue, 1, &submit, pass.fence), "Guest copy submit");
     pass.pending = true;
     if (s.staged_mode)
       for (std::uint32_t layer = 0; layer < copied_layers; ++layer)
@@ -794,7 +771,7 @@ std::string GuestImages::sample_layers(std::uint32_t index, VkImage target, VkFo
     checked(s.fn<PFN_vkCreateFence>("vkCreateFence")(device, &fc, nullptr, &fence), "Layer check fence");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    checked(s.fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(command, &begin), "Layer check begin");
+    checked(s.vkBeginCommandBuffer(command, &begin), "Layer check begin");
     auto barrier = [&](VkImage image, VkImageLayout before, VkImageLayout after, std::uint32_t levels,
                        std::uint32_t layers) {
       VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -804,7 +781,7 @@ std::string GuestImages::sample_layers(std::uint32_t index, VkImage target, VkFo
       b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       b.srcAccessMask = b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
       b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers};
-      s.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
+      s.vkCmdPipelineBarrier(
           command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
           nullptr, 1, &b);
     };
@@ -844,21 +821,20 @@ std::string GuestImages::sample_layers(std::uint32_t index, VkImage target, VkFo
     host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     host.buffer = buffer;
     host.size = VK_WHOLE_SIZE;
-    s.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                                           VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host,
-                                                           0, nullptr);
-    checked(s.fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(command), "Layer check end");
+    s.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 0, nullptr, 1, &host, 0, nullptr);
+    checked(s.vkEndCommandBuffer(command), "Layer check end");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &command;
     {
       HostQueueLock lock(session().uses_shared_gpu);
       if (!lock) throw std::runtime_error("Layer check queue");
-      checked(s.fn<PFN_vkQueueSubmit>("vkQueueSubmit")(s.queue, 1, &submit, fence), "Layer check submit");
+      checked(s.vkQueueSubmit(s.queue, 1, &submit, fence), "Layer check submit");
     }
     in_flight = true;
     const auto waited =
-        s.fn<PFN_vkWaitForFences>("vkWaitForFences")(device, 1, &fence, VK_TRUE, 2'000'000'000ull);
+        s.vkWaitForFences(device, 1, &fence, VK_TRUE, 2'000'000'000ull);
     if (waited != VK_SUCCESS) throw std::runtime_error("Layer check wait");
     in_flight = false;
     void *mapped = nullptr;

@@ -85,12 +85,15 @@ struct Jit::Impl {
         const CodePtr current_codeptr = [this] {
             // RSB optimization
             const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A32JitState::RSB_PTR_MASK;
-            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
+            const u64 location = jit_state.GetUniqueHash();
+            if (location == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
                 jit_state.rsb_ptr = new_rsb_ptr;
                 return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
             }
 
-            return GetCurrentBlock();
+            return emitter.GetRunEntry(location, [this](IR::LocationDescriptor descriptor) {
+                return GetBasicBlock(descriptor).entrypoint;
+            });
         }();
         const u32 host_mxcsr = _mm_getcsr();
         HaltReason hr;
@@ -137,7 +140,13 @@ struct Jit::Impl {
 
     void Reset() {
         ASSERT(!jit_interface->is_executing);
+        // Reset clears the halt word as well as the guest registers.
+        // A worker can change owners before it enters the JIT to apply
+        // queued edits. Keep those edits armed across the reset.
+        std::lock_guard lock{invalidation_mutex};
         jit_state = {};
+        if (invalidate_entire_cache || !invalid_cache_ranges.empty())
+            HaltExecution(HaltReason::CacheInvalidation);
     }
 
     void HaltExecution(HaltReason hr) {
@@ -270,9 +279,16 @@ private:
         auto const arch_descriptor = A32::LocationDescriptor{descriptor};
         SetCompilePhase(CompilePhase::Decode);
         ir_block.Reset(arch_descriptor);
-        A32::Translate(ir_block, arch_descriptor, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
+        A32::InlineCall call{conf.callbacks, leaf_sites};
+        const bool fold = conf.inline_leaf_calls && conf.arch_version >= A32::ArchVersion::v7 &&
+                          conf.check_halt_on_memory_access && !conf.enable_cycle_counting &&
+                          !arch_descriptor.SingleStepping() && !conf.enable_block_frame_chain &&
+                          !conf.very_verbose_debugging_output && !conf.profile_cookie && !conf.profile_function_links;
+        A32::Translate(ir_block, arch_descriptor, conf.callbacks,
+                       {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions,
+                        conf.enable_cycle_counting, fold ? &call : nullptr});
         Optimization::Optimize(ir_block, conf, polyfill_options);
-        const auto emitted = emitter.Emit(ir_block);
+        const auto emitted = emitter.Emit(ir_block, call);
         SetCompilePhase(CompilePhase::Finalize);
         timing.Complete();
         return emitted;
@@ -293,6 +309,7 @@ private:
             if (invalidate_entire_cache) {
                 block_of_code.ClearCache();
                 emitter.ClearCache();
+                leaf_sites = {};
             } else {
                 emitter.InvalidateCacheRanges(invalid_cache_ranges);
             }
@@ -305,6 +322,7 @@ private:
     A32JitState jit_state;
     BlockOfCode block_of_code;
     A32EmitX64 emitter;
+    A32::InlineCall::History leaf_sites{};
     Optimization::PolyfillOptions polyfill_options;
     // Keep it here in order to not mess with initializer lists
     const A32::UserConfig conf;

@@ -39,6 +39,7 @@ void start_client(const fs::path &root);
 struct Game {
   // `package` is what the shortcut launches (paths::safe_launch_target).
   std::string package, name, art_id;
+  fs::path art_directory;  // falls back to the library-wide directory for older handoffs
 };
 struct Result {
   bool pending = false;

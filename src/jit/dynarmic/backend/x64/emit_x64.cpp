@@ -51,14 +51,6 @@ EmitX64::EmitX64(BlockOfCode& code)
 
 EmitX64::~EmitX64() = default;
 
-std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescriptor descriptor) const {
-    const auto iter = block_descriptors.find(descriptor);
-    if (iter == block_descriptors.end()) {
-        return std::nullopt;
-    }
-    return iter->second;
-}
-
 // Binary search the host-address range index for each sampled address: O(M log N)
 // instead of scanning every compiled block on the guest thread.
 void EmitX64::ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* locations, std::size_t count) const {
@@ -127,8 +119,7 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
 
     code.mov(index_reg.cvt32(), dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_rsb_ptr]);
     code.mov(loc_desc_reg, target.Value());
-    patch_information[target].mov_rcx.push_back(code.getCurr());
-    RecordLinkSite(3, target);
+    RecordLinkSite(PortableLink::Type::MovRcx, target);
     EmitPatchMovRcx(target_code_ptr);
     code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
     code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
@@ -318,26 +309,9 @@ void EmitX64::EmitAddCycles(size_t cycles) {
     code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
 }
 
-Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool flags_available, bool carry_inverted) {
-    Xbyak::Label pass;
-
-    if (!flags_available) {
-        code.mov(eax, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
-        code.LoadRequiredFlagsForCondFromRax(cond);
-    } else if (carry_inverted) {
-        // CF is the borrow: HI/LS map to JA/JBE directly, CS/CC swap.
-        if (cond == IR::Cond::CS) {
-            code.jnc(pass);
-            return pass;
-        }
-        if (cond == IR::Cond::CC) {
-            code.jc(pass);
-            return pass;
-        }
-    } else if (cond == IR::Cond::HI || cond == IR::Cond::LS) {
-        code.cmc();
-    }
-
+// A local label can use rel8. An absolute target always uses rel32.
+template<typename Target>
+static void BranchOnCondition(BlockOfCode& code, IR::Cond cond, const Target& pass) {
     switch (cond) {
     case IR::Cond::EQ:
         code.jz(pass);
@@ -384,6 +358,27 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool flags_available, bool carry_i
     default:
         UNREACHABLE();
     }
+}
+
+Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool flags_available, bool carry_inverted, CodePtr target) {
+    if (!flags_available) {
+        code.mov(eax, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+        code.LoadRequiredFlagsForCondFromRax(cond);
+    } else if (carry_inverted) {
+        // CF is the borrow: HI/LS map to JA/JBE directly, CS/CC swap.
+        if (cond == IR::Cond::CS)
+            cond = IR::Cond::CC;
+        else if (cond == IR::Cond::CC)
+            cond = IR::Cond::CS;
+    } else if (cond == IR::Cond::HI || cond == IR::Cond::LS) {
+        code.cmc();
+    }
+
+    Xbyak::Label pass;
+    if (target)
+        BranchOnCondition(code, cond, target);
+    else
+        BranchOnCondition(code, cond, pass);
     return pass;
 }
 
@@ -407,45 +402,42 @@ EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& de
     return block_desc;
 }
 
+void EmitX64::EmitPatch(PortableLink::Type type, const IR::LocationDescriptor& target, CodePtr target_code) {
+    switch (type) {
+    case PortableLink::Type::Jg:     EmitPatchJg(target, target_code); break;
+    case PortableLink::Type::Jz:     EmitPatchJz(target, target_code); break;
+    case PortableLink::Type::Jmp:    EmitPatchJmp(target, target_code); break;
+    case PortableLink::Type::MovRcx: EmitPatchMovRcx(target_code); break;
+    case PortableLink::Type::JccRel32: {
+        // Compact links only. Both the target and the unlinked exit live
+        // in this code cache. Leave the original condition untouched.
+        const auto dest = target_code ? target_code : patch_information.at(target).unlinked_exit;
+        const auto displacement = static_cast<const u8*>(dest) - (code.getCurr() + 4);
+        ASSERT(static_cast<s32>(displacement) == displacement);
+        code.dd(static_cast<u32>(displacement));
+        break;
+    }
+    }
+}
+
 void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
-    // Venture: find, not operator[]: most newly compiled blocks have no jumps waiting on them, and inserting an empty
-    // entry (four vectors) per block only grew the map.
     const auto found = patch_information.find(target_desc);
     if (found == patch_information.end())
         return;
     const CodePtr save_code_ptr = code.getCurr();
-    const PatchInformation& patch_info = found->second;
-
-    for (CodePtr location : patch_info.jg) {
-        code.SetCodePtr(location);
-        EmitPatchJg(target_desc, target_code_ptr);
+    for (const auto& site : found->second.sites) {
+        code.SetCodePtr(code.getCode() + site.offset);
+        EmitPatch(site.type, target_desc, target_code_ptr);
     }
-
-    for (CodePtr location : patch_info.jz) {
-        code.SetCodePtr(location);
-        EmitPatchJz(target_desc, target_code_ptr);
-    }
-
-    for (CodePtr location : patch_info.jmp) {
-        code.SetCodePtr(location);
-        EmitPatchJmp(target_desc, target_code_ptr);
-    }
-
-    for (CodePtr location : patch_info.mov_rcx) {
-        code.SetCodePtr(location);
-        EmitPatchMovRcx(target_code_ptr);
-    }
-
     code.SetCodePtr(save_code_ptr);
 }
 
 void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
-    if (patch_information.count(target_desc)) {
-        Patch(target_desc, nullptr);
-    }
+    Patch(target_desc, nullptr);
 }
 
 void EmitX64::ClearCache() {
+    run_valid.reset();
     block_descriptors.clear();
     block_ranges_by_addr.clear();
     block_ranges_dirty = false;
@@ -460,6 +452,11 @@ void EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDe
     code.EnableWriting();
     for (const auto& descriptor : locations) {
         if (auto const it = block_descriptors.find(descriptor); it != block_descriptors.end()) {
+            // Invalidate the same descriptor in both maps. A colliding
+            // resume from a different mode or PC remains valid.
+            const auto index = RunIndex(descriptor.Value());
+            if (run_valid[index] && run_entries[index].location == descriptor.Value())
+                run_valid[index] = false;
             Unpatch(descriptor);
             block_descriptors.erase(it);
             erased = true;

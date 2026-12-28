@@ -41,6 +41,40 @@ TEST_CASE("Memory pressure: GPU memory against its budget") {
   CHECK(classify_gpu(97 * GiB / 10, 10 * GiB, Level::critical) == Level::critical);
 }
 
+TEST_CASE("Memory pressure: budget drops and growth reserve the next scene, with hysteresis") {
+  using venture::memory_pressure::GpuReserve;
+  GpuReserve r;
+  constexpr auto budget = 4 * GiB;
+  // Available MiB in successive one-second samples of a synthetic load.
+  // The optional work should stop while there is still room to return
+  // scratch, before the reactive 95% threshold.
+  constexpr unsigned trace[]{1600, 1200, 940, 600, 300, 140};
+  int reserve = -1, tight = -1, second = 0;
+  for (const auto free : trace) {
+    const auto usage = budget - free * MiB;
+    if (r.sample(usage, budget) && reserve < 0) reserve = second;
+    if (classify_gpu(usage, budget, Level::normal) >= Level::tight && tight < 0) tight = second;
+    CHECK(r.target <= budget / 6);
+    ++second;
+  }
+  CHECK(reserve == 3);
+  CHECK(tight == 5);
+  MESSAGE("4 GiB transition: reserve at ", trace[3], " MiB free, reactive threshold at ", trace[5],
+          " MiB, lead ", tight - reserve, " samples");
+  CHECK(r.sample(2 * GiB, budget));
+  CHECK(r.sample(2 * GiB, budget));
+  CHECK_FALSE(r.sample(2 * GiB, budget));
+  CHECK(r.sample(2 * GiB, 2200 * MiB));  // OS reduced the budget
+  CHECK_FALSE(r.sample(2 * GiB, 0));
+  CHECK(r.target == 0);
+  CHECK_FALSE(r.sample(3500 * MiB, budget));  // new device, no prior growth
+  CHECK_FALSE(r.sample(15 * GiB, 16 * GiB));
+  CHECK(r.target <= 768 * MiB);
+  CHECK_FALSE(r.sample(3500 * MiB, 0));
+  CHECK(r.sample(budget + 1, budget));
+  CHECK(classify_gpu(92 * GiB / 10, 10 * GiB, Level::reserve) == Level::normal);
+}
+
 TEST_CASE("Memory pressure: the host reports its allocation headroom") {
   venture::platform::MemoryHeadroom room;
   REQUIRE(venture::platform::memory_headroom(room));

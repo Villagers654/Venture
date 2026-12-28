@@ -6,9 +6,9 @@
 #pragma once
 
 #include <array>
-#include <functional>
+#include <forward_list>
 #include <map>
-#include <memory>
+#include <memory_resource>
 #include <optional>
 #include <set>
 #include <vector>
@@ -17,6 +17,7 @@
 
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
+#include "dynarmic/backend/deferred_emits.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/ir/basic_block.h"
 
@@ -30,11 +31,9 @@ struct EmitConfig;
 class FastmemManager;
 class FpsrManager;
 
-using SharedLabel = std::shared_ptr<oaknut::Label>;
-
-inline SharedLabel GenSharedLabel() {
-    return std::make_shared<oaknut::Label>();
-}
+// Pointers stay valid until the block has finished emitting, including
+// handlers appended while the deferred queue is being drained.
+using SharedLabel = oaknut::Label*;
 
 struct EmitContext {
     IR::Block& block;
@@ -43,8 +42,15 @@ struct EmitContext {
     EmittedBlockInfo& ebi;
     FpsrManager& fpsr;
     FastmemManager& fastmem;
+    RegisterUses& uses;
 
-    std::vector<std::function<void()>> deferred_emits;
+    DeferredStorage handlers{};
+    std::pmr::forward_list<oaknut::Label> labels{&handlers.resource};
+    DeferredEmits deferred_emits{handlers};
+
+    SharedLabel GenSharedLabel() {
+        return &labels.emplace_front();
+    }
 
     // Venture: A64 terminal choices (PrepareA64Terminal). known_return is the
     // single pushed return location a PopRSBHint exit links to directly.
@@ -83,20 +89,6 @@ struct EmitContext {
         std::optional<RegAlloc::Remat> remat;
     };
     std::map<const IR::Inst*, std::vector<ColdStateStore>> cold_state{};
-
-    // Venture: address folding (FoldA64Addresses). An access addressed as
-    // [base, #imm] or [base, index, LSL #shift]; the add and a folded index
-    // shift alias their first operand and emit nothing.
-    struct FoldedAddress {
-        std::size_t base_arg = 0;  // the add's base operand
-        std::optional<s64> imm;
-        std::optional<IR::Value> index;
-        u8 shift = 0;
-        const IR::Inst* shift_inst = nullptr;
-    };
-    std::map<const IR::Inst*, FoldedAddress> folded_accesses{};  // by access
-    std::map<const IR::Inst*, const IR::Inst*> folded_adds{};     // add -> access
-    std::set<const IR::Inst*> folded_shifts{};
 
     // Venture: LowLaneAliasing lane-0 VectorGetElement32/64 values that share
     // their dead source vector's location: the bits above them are other lanes.

@@ -3,24 +3,30 @@ package com.venture.runtime;
 import android.content.pm.*;
 import android.content.*;
 import android.os.Bundle;
+import com.venture.runtime.ManifestProperties.Kind;
 import java.util.*;
 
 /**
  * Installed APK metadata, parsed from its original binary AndroidManifest.xml.
  */
 public final class PackageModel {
+  public final ManifestProperties properties = new ManifestProperties();
   public final PackageInfo info = new PackageInfo();
   public final List<ActivityInfo> activities = new ArrayList<>();
+  private sealed interface DeclaredFilter {}
   public record ActivityFilter(ActivityInfo activity, Set<String> actions, Set<String> categories,
-                               boolean hasData, int priority) {}
+                               boolean hasData, int priority) implements DeclaredFilter {}
   public final List<ActivityFilter> activityFilters = new ArrayList<>();
   private final Map<ActivityFilter, IntentFilter> matchers = new IdentityHashMap<>();
   public final List<ProviderInfo> providers = new ArrayList<>();
   public final List<ServiceInfo> services = new ArrayList<>();
-  // Manifest receivers, for their component information and enabled state.
+  // Declared receivers can be queried even without a live broadcast service.
   public final List<ActivityInfo> receivers = new ArrayList<>();
-  public record ServiceFilter(ServiceInfo service, IntentFilter filter) {}
+  public record ServiceFilter(ServiceInfo service, IntentFilter filter) implements DeclaredFilter {}
   public final List<ServiceFilter> serviceFilters = new ArrayList<>();
+  private record ComponentFilter(ComponentInfo component, IntentFilter filter) implements DeclaredFilter {}
+  private final List<ComponentFilter> receiverFilters = new ArrayList<>();
+  private final List<ComponentFilter> providerFilters = new ArrayList<>();
   public final Set<String> permissions = new HashSet<>();
   // <permission> defines metadata. Only <uses-permission> adds a request.
   private final Map<String, PermissionInfo> definitions = new HashMap<>();
@@ -33,10 +39,10 @@ public final class PackageModel {
   }
   public String launcher;
   public PackageModel(byte[] binary) {
-    this(BinaryResources.xml(binary));
+    this(BinaryResources.manifest(binary));
   }
   public PackageModel(byte[] binary, byte[] resources) {
-    this(BinaryResources.xml(binary), new java.util.function.IntFunction<BinaryResources.Value>() {
+    this(BinaryResources.manifest(binary), new java.util.function.IntFunction<BinaryResources.Value>() {
       private ResourceTable table;
       public BinaryResources.Value apply(int id) {
         if ((id >>> 24) == 1) return SystemAssets.table().nonConfigurationValue(id);
@@ -96,7 +102,7 @@ public final class PackageModel {
     app.name = app.className;
     app.enabled = application.integer("enabled", 1) != 0;
     app.processName = processName(application.text("process", info.packageName));
-    app.metaData = metadata(application, resources);
+    app.metaData = metadata(application, resources, Kind.APPLICATION, null);
     label(app, application);
     app.theme = application.integer("theme", 0);
     app.flags = application.integer("debuggable", 0) != 0 ? ApplicationInfo.FLAG_DEBUGGABLE : 0;
@@ -116,7 +122,7 @@ public final class PackageModel {
         String target = n.text("targetActivity", null);
         a.targetActivity = target == null ? null : qualified(target);
         a.applicationInfo = app;
-        a.metaData = metadata(n, resources);
+        a.metaData = metadata(n, resources, Kind.ACTIVITY, a.name);
         label(a, n);
         a.theme = n.integer("theme", app.theme);
         a.screenOrientation = n.integer("screenOrientation", -1);
@@ -136,78 +142,38 @@ public final class PackageModel {
         a.exported = n.integer("exported", 1) != 0;
         a.enabled = n.integer("enabled", 1) != 0 && application.integer("enabled", 1) != 0;
         activities.add(a);
-        for (var filter : n.children)
-          if (filter.name.equals("intent-filter")) {
-            Set<String> actions = new HashSet<>(), categories = new HashSet<>();
-            IntentFilter matcher = new IntentFilter();
-            // ComponentResolver.adjustPriority caps non-privileged APKs at zero.
-            matcher.setPriority(Math.min(filter.integer("priority", 0), 0));
-            boolean hasData = false;
-            try {
-              for (var child : filter.children) {
-                String name = child.text("name", "");
-                if (child.name.equals("action")) { actions.add(name); matcher.addAction(name); }
-                if (child.name.equals("category")) { categories.add(name); matcher.addCategory(name); }
-                hasData |= child.name.equals("data");
-                if (child.name.equals("data")) addData(matcher, child, resources);
-              }
-            } catch (RuntimeException invalid) {
-              // Never retain a partially parsed filter: it could match too broadly.
-              // Do not log data attributes (deep links can contain credentials).
-              android.util.Log.w("PackageModel", "Skipping unresolved intent-filter for " + a.name
-                  + " (" + invalid.getClass().getSimpleName() + ")");
-              continue;
-            }
-            var entry = new ActivityFilter(a, Set.copyOf(actions), Set.copyOf(categories), hasData, matcher.getPriority());
-            activityFilters.add(entry);
-            matchers.put(entry, matcher);
-          }
+        readFilters(n, a, Kind.ACTIVITY, resources);
       } else if (n.name.equals("service")) {
         ServiceInfo s = new ServiceInfo();
         s.name = qualified(n.text("name", ""));
         s.packageName = info.packageName;
         s.applicationInfo = app;
-        s.metaData = metadata(n, resources);
+        s.metaData = metadata(n, resources, Kind.SERVICE, s.name);
         s.permission = n.text("permission", null);
         s.processName = processName(n.text("process", app.processName));
         s.enabled = n.integer("enabled", 1) != 0 && app.enabled;
         s.exported = n.integer("exported", 0) != 0;
         s.mForegroundServiceType = n.integer("foregroundServiceType", 0);
         services.add(s);
-        for (var filter : n.children) {
-          if (!filter.name.equals("intent-filter")) continue;
-          var matcher = new IntentFilter();
-          matcher.setPriority(filter.integer("priority", 0));
-          try {
-            for (var child : filter.children) {
-              if (child.name.equals("action")) matcher.addAction(child.text("name", ""));
-              if (child.name.equals("category")) matcher.addCategory(child.text("name", ""));
-              if (child.name.equals("data")) addData(matcher, child, resources);
-            }
-          } catch (RuntimeException invalid) {
-            android.util.Log.w("PackageModel", "Skipping unresolved service filter for " + s.name
-                + " (" + invalid.getClass().getSimpleName() + ")");
-            continue;
-          }
-          serviceFilters.add(new ServiceFilter(s, matcher));
-        }
+        readFilters(n, s, Kind.SERVICE, resources);
       } else if (n.name.equals("receiver")) {
         ActivityInfo r = new ActivityInfo();
         r.name = qualified(n.text("name", ""));
         r.packageName = info.packageName;
         r.applicationInfo = app;
-        r.metaData = metadata(n, resources);
+        r.metaData = metadata(n, resources, Kind.RECEIVER, r.name);
         r.processName = processName(n.text("process", app.processName));
         r.enabled = n.integer("enabled", 1) != 0 && app.enabled;
         r.exported = n.integer("exported", 0) != 0;
         receivers.add(r);
+        readFilters(n, r, Kind.RECEIVER, resources);
       } else if (n.name.equals("provider")) {
         ProviderInfo p = new ProviderInfo();
         p.name = qualified(n.text("name", ""));
         p.packageName = info.packageName;
         p.applicationInfo = app;
         p.authority = n.text("authorities", "");
-        p.metaData = metadata(n, resources);
+        p.metaData = metadata(n, resources, Kind.PROVIDER, p.name);
         p.processName = processName(n.text("process", app.processName));
         p.enabled = n.integer("enabled", 1) != 0 && app.enabled;
         // targetSdk 17+ default; androidx FileProvider rejects an exported provider.
@@ -220,6 +186,7 @@ public final class PackageModel {
         p.writePermission = n.text("writePermission", permission);
         p.initOrder = n.integer("initOrder", 0);
         providers.add(p);
+        readFilters(n, p, Kind.PROVIDER, resources);
       }
     }
     providers.sort(Comparator.comparingInt((ProviderInfo p) -> p.initOrder).reversed());
@@ -235,12 +202,63 @@ public final class PackageModel {
       launcher = activity.targetActivity == null ? activity.name : activity.targetActivity;
     }
   }
+  private void readFilters(BinaryResources.Node node, ComponentInfo component, Kind kind,
+      java.util.function.IntFunction<BinaryResources.Value> resources) {
+    for (var filter : node.children) {
+      if (!filter.name.equals("intent-filter")) continue;
+      var matcher = new IntentFilter();
+      int priority = filter.integer("priority", 0);
+      // ComponentResolver caps positive activity priorities for ordinary applications.
+      matcher.setPriority(kind == Kind.ACTIVITY ? Math.min(priority, 0) : priority);
+      boolean hasData = false;
+      try {
+        for (var child : filter.children) {
+          switch (child.name) {
+            case "action" -> matcher.addAction(child.text("name", ""));
+            case "category" -> matcher.addCategory(child.text("name", ""));
+            case "data" -> {
+              hasData = true;
+              addData(matcher, child, resources);
+            }
+          }
+        }
+      } catch (RuntimeException invalid) {
+        // A partial filter may match too broadly. Do not log the data attributes.
+        android.util.Log.w("PackageModel", "Skipping unresolved intent-filter for " + component.name
+            + " (" + invalid.getClass().getSimpleName() + ")");
+        continue;
+      }
+      switch (kind) {
+        case ACTIVITY -> {
+          var entry = new ActivityFilter((ActivityInfo) component,
+              names(matcher.countActions(), matcher::getAction),
+              names(matcher.countCategories(), matcher::getCategory), hasData, matcher.getPriority());
+          activityFilters.add(entry);
+          matchers.put(entry, matcher);
+        }
+        case SERVICE -> serviceFilters.add(new ServiceFilter((ServiceInfo) component, matcher));
+        case RECEIVER -> receiverFilters.add(new ComponentFilter(component, matcher));
+        case PROVIDER -> providerFilters.add(new ComponentFilter(component, matcher));
+        default -> throw new AssertionError(kind);
+      }
+    }
+  }
+
+  private static Set<String> names(int count, java.util.function.IntFunction<String> get) {
+    if (count == 0) return Set.of();
+    if (count == 1) return Set.of(get.apply(0));
+    String[] names = new String[count];
+    Arrays.setAll(names, get);
+    return Set.of(names);
+  }
+
   private static String dataString(BinaryResources.Node data, String name,
       java.util.function.IntFunction<BinaryResources.Value> resources) {
     var value = data.attributes.get(name);
-    Set<Integer> seen = new HashSet<>();
+    Set<Integer> seen = null;
     // ParsedIntentInfoUtils uses TypedArray.getNonConfigurationString(..., 0).
     while (value != null && value.type() == 1 && value.data() != 0) {
+      if (seen == null) seen = new HashSet<>();
       if (!seen.add(value.data())) throw new IllegalArgumentException("Cyclic manifest resource");
       value = Objects.requireNonNull(resources.apply(value.data()));
     }
@@ -268,72 +286,121 @@ public final class PackageModel {
     }
   }
   public List<ResolveInfo> resolveActivities(Intent intent, int flags) {
-    Objects.requireNonNull(intent);
+    return resolve(intent, flags, activities, activityFilters);
+  }
+  private IntentFilter activityMatcher(ActivityFilter entry) {
+    var filter = matchers.get(entry);
+    if (filter != null || entry.hasData()) return filter;
+    // Retain the public ActivityFilter construction API used by host clients.
+    filter = new IntentFilter();
+    entry.actions().forEach(filter::addAction);
+    entry.categories().forEach(filter::addCategory);
+    filter.setPriority(entry.priority());
+    return filter;
+  }
+  public List<ResolveInfo> resolveServices(Intent intent, int flags) {
+    return resolve(intent, flags, services, serviceFilters);
+  }
+  public List<ResolveInfo> resolveReceivers(Intent intent, int flags) {
+    return resolve(intent, flags, receivers, receiverFilters);
+  }
+  public List<ResolveInfo> resolveProviders(Intent intent, int flags) {
+    return resolve(intent, flags, providers, providerFilters);
+  }
+
+  private static ResolveInfo resolved(ComponentInfo component) {
+    var result = new ResolveInfo();
+    if (component instanceof ActivityInfo activity) result.activityInfo = activity;
+    else if (component instanceof ServiceInfo service) result.serviceInfo = service;
+    else result.providerInfo = (ProviderInfo) component;
+    return result;
+  }
+
+  // Every query returns its own mutable list. Most have zero or one matching
+  // component, so defer building the deduplication map until a second match.
+  private List<ResolveInfo> resolve(Intent intent, int flags, List<? extends ComponentInfo> components,
+      List<? extends DeclaredFilter> filters) {
     ComponentName component = intent.getComponent();
     String pkg = component == null ? intent.getPackage() : component.getPackageName();
-    if (pkg != null && !info.packageName.equals(pkg)) return List.of();
+    boolean disabled = (flags & PackageManager.MATCH_DISABLED_COMPONENTS) != 0;
+    if (pkg != null && !info.packageName.equals(pkg) || !disabled && !info.applicationInfo.enabled)
+      return new ArrayList<>();
     if (component != null) {
-      for (var activity : activities) if (activity.enabled && activity.name.equals(component.getClassName())) {
-        var resolved = new ResolveInfo(); resolved.activityInfo = activity; return List.of(resolved);
+      String cls = component.getClassName();
+      for (int i = 0; i < components.size(); ++i) {
+        var candidate = components.get(i);
+        if ((disabled || candidate.enabled) && cls.equals(candidate.name)) {
+          var result = new ArrayList<ResolveInfo>(1);
+          result.add(resolved(candidate));
+          return result;
+        }
       }
-      return List.of();
+      return new ArrayList<>();
     }
-    // AOSP IntentResolver indexes global implicit queries by action, MIME type
-    // or scheme. With none of these, no candidate cut exists. A package query
-    // explicitly supplies candidates and may match a null action.
-    if (pkg == null && intent.getAction() == null && intent.getType() == null && intent.getScheme() == null)
-      return List.of();
-    String type = intent.resolveType(new ContentResolver());
-    var matches = new LinkedHashMap<String, ResolveInfo>();
-    for (var entry : activityFilters) {
-      if (!entry.activity().enabled) continue;
-      IntentFilter filter = matchers.get(entry);
-      if (filter == null) { // Retain the original public ActivityFilter construction API.
-        if (entry.hasData()) continue;
-        filter = new IntentFilter();
-        entry.actions().forEach(filter::addAction); entry.categories().forEach(filter::addCategory);
+    if (filters.isEmpty()) return new ArrayList<>();
+    String action = intent.getAction(), scheme = intent.getScheme(), type = intent.getType();
+    // With no action, MIME type or scheme a global implicit query has no
+    // candidate cut. A package query may still match a null action.
+    if (pkg == null && action == null && type == null && scheme == null) return new ArrayList<>();
+    if (type == null && "content".equals(scheme)) type = intent.resolveType(new ContentResolver());
+    boolean defaultOnly = (flags & PackageManager.MATCH_DEFAULT_ONLY) != 0;
+    var categories = intent.getCategories();
+    var data = intent.getData();
+    LinkedHashMap<String, ResolveInfo> matches = null;
+    ResolveInfo first = null;
+    String firstName = null;
+    for (int i = 0; i < filters.size(); ++i) {
+      ComponentInfo candidate;
+      IntentFilter filter;
+      switch (filters.get(i)) {
+        case ActivityFilter entry -> {
+          if (action != null && !entry.actions().contains(action)) continue;
+          candidate = entry.activity();
+          filter = activityMatcher(entry);
+          if (filter == null) continue;
+        }
+        case ServiceFilter entry -> {
+          candidate = entry.service();
+          filter = entry.filter();
+        }
+        case ComponentFilter entry -> {
+          candidate = entry.component();
+          filter = entry.filter();
+        }
       }
-      if ((flags & PackageManager.MATCH_DEFAULT_ONLY) != 0 && !filter.hasCategory("android.intent.category.DEFAULT")) continue;
-      int match = filter.match(intent.getAction(), type, intent.getScheme(), intent.getData(), intent.getCategories(), "PackageModel");
+      if (!disabled && !candidate.enabled) continue;
+      int match = filter.match(action, type, scheme, data, categories, "PackageModel");
       if (match < 0) continue;
-      var resolved = new ResolveInfo(); resolved.activityInfo = entry.activity(); resolved.priority = entry.priority();
-      resolved.match = match; resolved.isDefault = filter.hasCategory("android.intent.category.DEFAULT");
-      var previous = matches.get(entry.activity().name);
-      if (previous != null && RESOLVE_ORDER.compare(previous, resolved) <= 0) continue;
-      matches.put(entry.activity().name, resolved);
+      boolean isDefault = filter.hasCategory("android.intent.category.DEFAULT");
+      if (defaultOnly && !isDefault) continue;
+      var result = resolved(candidate);
+      result.priority = filter.getPriority();
+      result.match = match;
+      result.isDefault = isDefault;
+      if (first == null) {
+        firstName = candidate.name;
+        first = result;
+        continue;
+      }
+      if (matches == null) {
+        if (firstName.equals(candidate.name)) {
+          if (RESOLVE_ORDER.compare(first, result) > 0) first = result;
+          continue;
+        }
+        matches = new LinkedHashMap<>();
+        matches.put(firstName, first);
+      }
+      var previous = matches.get(candidate.name);
+      if (previous == null || RESOLVE_ORDER.compare(previous, result) > 0) matches.put(candidate.name, result);
+    }
+    if (matches == null) {
+      var results = new ArrayList<ResolveInfo>(first == null ? 0 : 1);
+      if (first != null) results.add(first);
+      return results;
     }
     var results = new ArrayList<>(matches.values());
     results.sort(RESOLVE_ORDER);
     return results;
-  }
-  public List<ResolveInfo> resolveServices(Intent intent, int flags) {
-    Objects.requireNonNull(intent);
-    ComponentName component = intent.getComponent();
-    String pkg = component == null ? intent.getPackage() : component.getPackageName();
-    if (!info.applicationInfo.enabled || pkg != null && !info.packageName.equals(pkg)) return List.of();
-    if (component != null) {
-      for (var service : services) if (service.enabled && service.name.equals(component.getClassName())) {
-        var result = new ResolveInfo(); result.serviceInfo = service; return List.of(result);
-      }
-      return List.of();
-    }
-    if (pkg == null && intent.getAction() == null && intent.getType() == null && intent.getScheme() == null)
-      return List.of();
-    String type = intent.resolveType(new ContentResolver());
-    var matches = new LinkedHashMap<String, ResolveInfo>();
-    for (var entry : serviceFilters) {
-      if (!entry.service().enabled) continue;
-      var filter = entry.filter();
-      if ((flags & PackageManager.MATCH_DEFAULT_ONLY) != 0 && !filter.hasCategory("android.intent.category.DEFAULT")) continue;
-      int match = filter.match(intent.getAction(), type, intent.getScheme(), intent.getData(), intent.getCategories(), "PackageModel");
-      if (match < 0) continue;
-      var result = new ResolveInfo(); result.serviceInfo = entry.service();
-      result.priority = filter.getPriority(); result.match = match;
-      result.isDefault = filter.hasCategory("android.intent.category.DEFAULT");
-      var previous = matches.get(entry.service().name);
-      if (previous == null || RESOLVE_ORDER.compare(previous, result) > 0) matches.put(entry.service().name, result);
-    }
-    var results = new ArrayList<>(matches.values()); results.sort(RESOLVE_ORDER); return results;
   }
   private static final Comparator<ResolveInfo> RESOLVE_ORDER =
       Comparator.comparingInt((ResolveInfo r) -> r.priority).reversed()
@@ -369,40 +436,57 @@ public final class PackageModel {
     }
   }
 
-  // AOSP ParsingPackageUtils.parseMetaData: android:resource keeps its id;
-  // android:value is read through the TypedArray, so a reference (such as
-  // @string/sentry_dsn) arrives resolved, as the string, boolean or number it names.
-  private static Bundle metadata(BinaryResources.Node n,
-      java.util.function.IntFunction<BinaryResources.Value> resources) {
+  // Both tags resolve android:value through the resource table, while
+  // android:resource keeps its id. Only <meta-data> belongs in the Bundle.
+  private Bundle metadata(BinaryResources.Node node,
+      java.util.function.IntFunction<BinaryResources.Value> resources, Kind kind, String owner) {
     Bundle out = new Bundle();
-    for (var c : n.children)
-      if (c.name.equals("meta-data")) {
-        String name = c.text("name", "");
-        BinaryResources.Value resource = c.attributes.get("resource");
-        if (resource != null && resource.data() != 0) {
-          out.putInt(name, resource.data());
-          continue;
-        }
-        BinaryResources.Value v = c.attributes.get("value");
-        Set<Integer> seen = new HashSet<>();
-        try {
-          while (v != null && v.type() == 1 && v.data() != 0 && seen.add(v.data()))
-            v = resources.apply(v.data());
-        } catch (RuntimeException e) {
-          // Without the resource table the id is all there is.
-        }
-        if (v == null)
-          continue;
-        int type = v.type();
-        if (type == 3)
-          out.putString(name, v.text());
-        else if (type == 18)
-          out.putBoolean(name, v.data() != 0);
-        else if (type == 4)
-          out.putFloat(name, Float.intBitsToFloat(v.data()));
-        else if (type == 1 || (type >= 16 && type <= 31))
-          out.putInt(name, v.data());
+    for (var child : node.children) {
+      boolean property = child.name.equals("property");
+      if (!property && !child.name.equals("meta-data")) continue;
+      String name = child.text("name", "");
+      if (property && name.isEmpty()) continue;
+      int resource = child.integer("resource", 0);
+      if (resource != 0) {
+        if (property) properties.add(kind, new PackageManager.Property(name, resource, true, info.packageName, owner));
+        else out.putInt(name, resource);
+        continue;
       }
+
+      var value = resolveValue(child.attributes.get("value"), resources);
+      if (value == null) continue;
+      int type = value.type(), data = value.data();
+      if (type == 3) {
+        if (property) properties.add(kind, new PackageManager.Property(name, value.text(), info.packageName, owner));
+        else out.putString(name, value.text());
+      } else if (type == 18) {
+        if (property) properties.add(kind, new PackageManager.Property(name, data != 0, info.packageName, owner));
+        else out.putBoolean(name, data != 0);
+      } else if (type == 4) {
+        float f = Float.intBitsToFloat(data);
+        if (property) properties.add(kind, new PackageManager.Property(name, f, info.packageName, owner));
+        else out.putFloat(name, f);
+      } else if (type >= 16 && type <= 31) {
+        if (property) properties.add(kind, new PackageManager.Property(name, data, false, info.packageName, owner));
+        else out.putInt(name, data);
+      } else if (!property && type == 1) {
+        // Preserve the previous metadata fallback on an unresolved reference.
+        out.putInt(name, data);
+      }
+    }
     return out;
+  }
+
+  private static BinaryResources.Value resolveValue(BinaryResources.Value value,
+      java.util.function.IntFunction<BinaryResources.Value> resources) {
+    if (value == null || value.type() != 1 || value.data() == 0) return value;
+    Set<Integer> seen = new HashSet<>();
+    try {
+      while (value != null && value.type() == 1 && value.data() != 0 && seen.add(value.data()))
+        value = resources.apply(value.data());
+    } catch (RuntimeException unavailable) {
+      // Keep the unresolved reference if the resource table is missing.
+    }
+    return value;
   }
 }

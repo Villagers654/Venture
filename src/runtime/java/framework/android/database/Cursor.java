@@ -29,6 +29,7 @@ public interface Cursor extends Closeable {
   int getColumnCount();
   byte[] getBlob(int columnIndex);
   String getString(int columnIndex);
+  void copyStringToBuffer(int columnIndex, CharArrayBuffer buffer);
   short getShort(int columnIndex);
   int getInt(int columnIndex);
   long getLong(int columnIndex);

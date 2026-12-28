@@ -116,6 +116,7 @@ void build_extensions(GlContextState& state) {
     if (!state.extension_string.empty()) state.extension_string += ' ';
     state.extension_string += name;
   }
+  state.buffer_storage = has_extension(state.extension_string, "GL_EXT_buffer_storage");
   state.extensions_ready = true;
   // What the game sees decides its render path (UE4 picks framebuffer
   // fetch, depth fetch and multiview MSAA from this list), and the list
@@ -576,6 +577,7 @@ void gles_context_bound(EGLContext context) {
   std::lock_guard lock(context_lock);
   auto it = states.find(context);
   current_state() = it == states.end() ? nullptr : it->second;
+  if (current_state()) current_state()->draw_astc.reset();
 }
 std::shared_ptr<GlContextState> current_gl_state() {
   if (current_state() && !current_state()->extensions_ready) build_extensions(*current_state());
@@ -640,8 +642,7 @@ std::vector<GlRenderTiming> end_gl_render_timing(std::uint64_t frame) {
   return samples;
 }
 bool gl_dispatch_needs_run_loop() {
-  return current_state() && (!current_state()->extensions_ready ||
-      current_state()->callback->guest_calls.load(std::memory_order_acquire));
+  return gl_dispatch_needs_run_loop(current_state().get());
 }
 void gl_error(GLenum error) {
   (current_state() ? current_state()->errors : no_context_errors()).insert(error);

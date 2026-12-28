@@ -370,7 +370,7 @@ void A64EmitX64::GenFastmemFallbacks() {
 #include "dynarmic/backend/x64/emit_x64_memory.cpp.inc"
 #undef Axx
 
-void A64EmitX64::FoldMemoryAddresses(A64EmitContext& ctx) const {
+void A64EmitX64::FoldMemoryAddresses(A64EmitContext& ctx) {
     // Identity fastmem (register cache) addresses memory with the guest address
     // itself, so an immediate offset can be the memory operand's displacement and
     // a register offset its index.
@@ -428,9 +428,10 @@ void A64EmitX64::FoldMemoryAddresses(A64EmitContext& ctx) const {
             }
             if (add->GetArg(1).GetInst() == add->GetArg(0).GetInst())
                 continue;
-            ctx.indexed_addresses.push_back({add, &inst, index_arg, shift});
+            add->fold_index = static_cast<u32>(indexed_addresses.size());
+            indexed_addresses.push_back({add, &inst, index_arg, shift});
             if (shift)
-                ctx.scaled_indices.push_back(add->GetArg(index_arg).GetInst());
+                MarkScaledIndex(add->GetArg(index_arg).GetInst());
             continue;
         }
         // The fault path also applies -displacement, so exclude INT32_MIN.
@@ -438,7 +439,8 @@ void A64EmitX64::FoldMemoryAddresses(A64EmitContext& ctx) const {
         if (displacement > s64(0x7fffffff) || displacement <= -s64(0x80000000)) {
             continue;
         }
-        ctx.folded_addresses.push_back(add);
+        add->fold_index = static_cast<u32>(folded_addresses.size());
+        folded_addresses.push_back(add);
     }
 }
 
@@ -603,7 +605,7 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.Use(code, args[3], HostLoc::XMM2);
         ctx.reg_alloc.EndOfAllocScope();
         ctx.reg_alloc.HostCall(code, nullptr);
-        code.mov(code.byte[r15 + offsetof(A64JitState, exclusive_state)], u8(0));
+        code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
         ctx.reg_alloc.AllocStackSpace(code, 32 + ABI_SHADOW_SPACE);
         code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE]);
         code.movups(xword[code.ABI_PARAM3], xmm1);
@@ -624,7 +626,7 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
                 ctx.reg_alloc.HostCall(code, inst, {}, args[1], args[2]);
                 code.mov(code.ABI_PARAM4.cvt32(), static_cast<u32>(op));
             }
-            code.mov(code.byte[r15 + offsetof(A64JitState, exclusive_state)], u8(0));
+            code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
             code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
             code.CallLambda(fallback);
             code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
@@ -657,13 +659,17 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
             }
         };
 
-        // Add and Swap are one locked instruction on the operand register. CAS and the
-        // other operations leave the old value in RAX; those but CAS retry a CMPXCHG loop.
-        const bool single = op == Op::Add || op == Op::Swap;
-        const bool loop = !single && op != Op::CompareAndSwap;
+        // A zero destination or an overwritten result needs no readback. Keep the
+        // locked RMW even for a zero operand: it can fault and supplies ordering.
+        const bool update_only = !inst->HasUses() && (op == Op::Add || op == Op::Clear || op == Op::Eor || op == Op::Set);
+        const bool exchange = op == Op::Add || op == Op::Swap;
         const bool narrow_compare = bitsize < 32 && (op == Op::SMax || op == Op::SMin || op == Op::UMax || op == Op::UMin);
         Xbyak::Reg64 result, value, extra, tmp, aux;
-        if (single) {
+        if (update_only) {
+            value = ctx.reg_alloc.UseGpr(code, args[2]);
+            if (op == Op::Clear)
+                aux = ctx.reg_alloc.ScratchGpr(code);
+        } else if (exchange) {
             result = value = ctx.reg_alloc.UseScratchGpr(code, args[2]);
         } else if (compare_and_swap) {
             ctx.reg_alloc.UseScratch(code, args[2], HostLoc::RAX);
@@ -687,10 +693,25 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
         }
         bool require_abort_handling = false;
         const auto address = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
-        code.mov(code.byte[r15 + offsetof(A64JitState, exclusive_state)], u8(0));
+        code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
 
+        if (op == Op::Clear) {
+            // The fault stub and any later uses still need the original mask.
+            code.mov(aux, value);
+            code.not_(aux);
+        }
         std::vector<const void*> sites;
-        if (single) {
+        if (update_only) {
+            sites.push_back(code.getCurr());
+            code.lock();
+            switch (op) {
+            case Op::Add:   code.add(memory(address), sized(value)); break;
+            case Op::Clear: code.and_(memory(address), sized(aux)); break;
+            case Op::Eor:   code.xor_(memory(address), sized(value)); break;
+            case Op::Set:   code.or_(memory(address), sized(value)); break;
+            default: UNREACHABLE();
+            }
+        } else if (exchange) {
             sites.push_back(code.getCurr());
             if (op == Op::Add) {
                 code.lock();
@@ -703,10 +724,7 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
             code.lock();
             code.cmpxchg(memory(address), sized(extra));
         } else {
-            if (op == Op::Clear) {
-                code.mov(aux, value);
-                code.not_(aux);
-            } else if (narrow_compare) {
+            if (narrow_compare) {
                 if (op == Op::SMax || op == Op::SMin) {
                     code.movsx(aux.cvt32(), sized(value));
                 } else {
@@ -777,7 +795,8 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
         // from the access site. Snapshot XMM liveness before deferred emission.
         // Save every volatile GPR except the result, including cached X9/X10.
         auto saved = ABI_ALL_CALLER_SAVE & (ABI_ALL_GPRS | ctx.reg_alloc.ActiveXmms());
-        saved.reset(size_t(HostLocRegIdx(result.getIdx())));
+        if (!update_only)
+            saved.reset(size_t(HostLocRegIdx(result.getIdx())));
 
         // Only Windows registers an unwind frame for this stub. Its sorted
         // unwind table needs the hot region. Elsewhere keep the register
@@ -815,10 +834,11 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
             }
             code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
             code.CallLambda(fallback);
-            if (result.getIdx() != code.ABI_RETURN.getIdx()) {
-                code.mov(result, code.ABI_RETURN);
+            if (!update_only) {
+                if (result.getIdx() != code.ABI_RETURN.getIdx())
+                    code.mov(result, code.ABI_RETURN);
+                code.ZeroExtendFrom(bitsize, result);
             }
-            code.ZeroExtendFrom(bitsize, result);
             ABI_PopRegistersAndAdjustStack(code, 0, saved);
             code.ret();
 #ifdef _WIN32
@@ -841,10 +861,11 @@ void A64EmitX64::EmitAtomicMemory(A64EmitContext& ctx, IR::Inst* inst) {
             code.jmp(*end, code.T_NEAR);
         });
 
-        if constexpr (bitsize < 64) {
-            code.ZeroExtendFrom(bitsize, result);
+        if (!update_only) {
+            if constexpr (bitsize < 64)
+                code.ZeroExtendFrom(bitsize, result);
+            ctx.reg_alloc.DefineValue(code, inst, result);
         }
-        ctx.reg_alloc.DefineValue(code, inst, result);
     }
 }
 

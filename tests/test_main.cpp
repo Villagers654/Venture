@@ -2,6 +2,10 @@
 #include <doctest/doctest.h>
 #include <cstdio>
 #include <cstdlib>
+#ifdef VENTURE_TEST_VULKAN_SHUTDOWN
+#include "gfx/angle.h"
+#include "gfx/gpu_device_internal.h"
+#endif
 #if defined(_WIN32) && defined(VENTURE_TEST_CRASH_REPORT)
 #include <filesystem>
 #include "platform/crash_report.h"
@@ -47,6 +51,21 @@ int main(int argc, char** argv) {
   if (!keyring.empty()) {
     std::error_code ignored;
     std::filesystem::remove_all(keyring, ignored);
+  }
+#endif
+#ifdef VENTURE_TEST_VULKAN_SHUTDOWN
+  // The isolated Vulkan partitions own the host display. Release cached
+  // pipelines before ANGLE destroys its device, while validation is alive.
+  if (std::getenv("VENTURE_TEST_VULKAN_STANDALONE") && venture::gfx::angle_initialized()) {
+    if (!venture::gfx::release_thread_for_os_quit()) {
+      std::fputs("Failed to release the Vulkan test thread.\n", stderr);
+      return EXIT_FAILURE;
+    }
+    if (venture::gfx::angle_shared_device()) venture::gfx::discard_angle_device();
+    if (!venture::gfx::terminate_for_os_quit()) {
+      std::fputs("Failed to terminate the Vulkan test display.\n", stderr);
+      return EXIT_FAILURE;
+    }
   }
 #endif
   return result;

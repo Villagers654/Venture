@@ -28,6 +28,18 @@ struct TranslateCallbacks {
     // IR code can be emitted by the callee prior to translation of the instruction.
     virtual void PreCodeTranslationHook(bool is_thumb, VAddr pc, A32::IREmitter& ir) = 0;
 
+    // After a successful fetch, with the same instruction bits as the
+    // decoder (Thumb-32's first halfword is high). Returning false stops
+    // before this instruction. The callback must supply the terminal.
+    virtual bool PreDecodeHook(bool thumb, VAddr pc, std::uint32_t, A32::IREmitter& ir) {
+        PreCodeTranslationHook(thumb, pc, ir);
+        return true;
+    }
+
+    // Opt in only if adjacent Thumb instructions can share an aligned
+    // fetch across PreCodeReadHook calls within this translation.
+    virtual bool ReuseThumbHalfword() const { return false; }
+
     // VENTURE_A32_POST_TRANSLATION_V1
     // Called after decoding and condition selection, before advancing PC/IT.
     // Returning false ends the block; the callback must supply its terminal.

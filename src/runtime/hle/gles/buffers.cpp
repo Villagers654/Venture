@@ -3,6 +3,7 @@
 #include "core/process.h"
 #include "gfx/a32_handles.h"
 #include <atomic>
+#include <cassert>
 #include <cstring>
 #include <algorithm>
 #include <limits>
@@ -32,30 +33,38 @@ GLuint bound_buffer(GLenum target) {
   return static_cast<GLuint>(name);
 }
 constexpr std::uint64_t spare_shadow_limit = 32ull << 20;
-// The smallest spare shadow holding `length` bytes without wasting more than
-// half of it, or a new one. Returns whether it was reused (old contents remain).
-bool take_shadow(BufferGroup32& buffers, BufferMapping32& mapping, std::uint64_t length) {
+// Pick the smallest fitting shadow without wasting more than half of it.
+BufferGroup32::Mappings::node_type take_shadow(BufferGroup32& buffers, std::uint64_t length) {
   auto it = buffers.spare_shadows.lower_bound(length);
-  if (length && it != buffers.spare_shadows.end() && it->first <= 2 * align_up(length, 4096)) {
-    mapping.capacity = it->first;
-    mapping.shadow = std::move(it->second);
-    buffers.spare_bytes -= it->first;
-    buffers.spare_shadows.erase(it);
-    return true;
-  }
-  mapping.shadow = std::make_unique<GuestStorage>();
-  mapping.shadow->resize(length);
-  mapping.capacity = align_up(length, 4096);
-  return false;
+  if (!length || it == buffers.spare_shadows.end() || it->first > 2 * align_up(length, 4096)) return {};
+  buffers.spare_bytes -= it->first;
+  buffers.spare_entry = buffers.spare_shadows.extract(it);
+  return std::move(buffers.spare_entry.mapped());
 }
-void keep_shadow(BufferGroup32& buffers, BufferMapping32& mapping) {
-  if (!mapping.capacity || buffers.spare_bytes + mapping.capacity > spare_shadow_limit) return;
+void retire_mapping(BufferGroup32& buffers, BufferGroup32::Mappings::iterator it) {
+  auto node = buffers.mappings.extract(it);
+  const auto capacity = node.mapped()->capacity;
+  if (!capacity || buffers.spare_bytes + capacity > spare_shadow_limit) return;
+  node.mapped()->host = nullptr;
+  if (buffers.spare_entry) {
+    buffers.spare_entry.key() = capacity;
+    buffers.spare_entry.mapped() = std::move(node);
+    buffers.spare_shadows.insert(std::move(buffers.spare_entry));
+    buffers.spare_bytes += capacity;
+    return;
+  }
   try {
-    buffers.spare_shadows.emplace(mapping.capacity, std::move(mapping.shadow));
-    buffers.spare_bytes += mapping.capacity;
+    buffers.spare_shadows.emplace(capacity, std::move(node));
+    buffers.spare_bytes += capacity;
   } catch (const std::bad_alloc&) {} // Reuse is optional; the map has already ended.
 }
 std::shared_ptr<BufferGroup32> buffer_group() {
+  // The binding retains this context on its owner thread. Copy only
+  // the share group we actually need, keeping lazy extension discovery
+  // on first use.
+  const auto* dispatch = current_gl_dispatch_state();
+  if (!dispatch) return {};
+  if (dispatch->extensions_ready) return dispatch->buffers32;
   auto state = current_gl_state();
   if (!state) return {};
   return state->buffers32;
@@ -84,8 +93,7 @@ bool resize_contents(BufferGroup32 &buffers, BufferDataState &data, std::uint64_
 constexpr GLbitfield shadow_access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT |
     GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT;
 constexpr GLbitfield invalidate_access = GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
-bool buffer_state(GLenum target, BufferDataState &data) {
-  auto state = current_gl_state();
+bool buffer_state(GLenum target, BufferDataState &data, const GlContextState* state) {
   if (!state || state->major_version < 3) return false;
   if (data.size < 0) {
     GLint64 size = -1;
@@ -98,7 +106,7 @@ bool buffer_state(GLenum target, BufferDataState &data) {
     data.size = size; data.usage = usage;
   }
   // Immutable buffers may prohibit BufferSubData even though mapping is legal.
-  if (has_extension(state->extension_string.c_str(), "GL_EXT_buffer_storage")) {
+  if (state->buffer_storage) {
     GLint immutable = 0;
     angle_function<PFNGLGETBUFFERPARAMETERIVPROC, "glGetBufferParameteriv">()(
         target, GL_BUFFER_IMMUTABLE_STORAGE_EXT, &immutable);
@@ -106,27 +114,55 @@ bool buffer_state(GLenum target, BufferDataState &data) {
   }
   return true;
 }
+// Reuse the same binding and lock from the OES length lookup through
+// map creation. If guest callbacks can rebind the buffer, resolve again.
+struct MapBinding {
+  // Only the regular path can re-enter the guest and change bindings.
+  // The admitted JIT path borrows both objects from the bound context.
+  std::shared_ptr<BufferGroup32> owner;
+  const GlContextState* admitted = nullptr;
+  BufferGroup32* buffers;
+  GLuint name;
+  std::unique_lock<std::recursive_mutex> lock;
+  explicit MapBinding(GLenum target) : owner(buffer_group()), buffers(owner.get()),
+      name(buffers ? bound_buffer(target) : 0) {
+    if (name) lock = std::unique_lock(buffers->lock);
+  }
+  MapBinding(GLenum target, GlContextState& state) : admitted(&state),
+      buffers(state.buffers32.get()), name(0), lock(buffers->lock, std::try_to_lock) {
+    if (lock) name = bound_buffer(target);
+  }
+};
 }
+// Specialize the callback path so it has no native map, allocation or
+// guest-storage cleanup branches. It can only reuse an existing shadow.
+template<bool reuse_only = false>
 static void* map_buffer_impl(GLenum target, std::int64_t offset, std::int64_t length,
-                             GLbitfield access, bool oes) {
+                             GLbitfield access, bool oes, const MapBinding& binding,
+                             BufferDataState* reusable = nullptr) {
   auto native_map = [oes](GLenum target, std::int64_t offset, std::int64_t length, GLbitfield access) {
     if (oes) return angle_function<PFNGLMAPBUFFEROESPROC, "glMapBufferOES">()(target, GL_WRITE_ONLY_OES);
     return angle_function<PFNGLMAPBUFFERRANGEPROC, "glMapBufferRange">()(target, offset, length, access);
   };
-  auto buffers = buffer_group();
-  auto name = buffers ? bound_buffer(target) : 0;
-  if (!name) return native_map(target, offset, length, access);
-  std::lock_guard lock(buffers->lock);
-  if (buffers->mappings.contains(name)) { gl_error(GL_INVALID_OPERATION); return nullptr; }
-  auto &data = buffers->data[name];
-  if (buffers->retired_buffer_names.contains(name)) {
+  const auto& buffers = binding.buffers;
+  const auto name = binding.name;
+  assert(reuse_only == bool(reusable));
+  if (!name) return reuse_only ? nullptr : native_map(target, offset, length, access);
+  if (buffers->mappings.contains(name)) {
+    if (!reuse_only) gl_error(GL_INVALID_OPERATION);
+    return nullptr;
+  }
+  auto& data = reuse_only ? *reusable : buffers->data[name];
+  if (!reuse_only && buffers->retired_buffer_names.contains(name)) {
     data.gpu_writable = true;
     forget_contents(*buffers, data);
     data.size = -1;
   }
-  if ((access & GL_MAP_WRITE_BIT) && !(access & invalidate_access)) data.preserving_maps = true;
+  const bool preserve = (access & GL_MAP_WRITE_BIT) && !(access & invalidate_access);
+  if (!reuse_only && preserve) data.preserving_maps = true;
   bool emulate = (access & GL_MAP_WRITE_BIT) && !(access & ~shadow_access) &&
-      offset >= 0 && length > 0 && buffer_state(target, data) &&
+      offset >= 0 && length > 0 &&
+      buffer_state(target, data, reuse_only ? binding.admitted : current_gl_state().get()) &&
       offset <= data.size && length <= data.size - offset;
   GLint mapped = GL_FALSE;
   if (emulate) {
@@ -137,14 +173,23 @@ static void* map_buffer_impl(GLenum target, std::int64_t offset, std::int64_t le
   }
   void *host = nullptr;
   if (!emulate) {
+    if (reuse_only) return nullptr;
     preserve_gl_errors();
     host = native_map(target, offset, length, access);
     if (!capture_gl_errors() || !host) return nullptr;
     data.contents_known = false;
   }
-  std::shared_ptr<BufferMapping32> mapping;
-  try { mapping = std::make_shared<BufferMapping32>(); }
-  catch (const std::bad_alloc&) {
+  const bool shadow = emulate || process_config().isa() == GuestIsa::a32;
+  auto node = shadow ? take_shadow(*buffers, length) : BufferGroup32::Mappings::node_type{};
+  if (reuse_only) {
+    if (!node) return nullptr;
+    if (preserve) data.preserving_maps = true;
+  }
+  std::shared_ptr<BufferMapping32> fresh;
+  auto& mapping = node ? node.mapped() : fresh;
+  try {
+    if (!node) mapping = std::make_shared<BufferMapping32>();
+  } catch (const std::bad_alloc&) {
     if (host && process_config().isa() != GuestIsa::a32) return host;
     if (host) angle_function<PFNGLUNMAPBUFFERPROC, "glUnmapBuffer">()(target);
     gl_error(GL_OUT_OF_MEMORY); return nullptr;
@@ -152,13 +197,16 @@ static void* map_buffer_impl(GLenum target, std::int64_t offset, std::int64_t le
   mapping->host = host; mapping->offset = offset; mapping->length = length;
   mapping->access = access; mapping->emulated = emulate;
   mapping->size = data.size; mapping->usage = data.usage;
-  if (!emulate && process_config().isa() != GuestIsa::a32) {
+  if (!shadow) {
     buffers->mappings.emplace(name, std::move(mapping));
     return host;
   }
-  bool reused = false;
   try {
-    reused = take_shadow(*buffers, *mapping, static_cast<std::uint64_t>(length));
+    if (!node) {
+      mapping->shadow = std::make_unique<GuestStorage>();
+      mapping->shadow->resize(length);
+      mapping->capacity = align_up(length, 4096);
+    }
   } catch (const std::exception&) {
     if (host) angle_function<PFNGLUNMAPBUFFERPROC, "glUnmapBuffer">()(target);
     gl_error(GL_OUT_OF_MEMORY); return nullptr;
@@ -170,8 +218,11 @@ static void* map_buffer_impl(GLenum target, std::int64_t offset, std::int64_t le
     std::memcpy(guest, data.contents.data() + offset, static_cast<std::size_t>(length));
   else if (host && ((access & GL_MAP_READ_BIT) || !(access & invalidate_access)))
     std::memcpy(guest, host, static_cast<std::size_t>(length));
-  else if (reused) std::memset(guest, 0, static_cast<std::size_t>(length));
-  buffers->mappings.emplace(name, std::move(mapping));
+  else if (node) std::memset(guest, 0, static_cast<std::size_t>(length));
+  if (node) {
+    node.key() = name;
+    buffers->mappings.insert(std::move(node));
+  } else buffers->mappings.emplace(name, std::move(mapping));
   if (emulate) buffers->emulated_maps.fetch_add(1, std::memory_order_relaxed);
   return guest;
 }
@@ -215,18 +266,20 @@ bool unmap_discarded(GLenum target) {
 }
 }
 void* map_buffer(GLenum target, std::int64_t offset, std::int64_t length, GLbitfield access) {
-  return no_error_map(target, length, map_buffer_impl(target, offset, length, access, false));
+  auto* result = map_buffer_impl(target, offset, length, access, false, MapBinding(target));
+  return no_error_map(target, length, result);
 }
 void* map_buffer_oes(GLenum target, GLenum access) {
   if (access != GL_WRITE_ONLY_OES)
     return angle_function<PFNGLMAPBUFFEROESPROC, "glMapBufferOES">()(target, access);
-  if (auto buffers = buffer_group()) {
-    auto name = bound_buffer(target);
-    std::lock_guard lock(buffers->lock);
-    auto it = buffers->data.find(name);
-    if (!buffers->retired_buffer_names.contains(name) &&
-        it != buffers->data.end() && it->second.size >= 0)
-      return map_buffer_impl(target, 0, it->second.size, GL_MAP_WRITE_BIT, true);
+  if (!gl_dispatch_needs_run_loop()) {
+    MapBinding binding(target);
+    if (binding.name && !binding.buffers->retired_buffer_names.contains(binding.name)) {
+      const auto& data = binding.buffers->data;
+      auto it = data.find(binding.name);
+      if (it != data.end() && it->second.size >= 0)
+        return map_buffer_impl(target, 0, it->second.size, GL_MAP_WRITE_BIT, true, binding);
+    }
   }
   GLint64 length = -1;
   if (auto state = current_gl_state(); state && state->major_version >= 3) {
@@ -242,7 +295,7 @@ void* map_buffer_oes(GLenum target, GLenum access) {
     if (!capture_gl_errors()) return nullptr;
     length = size;
   }
-  return map_buffer_impl(target, 0, length, GL_MAP_WRITE_BIT, true);
+  return map_buffer_impl(target, 0, length, GL_MAP_WRITE_BIT, true, MapBinding(target));
 }
 void flush_buffer(GLenum target, std::int64_t offset, std::int64_t length) {
   auto buffers = buffer_group();
@@ -273,16 +326,8 @@ void flush_buffer(GLenum target, std::int64_t offset, std::int64_t length) {
   if (length) std::memcpy(static_cast<std::byte*>(m.host) + offset, g2h(m.shadow->address() + offset), static_cast<std::size_t>(length));
   angle_function<PFNGLFLUSHMAPPEDBUFFERRANGEPROC, "glFlushMappedBufferRange">()(target, offset, length);
 }
-GLboolean unmap_buffer(GLenum target) {
-  if (unmap_discarded(target)) return GL_TRUE;
-  auto native_unmap = angle_function<PFNGLUNMAPBUFFERPROC, "glUnmapBuffer">();
-  auto buffers = buffer_group();
-  if (!buffers) return native_unmap(target);
-  auto name = bound_buffer(target);
-  if (!name) return native_unmap(target);
-  std::lock_guard lock(buffers->lock);
-  auto it = buffers->mappings.find(name);
-  if (it == buffers->mappings.end()) return native_unmap(target);
+static GLboolean finish_mapping(GLenum target, BufferGroup32* buffers, BufferGroup32::Mappings::iterator it) {
+  const auto name = it->first;
   auto& m = *it->second;
   GLboolean result = GL_TRUE;
   if (m.emulated) {
@@ -311,7 +356,7 @@ GLboolean unmap_buffer(GLenum target) {
       std::memcpy(m.host, g2h(m.shadow->address()), static_cast<std::size_t>(m.length));
     auto &data = buffers->data[name];
     if (m.size < 0) {
-      buffer_state(target, data);
+      buffer_state(target, data, current_gl_state().get());
       m.size = data.size;
     }
     // The first full native map seeds the mirror, including OES write-only
@@ -321,16 +366,115 @@ GLboolean unmap_buffer(GLenum target) {
     // write-combined) memory.
     if (!data.gpu_writable && data.preserving_maps && !m.offset && m.length == m.size &&
         !(m.access & GL_MAP_FLUSH_EXPLICIT_BIT) && resize_contents(*buffers, data, m.size)) {
-      std::memcpy(data.contents.data(), m.host, m.length);
+      // A writable A32 shadow has already supplied the full store above.
+      // Seed the mirror from ordinary CPU RAM, avoiding a readback from
+      // potentially write-combined native mapping memory.
+      const void* source = m.shadow && (m.access & GL_MAP_WRITE_BIT) ? g2h(m.shadow->address()) : m.host;
+      std::memcpy(data.contents.data(), source, m.length);
       data.contents_known = true;
     } else forget_contents(*buffers, data);
-    result = native_unmap(target);
+    result = angle_function<PFNGLUNMAPBUFFERPROC, "glUnmapBuffer">()(target);
     if (!result) { forget_contents(*buffers, data); }
   }
   if (m.emulated) buffers->emulated_maps.fetch_sub(1, std::memory_order_relaxed);
-  keep_shadow(*buffers, m);
-  buffers->mappings.erase(it);
+  retire_mapping(*buffers, it);
   return result;
+}
+GLboolean unmap_buffer(GLenum target) {
+  if (unmap_discarded(target)) return GL_TRUE;
+  auto native_unmap = angle_function<PFNGLUNMAPBUFFERPROC, "glUnmapBuffer">();
+  auto buffers = buffer_group();
+  if (!buffers) return native_unmap(target);
+  auto name = bound_buffer(target);
+  if (!name) return native_unmap(target);
+  std::lock_guard lock(buffers->lock);
+  auto it = buffers->mappings.find(name);
+  if (it == buffers->mappings.end()) return native_unmap(target);
+  return finish_mapping(target, buffers.get(), it);
+}
+
+namespace {
+// Bound the copy work inside the JIT. Only handle ES3 targets for which
+// the binding query is valid, and never allocate or retire GuestStorage.
+constexpr std::uint64_t jit_map_limit = 64 * 1024;
+enum class MapCall { Range, Oes, Unmap };
+template<MapCall call>
+bool try_mapping(hle::CallContext& ctx) {
+  auto* state = current_gl_dispatch_state();
+  if (!state || gl_dispatch_needs_run_loop(state) || !state->buffers32 ||
+      state->major_version < 3 || !state->discarded_maps.empty()) return false;
+  const auto target = static_cast<GLenum>(ctx.x(0));
+  if (target != GL_ARRAY_BUFFER && target != GL_ELEMENT_ARRAY_BUFFER && target != GL_UNIFORM_BUFFER &&
+      target != GL_COPY_READ_BUFFER && target != GL_COPY_WRITE_BUFFER && target != GL_PIXEL_UNPACK_BUFFER)
+    return false;
+  MapBinding binding(target, *state);
+  const auto name = binding.name;
+  if (!name) return false;
+  auto& buffers = *binding.buffers;
+  if (buffers.retired_buffer_names.contains(name)) return false;
+  if constexpr (call == MapCall::Unmap) {
+    auto it = buffers.mappings.find(name);
+    if (it == buffers.mappings.end() || !buffers.spare_entry) return false;
+    const auto& m = *it->second;
+    if (!m.emulated || !m.capacity || std::uint64_t(m.length) > jit_map_limit ||
+        m.capacity > spare_shadow_limit - buffers.spare_bytes) return false;
+    ctx.return_x(finish_mapping(target, &buffers, it));
+  } else {
+    if (buffers.spare_shadows.empty()) return false;
+    auto it = buffers.data.find(name);
+    if (it == buffers.data.end() || it->second.size <= 0 || it->second.gpu_writable) return false;
+    constexpr bool oes = call == MapCall::Oes;
+    if (oes && static_cast<GLenum>(ctx.x(1)) != GL_WRITE_ONLY_OES) return false;
+    const auto offset = oes ? 0 : ctx.x(1);
+    const auto length = oes ? std::uint64_t(it->second.size) : ctx.x(2);
+    const auto access = oes ? GL_MAP_WRITE_BIT : static_cast<GLbitfield>(ctx.x(3));
+    if (!length || length > jit_map_limit || offset > std::uint64_t(it->second.size) ||
+        offset > std::uint64_t(std::numeric_limits<std::int32_t>::max())) return false;
+    auto* address = map_buffer_impl<true>(target, static_cast<std::int64_t>(offset),
+                                         static_cast<std::int64_t>(length), access, oes, binding, &it->second);
+    if (!address) return false;
+    ctx.return_x(h2g(address));
+  }
+  return true;
+}
+
+void mark_writable(BufferGroup32& buffers, GLuint name) {
+  auto& data = buffers.data[name];
+  data.gpu_writable = true;
+  forget_contents(buffers, data);
+}
+
+// BindBuffer and BindBufferBase take only unsigned words on both ABIs.
+// Reuse the checked context and the admission lock to invalidate the CPU
+// mirror. BindBufferRange still needs the signed, stack-aware adapter.
+template<bool indexed>
+bool try_buffer_binding(hle::CallContext& ctx) {
+  auto* state = current_gl_dispatch_state();
+  if (gl_dispatch_needs_run_loop(state)) return false;
+  const auto target = static_cast<GLenum>(ctx.x(0));
+  const auto name = static_cast<GLuint>(ctx.x(indexed ? 2 : 1));
+  auto* writable = state && gl_buffer_target_writable(target) ? state->buffers32.get() : nullptr;
+  std::unique_lock<std::recursive_mutex> lock;
+  if (writable) {
+    lock = std::unique_lock(writable->lock, std::try_to_lock);
+    if (!lock) return false;
+  }
+  if constexpr (indexed)
+    reinterpret_cast<PFNGLBINDBUFFERBASEPROC>(ctx.user())(target, GLuint(ctx.x(1)), name);
+  else
+    reinterpret_cast<PFNGLBINDBUFFERPROC>(ctx.user())(target, name);
+  if (writable && name) mark_writable(*writable, name);
+  return true;
+}
+} // namespace
+
+hle::TryHandler gl_buffer_dispatch(std::string_view name) {
+  if (name == "glBindBuffer") return try_buffer_binding<false>;
+  if (name == "glBindBufferBase") return try_buffer_binding<true>;
+  if (name == "glMapBufferOES") return try_mapping<MapCall::Oes>;
+  if (name == "glMapBufferRange" || name == "glMapBufferRangeEXT") return try_mapping<MapCall::Range>;
+  if (name == "glUnmapBuffer" || name == "glUnmapBufferOES") return try_mapping<MapCall::Unmap>;
+  return nullptr;
 }
 void buffer_pointer32(GLenum target, GLenum pname, std::uint32_t* out) {
   if (pname != GL_BUFFER_MAP_POINTER) { gl_error(GL_INVALID_ENUM); return; }
@@ -384,6 +528,14 @@ void delete_buffer_textures(GLsizei count, const GLuint *names) {
   }
 }
 bool materialize_buffer_maps() {
+  // Avoid two shared_ptr acquisitions on every draw with no shadow
+  // maps. The bound owner thread retains both objects for this local
+  // check. Keep the owning references across actual GL calls below.
+  auto* state = current_gl_dispatch_state();
+  if (!gl_dispatch_needs_run_loop(state)) {
+    if (!state || !state->buffers32 ||
+        !state->buffers32->emulated_maps.load(std::memory_order_relaxed)) return true;
+  }
   auto buffers = buffer_group();
   if (!buffers || !buffers->emulated_maps.load(std::memory_order_relaxed)) return true;
   std::lock_guard lock(buffers->lock);
@@ -414,6 +566,10 @@ bool materialize_buffer_maps() {
 namespace {
 void buffer_data(GLenum target, std::int64_t size, const void *input, GLenum usage) {
   auto buffers = buffer_group();
+  // Guest callbacks can change the binding during the host call. Keep ES 2
+  // on its native map path without seeding a mirror it can never consume.
+  const bool remember = buffers && !gl_dispatch_needs_run_loop() &&
+                        current_gl_dispatch_state()->major_version >= 3;
   auto name = buffers ? bound_buffer(target) : 0;
   std::unique_lock<std::recursive_mutex> lock;
   if (buffers) lock = std::unique_lock(buffers->lock);
@@ -439,11 +595,16 @@ void buffer_data(GLenum target, std::int64_t size, const void *input, GLenum usa
   bool ok = capture_gl_errors();
   if (!buffers || !name) return;
   auto &data = buffers->data[name];
-  data.size = -1; // Query the actual store size on the next eligible map.
+  data.size = -1;
   if (!ok) return;
+  // Retired names can refer to different objects across shared contexts.
+  if (remember && size >= 0 && !buffers->retired_buffer_names.contains(name)) {
+    data.size = size;
+    data.usage = usage;
+  }
   if (auto it = buffers->mappings.find(name); it != buffers->mappings.end()) {
     if (it->second->emulated) buffers->emulated_maps.fetch_sub(1, std::memory_order_relaxed);
-    keep_shadow(*buffers, *it->second); buffers->mappings.erase(it);
+    retire_mapping(*buffers, it);
   }
   // Static uploads never allocate a mirror. Only buffers whose successful
   // maps already seeded one pay for keeping it in sync across reallocation.
@@ -482,13 +643,10 @@ void buffer_sub_data(GLenum target, std::int64_t offset, std::int64_t length, co
   }
 }
 void gpu_writable(GLenum target, GLuint name) {
-  if (target != GL_PIXEL_PACK_BUFFER && target != GL_TRANSFORM_FEEDBACK_BUFFER &&
-      target != GL_SHADER_STORAGE_BUFFER && target != GL_ATOMIC_COUNTER_BUFFER) return;
-  if (!name) return;
+  if (!name || !gl_buffer_target_writable(target)) return;
   if (auto buffers = buffer_group()) {
     std::lock_guard lock(buffers->lock);
-    auto &data = buffers->data[name];
-    data.gpu_writable = true; forget_contents(*buffers, data);
+    mark_writable(*buffers, name);
   }
 }
 void texture_buffer_binding(BufferGroup32 &buffers, GLuint buffer) {
@@ -586,7 +744,7 @@ void buffer_storage(GLenum target, std::int64_t size, const void *input, GLbitfi
         forget_contents(*buffers, data);
         if (auto it = buffers->mappings.find(name); it != buffers->mappings.end()) {
           if (it->second->emulated) buffers->emulated_maps.fetch_sub(1, std::memory_order_relaxed);
-          keep_shadow(*buffers, *it->second); buffers->mappings.erase(it);
+          retire_mapping(*buffers, it);
         }
       }
     }
@@ -680,8 +838,9 @@ void register_buffer32_adapters() {
     ADAPT("glTexBufferRangeEXT", tex_buffer_range<TextureBufferApi::ext>);
     ADAPT("glTexBufferRangeOES", tex_buffer_range<TextureBufferApi::oes>);
     ADAPT("glBindImageTexture", bind_image_texture);
-    ADAPT("glBindBuffer", bind_buffer);
-    ADAPT("glBindBufferBase", bind_buffer_base);
+    // BindBuffer and BindBufferBase are plain U32 arguments. Their
+    // checked bindings can read the live A32 register words directly.
+    // BindBufferRange still needs signed ILP32 offsets and sizes.
     ADAPT("glBindBufferRange", bind_buffer_range);
 #undef ADAPT
   }

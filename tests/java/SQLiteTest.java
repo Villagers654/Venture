@@ -185,6 +185,35 @@ public final class SQLiteTest {
     check(result.get(5, TimeUnit.SECONDS) == expected, "reader used primary for " + sql);
   }
 
+  private static void checkReaderTurn() throws Exception {
+    try (var db = SQLiteDatabase.create(null)) {
+      db.execSQL("CREATE TABLE turns (id INTEGER PRIMARY KEY)");
+      try (var query = db.compileStatement("SELECT count(*) FROM turns")) {
+        for (int i = 0; i < 8; ++i) {
+          var result = new FutureTask<Long>(query::simpleQueryForLong);
+          var reader = new Thread(result);
+          db.beginTransaction();
+          try {
+            db.execSQL("INSERT INTO turns DEFAULT VALUES");
+            reader.start();
+            // A prepared query needs just one turn on this non-WAL database.
+            long start = System.nanoTime();
+            while (reader.getState() != Thread.State.WAITING && !result.isDone()
+                && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) Thread.sleep(1);
+            check(reader.getState() == Thread.State.WAITING, "reader queued behind writer");
+            db.setTransactionSuccessful();
+          } finally { db.endTransaction(); }
+          db.beginTransactionNonExclusive();
+          try {
+            db.execSQL("INSERT INTO turns DEFAULT VALUES");
+            db.setTransactionSuccessful();
+          } finally { db.endTransaction(); }
+          check(result.get(5, TimeUnit.SECONDS) == i * 2 + 1, "queued reader runs between transactions");
+        }
+      }
+    }
+  }
+
   private static void wal(String directory) throws Exception {
     File file = new File(directory, "wal ü.sqlite3");
     int flags = SQLiteDatabase.CREATE_IF_NECESSARY | SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING;
@@ -228,6 +257,14 @@ public final class SQLiteTest {
       checkSnapshot(db, false, 3);
       db.execSQL("VACUUM");
       checkSnapshot(db, false, 3);
+      // Refresh planner statistics with an existing reader. The following
+      // writer can still wait for a concurrent read of the last commit.
+      db.execSQL("ANALYZE main.items");
+      checkSnapshot(db, false, 3);
+      try (Cursor c = db.rawQuery("PRAGMA analysis_limit=100", null)) { c.getCount(); }
+      checkSnapshot(db, false, 3);
+      try (Cursor c = db.rawQuery("PRAGMA main.optimize", null)) { c.getCount(); }
+      checkSnapshot(db, false, 3);
       try (Cursor c = db.rawQuery("PRAGMA main.incremental_vacuum(1)", null)) { c.getCount(); }
       checkSnapshot(db, false, 3);
       for (String sql : new String[]{"PRAGMA auto_vacuum", "PRAGMA main.freelist_count", "PRAGMA mmap_size",
@@ -245,6 +282,7 @@ public final class SQLiteTest {
 
       // An unqualified name may now resolve to a different table on the primary.
       db.execSQL("CREATE TEMP TABLE items (id INTEGER PRIMARY KEY)");
+      db.execSQL("ANALYZE main");
       db.execSQL("VACUUM");
       checkPrimary(db, "SELECT count(*) FROM items", 0);
     }
@@ -268,6 +306,46 @@ public final class SQLiteTest {
     try (var db = SQLiteDatabase.openDatabase("", null, flags)) {
       check(!db.isWriteAheadLoggingEnabled(), "SQLite declines WAL on a temporary database");
     }
+  }
+
+  private static void transactionListeners(SQLiteDatabase db) {
+    class Listener implements SQLiteTransactionListener {
+      String events = "";
+      String fail;
+      private void record(String event) {
+        events += event;
+        if (event.equals(fail)) throw new IllegalArgumentException(event);
+      }
+      public void onBegin() { record("B"); }
+      public void onCommit() { record("C"); }
+      public void onRollback() { record("R"); }
+    }
+    var listener = new Listener();
+    db.beginTransactionWithListener(listener);
+    db.beginTransactionWithListenerNonExclusive(listener);
+    db.execSQL("DELETE FROM t");
+    db.endTransaction();
+    db.setTransactionSuccessful();
+    db.endTransaction();
+    check(listener.events.equals("BBRR") && count(db, "t") == 3, "nested failure rolls back both listeners");
+
+    for (String event : new String[]{"B", "C", "R"}) {
+      listener.fail = event;
+      listener.events = "";
+      expect(IllegalArgumentException.class, () -> {
+        db.beginTransactionWithListener(listener);
+        db.execSQL("DELETE FROM t");
+        if (event.equals("C")) db.setTransactionSuccessful();
+        db.endTransaction();
+      }, "listener exception propagates");
+      check(!db.inTransaction() && count(db, "t") == 3, "listener failure releases transaction and rolls back");
+    }
+    listener.fail = null;
+    listener.events = "";
+    db.beginTransactionWithListenerNonExclusive(listener);
+    db.setTransactionSuccessful();
+    db.endTransaction();
+    check(listener.events.equals("BC"), "commit listener after recovery");
   }
 
   public static void run(String directory) throws Exception {
@@ -340,6 +418,7 @@ public final class SQLiteTest {
     db.execSQL("DELETE FROM t");
     db.execSQL("ROLLBACK");
     check(!db.inTransaction() && count(db, "t") == 3, "ROLLBACK restores rows");
+    transactionListeners(db);
     db.beginTransaction();
     db.beginTransaction();
     db.execSQL("DELETE FROM t WHERE name = 'beta'");
@@ -416,5 +495,6 @@ public final class SQLiteTest {
     check(both.isReadOnly() && created.isFile(), "OPEN_READONLY | CREATE_IF_NECESSARY creates the database");
     both.close();
     wal(directory);
+    checkReaderTurn();
   }
 }

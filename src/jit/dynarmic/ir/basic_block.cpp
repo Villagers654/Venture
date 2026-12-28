@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <map>
 #include <string>
+#include <type_traits>
 
 #include <fmt/format.h>
 #include "common/assert.h"
@@ -34,34 +35,27 @@ Block::Block(LocationDescriptor location) noexcept
 /// @param args            A sequence of Value instances used as arguments for the instruction.
 /// @returns Iterator to the newly created instruction.
 Block::iterator Block::PrependNewInst(iterator insertion_point, Opcode opcode, std::initializer_list<Value> args) noexcept {
-    // First try using the "inline" buffer, otherwise fallback to a slower slab-like allocation scheme
-    // purpouse is to avoid many calls to new/delete which invoke malloc which invokes mmap
-    // just pool it!!! - reason why there is an inline buffer is because many small blocks are created
-    // with few instructions due to subpar optimisations on other passes... plus branch-heavy code will
-    // hugely benefit from the coherency of faster allocations...
-    IR::Inst* inst;
     if (inlined_inst.size() < inlined_inst.max_size()) {
-        inlined_inst.emplace_back(opcode);
-        inst = &inlined_inst[inlined_inst.size() - 1];
-    } else {
-        if (pooled_inst.empty() || pooled_inst.back().size() == pooled_inst.back().max_size())
-            pooled_inst.emplace_back();
-        pooled_inst.back().emplace_back(opcode);
-        inst = &pooled_inst.back()[pooled_inst.back().size() - 1];
+        return instructions.insert_before(insertion_point, &inlined_inst.emplace_back(opcode, args));
     }
-    DEBUG_ASSERT(args.size() == inst->NumArgs());
-    std::for_each(args.begin(), args.end(), [&inst, index = size_t(0)](const auto& arg) mutable {
-        inst->SetArg(index, arg);
-        index++;
-    });
-    return instructions.insert_before(insertion_point, inst);
+
+    auto* slab = pooled_count ? pooled_inst[pooled_count - 1].get() : nullptr;
+    if (!slab || slab->size() == slab->max_size()) {
+        if (pooled_count == pooled_inst.size()) {
+            pooled_inst.emplace_back(std::make_unique<Slab>());
+        }
+        slab = pooled_inst[pooled_count++].get();
+        slab->clear();
+    }
+    return instructions.insert_before(insertion_point, &slab->emplace_back(opcode, args));
 }
 
 void Block::Reset(LocationDescriptor location_) noexcept {
-    mcl::intrusive_list<IR::Inst> tmp = {};
-    instructions.swap(tmp);
+    instructions.reset();
     inlined_inst.clear();
-    pooled_inst.clear();
+    // Clear each slab lazily on its first use in the next block.
+    static_assert(std::is_trivially_destructible_v<Inst>);
+    pooled_count = 0;
     cond_failed.reset();
     location = location_;
     end_location = location_;

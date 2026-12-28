@@ -1,10 +1,56 @@
 #include "common/paths.h"
+#include "common/platform/read_file.h"
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <sys/stat.h>
 #include <unistd.h>
 namespace venture::paths {
 fs::path io_path(const fs::path &file) { return file; }
+std::string read(const fs::path &file, size_t limit) {
+  struct Input {
+    int fd;
+    ~Input() { if (fd >= 0) ::close(fd); }
+  } input{};
+  do {
+    input.fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+  } while (input.fd < 0 && errno == EINTR);
+  if (input.fd < 0) throw std::runtime_error("Could not read local file.");
+  const auto read_some = [&](char* out, size_t count) noexcept {
+    ssize_t n;
+    do {
+      n = ::read(input.fd, out, std::min<size_t>(count, 1u << 30));
+    } while (n < 0 && errno == EINTR);
+    return n;
+  };
+
+  // The path may already name a replacement. Get the size and data from
+  // the same open file so both belong to the same published generation.
+  struct stat info{};
+  if (::fstat(input.fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0) {
+    if (static_cast<std::uintmax_t>(info.st_size) > limit)
+      throw std::runtime_error("Local file is too large.");
+    return detail::read_sized(static_cast<size_t>(info.st_size), [&](char* out, size_t remaining) noexcept {
+      const auto n = read_some(out, remaining);
+      return n > 0 ? static_cast<size_t>(n) : size_t{0};
+    });
+  }
+
+  // Kernel files (/proc/<pid>/comm, cmdline, stat) report no size.
+  std::string text;
+  char buffer[16384];
+  for (;;) {
+    const auto n = read_some(buffer, sizeof buffer);
+    if (n < 0) throw std::runtime_error("Could not read local file.");
+    if (!n) return text;
+    if (static_cast<size_t>(n) > limit - text.size())
+      throw std::runtime_error("Local file is too large.");
+    text.append(buffer, static_cast<size_t>(n));
+  }
+}
 fs::path data_dir() {
   // VENTURE_DATA_DIR relocates all state (tests, portable installs).
   if (auto p = std::getenv("VENTURE_DATA_DIR"); p && *p)

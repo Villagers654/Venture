@@ -1,6 +1,6 @@
 #include "common/environment.h"
 #include "cpu/a32_backend.h"
-#include "cpu/invalidation_gate.h"
+#include "cpu/jit_cpu_slots.h"
 #include "cpu/block_list.h"
 #include <utility>
 #include "core/address_space.h"
@@ -56,21 +56,29 @@ class A32Backend final : public CpuBackend {
  public:
   explicit A32Backend(A32BackendConfig config)
       : cpus(config.monitor_slots), monitor(config.monitor_slots), query(config.memory_query),
-        use_global_monitor(config.use_global_monitor), enable_fastmem(config.enable_fastmem) {}
+        use_global_monitor(config.use_global_monitor), enable_fastmem(config.enable_fastmem),
+        pool_limit(std::min(config.pool_limit, config.monitor_slots)) {
+    pool.reserve(pool_limit);
+  }
   // Linux arch/arm/include/uapi/asm/hwcap.h: ARMv7, Thumb2, VFPv3 D32,
   // NEON, TLS, and integer division. No ARMv8 crypto/FP16 promises.
   // Linux arm64 COMPAT_HWCAP: HALF, THUMB, FASTMULT, VFP, EDSP, NEON,
   // VFPv3, TLS, VFPv4, IDIVA, IDIVT, VFPD32 and LPAE.
   const CpuBackendInfo information{"Venture JIT A32", 0x001fb0d6, 0};
   std::mutex mutex;
-  std::vector<A32Cpu*> cpus;
+  JitCpuSlots<A32Cpu> cpus;
   Dynarmic::ExclusiveMonitor monitor;
   A32MemoryQuery query;
   const bool use_global_monitor;
   const bool enable_fastmem;
   std::size_t peak = 0;
+  // Pooled translators remain in cpus for invalidation. Destroy the pool
+  // before the monitor, the slot array and the lock used by ~A32Cpu.
+  const std::size_t pool_limit;
+  std::vector<std::unique_ptr<Cpu>> pool;
   const CpuBackendInfo& info() const override { return information; }
   std::unique_ptr<Cpu> create_cpu() override;
+  void retire_cpu(std::unique_ptr<Cpu> cpu) override;
   void invalidate(GuestAddr address, std::uint64_t size, InvalidationCause cause) override;
 };
 class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
@@ -78,6 +86,7 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
   A32Cpu(A32Backend& backend, std::size_t slot) : backend_(backend), slot_(slot) {
     if (profile::enabled) Dynarmic::SetCodeRegistrationCallback(profile::register_translation);
     if (profile::compile_timing_enabled) Dynarmic::SetCompileTimingCallback(JitBlockList::compilation);
+    else if (JitBlockList::enabled()) Dynarmic::SetCompiledBlockCallback(JitBlockList::compiled);
     if (callback_census::path && !Dynarmic::CodeStats::Enable(callback_census::path))
       log::warn("cpu", "VENTURE_JIT_CODE_STATS: cannot create {}", callback_census::path);
     Dynarmic::A32::UserConfig config{};
@@ -157,6 +166,10 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
     }
     config.svc_fp_transfer = kSvcHleCallFastFp;
     config.svc_fast = kSvcHleCallFast;
+    config.svc_inline_bx = true;  // The coprocessor hooks don't apply to BX LR.
+    // As on A64, preserve the unfused path for direct comparisons.
+    const auto* leaves = environment::getenv("VENTURE_JIT_INLINE_LEAVES");
+    config.inline_leaf_calls = !leaves || std::string_view(leaves) != "0";
     // Diagnostic comparison uses the same binary and JIT configuration.
     const auto* thunk_metadata = environment::getenv("VENTURE_HLE_THUNK_METADATA");
     if (!thunk_metadata || std::string_view(thunk_metadata) != "0")
@@ -172,22 +185,53 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
     cache_begin_ = reinterpret_cast<std::uintptr_t>(jit_->CodeCacheBegin());
     cache_end_ = cache_begin_ + jit_->CodeCacheSize();
   }
+  // Favor short-lived workers. Count translated blocks across all owners
+  // so even a CPU used for many unrelated jobs eventually ages out.
+  bool reusable() const { return translated_blocks_ <= 16'384 && !failed_ && !jit_->IsExecuting(); }
+  void retire() {
+    JitBlockList::retire(detach_jit_hints());
+    unbind_thread();
+    clear_exclusive();
+  }
+  void pool() {
+    invalidations_->retire(1ull << 32);
+    // The JIT is quiescent and the backend lock excludes HaltExecution.
+    // Reset clears the RSB as well as the register file. Keep fault_sites_
+    // alive because retained coprocessor callbacks embed their addresses.
+    jit_->Reset();
+    jit_->SetCpsr(0x10);
+    jit_->ClearHalt(~HaltReason::CacheInvalidation);
+    external_halt_.store(false);
+    parked_ = false;
+    exit_.reset();
+    fault_ = {};
+    svc_ = 0;
+    svc_width_ = 4;
+    tprw_ = tpro_ = 0;
+    isolate_coprocessor_ = false;
+    compiling_pc_ = compiling_mode_ = 0;
+    coprocessor_fault_.reset();
+  }
+  void reuse() { invalidations_->adopt(); }
   ~A32Cpu() override {
+    JitBlockList::retire(std::move(block_list_));
     std::lock_guard lock(backend_.mutex);
     backend_.monitor.ClearProcessor(slot_);
-    backend_.cpus[slot_] = nullptr;
+    backend_.cpus.erase(slot_);
   }
   CpuExit run() override { return execute(false); }
   CpuExit step() override { return execute(true); }
   CpuExit execute(bool single_step) {
+    std::optional<JitBlockList::Scope> recording;
+    if (named_ && !single_step) recording.emplace(&block_list_);
     if (external_halt_.exchange(false)) { jit_->ClearHalt(HaltReason::UserDefined2); return CpuExit::HaltRequested; }
     for (;;) {
-      invalidations_->enter([&](GuestAddr p, std::uint64_t n) { jit_->InvalidateCacheRange(static_cast<VAddr>(p), n); });
+      enter();
       exit_.reset();
       coprocessor_fault_.reset();
       HaltReason reason;
       try { reason = single_step ? jit_->Step() : jit_->Run(); }
-      catch (...) { acknowledge_stop(); throw; }
+      catch (...) { failed_ = true; acknowledge_stop(); throw; }
       if (single_step) jit_->ClearHalt(HaltReason::Step);
       acknowledge_stop();
       if (coprocessor_fault_) {
@@ -200,6 +244,58 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
       if (single_step) return CpuExit::HaltRequested;
     }
   }
+  void set_thread_name(std::string_view name) override {
+    if (!JitBlockList::enabled() || name.empty()) return;
+    named_ = block_list_.name(name, true);
+  }
+  JitBlockList detach_jit_hints() noexcept override {
+    named_ = false;
+    return std::exchange(block_list_, JitBlockList{});
+  }
+  bool has_idle_work() const noexcept override {
+    if (!named_ || failed_ || external_halt_.load(std::memory_order_relaxed)) return false;
+    if (!jit_->IsExecuting() && block_list_.hints_ready(memory_pressure::level())) return true;
+    return block_list_.has_unsaved() && block_list_.snapshot_due(monotonic_ns());
+  }
+  void idle(const std::function<bool()>& stop) noexcept override {
+    if (!named_ || failed_ || external_halt_.load() || stop()) return;
+    const auto begin = monotonic_ns();
+    if (block_list_.snapshot_due(begin)) {
+      try { JitBlockList::retire(block_list_.snapshot(begin)); } catch (...) {}
+    }
+    // Precompile may write live code and dispatch links. Never reenter a
+    // suspended run, including from an HLE callback waiting on a futex.
+    if (jit_->IsExecuting() || !block_list_.hints_ready(memory_pressure::level())) return;
+    JitBlockList::Scope no_recording(nullptr);
+    // Bound speculative work even on an untimed sleep.
+    // Leave the gate after each block so a concurrent unmap waits for
+    // at most that one translation, and the next sees any pending edits.
+    for (unsigned i = 0; i < 64; ++i) {
+      if (stop() || external_halt_.load() || memory_pressure::level() != memory_pressure::Level::normal ||
+          monotonic_ns() - begin >= 500'000) return;
+      std::uint64_t descriptor;
+      if (!block_list_.next_hint(descriptor)) return;
+      try {
+        enter();
+        struct Leave {
+          A32Cpu& cpu;
+          ~Leave() {
+            cpu.preparing_ = false;
+            cpu.acknowledge_stop();
+          }
+        } leave{*this};
+        preparing_ = true;
+        const auto pc = static_cast<VAddr>(descriptor);
+        const auto bytes = (descriptor >> 32) & 1 ? 2 : 4;
+        if (accessible(pc, bytes, kProtRead | kProtExec) && !jit_->Precompile(descriptor)) return;
+      } catch (...) {
+        // Discard any partially emitted code before the next guest entry.
+        failed_ = true;
+        jit_->ClearCache();
+        return;
+      }
+    }
+  }
   void request_halt() override { external_halt_.store(true); jit_->HaltExecution(HaltReason::UserDefined2); }
 
   void park() noexcept override {
@@ -209,7 +305,9 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
     if (std::exchange(parked_, false)) invalidations_->unpark();
   }
   std::pair<std::shared_ptr<InvalidationGate>, std::uint64_t> queue_invalidation(GuestAddr p, std::uint64_t n) {
-    return {invalidations_, invalidations_->queue(p, n, [&] { jit_->HaltExecution(HaltReason::UserDefined3); })};
+    const auto epoch = invalidations_->queue(p, n, [&] { jit_->HaltExecution(HaltReason::UserDefined3); });
+    if (!epoch) return {};
+    return {invalidations_, epoch};
   }
   GuestIsa isa() const override { return GuestIsa::a32; }
   std::uint64_t lr() const override { return jit_->Regs()[14]; }
@@ -276,11 +374,20 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
   std::optional<CoprocessorFault> coprocessor_fault_;
   struct FaultSite { A32Cpu* cpu; VAddr pc; std::uint32_t mode; };
   std::map<std::uint64_t, FaultSite> fault_sites_;
+  std::size_t translated_blocks_ = 0;
+  bool failed_ = false;
+  bool isolate_coprocessor_ = false;
   VAddr compiling_pc_{};
   std::uint32_t compiling_mode_{};
   std::shared_ptr<InvalidationGate> invalidations_ = std::make_shared<InvalidationGate>();
   bool parked_ = false;
+  bool named_ = false;
+  bool preparing_ = false;
+  JitBlockList block_list_;
   std::atomic<bool> external_halt_{false};
+  void enter() {
+    invalidations_->enter([&](GuestAddr p, std::uint64_t n) { jit_->InvalidateCacheRange(static_cast<VAddr>(p), n); });
+  }
   void acknowledge_stop() { invalidations_->leave(); }
   bool accessible(VAddr p, std::size_t n, std::uint32_t prot) const {
     return n <= (1ull << 32) - p && backend_.query(p, n, prot);
@@ -315,13 +422,9 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
   std::optional<std::uint32_t> MemoryReadCode(VAddr p) override {
     if (!accessible(p, 4, kProtRead | kProtExec)) return std::nullopt;
     std::uint32_t word;
-    // Thumb instructions may start on a halfword rather than a word boundary.
-    if (!read_code_word(p, word)) return std::nullopt;
+    if ((p & 3) ? !platform::read_memory(p, &word, sizeof(word)) : !platform::guarded_load32(p, word))
+      return std::nullopt;
     return word;
-  }
-  static bool read_code_word(VAddr p, std::uint32_t& word) {
-    return (p & 3) ? platform::read_memory(p, &word, sizeof(word))
-                   : platform::guarded_load32(p, word);
   }
   bool IsReadOnlyMemory(VAddr p) override {
     return accessible(p, 1, kProtRead | kProtExec) && !accessible(p, 1, kProtWrite);
@@ -329,24 +432,35 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
   // Coprocessor callbacks in this pin have no immediate halt check. Isolate
   // each non-VFP coprocessor instruction, preserving ARM conditions and Thumb
   // IT translation, so an unsupported operation cannot execute a later store.
-  bool is_coprocessor(bool thumb, VAddr p) {
-    if (!accessible(p, 4, kProtRead | kProtExec)) return false;
-    std::uint32_t word;
-    if (!read_code_word(p, word)) return false;
-    if (thumb) word = (word << 16) | (word >> 16);
+  static bool is_coprocessor(bool thumb, std::uint32_t word) {
+    // The decoder already supplies Thumb-32 in architectural bit order.
+    // Thumb-16 has no high half and cannot match.
     return (word & 0x0c000000) == 0x0c000000 && (word & 0x0f000000) != 0x0f000000 &&
         ((word >> 8) & 14) != 10 && (!thumb || (word & 0xec000000) == 0xec000000);
   }
-  bool PreCodeReadHook(bool thumb, VAddr p, Dynarmic::A32::IREmitter& ir) override {
-    const auto start = Dynarmic::A32::LocationDescriptor{ir.block.Location()}.PC();
-    if (p != start && is_coprocessor(thumb, p)) {
+  bool ReuseThumbHalfword() const override { return true; }
+  bool PreCodeReadHook(bool, VAddr p, Dynarmic::A32::IREmitter& ir) override {
+    // Count fault blocks too when bounding retained worker code.
+    if (p == Dynarmic::A32::LocationDescriptor{ir.block.Location()}.PC()) ++translated_blocks_;
+    // Only idle work is sliced. Venture charges one tick per ARM or
+    // Thumb instruction. Link long prefixes back to normal dispatch so
+    // one stale descriptor cannot translate an entire executable region.
+    if (preparing_ && ir.block.CycleCount() >= 64) {
+      ir.SetTerm(Dynarmic::IR::Term::CheckHalt{Dynarmic::IR::Term::LinkBlock{ir.current_location}});
+      return false;
+    }
+    return true;
+  }
+  bool PreDecodeHook(bool thumb, VAddr p, std::uint32_t word, Dynarmic::A32::IREmitter& ir) override {
+    isolate_coprocessor_ = is_coprocessor(thumb, word);
+    if (isolate_coprocessor_ && p != Dynarmic::A32::LocationDescriptor{ir.block.Location()}.PC()) {
       ir.SetTerm(Dynarmic::IR::Term::CheckHalt{Dynarmic::IR::Term::LinkBlock{ir.current_location}});
       return false;
     }
     return true;
   }
   bool PostCodeTranslationHook(bool thumb, VAddr p, Dynarmic::A32::IREmitter& ir) override {
-    if (!is_coprocessor(thumb, p)) return true;
+    if (!isolate_coprocessor_) return true;
     // A pre-translation terminal cannot stop conditional instructions: their
     // decoder may overwrite it. End the block after condition selection. Keep
     // the fault location out of line (the pin's emitted SetCpsr drops IT bits).
@@ -468,32 +582,38 @@ class A32Cpu final : public Cpu, private Dynarmic::A32::UserCallbacks {
 };
 std::unique_ptr<Cpu> A32Backend::create_cpu() {
   std::lock_guard lock(mutex);
-  auto it = std::find(cpus.begin(), cpus.end(), nullptr);
-  if (it == cpus.end()) {
+  if (!pool.empty()) {
+    static_cast<A32Cpu*>(pool.back().get())->reuse();
+    auto cpu = std::move(pool.back());
+    pool.pop_back();
+    return cpu;
+  }
+  const auto slot = cpus.next();
+  if (slot == cpus.size()) {
     log::warn("cpu", "A32 exclusive monitor slots exhausted ({})", cpus.size());
     throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "A32 exclusive monitor slots exhausted");
   }
-  auto cpu = std::make_unique<A32Cpu>(*this, static_cast<std::size_t>(it - cpus.begin()));
-  *it = cpu.get();
-  const auto live = cpus.size() - std::count(cpus.begin(), cpus.end(), nullptr);
+  auto cpu = std::make_unique<A32Cpu>(*this, slot);
+  const auto live = cpus.insert(slot, cpu.get());
   if (live > peak) { peak = live; log::info("cpu", "A32 live CPUs peak {}/{}", peak, cpus.size()); }
   return cpu;
+}
+void A32Backend::retire_cpu(std::unique_ptr<Cpu> cpu) {
+  if (!cpu || !pool_limit) return;
+  auto& worker = static_cast<A32Cpu&>(*cpu);
+  if (!worker.reusable()) return;
+  worker.retire();
+  std::lock_guard lock(mutex);
+  if (pool.size() < pool_limit) {
+    worker.pool();
+    pool.push_back(std::move(cpu));
+  }
+  // Overflow CPUs are destroyed after unlocking.
 }
 void A32Backend::invalidate(GuestAddr p, std::uint64_t n, InvalidationCause cause) {
   if (!n || p >= (1ull << 32)) return;
   n = std::min<std::uint64_t>(n, (1ull << 32) - p);
-  const auto begin = profile::invalidation_tracing ? monotonic_ns() : 0;
-  std::vector<std::pair<std::shared_ptr<InvalidationGate>, std::uint64_t>> tickets;
-  {
-    std::lock_guard lock(mutex);
-    for (auto* cpu : cpus) if (cpu) tickets.push_back(cpu->queue_invalidation(p, n));
-  }
-  for (const auto& [gate, epoch] : tickets) gate->wait(epoch);
-  if (profile::invalidation_tracing) {
-    const auto running = std::count_if(tickets.begin(), tickets.end(), [](const auto& t) { return t.second != 0; });
-    profile::record_invalidation(cause, n, static_cast<unsigned>(tickets.size()), static_cast<unsigned>(running),
-                                 begin, static_cast<std::uint64_t>(monotonic_ns() - begin));
-  }
+  cpus.invalidate(mutex, p, n, cause);
 }
 std::atomic<A32MemoryQuery> memory_query{nullptr};
 }
@@ -519,6 +639,8 @@ CpuBackend& a32_cpu_backend() {
       auto result = std::from_chars(value, end, config.monitor_slots);
       if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("invalid VENTURE_A32_MONITOR_SLOTS");
     }
+    if (const auto* value = environment::getenv("VENTURE_JIT_CPU_POOL"))
+      config.pool_limit = std::strtoul(value, nullptr, 10);
     return make_a32_backend(config).release();
   }();
   return *backend;

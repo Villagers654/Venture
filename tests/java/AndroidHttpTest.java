@@ -59,6 +59,7 @@ public final class AndroidHttpTest {
   }
   private static void checkBody(HttpURLConnection c) throws IOException {
     check("gzip".equals(c.getHeaderField("X-Asked")), "negotiated gzip");
+    check(c.getRequestProperty("aCcEpT-EnCoDiNg") == null, "automatic gzip is not an app request property");
     check(c.getContentEncoding() == null && c.getContentLength() == -1 && c.getContentLengthLong() == -1,
           "decoded metadata");
     check(c.getHeaderFields().keySet().stream().noneMatch(k ->
@@ -102,6 +103,7 @@ public final class AndroidHttpTest {
       var explicit = open("/data");
       explicit.addRequestProperty("accept-encoding", "gzip");
       try (var in = explicit.getInputStream()) {
+        check("gzip".equals(explicit.getRequestProperty("ACCEPT-ENCODING")), "explicit encoding stays visible");
         check(Arrays.equals(gzip, in.readAllBytes()) && explicit.getContentLengthLong() == gzip.length
             && "gzip".equalsIgnoreCase(explicit.getContentEncoding()), "explicit gzip exposes wire bytes");
       }
@@ -109,6 +111,8 @@ public final class AndroidHttpTest {
         var connection = open("/data");
         connection.setRequestProperty(name, name.equals("rAnGe") ? "bytes=0-" : "identity");
         try (var in = connection.getInputStream()) {
+          check((name.equals("rAnGe") ? "bytes=0-" : "identity").equals(connection.getRequestProperty(name)),
+              "explicit property stays visible for " + name);
           check(Arrays.equals(PLAIN, in.readAllBytes()) && connection.getContentLength() == PLAIN.length,
               "explicit request " + name);
         }

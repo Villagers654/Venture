@@ -18,12 +18,12 @@ public final class SizeF implements android.os.Parcelable {
     public SizeF createFromParcel(android.os.Parcel in) { return new SizeF(in.readFloat(), in.readFloat()); }
     public SizeF[] newArray(int size) { return new SizeF[size]; }
   };
-  public static SizeF parseSizeF(String value) {
+  public static SizeF parseSizeF(String value) throws NumberFormatException {
     java.util.Objects.requireNonNull(value, "string must not be null");
     int split = value.indexOf('*');
     if (split < 0) split = value.indexOf('x');
-    if (split < 0) throw new NumberFormatException("Invalid SizeF: " + value);
+    if (split < 0) throw new NumberFormatException("Invalid SizeF: \"" + value + "\"");
     try { return new SizeF(Float.parseFloat(value.substring(0, split)), Float.parseFloat(value.substring(split + 1))); }
-    catch (IllegalArgumentException invalid) { throw new NumberFormatException("Invalid SizeF: " + value); }
+    catch (IllegalArgumentException invalid) { throw new NumberFormatException("Invalid SizeF: \"" + value + "\""); }
   }
 }

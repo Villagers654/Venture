@@ -1,8 +1,13 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+
+#ifdef TEXTURE_GROUP_32
+layout(local_size_x=32) in;
+#else
+layout(local_size_x=64) in;
+#endif
 #include "astc_decompressor.glsl"
 
-layout(local_size_x=64) in;
 #ifdef TEXTURE_ADDRESS
 #define ASTC_INPUT
 #include "texture_address.glsl"
@@ -33,6 +38,9 @@ layout(push_constant) uniform Params {
     uint footprint;
     // Buffer output: bit 31 selects FP16; image output: array layer or depth slice.
     uint outputModeOrLayer;
+#ifdef IMAGE_OUTPUT
+    int imageX, imageY;
+#endif
 } p;
 #endif
 
@@ -65,6 +73,9 @@ void main() {
         uvec2 local = uvec2(i % size.x, i / size.x);
         uvec2 xy = block * size + local;
         if (xy.x >= p.width || xy.y >= p.height) continue;
+#ifdef IMAGE_OUTPUT
+        ivec3 position = ivec3(ivec2(xy) + ivec2(p.imageX, p.imageY), int(p.outputModeOrLayer));
+#endif
         uint pixel = xy.y * p.width + xy.x;
         uvec4 color = astcDecodeTexel(local);
         bool floatOutput = hdr || (p.outputModeOrLayer & 0x80000000u) != 0u;
@@ -74,14 +85,14 @@ void main() {
         if (!floatOutput) {
             color >>= 8u;
 #ifdef IMAGE_OUTPUT
-            imageStore(dst, ivec3(xy, p.outputModeOrLayer), vec4(color) / 255.0);
+            imageStore(dst, position, vec4(color) / 255.0);
 #else
             dst.words[pixel] = color.x | (color.y << 8u) | (color.z << 16u) | (color.w << 24u);
 #endif
         } else {
             uvec4 halfColor = hdr ? color : unorm16ToHalf4(color);
 #ifdef IMAGE_OUTPUT
-            imageStore(dst, ivec3(xy, p.outputModeOrLayer),
+            imageStore(dst, position,
                 vec4(unpackHalf2x16(halfColor.x | (halfColor.y << 16u)),
                      unpackHalf2x16(halfColor.z | (halfColor.w << 16u))));
 #else

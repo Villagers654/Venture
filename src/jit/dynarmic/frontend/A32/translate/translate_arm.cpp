@@ -22,6 +22,12 @@
 
 namespace Dynarmic::A32 {
 
+bool TranslatorVisitor::DecodeArmCore(u32 instruction) {
+    if (const auto decoded = DecodeArm<TranslatorVisitor, bool>(*this, instruction))
+        return *decoded;
+    return arm_UDF();
+}
+
 void TranslateArm(IR::Block& block, LocationDescriptor descriptor, TranslateCallbacks* tcb, const TranslationOptions& options) {
     const bool single_step = descriptor.SingleStepping();
     TranslatorVisitor visitor{block, descriptor, options};
@@ -38,17 +44,18 @@ void TranslateArm(IR::Block& block, LocationDescriptor descriptor, TranslateCall
         if (const auto arm_instruction = tcb->MemoryReadCode(arm_pc)) {
             visitor.current_instruction_size = 4;
 
-            tcb->PreCodeTranslationHook(false, arm_pc, visitor.ir);
+            if (!tcb->PreDecodeHook(false, arm_pc, *arm_instruction, visitor.ir)) {
+                should_continue = false;
+                break;
+            }
             ticks_for_instruction = tcb->GetTicksForCode(false, arm_pc, *arm_instruction);
 
             if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor, bool>(visitor, *arm_instruction)) {
                 should_continue = *vfp_decoder;
             } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor, bool>(visitor, *arm_instruction)) {
                 should_continue = *asimd_decoder;
-            } else if (const auto decoder = DecodeArm<TranslatorVisitor, bool>(visitor, *arm_instruction)) {
-                should_continue = *decoder;
             } else {
-                should_continue = visitor.arm_UDF();
+                should_continue = visitor.DecodeArmCore(*arm_instruction);
             }
         } else {
             visitor.current_instruction_size = 4;
@@ -96,10 +103,8 @@ bool TranslateSingleArmInstruction(IR::Block& block, LocationDescriptor descript
         should_continue = *vfp_decoder;
     } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor, bool>(visitor, arm_instruction)) {
         should_continue = *asimd_decoder;
-    } else if (const auto decoder = DecodeArm<TranslatorVisitor, bool>(visitor, arm_instruction)) {
-        should_continue = *decoder;
     } else {
-        should_continue = visitor.arm_UDF();
+        should_continue = visitor.DecodeArmCore(arm_instruction);
     }
 
     // TODO: Feedback resulting cond status to caller somehow.

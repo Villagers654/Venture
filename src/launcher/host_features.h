@@ -34,6 +34,7 @@ HostFeatures device_app_features();
 // The settings and features that depend on the host.
 enum class Feature {
   games_folder,        // Settings > Library > Games folder
+  game_cache,          // the desktop runtime's game cache folder
   adb_location,        // Settings > Library > adb
   steam,               // Add games to Steam, Restart Steam, a game's Add to Steam
   install_ask,         // Ask when installing (drive and Steam)

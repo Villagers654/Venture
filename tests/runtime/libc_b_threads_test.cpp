@@ -1,4 +1,5 @@
 #include "libc_b/test.h"
+#include "pthread_imports.h"
 #include "core/address_space.h"
 #include "core/hle_runtime.h"
 #include "core/mutex_watch.h"
@@ -175,6 +176,17 @@ TEST_CASE("libc B: contended rwlock readers and writers exclude each other and n
   CHECK(rw[0] == 0);
   CHECK(rw[4] == 0);  // waiters
 }
+TEST_CASE("A64 pthread imports preserve handles, initialization and key generations") {
+  Thread parent;
+  std::uint32_t words[4]{};
+  test::pthread_imports::check(parent.thread, library(), h2g(words), false);
+}
+TEST_CASE("A64 pthread lookup benchmark" * doctest::skip()) {
+  Thread parent;
+  std::uint32_t words[4]{};
+  test::pthread_imports::benchmark(parent.thread, library(), h2g(words), false);
+}
+
 TEST_CASE("libc B: pthread keys are per guest thread and reuse clears live threads") {
   Thread parent;
   int key = 0;
@@ -234,8 +246,16 @@ TEST_CASE("libc B: pthread_exit runs cleanup handlers before their stack frames 
 TEST_CASE("libc B: A64 recursive/errorcheck mutexes, semaphores, cond wake and pthread_once run in-JIT") {
   Thread parent(1350);
   auto try_call = [&](const char* name, std::initializer_list<std::uint64_t> args, std::uint64_t& out) {
-    const auto thunk = library().find_symbol(name);
+    auto thunk = library().find_symbol(name);
     REQUIRE(thunk);
+    // The public pthread_once entry can be a guest routine. Also check the
+    // registered host handler underneath it, as with the other direct calls.
+    if (std::strcmp(name, "pthread_once") == 0) {
+      thunk = 0;
+      for (const auto& entry : hle::registered_functions())
+        if (entry.library == "libc.so" && entry.name == name) { thunk = entry.thunk; break; }
+      REQUIRE(thunk);
+    }
     const auto& info = hle::function(function_id(thunk));
     REQUIRE(info.execution == hle::Execution::InJit);
     REQUIRE(info.try_handler);

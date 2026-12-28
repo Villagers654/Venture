@@ -1304,6 +1304,7 @@ XrResult xrDestroySwapchain(XrSwapchain handle) {
     if (staged(it->second)) xr_images()->destroy_staging(it->second.backing->staged());
     if (!it->second.textures.empty())
       xr_images()->destroy_ring(it->second.textures);
+    state().adaptive_resolution.retire(handle);
     state().swapchains.erase(it);
     forget_handle(handle);
   }

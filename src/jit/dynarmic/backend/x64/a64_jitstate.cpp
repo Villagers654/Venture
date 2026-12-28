@@ -8,10 +8,6 @@
 
 #include "dynarmic/backend/x64/a64_jitstate.h"
 
-#include "dynarmic/mcl/bit.hpp"
-
-#include "dynarmic/frontend/A64/a64_location_descriptor.h"
-
 namespace Dynarmic::Backend::X64 {
 
 /**
@@ -51,28 +47,14 @@ namespace Dynarmic::Backend::X64 {
  * FZ16 bit 19  Flush to Zero for half-precision
  */
 
-constexpr u32 FPCR_MASK = 0x07C89F00;
-
 u32 A64JitState::GetFpcr() const {
     return fpcr;
 }
 
 void A64JitState::SetFpcr(u32 value) {
     fpcr = value & FPCR_MASK;
-
-    asimd_MXCSR &= 0x0000003D;
-    guest_MXCSR &= 0x0000003D;
-    asimd_MXCSR |= 0x00001f80;
-    guest_MXCSR |= 0x00001f80;  // Mask all exceptions
-
-    // RMode
-    const std::array<u32, 4> MXCSR_RMode{0x0, 0x4000, 0x2000, 0x6000};
-    guest_MXCSR |= MXCSR_RMode[(value >> 22) & 0x3];
-
-    if (mcl::bit::get_bit<24>(value)) {
-        guest_MXCSR |= (1 << 15);  // SSE Flush to Zero
-        guest_MXCSR |= (1 << 6);   // SSE Denormals are Zero
-    }
+    asimd_MXCSR = (asimd_MXCSR & 0x3D) | 0x1F80;
+    guest_MXCSR = (guest_MXCSR & 0x3D) | MxcsrControl(value);
 }
 
 /**

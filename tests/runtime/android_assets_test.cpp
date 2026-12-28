@@ -1,6 +1,10 @@
 #include "android/errors.h"
 #include <doctest/doctest.h>
+#include "android/asset_inflater.h"
 #include "android/package_assets.h"
+#include "platform/thread_priority.h"
+#include <chrono>
+#include <cstdio>
 #include "android_fixtures.h"
 #include "android_test_support.h"
 #include "core/guest.h"
@@ -16,6 +20,172 @@
 
 using namespace venture;
 using namespace venture::android;
+
+namespace {
+constexpr std::uint64_t checkpoint_block = 65536;
+constexpr std::uint64_t checkpoint_size = 1072 * checkpoint_block + 517;
+
+void check_checkpoint_bytes(const unsigned char* data, std::uint64_t offset, std::size_t count) {
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto block = (offset + i) / checkpoint_block;
+    const auto index = (offset + i) % checkpoint_block;
+    const auto expected = index < 4 ? block >> (8 * index) : index * 17 + (index >> 10) * 31;
+    if (data[i] != static_cast<unsigned char>(expected)) FAIL("wrong asset byte at ", offset + i);
+  }
+}
+}  // namespace
+
+TEST_CASE("android ZIP checkpoint copy failure leaves the live decoder intact") {
+  using venture::android::detail::AssetInflater;
+  struct Mock final : AssetInflater {
+    struct Stream {
+      unsigned* state{};
+      const unsigned char* next_in{};
+      unsigned char* next_out{};
+      unsigned avail_in{}, avail_out{};
+    } stream;
+    ~Mock() override {
+      if (stream.state) ++*stream.state;
+    }
+    Step decode(std::span<std::uint8_t>) override { return {Status::error, 0}; }
+    std::unique_ptr<AssetInflater> snapshot() override {
+      // zlib-ng copies the stream before allocating the new state.
+      return venture::android::detail::copy_inflater(*this, [](Stream* dst, Stream* src) {
+        *dst = *src;
+        return -4;
+      });
+    }
+  };
+  unsigned releases = 0;
+  {
+    Mock source;
+    source.stream.state = &releases;
+    CHECK_FALSE(source.snapshot());
+    CHECK(releases == 0);
+  }
+  CHECK(releases == 1);
+}
+
+TEST_CASE("android ZIP checkpoint seeks fall back when many streams share the budget" * doctest::skip()) {
+  auto& assets = PackageAssets::get();
+  REQUIRE(assets.open_apk(test::android_fixture("checkpoint.apk")));
+  std::vector<std::unique_ptr<AssetStream>> streams;
+  std::array<unsigned char, 257> bytes;
+  // 65 reservations of 2 MiB exceed the shared 128 MiB limit. Only
+  // materialize the first checkpoint on each stream.
+  for (unsigned i = 0; i < 65; ++i) {
+    auto stream = assets.open_caller_locked("assets/blocks.bin");
+    REQUIRE(stream);
+    constexpr auto high = 40 * checkpoint_block;
+    constexpr auto low = 35 * checkpoint_block;
+    REQUIRE(stream->seek(high, 0) == high);
+    REQUIRE(stream->seek(low, 0) == low);
+    REQUIRE(stream->read(bytes.data(), bytes.size()) == 257);
+    check_checkpoint_bytes(bytes.data(), low, bytes.size());
+    streams.emplace_back(std::move(stream));
+  }
+  auto& last = streams.back();
+  for (unsigned i = 0; i < 2; ++i) {
+    REQUIRE(last->seek(0, 0) == 0);
+    constexpr auto at = 37 * checkpoint_block - 2;
+    REQUIRE(last->seek(at, 0) == at);
+    REQUIRE(last->read(bytes.data(), bytes.size()) == 257);
+    check_checkpoint_bytes(bytes.data(), at, bytes.size());
+    streams.front().reset();
+  }
+}
+
+TEST_CASE("android ZIP checkpoint seeks retain the right dictionary and CRC" * doctest::skip()) {
+  auto& assets = PackageAssets::get();
+  for (bool corrupt : {false, true}) for (bool probe : {false, true}) {
+    CAPTURE(corrupt);
+    CAPTURE(probe);
+    REQUIRE(assets.open_apk(test::android_fixture(corrupt ? "checkpoint-crc.apk" : "checkpoint.apk")));
+    auto stream = assets.open("assets/blocks.bin");
+    REQUIRE(stream);
+    REQUIRE(stream->length() == checkpoint_size);
+    REQUIRE(stream->seek(4 * checkpoint_block, 0) == 4 * checkpoint_block);
+    std::array<unsigned char, 4096> bytes;
+    // A small request followed by a 4 KiB read keeps the probe decoder.
+    // A larger initial skip exercises the bulk decoder instead.
+    const auto first = probe ? 37 : 65533;
+    REQUIRE(stream->seek(first, 0) == first);
+    REQUIRE(stream->read(bytes.data(), bytes.size()) == 4096);
+    check_checkpoint_bytes(bytes.data(), first, bytes.size());
+
+    for (auto block : {982, 132, 700, 699, 35, 980, 713, 0, 1021, 550, 1021}) {
+      const auto offset = std::int64_t(block) * 65536 + 65533;
+      REQUIRE(stream->seek(offset, 0) == offset);
+      REQUIRE(stream->read(bytes.data(), 11) == 11);
+      check_checkpoint_bytes(bytes.data(), offset, 11);
+      REQUIRE(stream->seek(-7, 1) == offset + 4);
+      REQUIRE(stream->read(bytes.data(), bytes.size()) == 4096);
+      check_checkpoint_bytes(bytes.data(), offset + 4, bytes.size());
+    }
+    // Old snapshots and their input offsets belong to the old mount.
+    REQUIRE(assets.open_apk(test::android_fixture("test.apk")));
+    REQUIRE(stream->seek(34078719, 0) == 34078719);
+    REQUIRE(stream->read(bytes.data(), bytes.size()) == 4096);
+    check_checkpoint_bytes(bytes.data(), 34078719, bytes.size());
+    REQUIRE(stream->seek(-1, 2) == static_cast<std::int64_t>(checkpoint_size - 1));
+    if (corrupt) {
+      CHECK(stream->read(bytes.data(), 1) == -err::io);
+      CHECK(stream->seek(0, 0) == -err::io);
+      CHECK(stream->read(bytes.data(), 1) == -err::io);
+    } else {
+      REQUIRE(stream->read(bytes.data(), 1) == 1);
+      check_checkpoint_bytes(bytes.data(), checkpoint_size - 1, 1);
+      CHECK(stream->read(bytes.data(), 1) == 0);
+      REQUIRE(stream->seek(-517, 2) == static_cast<std::int64_t>(checkpoint_size - 517));
+      REQUIRE(stream->read(bytes.data(), bytes.size()) == 517);
+      check_checkpoint_bytes(bytes.data(), checkpoint_size - 517, 517);
+    }
+  }
+}
+
+TEST_CASE("android ZIP checkpoint seek benchmark" * doctest::skip()) {
+  auto& assets = PackageAssets::get();
+  REQUIRE(assets.open_apk(test::android_fixture("checkpoint.apk")));
+  constexpr std::array offsets{963, 412, 973, 700, 560, 305, 825, 612, 881, 444, 707, 661};
+  for (unsigned sample = 0; sample < 5; ++sample) {
+    auto stream = assets.open_caller_locked("assets/blocks.bin");
+    REQUIRE(stream);
+    const auto measure = [&](const char* phase, auto run) {
+      const auto start = std::chrono::steady_clock::now();
+      const auto before = platform::thread_cpu_time_ns();
+      const auto bytes = run();
+      const auto after = platform::thread_cpu_time_ns();
+      const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+      std::printf("ZIPSEEK %s %u %llu %.3f %.3f\n", phase, sample, static_cast<unsigned long long>(bytes),
+                  elapsed.count(), before >= 0 && after >= before ? double(after - before) / 1e6 : -1.);
+    };
+    std::vector<unsigned char> bytes(checkpoint_block);
+    measure("sequential", [&] {
+      std::uint64_t done = 0;
+      while (done < checkpoint_size) {
+        const auto count = stream->read(bytes.data(), bytes.size());
+        REQUIRE(count > 0);
+        check_checkpoint_bytes(bytes.data(), done, 8);
+        done += count;
+      }
+      return done;
+    });
+    const auto seek = [&](int block) {
+      const auto at = std::int64_t(block) * 65536 - 3;
+      REQUIRE(stream->seek(at, 0) == at);
+      REQUIRE(stream->read(bytes.data(), 64) == 64);
+      check_checkpoint_bytes(bytes.data(), at, 64);
+    };
+    measure("first", [&] {
+      seek(1050);
+      return 64;
+    });
+    measure("repeated", [&] {
+      for (const auto block : offsets) seek(block);
+      return offsets.size() * 64;
+    });
+  }
+}
 
 TEST_CASE("android assets: the DEFLATE end marker can start on a fresh input chunk") {
   auto& assets = PackageAssets::get();

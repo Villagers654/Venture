@@ -313,13 +313,22 @@ bool Window::create_swapchain() {
   info.clipped = VK_TRUE;
   info.oldSwapchain = swapchain_;
   VkSwapchainKHR created{};
-  if (const auto r = fn<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(device_, &info, nullptr, &created);
-      r != VK_SUCCESS) {
+  // The copy fence does not cover presentation's wait on rendered_[index].
+  // A new swapchain can immediately reuse that index. Drain only the mirror's
+  // queue on resize before recycling those semaphores and the old images.
+  if (swapchain_ && fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(queue_) != VK_SUCCESS) {
+    log(true, "Desktop mirror queue failed while resizing");
+    closed_ = true;
+    return false;
+  }
+  const auto r = fn<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(device_, &info, nullptr, &created);
+  // Passing oldSwapchain retires it even if creation fails. Never retry with it.
+  if (swapchain_) fn<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(device_, swapchain_, nullptr);
+  swapchain_ = r == VK_SUCCESS ? created : VK_NULL_HANDLE;
+  if (r != VK_SUCCESS) {
     log(true, std::format("Desktop mirror swapchain failed: {}", int(r)));
     return false;
   }
-  if (swapchain_) fn<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(device_, swapchain_, nullptr);
-  swapchain_ = created;
   const auto images_of = fn<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR");
   images_of(device_, swapchain_, &count, nullptr);
   images_.resize(count);
@@ -597,10 +606,7 @@ int Window::run() {
   while (!closed_) {
     pump();
     if (closed_) break;
-    if (resize_ && !hidden_) {
-      fn<PFN_vkWaitForFences>("vkWaitForFences")(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-      if (create_swapchain()) resize_ = false;
-    }
+    if (resize_ && !hidden_ && create_swapchain()) resize_ = false;
     // Frames and settings from the game.
     while (!closed_ && (got = next(message)) == 1) {
       switch (message.type) {

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: 0BSD
  */
 
-#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -22,6 +21,7 @@
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/devirtualize.h"
 #include "dynarmic/backend/x64/jitstate_info.h"
+#include "dynarmic/backend/x64/shared_code.h"
 #include "dynarmic/common/atomic.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
 #include "dynarmic/interface/A64/a64.h"
@@ -55,6 +55,12 @@ static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
     };
 }
 
+// X0 lives in R14. Center the state base to cover X1..X30, SP, NZCV
+// and the halt poll with a signed one-byte displacement. Keeping X1 in
+// range also keeps its spills and reloads around host calls short.
+constexpr size_t state_bias = offsetof(A64JitState, reg) + sizeof(u64) + 128;
+static_assert(offsetof(A64JitState, halt_reason) + sizeof(u32) <= state_bias + 128);
+
 static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code) {
     return Optimization::PolyfillOptions{
         .sha256 = !code.HasHostFeature(HostFeature::SHA),
@@ -71,7 +77,10 @@ public:
     }
     Impl(Jit* jit, UserConfig user_config)
         : conf(DiagnosticConfig(std::move(user_config)))
-        , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf), conf.enable_register_cache ? offsetof(A64JitState, reg) : size_t(-1), conf.disabled_host_features, conf.cold_code_region)
+        , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf),
+                        JitStateInfo{jit_state, conf.enable_register_cache && conf.short_state_offsets ? state_bias : 0},
+                        conf.code_cache_size, GenRCP(conf), conf.enable_register_cache ? offsetof(A64JitState, reg) : size_t(-1),
+                        conf.disabled_host_features, conf.cold_code_region)
         , emitter(block_of_code, conf, jit)
         , polyfill_options(GenPolyfillOptions(block_of_code))
     {
@@ -85,9 +94,14 @@ public:
             base[1] = ~u64(0);
         }
         BindHostReturnStack();
+        if (conf.shared_code)
+            conf.shared_code->Join();
     }
 
-    ~Impl() = default;
+    ~Impl() {
+        if (conf.shared_code)
+            conf.shared_code->Leave();
+    }
 
     HaltReason Run() {
         if (conf.profile_cookie) Atomic::Exchange(&jit_state.profile_cookie, 0);
@@ -98,12 +112,15 @@ public:
         const CodePtr current_code_ptr = [this] {
             // RSB optimization
             const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSB_PTR_MASK;
-            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
+            const u64 location = jit_state.GetUniqueHash();
+            if (location == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
                 jit_state.rsb_ptr = new_rsb_ptr;
                 return CodePtr(jit_state.rsb_codeptrs[new_rsb_ptr]);
             }
             // Block entry points are exact (Venture: block_alignment may pack them).
-            return GetCurrentBlock();
+            return emitter.GetRunEntry(location, [this](IR::LocationDescriptor descriptor) {
+                return GetBlock(descriptor);
+            });
         }();
         const u32 host_mxcsr = _mm_getcsr();
         HaltReason hr;
@@ -152,7 +169,13 @@ public:
 
     void Reset() {
         ASSERT(!is_executing);
+        // Reset clears the halt word as well as the guest registers.
+        // A worker can change owners before it enters the JIT to apply
+        // queued edits. Keep those edits armed across the reset.
+        std::lock_guard lock{invalidation_mutex};
         jit_state = {};
+        if (invalidate_entire_cache || !invalid_cache_ranges.empty())
+            HaltExecution(HaltReason::CacheInvalidation);
         BindHostReturnStack();
     }
 
@@ -170,6 +193,10 @@ public:
 
     void ClearHalt(HaltReason hr) {
         Atomic::And(&jit_state.halt_reason, ~static_cast<u32>(hr));
+    }
+
+    RegisterView BorrowRegisters() {
+        return {jit_state.reg, jit_state.sp, jit_state.vec};
     }
 
     u64 GetSP() const {
@@ -264,6 +291,7 @@ public:
     const void* CodeCacheBegin() const { return block_of_code.getCode(); }
     u32 GetProfileCookie() { return Atomic::Load(&jit_state.profile_cookie); }
     std::size_t CodeCacheSize() const { return conf.code_cache_size; }
+    std::size_t CodeCacheCommitted() const { return block_of_code.CommittedSize(); }
 
     bool Precompile(u64 value) {
         if (is_executing) return false;
@@ -283,10 +311,21 @@ public:
         return true;
     }
 
+    bool PrecompileForCache(u64 value) {
+        if (is_executing || emitter.capture_only) return false;
+        if (!emitter.PortableBlocksEnabled() || !conf.portable_block_sink)
+            return Precompile(value);
+        emitter.capture_only = true;
+        SCOPE_EXIT { emitter.capture_only = false; };
+        return Precompile(value);
+    }
+
     void ReserveBlocks(size_t count) { emitter.ReserveBlocks(count); }
     void ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const {
         emitter.ResolveHostAddresses(addresses, pcs, count);
         for (std::size_t i = 0; i < count; ++i) {
+            if (!pcs[i] && conf.shared_code && conf.shared_code->Contains(addresses[i]))
+                pcs[i] = conf.shared_code->Resolve(addresses[i]);
             if (pcs[i]) {
                 pcs[i] = A64::LocationDescriptor{IR::LocationDescriptor{pcs[i]}}.PC();
             }
@@ -384,13 +423,15 @@ private:
         block_of_code.EnsureMemoryCommitted();
 
         // Venture: a block captured earlier (portable_block.h) skips translation.
-        const auto started = std::chrono::steady_clock::now();
-        if (conf.portable_block_source && emitter.PortableBlocksEnabled()) {
+        const bool portable = emitter.PortableBlocksEnabled();
+        if (portable)
+            timing.BeginPortable();
+        if (portable && conf.portable_block_source) {
             if (const auto [data, size] = conf.portable_block_source(descriptor.Value()); data) {
-                if (DeserializePortableBlock({data, size}, portable_scratch)) {
+                if (DeserializePortableBlock({data, size}, portable_scratch) && portable_scratch.descriptor == descriptor.Value()) {
                     if (const auto installed = emitter.InstallPortableBlock(portable_scratch)) {
                         timing.Complete();
-                        PortableTime(true, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+                        timing.portable = CompileTimingScope::Portable::Install;
                         return installed->entrypoint;
                     }
                 }
@@ -398,15 +439,14 @@ private:
         }
         if (cached_only)
             return nullptr;
-        SCOPE_EXIT {
-            if (emitter.PortableBlocksEnabled())
-                PortableTime(false, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-        };
+        if (portable)
+            timing.portable = CompileTimingScope::Portable::Translate;
 
         // JIT Compile
-        const auto get_code = [this](u64 vaddr) {
+        const bool capture = portable && conf.portable_block_sink;
+        const auto get_code = [this, capture](u64 vaddr) {
             const auto word = conf.callbacks->MemoryReadCode(vaddr);
-            if (word)
+            if (capture && word)
                 emitter.code_reads.emplace_back(vaddr, *word);
             return word;
         };
@@ -416,12 +456,19 @@ private:
         ir_block.Reset(arch_descriptor);
         emitter.inlined_code.clear();
         emitter.code_reads.clear();
+        // Preserve guest call boundaries for stepping, diagnostics and
+        // cycle accounting. Only bounded polling permits the longer block.
+        const bool inline_leaves = conf.inline_leaf_calls && conf.enable_bounded_halt_polling &&
+            !conf.enable_cycle_counting && !arch_descriptor.SingleStepping() &&
+            !conf.diagnostic_entry.record && !conf.very_verbose_debugging_output &&
+            !conf.fast_dispatch_census && !conf.profile_cookie && !conf.profile_function_links &&
+            !conf.profile_entry_counter && !conf.profile_direct_call_counter && !conf.profile_call_edge.record;
         A64::Translate(ir_block, arch_descriptor, get_code,
             {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, true,
              conf.enable_bounded_halt_polling && !conf.enable_cycle_counting,
              conf.inline_outlined_atomics && !conf.diagnostic_entry.record, &emitter.inlined_code,
              conf.diagnostic_entry.record ? conf.diagnostic_entry.selected : std::function<bool(u64)>{},
-             conf.hook_isb && conf.hook_dsb});
+             conf.hook_isb && conf.hook_dsb, inline_leaves});
         Optimization::Optimize(ir_block, conf, polyfill_options);
         const auto emitted = emitter.Emit(ir_block);
         SetCompilePhase(CompilePhase::Finalize);
@@ -459,7 +506,7 @@ private:
     std::unique_ptr<u64[]> host_return_stack;
     BlockOfCode block_of_code;
     A64EmitX64 emitter;
-    PortableBlock portable_scratch;  // installs reuse its storage
+    PortableBlockView portable_scratch;  // installs reuse its storage
     Optimization::PolyfillOptions polyfill_options;
     bool is_executing = false;
     bool invalidate_entire_cache = false;
@@ -500,6 +547,10 @@ void Jit::ClearHalt(HaltReason hr) {
     impl->ClearHalt(hr);
 }
 
+Jit::RegisterView Jit::BorrowRegisters() {
+    return impl->BorrowRegisters();
+}
+
 u64 Jit::GetSP() const {
     return impl->GetSP();
 }
@@ -518,6 +569,10 @@ std::size_t Jit::CodeCacheSize() const {
     return impl->CodeCacheSize();
 }
 
+std::size_t Jit::CodeCacheCommitted() const {
+    return impl->CodeCacheCommitted();
+}
+
 bool Jit::Precompile(std::uint64_t descriptor) {
     return impl->Precompile(descriptor);
 }
@@ -528,6 +583,10 @@ void Jit::ReserveBlocks(std::size_t count) {
 
 void Jit::ResolveHostAddresses(const std::uintptr_t* addresses, std::uint64_t* pcs, std::size_t count) const {
     impl->ResolveHostAddresses(addresses, pcs, count);
+}
+
+bool Jit::PrecompileForCache(std::uint64_t descriptor) {
+    return impl->PrecompileForCache(descriptor);
 }
 
 bool Jit::PrecompileIdle(std::uint64_t descriptor) {

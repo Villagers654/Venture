@@ -2,6 +2,7 @@ import android.opengl.*;
 
 /** Exercises UE4's Java GPU probe against the real EGL/GLES provider. */
 public final class GraphicsTest {
+  private static native boolean framebufferCache(boolean prime);
   private static void check(boolean value, String message) {
     if (!value) throw new AssertionError(message + " EGL error=" + EGL14.eglGetError());
   }
@@ -114,6 +115,18 @@ public final class GraphicsTest {
     check(matchesExtensions(extensions, counts[1], i -> GLES30.glGetStringi(GLES30.GL_EXTENSIONS, i)),
         "guest extension count and order");
     check(GLES30.glGetError() == 0, "extension enumeration");
+    // Native calls and the Java GLES bridge share framebuffer state.
+    int[] fbo = new int[1];
+    GLES20.glGenFramebuffers(1, fbo, 0);
+    check(fbo[0] != 0 && framebufferCache(true), "prime native draw state");
+    GLES20.glBindFramebuffer(0x8d40, fbo[0]);
+    check(framebufferCache(false), "Java bind invalidates draw state");
+    check(framebufferCache(true), "prime native attachment state");
+    GLES20.glFramebufferTexture2D(0x8d40, 0x8ce0, 0x0de1, 0, 0);
+    check(framebufferCache(false), "Java attachment invalidates draw state");
+    check(framebufferCache(true), "prime native delete state");
+    GLES20.glDeleteFramebuffers(1, fbo, 0);
+    check(framebufferCache(false) && GLES20.glGetError() == 0, "Java delete invalidates draw state");
     for (int i : new int[]{-1, counts[1]})
       check(GLES30.glGetStringi(GLES30.GL_EXTENSIONS, i) == null && GLES30.glGetError() == 0x0501
           && GLES30.glGetError() == 0, "invalid extension index");

@@ -1,4 +1,5 @@
 #include "common/paths.h"
+#include "common/platform/read_file.h"
 #include "common/platform/win32/native_path.h"
 #include <windows.h>
 
@@ -31,17 +32,11 @@ std::string read(const fs::path &file, size_t limit) {
   if (!GetFileSizeEx(input.handle, &size) || size.QuadPart < 0 ||
       std::uint64_t(size.QuadPart) > limit)
     throw std::runtime_error("Local file is too large.");
-  std::string text(static_cast<size_t>(size.QuadPart), '\0');
-  for (size_t offset = 0; offset < text.size();) {
+  return detail::read_sized(static_cast<size_t>(size.QuadPart), [&](char* out, size_t remaining) noexcept {
     DWORD count = 0;
-    const auto chunk = static_cast<DWORD>(
-        std::min<size_t>(text.size() - offset, MAXDWORD));
-    if (!ReadFile(input.handle, text.data() + offset, chunk, &count, nullptr) ||
-        !count)
-      throw std::runtime_error("Could not read local file.");
-    offset += count;
-  }
-  return text;
+    const auto chunk = static_cast<DWORD>(std::min<size_t>(remaining, MAXDWORD));
+    return ReadFile(input.handle, out, chunk, &count, nullptr) ? count : 0;
+  });
 }
 fs::path data_dir() {
   // VENTURE_DATA_DIR relocates all state (tests, portable installs).

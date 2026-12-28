@@ -11,8 +11,11 @@
 #include <array>
 #include <optional>
 #include <random>
+#include <span>
 #include <utility>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "common/assert.h"
 #include "common/common_types.h"
@@ -31,6 +34,7 @@ namespace Dynarmic::Backend::Arm64 {
 
 class FpsrManager;
 class RegAlloc;
+struct RegisterUses;
 
 struct HostLoc final {
     enum class Kind {
@@ -142,7 +146,7 @@ private:
 };
 
 struct HostLocInfo final {
-    std::vector<const IR::Inst*> values;
+    boost::container::small_vector<const IR::Inst*, 1> values;
     std::size_t locked = 0;
     bool realized = false;
     std::size_t uses_this_inst = 0;
@@ -162,9 +166,10 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order) noexcept
+    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, RegisterUses& table, std::span<const int> gpr_order, std::span<const int> fpr_order) noexcept
         : code{code}
         , fpsr_manager{fpsr_manager}
+        , table{table}
         , gpr_order{gpr_order}
         , fpr_order{fpr_order}
     {}
@@ -350,7 +355,7 @@ private:
     template<HostLoc::Kind kind> int RealizeWriteImpl(const IR::Inst* value);
     template<HostLoc::Kind kind> int RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value);
 
-    int AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const;
+    int AllocateRegister(const std::array<HostLocInfo, 32>& regs, std::span<const int> order) const;
     void SpillGpr(int index);
     void SpillFpr(int index);
     int FindFreeSpill() const;
@@ -364,8 +369,9 @@ private:
 
     oaknut::CodeGenerator& code;
     FpsrManager& fpsr_manager;
-    std::vector<int> gpr_order;
-    std::vector<int> fpr_order;
+    RegisterUses& table;
+    std::span<const int> gpr_order;
+    std::span<const int> fpr_order;
 
     std::array<HostLocInfo, 32> gprs;
     std::array<HostLocInfo, 32> fprs;
@@ -375,19 +381,14 @@ private:
     mutable std::size_t alloc_candidate_index = 0;
     // Venture: definitions by emit position (BuildNextUses), as x64 skips its
     // per-definition set; the set serves instructions outside the table.
-    std::vector<u8> defined_by_position;
     ::Common::unordered_set<const IR::Inst*> defined_insts;
     void MarkDefined(const IR::Inst* inst);
-    bool InTable(const IR::Inst* inst) const {
-        const u32 at = inst->GetEmitPosition();
-        return at < next_use_insts.size() && next_use_insts[at] == inst;
-    }
+    bool InTable(const IR::Inst* inst) const;
     // Venture: spill slots at or above this were never used in the block, so
     // slot walks and value lookups stop here.
     std::size_t spill_high = 0;
     // By emit position and by spill slot: 0 for none, else offset + 1 with
     // bit 31 set for words.
-    std::vector<u32> remat_by_position;
     std::array<u32, SpillCount> spill_remat{};
     u32 RematCode(const HostLocInfo& info) const;
     // word: a U32, whose spill from an FPR may hold other bits above 32.
@@ -396,8 +397,6 @@ private:
     static constexpr u32 no_use = UINT32_MAX;
     // The first use of info's values at or after the current instruction.
     u32 NextUse(const HostLocInfo& info) const;
-    std::vector<const IR::Inst*> next_use_insts;  // by emit position
-    std::vector<std::vector<u32>> next_use_positions;  // by emit position, ascending
     u32 current_position = 0;
 };
 

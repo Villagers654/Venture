@@ -27,7 +27,13 @@ struct State {
 };
 State& state() { static auto* s = new State; return *s; }
 const char* name(PipelineSource s) {
-  switch (s) { case PipelineSource::guest: return "guest"; case PipelineSource::angle: return "angle"; case PipelineSource::async: return "async"; default: return "decode"; }
+  switch (s) {
+  case PipelineSource::guest: return "guest";
+  case PipelineSource::angle: return "angle";
+  case PipelineSource::async: return "async";
+  case PipelineSource::prediction: return "prediction";
+  default: return "decode";
+  }
 }
 struct Trace {
   std::mutex mutex;

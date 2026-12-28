@@ -48,18 +48,18 @@ public class LayoutInflater {
       if (node.name.equals("merge")) {
         if (root == null || !attach)
           throw new IllegalArgumentException("merge requires attached root");
-        for (var child : node.children) inflateNode(child, root, true);
+        for (var child : node.children) inflateNode(child, root, true, resource);
         return root;
       }
-      View result = inflateNode(node, root, attach);
+      View result = inflateNode(node, root, attach, resource);
       return attach ? root : result;
     } catch (java.io.IOException e) {
       throw new InflateException(e.toString());
     }
   }
   private View inflateNode(
-      com.venture.runtime.BinaryResources.Node node, ViewGroup parent, boolean attach) {
-    var attrs = new com.venture.runtime.LayoutAttributes(node);
+      com.venture.runtime.BinaryResources.Node node, ViewGroup parent, boolean attach, int sourceId) {
+    var attrs = new com.venture.runtime.LayoutAttributes(node, sourceId);
     if (node.name.equals("include")) {
       int layout = attrs.getAttributeResourceValue(null, "layout", 0);
       return inflate(layout, parent, true);
@@ -80,6 +80,20 @@ public class LayoutInflater {
         throw new InflateException("Cannot inflate " + name, e);
       }
     view.setId(attrs.getIdAttributeResourceValue(View.NO_ID));
+    if (node.attributes.containsKey("pointerIcon") && view.getPointerIcon() == null) {
+      var icon = attrs.byId(android.R.attr.pointerIcon);
+      if (icon != null && icon.type() == android.util.TypedValue.TYPE_REFERENCE && icon.data() != 0)
+        view.setPointerIcon(PointerIcon.load(context.getResources(), icon.data()));
+      else if (icon != null && icon.type() >= android.util.TypedValue.TYPE_FIRST_INT
+          && icon.type() <= android.util.TypedValue.TYPE_LAST_INT)
+        view.setPointerIcon(PointerIcon.getSystemIcon(context, icon.data()));
+    }
+    if (node.attributes.containsKey("stateListAnimator") && view.getStateListAnimator() == null) {
+      int selector = attrs.getAttributeResourceValue(
+          "http://schemas.android.com/apk/res/android", "stateListAnimator", 0);
+      if (selector != 0)
+        view.setStateListAnimator(android.animation.AnimatorInflater.loadStateListAnimator(context, selector));
+    }
     int w = dimension(node, "layout_width", -2), h = dimension(node, "layout_height", -2);
     ViewGroup.LayoutParams params = parent instanceof android.widget.FrameLayout
         ? new android.widget.FrameLayout.LayoutParams(w, h)
@@ -88,7 +102,7 @@ public class LayoutInflater {
         : new ViewGroup.LayoutParams(w, h);
     view.setLayoutParams(params);
     if (view instanceof ViewGroup group)
-      for (var child : node.children) inflateNode(child, group, true);
+      for (var child : node.children) inflateNode(child, group, true, sourceId);
     if (attach && parent != null)
       parent.addView(view, params);
     view.onFinishInflate();

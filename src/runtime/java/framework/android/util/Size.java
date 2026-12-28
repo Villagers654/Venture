@@ -9,11 +9,18 @@ public final class Size {
   @Override public boolean equals(Object other) { return other instanceof Size s && width == s.width && height == s.height; }
   @Override public int hashCode() { return height ^ Integer.rotateLeft(width, 16); }
   @Override public String toString() { return width + "x" + height; }
-  public static Size parseSize(String value) {
+  public static Size parseSize(String value) throws NumberFormatException {
     java.util.Objects.requireNonNull(value, "string must not be null");
     int split = value.indexOf('*');
     if (split < 0) split = value.indexOf('x');
-    if (split < 0) throw new NumberFormatException("Invalid Size: " + value);
-    return new Size(Integer.parseInt(value.substring(0, split)), Integer.parseInt(value.substring(split + 1)));
+    if (split > 0) {
+      try {
+        return new Size(Integer.parseInt(value, 0, split, 10),
+            Integer.parseInt(value, split + 1, value.length(), 10));
+      } catch (NumberFormatException ignored) {
+        // Report the full size string, as on Android.
+      }
+    }
+    throw new NumberFormatException("Invalid Size: \"" + value + "\"");
   }
 }

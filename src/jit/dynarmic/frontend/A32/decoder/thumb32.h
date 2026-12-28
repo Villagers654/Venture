@@ -15,6 +15,7 @@
 #include "common/common_types.h"
 
 #include "dynarmic/frontend/decoder/decoder_detail.h"
+#include "dynarmic/frontend/decoder/index_table.h"
 #include "dynarmic/frontend/decoder/matcher.h"
 
 namespace Dynarmic::A32 {
@@ -24,13 +25,29 @@ using Thumb32Matcher = Decoder::Matcher<Visitor, u32>;
 
 template<typename V, typename ReturnType>
 static std::optional<ReturnType> DecodeThumb32(V& visitor, u32 instruction) {
+    constexpr auto index = [](u32 word) { return (word >> 20) & 0x1ff; };
+    struct Handler {
+        ReturnType (*fn)(V&, u32);
+        u32 mask;
+        u32 expect;
+    };
+    static constexpr Handler rules[] = {
 #define INST(fn, name, bitstring) \
-    do { \
-        auto const [mask, expect] = DYNARMIC_DECODER_GET_MATCHER(Thumb32Matcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
-        if ((instruction & mask) == expect) return DYNARMIC_DECODER_GET_MATCHER_FUNCTION(Thumb32Matcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
-    } while (0);
+    [] { \
+        constexpr auto rule = DYNARMIC_DECODER_GET_MATCHER(Thumb32Matcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
+        return Handler{[](V& visitor, u32 instruction) -> ReturnType { \
+            return DYNARMIC_DECODER_GET_MATCHER_FUNCTION(Thumb32Matcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); \
+        }, std::get<0>(rule), std::get<1>(rule)}; \
+    }(),
 #include "./thumb32.inc"
 #undef INST
+    };
+    alignas(64) static constexpr auto table = Decoder::BuildIndexTable<512, rules, index>();
+    for (auto row : table[index(instruction)]) {
+        const auto& e = rules[row];
+        if ((instruction & e.mask) == e.expect)
+            return e.fn(visitor, instruction);
+    }
     return std::nullopt;
 }
 

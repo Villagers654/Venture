@@ -24,36 +24,34 @@ static_assert(offsetof(VkBaseInStructure, pNext) == 8);
 std::size_t structure_size(VkStructureType type) {
 #include "vk_structs.inc"
 }
-bool structure_translatable(VkStructureType type) {
+namespace {
+bool unsupported_structure(VkStructureType type) {
   switch (type) {
     // Android hardware buffer structures are consumed by hardware_buffer.cpp.
     case VK_STRUCTURE_TYPE_DEVICE_DEVICE_MEMORY_REPORT_CREATE_INFO_EXT:
     case VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG:
     case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:
-      return false;
+      return true;
     default:
-      return structure_size(type) != 0;
+      return false;
   }
+}
+bool density_structure(VkStructureType type) {
+#include "vk_density_structures.inc"
+}
+}
+bool structure_translatable(VkStructureType type) {
+  return !unsupported_structure(type) && structure_size(type) != 0;
 }
 bool structure_borrowable(VkStructureType type) {
 #include "vk_borrow_traits.inc"
 }
-namespace {
-std::string_view structure_extensions(VkStructureType type) {
-#include "vk_structure_extensions.inc"
-}
-bool density_structure(VkStructureType type) {
-  const auto extensions = structure_extensions(type);
-  return extensions.find("VK_EXT_fragment_density_map|") != std::string_view::npos ||
-         extensions.find("VK_EXT_fragment_density_map2|") != std::string_view::npos;
-}
-}
-bool Chain::density_enabled() {
+bool TranslationContext::density_enabled() {
   if (!device_ && !command_) return true;
   if (!density_) density_ = device_density_maps_enabled(device_ ? device_ : command_device(command_));
   return *density_;
 }
-void Chain::density_layout(VkImageLayout& value) {
+void TranslationContext::density_layout(VkImageLayout& value) {
   if (value == VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT && !density_enabled()) value = VK_IMAGE_LAYOUT_GENERAL;
 }
 void Chain::density_usage(VkImageUsageFlags& value) {
@@ -104,13 +102,13 @@ void Chain::density_pipeline_flags(VkPipelineCreateFlags2& value) {
 // mask that named only the density stage keeps the earliest graphics stage,
 // so barrier chains on the density image (layout transitions) still connect
 // without waiting for any rasterization work.
-void Chain::density_stages(VkPipelineStageFlags& value) {
+void TranslationContext::density_stages(VkPipelineStageFlags& value) {
   if ((value & VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT) && !density_enabled()) {
     value &= ~VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT;
     if (!value) value = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
   }
 }
-void Chain::density_stages(VkPipelineStageFlags2& value) {
+void TranslationContext::density_stages(VkPipelineStageFlags2& value) {
   if ((value & VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT) && !density_enabled()) {
     value &= ~VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT;
     if (!value) value = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
@@ -161,19 +159,19 @@ namespace {
 // on the same thread, which records the image for depth copy conversion.
 thread_local struct { VkFormat guest, host; } pending_depth{};
 }
-Chain::Chain() { pending_depth = {}; }
+TranslationContext::TranslationContext() { pending_depth = {}; }
 VkFormat take_guest_depth_format(VkFormat host) {
   const auto pending = std::exchange(pending_depth, {});
   return pending.host == host ? pending.guest : VK_FORMAT_UNDEFINED;
 }
-void Chain::depth_format(VkFormat& value) {
+void TranslationContext::depth_format(VkFormat& value) {
   if (!depth_alias_candidate(value)) return;
   auto physical = physical_;
   if (!physical && (device_ || command_)) physical = device_physical(device_ ? device_ : command_device(command_));
   value = host_depth_format(physical, value);
 }
-void Chain::translate_stages(VkPipelineStageFlags& value) { density_stages(value); }
-void Chain::translate_stages(VkPipelineStageFlags2& value) { density_stages(value); }
+void TranslationContext::translate_stages(VkPipelineStageFlags& value) { density_stages(value); }
+void TranslationContext::translate_stages(VkPipelineStageFlags2& value) { density_stages(value); }
 void Chain::density_access(VkAccessFlags& value) {
   if ((value & VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT) && !density_enabled())
     value &= ~VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
@@ -220,7 +218,10 @@ bool borrow_members(const VkBaseInStructure* base, unsigned depth, std::size_t& 
       base->sType == VK_STRUCTURE_TYPE_DEBUG_MARKER_OBJECT_NAME_INFO_EXT ||
       base->sType == VK_STRUCTURE_TYPE_DEBUG_MARKER_OBJECT_TAG_INFO_EXT) return false;
   if (density_structure(base->sType)) return false;
-  if (!structure_translatable(base->sType)) return false;
+  // The generated member walker falls back to structure_borrowable,
+  // which rejects unknown sTypes. Only the explicit exclusions need
+  // checking here, saving a second registry lookup for every node.
+  if (unsupported_structure(base->sType)) return false;
 #include "vk_borrow_members.inc"
 }
 bool borrow_chain(const void* next, unsigned depth, std::size_t& budget) {

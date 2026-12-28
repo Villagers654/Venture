@@ -3,6 +3,7 @@
 #include "xr/api.h"
 #include <array>
 #include <memory>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,6 +25,25 @@ std::vector<std::string> touch_targets();
 // the host runtime's render model names another compatible controller
 // (controls::evident_profile), that controller's controls.
 std::shared_ptr<const controls::Resolved> resolved_controls(std::string_view profile);
+// SteamVR can report generic Touch until after attachment. Only prepare
+// alternate actions for saved profiles whose inputs translate to Touch.
+inline constexpr std::array touch_variants{
+    controls::kSenseProfilePath, controls::kTouchPlusProfilePath, controls::kTouchProProfilePath};
+inline constexpr auto no_variant = touch_variants.size();
+using PendingControls = std::array<std::shared_ptr<const controls::Resolved>, touch_variants.size()>;
+PendingControls pending_touch_controls();
+std::size_t touch_variant(int hand);
+struct LateBindings {
+  PendingControls pending{};
+  std::array<std::map<XrAction, std::array<XrAction, 2>>, touch_variants.size()> alternatives;
+  std::array<std::size_t, 2> active{no_variant, no_variant};
+  void refresh(int hand, bool touch);
+  std::shared_ptr<const controls::Resolved> mapping(std::string_view profile, int hand) const;
+  void suggest(XrInstance instance, XrActionSet set, const XrPath* hands, XrAction action, const char* name,
+               XrActionType type, int hand, std::string_view guest, std::size_t variant,
+               const std::vector<std::string>& touch, std::vector<XrActionSuggestedBinding>& bindings);
+  XrAction select(XrAction action, int hand) const;
+};
 // A Gear VR era VrApi app (VrApi before 1.16): its controls are the Gear VR
 // controller's (controls::gear_vr). Set before its bindings are suggested.
 void set_gear_vr_controls(bool on);

@@ -22,6 +22,9 @@ public abstract class BaseBundle {
   public abstract void putLong(String key, long value);
   public abstract void putDouble(String key, double value);
   public abstract void putString(String key, String value);
+  public void putAll(PersistableBundle other) {
+    for (String key : other.keySet()) putValue(key, other.get(key));
+  }
   abstract void putValue(String key, Object value);
   // AOSP BaseBundle: a value of another type reads as null.
   public boolean[] getBooleanArray(String key) { return get(key) instanceof boolean[] v ? v : null; }

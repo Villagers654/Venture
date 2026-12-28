@@ -21,7 +21,7 @@ struct Registry {
   std::map<std::pair<std::string, std::string>, Coverage> rows;
 };
 Registry& registry() { static auto* r = new Registry; return *r; }
-bool trace(const CallContext& ctx) {
+bool trace(const FunctionInfo& info) {
   static bool enabled = venture::environment::getenv("VENTURE_TRACE_A32_HLE") != nullptr;
   if (!enabled) return false;
   static const char* filter = venture::environment::getenv("VENTURE_TRACE_A32_HLE_FILTER");
@@ -29,7 +29,7 @@ bool trace(const CallContext& ctx) {
   std::string_view remaining(filter);
   while (!remaining.empty()) {
     auto comma = remaining.find(',');
-    if (remaining.substr(0, comma) == ctx.info().name) return true;
+    if (remaining.substr(0, comma) == info.name) return true;
     if (comma == remaining.npos) break;
     remaining.remove_prefix(comma + 1);
   }
@@ -93,6 +93,43 @@ std::uint32_t narrow_out(Type type, std::uint64_t bits) {
   if (signed_value ? (static_cast<std::int64_t>(bits) < INT32_MIN || static_cast<std::int64_t>(bits) > INT32_MAX) : bits > UINT32_MAX)
     throw AbiError{err::kEOVERFLOW};
   return static_cast<std::uint32_t>(bits);
+}
+// No extension, alignment gaps, Out cells, varargs or checked narrow
+// results. The signature checker has already verified every host type.
+bool plain_words(const Descriptor& d, WordWidths widths) {
+  if (d.variadic || d.arguments.size() > 12) return false;
+  const auto result = d.result.kind;
+  if (result != Kind::Void && result != Kind::I32 && result != Kind::U32 &&
+      result != Kind::F32 && result != Kind::Ptr) return false;
+  unsigned bit = 1;
+  for (const auto& arg : d.arguments) {
+    switch (arg.kind) {
+      // Casting a raw word to the exact guest width discards all padding.
+      // Wider types and bool require the descriptor's conversion first.
+      case Kind::I8: case Kind::U8:
+        if (!(widths.bytes & bit)) return false;
+        break;
+      case Kind::I16: case Kind::U16:
+        if (!(widths.halves & bit)) return false;
+        break;
+      case Kind::U32: case Kind::F32: case Kind::Ptr: case Kind::Size: case Kind::ULong:
+        break;
+      case Kind::I32: case Kind::Long: case Kind::Off: case Kind::SSize: case Kind::Time:
+        if (widths.wide & bit) return false; // Requires sign extension.
+        break;
+      default: return false;
+    }
+    bit <<= 1;
+  }
+  return true;
+}
+const std::uint32_t* capture_words(CallContext& ctx, std::uint32_t* local, unsigned count) {
+  // Read exactly the tail before the host call can have side effects.
+  const auto n = std::min(4u, count);
+  if (const auto* regs = ctx.registers32()) std::copy_n(regs, n, local);
+  else for (unsigned i = 0; i < n; ++i) local[i] = static_cast<std::uint32_t>(ctx.cpu().x(int(i)));
+  if (count > 4) read_bytes(ctx.sp(), local + 4, 4 * (count - 4));
+  return local;
 }
 std::uint32_t ArgCursor32::word() {
   if (reg_ < 4) {
@@ -191,6 +228,12 @@ const Descriptor* descriptor(std::string_view library, std::string_view symbol) 
         {"libaaudio.so", "AAudioStream_isMMapUsed", {Kind::U8, "bool"}, stream, false, "AAudioTesting.h"}};
     for (const auto& entry : policies) if (entry.symbol == symbol) return &entry;
   }
+  // A private, argument-free callback used by the guest square root routines.
+  if (library == "libm.so" && symbol == "__venture_sqrt_domain") {
+    static constexpr Descriptor domain{"libm.so", "__venture_sqrt_domain", {Kind::Void, "void"}, {}, false,
+                                       "Venture internal square root error path"};
+    return &domain;
+  }
   // bionic's ARM32 libm.map.txt keeps the pre-C99 functions behind the
   // isnan/isinf macros as exports (LIBC_DEPRECATED), so NDK headers declare no
   // prototype for them. Engine plugins built against old headers still import
@@ -200,6 +243,8 @@ const Descriptor* descriptor(std::string_view library, std::string_view symbol) 
     static constexpr Type f32[]{{Kind::F32, "float"}};
     static constexpr Type f32_sign[]{{Kind::F32, "float"}, {Kind::Ptr, "int *", 4, 4}};
     static constexpr Descriptor legacy[]{
+        {"libm.so", "__isinf", {Kind::I32, "int"}, f64, false, "bionic fpclassify alias of isinf"},
+        {"libm.so", "__isinff", {Kind::I32, "int"}, f32, false, "bionic fpclassify alias of isinff"},
         {"libm.so", "__isnan", {Kind::I32, "int"}, f64, false, "bionic libm.map.txt (LIBC_DEPRECATED)"},
         {"libm.so", "__isnanf", {Kind::I32, "int"}, f32, false, "bionic libm.map.txt (LIBC_DEPRECATED)"},
         {"libm.so", "isinf", {Kind::I32, "int"}, f64, false, "bionic libm.map.txt (LIBC_DEPRECATED)"},
@@ -475,6 +520,7 @@ void register_adapter(std::string_view library, std::string_view symbol, Handler
 }
 void prepare(FunctionInfo& info) {
   info.a32 = descriptor(info.library, info.name);
+  info.a32_plain_words = false;
   auto& r = registry(); std::lock_guard lock(r.mutex);
   auto key = std::pair(info.library, info.name);
   Coverage row{info.library, info.name, info.a32 != nullptr, false, "descriptor missing"};
@@ -486,7 +532,10 @@ void prepare(FunctionInfo& info) {
     if (auto a = r.adapters.find(key); a != r.adapters.end()) { selected = a->second; row.compatible = true; row.reason = "explicit adapter"; }
     else if (auto b = r.bindings.find(info.handler); b != r.bindings.end()) {
       auto check = b->second.check(*info.a32); row.compatible = check.compatible; row.reason = check.reason;
-      if (row.compatible) selected = b->second.handler;
+      if (row.compatible) {
+        selected = b->second.handler;
+        info.a32_plain_words = check.plain_words && !trace(info);
+      }
     } else row.reason = "register-level handler requires adapter";
   }
   info.handler = selected;
@@ -517,14 +566,14 @@ void diagnostic(CallContext& ctx) {
   signals::deliver_synchronous(ctx.thread(), {signals::kSigSys, 1, ctx.cpu().pc() - ctx.cpu().trap_instruction_size()});
 }
 void trace_enter(CallContext& ctx) {
-  if (!trace(ctx) || !ctx.info().a32) return;
+  if (!trace(ctx.info()) || !ctx.info().a32) return;
   ArgCursor32 cursor(ctx.cpu()); std::string args;
   for (auto type : ctx.info().a32->arguments) { if (!args.empty()) args += ", "; args += display(type, cursor.next(type)); }
   // Never dereference strings, buffers, tokens or callback addresses in traces.
   log::info("a32-hle", "{}!{}({})", ctx.info().library, ctx.info().name, args);
 }
 void trace_leave(CallContext& ctx) {
-  if (!trace(ctx) || !ctx.info().a32) return;
+  if (!trace(ctx.info()) || !ctx.info().a32) return;
   auto type = ctx.info().a32->result;
   auto bits = static_cast<std::uint32_t>(ctx.x(0)) | (is_wide(type.kind) ? ctx.x(1) << 32 : 0);
   log::info("a32-hle", "{}!{} -> {}", ctx.info().library, ctx.info().name, display(type, extend(type, bits)));

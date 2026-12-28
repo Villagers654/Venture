@@ -9,6 +9,7 @@
 #include "platform/memory.h"
 #include <dynarmic/interface/profiling.h>
 #include <algorithm>
+#include <system_error>
 #include <thread>
 #include <cstdlib>
 #include <filesystem>
@@ -55,6 +56,180 @@ GuestAddr stub(test::A32Memory& m, unsigned offset, GuestStub kind, std::uint32_
   return m.base + offset;
 }
 }
+TEST_CASE("A32 worker reuse keeps code but resets the whole execution context") {
+  test::A32Memory m;
+  auto backend = make_a32_backend({1, m.query, true});
+  auto cpu = backend->create_cpu();
+  const CpuState32 fresh(*cpu);
+  const auto arm = m.arm(0, {0xe3a00007, svc});
+  const auto other = m.arm(0x1000, {0xe3a00005, svc});
+  const auto thumb = m.thumb(0x200, {0x2001, 0xdf19});
+  const auto load = m.arm(0x400, {0xe1902f9f, svc});   // ldrex r2,[r0]
+  const auto store = m.arm(0x500, {0xe1803f92, svc});  // strex r3,r2,[r0]
+  const auto unsupported = m.arm(0x600, {0xee100110, svc}); // mrc p1,0,r0,c0,c0,0
+  const auto identity = cpu.get();
+  for (auto pc : {arm, other}) {
+    cpu->set_pc(pc);
+    REQUIRE(cpu->run() == CpuExit::Svc);
+  }
+  cpu->set_pc(unsupported);
+  REQUIRE(cpu->run() == CpuExit::UndefinedInstruction);
+  cpu->set_pc(m.base + m.size + 4096);
+  REQUIRE(cpu->run() == CpuExit::MemoryFault);
+  cpu->set_x(0, data);
+  cpu->set_pc(load);
+  REQUIRE(cpu->run() == CpuExit::Svc);
+  cpu->set_pc(thumb);
+  REQUIRE(cpu->run() == CpuExit::Svc);
+  CHECK(cpu->trap_instruction_size() == 2);
+  for (int i = 0; i < 16; ++i) cpu->set_x(i, 42 + i);
+  for (int i = 0; i < 32; ++i) cpu->set_v(i, {UINT64_MAX - i, 0});
+  cpu->set_fpcr(0xa140009f);
+  cpu->set_pstate(0xa4008c30);
+  cpu->set_tpidr(0x11110000);
+  cpu->set_tpidrro(0x22220000);
+  cpu->request_halt();
+  backend->retire_cpu(std::move(cpu));
+  *g2h<std::uint32_t>(arm) = 0xe3a00009;
+  backend->invalidate(arm, 1);
+  std::thread next([&] {
+    auto second = backend->create_cpu();
+    CHECK(second.get() == identity);
+    const CpuState32 restored(*second);
+    CHECK(restored.r == fresh.r);
+    CHECK(restored.d == fresh.d);
+    CHECK(restored.cpsr == fresh.cpsr);
+    CHECK(restored.fpscr == fresh.fpscr);
+    CHECK(restored.tpidrurw == fresh.tpidrurw);
+    CHECK(restored.tpidruro == fresh.tpidruro);
+    CHECK(second->fault().address == 0);
+    CHECK_FALSE(second->fault().execute);
+    CHECK(second->svc_immediate() == 0);
+    CHECK(second->trap_instruction_size() == 4);
+    TranslationSpan span;
+    second->set_pc(other);
+    CHECK(second->run() == CpuExit::Svc);
+    CHECK(second->x(0) == 5);
+    CHECK(span.blocks == 0);
+    second->set_pc(arm);
+    CHECK(second->run() == CpuExit::Svc);
+    CHECK(second->x(0) == 9);
+#if defined(__x86_64__) || defined(_M_X64)
+    CHECK(span.blocks > 0);
+#endif
+    second->set_pc(store);
+    second->set_x(0, data);
+    second->set_x(2, 42);
+    CHECK(second->run() == CpuExit::Svc);
+    CHECK(second->x(3) == 1);
+    CHECK(*g2h<std::uint32_t>(data) == 0);
+    second->set_pc(unsupported);
+    CHECK(second->run() == CpuExit::UndefinedInstruction);
+    CHECK(second->pc() == unsupported);
+    backend->retire_cpu(std::move(second));
+  });
+  next.join();
+  // Overflow an idle queue, adopt and retire without entering guest code,
+  // then confirm the next owner still sees both patched blocks.
+  *g2h<std::uint32_t>(other) = 0xe3a0000a;
+  backend->invalidate(other, 1);
+  for (unsigned i = 0; i < 512; ++i) backend->invalidate(data + i * 4, 1);
+  *g2h<std::uint32_t>(arm) = 0xe3a0000b;
+  backend->invalidate(arm, 1);
+  backend->retire_cpu(backend->create_cpu());
+  cpu = backend->create_cpu();
+  cpu->set_pc(arm);
+  CHECK(cpu->run() == CpuExit::Svc);
+  CHECK(cpu->x(0) == 11);
+  cpu->set_pc(other);
+  CHECK(cpu->run() == CpuExit::Svc);
+  CHECK(cpu->x(0) == 10);
+}
+
+TEST_CASE("A32 worker pool overflow releases monitor slots") {
+  test::A32Memory m;
+  for (unsigned limit : {0u, 1u, 2u, 16u}) {
+    CAPTURE(limit);
+    auto backend = make_a32_backend({2, m.query, false, true, limit});
+    for (unsigned pass = 0; pass < 3; ++pass) {
+      auto a = backend->create_cpu(), b = backend->create_cpu();
+      CHECK_THROWS_AS(backend->create_cpu(), std::system_error);
+      backend->retire_cpu(std::move(a));
+      backend->retire_cpu(std::move(b));
+    }
+  }
+}
+
+TEST_CASE("A32 translation queries executable memory once per aligned word") {
+  test::A32Memory m;
+  static thread_local unsigned reads;
+  auto backend = make_a32_backend({1, [](GuestAddr p, std::uint64_t n, std::uint32_t prot) noexcept {
+    if (prot & kProtExec) ++reads;
+    return test::A32Memory::query(p, n, prot);
+  }});
+  auto cpu = backend->create_cpu();
+  auto run = [&](GuestAddr p, unsigned words) {
+    reads = 0;
+    cpu->set_pc(p);
+    REQUIRE(cpu->run() == CpuExit::Svc);
+    CHECK(cpu->x(0) == 2);
+    CHECK(reads == words);
+  };
+  run(m.arm(0, {0xe3a00001, 0xe2800001, svc}), 3);
+  run(m.thumb(0x100, {0x2001, 0x3001, 0xdf19}), 2);
+  run(m.thumb(0x200, {0x2001, 0xf100, 1, 0xdf19}), 2);
+  run(m.thumb(0x300, {0xf04f, 1, 0xf100, 1, 0xdf19}), 3);
+}
+
+TEST_CASE("A32 coprocessor isolation uses the exact decoded ARM or Thumb instruction") {
+  test::A32Memory m;
+  auto backend = make_a32_backend({1, m.query});
+  auto cpu = backend->create_cpu();
+  // A read of TPIDRURO between ordinary instructions. Include both alignments
+  // of a Thumb-32 word, plus a conditional read under an IT instruction.
+  cpu->set_tpidrro(41);
+  const auto arm = m.arm(0, {0xe3a00000, 0xee1d0f70, 0xe2800001, svc});
+  const auto thumb = m.thumb(0x100, {0x2000, 0xee1d, 0x0f70, 0x3001, 0xdf19});
+  const auto conditional = m.thumb(0x200, {0x2000, 0xbf08, 0xee1d, 0x0f70, 0x3001, 0xdf19});
+  const auto skipped = m.thumb(0x300, {0x2002, 0xbf08, 0xee1d, 0x0f70, 0x3001, 0xdf19});
+  for (const auto p : {arm, thumb, conditional, skipped}) {
+    cpu->set_pc(p);
+    REQUIRE(cpu->run() == CpuExit::Svc);
+    CHECK(cpu->x(0) == (p == skipped ? 3 : 42));
+  }
+  // The unsupported MRC must stop before the store following it.
+  const auto bad = m.thumb(0x400, {0x202a, 0xee10, 0x0110, 0x6008, 0xdf19});
+  cpu->set_x(1, data);
+  cpu->set_pc(bad);
+  CHECK(cpu->run() == CpuExit::UndefinedInstruction);
+  CHECK(cpu->pc() == (bad & ~1ull) + 2);
+  CHECK(cpu->x(0) == 42);
+  CHECK(*g2h<std::uint32_t>(data) == 0);
+}
+
+TEST_CASE("A32 Thumb instruction fetch stops at a non-executable page") {
+  test::A32Memory m;
+  auto backend = make_a32_backend({1, m.query});
+  auto cpu = backend->create_cpu();
+  const auto short_code = m.thumb(4092, {0x2019, 0xdf19});
+  const auto crossed = m.thumb(12284, {0x2001, 0xf100, 0x0001, 0xdf19});
+  m.protect(1, kProtRead);
+  m.protect(3, kProtRead);
+  cpu->set_pc(short_code);
+  CHECK(cpu->run() == CpuExit::Svc);
+  CHECK(cpu->x(0) == 25);
+  cpu->set_pc(crossed);
+  CHECK(cpu->run() == CpuExit::MemoryFault);
+  CHECK(cpu->fault().execute);
+  CHECK(cpu->pc() == (crossed & ~1ull) + 2);
+  CHECK(cpu->x(0) == 1);
+  m.protect(3, kProtRead | kProtExec);
+  backend->invalidate((crossed & ~1ull) + 2, 4);
+  cpu->set_pc(crossed);
+  CHECK(cpu->run() == CpuExit::Svc);
+  CHECK(cpu->x(0) == 2);
+}
+
 TEST_CASE("A32 ARM and Thumb execution, interworking and full state") {
   test::A32Memory m;
   auto backend = make_a32_backend({4, m.query}); auto cpu = backend->create_cpu();

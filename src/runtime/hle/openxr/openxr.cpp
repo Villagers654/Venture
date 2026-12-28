@@ -1015,7 +1015,10 @@ XrResult xrBeginSession(XrSession handle, const XrSessionBeginInfo *info) {
   if (XR_FAILED(validate_struct(info, XR_TYPE_SESSION_BEGIN_INFO)))
     return XR_ERROR_VALIDATION_FAILURE;
   const auto result = session().begin_session(info);
-  if (XR_SUCCEEDED(result) && result != XR_SESSION_LOSS_PENDING) session().passthrough_suspended = false;
+  if (XR_SUCCEEDED(result) && result != XR_SESSION_LOSS_PENDING) {
+    state().adaptive_resolution = {};
+    session().passthrough_suspended = false;
+  }
   return result;
 }
 using ResumePhase = State::Reconnect::Phase;
@@ -2041,6 +2044,20 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   if (session().async_end_ready()) {
     owned = std::make_shared<OwnedFrameEnd>();
     if (!owned->copy(host_info)) owned.reset();
+  }
+  auto& adaptive = state().adaptive_resolution;
+  if (adaptive.tracking()) {
+    const auto previous = adaptive.percent();
+    const auto& timing = session().display_timing;
+    const auto known = timing.source == DisplayTiming::Source::host || timing.source == DisplayTiming::Source::predicted;
+    // Respect a slower user cap. The fallback display rate before the
+    // runtime reports its actual timing is not a GPU budget.
+    const auto period = known ? std::max(session().cap.period_ns, timing.period.load()) : 0;
+    const auto sample = gpu_frames::completed_sample();
+    adaptive.observe(*info, period, sample);
+    if (adaptive.percent() != previous)
+      log::info("xr", "Recommended eye viewport {}% (GPU {:.2f} ms, budget {:.2f} ms)",
+                adaptive.percent(), sample.gpu_ns / 1e6, period / 1e6);
   }
   lock.unlock();
   session_timeline::end_prep(monotonic_ns() - entered_ns);

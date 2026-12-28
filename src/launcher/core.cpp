@@ -12,9 +12,11 @@
 #include "common/android/manifest.h"
 #include "common/layoutlib_component.h"
 #include "common/download/asset_files.h"
+#include "common/environment.h"
 #include "common/file_ops.h"
 #include "common/injected_modules.h"
 #include "common/first_launch.h"
+#include "common/game_cache.h"
 #include "common/http/client.h"
 #include "common/library/import.h"
 #include "common/library/trial.h"
@@ -103,7 +105,7 @@ Core::Core(Options options)
                 adopted.experimental_updates ? "experimental" : "stable");
       settings_ = std::move(adopted);
       action([&] { settings_.save(data_); });
-    } else if (!options_.smoke_version.empty()) {
+    } else if (options_.launch_requested || !options_.smoke_version.empty()) {
       settings_.experimental_updates = adopted.experimental_updates;
     }
   }
@@ -293,9 +295,7 @@ void Core::remove_superseded(const std::vector<library::Install> &installs) {
     const auto run = running_.find(version.id());
     if ((run != running_.end() && !run->second.exit) ||
         std::ranges::any_of(jobs, [&](const download::Job &j) {
-          return j.app_id == version.plan.app_id &&
-                 (j.state == download::State::queued || j.state == download::State::checking ||
-                  j.state == download::State::downloading);
+          return j.app_id == version.plan.app_id && j.active();
         }) ||
         !superseded_tried_.insert(version.directory).second)
       continue;
@@ -331,7 +331,19 @@ void Core::apply_settings(library::Settings next, bool announce) {
       std::ranges::any_of(installs_, [&](auto &i) { return root_of(i) == settings_.games; }))
     next.libraries.push_back(settings_.games);
   std::erase(next.libraries, next.games);
+  if (next.cache != settings_.cache) {
+    try {
+      game_cache::check_location(next.cache);
+    } catch (const std::exception &e) {
+      log::warn("launcher", "Cannot use the requested game cache folder: {}", e.what());
+      throw std::runtime_error(i18n::tr("Choose a writable folder for the game cache."));
+    }
+  }
   next.save(data_);
+  if (next.cache != settings_.cache) {
+    stop_preparation();
+    prepare_failures_.clear();
+  }
   if (next.roots() != settings_.roots()) {
     addons_.clear();
     addon_errors_.clear();
@@ -616,8 +628,7 @@ Json read_store_links_tried(const fs::path &data) {
 // A download or import that will write this game's plan.json.
 bool plan_busy(const std::vector<download::Job> &jobs, std::string_view id) {
   auto job = download::base_job(jobs, id);
-  return job && (job->state == download::State::downloading || job->state == download::State::queued ||
-                 job->state == download::State::checking);
+  return job && job->active();
 }
 } // namespace
 void Core::resolve_store_links() {
@@ -760,8 +771,9 @@ void Core::write_store_link(const std::string &package, const std::string &store
   // The APK's own art gives way to the listing's, and comes back (from the
   // APK, on the rescan) when the link goes.
   std::error_code ec;
-  for (const char *suffix : {".image", "_icon.image", "_hero.image", ".nocover", ".noicon"})
-    fs::remove(data_ / "cache/art" / paths::from_utf8(package + suffix), ec);
+  for (const auto &art : {artwork_directory(package), data_ / "cache/art"})
+    for (const auto *suffix : game_cache::art_files)
+      fs::remove(art / paths::from_utf8(package + suffix), ec);
   on_art_changed(package);
   if (!store_id.empty())
     metadata_tried_.erase(store_id);
@@ -944,8 +956,12 @@ void Core::remove_account(std::string_view key, bool delete_saves) {
           i18n::tr("Close running games before removing an account."));
   sign_out_account(selected);
   vault_.remove(selected);
-  if (delete_saves)
+  if (delete_saves) {
     remove_tree(data_ / "data/users", data_ / "data/users" / selected);
+    for (const auto &install : installs_)
+      game_cache::remove_account(install.directory, settings_.cache, install.plan.package,
+                                 install.plan.folder(), selected);
+  }
   reload_accounts();
 }
 void Core::mark_primary(std::string_view key) {
@@ -975,6 +991,23 @@ meta::Game *Core::game(std::string_view id) {
 std::vector<meta::Game> Core::visible_games() const {
   return library::visible_games(games_, account_index_, installs_);
 }
+fs::path Core::artwork_directory(std::string_view id) const {
+  const auto it = game_art_.find(id);
+  return it == game_art_.end() ? data_ / "cache/art" : it->second;
+}
+fs::path Core::runtime_cache(const library::Install &install) const {
+  return game_cache::directory(install.directory, settings_.cache, install.plan.package,
+                               install.plan.folder()) / game_cache::runtime;
+}
+fs::path Core::app_facts_file(std::string_view id) const {
+  // Older installations keep their last detected controller until they run again.
+  if (const auto *game = installed(id)) {
+    const auto file = runtime_cache(*game) / "controller.json";
+    std::error_code ec;
+    if (fs::is_regular_file(file, ec)) return file;
+  }
+  return data_ / "facts" / (std::string(id) + ".json");
+}
 void Core::rescan() {
   // A change made while a scan runs (a store link written) may be missed by
   // it: scan again once it ends.
@@ -986,8 +1019,7 @@ void Core::rescan() {
   steam_scan_reliable_ = false;
   ++steam_generation_;
   auto roots = settings_.roots();
-  auto art = data_ / "cache/art";
-  worker_->submit([this, roots, art](std::stop_token) -> Worker::Completion {
+  worker_->submit([this, roots, folder = settings_.cache, previous = game_art_](std::stop_token) -> Worker::Completion {
     try {
       // The games folder first, so a game found in two folders is the one there.
       bool reliable = true;
@@ -1001,6 +1033,16 @@ void Core::rescan() {
         reliable = reliable && whole;
         std::ranges::move(found, std::back_inserter(result));
       }
+      // Pinned versions share the title's artwork. Prefer the game's own
+      // installation, then a pinned copy if it is the only one installed.
+      decltype(game_art_) art;
+      for (bool pinned : {false, true})
+        for (const auto &i : result)
+          if (i.complete && i.plan.pinned == pinned && !art.contains(i.plan.app_id)) {
+            const auto old = previous.find(i.plan.app_id);
+            art.emplace(i.plan.app_id, game_cache::artwork(data_, folder, i,
+                old == previous.end() ? fs::path{} : old->second));
+          }
       // An import without a Meta listing shows what a headset's home shows:
       // the APK's label, its banner (or icon) as the cover and its icon.
       for (auto &install : result) {
@@ -1011,7 +1053,7 @@ void Core::rescan() {
           auto shown = android::read_presentation(install.directory / paths::from_utf8(apk->name));
           install.label = std::move(shown.label);
           auto save = [&](std::string_view suffix, const std::vector<std::uint8_t> &image) {
-            auto file = art / paths::from_utf8(install.plan.app_id + std::string(suffix) + ".image");
+            auto file = art.at(install.plan.app_id) / paths::from_utf8(install.plan.app_id + std::string(suffix) + ".image");
             if (!image.empty() && paths::safe_package(install.plan.app_id) && !fs::exists(file)) {
               paths::atomic_write(file, std::string_view(reinterpret_cast<const char *>(image.data()), image.size()));
               fresh_art.push_back(install.plan.app_id);
@@ -1026,7 +1068,7 @@ void Core::rescan() {
           log::warn("library", "Could not read how {} presents itself: {}", install.plan.package, e.what());
         }
       }
-      return [this, result = std::move(result), roots, reliable, fresh_art] {
+      return [this, result = std::move(result), art = std::move(art), roots, reliable, fresh_art]() mutable {
         scanning_ = false;
         for (const auto &id : fresh_art)
           on_art_changed(id);
@@ -1035,6 +1077,11 @@ void Core::rescan() {
           return;
         }
         if (roots == settings_.roots()) {
+          for (const auto &[id, directory] : art)
+            if (directory != artwork_directory(id)) on_art_changed(id);
+          for (const auto &[id, directory] : game_art_)
+            if (!art.contains(id)) on_art_changed(id);
+          game_art_ = std::move(art);
           std::erase_if(addons_, [&](auto &entry) {
             auto previous = installed(entry.first, false);
             auto next = std::ranges::find_if(result, [&](auto &install) {
@@ -1534,9 +1581,7 @@ std::vector<meta::Addon> Core::addons(std::string_view app) const {
       if (job.app_id != app || job.sku != addon.sku || !install ||
           job.binary_id != install->plan.binary_id)
         continue;
-      addon.downloading = job.state == download::State::queued ||
-                          job.state == download::State::checking ||
-                          job.state == download::State::downloading;
+      addon.downloading = job.active();
       addon.done = job.done;
       addon.total = job.total;
       if (!job.error.empty())
@@ -2112,6 +2157,7 @@ void Core::launch_game(std::string_view id, std::string_view requested,
           auto &r = running_[app_id];
           r.save_key = key;
           r.save_package = install.plan.pinned ? std::string{} : install.plan.package;
+          r.texture_compression = settings_.texture_compression_for(app_id);
           r.quitting = false;
           r.started = std::chrono::steady_clock::now();
           r.log = data_ / "logs" / ("runtime-" + install.plan.package + ".log");
@@ -2145,7 +2191,7 @@ void Core::launch_game(std::string_view id, std::string_view requested,
           Environment environment = library::launch_environment(settings_, app_id, options_.automation);
           environment.push_back({"VENTURE_CONTROLLER_REPORT", paths::utf8(data_ / "controllers.json")});
           // Which controller the game knows (Touch, or a Gear VR era app's Gear VR controller).
-          environment.push_back({"VENTURE_APP_FACTS", paths::utf8(app_facts_file(app_id))});
+          environment.push_back({"VENTURE_APP_FACTS", paths::utf8(runtime_cache(install) / "controller.json")});
           // The newest Meta VR OS SDK seen; the runtime's own floor without one.
           if (const int sdk = library::cached_metavr_os_sdk(data_))
             environment.push_back({"VENTURE_METAVR_OS_SDK", std::to_string(sdk)});
@@ -2199,22 +2245,33 @@ void Core::launch_game(std::string_view id, std::string_view requested,
     }
   });
 }
-// A complete install not launched since it was installed (no cache folder yet; installed in
-// the last two weeks, so older libraries never all start preparing at once), or one whose
-// preparation by this runtime build stopped before it finished.
-bool Core::needs_preparation(const library::Install &install) const {
+// Look up the player's history only when a current preparation stamp
+// hasn't already settled the question. The launcher polls every five seconds.
+bool Core::needs_preparation(const library::Install &install, uint64_t &priority) {
   if (!install.complete) return false;
-  const auto cache = data_ / "cache" / install.plan.package /
-      (install.plan.pinned ? install.directory.filename() : paths::from_utf8(install.plan.version_code));
+  const auto cache = runtime_cache(install);
   switch (first_launch::stamp_state(cache, settings_.runtime)) {
   case first_launch::State::complete: return false;
-  case first_launch::State::started: return true;
+  case first_launch::State::started:
+    priority = first_launch::kInstall;
+    return true;
+  case first_launch::State::refreshing:
   case first_launch::State::none: break;
   }
-  std::error_code error;
-  if (fs::exists(cache, error) || error) return false;
-  const auto installed = fs::last_write_time(install.directory / "plan.json", error);
-  return !error && fs::file_time_type::clock::now() - installed < std::chrono::days(14);
+  uint64_t recent = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+  const auto enabled = [](const char *key) {
+    const auto *value = environment::getenv(key);
+    return !value || std::string_view(value) != "0";
+  };
+  if (settings_.keep_translated_code && enabled("VENTURE_JIT_PTC") && enabled("VENTURE_JIT_AOT") &&
+      enabled("VENTURE_JIT_PRETRANSLATE") && enabled("VENTURE_REFRESH_CODE")) {
+    if (auto entry = game(meta::base_app(install.id()))) recent = entry->recent;
+  }
+#endif
+  priority = first_launch::pending_priority(cache, install.directory / "plan.json", recent,
+                                            uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+  return priority != 0;
 }
 std::shared_ptr<Core::Preparation> Core::stop_preparation(std::string_view package) {
   if (!preparing_ || (!package.empty() && preparing_->package != package)) return nullptr;
@@ -2240,10 +2297,11 @@ void Core::prepare_tick() {
   if (!host_.runtime || !options_.interactive()) return;
   const bool game_busy = !launch_pending_.empty() ||
       std::ranges::any_of(running_, [](const auto &r) { return r.second.process.active(); });
+  uint64_t rank = 0;
   if (preparing_) {
     if (auto code = preparing_->process.poll()) {
       const auto install = installed(preparing_->app_id);
-      if (install && needs_preparation(*install) && ++prepare_failures_[preparing_->app_id] == 2)
+      if (install && needs_preparation(*install, rank) && ++prepare_failures_[preparing_->app_id] == 2)
         log::warn("launcher", "First-launch preparation of {} stopped twice (exit {}); its first launch does the work.",
                   preparing_->app_id, *code);
       else
@@ -2257,9 +2315,20 @@ void Core::prepare_tick() {
   }
   if (game_busy || scanning_ || now_ms() - prepare_poll_ < 5000) return;
   prepare_poll_ = now_ms();
+  const library::Install *next = nullptr;
+  uint64_t priority = 0;
   for (const auto &install : installs_) {
+    if (const auto it = prepare_failures_.find(install.id()); it != prepare_failures_.end() && it->second >= 2) continue;
+    if (needs_preparation(install, rank) && rank > priority) {
+      next = &install;
+      priority = rank;
+      if (priority == first_launch::kInstall) break;
+    }
+  }
+  if (next) {
+    const auto &install = *next;
     const auto id = install.id();
-    if (prepare_failures_[id] >= 2 || !needs_preparation(install)) continue;
+    const bool refresh = priority != first_launch::kInstall;
     auto preparation = std::make_shared<Preparation>();
     preparation->app_id = id;
     preparation->package = install.plan.package;
@@ -2272,11 +2341,13 @@ void Core::prepare_tick() {
       const auto removed = own_identity(environment);
       preparation->process.spawn(settings_.runtime,
                                  {"--game", paths::utf8(install.directory), "--package", install.plan.package,
-                                  "--account", play_key(id).empty() ? "local" : play_key(id), "--prepare",
+                                  "--account", play_key(id).empty() ? "local" : play_key(id),
+                                  refresh ? "--refresh-code" : "--prepare",
                                   "--log", paths::utf8(log_file), "--parent-pid", std::to_string(current_process_id())},
                                  data_ / "logs" / ("prepare-" + install.plan.package + ".console.log"), false, {},
                                  environment, removed);
-      log::info("launcher", "Preparing the first launch of {} in the background.", id);
+      log::info("launcher", "{} {} in the background.",
+                refresh ? "Refreshing translated code for" : "Preparing the first launch of", id);
       preparing_ = preparation;
     } catch (const std::exception &e) {
       log::warn("launcher", "Could not prepare the first launch of {}: {}", id, e.what());
@@ -2392,7 +2463,7 @@ void Core::sync_steam() {
     auto name = g ? g->name : i.label.empty() ? i.plan.package : i.label;
     if (i.plan.pinned) name += " (" + i.plan.version + ")";
     if (store != i.plan.app_id) icon_sources[i.plan.app_id] = store;
-    titles.push_back({target, std::move(name), i.plan.app_id});
+    titles.push_back({target, std::move(name), i.plan.app_id, artwork_directory(i.plan.app_id)});
   }
   auto art = data_ / "cache/art";
   auto roots = settings_.roots();
@@ -2408,8 +2479,8 @@ void Core::sync_steam() {
       for (const auto &title : titles) {
         auto source = icon_sources.contains(title.art_id) ? icon_sources.at(title.art_id) : title.art_id;
         if (!online || !digits(source, 5) || stop.stop_requested()) continue;
-        auto icon = art / paths::from_utf8(title.art_id + "_icon.image"),
-             none = art / paths::from_utf8(title.art_id + ".noicon");
+        auto icon = title.art_directory / paths::from_utf8(title.art_id + "_icon.image"),
+             none = title.art_directory / paths::from_utf8(title.art_id + ".noicon");
         if (fs::exists(icon) || fs::exists(none)) continue;
         try {
           auto uri = meta::Store({}, stop).artwork(source).icon;

@@ -34,24 +34,14 @@ public final class VentureActivities {
   private static final class Record {
     final Activity activity;
     final IBinder token = new Binder();
-    final Activity caller;
-    final String callerWho;
-    final int request;
     State state = State.CREATED;
-    Record(Activity activity, Activity caller, String callerWho, int request) {
-      this.activity = activity;
-      this.caller = caller;
-      this.callerWho = callerWho;
-      this.request = request;
-    }
+    Record(Activity activity) { this.activity = activity; }
   }
 
   private static final Map<Activity, Record> records = new IdentityHashMap<>();
   private static final Map<IBinder, Record> byToken = new IdentityHashMap<>();
   private static ActivityThread thread;
   private static final Instrumentation instrumentation = new VentureInstrumentation();
-  // The caller and fragment of the next activity started for a result.
-  private static String pendingWho;
 
   private static Record record(Activity activity) {
     Record record = records.get(activity);
@@ -62,7 +52,14 @@ public final class VentureActivities {
   /** ActivityThread.bindApplication: the process's ActivityThread and its activity manager links. */
   public static void bindApplication() {
     if (thread != null) return;
-    thread = new ActivityThread();
+    // Activity.recreate normally posts to ActivityThread's own record
+    // table. Hosted activities use the same task as the classic framework.
+    thread = new ActivityThread() {
+      @Override void scheduleRelaunchActivity(IBinder token) {
+        Record record = byToken.get(token);
+        if (record != null) AppMain.recreateActivity(record.activity);
+      }
+    };
     try {
       java.lang.reflect.Field current = ActivityThread.class.getDeclaredField("sCurrentActivityThread");
       current.setAccessible(true);
@@ -98,57 +95,65 @@ public final class VentureActivities {
   }
 
   /** Constructs and attaches an activity; it is launched separately. */
-  public static Activity create(Intent intent, ActivityInfo info, Activity caller, int request)
+  public static Activity create(Intent intent, ActivityInfo info, Object retained)
       throws ReflectiveOperationException {
     var env = RuntimeEnvironment.get();
     String className = info.targetActivity == null ? intent.getComponent().getClassName() : info.targetActivity;
     Activity activity = instrumentation.newActivity(env.loader, className, intent);
-    String who = pendingWho;
-    pendingWho = null;
-    Record record = new Record(activity, caller, who, request);
+    Record record = new Record(activity);
     records.put(activity, record);
     byToken.put(record.token, record);
     Context base = new HostContext(activity, Layoutlib.display());
     Configuration config = new Configuration(env.resources.getConfiguration());
     CharSequence title = info.loadLabel(env.packageManager);
     activity.attach(base, thread, instrumentation, record.token, 0, env.application, intent, info, title, null,
-        null, null, config, null, null, null, null, null, null, null);
+        null, (Activity.NonConfigurationInstances) retained, config, null, null, null, null, null, null, null);
     int theme = info.getThemeResource();
     if (theme != 0) activity.setTheme(theme);
     return activity;
   }
 
-  /** handleLaunchActivity, handleStartActivity and handleResumeActivity. */
-  public static void launch(Activity activity) {
+  /** handleLaunchActivity and handleStartActivity. Resume belongs to the top only. */
+  public static void launch(Activity activity, Bundle state) {
     Record record = record(activity);
     activity.mCalled = false;
-    activity.performCreate(null);
+    activity.performCreate(state);
     record.state = State.CREATED;
     if (activity.mFinished) return;
     activity.performStart("launch");
     record.state = State.STARTED;
-    instrumentation.callActivityOnPostCreate(activity, null);
     if (activity.mFinished) return;
-    resume(activity);
+    if (state != null) instrumentation.callActivityOnRestoreInstanceState(activity, state);
+    if (!activity.mFinished) instrumentation.callActivityOnPostCreate(activity, state);
+  }
+
+  public static void restart(Activity activity) {
+    Record record = record(activity);
+    if (record.state != State.STOPPED) return;
+    com.venture.runtime.layoutlib.Panel.activityStopped(activity, false);
+    activity.performRestart(true);
+    record.state = State.STARTED;
+  }
+
+  public static boolean visible(Activity activity) {
+    return activity.mVisibleFromClient && (activity.mDecor == null
+        || activity.mDecor.getVisibility() == android.view.View.VISIBLE);
+  }
+
+  public static void showPaused(Activity activity) {
+    if (activity.mFinished) return;
+    if (activity.mDecor == null) activity.mDecor = activity.getWindow().getDecorView();
+    activity.mVisibleFromServer = true;
+    if (activity.mVisibleFromClient) activity.makeVisible();
   }
 
   public static void resume(Activity activity) {
     Record record = record(activity);
-    if (record.state == State.RESUMED || record.state == State.DESTROYED) return;
-    if (record.state == State.STOPPED) {
-      // Activity.performRestart: setStoppedState(token, false) first.
-      com.venture.runtime.layoutlib.Panel.activityStopped(activity, false);
-      activity.performRestart(true);
-      record.state = State.STARTED;
-    }
+    if (activity.mFinished || record.state == State.RESUMED || record.state == State.DESTROYED) return;
     activity.performResume(false, "resume");
     record.state = State.RESUMED;
     com.venture.runtime.layoutlib.Panel.activityResumed(activity, true);
-    if (activity.mFinished) return;
-    if (activity.mDecor == null) {
-      activity.mDecor = activity.getWindow().getDecorView();
-    }
-    if (activity.mVisibleFromClient) activity.makeVisible();
+    showPaused(activity);
   }
 
   public static void pause(Activity activity) {
@@ -174,6 +179,7 @@ public final class VentureActivities {
     // Quit progress as the classic Activity reports it: stop returned, then
     // ActivityThread.handleStopActivity's QueuedWork drain.
     AppMain.quitStage(activity, 1);
+    activity.mVisibleFromServer = false;
     if (activity.mDecor != null) activity.mDecor.setVisibility(android.view.View.INVISIBLE);
     if (activity.getApplicationInfo().targetSdkVersion >= 11 && AppMain.drainQueuedWork()) AppMain.quitStage(activity, 2);
   }
@@ -196,39 +202,56 @@ public final class VentureActivities {
     HostContext.forgetReceivers(activity);
   }
 
-  /** The finished activity's result, to the activity that started it for one. */
-  public static void deliverResult(Activity activity) {
-    Record record = records.get(activity);
-    if (record == null) record = finishedRecords.remove(activity);
-    if (record == null || record.caller == null || record.request < 0) return;
-    Activity caller = record.caller;
-    int code;
-    Intent data;
-    synchronized (activity) {
-      code = activity.mResultCode;
-      data = activity.mResultData;
-    }
-    caller.dispatchActivityResult(record.callerWho, record.request, code, data, "result");
+  public static Object retain(Activity activity, Bundle state) {
+    activity.mChangingConfigurations = true;
+    pause(activity);
+    if (activity.mFinished) return null;
+    boolean modern = activity.getApplicationInfo().targetSdkVersion >= 28;
+    if (!modern) instrumentation.callActivityOnSaveInstanceState(activity, state);
+    stop(activity);
+    if (activity.mFinished) return null;
+    if (modern) instrumentation.callActivityOnSaveInstanceState(activity, state);
+    if (activity.mFinished) return null;
+    var retained = activity.retainNonConfigurationInstances();
+    if (!activity.mFinished) destroy(activity);
+    return retained;
   }
 
-  private static final Map<Activity, Record> finishedRecords = new IdentityHashMap<>();
+  public static void result(Activity caller, String who, int request, int code, Intent data) {
+    caller.dispatchActivityResult(who, request, code, data, "result");
+  }
+
+  private static void postFinish(Record record, int code, Intent data) {
+    new android.os.Handler(Looper.getMainLooper()).post(() -> {
+      Activity activity = record.activity;
+      // Multiple finish requests can be queued before the first one removes the token.
+      if (byToken.get(record.token) != record) return;
+      destroy(activity);
+      AppMain.activityFinished(activity, code, data);
+    });
+  }
+
+  public static void cancel(Activity activity) {
+    if (activity.mFinished) return;
+    activity.mFinished = true;
+    postFinish(record(activity), Activity.RESULT_CANCELED, null);
+  }
 
   // IActivityClientController: the calls an Activity makes to the activity manager.
   private static Object activityClient(Method method, Object[] args) {
     switch (method.getName()) {
       case "finishActivity": {
         Record record = byToken.get((IBinder) args[0]);
-        if (record == null) return false;
-        new android.os.Handler(Looper.getMainLooper()).post(() -> {
-          Activity activity = record.activity;
-          // Multiple finish requests can be queued before the first one removes the token.
-          if (byToken.get(record.token) != record) return;
-          finishedRecords.put(activity, record);
-          destroy(activity);
-          AppMain.activityFinished(activity);
-          finishedRecords.remove(activity);
-        });
+        if (record == null || record.activity.isDestroyed()) return false;
+        int code = (Integer) args[1];
+        Intent data = args[2] instanceof Intent value ? new Intent(value) : null;
+        postFinish(record, code, data);
         return true;
+      }
+      case "finishSubActivity": {
+        Record record = byToken.get((IBinder) args[0]);
+        if (record != null) AppMain.finishSubActivity(record.activity, (String) args[1], (Integer) args[2]);
+        return null;
       }
       case "moveActivityTaskToBack":
         return false;
@@ -236,11 +259,12 @@ public final class VentureActivities {
         return 1;
       case "getCallingActivity": {
         Record record = byToken.get((IBinder) args[0]);
-        return record == null || record.caller == null ? null : record.caller.getComponentName();
+        return record == null ? null : AppMain.callingActivity(record.activity);
       }
       case "getCallingPackage": {
         Record record = byToken.get((IBinder) args[0]);
-        return record == null || record.caller == null ? null : record.caller.getPackageName();
+        var component = record == null ? null : AppMain.callingActivity(record.activity);
+        return component == null ? null : component.getPackageName();
       }
       default:
         return null;
@@ -305,8 +329,7 @@ public final class VentureActivities {
         if (resolved != null && resolved.activityInfo != null)
           intent = new Intent(intent).setClassName(resolved.activityInfo.packageName, resolved.activityInfo.name);
       }
-      pendingWho = callerWho;
-      AppMain.startActivityForResult(requestCode >= 0 ? caller : null, intent, requestCode);
+      AppMain.startActivityForResult(caller, callerWho, intent, requestCode);
     }
   }
 }

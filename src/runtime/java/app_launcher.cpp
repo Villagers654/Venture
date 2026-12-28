@@ -116,7 +116,7 @@ bool run_app_main(const std::string& converted_jar, std::string* error) {
     const auto& config = process_config();
     if (!android::PackageAssets::get().open_apk(path_utf8(config.apk)))
       return fail("Cannot open application APK");
-    if (!android::PackageAssets::get().prepare_unity_extraction(config.data_dir / "external-data" / "files"))
+    if (!android::PackageAssets::get().prepare_unity_extraction(config.guest_cache_path("external-data/files")))
       return fail("Cannot complete packaged engine data extraction");
     if (env->PushLocalFrame(32) != JNI_OK)
       return fail("Cannot allocate launch JNI frame");

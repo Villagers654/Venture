@@ -19,33 +19,14 @@ bool LongAdd(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Signedne
 
     const size_t esize = 8 << size.ZeroExtend();
     const size_t datasize = Q ? 128 : 64;
-    const size_t elements = datasize / esize;
 
+    // Widen before the first addition. A D read has zero upper lanes, so the
+    // full-width reduction also covers the 64-bit forms without extra terms.
     const IR::U128 operand = v.V(datasize, Vn);
-
-    const auto get_element = [&](IR::U128 vec, size_t element) {
-        const auto vec_element = v.ir.VectorGetElement(esize, vec, element);
-
-        if (sign == Signedness::Signed) {
-            return v.ir.SignExtendToLong(vec_element);
-        }
-
-        return v.ir.ZeroExtendToLong(vec_element);
-    };
-
-    IR::U64 sum = get_element(operand, 0);
-    for (size_t i = 1; i < elements; i++) {
-        sum = v.ir.Add(sum, get_element(operand, i));
-    }
-
-    if (size == 0b00) {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(v.ir.LeastSignificantHalf(sum)));
-    } else if (size == 0b01) {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(v.ir.LeastSignificantWord(sum)));
-    } else {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(sum));
-    }
-
+    const IR::U128 pairs = sign == Signedness::Signed
+        ? v.ir.VectorPairedAddSignedWiden(esize, operand)
+        : v.ir.VectorPairedAddUnsignedWiden(esize, operand);
+    v.V(128, Vd, v.ir.VectorReduceAdd(esize * 2, pairs));
     return true;
 }
 
@@ -114,52 +95,21 @@ bool ScalarMinMax(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Sca
 
     const size_t esize = 8 << size.ZeroExtend();
     const size_t datasize = Q ? 128 : 64;
-    const size_t elements = datasize / esize;
 
-    const auto get_element = [&](IR::U128 vec, size_t element) {
-        const auto vec_element = v.ir.VectorGetElement(esize, vec, element);
-
-        if (sign == Signedness::Signed) {
-            return v.ir.SignExtendToWord(vec_element);
+    // Each step folds the upper half of the remaining lanes into the lower
+    // half. Only the low lane survives. No inactive D lane can enter it.
+    IR::U128 value = v.V(datasize, Vn);
+    for (size_t step = datasize / 2; step >= esize; step /= 2) {
+        const IR::U128 other = step >= 32
+            ? v.ir.VectorRotateWholeVectorRight(value, u8(step))
+            : v.ir.VectorExtract(value, value, step);
+        if (operation == ScalarMinMaxOperation::Max) {
+            value = sign == Signedness::Signed ? v.ir.VectorMaxSigned(esize, value, other) : v.ir.VectorMaxUnsigned(esize, value, other);
+        } else {
+            value = sign == Signedness::Signed ? v.ir.VectorMinSigned(esize, value, other) : v.ir.VectorMinUnsigned(esize, value, other);
         }
-
-        return v.ir.ZeroExtendToWord(vec_element);
-    };
-
-    const auto op_func = [&](const auto& a, const auto& b) {
-        switch (operation) {
-        case ScalarMinMaxOperation::Max:
-            if (sign == Signedness::Signed) {
-                return v.ir.MaxSigned(a, b);
-            }
-            return v.ir.MaxUnsigned(a, b);
-
-        case ScalarMinMaxOperation::Min:
-            if (sign == Signedness::Signed) {
-                return v.ir.MinSigned(a, b);
-            }
-            return v.ir.MinUnsigned(a, b);
-
-        default:
-            UNREACHABLE();
-        }
-    };
-
-    const IR::U128 operand = v.V(datasize, Vn);
-
-    IR::U32 value = get_element(operand, 0);
-    for (size_t i = 1; i < elements; i++) {
-        value = op_func(value, get_element(operand, i));
     }
-
-    if (size == 0b00) {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(v.ir.LeastSignificantByte(value)));
-    } else if (size == 0b01) {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(v.ir.LeastSignificantHalf(value)));
-    } else {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(value));
-    }
-
+    v.V_scalar(esize, Vd, v.ir.VectorGetElement(esize, value, 0));
     return true;
 }
 }  // Anonymous namespace

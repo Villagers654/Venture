@@ -13,7 +13,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <vector>
+#include <unordered_set>
 
 namespace venture::gfx {
 // Thread-safe key/value store with AOSP BlobCache semantics.
@@ -39,15 +39,36 @@ class BlobStore {
   bool save(const std::filesystem::path& file, std::string_view identity) const;
 
  private:
+  // The immutable allocation contains the exact on-disk record. Snapshots
+  // pin the bytes without copying either the binary key or the value.
   struct Entry {
-    std::string key;
-    std::shared_ptr<const std::string> value;
+    std::shared_ptr<const char[]> bytes;
+    std::uint32_t key_size, value_size;
+    // Compare the first eight bytes inline while sorting a save snapshot.
+    std::uint64_t prefix = 0;
+    static constexpr std::size_t header = 2 * sizeof(std::uint32_t);
+    Entry(std::string_view key, std::string_view value);
+    std::string_view key() const { return {bytes.get() + header, key_size}; }
+    const char* value() const { return bytes.get() + header + key_size; }
+    std::size_t size() const { return std::size_t(key_size) + value_size; }
   };
-  void set_locked(std::string key, std::shared_ptr<const std::string> value,
-                  bool replace);
+  struct KeyHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view key) const { return std::hash<std::string_view>{}(key); }
+    std::size_t operator()(const Entry& entry) const { return (*this)(entry.key()); }
+  };
+  struct SameKey {
+    using is_transparent = void;
+    bool operator()(const Entry& a, const Entry& b) const { return a.key() == b.key(); }
+    bool operator()(const Entry& a, std::string_view b) const { return a.key() == b; }
+    bool operator()(std::string_view a, const Entry& b) const { return a == b.key(); }
+  };
+  using Entries = std::unordered_set<Entry, KeyHash, SameKey>;
+  void evict_locked();
+  void set_locked(Entry entry, bool replace);
   Limits limits_;
   mutable std::mutex lock_;
-  std::vector<Entry> entries_;  // sorted by key, as BlobCache
+  Entries entries_;
   std::size_t total_ = 0;
   std::uint64_t random_;
 };

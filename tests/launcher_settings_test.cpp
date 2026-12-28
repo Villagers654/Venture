@@ -2,6 +2,7 @@
 #include "common/library/library.h"
 #include "common/paths.h"
 #include "common/environment.h"
+#include "common/game_cache.h"
 #include <doctest/doctest.h>
 #include <chrono>
 
@@ -13,6 +14,29 @@ struct Profile {
   Profile() { fs::create_directories(root); }
   ~Profile() { std::error_code error; fs::remove_all(root, error); }
 };
+}
+TEST_CASE("Game caches follow the installation unless a separate absolute folder is saved") {
+  Profile profile;
+  const auto file = profile.root / "settings.json";
+  auto settings = library::Settings::load(profile.root);
+  CHECK(settings.cache.empty());
+  settings.cache = profile.root / paths::from_utf8("Jeux installés") / "other" / ".." / "cache";
+  settings.save(profile.root);
+  const auto expected = settings.cache.lexically_normal();
+  CHECK(library::Settings::load(profile.root).cache == expected);
+  CHECK(game_cache::saved_location(profile.root) == expected);
+  settings.cache.clear();
+  settings.save(profile.root);
+  CHECK_FALSE(paths::read_json(file).contains("cacheDirectory"));
+  CHECK(game_cache::saved_location(profile.root).empty());
+  settings.cache = "relative";
+  CHECK_THROWS(settings.save(profile.root));
+  for (const auto& value : {Json("../cache"), Json(nullptr), Json(42), Json::array(),
+                            Json(paths::utf8(expected) + std::string("\0bad", 4))}) {
+    paths::atomic_write(file, Json{{"cacheDirectory", value}}.dump());
+    CHECK(library::Settings::load(profile.root).cache.empty());
+    CHECK(game_cache::saved_location(profile.root).empty());
+  }
 }
 TEST_CASE("Mixed reality is on unless the saved settings turn it off") {
   Profile profile;

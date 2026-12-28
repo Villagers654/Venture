@@ -59,7 +59,7 @@ static void handler(int, siginfo_t*, void* raw) {
   result->layout &= unwind_image_valid;
   if (mode == 10) result->layout &= reinterpret_cast<std::uintptr_t>(&uc) >= alternate_base &&
       reinterpret_cast<std::uintptr_t>(&uc) < alternate_base + 65536;
-  if (mode == 1 || mode == 4) { _Unwind_Backtrace(trace, nullptr); asm volatile("" ::: "memory"); }
+  if (mode == 1 || mode == 4 || mode == 12) { _Unwind_Backtrace(trace, nullptr); asm volatile("" ::: "memory"); }
   else throw Abort{};
 }
 static void legacy_handler(int) {
@@ -74,7 +74,30 @@ static void legacy_handler(int) {
   _Unwind_Backtrace(trace, nullptr);
   asm volatile("" ::: "memory");
 }
+// Mode 12 exercises a real compiler-generated, register-only function on two
+// guest CPUs. Keep the loop in registers and let the NDK choose instructions.
+static unsigned worker_position;
+// Keep the call local. A signal landing in a dynamic-linker stub can have
+// no unwind information even with regular unwind tables enabled.
+static __attribute__((noinline)) unsigned advance_particle(unsigned position, unsigned velocity) {
+#pragma clang loop unroll(full)
+  for (unsigned i = 0; i < 24; ++i) {
+    velocity += 5 - (velocity >> 5);
+    position += velocity;
+  }
+  return position;
+}
 extern "C" __attribute__((noinline, visibility("default"))) void signal_unwind_spin() {
+  if (mode == 12) {
+    auto value = advance_particle(13, 1234);
+    worker_position = value;
+    ready.store(true);
+    while (!result->handler) {
+      value = advance_particle(value, 4567);
+      asm volatile("" : "+r"(value) :: "memory");
+    }
+    return;
+  }
   ready.store(true);
   while (!result->handler) asm volatile("" ::: "memory");
 }
@@ -88,7 +111,7 @@ extern "C" __attribute__((noinline, visibility("default"))) void* signal_unwind_
     if (sigaltstack(&stack, nullptr)) return reinterpret_cast<void*>(3);
     alternate_base = reinterpret_cast<std::uintptr_t>(area);
   }
-  if (mode == 1 || mode == 5) { signal_unwind_spin(); return nullptr; }
+  if (mode == 1 || mode == 5 || mode == 12) { signal_unwind_spin(); return nullptr; }
   if (pthread_mutex_lock(&mutex)) return reinterpret_cast<void*>(1);
   try {
     Guard guard;
@@ -126,6 +149,7 @@ extern "C" __attribute__((visibility("default"))) int signal_unwind_fixture(unsi
   pthread_t thread;
   if (pthread_create(&thread, nullptr, signal_unwind_worker, nullptr)) return 3;
   while (!ready.load()) usleep(1000);
+  const unsigned position = mode == 12 ? advance_particle(15, 4567) : 0;
   if (mode) {
     usleep(10000);
     if (mode == 9) pthread_mutex_lock(&mutex);
@@ -135,5 +159,6 @@ extern "C" __attribute__((visibility("default"))) int signal_unwind_fixture(unsi
   void* returned{};
   result->joined = pthread_join(thread, &returned) == 0 && returned == nullptr;
   pthread_mutex_destroy(&mutex); pthread_cond_destroy(&condition);
+  if (mode == 12 && (position != 76825 || worker_position != 21721)) return 5;
   return 0;
 }

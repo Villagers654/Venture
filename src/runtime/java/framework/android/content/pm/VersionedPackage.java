@@ -32,7 +32,7 @@ public final class VersionedPackage implements android.os.Parcelable {
   }
   @Override
   public int hashCode() {
-    return java.util.Objects.hash(packageName, versionCode);
+    return 31 * java.util.Objects.hashCode(packageName) + Long.hashCode(versionCode);
   }
   public int describeContents() {
     return 0;
@@ -41,4 +41,10 @@ public final class VersionedPackage implements android.os.Parcelable {
     dest.writeString(packageName);
     dest.writeLong(versionCode);
   }
+  public static final Creator<VersionedPackage> CREATOR = new Creator<>() {
+    @Override public VersionedPackage createFromParcel(android.os.Parcel in) {
+      return new VersionedPackage(in.readString(), in.readLong());
+    }
+    @Override public VersionedPackage[] newArray(int size) { return new VersionedPackage[size]; }
+  };
 }

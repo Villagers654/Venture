@@ -83,6 +83,16 @@ public:
     /// Modify general-purpose register.
     void SetRegister(size_t index, std::uint64_t value);
 
+    // Venture: stable locations for a CPU's audited HLE callbacks. These
+    // references live as long as the JIT. Use on its owner thread only,
+    // when Run is stopped or a known SVC has flushed cached registers.
+    struct RegisterView {
+        const std::array<std::uint64_t, 31>& x;
+        const std::uint64_t& sp;
+        std::array<std::uint64_t, 64>& vectors;
+    };
+    RegisterView BorrowRegisters();
+
     /// Read all general-purpose registers.
     std::array<std::uint64_t, 31> GetRegisters() const;
     /// Modify all general-purpose registers.
@@ -127,6 +137,14 @@ public:
     std::string Disassemble() const;
     const void* CodeCacheBegin() const;
     std::size_t CodeCacheSize() const;
+#if defined(__x86_64__) || defined(_M_X64)
+    /// Owner thread, outside Run. Hot and cold code allocation windows,
+    /// excluding the independent shared pool. Not process resident memory.
+    std::size_t CodeCacheCommitted() const;
+    /// Precompile for a portable cache worker. Fresh captures need no
+    /// executable lookup entry. Use Precompile to warm a running JIT.
+    bool PrecompileForCache(std::uint64_t location_descriptor);
+#endif
     // Owner-thread only, outside Run/Step. Compile without executing guest code.
     // Returns false while executing or when warming would pressure the cache.
     bool Precompile(std::uint64_t location_descriptor);

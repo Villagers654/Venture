@@ -78,6 +78,12 @@ public final class GuestFiles {
     // Android names may hold characters Windows forbids (Firebase's "prefs:<id>").
     return RuntimeEnvironment.hostName(child);
   }
+  /** Resolve the combined path: a child can live on a different drive from its parent. */
+  public static String join(Object parent, String name) {
+    if (parent == null) return host(name);
+    String directory = parent instanceof File file ? file.getPath() : (String) parent;
+    return host(new File(host(directory), child(parent, name)).getPath());
+  }
   static final class Snapshot implements Runnable {
     final File file;
     final boolean temporary;

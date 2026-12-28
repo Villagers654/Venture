@@ -10,12 +10,17 @@
 #include <dynarmic/common/fp/fpsr.h>
 #include <dynarmic/common/fp/op/FPRoundInt.h>
 #include <dynarmic/common/fp/rounding_mode.h>
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <optional>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,11 +37,23 @@ constexpr u64 junk = 0x8badf00ddeadbeef;
 
 class Cpu final : private A64::UserCallbacks {
  public:
-  explicit Cpu(u32 disabled_features) {
+  explicit Cpu(u32 disabled_features, bool runtime = false) {
     A64::UserConfig c;
     c.callbacks = this;
     c.enable_cycle_counting = false;
     c.disabled_host_features = disabled_features;
+    if (runtime) {
+      c.check_halt_on_memory_access = true;
+      c.fastmem_pointer = 0;
+      c.fastmem_address_space_bits = 64;
+      c.silently_mirror_fastmem = false;
+      c.enable_register_cache = true;
+      c.enable_bounded_halt_polling = c.nzcv_exit_liveness = true;
+      c.cold_code_region = c.compact_block_links = c.adjacent_block_links = true;
+      c.block_alignment = 1;
+      c.unsafe_optimizations = true;
+      c.optimizations |= OptimizationFlag::Unsafe_InaccurateNaN;
+    }
     jit = std::make_unique<A64::Jit>(c);
   }
   u64 load(u32 word) {
@@ -93,6 +110,7 @@ const std::vector<u32> singles{
     0x40200000, 0xc0200000, 0x3e800000, 0xbf400000, 0x3f7fffff, 0x3f800001, 0x4b000000, 0x4afffffe,
     0x4affffff, 0xcaffffff, 0x4b7fffff, 0x7f7fffff, 0x00800000, 0x80800000, 0x00000001, 0x807fffff,
     0x00400000, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc12345, 0x7f800001, 0xff812345, 0x42f6e979,
+    0x3effffff, 0x3f000001, 0xbeffffff, 0xbf000001, 0x401fffff, 0x40200001, 0xc01fffff, 0xc0200001,
     0xc2f6e979, 0x3dcccccd, 0x40490fdb, 0xc0490fdb};
 const std::vector<u64> doubles{
     0x0000000000000000, 0x8000000000000000, 0x3ff0000000000000, 0xbff0000000000000, 0x3fe0000000000000,
@@ -100,6 +118,8 @@ const std::vector<u64> doubles{
     0x3fefffffffffffff, 0x3ff0000000000001, 0x4330000000000000, 0x432fffffffffffff, 0xc32fffffffffffff,
     0x433fffffffffffff, 0x7fefffffffffffff, 0x0010000000000000, 0x8010000000000000, 0x0000000000000001,
     0x800fffffffffffff, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000012345,
+    0x3fdfffffffffffff, 0x3fe0000000000001, 0xbfdfffffffffffff, 0xbfe0000000000001,
+    0x4003ffffffffffff, 0x4004000000000001, 0xc003ffffffffffff, 0xc004000000000001,
     0x7ff0000000000001, 0xfff0000000012345, 0x405edd2f1a9fbe77, 0xc05edd2f1a9fbe77, 0x400921fb54442d18};
 
 template<typename T>
@@ -108,9 +128,9 @@ u64 reference(T value, const Form& form, u32 fpcr_value, FP::FPSR& fpsr) {
   return FP::FPRoundInt<T>(value, fpcr, form.rounding.value_or(fpcr.RMode()), form.exact, fpsr);
 }
 
-unsigned check(Cpu& cpu, const char* config) {
+unsigned check(Cpu& cpu, const char* config, std::span<const Form> operations = forms) {
   unsigned checks = 0;
-  for (const Form& form : forms)
+  for (const Form& form : operations)
     for (const unsigned esize : {32u, 64u})
       for (const unsigned lanes : {0u, 2u, 4u}) {  // 0: scalar
         if (esize == 64 && lanes == 4) continue;
@@ -154,10 +174,73 @@ unsigned check(Cpu& cpu, const char* config) {
       }
   return checks;
 }
+
+// Measure an actual guest loop, including a load, a checksum and a backedge.
+// Check both halves of the result and the final machine state outside the timer.
+void benchmark() {
+  using Clock = std::chrono::steady_clock;
+  struct Op { const char* name; u32 word; unsigned bits, lanes; const Form& form; };
+  constexpr Op ops[]{
+      {"s", 0x1e264020, 32, 1, forms[4]}, {"d", 0x1e664020, 64, 1, forms[4]},
+      {"2s", 0x2e218820, 32, 2, forms[4]}, {"4s", 0x6e218820, 32, 4, forms[4]},
+      {"2d", 0x6e618820, 64, 2, forms[4]}, {"control_d", 0x1e644020, 64, 1, forms[0]},
+      {"control_4s", 0x4e218820, 32, 4, forms[0]}};
+  constexpr unsigned count = 65537;
+  std::vector<A64::Vector> input(count);
+  const auto base = reinterpret_cast<std::uintptr_t>(input.data());
+  std::deque<std::array<u32, 6>> loops;
+  Cpu cpu(0, true);
+  for (const auto& op : ops) {
+    std::mt19937 rng(9373);
+    A64::Vector expected{};
+    FP::FPSR flags{};
+    for (auto& v : input) {
+      v = {};
+      for (unsigned i = 0; i < 128 / op.bits; ++i) {
+        // Exact halves of both parities, non-ties and integer values.
+        const auto value = (int(rng() % 65537) - 32768) * 0.125;
+        const unsigned index = i * op.bits / 64;
+        const unsigned shift = i * op.bits % 64;
+        const u64 bits = op.bits == 32 ? std::bit_cast<u32>(float(value)) : std::bit_cast<u64>(value);
+        v[index] |= bits << shift;
+        if (i >= op.lanes) continue;
+        const u64 rounded = op.bits == 32 ? reference<u32>(u32(bits), op.form, 0, flags)
+                                         : reference<u64>(bits, op.form, 0, flags);
+        expected[index] += rounded << shift;
+      }
+    }
+    std::array<double, 9> samples;
+    for (auto& sample : samples) {
+      auto& words = loops.emplace_back();
+      words = {0x3cc10401, op.word, 0x4ee08484, 0xf10004a5, 0x54ffff81, svc};
+      // ldr q1,[x0],#16 / frint* / add v4.2d,v4.2d,v0.2d / subs x5,x5,#1 / b.ne / svc
+      const auto pc = reinterpret_cast<std::uintptr_t>(words.data());
+      auto run = [&](unsigned n) {
+        cpu.jit->SetRegister(0, base);
+        cpu.jit->SetRegister(5, n);
+        cpu.jit->SetVector(4, {});
+        cpu.run(pc, {}, 0);
+      };
+      run(256);
+      const auto begin = Clock::now();
+      run(count);
+      sample = std::chrono::duration<double, std::nano>(Clock::now() - begin).count() / count;
+      if (cpu.jit->GetVector(4) != expected || cpu.jit->GetRegister(0) != base + count * 16 ||
+          cpu.jit->GetRegister(5) || cpu.jit->GetFpsr() != flags.Value())
+        throw std::runtime_error(std::string("FRINT loop mismatch ") + op.name);
+    }
+    std::sort(samples.begin(), samples.end());
+    std::printf("ties case=%s iterations=%u layouts=%zu ns=%.3f\n", op.name, count, samples.size(), samples[4]);
+  }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    if (argc == 2 && std::strcmp(argv[1], "benchmark") == 0) {
+      benchmark();
+      return 0;
+    }
     unsigned checks = 0;
     {
       Cpu cpu(0);
@@ -170,6 +253,10 @@ int main() {
     {
       Cpu cpu(sse41_up);
       checks += check(cpu, "sse2 fallback");
+    }
+    for (auto disabled : {0u, vex_features}) {
+      Cpu cpu(disabled, true);
+      checks += check(cpu, "runtime", std::span{forms}.subspan<4, 1>());
     }
     std::printf("jit_round_int: %u cases passed\n", checks);
     return 0;

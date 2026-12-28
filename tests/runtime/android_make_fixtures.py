@@ -115,6 +115,22 @@ def unflagged_utf8(path):
             "samples": [{"name": name, "offset": 0, "hex": data.hex()}]}
 
 
+def checkpoint_assets(out):
+    # Large enough to exceed the full replay limit. The block index and
+    # phase changes detect a resume at either the wrong block or byte.
+    path = out / "checkpoint.apk"
+    body = bytes((i * 17 + (i >> 10) * 31) & 255 for i in range(65536))
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        with z.open("assets/blocks.bin", "w") as f:
+            for i in range(1072):
+                f.write(struct.pack("<I", i) + body[4:])
+            f.write(struct.pack("<I", 1072) + body[4:517])
+    damaged = bytearray(path.read_bytes())
+    with zipfile.ZipFile(path) as z:
+        damaged[z.start_dir + 16] ^= 1
+    (out / "checkpoint-crc.apk").write_bytes(damaged)
+
+
 def indexed_assets(out):
     with zipfile.ZipFile(out / "indexed.apk", "w") as z:
         z.writestr("assets/names/", b"")
@@ -208,6 +224,7 @@ def main():
     deflate_boundary(out / "deflate-boundary.apk")
     for ending in ("short", "truncated", "trailing", "overflow"):
         deflate_boundary(out / f"deflate-{ending}.apk", ending)
+    checkpoint_assets(out)
     indexed_assets(out)
     broken = bytearray((out / "test.apk").read_bytes())
     with zipfile.ZipFile(out / "test.apk") as z:

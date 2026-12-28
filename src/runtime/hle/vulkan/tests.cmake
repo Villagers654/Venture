@@ -6,6 +6,12 @@ target_sources(venture_tests PRIVATE runtime/vulkan_test.cpp runtime/vulkan_shad
 target_sources(venture_tests PRIVATE runtime/deferred_queues_test.cpp runtime/vulkan_fastpath_test.cpp)
 target_sources(venture_tests PRIVATE runtime/vulkan_tracked_layouts_test.cpp)
 
+target_sources(venture_tests PRIVATE runtime/vulkan_recording_test.cpp)
+add_test(NAME vulkan_recording COMMAND venture_tests "--test-case=Vulkan recording replay" --no-skip=true)
+set_tests_properties(vulkan_recording PROPERTIES LABELS "gpu;benchmark" TIMEOUT 90
+  FAIL_REGULAR_EXPRESSION "test cases:[ ]+0[ ]+[|]"
+  ENVIRONMENT "VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/vulkan-recording-data")
+
 target_link_libraries(venture_tests PRIVATE venture_vulkan)
 
 target_sources(venture_tests PRIVATE runtime/vulkan_texture_test.cpp)
@@ -78,3 +84,10 @@ add_test(NAME vulkan_throwing_allocator COMMAND venture_tests
   "--test-case=Throwing allocator callback cannot report clean terminal ownership" --no-skip=true)
 add_test(NAME vulkan_stopped_allocator COMMAND venture_tests
   "--test-case=Stopped guest allocator serves native calls before the terminal bridge" --no-skip=true)
+
+target_sources(venture_tests PRIVATE runtime/vulkan_lifecycle_test.cpp)
+add_test(NAME vulkan_lifecycle COMMAND venture_tests
+  "--test-case=Vulkan command lifetime replay,Vulkan command pool loader and reset failure" --no-skip=true)
+set_tests_properties(vulkan_lifecycle PROPERTIES LABELS "gpu;benchmark" TIMEOUT 90
+  FAIL_REGULAR_EXPRESSION "test cases:[ ]+[01][ ]+[|]"
+  ENVIRONMENT "XR_RUNTIME_JSON=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mock_openxr_runtime.json;VENTURE_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/vulkan-lifecycle-data")

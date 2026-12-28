@@ -20,6 +20,7 @@
 
 namespace Dynarmic {
 class ExclusiveMonitor;
+namespace Backend::X64 { class SharedCode; }
 }  // namespace Dynarmic
 
 namespace Dynarmic {
@@ -168,6 +169,9 @@ struct UserConfig {
         void* user = nullptr;
     } diagnostic_entry;
     bool enable_register_cache = false;
+    /// Venture (x64): center the state base on the most frequently accessed
+    /// fields when X0/X1 already live in the register cache.
+    bool short_state_offsets = true;
     /// Fastmem Pointer
     /// This should point to the beginning of a 2^page_table_address_space_bits bytes
     /// address space which is in arranged just like what you wish for emulated memory to
@@ -253,8 +257,11 @@ struct UserConfig {
     /// patchable rel32 jump in hot code; unlinked exits are cold-region stubs.
     bool compact_block_links = false;
     /// Venture (x64): let a compact unconditional link fall through when its
-    /// target follows the patch slot and one or two INT3 separators.
+    /// target follows the patch slot and one to three INT3 separators.
     bool adjacent_block_links = false;
+    /// Venture (x64): branch directly back to the same block after a halt
+    /// poll. Requires compact links and bounded polling.
+    bool compact_loop_links = true;
     /// Venture (x64): alignment of block entry points in bytes (a power of two;
     /// 1 packs blocks without padding).
     std::uint32_t block_alignment = 16;
@@ -373,6 +380,9 @@ struct UserConfig {
     /// PC window. Backward, window-crossing and indirect links still poll.
     /// Disabled for cycle counting and single stepping.
     bool enable_bounded_halt_polling = false;
+    /// Link an eligible forward Jcc directly to its successor on x64.
+    /// Requires compact links and a forward edge that already omits its poll.
+    bool direct_conditional_links = true;
     /// Diagnostic x64 frame chain. Requires RBP, so Jit disables its optional
     /// register cache when this or verbose debug emission is requested.
     /// Native unwind records use RSP and the run-code saved-register slots.
@@ -413,9 +423,11 @@ struct UserConfig {
     /// entries without a RET. Ignored with the census.
     bool host_return_stack = false;
     /// Give each indirect-branch site (BR, BLR) a slot holding its last target's
-    /// guest PC and host code. A matching PC jumps through the slot (one compare
-    /// and a per-site indirect jump); a mismatch refills it from the fast-dispatch
-    /// lookup. Sites whose FPCR may change or is nonzero use the shared handler.
+    /// guest PC and host code. A match jumps through the slot. Other
+    /// targets refill it from the fast dispatch table. With known nonzero
+    /// FPCR, probe the full descriptor inline for branches and for calls
+    /// paired with inline returns. Use the shared handler if FPCR can
+    /// change or the platform prefers shared calls and returns.
     /// Takes precedence over inline_fast_dispatch.
     bool dispatch_site_cache = false;
     /// Experimental x64 policy for dispatch_site_cache. Hold two targets per
@@ -432,6 +444,9 @@ struct UserConfig {
     /// can observe.
     bool nzcv_exit_liveness = false;
 
+    /// Group short scalar search iterations under bounded polling (x64).
+    bool unroll_scan_loops = false;
+
     /// A BL to a compiler-rt outlined atomic helper (__aarch64_cas*, ldadd*, ldclr*,
     /// ldeor*, ldset*, swp*: the ADRP/LDRB/CBZ prefix, one LSE instruction and RET)
     /// is translated as that LSE instruction in the calling block, which continues
@@ -439,6 +454,10 @@ struct UserConfig {
     /// joins the block's invalidation range. Its other registers (x15-x17) are
     /// call-clobbered under AAPCS64 and keep their values.
     bool inline_outlined_atomics = false;
+    /// x64: fold a direct call to a tiny straight-line A64 leaf ending
+    /// in RET X30 into its caller. Retain the leaf PC for memory aborts and
+    /// include its instructions in invalidation and portable code checks.
+    bool inline_leaf_calls = false;
     std::optional<std::uint32_t> svc_fast;
     // Translation-only immutable metadata for an exact registered thunk.
     std::function<const void*(VAddr, std::uint32_t)> svc_lookup;
@@ -449,11 +468,16 @@ struct UserConfig {
     /// read or write FPSR or FPCR through the Jit interface meanwhile.
     std::optional<std::uint32_t> svc_fp_guest;
 
+    /// x64 only. CPUs from the same guest process can share immutable
+    /// register-only code from validated portable blocks. Each JIT keeps
+    /// all of its own dispatch, patching and invalidation state.
+    std::shared_ptr<Backend::X64::SharedCode> shared_code;
+
     /// Venture: portable blocks (backend/x64/portable_block.h). The sink receives
     /// each compiled block with the references a later JIT must re-bind; the
     /// source returns such a block for a location about to be compiled (empty
     /// for none), which is installed instead when it is compatible. The source's
-    /// bytes must stay valid while the JIT exists. Both need the cold code region
+    /// bytes must stay valid until the next source call on that JIT. Both need the cold code region
     /// and compact block links; diagnostics that instrument blocks disable them.
     std::function<void(std::uint64_t descriptor, const std::uint8_t* data, std::size_t size)> portable_block_sink;
     std::function<std::pair<const std::uint8_t*, std::size_t>(std::uint64_t descriptor)> portable_block_source;

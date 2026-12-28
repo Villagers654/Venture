@@ -40,6 +40,8 @@ constexpr std::array<std::uint32_t, 10> read_pair{0xc87f0c02, 0xc8240c02, 0x3400
                                                   0xeb03005f, 0x9a8704e7, 0xd10004a5, 0xb5ffff05, 0xd4000001};
 constexpr std::array<std::uint32_t, 11> add_or{0xc85f7c02, 0x91004042, 0xc8047c02, 0x35ffffa4, 0xc85f7c02, 0xaa010042,
                                                0xc8047c02, 0x35ffffa4, 0xd1000463, 0xb5fffee3, 0xd4000001};
+// STADDL X2,[X0]; STSETL X1,[X0]; SUB X3,X3,#1; CBNZ X3,-3; SVC.
+constexpr std::array<std::uint32_t, 5> store_add_or{0xf862001f, 0xf861301f, 0xd1000463, 0xb5ffffa3, 0xd4000001};
 
 struct alignas(64) Word { std::uint64_t value = 0; };
 struct alignas(64) Pair { std::uint64_t low = 0, high = 0; };
@@ -256,7 +258,7 @@ std::uint64_t unchanged_store(bool elide, bool release) {
 // Contended plain LL/SC adds stay exact next to ORs that mostly store the loaded
 // value back and a CPU that only stores back what it loaded, and every bit lands.
 // Elided, the store-back pairs (no access between LDXR and STXR) never fail.
-void contended_add_or(bool elide) {
+void contended_add_or(bool elide, bool mix_lse = false) {
   constexpr unsigned cpus = 4, per_cpu = 50000;
   ExclusiveMonitor monitor(cpus + 1);
   monitor.EnableGenerations();
@@ -265,7 +267,13 @@ void contended_add_or(bool elide) {
   std::vector<std::thread> threads;
   for (unsigned i = 0; i < cpus; ++i) threads.emplace_back([&, i] {
     Cpu cpu(monitor, i, true, elide);
-    cpu.start(add_or, word); cpu.jit->SetRegister(1, 1u << i); cpu.jit->SetRegister(3, per_cpu); cpu.jit->Run();
+    if (mix_lse && (i & 1)) {
+      cpu.start(store_add_or, word);
+      cpu.jit->SetRegister(2, 16);
+    } else {
+      cpu.start(add_or, word);
+    }
+    cpu.jit->SetRegister(1, 1u << i); cpu.jit->SetRegister(3, per_cpu); cpu.jit->Run();
   });
   threads.emplace_back([&] {
     Cpu cpu(monitor, cpus, true, elide);
@@ -319,6 +327,7 @@ int main() {
     require(unchanged_store(true, true) == 1, "release STLXR was elided");
     require(unchanged_store(false, false) == 1, "plain STXR without elision accepted a changed word");
     for (bool elide : {true, false}) contended_add_or(elide);
+    contended_add_or(true, true);
     for (bool elide : {true, false}) contended_pair(elide);
     // Negative control: inline value compare without generations accepts it.
     require(aba(false, true) == 0, "value-compare control rejected the ABA store");

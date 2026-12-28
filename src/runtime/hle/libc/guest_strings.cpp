@@ -2,11 +2,24 @@
 #include "core/linker.h"
 #include "core/process.h"
 #include "cpu/guest_entry.h"
+#include "hle/libc/libc_a.h"
 #include "platform/low_memory.h"
 #include <array>
+#include <bit>
+#include <cerrno>
+#include <cfenv>
+#include <cmath>
 #include <cstring>
+#include <initializer_list>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace venture::hle::libc {
 namespace {
@@ -1626,18 +1639,698 @@ constexpr std::array<std::uint32_t, 121> kStrcmp64{
     0x17ffff8d, // 0x1e0: b 0x1b4 <g_strcmp+0x14>
 };
 
+// A32 and the legacy aliases classify the raw bits. Shift the sign
+// away and compare the remaining bits to infinity, shifted likewise.
+void register_classification(HleLibrary& lib, bool arm) {
+  enum Kind { nan, infinite, finite };
+  struct Test { const char* name; const char* alias; bool single; Kind kind; };
+  constexpr Test tests[]{
+      {"isnanf", "__isnanf", true, nan}, {"isnan", "__isnan", false, nan},
+      {"isinff", "__isinff", true, infinite}, {"isinf", "__isinf", false, infinite},
+      {"finitef", "__isfinitef", true, finite}, {"finite", "__isfinite", false, finite}};
+  for (const auto& [name, alias, single, kind] : tests) {
+    std::vector<std::uint32_t> code;
+    if (arm) {
+      if (single) {
+        code = {0xe1a00080u, 0xe35004ffu}; // lsl r0,r0,#1 / cmp r0,#0xff000000
+      } else {
+        // Any nonzero low word distinguishes a NaN from infinity if
+        // the upper fraction bits are all clear.
+        code = {0xe1a01081u, 0xe30fcfe0u, // lsl r1,r1,#1 / movw ip,#0xffe0
+                0xe151080cu, 0x03500000u}; // cmp r1,ip,lsl #16 / cmpeq r0,#0
+      }
+      constexpr std::uint32_t one[]{0x83a00001u, 0x03a00001u, 0x33a00001u}; // movhi/eq/lo r0,#1
+      code.insert(code.end(), {0xe3a00000u, one[kind], 0xe12fff1eu}); // zero, conditional one, return
+    } else {
+      // CMP takes the shifted input second, reversing the unsigned conditions.
+      constexpr std::uint32_t result[]{0x1a9f27e0u, 0x1a9f17e0u, 0x1a9f97e0u}; // cset w0,lo/eq/hi
+      code = {0xd5033f5fu, // clrex, as for an A64 HLE call
+              single ? 0x1e260009u : 0x9e660009u, // fmov w9,s0 or x9,d0
+              single ? 0x52bfe00au : 0xd2fffc0au, // mov w10,#0xff000000 or x10,#0xffe0000000000000
+              single ? 0x6b09055fu : 0xeb09055fu, // cmp w10,w9,lsl #1 or x10,x9,lsl #1
+              result[kind], 0xd65f03c0u};
+    }
+    lib.add_function(alias, code_stub(code, alias));
+    // Only the standard A64 names use the guest FP environment. FCMP
+    // preserves their invalid flag on signaling NaNs. Unordered sets
+    // VS and clears EQ and LO.
+    if (!arm && kind == nan) {
+      code = {0xd5033f5fu, single ? 0x1e202000u : 0x1e602000u, // fcmp s0,s0 or d0,d0
+              0x1a9f77e0u, 0xd65f03c0u}; // cset w0,vs / ret
+    } else if (!arm) {
+      code = {0xd5033f5fu,
+              single ? 0x1e20c000u : 0x1e60c000u, // fabs s0,s0 or d0,d0
+              single ? 0x52aff009u : 0xd2effe09u, // mov w9,#0x7f800000 or x9,#0x7ff0000000000000
+              single ? 0x1e270121u : 0x9e670121u, // fmov s1,w9 or d1,x9
+              single ? 0x1e212000u : 0x1e612000u, // fcmp s0,s1 or d0,d1
+              kind == infinite ? 0x1a9f17e0u : 0x1a9f27e0u, 0xd65f03c0u}; // cset w0,eq/lo / ret
+    }
+    lib.add_function(name, code_stub(code, name));
+  }
+}
+
+void append_host_tail(std::vector<std::uint32_t>& code, GuestAddr host) {
+  if (&guest_entry() == &trap_entry()) {
+    // Tail-call the registered thunk using the AAPCS64 scratch register.
+    for (unsigned hw = 0; hw < 4; ++hw)  // movz, then movk x16, #part, lsl #(16 * hw)
+      code.push_back((hw ? 0xf2800010u : 0xd2800010u) | hw << 21 | static_cast<std::uint32_t>(host >> 16 * hw & 0xffff) << 5);
+    code.push_back(0xd61f0200u); // br x16
+  } else {
+    const auto* thunk = g2h<const std::uint32_t>(host);
+    code.insert(code.end(), thunk, thunk + guest_entry_stub(GuestIsa::a64, GuestStub::hle_call).count);
+  }
+}
+
+// C permits ceil, floor, trunc and round to raise inexact. The CRT may differ
+// even between float and double. Probe at registration in the same FP
+// environment that the libm handlers inspect. floorf uses integer bits.
+template<class T>
+std::optional<bool> rounds_with_inexact(std::string_view op) {
+#pragma STDC FENV_ACCESS ON
+  if (op != "ceil" && op != "trunc" && op != "round" && (op != "floor" || sizeof(T) == 4)) return false;
+  const auto saved_errno = errno;
+  std::fenv_t saved;
+  if (std::feholdexcept(&saved)) {
+    errno = saved_errno;
+    return std::nullopt;
+  }
+  volatile T x = T(1.5);
+  [[maybe_unused]] volatile T value =
+      op == "ceil" ? std::ceil(x) : op == "trunc" ? std::trunc(x) : op == "round" ? std::round(x) : std::floor(x);
+#if defined(__x86_64__) || defined(_M_X64)
+  const bool inexact = (_mm_getcsr() & 0x20) != 0;
+#else
+  const bool inexact = std::fetestexcept(FE_INEXACT) != 0;
+#endif
+  std::fesetenv(&saved);
+  errno = saved_errno;
+  return inexact;
+}
+
+// For both ABIs, exponent minus one is in [0,253] or [0,2045] for a
+// finite normal number. Only other inputs need the special cases below.
+// When the CRT raises inexact, VRINTX/FRINTX into a scratch register
+// sets IXC on fractional inputs before computing the requested result.
+std::vector<std::uint32_t> rounding32(std::uint32_t op, bool single, bool raise, GuestAddr host) {
+  const auto instruction = op | (single ? 0u : 0x100u);
+  std::vector<std::uint32_t> code;
+  // Android softfp passes raw bits in r0 or r0:r1.
+  if (single) {
+    code = {0xe7e7cbd0u, // ubfx ip,r0,#23,#8
+            0xe24cc001u, 0xe35c00fdu}; // sub ip,ip,#1 / cmp ip,#253
+  } else {
+    code = {0xe7eaca51u, // ubfx ip,r1,#20,#11
+            0xe24cc001u, 0xe30027fdu, 0xe15c0002u}; // sub / movw r2,#2045 / cmp ip,r2
+  }
+  const auto operation = code.size() + 1;
+  code.insert(code.end(), {
+      raise ? 0x8a000004u : 0x8a000003u, // bhi to exceptional inputs
+      single ? 0xee000a10u : 0xec410b10u}); // vmov s0,r0 or d0,r0,r1
+  if (raise) code.push_back(single ? 0xeeb71a40u : 0xeeb71b40u); // vrintx s2,s0 or d1,d0
+  code.insert(code.end(), {
+      instruction,
+      single ? 0xee100a10u : 0xec510b10u, // vmov r0,s0 or r0,r1,d0
+      0xe12fff1eu}); // bx lr
+  // On exceptional inputs the fraction alone distinguishes zero and
+  // infinity (return unchanged). Carry holds the low exponent bit.
+  code.push_back(single ? 0xe1b0c480u : 0xe1b0c601u); // lsls ip,r0,#9 or ip,r1,#12
+  if (!single) code.push_back(0xe19cc000u); // orrs ip,ip,r0
+  code.push_back(0x012fff1eu); // bxeq lr
+  // Normalize a subnormal to a tiny normal with the same sign. They
+  // round identically, even if the guest would flush the former to zero.
+  code.push_back(0x2a000001u); // bcs to NaN
+  code.push_back(single ? 0xe3800502u : 0xe3811601u); // orr in the low exponent bit
+  // ARM branches measure words relative to PC + 8.
+  const auto offset = static_cast<std::uint32_t>(operation - (code.size() + 2));
+  code.push_back(0xea000000u | (offset & 0xffffffu)); // b to vmov
+  if (host) {
+    code.insert(code.end(), {single ? 0xe3100501u : 0xe3110702u, // tst quiet bit
+                             0x112fff1eu, 0xe51ff004u, // bxne lr / ldr pc,[pc,#-4]
+                             static_cast<std::uint32_t>(host)});
+  } else {
+    // Keep the NaN payload even when DN is enabled. A signaling
+    // input must still raise IOC, so execute the VFP operation.
+    code.push_back(single ? 0xee000a10u : 0xec410b10u);
+    code.push_back(instruction);
+    code.push_back(single ? 0xe3800501u : 0xe3811702u); // orr quiet bit
+    code.push_back(0xe12fff1eu); // bx lr
+  }
+  return code;
+}
+
+std::vector<std::uint32_t> rounding64(std::uint32_t op, bool single, bool raise, GuestAddr host, bool integer_floor) {
+  const auto instruction = op | (single ? 0u : 0x00400000u);
+  const auto exponent = single ? 0x5317792au : 0xd374f92au; // ubfx w10,w9,#23,#8 or x10,x9,#52,#11
+  std::vector<std::uint32_t> code{0xd5033f5fu, // clrex, as for the former A64 SVC
+          single ? 0x1e260009u : 0x9e660009u, // fmov w9,s0 or x9,d0
+          exponent,
+          0x5100054au, // sub w10,w10,#1
+          single ? 0x7103f55fu : 0x711ff55fu, // cmp w10,#253 or #2045
+          raise ? 0x54000088u : 0x54000068u}; // b.hi to exceptional inputs
+  if (raise) code.push_back(single ? 0x1e274001u : 0x1e674001u); // frintx s1,s0 or d1,d0
+  code.insert(code.end(), {instruction, 0xd65f03c0u}); // operation / ret
+  const auto to_fp = single ? 0x1e270120u : 0x9e670120u; // fmov s0,w9 or d0,x9
+  const auto test_fraction = single ? 0x7200593fu : 0xf240cd3fu;
+  // N distinguishes exponent zero (underflowed) from all ones.
+  // Match the bit-based floorf handler even for a negative subnormal.
+  if (integer_floor) {
+    code.insert(code.end(), {0x540000c5u, // b.pl +24 to infinity/NaN
+        test_fraction, 0x54ffffa0u, // b.eq -12 to ret for zero
+        0x32090129u, to_fp, 0x17fffff9u}); // set the low exponent bit / fmov / b -28 to frintm
+  } else if (host) {
+    // Leave NaNs and nonzero flushed inputs to the CRT.
+    code.insert(code.end(), {0x54000085u, 0xd53b440bu, 0x7208017fu, // b.pl +16 / mrs x11,fpcr / tst w11,#FZ
+        raise ? 0x54ffff40u : 0x54ffff60u, // b.eq to operation
+        test_fraction, 0x54000041u, 0xd65f03c0u}); // b.ne +8 to host / ret
+    append_host_tail(code, host);
+    return code;
+  } else {
+    // Other A64 handlers keep the guest environment. FZ turns either
+    // sign of a subnormal into signed zero without recording FPSR.IDC.
+    code.insert(code.end(), {0x540000c5u, // b.pl +24 to infinity/NaN
+        0xd53b440bu, raise ? 0x36c7ff6bu : 0x36c7ff8bu, // mrs x11,fpcr / tbz w11,#24,operation
+        single ? 0x12010129u : 0x92410129u, to_fp, 0xd65f03c0u}); // sign only / fmov / ret
+  }
+  // The x64 CRT and floorf preserve the payload even in DN mode.
+  // Execute the operation to raise invalid, then quiet the input.
+  code.push_back(instruction);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  if (integer_floor)
+#endif
+    code.insert(code.end(), {test_fraction, 0x54000060u, // b.eq +12 to ret for infinity
+        single ? 0x320a0129u : 0xb24d0129u, to_fp}); // orr quiet bit / fmov
+  code.push_back(0xd65f03c0u);
+  return code;
+}
+
+// Only replace conversions when this CRT reports the same result and
+// exception flags as the guest sequence. MathScope reads MXCSR directly
+// on x64. Keep the caller's errno and the complete FP environment intact.
+template<class T, bool Away>
+bool integer_rounding_supported() {
+#pragma STDC FENV_ACCESS ON
+  const int saved_errno = errno;
+  std::fenv_t saved;
+  if (std::feholdexcept(&saved)) {
+    errno = saved_errno;
+    return false;
+  }
+  constexpr int modes[]{FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+  constexpr int positive[]{2, 3, 2, 2};
+  constexpr int negative[]{-2, -2, -3, -2};
+  bool ok = true;
+  for (unsigned i = 0; ok && i < 4; ++i) {
+    if (std::fesetround(modes[i])) {
+      ok = false;
+      break;
+    }
+    const auto matches = [&](T input, int expected, bool fraction) {
+      volatile T value = input;
+      if (std::feclearexcept(FE_ALL_EXCEPT)) return false;
+      errno = 0;
+      const auto result = Away ? std::llround(value) : std::llrint(value);
+      const bool inexact = !Away && fraction;
+#if defined(__x86_64__) || defined(_M_X64)
+      const bool flags = (_mm_getcsr() & 0x3du) == (inexact ? 0x20u : 0u);
+#else
+      const bool flags = std::fetestexcept(FE_ALL_EXCEPT) == (inexact ? FE_INEXACT : 0);
+#endif
+      return result == expected && flags && !errno;
+    };
+    ok = matches(T(2.5), Away ? 3 : positive[i], true) &&
+         matches(T(-2.5), Away ? -3 : negative[i], true) && matches(T(2), 2, false);
+  }
+  std::fesetenv(&saved);
+  errno = saved_errno;
+  return ok;
+}
+
+// The ARM32 conversion has a signed 32-bit result. Restrict both
+// precisions to normal |x| < 2^30 so rounding up cannot overflow.
+// A long long result needs the sign extension in R1. The original
+// handler owns all larger values, including checked ILP32 narrowing.
+std::vector<std::uint32_t> integer_rounding32(bool single, bool away, GuestAddr host) {
+  std::vector<std::uint32_t> code;
+  if (single) {
+    code = {0xe7e7cbd0u, 0xe24cc001u, 0xe35c009bu}; // ubfx ip,r0,#23,#8 / sub #1 / cmp #155
+  } else {
+    code = {0xe7eaca51u, 0xe24cc001u, 0xe300241bu, 0xe15c0002u}; // exponent-1 vs 1051
+  }
+  const auto round = (away ? 0xfeb80a40u : 0xeeb70a40u) | (single ? 0u : 0x100u);
+  code.insert(code.end(), {
+      0x8a000005u, // bhi exceptional
+      single ? 0xee000a10u : 0xec410b10u, // vmov s0,r0 or d0,r0,r1
+      round, // vrinta for ties away or vrintx in the current rounding mode
+      single ? 0xeebd0ac0u : 0xeebd0bc0u, // vcvt.s32.f32 s0,s0 or vcvt.s32.f64 s0,d0
+      0xee100a10u, 0xe1a01fc0u, 0xe12fff1eu, // vmov r0,s0 / asr r1,r0,#31 / bx lr
+      single ? 0xe1b0c080u : 0xe1b0c081u}); // exceptional: lsls ip,hi,#1
+  if (!single) code.push_back(0xe19cc000u); // orrs ip,ip,r0
+  code.insert(code.end(), {
+      0x159ff008u, // ldrne pc,[pc,#8] for a nonzero exceptional input
+      0xe3a00000u, 0xe3a01000u, 0xe12fff1eu, // return 0 for either signed zero
+      static_cast<std::uint32_t>(host)});
+  return code;
+}
+
+std::vector<std::uint32_t> integer_rounding64(bool single, bool away, GuestAddr host) {
+  // All representable values immediately below 2^63 are integral.
+  // Test raw bits before doing any FP work. Preserve D0 for the tail.
+  const auto round = (away ? 0x1e264000u : 0x1e274000u) | (single ? 0u : 0x00400000u);
+  std::vector<std::uint32_t> code{
+      0xd5033f5fu, // clrex, matching the original SVC
+      single ? 0x1e260009u : 0x9e660009u, // fmov w9,s0 or x9,d0
+      single ? 0x5317792au : 0xd374f92au, // ubfx exponent
+      0x5100054au, // sub w10,w10,#1
+      single ? 0x7102f15fu : 0x7110f15fu, // cmp w10,#188 or #1084
+      0x54000088u, // b.hi exceptional
+      round, // frinta or frintx
+      single ? 0x9e380000u : 0x9e780000u, // fcvtzs x0,s0 or d0 (already integral)
+      0xd65f03c0u,
+      single ? 0x2b09013fu : 0xab09013fu, // exceptional: cmn w9,w9 or x9,x9
+      0x54000061u, 0xd2800000u, 0xd65f03c0u}; // b.ne host / mov x0,#0 / ret
+  append_host_tail(code, host);
+  return code;
+}
+
+void register_integer_rounding(HleLibrary& lib, bool arm) {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+  if (!__builtin_cpu_supports("sse4.1")) return;
+#endif
+  static const bool supported[2][2]{
+      {integer_rounding_supported<double, false>(), integer_rounding_supported<float, false>()},
+      {integer_rounding_supported<double, true>(), integer_rounding_supported<float, true>()}};
+  for (const char* symbol : {"lrint", "lrintf", "llrint", "llrintf", "lround", "lroundf", "llround", "llroundf"}) {
+    const std::string_view name = symbol;
+    const bool single = name.ends_with('f'), away = name.find("round") != std::string_view::npos;
+    if (!supported[away][single]) continue;
+    const auto host = lib.find_symbol(symbol);
+    if (!host) continue;
+    const auto code = arm ? integer_rounding32(single, away, host) : integer_rounding64(single, away, host);
+    lib.add_function(symbol, arm ? arm_branch_stub(code, symbol, code.size() - 5) : code_stub(code, symbol));
+  }
+}
+
+void register_rounding(HleLibrary& lib, bool arm) {
+  struct Operation { std::string_view name; std::uint32_t op32, op64; };
+  constexpr Operation ops[]{
+      {"floor", 0xfebb0a40u, 0x1e254000u}, // vrintm / frintm
+      {"ceil", 0xfeba0a40u, 0x1e24c000u}, // vrintp / frintp
+      {"trunc", 0xeeb60ac0u, 0x1e25c000u}, // vrintz / frintz
+      {"nearbyint", 0xeeb60a40u, 0x1e27c000u}, // vrintr / frinti
+      {"rint", 0xeeb70a40u, 0x1e274000u}, // vrintx / frintx
+      {"round", 0xfeb80a40u, 0x1e264000u}}; // vrinta / frinta
+  for (const auto& op : ops) for (const char* suffix : {"f", "", "l"}) {
+    if (*suffix == 'l' && !arm) continue; // A64 long double is binary128.
+    const bool single = *suffix == 'f';
+    const auto name = std::string(op.name) + suffix;
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    // Without SSE4.1 the JIT calls software for VRINT/FRINT. Keep the
+    // cheaper A64 handlers and the ARM32 integer floorf in that case.
+    if (!__builtin_cpu_supports("sse4.1") && (!arm || name == "floorf")) continue;
+#endif
+    GuestAddr host = 0;
+#ifdef _WIN32
+    // Some CRT functions pass signaling NaNs through without quieting.
+    if (name != "floorf") host = lib.find_symbol(name);
+#endif
+    const auto raise = single ? rounds_with_inexact<float>(op.name) : rounds_with_inexact<double>(op.name);
+    if (!raise.has_value()) continue;
+    const auto code = arm ? rounding32(op.op32, single, *raise, host)
+                          : rounding64(op.op64, single, *raise, host, name == "floorf");
+    lib.add_function(name, code_stub(code, name));
+  }
+}
+
+// The guest raises invalid and supplies the NaN. This private integer
+// callback only sets the thread's bionic errno and preserves return registers.
+void square_root_domain() {
+  set_error(err::kEDOM);
+}
+
+// Use the original handler for domain errors if the host CRT differs. The
+// usual result is a quiet NaN (negative on x64), IOC and EDOM.
+template<class T>
+bool square_root_error_matches() {
+#pragma STDC FENV_ACCESS ON
+  const auto saved_errno = errno;
+  std::fenv_t saved;
+  if (std::feholdexcept(&saved)) {
+    errno = saved_errno;
+    return false;
+  }
+  volatile T x = T(-1);
+  errno = 0;
+  const T result = std::sqrt(x);
+  const auto error = errno;
+#if defined(__x86_64__) || defined(_M_X64)
+  const bool invalid = (_mm_getcsr() & 0x3d) == 1;
+  constexpr auto sign = 0x8000u;
+#else
+  const bool invalid = std::fetestexcept(FE_ALL_EXCEPT) == FE_INVALID;
+  constexpr auto sign = 0u;
+#endif
+  std::fesetenv(&saved);
+  errno = saved_errno;
+  using Word = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+  const auto high = sign | (sizeof(T) == 4 ? 0x7fc0u : 0x7ff8u);
+  return invalid && error == EDOM && std::bit_cast<Word>(result) == (Word{high} << (8 * sizeof(T) - 16));
+}
+
+std::vector<std::uint32_t> square_root32(bool single, GuestAddr host, GuestAddr domain) {
+  const auto load = single ? 0xee000a10u : 0xec410b10u; // vmov s0,r0 or d0,r0,r1
+  const auto sqrt = single ? 0xeeb10ac0u : 0xeeb10bc0u;
+  const auto save = single ? 0xee100a10u : 0xec510b10u;
+  // (Sign and exponent) - 1 is in [0,253] or [0,2045] for positive normals.
+  std::vector<std::uint32_t> code{single ? 0xe1a0cba0u : 0xe1a0ca21u, 0xe24cc001u}; // lsr ip / sub #1
+  if (single) code.push_back(0xe35c00fdu); // cmp ip,#253
+  else code.insert(code.end(), {0xe30027fdu, 0xe15c0002u}); // movw r2,#2045 / cmp ip,r2
+  code.insert(code.end(), {0x8a000003u, load, sqrt, save, 0xe12fff1eu}); // bhi special / vsqrt / bx lr
+
+  code.push_back(single ? 0xe1b02080u : 0xe1b02081u); // lsls r2,r0 or r1,#1
+  if (!single) code.push_back(0xe1922000u); // orrs r2,r2,r0
+  code.insert(code.end(), {0x012fff1eu, 0xe37c0001u}); // bxeq lr for either zero / cmn ip,#1
+  const auto tiny = code.size();
+  code.push_back(0x0a000000u); // beq positive subnormal
+  if (single) code.insert(code.end(), {0xe3cccc01u, 0xe35c00feu}); // bic ip,#256 / cmp ip,#254
+  else code.insert(code.end(), {0xe3cccb02u, 0xe30027feu, 0xe15c0002u}); // bic ip,#2048 / cmp ip,#2046
+  code.push_back(single ? 0x1a000003u : 0x1a000004u); // bne domain for all remaining finite negatives
+  code.push_back(single ? 0xe1b0c480u : 0xe1b0c601u); // test fraction
+  if (!single) code.push_back(0xe19cc000u);
+  const auto nan = code.size();
+  code.insert(code.end(), {0x1a000000u, single ? 0xe3100102u : 0xe3110102u, 0x012fff1eu}); // bne nan / +inf returns
+
+  if (domain) {
+    // A constant negative operand raises IOC even when the input was a
+    // subnormal and the guest flushes it. Supply the CRT's exact NaN bits.
+    code.insert(code.end(), {0xeebf0a00u, 0xeeb10ac0u}); // vmov s0,#-1 / vsqrt.f32 s0,s0
+    if (!single) code.push_back(0xe3a00000u);
+#if defined(__x86_64__) || defined(_M_X64)
+    code.insert(code.end(), {single ? 0xe3000000u : 0xe3001000u, single ? 0xe34f0fc0u : 0xe34f1ff8u});
+#else
+    code.insert(code.end(), {single ? 0xe3000000u : 0xe3001000u, single ? 0xe3470fc0u : 0xe3471ff8u});
+#endif
+  }
+  code.insert(code.end(), {0xe51ff004u, static_cast<std::uint32_t>(domain ? domain : host)}); // ldr pc,[pc,#-4]
+  code[nan] |= static_cast<std::uint32_t>(code.size() - nan - 2); // ARM branches from PC + 8
+#ifdef _WIN32
+  // The CRT can return signaling NaNs unchanged or quiet them without IOC.
+  code.insert(code.end(), {single ? 0xe3100501u : 0xe3110702u, 0x112fff1eu,
+                           0xe51ff004u, static_cast<std::uint32_t>(host)});
+#else
+  // Raise IOC for a signaling NaN, preserving the payload even in DN mode.
+  code.insert(code.end(), {load, sqrt, single ? 0xe3800501u : 0xe3811702u, 0xe12fff1eu});
+#endif
+  code[tiny] |= static_cast<std::uint32_t>(code.size() - tiny - 2);
+  // The softfp handler sees the original subnormal even under guest FZ.
+  // Construct 1.f from the fraction and subtract 1 exactly. sqrt(0.f)
+  // is normal. Scaling it by 2^-63 or 2^-511 only changes its exponent.
+  code.insert(code.end(), {single ? 0xeeb71a00u : 0xeeb71b00u, // vmov s2 or d1,#1
+      single ? 0xee112a10u : 0xec532b11u, single ? 0xe1800002u : 0xe1811003u, // vmov / orr exponent
+      load, single ? 0xee300a41u : 0xee300b41u, sqrt, save}); // vsub / vsqrt
+  if (single) code.push_back(0xe240057eu); // sub r0,#63 << 23
+  else code.insert(code.end(), {0xe2411202u, 0xe2811601u}); // subtract 511 << 20
+  code.push_back(0xe12fff1eu);
+  return code;
+}
+
+std::vector<std::uint32_t> square_root64(bool single, GuestAddr host, GuestAddr domain) {
+  const auto sqrt = single ? 0x1e21c000u : 0x1e61c000u;
+  const auto to_fp = single ? 0x1e270120u : 0x9e670120u;
+  std::vector<std::uint32_t> code{
+      0xd5033f5fu, // clrex, as for the former A64 SVC
+      single ? 0x1e260009u : 0x9e660009u, // fmov w9,s0 or x9,d0
+      single ? 0x53177d2au : 0xd374fd2au, // lsr w10,w9,#23 or x10,x9,#52
+      0x5100054bu, single ? 0x7103f57fu : 0x711ff57fu, // sub w11,w10,#1 / cmp w11,#253 or #2045
+      0x54000068u, sqrt, 0xd65f03c0u, // b.hi special / fsqrt / ret
+      single ? 0x7200793fu : 0xf240f93fu, 0x54ffffc0u, // tst magnitude / b.eq ret
+      single ? 0x72001d5fu : 0x7200295fu}; // tst w10,#exponent_mask
+  const auto high = code.size();
+  code.insert(code.end(), {0x54000001u, 0xd53b440bu}); // b.ne nonzero exponent / mrs x11,fpcr
+#ifdef _WIN32
+  // Windows can report a domain error for a flushed negative subnormal.
+  const auto flushed = code.size();
+  code.push_back(0x37c0000bu); // tbnz w11,#24,CRT
+#else
+  // Flush to signed zero without raising IDC.
+  code.insert(code.end(), {0x36c0008bu, // tbz w11,#24,no_flush
+      single ? 0x12010129u : 0x92410129u, to_fp, 0xd65f03c0u});
+#endif
+  const auto to_sqrt = static_cast<std::uint32_t>(6 - code.size()) & 0x3fffu;
+  code.push_back((single ? 0x36f80009u : 0xb6f80009u) | to_sqrt << 5); // tbz sign,fsqrt
+  const auto negative_tiny = code.size();
+  code.push_back(0x14000000u); // b domain
+  code[high] |= static_cast<std::uint32_t>(code.size() - high) << 5;
+  code.insert(code.end(), {single ? 0x12001d4au : 0x1200294au,
+      single ? 0x7103fd5fu : 0x711ffd5fu}); // and / cmp exponent with all ones
+  const auto negative = code.size();
+  code.insert(code.end(), {0x54000001u, single ? 0x7200593fu : 0xf240cd3fu}); // b.ne domain / tst fraction
+  const auto infinity = code.size();
+  code.push_back(0x54000000u); // b.eq infinity
+#ifdef _WIN32
+  const auto nan = code.size();
+  code.push_back(0x14000000u); // b CRT
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  code.push_back(0x17ffffeeu); // b fsqrt, honoring FPCR.DN
+#else
+  // Quiet the original payload, raising invalid for signaling inputs.
+  code.insert(code.end(), {sqrt, single ? 0x320a0129u : 0xb24d0129u, to_fp, 0xd65f03c0u});
+#endif
+  code[infinity] |= static_cast<std::uint32_t>(code.size() - infinity) << 5;
+  const auto to_ret = static_cast<std::uint32_t>(7 - code.size()) & 0x3fffu;
+  code.push_back((single ? 0x36f80009u : 0xb6f80009u) | to_ret << 5); // tbz sign,ret for +inf
+  code[negative_tiny] |= static_cast<std::uint32_t>(code.size() - negative_tiny);
+  code[negative] |= static_cast<std::uint32_t>(code.size() - negative) << 5;
+  if (domain) {
+    code.insert(code.end(), {0x1e3e1000u, 0x1e21c000u}); // fmov s0,#-1 / fsqrt s0,s0 for IOC
+#if defined(__x86_64__) || defined(_M_X64)
+    code.push_back(single ? 0x52bff809u : 0xd2ffff09u); // mov w9,#0xffc00000 or x9,#0xfff8000000000000
+#else
+    code.push_back(single ? 0x52aff809u : 0xd2efff09u);
+#endif
+    code.push_back(to_fp);
+    append_host_tail(code, domain);
+  }
+#ifdef _WIN32
+  code[nan] |= static_cast<std::uint32_t>(code.size() - nan);
+  code[flushed] |= static_cast<std::uint32_t>(code.size() - flushed) << 5;
+  append_host_tail(code, host);
+#else
+  if (!domain) append_host_tail(code, host);
+#endif
+  return code;
+}
+
+void register_square_root(HleLibrary& lib, bool arm) {
+  const auto domain = make_thunk("libm.so", "__venture_sqrt_domain", wrap<&square_root_domain>(),
+                                 nullptr, Execution::InJit);
+  for (const char* symbol : {"sqrtf", "sqrt", "sqrtl"}) {
+    const std::string_view name = symbol;
+    if (!arm && name == "sqrtl") continue;
+    const auto host = lib.find_symbol(symbol);
+    if (!host) continue;
+    const bool single = name == "sqrtf";
+    const bool matches = single ? square_root_error_matches<float>() : square_root_error_matches<double>();
+    const auto code = arm ? square_root32(single, host, matches ? domain : 0)
+                          : square_root64(single, host, matches ? domain : 0);
+    lib.add_function(symbol, code_stub(code, symbol));
+  }
+}
+
+// A mixed-sign zero tie may select either operand in the host CRT. Probe
+// both orders once at registration. For two raw zeros, OR selects negative
+// if either sign is negative and AND selects positive if either is positive.
+enum class ZeroTie { First, Second, Negative, Positive };
+
+template<class T>
+ZeroTie minmax_zero(bool minimum) {
+#pragma STDC FENV_ACCESS ON
+  const auto saved_errno = errno;
+  volatile T p = T(0), n = -T(0);
+  const bool left = std::signbit(minimum ? std::fmin(n, p) : std::fmax(n, p));
+  const bool right = std::signbit(minimum ? std::fmin(p, n) : std::fmax(p, n));
+  errno = saved_errno;
+  if (left == right) return left ? ZeroTie::Negative : ZeroTie::Positive;
+  return left ? ZeroTie::First : ZeroTie::Second;
+}
+
+// After shifting off the sign, CMN with twice the smallest normal
+// identifies NaNs (HI) and the half-sized constant identifies quiet
+// NaNs (HS). On glibc a signaling operand raises invalid and supplies
+// the quieted payload. Use the same VSQRT/FSQRT sequence as sqrt above.
+// Keep the original signaling path on other CRTs, including Windows.
+#if defined(__GLIBC__) && !defined(_WIN32)
+constexpr bool quiet_minmax_signaling = true;
+#else
+constexpr bool quiet_minmax_signaling = false;
+#endif
+
+std::vector<std::uint32_t> minmax64(bool single, bool minimum, GuestAddr host) {
+  const auto tie = single ? minmax_zero<float>(minimum) : minmax_zero<double>(minimum);
+  const auto sf = single ? 0u : 0x80000000u;
+  const auto zero = sf |
+      (tie == ZeroTie::Negative ? 0x2a0a0129u : tie == ZeroTie::Positive ? 0x0a0a0129u :
+       tie == ZeroTie::First ? 0x2a0903e9u : 0x2a0a03e9u); // orr, and or mov
+  const auto op = (single ? 0x1e216800u : 0x1e616800u) | (minimum ? 0x1000u : 0u);
+  // Both paths reach FSQRT with the signaling input in v0. On x64
+  // restore the quieted original payload even under guest DN.
+  const std::uint32_t signaling[]{
+      single ? 0x1e204020u : 0x1e604020u, sf | 0x2a0a03e9u, // y: fmov v0,v1 / mov x9,x10
+      single ? 0x1e21c000u : 0x1e61c000u, // x: fsqrt
+#if defined(__x86_64__) || defined(_M_X64)
+      single ? 0x320a0129u : 0xb24d0129u, // orr quiet bit
+      single ? 0x1e270120u : 0x9e670120u, // fmov
+#endif
+      0xd65f03c0u}; // ret
+  const auto skip = quiet_minmax_signaling ? 1u + static_cast<unsigned>(std::size(signaling)) : 0u;
+  std::vector<std::uint32_t> code{
+      0xd5033f5fu, // clrex
+      single ? 0x1e260009u : 0x9e660009u, single ? 0x1e26002au : 0x9e66002au, // fmov x9/x10
+      single ? 0x52a0200du : 0xd2e0040du, // mov x13,#twice_min
+      single ? 0x531f792bu : 0xd37ff92bu, single ? 0x531f794cu : 0xd37ff94cu, // lsl #1
+      // (magnitude - 1) < (twice_min - 1) excludes both zeros.
+      sf | 0x510005aeu, sf | 0x5100056fu, sf | 0x51000590u, // sub x14/x15/x16,#1
+      sf | 0x6b0e01ffu, sf | 0x7a4e2200u, 0x54000343u, // cmp / ccmp hs / b.lo tiny
+      sf | 0x2b0d017fu, 0x54000148u, // safe: cmn x11,x13 / b.hi first
+      sf | 0x2b0d019fu, 0x54000268u, // cmn x12,x13 / b.hi second
+      sf | 0x2a0c016eu, sf | 0x3400006eu, // orr x14,x11,x12 / cbz x14,zero
+      op, 0xd65f03c0u, // fminnm or fmaxnm / ret
+      zero, single ? 0x1e270120u : 0x9e670120u, 0xd65f03c0u, // signed zero / fmov / ret
+      sf | 0x2b4d057fu, quiet_minmax_signaling ? 0x54000243u : 0x540001e3u, // first: b.lo signaling x
+      sf | 0x2b0d019fu, 0x54000068u, // cmn x12,x13 / b.hi pair
+      single ? 0x1e204020u : 0x1e604020u, 0xd65f03c0u, // fmov v0,v1 / ret
+      sf | 0x6b0a013fu, 0x54000121u + (skip << 5), // pair: cmp x9,x10 / b.ne host
+      0xd53b440eu, 0x37c800eeu + (skip << 5), 0xd65f03c0u, // mrs fpcr / tbnz #25,host (DN set) / ret
+      sf | 0x2b4d059fu, quiet_minmax_signaling ? 0x540000a3u : 0x54000083u, 0xd65f03c0u, // second: b.lo signaling y
+      0xd53b440eu, 0x36c7fcceu}; // tiny: mrs x14,fpcr / tbz x14,#24,safe (FZ clear)
+  if constexpr (quiet_minmax_signaling) {
+    code.push_back(0x14000000u | skip); // b host for an FZ subnormal
+    code.insert(code.end(), std::begin(signaling), std::end(signaling));
+  }
+  append_host_tail(code, host);
+  return code;
+}
+
+// ARM32's softfp handler compares subnormals even with guest FZ. Use
+// signed integer order, reversing the magnitude order of negatives.
+// CMPEQ checks for a signaling NaN payload in a double's low word.
+std::vector<std::uint32_t> minmax32(bool single, bool minimum, GuestAddr host) {
+  const auto tie = single ? minmax_zero<float>(minimum) : minmax_zero<double>(minimum);
+  const auto take_x = minimum ? 0xb12fff1eu : 0xa12fff1eu; // bxlt or bxge lr
+  const auto tail = static_cast<std::uint32_t>(host);
+  std::vector<std::uint32_t> code;
+  if (single) {
+    const auto zero = tie == ZeroTie::Negative ? 0xe1800001u : tie == ZeroTie::Positive ? 0xe0000001u :
+                      tie == ZeroTie::First ? 0xe1a00000u : 0xe1a00001u;
+    code = {
+        0xe1a0c080u, 0xe37c0401u, 0x8a000010u, // lsl ip,r0,#1 / cmn ip,#twice_min / bhi first
+        0xe1a0c081u, 0xe37c0401u, 0x8a000015u, // check r1 / bhi second
+        0xe180c001u, 0xe3ccc102u, 0xe35c0000u, 0x0a000007u, // orr / clear sign / cmp / beq zero
+        0xe1a02fc0u, 0xe1a03fc1u, // asr r2/r3,#31
+        0xe02020a2u, 0xe02130a3u, // eor each with its sign mask shifted right by one
+        0xe1520003u, take_x, 0xe1a00001u, 0xe12fff1eu, // cmp r2,r3 / select x or y
+        zero, 0xe12fff1eu, // zero: select sign / bx lr
+        0xe37c0502u, quiet_minmax_signaling ? 0x3a000008u : 0x3a000007u, // first: blo signaling x
+        0xe1a0c081u, 0xe37c0401u, 0x9afffff6u, // check r1 / bls take y
+        0xe1500001u, 0x012fff1eu, quiet_minmax_signaling ? 0xea000006u : 0xea000001u, // cmp r0,r1 / bxeq lr / b host
+        0xe37c0502u, 0x212fff1eu}; // second: cmn ip,#min / bxhs lr
+    if constexpr (quiet_minmax_signaling) {
+      code.insert(code.end(), {0xe1a00001u, // signaling y: mov r0,r1
+                               0xee000a10u, 0xeeb10ac0u, 0xe3800501u, 0xe12fff1eu}); // vmov / vsqrt / orr / bx lr
+    }
+  } else {
+    const auto zero = tie == ZeroTie::Negative ? 0xe1811003u : tie == ZeroTie::Positive ? 0xe0011003u :
+                      tie == ZeroTie::First ? 0xe1a01001u : 0xe1a01003u;
+    code = {
+        0xe1a0c081u, 0xe37c0602u, 0x03500000u, 0x8a000017u, // lsl / cmn / cmpeq r0,#0 / bhi first
+        0xe1a0c083u, 0xe37c0602u, 0x03520000u, 0x8a00001du, // check r3:r2 / bhi second
+        0xe181c003u, 0xe3ccc102u, 0xe18cc000u, 0xe18cc002u, // orr / clear sign / orr both low words
+        0xe35c0000u, 0x0a00000bu, // cmp / beq zero
+        0xe1110003u, 0x4a000005u, // tst r1,r3 / bmi negative
+        0xe050c002u, 0xe0d1c003u, take_x, // subs / sbcs x-y
+        0xe1a00002u, 0xe1a01003u, 0xe12fff1eu, // take y: mov r0,r2 / mov r1,r3 / bx lr
+        0xe052c000u, 0xe0d3c001u, take_x, 0xeafffff8u, // negative: subs / sbcs y-x / select x or y
+        zero, 0xe12fff1eu, // zero: select sign / bx lr
+        0xe37c0601u, quiet_minmax_signaling ? 0x3a00000bu : 0x3a000009u, // first: blo signaling x
+        0xe1a0c083u, 0xe37c0602u, 0x03520000u, 0x9afffff0u, // check r3:r2 / bls take y
+        0xe1510003u, 0x01500002u, 0x012fff1eu, // cmp / cmpeq / bxeq lr
+        quiet_minmax_signaling ? 0xea000007u : 0xea000001u, // b host
+        0xe37c0601u, 0x212fff1eu}; // second: cmn ip,#min / bxhs lr
+    if constexpr (quiet_minmax_signaling) {
+      code.insert(code.end(), {0xe1a00002u, 0xe1a01003u, // signaling y: mov r0,r2 / mov r1,r3
+                               0xec410b10u, 0xeeb10bc0u, 0xe3811702u, 0xe12fff1eu}); // vmov / vsqrt / orr / bx lr
+    }
+  }
+  code.insert(code.end(), {0xe51ff004u, tail}); // host: ldr pc,[pc,#-4]
+  return code;
+}
+
+void register_minmax(HleLibrary& lib, bool arm) {
+  for (const char* symbol : {"fminf", "fmaxf", "fmin", "fmax", "fminl", "fmaxl"}) {
+    const std::string_view name = symbol;
+    if (!arm && name.ends_with('l')) continue; // A64 long double is binary128.
+    const auto host = lib.find_symbol(symbol);
+    if (!host) continue;
+    const bool single = name.ends_with('f'), minimum = name.starts_with("fmin");
+    const auto code = arm ? minmax32(single, minimum, host) : minmax64(single, minimum, host);
+    lib.add_function(symbol, arm ? arm_branch_stub(code, symbol, code.size() - 2) : code_stub(code, symbol));
+  }
+}
+
+// ARM32 softfp passes the signed power in r1 for binary32 and r2 for
+// binary64 (including long double). A normal value scaled to a normal
+// result changes only the biased exponent, regardless of rounding mode.
+// Reject exponent zero and all-ones with one unsigned comparison on e-1,
+// then repeat after adding the power. A negative sum wraps above the bound.
+// R0-R2 remain intact until both tests pass, so the original thunk handles
+// subnormals, overflow, infinities and NaNs with its usual flags and errno.
+void register_scaling32(HleLibrary& lib) {
+  for (const char* symbol : {"ldexpf", "scalbnf", "ldexp", "scalbn", "ldexpl", "scalbnl"}) {
+    const auto host = lib.find_symbol(symbol);
+    if (!host) continue;
+    const auto tail = static_cast<std::uint32_t>(host);
+    if (std::string_view(symbol).ends_with('f')) {
+      const std::array code{
+          0xe7e7cbd0u, 0xe24cc001u, // ubfx ip,r0,#23,#8 / sub ip,ip,#1
+          0xe35c00feu, 0x2a000004u, // cmp ip,#254 / bhs exceptional
+          0xe08cc001u,              // add ip,ip,r1
+          0xe35c00feu, 0x2a000001u, // cmp ip,#254 / bhs exceptional
+          0xe0800b81u, 0xe12fff1eu, // add r0,r0,r1,lsl #23 / bx lr
+          0xe1b0c080u,              // exceptional: lsls ip,r0,#1
+          0x159ff000u, 0xe12fff1eu, tail}; // ldrne pc,[pc] / bx lr (signed zero)
+      lib.add_function(symbol, arm_branch_stub(code, symbol, code.size() - 3));
+    } else {
+      const std::array code{
+          0xe7eaca51u, 0xe24cc001u, // ubfx ip,r1,#20,#11 / sub ip,ip,#1
+          0xe30037feu,              // movw r3,#2046
+          0xe15c0003u, 0x2a000004u, // cmp ip,r3 / bhs exceptional
+          0xe08cc002u,              // add ip,ip,r2
+          0xe15c0003u, 0x2a000001u, // cmp ip,r3 / bhs exceptional
+          0xe0811a02u, 0xe12fff1eu, // add r1,r1,r2,lsl #20 / bx lr
+          0xe1b0c081u, 0xe19cc000u, // exceptional: lsls ip,r1,#1 / orrs ip,ip,r0
+          0x159ff000u, 0xe12fff1eu, tail}; // ldrne pc,[pc] / bx lr (signed zero)
+      lib.add_function(symbol, arm_branch_stub(code, symbol, code.size() - 3));
+    }
+  }
+}
+
 template<std::size_t N>
 GuestAddr bounded_routine(const std::array<std::uint32_t, N>& body, GuestAddr host, unsigned limit, bool arm) {
   std::vector<std::uint32_t> code;
   if (arm) {
-    code = {0xe3520000u | limit, 0x8a000000u | static_cast<unsigned>(N - 1)}; // cmp r2; bhi host
+    // Large ARM copies and comparisons enter the original registered thunk.
+    // The JIT can resolve that exact entry and borrow the live registers.
+    static_assert(N > 0 && (N - 1) * 4 < 4096);
+    code = {0xe3520000u | limit, 0x859ff000u | static_cast<unsigned>((N - 1) * 4)}; // cmp r2; ldrhi pc, [pc, #offset]
   } else {
     // Match the local-exclusive clearing performed by the former A64 SVC.
     code = {0xd5033f5fu, 0xf100005fu | (limit << 10), 0x54000008u | (static_cast<unsigned>(N + 1) << 5)};
   }
   code.insert(code.end(), body.begin(), body.end());
-  const auto* thunk = g2h<const std::uint32_t>(host);
-  code.insert(code.end(), thunk, thunk + guest_entry_stub(arm ? GuestIsa::a32 : GuestIsa::a64, GuestStub::hle_call).count);
+  if (arm) {
+    code.push_back(static_cast<std::uint32_t>(host));
+    return arm_branch_stub(code, "bounded guest libc routine", 1);
+  }
+  append_host_tail(code, host);
   return code_stub(code, "bounded guest libc routine");
 }
 } // namespace
@@ -1674,6 +2367,34 @@ void register_guest_strings(HleLibrary& lib) {
 
 // After register_stdlib: the comparator runs as an ordinary guest call.
 void register_guest_search(HleLibrary& lib) {
+  if (process_config().isa() == GuestIsa::a32) {
+    // AAPCS32 passes the comparator on the stack. Keep each callback in
+    // guest code, including Thumb callbacks, with an eight-byte aligned SP.
+    // For nonempty arrays use the original handler if the last candidate
+    // address would wrap or the comparator is null.
+    const auto host = lib.find_symbol("bsearch");
+    if (!host) return;
+    const std::array code{
+        0xe3520000u, 0x03a00000u, 0x012fff1eu, // empty: return null
+        0xe92d4df0u,                          // push {r4-r8,r10,r11,lr}
+        0xe242c001u, 0xe085439cu,             // sub ip,r2,#1 / umull r4,r5,ip,r3
+        0xe0944001u, 0xe2b55000u, 0x1a000015u, // adds r4,r4,r1 / adcs r5,r5,#0 / bne host
+        0xe59d8020u, 0xe3580000u, 0x0a000012u, // ldr r8,[sp,#32] / cmp r8,#0 / beq host
+        0xe1a04000u, 0xe1a05001u,             // r4 = key, r5 = base
+        0xe1a06002u, 0xe1a07003u,             // r6 = count, r7 = element size
+        0xe28db018u,                          // add r11,sp,#24 (saved FP and LR)
+        0xe1a0c0a6u, 0xe02a579cu,             // loop: r10 = base + (count >> 1) * size
+        0xe1a00004u, 0xe1a0100au, 0xe12fff38u, // mov r0,r4 / mov r1,r10 / blx r8
+        0xe3500000u, 0x0a000004u,             // cmp r0,#0 / beq found
+        0xc08a5007u, 0xc2466001u,             // right half: base = mid + size, --count
+        0xe1b060a6u, 0x1afffff4u,             // lsrs r6,r6,#1 / bne loop
+        0xe3a0a000u,                          // no match
+        0xe1a0000au, 0xe8bd8df0u,             // found: mov r0,r10 / pop {r4-r8,r10,r11,pc}
+        0xe8bd4df0u, 0xe51ff004u,             // host: restore frame / ldr pc,[pc,#-4]
+        static_cast<std::uint32_t>(host)};
+    lib.add_function("bsearch", code_stub(code, "guest bsearch"));
+    return;
+  }
   if (process_config().isa() != GuestIsa::a64) return;
   std::vector<std::uint32_t> code{0xd5033f5fu};
   code.insert(code.end(), kBsearch64.begin(), kBsearch64.end());
@@ -1689,16 +2410,125 @@ void register_guest_search(HleLibrary& lib) {
 // After register_libm. ldexp and scalbn share a signature; scalbln keeps the
 // host handler.
 void register_guest_math(HleLibrary& lib) {
-  if (process_config().isa() != GuestIsa::a64) return;
+  register_classification(lib, process_config().isa() == GuestIsa::a32);
+  register_rounding(lib, process_config().isa() == GuestIsa::a32);
+  register_integer_rounding(lib, process_config().isa() == GuestIsa::a32);
+  register_square_root(lib, process_config().isa() == GuestIsa::a32);
+  register_minmax(lib, process_config().isa() == GuestIsa::a32);
+  // These operations change only the sign bit, even for subnormals and
+  // signaling NaNs. Avoid an HLE call and leave the guest FP status alone.
+  if (process_config().isa() == GuestIsa::a32) {
+    // Android softfp passes float in r0, r1 and double (also long double)
+    // in r0:r1, r2:r3. XOR the sign difference into the high word of x.
+    constexpr std::array abs_f{0xe3c00102u, 0xe12fff1eu}; // bic r0,r0,#0x80000000 / bx lr
+    constexpr std::array abs_d{0xe3c11102u, 0xe12fff1eu}; // bic r1,r1,#0x80000000 / bx lr
+    constexpr std::array copy_f{
+        0xe020c001u, 0xe20cc102u, // eor ip,r0,r1 / and ip,ip,#0x80000000
+        0xe020000cu, 0xe12fff1eu}; // eor r0,r0,ip / bx lr
+    constexpr std::array copy_d{
+        0xe021c003u, 0xe20cc102u, // eor ip,r1,r3 / and ip,ip,#0x80000000
+        0xe021100cu, 0xe12fff1eu}; // eor r1,r1,ip / bx lr
+    lib.add_function("fabsf", code_stub(abs_f, "guest fabsf"));
+    lib.add_function("fabs", code_stub(abs_d, "guest fabs"));
+    lib.add_function("fabsl", code_stub(abs_d, "guest fabsl"));
+    lib.add_function("copysignf", code_stub(copy_f, "guest copysignf"));
+    lib.add_function("copysign", code_stub(copy_d, "guest copysign"));
+    lib.add_function("copysignl", code_stub(copy_d, "guest copysignl"));
+    register_scaling32(lib);
+    return;
+  }
   const auto routine = [](std::span<const std::uint32_t> body, const char* name) {
     std::vector<std::uint32_t> code{0xd5033f5fu};
     code.insert(code.end(), body.begin(), body.end());
     return code_stub(code, name);
   };
+  // A64 FABS is a sign-bit operation. For copysign, combine the raw
+  // magnitude of s0/d0 with just the sign of s1/d1. Keep quad on the host.
+  constexpr std::array abs_f{0x1e20c000u, 0xd65f03c0u}; // fabs s0,s0 / ret
+  constexpr std::array abs_d{0x1e60c000u, 0xd65f03c0u}; // fabs d0,d0 / ret
+  constexpr std::array copy_f{
+      0x1e260009u, 0x1e26002au, // fmov w9,s0 / fmov w10,s1
+      0x12007929u, 0x1201014au, // and w9,w9,#0x7fffffff / and w10,w10,#0x80000000
+      0x2a0a0129u, 0x1e270120u, 0xd65f03c0u}; // orr w9,w9,w10 / fmov s0,w9 / ret
+  constexpr std::array copy_d{
+      0x9e660009u, 0x9e66002au, // fmov x9,d0 / fmov x10,d1
+      0x9240f929u, 0x9241014au, // and x9,x9,#0x7fffffffffffffff / and x10,x10,#0x8000000000000000
+      0xaa0a0129u, 0x9e670120u, 0xd65f03c0u}; // orr x9,x9,x10 / fmov d0,x9 / ret
+  lib.add_function("fabsf", routine(abs_f, "guest fabsf"));
+  lib.add_function("fabs", routine(abs_d, "guest fabs"));
+  lib.add_function("copysignf", routine(copy_f, "guest copysignf"));
+  lib.add_function("copysign", routine(copy_d, "guest copysign"));
   const auto scalbn = routine(kScalbn64, "guest scalbn"), scalbnf = routine(kScalbnf64, "guest scalbnf");
   lib.add_function("ldexp", scalbn);
   lib.add_function("scalbn", scalbn);
   lib.add_function("ldexpf", scalbnf);
   lib.add_function("scalbnf", scalbnf);
+}
+
+// Bionic uses bits 0-4 and 7 for exceptions, and bits 22-23 for the
+// rounding mode. These entry points use only registers. Functions that
+// read or write a guest fenv_t still use the existing memory handlers.
+void register_guest_fenv(HleLibrary& lib, bool arm) {
+  const auto add = [&](const char* name, std::initializer_list<std::uint32_t> code) {
+    lib.add_function(name, code_stub(std::span{code.begin(), code.size()}, name));
+  };
+  if (arm) {
+    add("fegetround", {
+        0xeef10a10u, 0xe2000503u, 0xe1a00b20u, // vmrs r0,fpscr / and r0,r0,#0xc00000 / lsr r0,r0,#22
+        0xe12fff1eu}); // bx lr
+    add("fegetexcept", {
+        0xeef10a10u, 0xe2000c9fu, 0xe1a00420u, // vmrs r0,fpscr / and r0,r0,#0x9f00 / lsr r0,r0,#8
+        0xe12fff1eu}); // bx lr
+    add("fetestexcept", {
+        0xeef11a10u, 0xe0000001u, 0xe200009fu, // vmrs r1,fpscr / and r0,r0,r1 / and r0,r0,#0x9f
+        0xe12fff1eu}); // bx lr
+    add("feclearexcept", {
+        0xeef11a10u, 0xe200009fu, 0xe1c11000u, // vmrs r1,fpscr / and r0,r0,#0x9f / bic r1,r1,r0
+        0xe3a00000u, 0xeee11a10u, 0xe12fff1eu}); // mov r0,#0 / vmsr fpscr,r1 / bx lr
+    add("feraiseexcept", {
+        0xeef11a10u, 0xe200009fu, 0xe1811000u, // vmrs r1,fpscr / and r0,r0,#0x9f / orr r1,r1,r0
+        0xe3a00000u, 0xeee11a10u, 0xe12fff1eu}); // mov r0,#0 / vmsr fpscr,r1 / bx lr
+    add("fesetround", {
+        0xe3500003u, 0x83e00000u, 0x812fff1eu, // cmp r0,#3 / mvnhi r0,#0 / bxhi lr
+        0xeef11a10u, 0xe3c11503u, 0xe1811b00u, // vmrs r1,fpscr / bic r1,r1,#0xc00000 / orr r1,r1,r0,lsl #22
+        0xe3a00000u, 0xeee11a10u, 0xe12fff1eu}); // mov r0,#0 / vmsr fpscr,r1 / bx lr
+    add("feenableexcept", {
+        0xeef11a10u, 0xe200209fu, 0xe2010c9fu, // vmrs r1,fpscr / and r2,r0,#0x9f / and r0,r1,#0x9f00
+        0xe1a00420u, 0xe1811402u, 0xeee11a10u, // lsr r0,r0,#8 / orr r1,r1,r2,lsl #8 / vmsr fpscr,r1
+        0xe12fff1eu}); // bx lr
+    add("fedisableexcept", {
+        0xeef11a10u, 0xe200209fu, 0xe2010c9fu, // vmrs r1,fpscr / and r2,r0,#0x9f / and r0,r1,#0x9f00
+        0xe1a00420u, 0xe1c11402u, 0xeee11a10u, // lsr r0,r0,#8 / bic r1,r1,r2,lsl #8 / vmsr fpscr,r1
+        0xe12fff1eu}); // bx lr
+  } else {
+    add("fegetround", {
+        0xd53b4400u, 0x53165c00u, 0xd65f03c0u}); // mrs x0,fpcr / ubfx w0,w0,#22,#2 / ret
+    add("fegetexcept", {
+        0xd53b4400u, 0x528013e1u, 0x0a402020u, // mrs x0,fpcr / mov w1,#0x9f / and w0,w1,w0,lsr #8
+        0xd65f03c0u}); // ret
+    add("fetestexcept", {
+        0xd53b4421u, 0x528013e2u, 0x0a000020u, // mrs x1,fpsr / mov w2,#0x9f / and w0,w1,w0
+        0x0a020000u, 0xd65f03c0u}); // and w0,w0,w2 / ret
+    add("feclearexcept", {
+        0xd53b4421u, 0x528013e2u, 0x0a020000u, // mrs x1,fpsr / mov w2,#0x9f / and w0,w0,w2
+        0x0a200021u, 0xd51b4421u, 0x2a1f03e0u, // bic w1,w1,w0 / msr fpsr,x1 / mov w0,wzr
+        0xd65f03c0u}); // ret
+    add("feraiseexcept", {
+        0xd53b4421u, 0x528013e2u, 0x0a020000u, // mrs x1,fpsr / mov w2,#0x9f / and w0,w0,w2
+        0x2a000021u, 0xd51b4421u, 0x2a1f03e0u, // orr w1,w1,w0 / msr fpsr,x1 / mov w0,wzr
+        0xd65f03c0u}); // ret
+    add("fesetround", {
+        0x71000c1fu, 0x540000c8u, 0xd53b4401u, // cmp w0,#3 / b.hi 1f / mrs x1,fpcr
+        0x330a0401u, 0x2a1f03e0u, 0xd51b4401u, // bfi w1,w0,#22,#2 / mov w0,wzr / msr fpcr,x1
+        0xd65f03c0u, 0x12800000u, 0xd65f03c0u}); // ret / 1: mov w0,#-1 / ret
+    add("feenableexcept", {
+        0xd53b4401u, 0x528013e2u, 0x0a020003u, // mrs x1,fpcr / mov w2,#0x9f / and w3,w0,w2
+        0x0a412040u, 0x2a032021u, 0xd51b4401u, // and w0,w2,w1,lsr #8 / orr w1,w1,w3,lsl #8 / msr fpcr,x1
+        0xd65f03c0u}); // ret
+    add("fedisableexcept", {
+        0xd53b4401u, 0x528013e2u, 0x0a020003u, // mrs x1,fpcr / mov w2,#0x9f / and w3,w0,w2
+        0x0a412040u, 0x0a232021u, 0xd51b4401u, // and w0,w2,w1,lsr #8 / bic w1,w1,w3,lsl #8 / msr fpcr,x1
+        0xd65f03c0u}); // ret
+  }
 }
 } // namespace venture::hle::libc

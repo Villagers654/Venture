@@ -40,9 +40,9 @@ public class WebView extends android.widget.AbsoluteLayout {
     public String getExtra() { return extra; }
   }
 
-  private static boolean webContentsDebugging, rendererUnavailableReported;
+  private static boolean rendererUnavailableReported;
   private static String dataDirectorySuffix;
-  public static void setWebContentsDebuggingEnabled(boolean enabled) { webContentsDebugging = enabled; }
+  public static void setWebContentsDebuggingEnabled(boolean enabled) { WebViewDevTools.setEnabled(enabled); }
   public static synchronized void setDataDirectorySuffix(String suffix) {
     if (suffix.indexOf('/') >= 0) throw new IllegalArgumentException("Suffix " + suffix + " contains a path separator");
     dataDirectorySuffix = suffix;
@@ -67,8 +67,10 @@ public class WebView extends android.widget.AbsoluteLayout {
   private record Entry(String url, String originalUrl, String title, String html, String mime, boolean post) {}
   private static boolean rendererRequested;
   private WebRenderer renderer;
+  private final WebViewDevTools.Page debugPage;
   private boolean reloading;
   public static void ventureShutdown() {
+    WebViewDevTools.setEnabled(false);
     if (rendererRequested) WebRenderer.shutdown();
   }
   private final List<Entry> history = new ArrayList<>();
@@ -96,6 +98,7 @@ public class WebView extends android.widget.AbsoluteLayout {
     setWillNotDraw(false);
     setFocusable(true);
     setFocusableInTouchMode(true);
+    debugPage = WebViewDevTools.register(this);
   }
   @Deprecated public WebView(Context context, AttributeSet attrs, int defStyleAttr, boolean privateBrowsing) {
     this(context, attrs, defStyleAttr, 0);
@@ -199,6 +202,7 @@ public class WebView extends android.widget.AbsoluteLayout {
     progress = 10;
     Entry e = history.get(index);
     String url = e.originalUrl;
+    WebViewDevTools.update(debugPage, e.url, e.title);
     boolean local = isLocalDocument(url) || e.html != null;
     boolean supported = WebComponent.supported() && !e.post && (e.html != null || URLUtil.isDataUrl(url)
         || "about:blank".equals(url) || (URLUtil.isNetworkUrl(url) && networkAvailable && !settings.getBlockNetworkLoads()));
@@ -225,7 +229,10 @@ public class WebView extends android.widget.AbsoluteLayout {
     if (!current(id)) return;
     Entry e = history.get(index);
     if (success) {
-      if (title != null) history.set(index, new Entry(e.url, e.originalUrl, title, e.html, e.mime, e.post));
+      if (title != null) {
+        history.set(index, new Entry(e.url, e.originalUrl, title, e.html, e.mime, e.post));
+        WebViewDevTools.update(debugPage, e.url, title);
+      }
       if (renderer != null) invalidate();
       client.onPageCommitVisible(this, e.url);
       client.doUpdateVisitedHistory(this, e.url, reloading);
@@ -297,6 +304,7 @@ public class WebView extends android.widget.AbsoluteLayout {
   public void destroy() {
     if (destroyed) return;
     destroyed = true;
+    WebViewDevTools.unregister(debugPage);
     if (renderer != null) renderer.destroy();
     ++navigation;
     synchronized (javascriptInterfaces) { javascriptInterfaces.clear(); }

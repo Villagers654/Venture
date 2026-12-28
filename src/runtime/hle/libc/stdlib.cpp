@@ -7,10 +7,12 @@
 #include <string>
 #include <vector>
 
+#include "core/hle_runtime.h"
 #include "core/process_image.h"
 #include "hle/libc/libc_a.h"
 #include "hle/libc/abi32.h"
 #include "platform/libc_host.h"
+#include "platform/low_memory.h"
 namespace venture::hle::libc {
 namespace {
 // Environment belongs to the guest, never to the launcher or host process.
@@ -307,6 +309,63 @@ void qsort_r_impl(CallContext& c, void* base, std::uint64_t count, std::uint64_t
     sift(0, n);
   }
 }
+// Match qsort_r_impl's heap construction, comparator order and tie handling.
+// Keep comparator calls in guest code for aligned records. With checked
+// memory each word of each swap crosses the JIT boundary, so switch back
+// to the host earlier. Also fall back if the end pointer would wrap.
+void register_guest_qsort32(HleLibrary& lib) {
+  const auto host = lib.find_symbol("qsort");
+  if (!host) return;
+  // r4-r7 hold base, heap length, stride and comparator. r10 is the root,
+  // r8 the child, [sp] the build cursor. After extracting the maximum r8
+  // equals the new heap length, so the shared swap resumes at root zero.
+  // r2 is zero at both calls, as in qsort_impl. BLX supports Thumb too.
+  const std::array code{
+      0xe3510001u, 0x912fff1eu,  // cmp r1,#1 / bxls lr
+      0xe3520000u, 0x012fff1eu,  // cmp r2,#0 / bxeq lr
+      0xe3500000u, 0x13530000u,  // cmp r0,#0 / cmpne r3,#0
+      0x0a00003eu,               // beq host
+      0xe180c002u, 0xe31c0003u,  // orr ip,r0,r2 / tst ip,#3
+      0x1a00003bu,               // bne host
+      platform::a32_identity_fastmem_safe() ? 0xe3520c01u : 0xe3520020u,  // cmp r2,#256 or #32
+      0x8a000039u,               // bhi host
+      0xe92d4df0u, 0xe0854291u,  // push {r4-r8,r10,r11,lr} / umull r4,r5,r1,r2
+      0xe0944000u, 0xe2b55000u,  // adds r4,r4,r0 / adcs r5,r5,#0
+      0x1a000033u,               // bne restore
+      0xe1a04000u, 0xe1a05001u,  // mov r4,r0 / mov r5,r1
+      0xe1a06002u, 0xe1a07003u,  // mov r6,r2 / mov r7,r3
+      0xe28db018u, 0xe24dd008u,  // add fp,sp,#24 / sub sp,sp,#8
+      0xe1a000a5u,               // lsr r0,r5,#1
+      0xe2400001u, 0xe58d0000u,  // build: sub r0,r0,#1 / str r0,[sp]
+      0xe1a0a000u,               // mov r10,r0
+      0xe15a00a5u, 0x2a00001cu,  // sift: cmp r10,r5,lsr #1 / bhs done
+      0xe08a800au, 0xe2888001u,  // add r8,r10,r10 / add r8,r8,#1
+      0xe2880001u, 0xe1500005u,  // add r0,r8,#1 / cmp r0,r5
+      0x2a000005u,               // bhs parent
+      0xe0204698u, 0xe0801006u,  // mla r0,r8,r6,r4 / add r1,r0,r6
+      0xe3a02000u, 0xe12fff37u,  // mov r2,#0 / blx r7
+      0xe3500000u, 0xb2888001u,  // cmp r0,#0 / addlt r8,r8,#1
+      0xe020469au, 0xe0214698u,  // parent: mla r0,r10,r6,r4 / mla r1,r8,r6,r4
+      0xe3a02000u, 0xe12fff37u,  // mov r2,#0 / blx r7
+      0xe3500000u, 0xaa00000bu,  // cmp r0,#0 / bge done
+      0xe020469au, 0xe0214698u,  // swap: mla r0,r10,r6,r4 / mla r1,r8,r6,r4
+      0xe1a02006u,               // mov r2,r6
+      0xe5903000u, 0xe591c000u,  // word: ldr r3,[r0] / ldr ip,[r1]
+      0xe4813004u, 0xe480c004u,  // str r3,[r1],#4 / str ip,[r0],#4
+      0xe2522004u, 0x1afffff9u,  // subs r2,r2,#4 / bne word
+      0xe1580005u, 0x11a0a008u,  // cmp r8,r5 / movne r10,r8
+      0xeaffffe0u,               // b sift
+      0xe59d0000u, 0xe3500000u,  // done: ldr r0,[sp] / cmp r0,#0
+      0x1affffdau,               // bne build
+      0xe3550001u, 0x9a000003u,  // cmp r5,#1 / bls exit
+      0xe2455001u, 0xe3a0a000u,  // sub r5,r5,#1 / mov r10,#0
+      0xe1a08005u, 0xeaffffeau,  // mov r8,r5 / b swap
+      0xe28dd008u, 0xe8bd8df0u,  // exit: add sp,sp,#8 / pop {r4-r8,r10,r11,pc}
+      0xe8bd4df0u,               // restore: pop {r4-r8,r10,r11,lr}
+      0xe51ff004u,               // host: ldr pc,[pc,#-4]
+      static_cast<std::uint32_t>(host)};
+  lib.add_function("qsort", code_stub(code, "guest qsort"));
+}
 void qsort_impl(CallContext& c, void* p, std::uint64_t n, std::uint64_t s, GuestAddr f) {
   qsort_r_impl(c, p, n, s, f, 0);
 }
@@ -437,5 +496,6 @@ void register_stdlib(HleLibrary& lib) {
 #undef B
   extern void register_guest_search(HleLibrary&);
   register_guest_search(lib);
+  if (process_config().isa() == GuestIsa::a32) register_guest_qsort32(lib);
 }
 }  // namespace venture::hle::libc

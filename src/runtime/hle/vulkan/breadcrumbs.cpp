@@ -266,19 +266,25 @@ void mark(VkCommandBuffer cmd, const char* action) {
     return;
   }
   if (state.in_pass) return;
-  // Serialize the preceding work before the marker, and expose its write to
-  // coherent host memory. vkCmdFillBuffer is never emitted inside a pass.
+  // Wait for preceding work and order consecutive fills of this slot.
+  // An execution dependency alone does not resolve write-after-write.
+  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.buffer = it->second.buffer;
+  barrier.offset = offset;
+  barrier.size = sizeof(id);
   vk<PFN_vkCmdPipelineBarrier>(d, "vkCmdPipelineBarrier")(
       cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-      0, 0, nullptr, 0, nullptr, 0, nullptr);
-  vk<PFN_vkCmdFillBuffer>(d, "vkCmdFillBuffer")(cmd, it->second.buffer, offset, 4, id);
+      0, 0, nullptr, 1, &barrier, 0, nullptr);
+  vk<PFN_vkCmdFillBuffer>(d, "vkCmdFillBuffer")(cmd, barrier.buffer, offset, barrier.size, id);
   state.marked = true;
-  VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
   vk<PFN_vkCmdPipelineBarrier>(d, "vkCmdPipelineBarrier")(
-      cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-      &barrier, 0, nullptr, 0, nullptr);
+      cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+      0, 0, nullptr, 1, &barrier, 0, nullptr);
 }
 VkResult VKAPI_CALL begin(VkCommandBuffer c,
                           const VkCommandBufferBeginInfo* i) {

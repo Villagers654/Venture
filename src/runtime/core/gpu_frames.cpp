@@ -26,6 +26,7 @@ struct Entry {
   std::atomic<std::int64_t> end_ns{0}, gpu_ns{0};
   std::atomic<std::int32_t> pending{0};
   std::atomic<std::uint32_t> submissions{0};
+  std::atomic<bool> incomplete{false};
 };
 std::array<Entry, kRing> ring;
 std::atomic<std::uint64_t> current{0};
@@ -40,6 +41,7 @@ void open(std::uint64_t frame) {
   e.gpu_ns.store(0, relaxed);
   e.pending.store(0, relaxed);
   e.submissions.store(0, relaxed);
+  e.incomplete.store(false, relaxed);
   e.seq.store(frame, std::memory_order_release);
 }
 
@@ -80,7 +82,8 @@ void submission_dropped(std::uint64_t frame) noexcept {
   auto& e = entry(frame);
   if (e.seq.load(std::memory_order_acquire) == frame) {
     e.submissions.fetch_sub(1, relaxed);
-    e.pending.fetch_sub(1, relaxed);
+    e.incomplete.store(true, relaxed);
+    e.pending.fetch_sub(1, std::memory_order_release);
   }
 }
 
@@ -140,6 +143,20 @@ std::int64_t gpu_ns_of(std::int64_t end_ns) noexcept {
     return e.gpu_ns.load(relaxed);
   }
   return -1;
+}
+
+Sample completed_sample() noexcept {
+  if (!on) return {};
+  const auto active = current.load(std::memory_order_acquire);
+  // Give the normal per-queue collector three subsequent frames to
+  // deliver timestamps. This runs before ending the current frame.
+  if (active <= 4 || active == std::uint64_t(-1)) return {};
+  const auto frame = active - 4;
+  auto& e = entry(frame);
+  if (e.seq.load(std::memory_order_acquire) != frame || e.pending.load(std::memory_order_acquire) ||
+      !e.submissions.load(relaxed) || e.incomplete.load(relaxed)) return {};
+  const auto gpu = e.gpu_ns.load(relaxed);
+  return gpu > 0 && e.seq.load(std::memory_order_acquire) == frame ? Sample{frame, gpu} : Sample{};
 }
 
 std::string format(std::vector<std::int64_t> frames, std::int64_t period_ns, std::uint64_t untimed) {

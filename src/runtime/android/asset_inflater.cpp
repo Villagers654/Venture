@@ -10,6 +10,7 @@ struct BulkInflater final : AssetInflater {
   ~BulkInflater() override {
     if (stream.state) zng_inflateEnd(&stream);
   }
+  std::unique_ptr<AssetInflater> snapshot() override { return copy_inflater(*this, zng_inflateCopy); }
   Step decode(std::span<std::uint8_t> output) override {
     stream.next_in = input.data();
     stream.avail_in = static_cast<std::uint32_t>(input.size());

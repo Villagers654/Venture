@@ -14,40 +14,51 @@ public class IntentFilter {
   public static class MalformedMimeTypeException extends android.util.AndroidException {
     public MalformedMimeTypeException(String type) { super(type); }
   }
-  private final List<String> actions = new ArrayList<>(), categories = new ArrayList<>(),
-      schemes = new ArrayList<>(), types = new ArrayList<>();
-  private final List<AuthorityEntry> authorities = new ArrayList<>();
-  private final List<PatternMatcher> paths = new ArrayList<>(), parts = new ArrayList<>();
+  // A typical manifest filter has one action and no data constraints.
+  // Give only the lists actually used a backing array.
+  private List<String> actions = Collections.emptyList(), categories = Collections.emptyList(),
+      schemes = Collections.emptyList(), types = Collections.emptyList();
+  private List<AuthorityEntry> authorities = Collections.emptyList();
+  private List<PatternMatcher> paths = Collections.emptyList(), parts = Collections.emptyList();
+
+  private static <T> List<T> append(List<T> list, T value) {
+    if (list.isEmpty()) list = new ArrayList<>(1);
+    list.add(value);
+    return list;
+  }
+  private static <T> List<T> copy(List<T> list) {
+    return list.isEmpty() ? Collections.emptyList() : new ArrayList<>(list);
+  }
   private int priority;
   public IntentFilter() {}
   public IntentFilter(String action) { addAction(action); }
   public IntentFilter(String action, String type) throws MalformedMimeTypeException { addAction(action); addDataType(type); }
   public IntentFilter(IntentFilter other) {
-    actions.addAll(other.actions); categories.addAll(other.categories); schemes.addAll(other.schemes);
-    types.addAll(other.types); authorities.addAll(other.authorities); paths.addAll(other.paths);
-    parts.addAll(other.parts); priority = other.priority;
+    actions = copy(other.actions); categories = copy(other.categories); schemes = copy(other.schemes);
+    types = copy(other.types); authorities = copy(other.authorities); paths = copy(other.paths);
+    parts = copy(other.parts); priority = other.priority;
   }
-  public void addAction(String action) { if (!actions.contains(Objects.requireNonNull(action))) actions.add(action); }
+  public void addAction(String action) { if (!actions.contains(Objects.requireNonNull(action))) actions = append(actions, action); }
   public boolean hasAction(String action) { return actions.contains(action); }
   public boolean matchAction(String action) { return hasAction(action); }
   public int countActions() { return actions.size(); }
   public String getAction(int index) { return actions.get(index); }
   public Iterator<String> actionsIterator() { return actions.iterator(); }
-  public void addCategory(String category) { if (!categories.contains(Objects.requireNonNull(category))) categories.add(category); }
+  public void addCategory(String category) { if (!categories.contains(Objects.requireNonNull(category))) categories = append(categories, category); }
   public boolean hasCategory(String category) { return categories.contains(category); }
   public int countCategories() { return categories.size(); }
   public String getCategory(int index) { return categories.get(index); }
   public Iterator<String> categoriesIterator() { return categories.isEmpty() ? null : categories.iterator(); }
   public void setPriority(int priority) { this.priority = priority; }
   public int getPriority() { return priority; }
-  public void addDataScheme(String scheme) { if (!schemes.contains(Objects.requireNonNull(scheme))) schemes.add(scheme); }
+  public void addDataScheme(String scheme) { if (!schemes.contains(Objects.requireNonNull(scheme))) schemes = append(schemes, scheme); }
   public int countDataSchemes() { return schemes.size(); }
   public String getDataScheme(int index) { return schemes.get(index); }
   public boolean hasDataScheme(String scheme) { return schemes.contains(scheme); }
   public void addDataType(String type) throws MalformedMimeTypeException {
     int slash = type.indexOf('/');
     if (slash <= 0 || slash == type.length() - 1) throw new MalformedMimeTypeException(type);
-    if (!types.contains(type)) types.add(type);
+    if (!types.contains(type)) types = append(types, type);
   }
   public int countDataTypes() { return types.size(); }
   public String getDataType(int index) {
@@ -59,8 +70,12 @@ public class IntentFilter {
     if (types.contains(type) || !types.isEmpty() && type.equals("*/*") || types.contains("*/*")) return true;
     int slash = type.indexOf('/');
     if (slash <= 0) return false;
-    String prefix = type.substring(0, slash + 1);
-    return types.contains(prefix + "*") || type.endsWith("/*") && types.stream().anyMatch(t -> t.startsWith(prefix));
+    boolean wildcard = type.endsWith("/*");
+    for (String candidate : types) {
+      if ((wildcard || candidate.length() == slash + 2 && candidate.charAt(slash + 1) == '*')
+          && type.regionMatches(0, candidate, 0, slash + 1)) return true;
+    }
+    return false;
   }
   public static final class AuthorityEntry {
     private final String host;
@@ -71,32 +86,36 @@ public class IntentFilter {
     public String getHost() { return host; }
     public int getPort() { return port; }
     public int match(Uri data) {
-      if (data == null || data.getHost() == null) return NO_MATCH_DATA;
-      String candidate = data.getHost(), expected = host;
+      String candidate = data == null ? null : data.getHost();
+      if (candidate == null) return NO_MATCH_DATA;
       if (host.startsWith("*")) {
-        expected = host.substring(1);
-        if (candidate.length() < expected.length()) return NO_MATCH_DATA;
-        candidate = candidate.substring(candidate.length() - expected.length());
-      }
-      if (!candidate.equalsIgnoreCase(expected)) return NO_MATCH_DATA;
+        int n = host.length() - 1;
+        if (!candidate.regionMatches(true, candidate.length() - n, host, 1, n)) return NO_MATCH_DATA;
+      } else if (!candidate.equalsIgnoreCase(host)) return NO_MATCH_DATA;
       return port < 0 ? MATCH_CATEGORY_HOST : port == data.getPort() ? MATCH_CATEGORY_PORT : NO_MATCH_DATA;
     }
   }
-  public void addDataAuthority(String host, String port) { authorities.add(new AuthorityEntry(host, port)); }
+  public void addDataAuthority(String host, String port) { authorities = append(authorities, new AuthorityEntry(host, port)); }
   public int countDataAuthorities() { return authorities.size(); }
   public AuthorityEntry getDataAuthority(int index) { return authorities.get(index); }
   public int matchDataAuthority(Uri data) {
     for (var authority : authorities) { int match = authority.match(data); if (match >= 0) return match; }
     return NO_MATCH_DATA;
   }
-  public void addDataPath(String path, int type) { paths.add(new PatternMatcher(path, type)); }
+  public void addDataPath(String path, int type) { paths = append(paths, new PatternMatcher(path, type)); }
   public int countDataPaths() { return paths.size(); }
   public PatternMatcher getDataPath(int index) { return paths.get(index); }
-  public boolean hasDataPath(String path) { return paths.stream().anyMatch(p -> p.match(path)); }
-  public void addDataSchemeSpecificPart(String part, int type) { parts.add(new PatternMatcher(part, type)); }
+  public boolean hasDataPath(String path) {
+    for (var matcher : paths) if (matcher.match(path)) return true;
+    return false;
+  }
+  public void addDataSchemeSpecificPart(String part, int type) { parts = append(parts, new PatternMatcher(part, type)); }
   public int countDataSchemeSpecificParts() { return parts.size(); }
   public PatternMatcher getDataSchemeSpecificPart(int index) { return parts.get(index); }
-  public boolean hasDataSchemeSpecificPart(String part) { return parts.stream().anyMatch(p -> p.match(part)); }
+  public boolean hasDataSchemeSpecificPart(String part) {
+    for (var matcher : parts) if (matcher.match(part)) return true;
+    return false;
+  }
   public int matchData(String type, String scheme, Uri data) {
     int match = MATCH_CATEGORY_EMPTY;
     if (types.isEmpty() && schemes.isEmpty())

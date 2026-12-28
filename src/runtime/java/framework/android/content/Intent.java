@@ -11,6 +11,7 @@ public class Intent implements Parcelable {
   public static final int FLAG_ACTIVITY_NEW_TASK = 0x10000000;
   public static final int FLAG_ACTIVITY_CLEAR_TASK = 0x00008000;
   public static final int FLAG_ACTIVITY_CLEAR_TOP = 0x04000000;
+  public static final int FLAG_ACTIVITY_FORWARD_RESULT = 0x02000000;
   public static final int URI_INTENT_SCHEME = 1, URI_ANDROID_APP_SCHEME = 2,
                           URI_ALLOW_UNSAFE = 4;
   private String action, pkg, type;
@@ -224,6 +225,9 @@ public class Intent implements Parcelable {
   public double[] getDoubleArrayExtra(String k) { return readableExtras().getDoubleArray(k); }
   public CharSequence[] getCharSequenceArrayExtra(String k) { return readableExtras().getCharSequenceArray(k); }
   public Parcelable[] getParcelableArrayExtra(String k) { return readableExtras().getParcelableArray(k); }
+  public <T> T[] getParcelableArrayExtra(String k, Class<T> type) {
+    return readableExtras().getParcelableArray(k, type);
+  }
   public Intent putExtra(String k, Bundle v) { writableExtras().putBundle(k, v); return this; }
   public Intent putIntegerArrayListExtra(String k, ArrayList<Integer> v) {
     writableExtras().putIntegerArrayList(k, v);
@@ -247,6 +251,9 @@ public class Intent implements Parcelable {
   public <T extends Parcelable> java.util.ArrayList<T> getParcelableArrayListExtra(String k) {
     return readableExtras().getParcelableArrayList(k);
   }
+  public <T> ArrayList<T> getParcelableArrayListExtra(String k, Class<? extends T> type) {
+    return readableExtras().getParcelableArrayList(k, type);
+  }
   public Intent putExtra(String k, java.io.Serializable v) { writableExtras().putSerializable(k, v); return this; }
   public Intent putExtra(String k, byte v) { writableExtras().putByte(k, v); return this; }
   public Intent putExtra(String k, short v) { writableExtras().putShort(k, v); return this; }
@@ -256,6 +263,9 @@ public class Intent implements Parcelable {
   public Intent putExtra(String k, CharSequence v) { writableExtras().putCharSequence(k, v); return this; }
   public Bundle getBundleExtra(String k) { return readableExtras().getBundle(k); }
   public java.io.Serializable getSerializableExtra(String k) { return readableExtras().getSerializable(k); }
+  public <T extends java.io.Serializable> T getSerializableExtra(String k, Class<T> type) {
+    return readableExtras().getSerializable(k, type);
+  }
   public byte getByteExtra(String k, byte d) { return readableExtras().getByte(k, d); }
   public short getShortExtra(String k, short d) { return readableExtras().getShort(k, d); }
   public char getCharExtra(String k, char d) { return readableExtras().getChar(k, d); }
@@ -302,6 +312,9 @@ public class Intent implements Parcelable {
   }
   public <T extends Parcelable> T getParcelableExtra(String k) {
     return readableExtras().getParcelable(k);
+  }
+  public <T> T getParcelableExtra(String k, Class<T> type) {
+    return readableExtras().getParcelable(k, type);
   }
   public void removeExtra(String k) {
     if (extras == null) return;

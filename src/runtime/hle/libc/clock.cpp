@@ -1,5 +1,6 @@
 #include "vfs.h"
 #include "abi32.h"
+#include "clock_query.h"
 #include "platform/memory.h"
 #include "core/profile.h"
 #include <algorithm>
@@ -65,15 +66,29 @@ int getres(int id, Timespec* t) {
   if (t && !platform::guarded_store(h2g(t), &value, sizeof(value))) return failure(err::efault);
   return 0;
 }
+template<GuestIsa Isa, class T>
+bool clock_output(void* out, const T& value) {
+  if (!out) return true;
+  const auto address = h2g(out);
+  if constexpr (Isa == GuestIsa::a32) {
+    if (address < 0x10000 || address > (1ull << 32) - sizeof(T)) return false;
+    // Preserve OutTime's preflight for unaligned words crossing a page.
+    // A failed host store could otherwise change a writable prefix.
+    if ((address & (kGuestPageSize - 1)) > kGuestPageSize - sizeof(T) &&
+        !platform::memory_accessible(address, sizeof(T), true)) return false;
+  }
+  return platform::guarded_store(address, &value, sizeof(T));
+}
 int gettimeofday_fn(Timeval* t, void* zone) {
-  auto n = realtime_ns();
-  if (t) *t = {n / 1000000000, (n / 1000) % 1000000};
-  if (zone) std::memset(zone, 0, 8);
+  const auto n = realtime_ns();
+  const Timeval value{n / 1000000000, (n / 1000) % 1000000};
+  if (!clock_output<GuestIsa::a64>(t, value) || !clock_output<GuestIsa::a64>(zone, std::uint64_t{0}))
+    return failure(err::efault);
   return 0;
 }
 std::int64_t time_fn(std::int64_t* out) {
-  auto t = realtime_ns() / 1000000000;
-  if (out) *out = t;
+  const auto t = realtime_ns() / 1000000000;
+  if (!clock_output<GuestIsa::a64>(out, t)) return failure(err::efault);
   return t;
 }
 int clock_sleep(int id, int flags, const Timespec* t, Timespec* remain) {
@@ -265,8 +280,8 @@ std::int32_t times32(std::int32_t* t) {
   return static_cast<std::int32_t>(static_cast<std::uint32_t>(ticks));
 }
 std::int32_t time32(std::int32_t* out) {
-  auto seconds = static_cast<std::int32_t>(static_cast<std::uint32_t>(time_fn(nullptr)));
-  if (out) *out = seconds;
+  const auto seconds = static_cast<std::int32_t>(static_cast<std::uint32_t>(time_fn(nullptr)));
+  if (!clock_output<GuestIsa::a32>(out, seconds)) return failure(err::efault);
   return seconds;
 }
 int getres32(int id, abi32::Timespec* t) {
@@ -276,12 +291,15 @@ int getres32(int id, abi32::Timespec* t) {
   return 0;
 }
 int gettimeofday32(abi32::Timeval* t, void* zone) {
-  Timeval wide; auto r = gettimeofday_fn(t ? &wide : nullptr, zone);
-  if (!r && t) {
-    if (wide.sec > INT32_MAX) return failure(err::eoverflow);
-    *t = {std::int32_t(wide.sec), std::int32_t(wide.usec)};
+  const auto n = realtime_ns();
+  // LP32 has always written the optional timezone before the timeval.
+  if (!clock_output<GuestIsa::a32>(zone, std::uint64_t{0})) return failure(err::efault);
+  if (t) {
+    if (n / 1000000000 > INT32_MAX) return failure(err::eoverflow);
+    const abi32::Timeval value{std::int32_t(n / 1000000000), std::int32_t((n / 1000) % 1000000)};
+    if (!clock_output<GuestIsa::a32>(t, value)) return failure(err::efault);
   }
-  return r;
+  return 0;
 }
 int clock_sleep32(int id, int flags, const abi32::Timespec* t, abi32::Timespec* remain) {
   if (!t) return err::efault;
@@ -308,9 +326,24 @@ int timerfd_get32(int fd, Itimerspec32* t) {
   return r;
 }
 }  // namespace
+int query_clock(GuestIsa isa, ClockQuery query, int id, GuestAddr output) {
+  if (isa == GuestIsa::a32) {
+    auto* t = g2h<abi32::Timespec>(output);
+    return query == ClockQuery::time ? gettime32(id, t) : getres32(id, t);
+  }
+  auto* t = g2h<Timespec>(output);
+  return query == ClockQuery::time ? gettime(id, t) : getres(id, t);
+}
 void register_clock(HleLibrary& lib) {
   if (process_config().isa() == GuestIsa::a32) {
-    abi32::adapt<&clock32>("clock"); abi32::adapt<&times32>("times"); abi32::adapt<&time32>("time");
+    abi32::adapt<&clock32>("clock"); abi32::adapt<&times32>("times");
+    // The generic OutTime adapter preflights and converts a host time_t.
+    // Here time32 writes exactly one checked guest word, even after 2038.
+    a32::register_adapter("libc.so", "time", [](CallContext& c) {
+      const auto* regs = c.registers32();
+      const auto out = regs ? regs[0] : static_cast<std::uint32_t>(c.cpu().x(0));
+      c.return_x(static_cast<std::uint32_t>(time32(g2h<std::int32_t>(out))));
+    });
     abi32::adapt<&gettime32>("clock_gettime"); abi32::adapt<&getres32>("clock_getres");
     abi32::adapt<&gettimeofday32>("gettimeofday"); abi32::adapt<&clock_sleep32>("clock_nanosleep");
     abi32::adapt<&nanosleep32>("nanosleep");
@@ -323,12 +356,12 @@ void register_clock(HleLibrary& lib) {
   add(lib, "clock_gettime", wrap<&gettime>(), Execution::InJit);
   add(lib, "clock_getres", wrap<&getres>(), Execution::InJit);
   B("clock_nanosleep", clock_sleep);
-  B("gettimeofday", gettimeofday_fn);
-  B("time", time_fn);
+  add(lib, "gettimeofday", wrap<&gettimeofday_fn>(), Execution::InJit);
+  add(lib, "time", wrap<&time_fn>(), Execution::InJit);
   B("nanosleep", nanosleep_fn);
   B("usleep", usleep_fn);
   B("sleep", sleep_fn);
-  B("clock", clock_fn);
+  add(lib, "clock", wrap<&clock_fn>(), Execution::InJit);
   B("times", times_fn);
   B("timerfd_create", timerfd_create_fn);
   B("timerfd_settime", timerfd_set_fn);

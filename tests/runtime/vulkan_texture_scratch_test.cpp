@@ -3,6 +3,7 @@
 #include <array>
 #include <cstring>
 #include <map>
+#include <set>
 #include <type_traits>
 #include <vector>
 
@@ -20,8 +21,8 @@ template <class H> H handle() {
 std::map<VkBuffer, VkDeviceSize> buffers;
 std::map<VkImage, VkDeviceSize> images;
 std::vector<VkBuffer> copies;
-unsigned created_buffers = 0, transfer_compute_dependencies = 0;
-bool lazy_mock = false;
+unsigned created_buffers = 0, shadow_copies = 0, transfer_compute_dependencies = 0;
+bool lazy_mock = false, refuse_scratch = false;
 std::map<VkDeviceMemory, std::vector<std::byte>> memory;
 std::vector<VkDeviceSize> allocation_sizes;
 
@@ -33,6 +34,7 @@ VkResult VKAPI_CALL create(VkDevice, const Info*, const VkAllocationCallbacks*, 
 template <class H> void VKAPI_CALL destroy(VkDevice, H, const VkAllocationCallbacks*) {}
 VkResult VKAPI_CALL create_buffer(VkDevice, const VkBufferCreateInfo* info,
                                   const VkAllocationCallbacks*, VkBuffer* out) {
+  if (refuse_scratch) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   *out = handle<VkBuffer>(); buffers[*out] = info->size; ++created_buffers;
   return VK_SUCCESS;
 }
@@ -100,13 +102,17 @@ VkResult VKAPI_CALL pipelines(VkDevice, VkPipelineCache, unsigned count,
   return VK_SUCCESS;
 }
 unsigned allocated_sets = 0;
+unsigned refused_set = 0;
 VkResult VKAPI_CALL sets(VkDevice, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* out) {
+  if (allocated_sets + 1 == refused_set) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   allocated_sets += info->descriptorSetCount;
   for (unsigned i = 0; i < info->descriptorSetCount; ++i) out[i] = handle<VkDescriptorSet>();
   return VK_SUCCESS;
 }
 std::map<VkDescriptorSet, VkBuffer> set_outputs;
 std::vector<VkBuffer> dispatch_outputs;
+std::set<VkBuffer> pending_writes;
+VkBuffer shadow{}, pending_shadow_read{};
 VkBuffer bound_output{};
 void check_writes(unsigned count, const VkWriteDescriptorSet* writes, VkDescriptorType type) {
   for (unsigned i = 0; i < count; ++i) {
@@ -159,13 +165,20 @@ void VKAPI_CALL push_descriptors(VkCommandBuffer, VkPipelineBindPoint point, VkP
 void VKAPI_CALL dispatch(VkCommandBuffer, unsigned, unsigned, unsigned) {
   if (!lazy_mock) {
     CHECK(bound_output != VK_NULL_HANDLE);
+    // Even disjoint updates decode the whole mip starting at byte zero.
+    const bool first_write = pending_writes.insert(bound_output).second;
+    CHECK(first_write);
+    pending_shadow_read = shadow;
     dispatch_outputs.push_back(bound_output);
     bound_output = VK_NULL_HANDLE;
-    CHECK(transfer_compute_dependencies == copies.size() / 2 + 1);
+    CHECK(transfer_compute_dependencies == shadow_copies);
   }
 }
 void VKAPI_CALL copy_buffer(VkCommandBuffer, VkBuffer source, VkBuffer dest, unsigned count,
                             const VkBufferCopy* regions) {
+  CHECK(dest != pending_shadow_read);
+  shadow = dest;
+  ++shadow_copies;
   REQUIRE(buffers.contains(source));
   REQUIRE(buffers.contains(dest));
   for (unsigned i = 0; i < count; ++i) {
@@ -179,6 +192,13 @@ void VKAPI_CALL copy_image(VkCommandBuffer, VkBuffer b, VkImage, VkImageLayout, 
 void VKAPI_CALL barrier(VkCommandBuffer, VkPipelineStageFlags source, VkPipelineStageFlags dest,
                         VkDependencyFlags, unsigned count, const VkMemoryBarrier* barriers, unsigned,
                         const VkBufferMemoryBarrier*, unsigned, const VkImageMemoryBarrier*) {
+  constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  constexpr auto write = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  if ((source & compute) && (dest & (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)))
+    pending_shadow_read = VK_NULL_HANDLE;
+  if ((source & compute) && (dest & compute))
+    for (unsigned i = 0; i < count; ++i)
+      if ((barriers[i].srcAccessMask & write) && (barriers[i].dstAccessMask & write)) pending_writes.clear();
   if (!(source & VK_PIPELINE_STAGE_TRANSFER_BIT) || !(dest & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)) return;
   ++transfer_compute_dependencies;
   if (lazy_mock) return;
@@ -191,7 +211,7 @@ void VKAPI_CALL barrier(VkCommandBuffer, VkPipelineStageFlags source, VkPipeline
   CHECK((barriers[0].dstAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) != 0);
 }
 void VKAPI_CALL properties(VkPhysicalDevice, VkPhysicalDeviceProperties* out) {
-  *out = {}; out->limits.maxStorageBufferRange = 1 << 20;
+  *out = {}; out->limits.maxStorageBufferRange = 8 << 20;
   out->limits.maxMemoryAllocationCount = 4096;
   out->limits.bufferImageGranularity = out->limits.nonCoherentAtomSize = 1;
 }
@@ -286,7 +306,8 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
   VkCommandBuffer command{};
   REQUIRE(vk_call("vkAllocateCommandBuffers", device, &allocate, &command) == VK_SUCCESS);
   VkBufferCreateInfo upload_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  upload_info.size = 1024; upload_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+  constexpr VkDeviceSize MiB = 1024 * 1024;
+  upload_info.size = MiB; upload_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
   VkBuffer upload{};
   REQUIRE(vk_call("vkCreateBuffer", device, &upload_info, nullptr, &upload) == VK_SUCCESS);
   VkMemoryRequirements upload_requirements{};
@@ -311,7 +332,8 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
     REQUIRE(vk_call("vkBeginCommandBuffer", command, &begin_info) == VK_SUCCESS);
     const auto before = created_buffers;
     set_outputs.clear();
-    copies.clear(); dispatch_outputs.clear(); transfer_compute_dependencies = 0;
+    pending_writes.clear();
+    copies.clear(); dispatch_outputs.clear(); shadow_copies = transfer_compute_dependencies = 0;
     for (unsigned upload_index = 0; upload_index < 32; ++upload_index) {
       VkBufferImageCopy region{};
       region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -336,9 +358,45 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
       if (!flags) { CHECK(copies[2 * upload] == copies[0]); CHECK(copies[2 * upload + 1] == copies[1]); }
       else if (upload) { CHECK(copies[2 * upload] != copies[2 * upload - 2]); }
     }
+    // Every decoded output is still owned by the current recording.
+    CHECK(venture::vulkan::trim_idle_decode_buffers(device, 0) == 0);
     REQUIRE(vk_call("vkResetCommandBuffer", command, 0u) == VK_SUCCESS);
   }
+  // All 64 simultaneous-use outputs are now idle. Keep two allocations
+  // for small uploads, leaving the guest upload and source buffers alone.
+  const auto bytes = buffers.at(copies.front());
+  const auto before_trim = buffers.size();
+  CHECK(venture::vulkan::trim_idle_decode_buffers(device, 2 * bytes) == 62 * bytes);
+  CHECK(buffers.size() + 62 == before_trim);
+  CHECK(buffers.contains(upload));
+  CHECK(venture::vulkan::trim_idle_decode_buffers(device, 2 * bytes) == 0);
+  MESSAGE("Retired scratch: returned ", 62 * bytes, " bytes to the allocator, kept ", 2 * bytes);
   venture::vulkan::trim_texture_pool(device, pool);
+  // Fill the real 64 MiB pool limit using 8 simultaneous-use uploads to
+  // a 1024-square, two-plane texture. Exercise the 4 MiB transition policy.
+  {
+    image_info.extent = {1024, 1024, 1};
+    VkImage large{};
+    REQUIRE(vk_call("vkCreateImage", device, &image_info, nullptr, &large) == VK_SUCCESS);
+    VkCommandBufferBeginInfo start{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    start.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    REQUIRE(vk_call("vkBeginCommandBuffer", command, &start) == VK_SUCCESS);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = image_info.extent;
+    const auto first = copies.size();
+    for (int i = 0; i < 8; ++i)
+      vk_call("vkCmdCopyBufferToImage", command, upload, large, VK_IMAGE_LAYOUT_GENERAL, 1u, &region);
+    REQUIRE(copies.size() == first + 16);
+    CHECK(venture::vulkan::trim_idle_decode_buffers(device, 4 * MiB) == 0);
+    REQUIRE(vk_call("vkResetCommandBuffer", command, 0u) == VK_SUCCESS);
+    const auto reclaimed = venture::vulkan::trim_idle_decode_buffers(device, 4 * MiB);
+    CHECK(reclaimed == 60 * MiB);
+    CHECK(venture::vulkan::trim_idle_decode_buffers(device, 0) == 4 * MiB);
+    MESSAGE("64 MiB of idle scratch: returned ", reclaimed / MiB, " MiB, retained 4 MiB");
+    venture::vulkan::trim_texture_pool(device, pool);
+    vk_call("vkDestroyImage", device, large, nullptr);
+  }
   std::vector<VkImage> growing;
   for (unsigned width : {12u, 16u, 18u}) {
     image_info.extent = {width, width, 1};
@@ -350,8 +408,29 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
   REQUIRE(vk_call("vkBeginCommandBuffer", command, &begin_info) == VK_SUCCESS);
   const auto before = created_buffers;
   set_outputs.clear();
+  pending_writes.clear();
   const auto previous_sets = allocated_sets;
-  copies.clear(); dispatch_outputs.clear(); transfer_compute_dependencies = 0;
+  copies.clear(); dispatch_outputs.clear(); shadow_copies = transfer_compute_dependencies = 0;
+  // The shadow copy is already recorded when the first scratch allocation
+  // fails. A guest image barrier before retrying cannot cover that buffer.
+  VkBufferImageCopy first{};
+  first.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  first.imageExtent = {4, 8, 1};
+  refuse_scratch = true;
+  vk_call("vkCmdCopyBufferToImage", command, upload, image, VK_IMAGE_LAYOUT_GENERAL, 1u, &first);
+  refuse_scratch = false;
+  REQUIRE(shadow_copies == 1);
+  CHECK(transfer_compute_dependencies == 1);
+  CHECK(dispatch_outputs.empty());
+  CHECK(copies.empty());
+  VkImageMemoryBarrier retry{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  retry.srcAccessMask = retry.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  retry.oldLayout = retry.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  retry.srcQueueFamilyIndex = retry.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  retry.image = image;
+  retry.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  vk_call("vkCmdPipelineBarrier", command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          0u, 0u, nullptr, 0u, nullptr, 1u, &retry);
   for (unsigned i = 0; i < 36; ++i) {
     const unsigned width = i == 0 ? 8 : i == 1 ? 12 : i == 2 ? 16 : 18;
     VkBufferImageCopy region{};
@@ -373,6 +452,25 @@ TEST_CASE("Decoded scratch follows per-plane demand and preserves simultaneous-u
     CHECK(copies[2 * i] == copies[6]); CHECK(copies[2 * i + 1] == copies[7]);
     CHECK(buffers.at(copies[2 * i]) == 18 * 18 * 4);
     CHECK(buffers.at(copies[2 * i + 1]) == 18 * 18 * 4);
+  }
+  if (!set_outputs.empty()) {
+    // Upload two disjoint halves. Refusing the second plane on the left
+    // leaves a full-mip read and write in flight, without a copy. The
+    // right half reuses both buffers in the same command buffer.
+    refused_set = allocated_sets + 2;
+    const auto before_failure = dispatch_outputs.size();
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {4, 8, 1};
+    vk_call("vkCmdCopyBufferToImage", command, upload, image, VK_IMAGE_LAYOUT_GENERAL, 1u, &region);
+    refused_set = 0;
+    REQUIRE(dispatch_outputs.size() == before_failure + 1);
+    CHECK(copies.size() == before_failure);
+    region.imageOffset.x = 4;
+    region.bufferOffset = 32;
+    vk_call("vkCmdCopyBufferToImage", command, upload, image, VK_IMAGE_LAYOUT_GENERAL, 1u, &region);
+    REQUIRE(copies.size() == before_failure + 2);
+    CHECK(copies[before_failure] == dispatch_outputs[before_failure]);
   }
   venture::vulkan::release_texture_commands(device, command);
   venture::vulkan::trim_texture_pool(device, pool);

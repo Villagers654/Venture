@@ -47,6 +47,7 @@
 
 #include "chain.h"
 #include "common/log.h"
+#include "command_pool_reset.h"
 #include "internal.h"
 
 namespace venture::vulkan {
@@ -1054,6 +1055,8 @@ void VKAPI_CALL set_scissor_with_count(VkCommandBuffer cmd, std::uint32_t count,
   s.host.assign(dst, dst + count);
   host<PFN_vkCmdSetScissorWithCount>(cmd, "vkCmdSetScissorWithCount")(cmd, count, dst);
 }
+// Begin and end must traverse the same layers. The multiview workaround
+// removes in-pass resolves at creation and queues their replacements here.
 void VKAPI_CALL begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents contents) {
   note_final_layouts(cmd, info);
   const auto area = pass_area(info);
@@ -1061,7 +1064,7 @@ void VKAPI_CALL begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* inf
   transition(cmd, begin.before);
   auto copy = with_area(*info, area);
   copy.framebuffer = begin.framebuffer;
-  host<PFN_vkCmdBeginRenderPass>(cmd, "vkCmdBeginRenderPass")(cmd, &copy, contents);
+  next_cmd<PFN_vkCmdBeginRenderPass, "vkCmdBeginRenderPass">(cmd)(cmd, &copy, contents);
   begin_area(cmd, area, inline_subpass(contents), std::move(begin.after));
 }
 void VKAPI_CALL begin_pass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, const VkSubpassBeginInfo* sub) {
@@ -1071,13 +1074,13 @@ void VKAPI_CALL begin_pass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo* in
   transition(cmd, begin.before);
   auto copy = with_area(*info, area);
   copy.framebuffer = begin.framebuffer;
-  host<PFN_vkCmdBeginRenderPass2>(cmd, "vkCmdBeginRenderPass2")(cmd, &copy, sub);
+  next_cmd<PFN_vkCmdBeginRenderPass2, "vkCmdBeginRenderPass2">(cmd)(cmd, &copy, sub);
   begin_area(cmd, area, inline_subpass(sub->contents), std::move(begin.after));
 }
 void VKAPI_CALL begin_rendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
   const auto area = rendering_area(info);
   const auto copy = with_area(*info, area);
-  host<PFN_vkCmdBeginRendering>(cmd, "vkCmdBeginRendering")(cmd, &copy);
+  next_cmd<PFN_vkCmdBeginRendering, "vkCmdBeginRendering">(cmd)(cmd, &copy);
   // VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT does not restrict commands.
   begin_area(cmd, area, true);
 }
@@ -1219,13 +1222,19 @@ VkExtent2D attachment_extent(VkImage image) {
   return it == images.end() ? VkExtent2D{} : it->second.extent;
 }
 void release_render_commands(VkCommandBuffer command) {
-  forget_command_layouts(command);
+  release_render_commands({&command, 1});
+}
+void release_render_commands(std::span<const VkCommandBuffer> commands) {
+  forget_command_layouts(commands);
   std::lock_guard lock(states_mutex);
-  if (auto it = states.find(command); it != states.end()) {
-    it->second->owner.store(VK_NULL_HANDLE, std::memory_order_release);
-    clear_scissors(*it->second);
-    free_states.push_back(it->second);
-    states.erase(it);
+  if (states.empty()) return;
+  for (auto command : commands) {
+    if (auto it = states.find(command); it != states.end()) {
+      it->second->owner.store(VK_NULL_HANDLE, std::memory_order_release);
+      clear_scissors(*it->second);
+      free_states.push_back(it->second);
+      states.erase(it);
+    }
   }
 }
 void force_resolve_stand_ins(std::optional<bool> enabled) {

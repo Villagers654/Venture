@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -127,6 +128,38 @@ def compatible_status(status: dict) -> dict:
                 if new_key not in result and old_key in result:
                     result[new_key] = result[old_key]
     return result
+
+
+def game_cache_dir(install: Path, data: Path, env: Mapping[str, str] | None = None) -> Path:
+    """Where the runtime will prepare an installed game, without creating or moving anything."""
+    env = os.environ if env is None else env
+    folder = None
+    if env.get("VENTURE_ISOLATED_GAME_CACHE") == "1":
+        folder = data
+    else:
+        try:
+            settings = json.loads((data / "settings.json").read_text(encoding="utf-8"))
+            value = settings.get("cacheDirectory") if isinstance(settings, dict) else None
+            if isinstance(value, str) and "\0" not in value and Path(value).is_absolute():
+                folder = Path(os.path.normpath(value))
+        except (OSError, ValueError):
+            pass
+    if folder is None:
+        return install / ".venture-cache"
+    # --game also accepts a standalone install outside the library layout.
+    package, version = install.parent.name, install.name
+    try:
+        plan = json.loads((install / "plan.json").read_text(encoding="utf-8"))
+        if isinstance(plan, dict):
+            name = plan.get("package")
+            if isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+", name):
+                package = name
+            code = str(plan.get("versionCode"))
+            if not plan.get("pinned") and re.fullmatch(r"[0-9]+", code):
+                version = code
+    except (OSError, ValueError):
+        pass
+    return folder / ".venture-cache" / package / version
 
 
 def data_dir(env: Mapping[str, str] | None = None, *, windows: bool | None = None,

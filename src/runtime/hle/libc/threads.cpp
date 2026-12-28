@@ -1,6 +1,7 @@
 #include "vfs.h"
 #include "cpu_topology.h"
 #include "abi32.h"
+#include "thread_fast.h"
 #include "condition_waiter.h"
 #include "yield_backoff.h"
 #include "core/hle_runtime.h"
@@ -17,6 +18,7 @@
 #include "common/log.h"
 #include "platform/cpu_affinity.h"
 #include "platform/thread_priority.h"
+#include "cpu/guest_entry.h"
 #include <array>
 #include <unordered_map>
 #include <mutex>
@@ -28,8 +30,6 @@
 #include <cstdio>
 
 namespace venture::hle::libc {
-void register_threads32_adapters(HleLibrary& lib);
-bool try_mutex32(CallContext&, bool unlock);
 namespace {
 // Sizes and static type bits: bionic bits/pthread_types.h, pthread_mutex.cpp.
 struct Mutex {
@@ -154,7 +154,6 @@ int mutex_unlock(Mutex* m) {
   });
 }
 bool try_mutex(CallContext& ctx, bool unlock) {
-  if (ctx.cpu().isa() == GuestIsa::a32) return try_mutex32(ctx, unlock);
   auto* m = static_cast<Mutex*>(g2h(ctx.x(0)));
   if (!m) return false;
   return watch_mutex(m, unlock ? "fast_unlock" : "fast_lock", [&]() -> bool {
@@ -217,14 +216,12 @@ int cond_wake(Cond* c, int count) {
     sync_census::condition_notification(GuestThread::current() ? GuestThread::current()->tid() : 0,
                                         count == INT_MAX, skipped);
   if (skipped) return 0;
-  atom(c->sequence).fetch_add(4, std::memory_order_release);
-  futex_wake(h2g(c), count, sync_census::WakeSource::condition);
+  futex_advance_and_wake(c->sequence, 4, count, sync_census::WakeSource::condition);
   return 0;
 }
 int cond_signal(Cond* c) { return cond_wake(c, 1); }
 int cond_broadcast(Cond* c) { return cond_wake(c, INT_MAX); }
 template<int Count> bool try_cond_wake(CallContext& ctx) {
-  if (ctx.cpu().isa() == GuestIsa::a32) return false;
   auto* c = static_cast<Cond*>(g2h(ctx.x(0)));
   if (!c) return false;
   ctx.return_x(static_cast<std::uint64_t>(cond_wake(c, Count)));
@@ -279,8 +276,7 @@ int rw_destroy(Rwlock* r) { return atom(r->state).load() ? err::ebusy : 0; }
 // the waiter sees the new state and retries. Uncontended releases write nothing.
 void rw_release(Rwlock* r) {
   if (!atom(r->waiters).load()) return;
-  atom(r->sequence).fetch_add(1);
-  futex_wake(h2g(&r->sequence), INT_MAX, sync_census::WakeSource::rwlock);
+  futex_advance_and_wake(r->sequence, 1, INT_MAX, sync_census::WakeSource::rwlock);
 }
 int rw_acquire(Rwlock* r, bool writer, bool attempt, std::int64_t end = -1) {
   if (writer) atom(r->writers).fetch_add(1);
@@ -348,7 +344,6 @@ int rw_unlock(Rwlock* r) {
 // declines without changing anything and the run-loop handler takes over.
 enum class RwFast { read, write, unlock, try_read, try_write };
 template<RwFast op> bool try_rw(CallContext& ctx) {
-  if (ctx.cpu().isa() == GuestIsa::a32) return false;
   auto* r = static_cast<Rwlock*>(g2h(ctx.x(0)));
   if (!r) return false;
   int result = 0;
@@ -395,8 +390,7 @@ int barrier_wait(Barrier* b) {
   auto seq = atom(b->sequence).load(std::memory_order_acquire);
   auto arrival = atom(b->arrivals).fetch_add(1, std::memory_order_acq_rel) + 1;
   if (arrival % b->count == 0) {
-    atom(b->sequence).fetch_add(1, std::memory_order_release);
-    futex_wake(h2g(&b->sequence), INT_MAX, sync_census::WakeSource::barrier);
+    futex_advance_and_wake(b->sequence, 1, INT_MAX, sync_census::WakeSource::barrier);
     return -1;
   }
   while (atom(b->sequence).load(std::memory_order_acquire) == seq) wait(b->sequence, seq);
@@ -446,14 +440,12 @@ int sem_acquire(Sem* s, bool attempt, std::int64_t end = -1) {
 int sem_wait(Sem* s) { return sem_acquire(s, false); }
 int sem_try(Sem* s) { return sem_acquire(s, true); }
 bool try_sem_post(CallContext& ctx) {
-  if (ctx.cpu().isa() == GuestIsa::a32) return false;
   auto* s = static_cast<Sem*>(g2h(ctx.x(0)));
   if (!s) return false;
   ctx.return_x(static_cast<std::uint64_t>(sem_post(s)));
   return true;
 }
 bool try_sem_wait(CallContext& ctx) {
-  if (ctx.cpu().isa() == GuestIsa::a32) return false;
   auto* s = static_cast<Sem*>(g2h(ctx.x(0)));
   if (!s) return false;
   auto n = atom(s->count).load(std::memory_order_relaxed);
@@ -466,7 +458,6 @@ bool try_sem_wait(CallContext& ctx) {
   return false;
 }
 bool try_sem_trywait(CallContext& ctx) {
-  if (ctx.cpu().isa() == GuestIsa::a32) return false;
   auto* s = static_cast<Sem*>(g2h(ctx.x(0)));
   if (!s) return false;
   ctx.return_x(static_cast<std::uint64_t>(sem_try(s)));
@@ -595,6 +586,32 @@ constexpr std::array<std::uint32_t, 3> kSelf64{
     0xf9400400, // ldr x0, [x0, #8]
     0xd65f03c0, // ret
 };
+// The completed state is published by once() with a release store. Acquire it
+// in guest code. Other states need the registered callback to run or wait.
+void register_guest_pthread(HleLibrary& lib) {
+  const auto slow = lib.find_symbol("pthread_once");
+  if (process_config().isa() == GuestIsa::a32) {
+    if (environment::getenv("VENTURE_TRACE_A32_HLE")) return;
+    constexpr std::array<std::uint32_t, 4> equal32{
+        0xe0200001, 0xe16f0f10, 0xe1a002a0, 0xe12fff1e}; // eor r0,r0,r1 / clz r0,r0 / lsr r0,r0,#5 / bx lr
+    const std::array<std::uint32_t, 7> once32{
+        0xe590c000, 0xe35c0002, 0x159ff008, // ldr ip,[r0] / cmp ip,#2 / ldrne pc,[pc,#8]
+        0xf57ff05b, 0xe3a00000, 0xe12fff1e, // dmb ish / mov r0,#0 / bx lr
+        static_cast<std::uint32_t>(slow)};
+    lib.add_function("pthread_equal", code_stub(equal32, "pthread_equal"));
+    lib.add_function("pthread_once", code_stub(once32, "pthread_once"));
+  } else if (&guest_entry() == &trap_entry()) {
+    constexpr std::array<std::uint32_t, 4> equal64{
+        0xd5033f5f, 0xeb01001f, 0x1a9f17e0, 0xd65f03c0}; // clrex / cmp x0,x1 / cset w0,eq / ret
+    const std::array<std::uint32_t, 10> once64{
+        0xd5033f5f, 0x88dffc10, 0x71000a1f, // clrex / ldar w16,[x0] / cmp w16,#2
+        0x54000061, 0x52800000, 0xd65f03c0, // b.ne slow / mov w0,#0 / ret
+        0x58000050, 0xd61f0200,              // slow: ldr x16, #8 / br x16
+        static_cast<std::uint32_t>(slow), static_cast<std::uint32_t>(slow >> 32)};
+    lib.add_function("pthread_equal", code_stub(equal64, "pthread_equal"));
+    lib.add_function("pthread_once", code_stub(once64, "pthread_once"));
+  }
+}
 template<std::size_t N>
 GuestAddr key_routine(std::array<std::uint32_t, N> code, std::string_view name) {
   const auto base = reinterpret_cast<std::uint64_t>(&keys[0].sequence);
@@ -1033,8 +1050,15 @@ void run_key_destructors(GuestThread& thread) {
 }
 void register_threads(HleLibrary& lib) {
   set_guest_thread_exit_handler(run_key_destructors);
-  if (process_config().isa() == GuestIsa::a32) {
-    register_threads32_adapters(lib);
+  const bool arm = process_config().isa() == GuestIsa::a32;
+  const auto fast = arm ? register_threads32_adapters(lib) : ThreadFast{
+      .mutex_lock = try_mutex_lock, .mutex_unlock = try_mutex_unlock,
+      .cond_signal = try_cond_wake<1>, .cond_broadcast = try_cond_wake<INT_MAX>,
+      .rw_read = try_rw<RwFast::read>, .rw_write = try_rw<RwFast::write>,
+      .rw_tryread = try_rw<RwFast::try_read>, .rw_trywrite = try_rw<RwFast::try_write>,
+      .rw_unlock = try_rw<RwFast::unlock>,
+      .sem_post = try_sem_post, .sem_wait = try_sem_wait, .sem_try = try_sem_trywait};
+  if (arm) {
     // cpu_set_t differs in word size, but these implementations treat its
     // caller-sized storage as bytes. No LP64 layout conversion is needed.
     abi32::adapt<&getaffinity>("sched_getaffinity");
@@ -1043,7 +1067,18 @@ void register_threads(HleLibrary& lib) {
     // pthread_t is a low core-owned handle. OutLong/OutPtr staging in invoke
     // writes four bytes for join/key/create outputs, including their canaries.
     A("pthread_join", join); A("pthread_detach", detach); A("pthread_exit", thread_exit);
-    A("pthread_self", self_hle); A("pthread_equal", equal); A("pthread_kill", thread_kill);
+    if (environment::getenv("VENTURE_TRACE_A32_HLE")) {
+      A("pthread_self", self_hle);
+    } else {
+      // Keep using the core handle even after __ARM_NR_set_tls replaces TPIDRURO.
+      a32::register_adapter("libc.so", "pthread_self", [](CallContext& c) { c.return_x(c.thread().pthread_self); });
+      a32::register_adapter("libc.so", "pthread_getspecific", [](CallContext& c) {
+        if (auto* regs = c.registers32())
+          regs[0] = static_cast<std::uint32_t>(get_specific(c, static_cast<std::int32_t>(regs[0])));
+        else c.return_x(static_cast<std::uint32_t>(get_specific(c, static_cast<std::int32_t>(c.x(0)))));
+      });
+    }
+    A("pthread_equal", equal); A("pthread_kill", thread_kill);
     A("pthread_gettid_np", gettid_np); A("pthread_setname_np", setname); A("pthread_getname_np", getname);
     A("pthread_key_create", key_create); A("pthread_once", once);
     A("pthread_atfork", atfork); A("__register_atfork", register_atfork);
@@ -1092,9 +1127,9 @@ void register_threads(HleLibrary& lib) {
   B("pthread_attr_getinheritsched", attr_getinherit);
   B("pthread_mutex_init", mutex_init);
   B("pthread_mutex_destroy", mutex_destroy);
-  add(lib, "pthread_mutex_lock", wrap<&mutex_lock>(), Execution::InJit, try_mutex_lock);
+  add(lib, "pthread_mutex_lock", wrap<&mutex_lock>(), Execution::InJit, fast.mutex_lock);
   add(lib, "pthread_mutex_trylock", wrap<&mutex_try>(), Execution::InJit);
-  add(lib, "pthread_mutex_unlock", wrap<&mutex_unlock>(), Execution::InJit, try_mutex_unlock);
+  add(lib, "pthread_mutex_unlock", wrap<&mutex_unlock>(), Execution::InJit, fast.mutex_unlock);
   B("pthread_mutex_timedlock", mutex_timed);
   B("pthread_mutex_clocklock", mutex_clock);
   B("pthread_cond_init", cond_init);
@@ -1103,15 +1138,15 @@ void register_threads(HleLibrary& lib) {
   B("pthread_cond_timedwait", cond_timed);
   B("pthread_cond_timedwait_monotonic_np", cond_monotonic);
   B("pthread_cond_clockwait", cond_clock);
-  add(lib, "pthread_cond_signal", wrap<&cond_signal>(), Execution::InJit, try_cond_wake<1>);
-  add(lib, "pthread_cond_broadcast", wrap<&cond_broadcast>(), Execution::InJit, try_cond_wake<INT_MAX>);
+  add(lib, "pthread_cond_signal", wrap<&cond_signal>(), Execution::InJit, fast.cond_signal);
+  add(lib, "pthread_cond_broadcast", wrap<&cond_broadcast>(), Execution::InJit, fast.cond_broadcast);
   B("pthread_rwlock_init", rw_init);
   B("pthread_rwlock_destroy", rw_destroy);
-  add(lib, "pthread_rwlock_rdlock", wrap<&rw_read>(), Execution::InJit, try_rw<RwFast::read>);
-  add(lib, "pthread_rwlock_wrlock", wrap<&rw_write>(), Execution::InJit, try_rw<RwFast::write>);
-  add(lib, "pthread_rwlock_tryrdlock", wrap<&rw_tryread>(), Execution::InJit, try_rw<RwFast::try_read>);
-  add(lib, "pthread_rwlock_trywrlock", wrap<&rw_trywrite>(), Execution::InJit, try_rw<RwFast::try_write>);
-  add(lib, "pthread_rwlock_unlock", wrap<&rw_unlock>(), Execution::InJit, try_rw<RwFast::unlock>);
+  add(lib, "pthread_rwlock_rdlock", wrap<&rw_read>(), Execution::InJit, fast.rw_read);
+  add(lib, "pthread_rwlock_wrlock", wrap<&rw_write>(), Execution::InJit, fast.rw_write);
+  add(lib, "pthread_rwlock_tryrdlock", wrap<&rw_tryread>(), Execution::InJit, fast.rw_tryread);
+  add(lib, "pthread_rwlock_trywrlock", wrap<&rw_trywrite>(), Execution::InJit, fast.rw_trywrite);
+  add(lib, "pthread_rwlock_unlock", wrap<&rw_unlock>(), Execution::InJit, fast.rw_unlock);
   B("pthread_rwlock_timedrdlock", rw_timedread);
   B("pthread_rwlock_timedwrlock", rw_timedwrite);
   B("pthread_spin_init", spin_init);
@@ -1125,9 +1160,9 @@ void register_threads(HleLibrary& lib) {
   B("sem_init", sem_init);
   B("sem_destroy", sem_destroy);
   B("sem_getvalue", sem_value);
-  add(lib, "sem_post", wrap<&sem_post>(), Execution::InJit, try_sem_post);
-  add(lib, "sem_wait", wrap<&sem_wait>(), Execution::InJit, try_sem_wait);
-  add(lib, "sem_trywait", wrap<&sem_try>(), Execution::InJit, try_sem_trywait);
+  add(lib, "sem_post", wrap<&sem_post>(), Execution::InJit, fast.sem_post);
+  add(lib, "sem_wait", wrap<&sem_wait>(), Execution::InJit, fast.sem_wait);
+  add(lib, "sem_trywait", wrap<&sem_try>(), Execution::InJit, fast.sem_try);
   B("sem_timedwait", sem_timed);
   B("sem_clockwait", sem_clock);
   B("pthread_mutexattr_init", small_init);
@@ -1150,7 +1185,7 @@ void register_threads(HleLibrary& lib) {
   B("__register_atfork", register_atfork);
   B("sched_yield", yield);
   B("sched_getaffinity", getaffinity);
-  B("sched_getcpu", getcpu);
+  add(lib, "sched_getcpu", wrap<&getcpu>(), Execution::InJit);
   B("__sched_cpucount", cpucount<std::uint64_t>);
   B("sched_setaffinity", setaffinity);
   add(lib, "gettid", wrap<&gettid_hle>(), Execution::InJit);
@@ -1170,6 +1205,7 @@ void register_threads(HleLibrary& lib) {
   B("pthread_barrierattr_setpshared", barrier_attr_set);
   B("pthread_barrierattr_getpshared", barrier_attr_get);
 #undef B
+  register_guest_pthread(lib);
   if (process_config().isa() == GuestIsa::a64) {
     // The handlers stay registered for direct dispatch; the exports run guest code.
     lib.add_function("pthread_self", code_stub(kSelf64, "pthread_self"));

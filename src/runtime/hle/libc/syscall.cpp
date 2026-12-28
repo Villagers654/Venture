@@ -1,5 +1,6 @@
 #include "vfs.h"
 #include "abi32.h"
+#include "clock_query.h"
 #include "core/guest_storage.h"
 #include "core/syscall_runtime.h"
 #include "core/signals.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <set>
+#include <type_traits>
 
 namespace venture::hle::libc {
 namespace {
@@ -96,34 +98,60 @@ std::int64_t syscall_fn(CallContext& c, std::uint64_t number, VarArgs args) {
                                   std::memory_order_relaxed);
   return result(syscall_impl(c.thread(), number, a));
 }
-bool try_syscall(CallContext& c) {
-  const bool arm = c.cpu().isa() == GuestIsa::a32;
-  const auto number = arm ? std::uint32_t(c.x(0)) : c.x(0);
-  if (number != (arm ? 240u : 98u)) return false;
-  const auto op = static_cast<unsigned>(c.x(2));
-  const int command = op & 127;
-  // FUTEX_WAKE (and A64 FUTEX_WAKE_BITSET) complete directly in-JIT.
-  // All consumed arguments fit in registers in both bionic calling ABIs.
-  if (command == 1 || (!arm && command == 10)) {
-    const auto address = arm ? std::uint32_t(c.x(1)) : c.x(1);
-    const auto count = static_cast<std::int32_t>(c.x(3));
-    const auto bitset = command == 10 ? static_cast<std::uint32_t>(c.x(6)) : UINT32_MAX;
-    const auto value = !address || (address & 3) || count < 0 || !bitset
-        ? -err::einval : futex_wake(address, count, bitset);
-    c.return_x(arm ? std::uint32_t(result(value)) : std::uint64_t(result(value)));
+// Linux process and thread identity queries have no pointer or stack
+// arguments. Use the same guest values for libc wrappers and raw SVCs.
+std::int64_t identity(const GuestThread& thread, std::uint64_t number, bool arm) {
+  if (number == (arm ? 224u : 178u)) return thread.tid();
+  if (number == (arm ? 20u : 172u)) return kGuestPid;
+  if (number == (arm ? 64u : 173u)) return 1;
+  const unsigned uid = arm ? 199u : 174u;
+  if (number >= uid && number < uid + 4) return 10125;
+  return -err::enosys;
+}
+template<GuestIsa isa> bool try_syscall(CallContext& c) {
+  constexpr bool arm = isa == GuestIsa::a32;
+  using Word = std::conditional_t<arm, std::uint32_t, std::uint64_t>;
+  const auto number = Word(c.x(0));
+  auto complete = [&](std::int64_t raw) {
+    c.return_x(Word(result(raw)));
+    return true;
+  };
+  if (number != (arm ? 240u : 98u) && !(arm && number == 422)) {
+    constexpr auto gettime = arm ? 263u : 113u;
+    const bool clock = number == gettime || number == gettime + 1;
+    const auto value = clock ? 0 : identity(c.thread(), number, arm);
+    if (value < 0) return false;
+    if constexpr (!arm)
+      c.thread().syscall_detail.store(static_cast<std::uint32_t>(number + 1), std::memory_order_relaxed);
+    if (!clock) return complete(value);
+    const auto query = number == gettime ? ClockQuery::time : ClockQuery::resolution;
+    c.return_x(Word(query_clock(isa, query, static_cast<std::int32_t>(c.x(1)), Word(c.x(2)))));
     return true;
   }
-  // Untimed A64 FUTEX_WAIT / FUTEX_WAIT_BITSET: if the word already differs from
-  // expected, return -EAGAIN in-JIT without halting or locking a futex bucket.
-  if (!arm && (command == 0 || command == 9) && c.x(4) == 0) {
-    const auto address = c.x(1);
-    const auto expected = static_cast<std::uint32_t>(c.x(3));
-    const auto bitset = command == 9 ? static_cast<std::uint32_t>(c.x(6)) : UINT32_MAX;
-    if (address && !(address & 3) && bitset && futex_wait_already_changed(address, expected)) {
-      c.return_x(std::uint64_t(result(-err::eagain)));
-      return true;
-    }
+  const auto command = static_cast<unsigned>(c.x(2)) & 127;
+  const bool wake = command == 1 || command == 10;
+  if (!wake && command != 0 && command != 9) return false;
+  // AAPCS32 passes timeout, uaddr2 and bitset on the stack. Read all
+  // three declared words together, preserving the existing register-only
+  // FUTEX_WAKE path. The full adapter handles any argument fault.
+  std::uint32_t tail[3]{};
+  if (arm && (command != 1 || number == 422)) {
+    try { a32::read_bytes(c.sp(), tail, sizeof(tail)); }
+    catch (const a32::AbiError&) { return false; }
   }
+  if (!wake && (arm ? tail[0] : c.x(4)) != 0) return false;
+  const auto address = Word(c.x(1));
+  const auto bitset = command >= 9 ? (arm ? tail[2] : static_cast<std::uint32_t>(c.x(6))) : UINT32_MAX;
+  if (wake) {
+    const auto count = static_cast<std::int32_t>(c.x(3));
+    return complete(!address || (address & 3) || count < 0 || !bitset
+                    ? -err::einval : futex_wake(address, count, bitset));
+  }
+  // Matching words, invalid arguments and timed waits continue through
+  // the ordinary wait path, including interrupt and signal delivery.
+  if (address && !(address & 3) && bitset &&
+      futex_wait_already_changed(address, static_cast<std::uint32_t>(c.x(3))))
+    return complete(-err::eagain);
   return false;
 }
 std::int64_t getrandom_fn(void* p, std::uint64_t n, unsigned flags) {
@@ -142,16 +170,15 @@ int getentropy_fn(void* p, std::uint64_t n) {
 struct ArmCall { unsigned number; const char* name; unsigned words; };
 constexpr ArmCall arm_calls[] = {
   {3,"read",3}, {4,"write",3}, {5,"open",3}, {6,"close",1}, {10,"unlink",1},
-  {12,"chdir",1}, {19,"lseek",3}, {20,"getpid",0}, {37,"kill",2}, {38,"rename",2},
+  {12,"chdir",1}, {19,"lseek",3}, {37,"kill",2}, {38,"rename",2},
   {39,"mkdir",2}, {40,"rmdir",1}, {41,"dup",1}, {42,"pipe",1}, {54,"ioctl",3},
-  {55,"fcntl",3}, {60,"umask",1}, {63,"dup2",2}, {64,"getppid",0},
+  {55,"fcntl",3}, {60,"umask",1}, {63,"dup2",2},
   {75,"setrlimit",2}, {78,"gettimeofday",2}, {91,"munmap",2}, {92,"truncate",2},
   {93,"ftruncate",2}, {118,"fsync",1},
   {122,"uname",1}, {125,"mprotect",3}, {145,"readv",3}, {146,"writev",3},
   {148,"fdatasync",1}, {158,"sched_yield",0}, {162,"nanosleep",2}, {168,"poll",3},
-  {186,"sigaltstack",2}, {191,"getrlimit",2}, {195,"stat64",2}, {196,"lstat64",2},
-  {197,"fstat64",2}, {199,"getuid",0}, {200,"getgid",0}, {201,"geteuid",0},
-  {202,"getegid",0}, {172,"prctl",5}, {220,"madvise",3}, {221,"fcntl64",3}, {224,"gettid",0},
+  {172,"prctl",5}, {186,"sigaltstack",2}, {191,"getrlimit",2},
+  {195,"stat64",2}, {196,"lstat64",2}, {197,"fstat64",2}, {220,"madvise",3}, {221,"fcntl64",3},
   {238,"tkill",2}, {241,"sched_setaffinity",3}, {263,"clock_gettime",2}, {264,"clock_getres",2},
   {265,"clock_nanosleep",4}, {268,"tgkill",3}, {281,"socket",3}, {282,"bind",3},
   {283,"connect",3}, {284,"listen",2}, {285,"accept",3}, {286,"getsockname",3},
@@ -165,8 +192,18 @@ constexpr ArmCall arm_calls[] = {
   {360,"inotify_init1",1}, {366,"accept4",4}, {369,"prlimit64",4}, {384,"getrandom",3}
 };
 const ArmCall* arm_call(unsigned n) {
-  for (const auto& call : arm_calls) if (call.number == n) return &call;
-  return nullptr;
+  // Zero means no adapter. Build the sparse ARM numbering once, without
+  // scanning every adapter for futex or other directly implemented calls.
+  static constexpr auto index = [] {
+    constexpr auto last = std::ranges::max(arm_calls, {}, &ArmCall::number).number;
+    static_assert(std::size(arm_calls) <= UINT8_MAX);
+    std::array<std::uint8_t, last + 1> slots{};
+    for (unsigned i = 0; i < std::size(arm_calls); ++i)
+      slots[arm_calls[i].number] = static_cast<std::uint8_t>(i + 1);
+    return slots;
+  }();
+  if (n >= index.size() || !index[n]) return nullptr;
+  return &arm_calls[index[n] - 1];
 }
 std::int64_t invoke32(GuestThread& t, const char* name, std::span<const std::uint64_t> args) {
   Handler h = nullptr;
@@ -182,16 +219,31 @@ std::int64_t invoke32(GuestThread& t, const char* name, std::span<const std::uin
     Cpu& cpu; GuestThread& t; std::array<std::uint64_t,4> regs; GuestAddr sp; int error;
     ~Restore() { for (unsigned i = 0; i < 4; ++i) cpu.set_x(i, regs[i]); cpu.set_sp(sp); t.set_errno(error); }
   } restore{cpu, t, regs, sp, old_errno};
-  GuestStorage scratch; auto bottom = scratch.resize(128); cpu.set_sp(bottom + 128);
   a32::CallBuilder32 call;
+  bool fixed = !info.a32->variadic && args.size() == info.a32->arguments.size();
   for (std::size_t i = 0; i < args.size(); ++i) {
     auto type = i < info.a32->arguments.size() ? info.a32->arguments[i] : a32::Type{a32::Kind::U32};
     // The syscall supplies wire addresses/tokens. The registered adapter owns
     // each layout and Out cell; the outgoing call frame only carries its word.
-    if (a32::needs_adapter(type) || a32::is_out(type.kind)) type = {a32::Kind::U32};
+    if (a32::needs_adapter(type) || a32::is_out(type.kind)) {
+      fixed = false;
+      type = {a32::Kind::U32};
+    }
     call.add(type, args[i]);
   }
-  call.apply(cpu, bottom); t.set_errno(0);
+  GuestStorage scratch;
+  if (fixed && call.stack().empty()) {
+    // A complete register-only AAPCS32 call needs no temporary guest
+    // mapping. Leave the caller's SP intact, including during a blocking
+    // adapter. Keep using the typed builder and the registered adapter.
+    unsigned i = 0;
+    for (auto word : call.registers()) cpu.set_x(i++, word);
+  } else {
+    const auto bottom = scratch.resize(128);
+    cpu.set_sp(bottom + 128);
+    call.apply(cpu, bottom);
+  }
+  t.set_errno(0);
   CallContext context(t, cpu, info); info.handler(context);
   auto bits = std::uint32_t(cpu.x(0));
   if (bits == UINT32_MAX && *t.errno_location()) return -*t.errno_location();
@@ -262,12 +314,14 @@ std::int64_t arm_syscall(GuestThread& t, unsigned n, const std::uint64_t* a) {
       auto r = fd_seek(a[0],std::int64_t((a[1] << 32) | a[2]),a[4]);
       if (r < 0) return r; a32::write_bytes(a[3],&r,8); return 0;
     }
-    default: log::warn("syscall", "unimplemented ARM EABI syscall {}", n); return -err::enosys;
+    default:
+      if (const auto value = identity(t, n, true); value >= 0) return value;
+      log::warn("syscall", "unimplemented ARM EABI syscall {}", n); return -err::enosys;
   }
 }
 std::int32_t syscall32(CallContext& c, unsigned number, a32::VarArgs32 args) {
   std::uint64_t a[6]{};
-  for (unsigned i = 0; i < arm_words(number); ++i) a[i] = args.next<std::uint32_t>();
+  for (unsigned i = 0, count = arm_words(number); i < count; ++i) a[i] = args.next<std::uint32_t>();
   return static_cast<std::int32_t>(result(arm_syscall(c.thread(),number,a)));
 }
 }  // namespace
@@ -523,17 +577,8 @@ std::int64_t syscall_impl(GuestThread& t, std::uint64_t n, const std::uint64_t* 
     case 169:
       name = "gettimeofday";
       break;
-    case 172:
-      return 1000;
-    case 173:
-      return 1;
-    case 174:
-    case 175:
-    case 176:
-    case 177:
-      return 10125;
-    case 178:
-      return t.tid();
+    case 172: case 173: case 174: case 175: case 176: case 177: case 178:
+      return identity(t, n, false);
     case 198:
       name = "socket";
       break;
@@ -683,14 +728,15 @@ std::int64_t syscall_impl(GuestThread& t, std::uint64_t n, const std::uint64_t* 
   return -err::enosys;
 }
 void register_syscall(HleLibrary& lib) {
-  if (process_config().isa() == GuestIsa::a32) abi32::adapt<&syscall32>("syscall");
+  const bool arm = process_config().isa() == GuestIsa::a32;
+  if (arm) abi32::adapt<&syscall32>("syscall");
   set_linux_syscall_handler([](GuestThread& t) {
     // Keep rt_sigreturn, set_tid_address and futex dispatch in the core.
     const auto n = t.cpu().syscall_number();
     if (t.cpu().isa() == GuestIsa::a32) {
       if (n == 1 || n == 248 || n == 119 || n == 173 || n == 0xf0002 || n == 0xf0005) return false;
       std::uint64_t args[6]{};
-      for (unsigned i = 0; i < arm_words(n); ++i) args[i] = std::uint32_t(t.cpu().x(i));
+      for (unsigned i = 0, count = arm_words(n); i < count; ++i) args[i] = std::uint32_t(t.cpu().x(i));
       try { t.cpu().set_x(0, std::uint32_t(arm_syscall(t,n,args))); }
       catch (const a32::AbiError& e) { t.cpu().set_x(0,std::uint32_t(-e.error)); }
       return true;
@@ -701,7 +747,8 @@ void register_syscall(HleLibrary& lib) {
     t.cpu().set_x(0, static_cast<std::uint64_t>(syscall_impl(t, n, args)));
     return true;
   });
-  add(lib, "syscall", wrap<&syscall_fn>(), Execution::InJit, try_syscall);
+  add(lib, "syscall", wrap<&syscall_fn>(), Execution::InJit,
+      arm ? try_syscall<GuestIsa::a32> : try_syscall<GuestIsa::a64>);
   VENTURE_LIBC_BIND(lib, "getrandom", getrandom_fn);
   VENTURE_LIBC_BIND(lib, "getentropy", getentropy_fn);
 }
