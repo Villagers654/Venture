@@ -251,6 +251,10 @@ public class WindowInsets {
   public android.graphics.Insets getTappableElementInsets() {
     return getInsets(64);
   }
+  /** Null: a headset display has no rounded corners. */
+  public RoundedCorner getRoundedCorner(int position) {
+    return null;
+  }
   public DisplayCutout getDisplayCutout() {
     return cutout;
   }
