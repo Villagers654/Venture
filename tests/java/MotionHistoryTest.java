@@ -6,6 +6,7 @@ import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.VelocityTracker;
 
 import static android.view.MotionEvent.*;
@@ -316,11 +317,49 @@ public final class MotionHistoryTest {
     Looper.myLooper().quit();
   }
 
+  private static void pinch() {
+    class Listener extends ScaleGestureDetector.SimpleOnScaleGestureListener {
+      int begins, scales, ends;
+      float factor;
+      @Override public boolean onScaleBegin(ScaleGestureDetector detector) {
+        ++begins;
+        return true;
+      }
+      @Override public boolean onScale(ScaleGestureDetector detector) {
+        ++scales;
+        factor = detector.getScaleFactor();
+        return true;
+      }
+      @Override public void onScaleEnd(ScaleGestureDetector detector) { ++ends; }
+    }
+    final int down = ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT);
+    final int up = ACTION_POINTER_UP | (1 << ACTION_POINTER_INDEX_SHIFT);
+    Listener listener = new Listener();
+    ScaleGestureDetector detector = new ScaleGestureDetector(null, listener);
+    detector.onTouchEvent(single(0, ACTION_DOWN, 0));
+    detector.onTouchEvent(single(5, ACTION_MOVE, 900));
+    check(listener.begins == 0, "one finger does not scale");
+    detector.onTouchEvent(pair(10, down, 0, 1000, 0));
+    detector.onTouchEvent(pair(20, ACTION_MOVE, 0, 1001, 0));
+    check(!detector.isInProgress(), "a small movement does not scale");
+    detector.onTouchEvent(pair(30, ACTION_MOVE, 0, 2000, 0));
+    check(detector.isInProgress() && listener.begins == 1, "scale starts");
+    detector.onTouchEvent(pair(40, ACTION_MOVE, 0, 3000, 0));
+    close(listener.factor, 1.5f);
+    close(detector.getFocusX(), 1500);
+    close(detector.getCurrentSpanX(), 3000);
+    detector.onTouchEvent(pair(50, up, 0, 3000, 0));
+    check(!detector.isInProgress() && listener.ends == 1, "lifting a finger ends the scale");
+    detector.onTouchEvent(single(60, ACTION_UP, 0));
+    check(listener.begins == 1 && listener.ends == 1, "the last finger changes nothing");
+  }
+
   public static void main(String[] args) {
     coordinates();
     batches();
     velocity();
     longHistory();
     gestures();
+    pinch();
   }
 }
