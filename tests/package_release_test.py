@@ -30,7 +30,7 @@ assert actual == files | {"release-files.json"}
 # jlink links legal notices on POSIX; the shipped layout must contain no links.
 assert not any(p.is_symlink() for p in layout.rglob("*"))
 assert "java/jdk/legal/java.logging/LICENSE" in files or os.name == "nt"
-expected = {"venture.exe", "venture-runtime.exe", "libEGL.dll", "libGLESv2.dll"} if os.name == "nt" else {"venture", "venture-runtime", "libEGL.so", "libGLESv2.so"}
+expected = {"venture.exe", "venture-cli.exe", "venture-runtime.exe", "libEGL.dll", "libGLESv2.dll"} if os.name == "nt" else {"venture", "venture-cli", "venture-runtime", "libEGL.so", "libGLESv2.so"}
 if os.name == "nt":
     expected |= {"eye-scale-titles.json", "steam-portraits.json"}
 expected |= {"venture-framework.jar", "venture-java-bridge.jar", "LICENSE", "release-files.json"}

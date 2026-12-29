@@ -14,6 +14,7 @@ function(venture_windows_version target filename description file_type)
 endfunction()
 
 venture_windows_version(venture venture.exe "Venture launcher" 1)
+venture_windows_version(venture-cli venture-cli.exe "Venture command line" 1)
 venture_windows_version(venture-runtime venture-runtime.exe "Venture runtime" 1)
 venture_windows_version(venture-java venture-java.exe "Venture Java host" 1)
 venture_windows_version(venture_jvmti_agent venture-jvmti-agent.dll "Venture JVM tooling agent" 2)

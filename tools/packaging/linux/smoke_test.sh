@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Install and start each Linux package in a bare container of its target
-# distribution (no GPU, no game): `venture --version`, `venture-runtime --help`,
-# and the bundled JRE drawing text headlessly. Also lists, for every ELF in the
-# layout, each library the system has to provide.
+# distribution (no GPU, no game): `venture --version`, `venture-cli --version`,
+# `venture-runtime --help`, and the bundled JRE drawing text headlessly. Also
+# lists, for every ELF in the layout, each library the system has to provide.
 #
 #   tools/packaging/linux/smoke_test.sh [--layout DIR] [--packages DIR] [TEST...]
 #   TEST: ldd deb rpm aur appimage flatpak (default: all)
@@ -50,6 +50,7 @@ EOF
 checks='
 set -e; d=$1
 "$d/venture" --version
+"$d/venture-cli" --version
 "$d/venture-runtime" --help | head -n 1
 "$d/java/jdk/bin/java" -Djava.awt.headless=true -cp /probe FontProbe
 '
@@ -121,6 +122,7 @@ for t in "${tests[@]}"; do case $t in
     fi
     if flatpak --user install -y --noninteractive --bundle "$(pkg flatpak)" >/dev/null && \
        flatpak run --command=/app/venture/venture $id --version && \
+       flatpak run --command=/app/venture/venture-cli $id --version && \
        flatpak run --command=/app/venture/venture-runtime $id --help | head -n 1 && \
        flatpak --user info --show-permissions $id | grep -q '/opt/steamvr:ro' && \
        flatpak run --filesystem="$probe_dir:ro" --command=/app/venture/java/jdk/bin/java $id \
