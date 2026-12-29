@@ -62,7 +62,7 @@ struct Thread {
   const Cpu* cpu = nullptr;
   std::int32_t tid = 0;
   platform::ProfileThread native;
-  std::mutex lifetime;  // held while sampling and by detach
+  std::mutex lifetime;  // guest/cpu: sampling, target selection, during() and detach
   std::mutex mutex;     // pending and counts
   std::vector<std::uintptr_t> pending;
   std::vector<std::uint64_t> pending_slots;  // each pending sample's index in recent
@@ -222,10 +222,19 @@ void run(std::stop_token stop) {
       std::vector<std::pair<std::uint64_t, std::shared_ptr<Thread>>> busy;
       {
         std::lock_guard lock(registry);
-        std::erase_if(threads, [](const auto& t) { return !t->guest && t.use_count() == 1; });
+        std::erase_if(threads, [](const auto& t) {
+          if (t.use_count() != 1) return false;
+          std::lock_guard pin(t->lifetime);
+          return !t->guest;
+        });
         for (const auto& t : threads) {
+          bool attached = false;
+          {
+            std::lock_guard pin(t->lifetime);
+            attached = t->guest != nullptr;
+          }
           std::uint64_t ns = 0;
-          if (!t->guest || !platform::profile_cpu_time(t->native, ns)) continue;
+          if (!attached || !platform::profile_cpu_time(t->native, ns)) continue;
           const auto delta = ns >= t->cpu_second && t->cpu_second ? ns - t->cpu_second : 0;
           t->cpu_second = ns;
           if (delta) capture::thread_cpu(t->tid, delta);
@@ -320,12 +329,14 @@ void detach(GuestThread& thread) {
   // Usually on the thread's own host thread; a GuestThread destroyed from
   // another one is found in the registry.
   std::vector<std::shared_ptr<Thread>> found;
-  if (mine && mine->guest == &thread) {
+  if (mine) {
     std::lock_guard pin(mine->lifetime);
-    mine->guest = nullptr;
-    mine->cpu = nullptr;
-    mine = nullptr;
-    return;
+    if (mine->guest == &thread) {
+      mine->guest = nullptr;
+      mine->cpu = nullptr;
+      mine = nullptr;
+      return;
+    }
   }
   {
     std::lock_guard lock(registry);
@@ -449,8 +460,11 @@ std::string during(std::int32_t tid, std::int64_t begin_ns, std::int64_t end_ns)
   std::shared_ptr<Thread> found;
   {
     std::lock_guard lock(registry);
-    for (const auto& t : threads)
-      if (t->tid == tid && (!found || t->guest)) found = t;
+    for (const auto& t : threads) {
+      if (t->tid != tid) continue;
+      std::lock_guard pin(t->lifetime);
+      if (!found || t->guest) found = t;
+    }
   }
   if (!found) return {};
   std::map<Spot, std::uint64_t> counts;
