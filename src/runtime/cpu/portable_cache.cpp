@@ -736,7 +736,11 @@ struct PortableBlockCache::Impl {
         WIN32_MEMORY_RANGE_ENTRY range{const_cast<std::uint8_t*>(bytes), SIZE_T(size)};
         PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
 #else
-        madvise(const_cast<std::uint8_t*>(bytes), size, MADV_WILLNEED);
+        // In small steps: Linux reads no more than the device's read-ahead or request size per call
+        // (a few hundred KB) and drops the rest without an error, so one call leaves the file on the disk.
+        constexpr std::uint64_t step = 128 * 1024;
+        for (std::uint64_t at = 0; at < size; at += step)
+          madvise(const_cast<std::uint8_t*>(bytes) + at, std::min<std::uint64_t>(step, size - at), MADV_WILLNEED);
 #endif
       }).detach();
     }
