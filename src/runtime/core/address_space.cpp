@@ -12,8 +12,11 @@
 #include "cpu/kuser.h"
 #include "platform/memory.h"
 #include "common/log.h"
+#include "common/environment.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -518,10 +521,26 @@ std::int64_t AddressSpace::advise(GuestAddr p, std::uint64_t size, int advice) {
   for (const auto& [base, view] : s.shared_views)
     if (p < base+view.size && base < p+size) return -err::kEOPNOTSUPP;
   split(s, p); split(s, p + size);
+  // Allocators release and re-touch the same small ranges every frame (an Unreal title:
+  // ~10 calls and ~600 refaults per frame on the render thread). Zeroing them in
+  // place gives the same contents without the unmap, TLB shootdown and per-page
+  // refault; they stay resident. VENTURE_MADV_ZERO_LIMIT=<bytes> (unset: 1 MiB;
+  // 0 or a negative value: off).
+  static const std::uint64_t zero_limit = []() -> std::uint64_t {
+    const auto* value = environment::getenv("VENTURE_MADV_ZERO_LIMIT");
+    if (!value) return std::uint64_t{1} << 20;
+    while (*value == ' ' || *value == '\t') ++value;  // strtoull skips these too
+    if (*value == '-') return std::uint64_t{0};       // a negative would wrap to ULLONG_MAX
+    return std::strtoull(value, nullptr, 0);
+  }();
   for (auto it = s.regions.lower_bound(p); it != s.regions.end() && it->first < p + size; ++it) {
     auto& r = it->second;
     if (r.prot & kProtExec) cpu_backend().invalidate(r.start, r.size, InvalidationCause::advise);
     if (heap_region(r)) continue;  // mimalloc owns these pages' commit
+    if (size <= zero_limit && (r.prot & (kProtRead | kProtWrite)) == (kProtRead | kProtWrite)) {
+      std::memset(g2h(r.start), 0, r.size);
+      continue;
+    }
     if (!platform::discard(r.start, r.size, r.prot)) return -err::kENOMEM;
   }
   return 0;
