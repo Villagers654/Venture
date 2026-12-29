@@ -30,6 +30,12 @@ public final class ActivityThread {
   // Application: the generated graphics code cache lives in the code cache
   // directory of the device-protected storage context (one storage here).
   public void ventureBindApplication(Context appContext) {
+    // Native Android font managers resolve $ANDROID_ROOT/fonts before loading typefaces.
+    try {
+      android.system.Os.setenv("ANDROID_ROOT", "/system", false);
+    } catch (android.system.ErrnoException ex) {
+      android.util.Log.w("ActivityThread", "Unable to initialize ANDROID_ROOT", ex);
+    }
     setupGraphicsSupport(appContext);
     // AOSP handleBindApplication (Android 10+): the cache directory is the usable
     // directory for temporary files, as java.io.tmpdir and the TMPDIR environment
