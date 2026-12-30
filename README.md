@@ -8,7 +8,7 @@
 
 **For PC, Steam Frame, Pico, Pimax, and more.**
 
-Play the Meta Quest games you own on your PC or standalone on any non-Meta headset, at full speed and resolution.<br>
+Play the Meta Quest games you own on your PC or standalone on any headset.<br>
 No virtual machine. Free and open source.
 
 [**Download**](https://github.com/Villagers654/Venture/releases/latest) · [Compatibility wiki](https://github.com/Villagers654/Venture/wiki/Compatibility) · [Website](https://venture-emu.org/) · [Report an issue](https://github.com/Villagers654/Venture/issues) · [Discord](https://discord.gg/Ey9hHszvwa)
