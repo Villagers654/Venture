@@ -21,7 +21,7 @@ No virtual machine. Free and open source.
 
 ## Why Venture
 
-- **Fast.** Venture had the highest average fps and 1% lows in all seven games we compared.
+- **Fast.** Venture had the highest average fps and 1% lows in all games we compared.
 - **Compatible.** Over 150 Quest games are confirmed playable on PC.
 - **Straight to your hardware.** Every game runs as an ordinary process that renders on your GPU and talks to your headset through OpenXR.
 - **Simple.** Sign in with Meta, install, press Play. Your games can show up in your Steam library too.
