@@ -652,6 +652,93 @@ TEST_CASE("core memory madvise DONTNEED never blocks a concurrent access to a fi
   CHECK(space.unmap(p, 4 * page) == 0);
 }
 #endif
+TEST_CASE("core memory madvise DONTNEED zeroes ranges above the in-place limit") {
+  auto& space = AddressSpace::get();
+  constexpr std::uint64_t bytes = (2ull << 20) + kGuestPageSize;
+  auto p = space.allocate(bytes, kProtRead | kProtWrite, "[advise large test]");
+  REQUIRE(p != 0);
+  std::memset(g2h(p), 0x5a, bytes);
+  REQUIRE(space.advise(p, bytes, 4) == 0);
+  for (std::uint64_t i = 0; i < bytes; i += 4093) CHECK(*g2h<unsigned char>(p + i) == 0);
+  CHECK(*g2h<unsigned char>(p + bytes - 1) == 0);
+  CHECK(space.is_guest_accessible(p, bytes, true));
+  space.free(p);
+}
+TEST_CASE("core memory madvise DONTNEED zeroes a small range without blocking concurrent access") {
+  // Under the in-place limit a read-write range is memset instead of
+  // decommitted: no protection window and no unmap for a thread touching it.
+  auto& space = AddressSpace::get();
+  constexpr std::uint64_t page = kGuestPageSize;
+  const std::uint64_t bytes = 64 * page;  // 256 KiB, under the 1 MiB default limit
+  const auto p = space.allocate(bytes, kProtRead | kProtWrite, "[advise zero race]");
+  REQUIRE(p != 0);
+  std::memset(g2h(p), 0xa5, bytes);
+  std::atomic<bool> stop{false};
+  std::atomic<bool> started{false};
+  std::atomic<unsigned> failed{0};
+  std::thread hammer([&] {
+    std::array<unsigned char, 8> buf{};
+    const std::uint64_t value = 0x11;
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (!platform::read_memory(p, buf.data(), buf.size())) failed.fetch_add(1, std::memory_order_relaxed);
+      if (!platform::write_memory(p + bytes - page, &value, sizeof(value))) failed.fetch_add(1, std::memory_order_relaxed);
+      started.store(true, std::memory_order_release);
+    }
+  });
+  while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+  std::int64_t rc = 0;
+  for (unsigned i = 0; i < 200 && rc == 0; ++i) rc = space.advise(p, bytes, 4);
+  stop.store(true, std::memory_order_relaxed);
+  hammer.join();
+  REQUIRE(rc == 0);
+  CHECK(failed.load(std::memory_order_relaxed) == 0);
+  REQUIRE(space.advise(p, bytes, 4) == 0);
+  for (std::uint64_t i = 0; i < bytes; i += 4093) CHECK(*g2h<unsigned char>(p + i) == 0);
+  CHECK(space.is_guest_accessible(p, bytes, true));
+  space.free(p);
+}
+#if defined(__linux__)
+TEST_CASE("core memory madvise DONTNEED keeps a small read-write range resident") {
+  // Zeroing in place leaves the pages resident; decommit+commit zapped them, so
+  // every re-touch faulted. mincore observes the difference directly.
+  auto& space = AddressSpace::get();
+  constexpr std::uint64_t page = kGuestPageSize;
+  const std::uint64_t bytes = 4 * page;
+  const auto p = space.allocate(bytes, kProtRead | kProtWrite, "[advise residency]");
+  REQUIRE(p != 0);
+  std::memset(g2h(p), 0xa5, bytes);
+  std::vector<unsigned char> residency(bytes / page);
+  REQUIRE(mincore(g2h(p), bytes, residency.data()) == 0);
+  for (const auto byte : residency) REQUIRE((byte & 1) != 0);
+  REQUIRE(space.advise(p, bytes, 4) == 0);
+  std::fill(residency.begin(), residency.end(), 0);
+  REQUIRE(mincore(g2h(p), bytes, residency.data()) == 0);
+  for (const auto byte : residency) CHECK((byte & 1) != 0);
+  for (std::uint64_t i = 0; i < bytes; i += 509) CHECK(*g2h<unsigned char>(p + i) == 0);
+  space.free(p);
+}
+#endif
+#if defined(__linux__)
+TEST_CASE("core memory madvise DONTNEED treats a negative in-place limit as off") {
+  // Runs under the ctest entry that sets VENTURE_MADV_ZERO_LIMIT=-1 (tests/CMakeLists.txt).
+  // A negative value must not wrap around to "zero everything" (strtoull): it means off,
+  // so the range takes the decommit path and its pages do not stay resident.
+  const auto* limit = std::getenv("VENTURE_MADV_ZERO_LIMIT");
+  if (!limit || *limit != '-') return;  // nothing to check without that entry's environment
+  auto& space = AddressSpace::get();
+  constexpr std::uint64_t page = kGuestPageSize;
+  const std::uint64_t bytes = 4 * page;
+  const auto p = space.allocate(bytes, kProtRead | kProtWrite, "[advise negative limit]");
+  REQUIRE(p != 0);
+  std::memset(g2h(p), 0xa5, bytes);
+  REQUIRE(space.advise(p, bytes, 4) == 0);
+  std::vector<unsigned char> residency(bytes / page);
+  REQUIRE(mincore(g2h(p), bytes, residency.data()) == 0);
+  for (const auto byte : residency) CHECK((byte & 1) == 0);
+  for (std::uint64_t i = 0; i < bytes; i += 509) CHECK(*g2h<unsigned char>(p + i) == 0);
+  space.free(p);
+}
+#endif
 
 #if defined(__linux__)
 TEST_CASE("core memory madvise DONTNEED refuses a shared file view") {

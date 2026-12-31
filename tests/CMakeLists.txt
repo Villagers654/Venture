@@ -273,6 +273,10 @@ list(APPEND venture_test_partitions venture_tests_jit_cache_alloc_checks)
 add_test(NAME libc_numeric_null_input COMMAND venture_tests
   "--test-case=libc A null integer input delivers a recoverable guest SIGSEGV")
 list(APPEND venture_test_partitions libc_numeric_null_input)
+# A negative VENTURE_MADV_ZERO_LIMIT must mean off, not wrap around to "zero everything".
+add_test(NAME venture_tests_madvzero_negative_limit COMMAND venture_tests
+  "--test-case=core memory madvise DONTNEED treats a negative in-place limit as off")
+set_tests_properties(venture_tests_madvzero_negative_limit PROPERTIES ENVIRONMENT "VENTURE_MADV_ZERO_LIMIT=-1")
 set_tests_properties(venture_tests_vulkan_fastpath PROPERTIES COST 20)
 set_property(TEST venture_tests_vulkan APPEND PROPERTY FAIL_REGULAR_EXPRESSION
   "VUID-VkMemoryAllocateInfo-sType-unique" "VUID-VkExportMemoryAllocateInfo-handleTypes-parameter")
